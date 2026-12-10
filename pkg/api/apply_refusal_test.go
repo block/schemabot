@@ -153,7 +153,7 @@ func TestApplyHandler_UnsafePlanWithoutOptInIsBadRequest(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, status)
 		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, resp.ErrorCode)
-		assert.Equal(t, `apply rejected: stored plan plan-1 contains unsafe change for table "legacy_users": DROP TABLE removes all data; retry with allow_unsafe=true`, resp.Error)
+		assert.Equal(t, `apply rejected: stored plan plan-1 contains unsafe change for table "legacy_users": DROP TABLE removes all data. Retry with allow_unsafe=true`, resp.Error)
 		assert.Nil(t, applies.apply, "an unconsented unsafe change must not store an apply")
 		assert.Empty(t, tasks.tasks)
 		assert.Equal(t, map[string]int64{"rejected": 1}, outcomes.statuses(t), "a refusal is counted apart from server errors")
@@ -171,7 +171,7 @@ func TestApplyHandler_UnsafePlanWithoutOptInIsBadRequest(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, status)
 		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, resp.ErrorCode)
-		assert.Equal(t, `apply rejected: stored plan plan-1 contains an unsafe VSchema change in namespace "testdb": removing vindex email_idx changes query routing; retry with allow_unsafe=true`, resp.Error)
+		assert.Equal(t, `apply rejected: stored plan plan-1 contains an unsafe VSchema change in namespace "testdb": removing vindex email_idx changes query routing. Retry with allow_unsafe=true`, resp.Error)
 		assert.Nil(t, applies.apply, "an unconsented unsafe VSchema change must not store an apply")
 		assert.Empty(t, tasks.tasks)
 	})
@@ -254,7 +254,7 @@ func TestApplyHandler_MemberPlanRefusalsAreClientErrors(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, status)
 		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, resp.ErrorCode)
-		assert.Equal(t, `apply rejected: rollout member eu/testapp-002: stored plan plan-second contains unsafe change for table "legacy_orders": DROP TABLE removes all data; retry with allow_unsafe=true`, resp.Error)
+		assert.Equal(t, `apply rejected: rollout member eu/testapp-002: stored plan plan-second contains unsafe change for table "legacy_orders": DROP TABLE removes all data. Retry with allow_unsafe=true`, resp.Error)
 		assert.Nil(t, applies.apply, "an unconsented unsafe member plan must not store an apply")
 		assert.Empty(t, tasks.tasks)
 		fields := memberRefusalLogFields(t, logs)
@@ -339,7 +339,7 @@ var errDriverStorage = errors.New("Error 1205 (HY000): Lock wait timeout exceede
 // rather than as a request it has to change. The response is a fixed line
 // naming the plan; the SQL driver's text stays in the server log.
 func TestApplyHandler_StorageFailureStaysServerError(t *testing.T) {
-	const wantMessage = "apply failed: storage error while queueing plan plan-1; see server logs and check for a stored apply before retrying"
+	const wantMessage = "apply failed: storage error while queueing plan plan-1. See server logs and check for a stored apply before retrying"
 
 	// The server log carries what the response withholds: the SQL driver's
 	// text, and the identifiers that tie the failed attempt to its plan, its
@@ -402,7 +402,7 @@ func TestApplyHandler_StorageFailureStaysServerError(t *testing.T) {
 		status, resp := postApplyForRefusal(t, svc, `{"plan_id":"plan-primary","environment":"production","renders_rollout":true}`)
 		assert.Equal(t, http.StatusInternalServerError, status)
 		assert.Equal(t, apitypes.ErrCodeStorageError, resp.ErrorCode)
-		assert.Equal(t, "apply failed: storage error while queueing plan plan-primary; see server logs and check for a stored apply before retrying", resp.Error)
+		assert.Equal(t, "apply failed: storage error while queueing plan plan-primary. See server logs and check for a stored apply before retrying", resp.Error)
 		assert.Nil(t, applies.apply)
 
 		_, _, err := svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-primary", Environment: "production", RendersRollout: true})
@@ -427,7 +427,7 @@ func TestApplyHandler_StorageFailureStaysServerError(t *testing.T) {
 
 		assert.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, apitypes.ErrCodeActiveApplyExists, resp.ErrorCode)
-		assert.Equal(t, "apply blocked: apply-7 is still in progress on orders in staging. Wait for it to finish, then apply again.", resp.Error)
+		assert.Equal(t, "apply-7 is still in progress on orders in staging. Wait for it to finish, then apply again.", resp.Error)
 		assert.NotContains(t, resp.Error, "region-a", "the deployments the store names stay in the server log")
 
 		_, _, err := svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-1", Environment: "staging"})
@@ -483,39 +483,39 @@ func TestActiveApplyConflictMessage(t *testing.T) {
 	}{
 		"running": {
 			err:  holder(state.Apply.Running),
-			want: "apply blocked: apply-7 is still in progress on orders in production. Wait for it to finish, then apply again.",
+			want: "apply-7 is still in progress on orders in production. Wait for it to finish, then apply again.",
 		},
 		"stopped": {
 			err:  holder(state.Apply.Stopped),
-			want: "apply blocked: apply-7 is stopped on orders in production. Start or cancel it, then apply again.",
+			want: "apply-7 is stopped on orders in production. Start or cancel it, then apply again.",
 		},
 		"waiting for cutover": {
 			err:  holder(state.Apply.WaitingForCutover),
-			want: "apply blocked: apply-7 is waiting for its cutover on orders in production. Run its cutover or cancel it, then apply again.",
+			want: "apply-7 is waiting for its cutover on orders in production. Run its cutover or cancel it, then apply again.",
 		},
 		"paused": {
 			err:  holder(state.Apply.Paused),
-			want: "apply blocked: apply-7 is paused on orders in production. Release or cancel it, then apply again.",
+			want: "apply-7 is paused on orders in production. Release or cancel it, then apply again.",
 		},
 		"waiting for deploy": {
 			err:  holder(state.Apply.WaitingForDeploy),
-			want: "apply blocked: apply-7 is waiting for its deploy on orders in production. Start or cancel it, then apply again.",
+			want: "apply-7 is waiting for its deploy on orders in production. Start or cancel it, then apply again.",
 		},
 		"in its revert window": {
 			err:  holder(state.Apply.RevertWindow),
-			want: "apply blocked: apply-7 is in its revert window on orders in production. Skip-revert or revert it, then apply again.",
+			want: "apply-7 is in its revert window on orders in production. Skip-revert or revert it, then apply again.",
 		},
 		"retrying after an error": {
 			err:  holder(state.Apply.FailedRetryable),
-			want: "apply blocked: apply-7 is retrying after an error on orders in production. Wait for it to finish or cancel it, then apply again.",
+			want: "apply-7 is retrying after an error on orders in production. Wait for it to finish or cancel it, then apply again.",
 		},
 		"ended with an operation still in progress": {
 			err:  holder(state.Apply.Failed),
-			want: "apply blocked: apply-7 has ended, but part of its work is still in progress on orders in production. Wait for that to finish, then apply again.",
+			want: "apply-7 has ended, but part of its work is still in progress on orders in production. Wait for that to finish, then apply again.",
 		},
 		"no holder details": {
 			err:  fmt.Errorf("create apply: %w", storage.ErrActiveApplyExists),
-			want: "apply blocked: another apply is still in progress on this database. Wait for it to finish, then apply again.",
+			want: "another apply is still in progress on this database. Wait for it to finish, then apply again.",
 		},
 	}
 	for name, tc := range tests {

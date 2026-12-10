@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 
@@ -150,6 +151,53 @@ func TestExecuteCutover_RecordsEachCommandOnce(t *testing.T) {
 		assert.Equal(t, failed.Revision+1, stored.Revision)
 	})
 
+	t.Run("a later command that finds the cutover pending joins it and its re-send does not retry a failure", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		pending := storedCutoverCommand(t, control, apply.ID)
+		later := storage.NewControlCommandID(1, 1002)
+
+		resp, err := sendCutoverCommand(t, svc, later)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		joined := storedCutoverCommand(t, control, apply.ID)
+		recorded, err := joined.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, later, recorded, "the later command is recorded on the cutover it joined")
+		assert.Equal(t, storage.ControlRequestPending, joined.Status)
+		assert.Equal(t, pending.Revision, joined.Revision, "joining keeps the request the driver settles")
+
+		require.NoError(t, control.FailPending(t.Context(), apply.ID, storage.ControlOperationCutover, "cutover lock wait timed out"))
+		failed := storedCutoverCommand(t, control, apply.ID)
+		for _, resent := range []string{later, command} {
+			resp, err := sendCutoverCommand(t, svc, resent)
+			require.NoError(t, err)
+			assert.False(t, resp.Accepted, "a re-send of %s reads as the failure", resent)
+			assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+			assert.Equal(t, "cutover lock wait timed out", resp.ErrorMessage)
+		}
+		stored := storedCutoverCommand(t, control, apply.ID)
+		assert.Equal(t, storage.ControlRequestFailed, stored.Status, "no re-send retries the failed cutover")
+		assert.Equal(t, failed.Revision, stored.Revision)
+	})
+
+	t.Run("a command with no order against the recorded one leaves it recorded", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+
+		resp, err := sendCutoverCommand(t, svc, "external-command-7")
+		require.NoError(t, err)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		recorded, err := storedCutoverCommand(t, control, apply.ID).ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, command, recorded, "an unordered command does not replace the one that answers every earlier command from its origin")
+	})
+
 	t.Run("a delayed re-send of an earlier command answers with the newer command's outcome", func(t *testing.T) {
 		control := &memoryControlRequestStore{}
 		svc, apply := newCutoverCommandTestService(t, control)
@@ -203,6 +251,119 @@ func TestExecuteCutover_CommandSettlingDuringAReSendIsAnswered(t *testing.T) {
 	stored := storedCutoverCommand(t, memory, apply.ID)
 	assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the failed cutover is not re-armed")
 	assert.Equal(t, failed.Revision, stored.Revision)
+}
+
+// beforeCutoverJoinControlStore runs beforeJoin just before a metadata write
+// locks the apply's cutover request, the way a driver or another pod acts
+// between the intake's read of the pending cutover and its join. A non-nil
+// error from beforeJoin is returned as the write's own failure.
+type beforeCutoverJoinControlStore struct {
+	*memoryControlRequestStore
+	beforeJoin func(ctx context.Context, applyID int64) error
+}
+
+func (s *beforeCutoverJoinControlStore) RecordCommandOnObserved(ctx context.Context, applyID int64, op storage.ControlOperation, observed int64, commandID string) (storage.CommandRecord, error) {
+	if op == storage.ControlOperationCutover {
+		if err := s.beforeJoin(ctx, applyID); err != nil {
+			return storage.CommandRecord{}, err
+		}
+	}
+	return s.memoryControlRequestStore.RecordCommandOnObserved(ctx, applyID, op, observed, commandID)
+}
+
+// A second comment reads the first comment's cutover as pending, and the
+// driver fails that cutover before the second comment joins it. The second
+// comment is recorded on the failed cutover and answered with the failure, so
+// its redelivery is answered the same way instead of re-arming the cutover.
+func TestExecuteCutover_JoinNeverReArmsACutoverThatSettled(t *testing.T) {
+	first := storage.NewControlCommandID(1, 1001)
+	second := storage.NewControlCommandID(1, 1002)
+	memory := &memoryControlRequestStore{}
+	control := &beforeCutoverJoinControlStore{memoryControlRequestStore: memory, beforeJoin: func(context.Context, int64) error { return nil }}
+	svc, apply := newCutoverCommandTestService(t, control)
+	_, err := sendCutoverCommand(t, svc, first)
+	require.NoError(t, err)
+	settledRevision := storedCutoverCommand(t, memory, apply.ID).Revision
+	control.beforeJoin = func(ctx context.Context, applyID int64) error {
+		return memory.FailPending(ctx, applyID, storage.ControlOperationCutover, "cutover lock wait timed out")
+	}
+
+	resp, err := sendCutoverCommand(t, svc, second)
+	require.NoError(t, err)
+	assert.False(t, resp.Accepted)
+	assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status, "the join answers the cutover's outcome once it finds it settled")
+	assert.Equal(t, "cutover lock wait timed out", resp.ErrorMessage)
+	stored := storedCutoverCommand(t, memory, apply.ID)
+	recorded, err := stored.ControlCommandID()
+	require.NoError(t, err)
+	assert.Equal(t, second, recorded, "the joining command is recorded on the failed cutover")
+
+	control.beforeJoin = func(context.Context, int64) error { return nil }
+	resp, err = sendCutoverCommand(t, svc, second)
+	require.NoError(t, err)
+	assert.False(t, resp.Accepted)
+	assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status, "a redelivery of the joining command is answered with the failure")
+	stored = storedCutoverCommand(t, memory, apply.ID)
+	assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the redelivery does not retry the failed cutover")
+	assert.Equal(t, settledRevision, stored.Revision)
+}
+
+// A second comment reads the first comment's cutover as pending, and before
+// it joins, that cutover fails and a cutover sent over the HTTP route re-arms
+// it. The re-armed cutover is a later request whose members the second comment
+// was never checked against, so the comment is not recorded on it.
+func TestExecuteCutover_JoinLeavesACutoverReArmedSinceTheRead(t *testing.T) {
+	first := storage.NewControlCommandID(1, 1001)
+	second := storage.NewControlCommandID(1, 1002)
+	memory := &memoryControlRequestStore{}
+	control := &beforeCutoverJoinControlStore{memoryControlRequestStore: memory, beforeJoin: func(context.Context, int64) error { return nil }}
+	svc, apply := newCutoverCommandTestService(t, control)
+	_, err := sendCutoverCommand(t, svc, first)
+	require.NoError(t, err)
+	readRevision := storedCutoverCommand(t, memory, apply.ID).Revision
+	control.beforeJoin = func(ctx context.Context, applyID int64) error {
+		if err := memory.FailPending(ctx, applyID, storage.ControlOperationCutover, "cutover lock wait timed out"); err != nil {
+			return err
+		}
+		_, _, err := memory.RequestPending(ctx, &storage.ApplyControlRequest{ApplyID: applyID, Operation: storage.ControlOperationCutover, RequestedBy: "cli:bob"})
+		return err
+	}
+
+	resp, err := sendCutoverCommand(t, svc, second)
+	require.NoError(t, err)
+	assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+	stored := storedCutoverCommand(t, memory, apply.ID)
+	assert.Equal(t, storage.ControlRequestPending, stored.Status)
+	assert.Equal(t, readRevision+1, stored.Revision)
+	recorded, err := stored.ControlCommandID()
+	require.NoError(t, err)
+	assert.Equal(t, first, recorded, "the re-armed cutover keeps the command it carried and does not take the joining one")
+}
+
+// A command that cannot be recorded on the pending cutover it joins is an
+// error, not an acceptance: answering it as already requested would leave its
+// redelivery free to re-arm the cutover once it fails.
+func TestExecuteCutover_FailedJoinWriteIsAnError(t *testing.T) {
+	first := storage.NewControlCommandID(1, 1001)
+	second := storage.NewControlCommandID(1, 1002)
+	memory := &memoryControlRequestStore{}
+	control := &beforeCutoverJoinControlStore{memoryControlRequestStore: memory, beforeJoin: func(context.Context, int64) error { return nil }}
+	svc, apply := newCutoverCommandTestService(t, control)
+	_, err := sendCutoverCommand(t, svc, first)
+	require.NoError(t, err)
+	pending := storedCutoverCommand(t, memory, apply.ID)
+	control.beforeJoin = func(context.Context, int64) error { return errors.New("lock wait timeout exceeded") }
+
+	_, err = sendCutoverCommand(t, svc, second)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "record command "+second+" on the pending cutover control request for apply "+apply.ApplyIdentifier)
+	assert.ErrorContains(t, err, "lock wait timeout exceeded")
+	stored := storedCutoverCommand(t, memory, apply.ID)
+	recorded, err := stored.ControlCommandID()
+	require.NoError(t, err)
+	assert.Equal(t, first, recorded, "the request is untouched")
+	assert.Equal(t, storage.ControlRequestPending, stored.Status)
+	assert.Equal(t, pending.Revision, stored.Revision)
 }
 
 // A cutover that names no command, as the HTTP route sends, is recorded as a

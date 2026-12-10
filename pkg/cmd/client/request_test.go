@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -179,11 +181,30 @@ func TestHTMLResponseErrorDropsTerminalEscapes(t *testing.T) {
 	})
 }
 
+// A long HTML page is quoted in part, and the cut falls between two runes, so
+// a page in a script whose runes take several bytes never ends the error on
+// half of one.
+func TestHTMLResponseErrorCutsOnARuneBoundary(t *testing.T) {
+	page := "x" + strings.Repeat("é", maxHTMLErrorRunes)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body>" + page + "</body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+
+	err := doGetInto(srv.URL, "/api/progress/apply/apply-abc", &struct{}{})
+
+	require.Error(t, err)
+	assert.True(t, utf8.ValidString(err.Error()))
+	want := "x" + strings.Repeat("é", maxHTMLErrorRunes-1) + "..."
+	assert.Equal(t, "unexpected response from server (received HTML, expected JSON):\n  "+want, err.Error())
+}
+
 // A refused request carries both facts a client automating against the API
 // needs: that the refusal is transient, and the wait the server expects it to
 // observe before trying again.
 func TestDoPostIntoCarriesTheServersRetryDelay(t *testing.T) {
-	srv := controlStatusServer(t, http.StatusTooManyRequests, `{"error": "too many pull requests for this database and environment; retry in 4s", "error_code": "rate_limited", "retry_after_seconds": 4}`)
+	srv := controlStatusServer(t, http.StatusTooManyRequests, `{"error": "too many pull requests for this database and environment. Retry in 4s", "error_code": "rate_limited", "retry_after_seconds": 4}`)
 
 	var result struct{}
 	err := doPostInto(srv.URL, "/api/pull", map[string]string{"database": "orders"}, &result)
@@ -730,4 +751,46 @@ func TestNoTokenAllowedOverInsecureRemote(t *testing.T) {
 func TestPlanClientOutlastsTheServerPlanBudget(t *testing.T) {
 	assert.Greater(t, planHTTPClient.Timeout, apitypes.PlanRequestBudget)
 	assert.Greater(t, planHTTPClient.Timeout, httpClient.Timeout, "a plan waits longer than an ordinary request")
+}
+
+// An error answer prints as SchemaBot's own sentence only when its error code
+// marks it as one of SchemaBot's refusals. A gateway's JSON error, a SchemaBot
+// answer with a general code whose message carries the failed step, and an
+// answer with no code all decline, so the CLI prints them with its own context.
+func TestParseAPIErrorTrustsOnlySchemaBotRefusalCodes(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		body        string
+		wantMessage string
+	}{
+		{
+			name:        "a SchemaBot refusal",
+			status:      http.StatusNotFound,
+			body:        `{"error":"no schema change found for apply \"apply-1\" on this server; check the ID against the applies schemabot status lists","error_code":"not_found"}`,
+			wantMessage: `no schema change found for apply "apply-1" on this server; check the ID against the applies schemabot status lists.`,
+		},
+		{
+			name:   "a gateway's JSON error",
+			status: http.StatusUnauthorized,
+			body:   `{"error":"invalid_token","error_description":"The access token expired"}`,
+		},
+		{
+			name:   "a general code whose message names the failed step",
+			status: http.StatusBadRequest,
+			body:   `{"error":"rollback plan failed: rollback source plan is invalid: no original schema files available","error_code":"invalid_request"}`,
+		},
+		{
+			name:   "no code",
+			status: http.StatusInternalServerError,
+			body:   `{"error":"pull schema failed"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiErr := parseAPIError(&http.Response{StatusCode: tt.status, Header: http.Header{}}, []byte(tt.body))
+			assert.Equal(t, tt.wantMessage, apiErr.UserMessage())
+			assert.Equal(t, tt.wantMessage != "", apiErr.Authored)
+		})
+	}
 }

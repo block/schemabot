@@ -77,7 +77,7 @@ func writeTargetRollup(sb *strings.Builder, data MultiDeploymentApplyData, g pre
 			// copy continues from its checkpoint is not known until a target
 			// reports it, so the line says the start is under way, as the
 			// single-deployment comment does (renderResumingTable).
-			fmt.Fprintf(sb, "**%s**: \U0001f504 Resuming…%s\n", inlineCode(line.table.TableName), coverage)
+			fmt.Fprintf(sb, "**%s**: \U0001f504 Resuming…%s\n", ui.CodeSpan(line.table.TableName), coverage)
 			writeDDL()
 		} else {
 			strip := targetStrip(line.listed, line.listedTargets)
@@ -327,7 +327,7 @@ func rankTargetTableLines(lines []targetTableLine) {
 
 // writeTargetTableLine writes one table's line across the targets that run it.
 // Until every target completes, the line leads with the table's bar across
-// all of its targets (presentation.PercentAcrossTargets, keepsTargetProgressBar),
+// all of its targets (presentation.PercentAcrossTargets, presentation.KeepsBarAcrossTargets),
 // whatever phase each target is in, and the rows line names its coverage only
 // when a target is left out of the sum. A target that has not reported its
 // copy yet but carries the plan's row estimate is counted by that estimate,
@@ -384,7 +384,7 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	}
 	parts := targetParts(cells)
 	rows := presentation.SumTargetRows(parts)
-	name := inlineCode(table)
+	name := ui.CodeSpan(table)
 	pending := queued
 	pendingWord := presentation.PendingWord(settled)
 	coverage := presentation.TargetCoverage(done, running, pending, failed, retrying, presentation.RunningCopying, pendingWord)
@@ -399,7 +399,7 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 		writeMemberList(sb, presentation.TargetNoun, strip, pendingWord, presentation.RunningApplying, budget)
 		return
 	}
-	if keepsTargetProgressBar(cells, status, done, pending, settled) {
+	if presentation.KeepsBarAcrossTargets(statuses, settled) {
 		percent := presentation.PercentAcrossTargets(parts, 0)
 		// With the rows to copy known, the bar leads from the copy's start,
 		// even at 0%, so the size of the work shows before any row moves.
@@ -424,7 +424,9 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	if clause := presentation.ConstraintsRemovedClause(removed, len(cells)); clause != "" {
 		removedTail = " · " + clause
 	}
-	if partlyCompleted(status, done, pending) || (status == state.Task.Completed && done > 0 && removed > 0) {
+	// The shared helper counts a target whose constraints were removed as
+	// completed, so done, which leaves those out, must be non-zero too.
+	if _, _, partly := presentation.PartlyCompletedAcrossTargets(statuses); (partly && done > 0) || (status == state.Task.Completed && done > 0 && removed > 0) {
 		// Complete on some targets and queued or removed on the rest: the
 		// change is live where it completed, so the line leads with that, not
 		// with Queued.
@@ -443,6 +445,9 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 		return
 	}
 	phrase := shardedTableStatusPhrase(status)
+	if presentation.HaltedAcrossTargets(status) {
+		phrase = presentation.HaltedAcrossTargetsLabel(status, anyTargetBegan(cells))
+	}
 	if status == state.Task.Pending && settled {
 		// No target ran the table, so there is nothing to count.
 		phrase, coverage = "⊘ Not started", ""
@@ -451,12 +456,12 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	if status == state.Task.Stopped && stoppedBeforeAnyTargetBegan(cells) {
 		// Every target would only repeat that it stopped, so the line says it
 		// once, the way the CLI's progress view does.
-		phrase, coverage, lists = "⏹️ Stopped (not started)", "", false
+		coverage, lists = "", false
 	}
 	if status == state.Task.Cancelled {
 		phrase, coverage = cancelledTargetsLine(cancelledTargets{
 			done: done, removed: removed, cancelled: cancelled, neverStarted: neverStarted, pending: pending, targets: len(cells),
-		}, settled, lists)
+		}, phrase, settled, lists)
 	}
 	if lists {
 		// The list counts the targets, so the headline does not repeat them.
@@ -482,11 +487,12 @@ func stoppedBeforeAnyTargetBegan(cells []TableProgressData) bool {
 	return presentation.EveryTargetStopped(statuses) && !anyTargetBegan(cells)
 }
 
-// anyTargetBegan reports whether any target completed a table or began
-// working on it, so a halt there leaves the change partly or wholly live.
+// anyTargetBegan reports whether any target began a table
+// (presentation.TargetBegan), so a halt there leaves the change partly or
+// wholly live.
 func anyTargetBegan(cells []TableProgressData) bool {
 	return slices.ContainsFunc(cells, func(c TableProgressData) bool {
-		return tableBegan(c) || state.IsState(c.Status, state.Task.Completed, state.Task.RevertWindow)
+		return presentation.TargetBegan(presentation.Part{Status: c.Status, PercentComplete: c.PercentComplete, RowsCopied: c.RowsCopied}, c.Started)
 	})
 }
 
@@ -500,16 +506,17 @@ type cancelledTargets struct {
 }
 
 // cancelledTargetsLine is the phrase and coverage of a table line whose
-// rolled-up status is cancelled. The line says the table was not started only
-// when no target began or completed it and none is still to run it; otherwise
-// it counts the targets the cancel stopped, unless the list under the line
-// names them.
+// rolled-up status is cancelled, given label, the table's halt as
+// presentation.HaltedAcrossTargetsLabel names it. The line reads as label
+// alone when no target completed the table, had its constraints removed, was
+// cancelled part-way through it, or is still to run it; otherwise it counts
+// the targets the cancel stopped, unless the list under the line names them.
 //
 // A target that was not cancelled can still be queued to run the table: a
 // failure cancels only the tasks queued behind it on its own target, and the
 // other targets carry on. Until the rollout settles those targets are counted
 // as queued, apart from the ones that will never begin the table.
-func cancelledTargetsLine(t cancelledTargets, settled, lists bool) (string, string) {
+func cancelledTargetsLine(t cancelledTargets, label string, settled, lists bool) (string, string) {
 	notStarted, queued := t.neverStarted, 0
 	if settled {
 		notStarted += t.pending
@@ -517,9 +524,11 @@ func cancelledTargetsLine(t cancelledTargets, settled, lists bool) (string, stri
 		queued = t.pending
 	}
 	if t.done == 0 && t.removed == 0 && t.cancelled == 0 && queued == 0 {
-		return shardedTableStatusPhrase(state.Task.Cancelled), ""
+		return label, ""
 	}
-	phrase := "⊘ Cancelled"
+	// The counts below say which targets the cancel reached before they
+	// started, so the phrase does not repeat it.
+	phrase := presentation.HaltedAcrossTargetsLabel(state.Task.Cancelled, true)
 	if t.cancelled > 0 && !lists {
 		phrase += fmt.Sprintf(" on %d of %d targets", t.cancelled, t.targets)
 	}
@@ -534,31 +543,6 @@ func cancelledTargetsLine(t cancelledTargets, settled, lists bool) (string, stri
 	return phrase, coverage
 }
 
-// keepsTargetProgressBar reports whether a table line across a rollout's
-// targets leads with its progress bar rather than a phase: while targets are
-// working on the table in different phases, and while a rollout that can
-// still run its queued targets has completed the table on others. One
-// target's phase never speaks for siblings in another, so the bar holds until
-// every target completes and the list under it says where each one stands.
-// When every target is in the same phase past the copy, that phase speaks for
-// the table (presentation.OnePhaseSpeaksForParts), and so does a revert on any
-// target (presentation.RevertSpeaksForParts).
-func keepsTargetProgressBar(cells []TableProgressData, status string, done, pending int, settled bool) bool {
-	statuses := make([]string, len(cells))
-	for i, c := range cells {
-		statuses[i] = c.Status
-	}
-	if presentation.RevertSpeaksForParts(statuses) {
-		return false
-	}
-	if slices.ContainsFunc(cells, func(c TableProgressData) bool { return state.IsInFlightTaskState(c.Status) }) {
-		if !presentation.OnePhaseSpeaksForParts(statuses) {
-			return true
-		}
-	}
-	return !settled && partlyCompleted(status, done, pending)
-}
-
 // listsTargets reports whether a table line lists its targets one per line
 // under it (writeMemberList, presentation.ListsTargets), decided by where each
 // target stands rather than by the table's rolled-up status.
@@ -571,20 +555,6 @@ func listsTargets(strip []ShardProgressData) bool {
 		statuses[i] = s.Status
 	}
 	return presentation.ListsTargets(statuses)
-}
-
-// partlyCompleted reports whether a rolled-up table has completed on some of
-// its targets and is queued on the rest, with nothing else in between. A target
-// in its revert window has completed, so a table in its revert window on some
-// targets and queued on the rest is partly completed too; once every target
-// is in its revert window, the line keeps the revert window's wording. queued
-// counts the targets with no progress reported, so a table complete on every
-// target that reported is partly completed while others have not.
-func partlyCompleted(status string, done, queued int) bool {
-	if done == 0 || queued == 0 {
-		return false
-	}
-	return status == state.Task.Pending || status == state.Task.RevertWindow || status == state.Task.Completed
 }
 
 // targetParts is a table's progress on each target that runs it, as the

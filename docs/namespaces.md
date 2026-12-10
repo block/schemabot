@@ -166,7 +166,28 @@ To retire a namespace, drop its tables first, through a reviewed schema change
 that keeps the files in place, and delete the directory once they are gone.
 The divergence is visible exactly once — in the pull request whose diff
 contains the deletion. After it merges, the default branch carries no record
-that the namespace existed, so no later plan surfaces those tables.
+that the namespace existed.
+
+On PostgreSQL, a plan that finds a namespace with no directory still says so,
+when SchemaBot managed the namespace before (an apply of this
+database and environment addressed it) and the namespace still holds tables. The
+plan stays a plan of the files it was given: it drops nothing for the missing
+namespace, because a directory that was renamed or moved looks the same as one
+that was retired. It lists the namespace's tables as no longer managed:
+
+```
+ℹ️ Tables in `orders` are no longer managed by SchemaBot (no schema directory): `line_items`, `orders`
+
+Restore `orders/` to keep managing them, or keep it with only a `schema.sql` holding `-- This namespace is empty. Add CREATE TABLE declarations here.` to plan their drop.
+```
+
+When the namespace's name contains the environment name, as a templated
+directory's does, the notice says "Restore the schema directory that declared
+`orders_staging`" in place of the directory name.
+
+The notice does not fail the plan or block an apply. A namespace listed in
+`ignore_namespaces`, or left out by a targets entry's `namespaces` list, is never
+listed, and neither is a schema no apply addressed.
 
 To keep a namespace declared while it holds no tables, leave one `.sql` file in
 its directory whose whole content is the empty-namespace declaration:
@@ -378,6 +399,7 @@ ignore_namespaces:
 - Ignored namespaces are excluded from plans, applies, and merge-gate checks. This applies to both the GitHub PR flow and the CLI (`schemabot plan` / `schemabot apply` read the same `schemabot.yaml`).
 - `{env}` and legacy `$ENV` substitution apply to entries the same way they apply to directory names: `fixtures_{env}` ignores the `fixtures_staging` namespace when planning for staging.
 - Matching is exact and case-sensitive. An entry that matches no namespace directory excludes nothing; the plan proceeds and the unmatched entry is reported (a CLI warning, a server-side log) so a typo or stale entry is visible.
+- An entry for a namespace SchemaBot managed whose directory is gone matches no directory, but it keeps that namespace's live tables out of the "no longer managed" notice. The plan names such namespaces, so the CLI does not warn about their entries.
 - Ignoring every namespace in the schema root is an error: the plan fails rather than reconciling an empty desired state.
 - Ignoring a namespace does not exempt the directory from layout validation; a schema root mixing flat files and subdirectories is still rejected.
 
@@ -408,8 +430,8 @@ a live table that no schema file declares is in every namespace's live schema at
 once, and the deleted file that said which namespace held it is no longer in the
 request. SchemaBot cannot place the `DROP TABLE` in a namespace, so the plan
 fails with an error that names the table, the namespaces and the database. To
-drop it, keep that database's schema files in one namespace directory, or have a
-SchemaBot operator switch the target to a namespace-free DSN. With a single
+drop it, keep that database's schema files in one namespace directory, or ask
+whoever runs SchemaBot to switch the target to a namespace-free DSN. With a single
 namespace, the drop belongs to it and is planned like any other drop.
 
 ## Ignoring Tables
@@ -513,6 +535,14 @@ leaves `_` tables out without disclosing them, and does not skip archive
 tables. The PR comment and CLI name the first 50 tables of a group and count
 the rest.
 
+Namespaces that withhold the same tables for the same reason share one line,
+so a sharded database whose every shard holds an ignored table reads
+`` ℹ️ Tables in 8 namespaces (`app_01`, `app_02`, `app_03`, and 5 more) excluded by `ignore_tables`: … ``.
+The line names up to three namespaces. When it counts more, the PR comment
+lists every one in a collapsed block beneath it, and the CLI prints them on
+the next line. A namespace SchemaBot no longer manages keeps its own line,
+since that line ends with the way forward for that namespace.
+
 A schema file that declares a live table one of these conventions skips is
 refused on MySQL, naming the table: the planner never sees the live table, so
 it would propose creating a table that already exists.
@@ -564,7 +594,10 @@ The same rule holds across the targets of an environment that rolls out to
 several. Every target is planned with the same list, so an entry is listed
 only when no target has the table. While one target still has it and plans
 its drop, the entry is not listed. If a target could not be planned, no entry
-is listed, since what that target holds is unknown.
+is listed, since what that target holds is unknown. The line on such a plan
+says no target has the table:
+
+> ⚠️ `drop_tables` entry `_events_olds` names no table on any target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.
 
 ### Rules
 

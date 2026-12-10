@@ -86,22 +86,23 @@ func listsTargets(t TableProgress) bool {
 // formatPartProgress renders the parts one table's change runs across — the
 // shards of a keyspace or the targets of a rollout — named by noun: a heading
 // counting them by state, then the lines presentation.ListParts picks, the
-// listing the PR comment shows too. pendingWord names the parts still
+// listing the PR comment shows too. A table on one part lists none
+// (presentation.ListsEachPart). pendingWord names the parts still
 // pending (presentation.PendingWord), and runningWord the parts working on the
 // change (runningWord).
 func formatPartProgress(shards []ShardProgress, noun presentation.Noun, pendingWord, runningWord string) string {
-	if len(shards) == 0 {
+	if !presentation.ListsEachPart(len(shards)) {
 		return ""
 	}
 	var b strings.Builder
 	c := presentation.CountParts(len(shards), func(i int) string { return shards[i].Status })
 	c.PendingLabel = pendingWord
 	c.RunningLabel = runningWord
-	fmt.Fprintf(&b, indentShardHeader+"%s%s: %d (%s)%s\n", ANSIDim, ui.CapitalizeFirst(noun.Plural), len(shards), strings.Join(c.Phrases(), ", "), ANSIReset)
+	fmt.Fprintf(&b, indentShardHeader+"%s%s: %d (%s)%s\n", ANSIDim(), ui.CapitalizeFirst(noun.Plural), len(shards), strings.Join(c.Phrases(), ", "), ANSIReset())
 	part := func(i int) presentation.Part { return listedPart(shards[i], runningWord) }
 	for _, line := range presentation.ListParts(len(shards), part, noun) {
 		if line.Summary != "" {
-			fmt.Fprintf(&b, indentShardMore+"%s... %s%s\n", ANSIDim, line.Summary, ANSIReset)
+			fmt.Fprintf(&b, indentShardMore+"%s... %s%s\n", ANSIDim(), line.Summary, ANSIReset())
 			continue
 		}
 		b.WriteString(formatShardLine(shards[line.Part], pendingWord, runningWord))
@@ -137,22 +138,22 @@ func formatShardLine(s ShardProgress, pendingWord, runningWord string) string {
 	glyph := presentation.PartGlyph(s.Status)
 	switch s.Status {
 	case state.Task.Completed:
-		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSIGreen, glyph, s.Shard, ANSIReset, detail)
+		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSIGreen(), glyph, s.Shard, ANSIReset(), detail)
 	case state.Task.Running:
 		if s.ETASeconds > 0 {
 			detail += " · ETA: " + ui.FormatETA(s.ETASeconds)
 		}
-		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSICyan, glyph, s.Shard, ANSIReset, detail)
+		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSICyan(), glyph, s.Shard, ANSIReset(), detail)
 	case state.Task.WaitingForCutover, state.Task.CuttingOver:
-		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSIYellow, glyph, s.Shard, ANSIReset, detail)
+		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSIYellow(), glyph, s.Shard, ANSIReset(), detail)
 	case state.Task.Failed:
-		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSIRed, glyph, s.Shard, ANSIReset, detail)
+		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSIRed(), glyph, s.Shard, ANSIReset(), detail)
 	}
 	switch {
 	case state.IsInFlightTaskState(s.Status):
 		// Every other phase an engine works through reads as working, like a copy.
-		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSICyan, glyph, s.Shard, ANSIReset, detail)
+		return fmt.Sprintf(indentShardLine+"%s%s %s%s: %s\n", ANSICyan(), glyph, s.Shard, ANSIReset(), detail)
 	default:
-		return fmt.Sprintf(indentShardLine+"%s%s %s: %s%s\n", ANSIDim, glyph, s.Shard, detail, ANSIReset)
+		return fmt.Sprintf(indentShardLine+"%s%s %s: %s%s\n", ANSIDim(), glyph, s.Shard, detail, ANSIReset())
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ const followFetchLimit = 500
 type LogsCmd struct {
 	ApplyIDArg  string `arg:"" optional:"" help:"Apply ID (positional)" name:"apply_id"`
 	Database    string `short:"d" help:"Database name (required unless apply_id provided)"`
-	Environment string `short:"e" help:"Target environment (required unless apply_id provided)"`
+	Environment string `short:"e" help:"Target environment (required unless apply_id provided; an apply_id is found without it)"`
 	ApplyID     string `short:"a" help:"Apply ID (e.g., apply_abc123)" name:"apply-id"`
 	Limit       int    `short:"n" help:"Show the newest N log entries" default:"50"`
 	Follow      bool   `short:"f" help:"Print the newest N entries, then poll for new ones until interrupted"`
@@ -50,10 +51,10 @@ func (cmd *LogsCmd) Run(ctx context.Context, g *Globals) error {
 	// When apply ID is provided, database is not required
 	if cmd.ApplyID == "" {
 		if cmd.Database == "" {
-			return fmt.Errorf("--database is required (or provide an apply_id)")
+			return &usageError{message: "a database or an apply ID is required. Rerun with -d <database> -e <environment>, or pass the apply ID."}
 		}
 		if cmd.Environment == "" {
-			return fmt.Errorf("--environment is required (or provide an apply_id)")
+			return &usageError{message: "an environment is required unless you pass an apply ID. Rerun with -e <environment>."}
 		}
 	}
 	if cmd.Deployment != "" && cmd.ApplyID == "" {
@@ -69,6 +70,32 @@ func (cmd *LogsCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	scope := client.LogScope{Target: cmd.Target, Shard: cmd.Shard}
+	if cmd.ApplyID != "" && cmd.Environment != "" {
+		noteLogsEnvironmentMismatch(ep, cmd.ApplyID, cmd.Environment)
+	}
+	err = cmd.readLogs(ctx, ep, scope)
+	if cmd.ApplyID != "" {
+		return applyNotFoundOr(cmd.ApplyID, err)
+	}
+	return err
+}
+
+// noteLogsEnvironmentMismatch tells an operator who named an environment that
+// the apply whose logs they asked for ran in another one. The logs response
+// does not name the environment, so one read of the apply finds it. The note
+// goes to stderr, so the logs, text or JSON, stay clean on stdout. A read that
+// fails adds nothing here: the logs read that follows reports its own failure.
+func noteLogsEnvironmentMismatch(endpoint, applyID, environment string) {
+	progress, err := client.GetProgress(endpoint, applyID)
+	if err != nil {
+		slog.Debug("could not read the apply to compare its environment", "apply_id", applyID, "error", err)
+		return
+	}
+	noteApplyEnvironmentMismatch(applyID, environment, progress.Environment)
+}
+
+// readLogs reads or follows the logs the command asked for.
+func (cmd *LogsCmd) readLogs(ctx context.Context, ep string, scope client.LogScope) error {
 	switch {
 	case cmd.Follow && cmd.Deployment != "":
 		return followDeploymentLogs(ctx, ep, cmd.ApplyID, cmd.Deployment, scope, cmd.Limit)
@@ -102,7 +129,7 @@ func showDeploymentLogs(ctx context.Context, endpoint, applyID, deployment strin
 	}
 	for i, source := range result.Sources {
 		if len(result.Sources) > 1 {
-			fmt.Printf("%s%s%s\n", templates.ANSIDim, deploymentLogSourceLabel("", source.Operations, source.ExternalID), templates.ANSIReset)
+			fmt.Printf("%s%s%s\n", templates.ANSIDim(), deploymentLogSourceLabel("", source.Operations, source.ExternalID), templates.ANSIReset())
 		}
 		printLogTruncationNotice(source.Truncated, len(source.Logs))
 		printLogs(source.Logs)
@@ -176,14 +203,14 @@ func printLogTruncationNotice(truncated bool, shown int) {
 	if !truncated {
 		return
 	}
-	fmt.Printf("%sShowing the newest %d entries; older entries exist. Raise -n for a wider window.%s\n", templates.ANSIDim, shown, templates.ANSIReset)
+	fmt.Printf("%sShowing the newest %d entries; older entries exist. Raise -n for a wider window.%s\n", templates.ANSIDim(), shown, templates.ANSIReset())
 }
 
 // printFollowGapNotice reports a tail that fell behind: a poll's window filled
 // entirely with entries newer than the last one printed, so entries arriving
 // between polls may have been pushed past the window without being shown.
 func printFollowGapNotice() {
-	fmt.Printf("%sPossible gap: the poll window filled with new entries; entries between polls may have been skipped.%s\n", templates.ANSIDim, templates.ANSIReset)
+	fmt.Printf("%sPossible gap: the poll window filled with new entries; entries between polls may have been skipped.%s\n", templates.ANSIDim(), templates.ANSIReset())
 }
 
 // followLogs prints the newest initialLimit entries, then polls for new ones
@@ -257,7 +284,7 @@ func newDeploymentFollowEmit() func(result *apitypes.DeploymentLogsResponse, ini
 		}
 		for _, batch := range batches {
 			if batch.label != "" {
-				fmt.Printf("%s%s%s\n", templates.ANSIDim, batch.label, templates.ANSIReset)
+				fmt.Printf("%s%s%s\n", templates.ANSIDim(), batch.label, templates.ANSIReset())
 			}
 			switch {
 			case batch.firstRender:
@@ -580,7 +607,7 @@ func followFailureOutcome(err error, failures int, pacing followPacing) (time.Du
 		return 0, fmt.Errorf("stopped following logs: %w", err)
 	}
 	if failures >= maxConsecutiveProgressFailures {
-		return 0, fmt.Errorf("stopped following logs after %d consecutive failed polls; following logs does not affect the apply; run the same logs command again to keep following: %w", failures, err)
+		return 0, authored(fmt.Sprintf("stopped following logs after %d consecutive failed polls; following logs does not affect the apply; run the same logs command again to keep following", failures), err)
 	}
 	wait := pacing.retryWait(err, failures)
 	fmt.Fprintf(os.Stderr, "Warning: failed to fetch logs (attempt %d/%d), retrying in %s: %s\n",
@@ -602,8 +629,8 @@ func isRetryableFollowFailure(err error) bool {
 
 // printLogs formats and prints log entries. An entry's level, message and
 // states are relayed from the engine and the database, so control runes are
-// removed from them; the colors around the timestamp and the level are the
-// CLI's own and are added afterwards.
+// removed from them, and each entry stays on one line; the colors around
+// the timestamp and the level are the CLI's own and are added afterwards.
 func printLogs(logs []*client.LogEntry) {
 	for _, log := range logs {
 		ts := webhooktemplates.LogEntryTimestamp(log.CreatedAt)
@@ -616,11 +643,13 @@ func printLogs(logs []*client.LogEntry) {
 
 		// Add state transition info if present
 		if log.OldState != "" && log.NewState != "" {
-			msg = fmt.Sprintf("%s [%s -> %s]", msg, log.OldState, log.NewState)
+			msg = fmt.Sprintf("%s [%s -> %s]", msg, ui.TerminalSafeLine(log.OldState), ui.TerminalSafeLine(log.NewState))
 		}
 
-		// Print formatted log line
-		fmt.Printf("%s%s%s %s %s\n", templates.ANSIDim, ts, templates.ANSIReset, level, ui.TerminalSafe(msg))
+		// One row per entry, as the PR comment's log section prints it, so a
+		// line break in the message cannot start a row that looks like
+		// another entry.
+		fmt.Printf("%s%s%s %s %s\n", templates.ANSIDim(), ts, templates.ANSIReset(), level, ui.TerminalSafeInline(msg))
 	}
 }
 
@@ -631,13 +660,13 @@ func formatLogLevel(level string) string {
 	tag := webhooktemplates.LogLevelTag(level)
 	switch strings.ToLower(level) {
 	case "error":
-		return "\033[31m" + tag + templates.ANSIReset // Red
+		return templates.ANSIRed() + tag + templates.ANSIReset()
 	case "warn":
-		return templates.ANSIYellow + tag + templates.ANSIReset
+		return templates.ANSIYellow() + tag + templates.ANSIReset()
 	case "info":
-		return templates.ANSIGreen + tag + templates.ANSIReset
+		return templates.ANSIGreen() + tag + templates.ANSIReset()
 	case "debug":
-		return templates.ANSIDim + tag + templates.ANSIReset
+		return templates.ANSIDim() + tag + templates.ANSIReset()
 	default:
 		return tag
 	}

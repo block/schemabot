@@ -81,6 +81,9 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewPullRateLimitedTarget,
 		templates.PreviewPullRateLimitedResponse, templates.PreviewRateLimitAll:
 		templates.PreviewCLIOutput(previewType)
+	// Pending drops types
+	case templates.PreviewPendingDropsAll:
+		templates.PreviewCLIOutput(previewType)
 	// Lint and unsafe types
 	case templates.PreviewLintViolations, templates.PreviewUnsafeBlocked,
 		templates.PreviewUnsafeAllowed, templates.PreviewLintAll:
@@ -89,9 +92,11 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 	case templates.PreviewCommentPlan, templates.PreviewCommentPlanBlocked,
 		templates.PreviewCommentPlanBlockedPostgres,
 		templates.PreviewCommentPlanIgnoredNamespaces, templates.PreviewCommentPlanExemptTables,
+		templates.PreviewCommentPlanUnmanagedNamespace,
 		templates.PreviewCommentPlanRollbackBlockers,
 		templates.PreviewCommentPlanUnmanagedSchema,
 		templates.PreviewCommentPlanIgnoreTables,
+		templates.PreviewCommentPlanIgnoreTablesSharded,
 		templates.PreviewCommentPlanDropTables,
 		templates.PreviewCommentPlanDropTablesUnmatched,
 		templates.PreviewCommentPlanWhoCanApply,
@@ -268,6 +273,9 @@ Rate Limits:
   pull_rate_limited_target    Pull refused: target database is absorbing every client's reads
   pull_rate_limited_response  The 429 a service caller reads off the wire
   rate_limit_all              Show all rate limit previews
+
+Pending Drops:
+  pending_drops_all  The tables a database's servers hold in quarantine, and restores from it
 
 Lint and Unsafe:
   lint_violations         Lint violations output

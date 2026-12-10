@@ -23,6 +23,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -107,9 +108,23 @@ func (cf *ControlFlags) Resolve(g *Globals) (string, error) {
 // RequireApplyID returns an error if ApplyID is not set.
 func (cf *ControlFlags) RequireApplyID() error {
 	if cf.ApplyID == "" {
-		return fmt.Errorf("apply_id is required")
+		return applyIDRequired()
 	}
 	return nil
+}
+
+// usageError is a command run without something it needs. Its message is
+// SchemaBot's own sentences and ends in what to run instead.
+type usageError struct{ message string }
+
+func (e *usageError) Error() string       { return e.message }
+func (e *usageError) UserMessage() string { return usermsg.EndSentence(e.message) }
+
+// applyIDRequired is the refusal of a command that acts on an apply and was
+// not told which one.
+func applyIDRequired() error {
+	return &usageError{message: fmt.Sprintf("an apply ID is required. Find it with `%s`.",
+		cliname.Command("status", "-d", "<database>"))}
 }
 
 // ErrSilent is returned when an error condition has already been displayed
@@ -239,14 +254,21 @@ func projectProfile(flag string, cfg *CLIConfig) (name string, fromConfig bool) 
 // writeProjectProfile names the profile a command picked up from
 // schemabot.yaml when it is not the one the CLI would otherwise select, so an
 // operator sees that the command reached a different server than a bare
-// invocation elsewhere would. When the CLI configuration cannot be read the
-// line is written anyway, since it is true either way.
+// invocation elsewhere would. A local runtime's profile is left out: its name
+// is a generated identifier, and the server it reaches runs on this machine
+// for this project, so naming it tells the operator nothing. When the CLI
+// configuration cannot be read the line is written anyway, since it is true
+// either way.
 func writeProjectProfile(w io.Writer, profile string) {
 	cfg, err := client.LoadConfig()
-	if err != nil {
+	switch {
+	case err != nil:
 		slog.Warn("could not read the CLI configuration to compare the schemabot.yaml profile with the default; naming the profile", "profile", profile, "error", err)
-	} else if client.ResolveProfileName(cfg, "") == profile {
+	case client.ResolveProfileName(cfg, "") == profile:
 		slog.Debug("schemabot.yaml names the default profile; not naming it", "profile", profile)
+		return
+	case cfg.Profiles[profile].LocalRuntime != "":
+		slog.Debug("schemabot.yaml names a local runtime profile; not naming it", "profile", profile)
 		return
 	}
 	_, _ = fmt.Fprintf(w, "Profile: %s (from schemabot.yaml)\n\n", profile)
@@ -381,13 +403,21 @@ func confirmAction(prompt, cancelMsg string) (bool, error) {
 // response to the other. The renderers print through fmt.Print, which resolves
 // os.Stdout per call, so pointing it at stderr for the duration is what moves
 // them; nothing writes the response until after it is restored.
+//
+// Whether the renderers color is a fact about the stream they write to, so
+// while stderr stands in for stdout the color decision is stderr's, and both
+// are restored together.
 func writeToTerminal(divert bool, fn func() error) error {
 	if !divert {
 		return fn()
 	}
-	restore := os.Stdout
+	restoreStdout, restoreColors := os.Stdout, ui.Colors
 	os.Stdout = os.Stderr
-	defer func() { os.Stdout = restore }()
+	ui.Colors = ui.SupportsColors(os.Stderr)
+	defer func() {
+		os.Stdout = restoreStdout
+		ui.Colors = restoreColors
+	}()
 	return fn()
 }
 
@@ -457,6 +487,15 @@ var (
 	loadingSpinnerTerminal           = func() bool { return ui.IsTerminal(os.Stderr) }
 )
 
+// spinnerStyle returns the escapes that dim the spinner line, both empty when
+// the spinner's stream takes no color.
+func spinnerStyle() (dim, reset string) {
+	if ui.WriterSupportsColors(loadingSpinnerWriter) {
+		return templates.SGRDim, templates.SGRReset
+	}
+	return "", ""
+}
+
 func withLoading(message string, show bool, fn func() error) error {
 	if !show || !loadingSpinnerTerminal() {
 		return fn()
@@ -474,12 +513,13 @@ func withLoading(message string, show bool, fn func() error) error {
 			return
 		}
 
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
 
 		for {
-			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, templates.ANSIReset); err != nil {
+			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, reset); err != nil {
 				return
 			}
 			frame++
@@ -538,6 +578,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
@@ -546,7 +587,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 			current := message
 			mu.Unlock()
 			if current != "" {
-				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, templates.ANSIReset); err != nil {
+				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, reset); err != nil {
 					return
 				}
 			}
@@ -580,15 +621,94 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	return update, stop
 }
 
+// errControlEnvironmentMissing is requireControlScope's refusal of a control
+// operation that names no environment. It is one value, so a caller can match
+// it with errors.Is and still print SchemaBot's own sentence.
+var errControlEnvironmentMissing error = &usageError{message: "an environment is required. Rerun with -e <environment>."}
+
 // requireControlScope validates the explicit fields that scope a control operation.
 func requireControlScope(applyID, environment string) error {
 	if applyID == "" {
-		return fmt.Errorf("apply_id is required")
+		return applyIDRequired()
 	}
 	if environment == "" {
-		return fmt.Errorf("--environment is required")
+		return errControlEnvironmentMissing
 	}
 	return nil
+}
+
+// environmentRequiredError is a control command's refusal to act without -e,
+// written as plain sentences so the CLI's "Error:" is the only prefix.
+type environmentRequiredError struct {
+	message string
+}
+
+func (e *environmentRequiredError) Error() string { return e.message }
+
+func (e *environmentRequiredError) UserMessage() string { return usermsg.EndSentence(e.message) }
+
+// controlEnvironmentRequired is the refusal of a control operation that named
+// an apply but no environment. A control operation changes the apply, so the
+// environment stays explicit, but the operator should not have to look it up:
+// one read of the apply, which the server answers by its ID alone, says which
+// environment it ran in. When that read fails, the refusal says how to find it.
+func controlEnvironmentRequired(endpoint, applyID string) error {
+	safeID := ui.TerminalSafeLine(applyID)
+	progress, err := client.GetProgress(endpoint, applyID)
+	switch {
+	case err == nil && ui.TerminalSafeLine(progress.Environment) != "":
+		environment := ui.TerminalSafeLine(progress.Environment)
+		return &environmentRequiredError{message: fmt.Sprintf("apply %s ran in %s. Rerun with -e %s.", safeID, environment, environment)}
+	case serverHasNoSuchApply(err):
+		return applyNotFound(applyID)
+	case err != nil:
+		slog.Debug("could not read the apply to name its environment", "apply_id", applyID, "error", err)
+	}
+	return &environmentRequiredError{message: fmt.Sprintf("pass -e <environment>. Run `%s` to see which environment apply %s ran in.",
+		cliname.Command("status", safeID), safeID)}
+}
+
+// applyNotFoundOr is the not-found answer when err says the server has no
+// record of the apply, and err itself otherwise, including nil.
+func applyNotFoundOr(applyID string, err error) error {
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(applyID)
+	}
+	return err
+}
+
+// loadApplyProgress reads an apply's progress before a command acts on it. An
+// apply the server has no record of is the not-found answer. Any other failure
+// is wrapped with the read it interrupted, so an operator whose command ends on
+// a bare gateway status can tell the command was never sent.
+func loadApplyProgress(endpoint, applyID string, showLoader bool) (*apitypes.ProgressResponse, error) {
+	var result *apitypes.ProgressResponse
+	err := withLoading("Loading schema change progress...", showLoader, func() error {
+		var getErr error
+		result, getErr = client.GetProgress(endpoint, applyID)
+		return getErr
+	})
+	if serverHasNoSuchApply(err) {
+		return nil, applyNotFound(applyID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get progress for apply %s: %w", ui.TerminalSafeLine(applyID), err)
+	}
+	return result, nil
+}
+
+// noteApplyEnvironmentMismatch writes one line to stderr when an operator named
+// an environment and the apply they asked for, which the server finds by its ID
+// alone, ran in another one. The apply is still shown, so the line is what tells
+// the operator the environment they typed did not select it. Nothing is written
+// when no environment was named, when the server reports none, or when they
+// agree; environments are compared as the server stores them.
+func noteApplyEnvironmentMismatch(applyID, named, ranIn string) {
+	if named == "" || ranIn == "" || storage.CanonicalKey(named) == storage.CanonicalKey(ranIn) {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s ran in %s, not %s; showing it anyway.\n",
+		ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(ranIn), ui.TerminalSafeLine(named))
 }
 
 // acceptedResponse is an interface for API responses that have Accepted and ErrorMessage fields.
@@ -669,18 +789,62 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 		return "", err
 	}
 	if err := requireControlScope(applyID, environment); err != nil {
+		if errors.Is(err, errControlEnvironmentMissing) {
+			return "", controlEnvironmentRequired(ep, applyID)
+		}
 		return "", err
 	}
 	return ep, nil
 }
 
+// normalizeShardNames trims the spaces around each --shard name, so
+// --shard="-80, 80-c0" names 80-c0, and refuses a list with an empty name in
+// it, such as --shard=-80,,80-c0 or a trailing comma, which names no shard.
+func normalizeShardNames(shards []string) ([]string, error) {
+	if len(shards) == 0 {
+		return shards, nil
+	}
+	out := make([]string, len(shards))
+	for i, shard := range shards {
+		out[i] = strings.TrimSpace(shard)
+		if out[i] == "" {
+			return nil, fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+		}
+	}
+	return out, nil
+}
+
+// refuseShardsOfPullRequest refuses --shard on a plan or apply tracked to a
+// pull request. The server refuses an HTTP apply of a pull request's plan
+// narrowed to shards, since only an apply from a pull request comment keeps the
+// pull request's check blocked until every shard has the change. Refusing here
+// stops the operator at the first step, before a plan that could never be
+// applied, a confirmation prompt, or an apply, and names the comment that runs
+// the same command on the pull request. command names the CLI command refused.
+func refuseShardsOfPullRequest(command, environment string, shards []string, repository string, pullRequest int) error {
+	if len(shards) == 0 || repository == "" || pullRequest <= 0 {
+		return nil
+	}
+	comment := fmt.Sprintf("schemabot %s -e %s --shard=%s", command, environment, strings.Join(shards, ","))
+	return fmt.Errorf("--shard cannot be used with --repository and --pull-request: only an apply from a comment on the pull request keeps its check blocked until every shard has the change. Comment %s on the pull request instead", comment)
+}
+
 // writeNarrowedTo tells the operator a plan covers one rollout member, so a
 // plan with no changes is not read as the whole environment being up to date.
 func writeNarrowedTo(planResult *apitypes.PlanResponse) {
-	if planResult == nil || planResult.NarrowedTo == "" {
+	if planResult == nil {
 		return
 	}
-	fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	if planResult.NarrowedTo != "" {
+		fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	}
+	if len(planResult.NarrowedToShards) > 0 {
+		shards := make([]string, len(planResult.NarrowedToShards))
+		for i, shard := range planResult.NarrowedToShards {
+			shards[i] = ui.TerminalSafeLine(shard)
+		}
+		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(shards, ", "))
+	}
 }
 
 // applyAndWatch extracts a plan ID, calls the apply API, prints status, and
@@ -883,9 +1047,11 @@ func lockReleaseOutcomeUnknown(err error) bool {
 
 // reportUnansweredLockAcquire is called when the request to take the database
 // lock failed after the server may have received it, so the lock may or may
-// not have been taken. It looks the lock up, tells the operator the one case
-// that applies, and returns the acquire failure, joined with the lookup
-// failure if there was one. The command submits nothing either way.
+// not have been taken: no answer arrived, the answer could not be read, or the
+// server answered with a server error, which does not say how far it got. It
+// looks the lock up, tells the operator the one case that applies, and returns
+// the acquire failure, joined with the lookup failure if there was one. The
+// command submits nothing either way.
 //
 // before is the lock the command saw held before it sent the acquire, or nil.
 // A lock under this owner that is that same row was not taken by this
@@ -986,12 +1152,12 @@ func printWatchInstructions(applyID, database, environment string) {
 }
 
 // applyChangeCounts tallies the apply's tasks by change type for the
-// completion summary. Index builds and drops are counted in their own buckets,
-// matching the plan summary, so an apply made only of index tasks does not
-// complete with an empty summary and an index task is never reported as a
-// table alteration. Every task lands in some bucket: a change type outside the
-// named ones — including an empty one — counts as other DDL, so the summary
-// never omits work the apply ran.
+// completion summary. Index builds and drops, and type creates and alters,
+// are counted in their own buckets, matching the plan summary, so an apply
+// made only of index tasks does not complete with an empty summary and an
+// index task is never reported as a table alteration. Every task lands in
+// some bucket: a change type outside the named ones — including an empty
+// one — counts as other DDL, so the summary never omits work the apply ran.
 type applyChangeCounts struct {
 	created        int
 	altered        int
@@ -1000,12 +1166,15 @@ type applyChangeCounts struct {
 	indexesDropped int
 	other          int
 	vschemaUpdates int
+	// types counts type creates and alters through the plan summary's own
+	// counter, so a type that gains two labels, one task each, counts once.
+	types ui.PlanCounts
 }
 
 func countTableProgressChanges(tables []templates.TableProgress) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
-		counts.add(table.ChangeType)
+		counts.add(table.Namespace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
@@ -1022,7 +1191,7 @@ func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCount
 			continue
 		}
 		seen[key] = true
-		counts.add(table.ChangeType)
+		counts.add(table.Namespace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
@@ -1030,13 +1199,17 @@ func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCount
 func countProgressResponseChanges(tables []*apitypes.TableProgressResponse) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
-		counts.add(table.ChangeType)
+		counts.add(table.Keyspace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
 
-func (c *applyChangeCounts) add(changeType string) {
-	switch strings.ToUpper(changeType) {
+// add counts one task. A type create or alter is counted once per namespace,
+// operation, and type, since each label a type gains is a task of its own;
+// every other task counts as it comes.
+func (c *applyChangeCounts) add(namespace, name, changeType string) {
+	op := strings.ToUpper(changeType)
+	switch op {
 	case "CREATE", "CHANGE_TYPE_CREATE":
 		c.created++
 	case "ALTER", "CHANGE_TYPE_ALTER":
@@ -1047,6 +1220,10 @@ func (c *applyChangeCounts) add(changeType string) {
 		c.indexesCreated++
 	case "DROP_INDEX", "CHANGE_TYPE_DROP_INDEX":
 		c.indexesDropped++
+	case "CREATE_TYPE", "CHANGE_TYPE_CREATE_TYPE":
+		c.types.AddTable(namespace, "create_type", name)
+	case "ALTER_TYPE", "CHANGE_TYPE_ALTER_TYPE":
+		c.types.AddTable(namespace, "alter_type", name)
 	case "VSCHEMA", "VSCHEMA_UPDATE", "CHANGE_TYPE_VSCHEMA":
 		c.vschemaUpdates++
 	default:
@@ -1070,6 +1247,12 @@ func (c applyChangeCounts) summary() string {
 	}
 	if c.indexesDropped > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s dropped", c.indexesDropped, ui.PluralizeNoun("index", c.indexesDropped)))
+	}
+	if c.types.TypesCreated > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s created", c.types.TypesCreated, ui.PluralizeNoun("type", c.types.TypesCreated)))
+	}
+	if c.types.TypesAltered > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s altered", c.types.TypesAltered, ui.PluralizeNoun("type", c.types.TypesAltered)))
 	}
 	if c.other > 0 {
 		parts = append(parts, fmt.Sprintf("%d other DDL %s", c.other, ui.PluralizeNoun("statement", c.other)))

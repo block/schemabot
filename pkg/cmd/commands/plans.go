@@ -88,12 +88,14 @@ func (cmd *PlansCmd) Run(g *Globals) error {
 		return writeJSON(result)
 	}
 
+	// The plan ID, database and environment are the server's, so their
+	// control runes are removed before the columns are sized around them.
 	rows := make([]templates.PlanSummaryData, 0, len(result.Plans))
 	for _, p := range result.Plans {
 		rows = append(rows, templates.PlanSummaryData{
-			PlanID:       p.PlanID,
-			Database:     p.Database,
-			Environment:  p.Environment,
+			PlanID:       ui.TerminalSafeLine(p.PlanID),
+			Database:     ui.TerminalSafeLine(p.Database),
+			Environment:  ui.TerminalSafeLine(p.Environment),
 			Source:       planSource(p),
 			CreatedAt:    p.CreatedAt,
 			Changes:      planChangeSummary(p),
@@ -168,7 +170,7 @@ func showStoredPlan(endpoint, planID, environment string, outputJSON bool) error
 	}
 
 	writeStoredPlanHeader(result)
-	writePlanBody(result.Plan, false)
+	writePlanBody(result.Plan, environment, false)
 	return nil
 }
 
@@ -234,7 +236,7 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	if total > 0 {
 		var ops []string
 		for _, op := range orderedChangeOperations(p.ChangeCounts) {
-			ops = append(ops, fmt.Sprintf("%d %s", p.ChangeCounts[op], op))
+			ops = append(ops, fmt.Sprintf("%d %s", p.ChangeCounts[op], ui.TerminalSafeLine(op)))
 		}
 		parts = append(parts, strings.Join(ops, ", "))
 	}

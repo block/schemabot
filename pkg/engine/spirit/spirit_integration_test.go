@@ -374,7 +374,7 @@ func TestEngine_Plan_ExecutionVerdictBlocked(t *testing.T) {
 	require.True(t, ok, "plan carries the accounts change")
 	assert.Contains(t, accounts.DDL, "DROP PRIMARY KEY")
 	assert.Equal(t, "blocked", accounts.ExecutionMode, "the refused statement carries the blocked verdict")
-	assert.Equal(t, "dropping primary key is not supported", accounts.ModeReason)
+	assert.Equal(t, "dropping primary key is not supported"+blockedPolicyDisabledReason, accounts.ModeReason)
 
 	notes, ok := verdicts["notes"]
 	require.True(t, ok, "plan carries the notes change")
@@ -386,7 +386,7 @@ func TestEngine_Plan_ExecutionVerdictBlocked(t *testing.T) {
 	assert.Contains(t, orders.DDL, "FOREIGN KEY")
 	assert.Contains(t, orders.DDL, "fk_orders_note")
 	assert.Equal(t, "blocked", orders.ExecutionMode, "adding a foreign key carries the blocked verdict")
-	assert.Equal(t, "adding foreign key constraints is not supported", orders.ModeReason)
+	assert.Equal(t, "adding foreign key constraints is not supported"+blockedPolicyDisabledReason, orders.ModeReason)
 
 	shipments, ok := verdicts["shipments"]
 	require.True(t, ok, "plan carries the shipments change")
@@ -753,7 +753,7 @@ func TestEngine_Plan_DropByEmptiedFileInMultiNamespaceFails(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "orders" cannot be placed: namespaces [billing testdb] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "orders" cannot be placed: namespaces [billing testdb] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
 	assert.Nil(t, result)
 }
 
@@ -783,7 +783,7 @@ func TestEngine_Plan_DropByDeletedFileInSharedDatabaseRefuses(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
 	assert.Nil(t, result)
 }
 
@@ -813,7 +813,7 @@ func TestEngine_Plan_UnplaceableDropNamesTheTargetDatabase(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
 	assert.Nil(t, result)
 }
 
@@ -1200,7 +1200,7 @@ func TestEngine_FetchCurrentSchema(t *testing.T) {
 	require.NoError(t, err, "create internal table")
 
 	eng := New(Config{})
-	current, err := eng.fetchCurrentSchema(t.Context(), dsn, "testdb", engine.IgnoredTables{}, engine.DroppedTables{})
+	current, err := fetchCurrentSchemaFromDSN(t, eng, dsn, "testdb")
 	require.NoError(t, err, "fetchCurrentSchema()")
 
 	assert.Len(t, current.tables, 2)
@@ -1460,7 +1460,7 @@ func TestEngine_FetchCurrentSchema_EmptyDatabase(t *testing.T) {
 	cleanupTables(t, db) // Start with clean database
 
 	eng := New(Config{})
-	current, err := eng.fetchCurrentSchema(t.Context(), dsn, "testdb", engine.IgnoredTables{}, engine.DroppedTables{})
+	current, err := fetchCurrentSchemaFromDSN(t, eng, dsn, "testdb")
 	require.NoError(t, err, "fetchCurrentSchema()")
 
 	assert.Empty(t, current.tables, "expected 0 tables for empty database")
@@ -2209,7 +2209,7 @@ func TestEngine_FetchCurrentSchema_ConnectionError(t *testing.T) {
 	eng := New(Config{})
 
 	// Use invalid DSN
-	_, err := eng.fetchCurrentSchema(t.Context(), "invalid:invalid@tcp(localhost:9999)/nonexistent", "testdb", engine.IgnoredTables{}, engine.DroppedTables{})
+	_, err := fetchCurrentSchemaFromDSN(t, eng, "invalid:invalid@tcp(localhost:9999)/nonexistent", "testdb")
 	assert.Error(t, err, "expected error for invalid DSN")
 }
 

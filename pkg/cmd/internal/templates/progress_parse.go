@@ -46,8 +46,8 @@ type ProgressData struct {
 	// StoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	StoppedByFreeze *apitypes.FreezeStopRef
-	// LeftConstraints names the constraints a cancelled schema change added
-	// and could not remove, empty when it left none.
+	// LeftConstraints names the constraints a cancelled or failed schema change
+	// added and could not remove, empty when it left none.
 	LeftConstraints []apitypes.LeftConstraint
 }
 
@@ -94,8 +94,12 @@ type TableProgress struct {
 	// step that runs several statements as one transaction. It shares that
 	// row's state and shows no progress of its own.
 	ContinuesStep bool
-	TableName     string
-	Deployment    string
+	// StatementOmitted marks a table waiting for the cutover while another
+	// table is still in flight, which leaves its statement out
+	// (presentation.OmittedStatements).
+	StatementOmitted bool
+	TableName        string
+	Deployment       string
 	// Target is the address within Deployment this table's copy ran against. One
 	// deployment can address several targets, each copying the same table
 	// separately, so a section scoped to a deployment alone would merge them.
@@ -183,6 +187,9 @@ type ShardProgress struct {
 	RowsTotal       int64
 	ETASeconds      int64
 	PercentComplete int
+	// Started is true when the target reported that it started the change,
+	// for a target rolled up across a rollout's targets.
+	Started         bool
 	CutoverAttempts int
 	// ChecksumRowsChecked and ChecksumRowsTotal are how far a checksumming
 	// target's verify has got, once its engine reports a total.
@@ -299,7 +306,21 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 		data.ErrorMessage = firstOperationError(data.Operations)
 	}
 
-	for _, tbl := range result.Tables {
+	shardedRows := make([]presentation.ShardedTableRow, len(result.Tables))
+	for i, tbl := range result.Tables {
+		shardedRows[i] = presentation.ProgressTableRow(tbl, state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)))
+	}
+	shownStatuses := presentation.ShardedTableStatuses(shardedRows)
+	// Each rollout member's section is read on its own, as the PR comment
+	// renders each member from its own tasks; a single layout is one section.
+	sections := RendersOperationSections(data.Operations, data.Sharded)
+	statementsOmitted := presentation.OmittedStatements(shownStatuses, func(i int) string {
+		if !sections {
+			return ""
+		}
+		return result.Tables[i].Deployment + "\x00" + result.Tables[i].Target
+	})
+	for i, tbl := range result.Tables {
 		tp := TableProgress{
 			TableName:  ui.TerminalSafeLine(tbl.TableName),
 			Deployment: ui.TerminalSafeLine(tbl.Deployment),
@@ -310,7 +331,8 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			// Raw: formatProgressDDLForDialect drops control runes after the
 			// formatter, which decodes escapes in literals.
 			DDL:                 tbl.DDL,
-			Status:              state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)),
+			Status:              shownStatuses[i],
+			StatementOmitted:    statementsOmitted[i],
 			RowsCopied:          tbl.RowsCopied,
 			RowsTotal:           tbl.RowsTotal,
 			RowsTotalPlanned:    tbl.RowsTotalPlanned,

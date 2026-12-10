@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	mysql "github.com/block/mysql"
 	ps "github.com/planetscale/planetscale-go/planetscale"
 
@@ -40,7 +42,7 @@ import (
 // case because the rejection is deterministic and the statement is common;
 // predicting the rest would mean reimplementing the engine's own DDL acceptance
 // rules, and getting that wrong would refuse changes that work.
-const foreignKeyRefusalReason = "foreign key constraints are not supported"
+const foreignKeyRefusalReason = "foreign key constraints are not supported. Remove the foreign key, then plan again."
 
 // branchValidationAttempts and branchValidationPollInterval bound how long
 // post-apply branch validation retries a VSchema difference or a transient
@@ -976,10 +978,10 @@ func (e *Engine) verifyAdoptedDeployRequestHoldsCutover(ctx context.Context, cli
 		if ctx.Err() != nil {
 			return fmt.Errorf("adopted deploy request #%d was not deployed because reading its auto-cutover setting was interrupted: %w", number, err)
 		}
-		return engine.NewPermanentError("adopted deploy request #%d was not deployed because SchemaBot did not create it and could not confirm it holds auto-cutover off; close it in PlanetScale, then plan and apply again: %w", number, err)
+		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off. Close it in PlanetScale, then plan and apply again: %w", number, err)
 	}
 	if autoCutover {
-		return engine.NewPermanentError("adopted deploy request #%d was not deployed: SchemaBot did not create it, and it holds auto-cutover on, so it would swap the schema on its own once the deploy finishes. Auto-cutover cannot be changed after a deploy request is created, so close it in PlanetScale, then plan and apply again to get a deploy request that holds the cutover", number)
+		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it, and its auto-cutover is on, so it would swap the schema as soon as the deploy finishes. Auto-cutover can't be changed after a deploy request is created. Close it in PlanetScale, then plan and apply again.", number)
 	}
 	e.logger.Info("the adopted deploy request holds auto-cutover off",
 		"database", database, "deploy_request", number)
@@ -1034,34 +1036,39 @@ func (e *Engine) readCutoverSetting(ctx context.Context, client psclient.PSClien
 //     instant DDL takes it: there is no pending_cutover to park at, so the
 //     schema swaps the moment the deploy runs and the operator is told
 //     afterwards. The row-copy path parks at the gate.
-//   - An unsafe change — one that destroys existing data, in Spirit's unsafe
-//     vocabulary (DROP TABLE, DROP COLUMN, DROP PARTITION, ...) — must keep a
-//     revert window: the row-copy path retains the old data and can revert
-//     after cutover, while instant DDL destroys the data the moment the
-//     deploy runs with no way back.
+//   - A change that must keep a revert window (changesNeedRevertWindow): the
+//     row-copy path retains the old data and can revert after cutover, while
+//     instant DDL destroys the data the moment the deploy runs with no way
+//     back.
 //
-// Both cases trade the speed of an eligible change for the safety net that
-// the change requires.
-func useInstantDDL(dr *ps.DeployRequest, deferCutover, unsafe bool) bool {
+// A column drop is not in the second case. It runs as instant DDL whenever
+// the deploy request is eligible, the way an eligible column drop runs on
+// every other engine, and so has no revert window. An operator who wants the
+// window for a drop defers the cutover, which takes the row-copy path.
+func useInstantDDL(dr *ps.DeployRequest, deferCutover, needsRevertWindow bool) bool {
 	if dr.Deployment == nil || !dr.Deployment.InstantDDLEligible {
 		return false
 	}
-	return !deferCutover && !unsafe
+	return !deferCutover && !needsRevertWindow
 }
 
-// changesContainUnsafe reports whether any DDL statement in the requested
-// changes is unsafe (destroys existing data, per ddl.UnsafeStatement), and
-// names the operation. The verdict is unconditional — it does not honor
-// allow-unsafe: the plan gate proves the operator intended the change, while
-// the revert window is what recovers an intended change that turns out to be
-// wrong, so passing the first must never remove the second. Classification
-// failures fail closed: a statement that cannot be classified is treated as
-// unsafe, so the deploy takes the row-copy path and keeps its revert window —
-// the cost is time, never data.
-func (e *Engine) changesContainUnsafe(changes []engine.SchemaChange, database string) (bool, string) {
+// changesNeedRevertWindow reports whether any DDL statement in the requested
+// changes must keep a revert window, and names the operation. A statement
+// needs one when it destroys existing data in any way other than dropping a
+// column (ddl.UnsafeStatementBesidesColumnDrops): DROP TABLE, DROP PARTITION,
+// DROP PRIMARY KEY and the rest of Spirit's unsafe set. A column drop alone
+// does not.
+//
+// The verdict is unconditional — it does not honor allow-unsafe: the plan gate
+// proves the operator intended the change, while the revert window is what
+// recovers an intended change that turns out to be wrong, so passing the first
+// must never remove the second. Classification failures fail closed: a
+// statement that cannot be classified needs a revert window, so the deploy
+// takes the row-copy path — the cost is time, never data.
+func (e *Engine) changesNeedRevertWindow(changes []engine.SchemaChange, database string) (bool, string) {
 	for _, sc := range changes {
 		for _, tc := range sc.TableChanges {
-			unsafe, reason, err := ddl.UnsafeStatement(tc.DDL)
+			needsWindow, reason, err := ddl.UnsafeStatementBesidesColumnDrops(tc.DDL)
 			if err != nil {
 				e.logger.Warn("could not classify statement for the instant DDL decision, taking the row-copy path to keep a revert window",
 					"database", database,
@@ -1071,7 +1078,7 @@ func (e *Engine) changesContainUnsafe(changes []engine.SchemaChange, database st
 				)
 				return true, "a statement could not be classified"
 			}
-			if unsafe {
+			if needsWindow {
 				return true, reason
 			}
 		}
@@ -1339,7 +1346,7 @@ func (e *Engine) waitForDeployRequestPending(ctx context.Context, client psclien
 		case <-ticker.C:
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("deploy request #%d was still pending after %s; PlanetScale did not finish computing its schema diff", number, deployRequestPendingWait)
+			return nil, fmt.Errorf("deploy request #%d was still pending after %s, because PlanetScale had not finished computing its schema diff", number, ui.FormatHumanDuration(deployRequestPendingWait))
 		}
 		heartbeat.beat()
 		next, err := e.getDeployRequest(ctx, client, org, database, number)

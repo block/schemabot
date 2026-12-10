@@ -178,7 +178,10 @@ type nativeApply struct {
 	database string
 	// droppedTable is the definition the plan recorded for a table the
 	// statement drops whole, which pg-sprite checks under the table's lock.
-	droppedTable               string
+	droppedTable string
+	// quarantineDrop moves the table droppedTable names into a quarantine
+	// schema of its own, where it stays recoverable, instead of dropping it.
+	quarantineDrop             bool
 	concurrentIndexMaxDuration time.Duration
 	// validateMaxDuration bounds the scan of a statement that validates a
 	// constraint; it is set only for such a statement.
@@ -353,6 +356,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 	}
 	conn := targetConn{dsn: req.Credentials.DSN, caCertPath: caPath}
 	change.applyIdentifier = req.ApplyIdentifier
+	change.quarantineDrop = change.droppedTable != "" && e.pendingDrops
 	e.wg.Go(func() {
 		defer close(done)
 		defer cancelApply()
@@ -384,12 +388,12 @@ func validateOptimisticApply(req *engine.ApplyRequest) (nativeApply, error) {
 	extensions, err := plannedExtensionSchemas(tc)
 	if err != nil {
 		slog.Warn("PostgreSQL apply admission could not read the plan's extension schemas", "database", req.Database, "table", tc.Table, "error", err)
-		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: the plan's record of its extension schemas is unreadable; re-plan", tc.Table)
+		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: the plan's record of its extension schemas is unreadable. Re-plan", tc.Table)
 	}
 	foreignKeySchemas, err := plannedForeignKeySchemas(tc)
 	if err != nil {
 		slog.Warn("PostgreSQL apply admission could not read the plan's foreign key schemas", "database", req.Database, "table", tc.Table, "error", err)
-		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the schemas its foreign keys reach is unreadable; re-plan", tc.Table)
+		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the schemas its foreign keys reach is unreadable. Re-plan", tc.Table)
 	}
 	change, err := validateOptimisticShape(req, tc)
 	if err != nil {
@@ -528,11 +532,11 @@ func reviewedValidationForApply(database string, tc engine.TableChange, statemen
 	reviewed, err := reviewedValidationFromMetadata(tc.Metadata)
 	if err != nil {
 		slog.Warn("PostgreSQL apply admission rejected the reviewed validation record", "database", database, "table", tc.Table, "error", err)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the constraint this statement validates is unreadable; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the constraint this statement validates is unreadable. Re-plan and apply again", tc.Table)
 	}
 	if reviewed == nil {
 		slog.Warn("PostgreSQL apply admission refused a validation the plan did not record", "database", database, "table", tc.Table)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan has no record of the constraint this statement validates; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan has no record of the constraint this statement validates. Re-plan and apply again", tc.Table)
 	}
 	return reviewed, nil
 }
@@ -554,11 +558,11 @@ func reviewedDropForApply(database string, tc engine.TableChange, statement stri
 	dropped, err := reviewedDropFromMetadata(tc.Metadata)
 	if err != nil {
 		slog.Warn("PostgreSQL apply admission rejected the reviewed drop record", "database", database, "table", tc.Table, "error", err)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the object this statement drops is unreadable; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the object this statement drops is unreadable. Re-plan and apply again", tc.Table)
 	}
 	if dropped == nil {
 		slog.Warn("PostgreSQL apply admission refused a drop the plan did not record", "database", database, "table", tc.Table)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan does not record the object this statement drops, so the apply cannot check it is still the object that was reviewed; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan does not record the object this statement drops, so the apply cannot check it is still the object that was reviewed. Re-plan and apply again", tc.Table)
 	}
 	return dropped, nil
 }
@@ -611,7 +615,7 @@ func plannedSchemaMatchesTarget(statements []string, namespace string) error {
 			return fmt.Errorf("parse planned statement %d: %w", i+1, err)
 		}
 		if planned := statement.Schema(); planned != "" && planned != namespace {
-			return fmt.Errorf("planned statement %d names schema %q but the apply targets schema %q; the target's schema route changed after planning, so plan again", i+1, planned, namespace)
+			return fmt.Errorf("planned statement %d names schema %q but the apply targets schema %q. The target's schema route changed after planning, so plan again", i+1, planned, namespace)
 		}
 	}
 	return nil
@@ -741,7 +745,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "error", err)
 		cause, remedy := invalidIndexAdvice(invalidErr, nil, "")
-		detail := detailWithFinder(cause, duplicateRowsFinder(invalidErr, change.failedStep(err)), "", clauseSeparator+remedy, presentation.MaxErrorLen)
+		detail := detailWithFinder(cause, duplicateRowsFinder(invalidErr, change.failedStep(err)), "", nextSentence(remedy), presentation.MaxErrorLen)
 		result := progressResult(engine.StateFailed, "failed", started, change, detail)
 		result.Retryable = invalidIndexRetryable(invalidErr)
 		publish(result)
@@ -792,7 +796,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 
 // stepCancelledDetail is the outcome of a step cancelled while it waited for
 // its lock: its statement did not commit, so the table is as it was.
-const stepCancelledDetail = "Cancelled before the statement committed; this step left the table unchanged"
+const stepCancelledDetail = "Cancelled before the statement committed. This step left the table unchanged"
 
 // applyFailure is the drive-facing disposition of an operational apply
 // failure: the operator detail and whether a retry can succeed. classifyRefusal
@@ -821,6 +825,7 @@ type applyFailure struct {
 // detail as published.
 func classifyApplyFailure(err error, step failedStep) applyFailure {
 	table := step.table
+	relation := step.relation()
 	lead := recoveryLead(err)
 	led := func(detail string) string { return withLead(lead, detail) }
 	if detail, committed := committedCreatePrefixDetail(err, table); committed {
@@ -832,18 +837,18 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 		// that finished at least one (a run that finished none is refused
 		// above) spends its retry on the partitions left rather than
 		// starting over.
-		return applyFailure{detail: led(partitionedBoundErr.Error() + "; the retry resumes from the partitions already built"), retryable: true}
+		return applyFailure{detail: led(partitionedBoundErr.Error() + ". The retry resumes from the partitions already built"), retryable: true}
 	}
 	var budgetErr *executor.BudgetError
 	if errors.As(err, &budgetErr) {
 		return applyFailure{
-			detail:     led(budgetErr.Error() + "; retry once lock contention subsides"),
+			detail:     led(budgetErr.Error() + ". Retry once lock contention subsides"),
 			retryable:  true,
 			lockBudget: true,
 		}
 	}
 	if standbyErr, ok := errors.AsType[*executor.SynchronousStandbyMissingError](err); ok {
-		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, table)), retryable: true, standbyMissing: true}
+		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, relation)), retryable: true, standbyMissing: true}
 	}
 	// A session that held its lock for the whole wait ends the step before
 	// it requests its own lock. It reports the lock budget's code, and like
@@ -859,20 +864,20 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 	// dropped, so the re-apply after the data fix plans it again; one the
 	// table already had stays, and the re-apply resumes at its validation.
 	if rows, ok := findViolatingRows(err, step); ok {
-		return applyFailure{detail: rowFaultDetail(rows, table, lead)}
+		return applyFailure{detail: rowFaultDetail(rows, step, lead)}
 	}
 	// A table at the column limit stays there until someone rebuilds it, so
 	// every retry of a column add meets the same limit.
-	if detail, ok := tooManyColumnsDetail(err, table); ok {
+	if detail, ok := tooManyColumnsDetail(err, relation); ok {
 		return applyFailure{detail: led(detail)}
 	}
 	// An object that depends on what the statement drops keeps depending on
 	// it until someone changes that object, so a retry meets the same
 	// refusal.
-	if detail, ok := dependentObjectsDetail(err, table); ok {
+	if detail, ok := dependentObjectsDetail(err, relation); ok {
 		return applyFailure{detail: led(detail)}
 	}
-	if detail, ok := missingGrantDetail(err, table); ok {
+	if detail, ok := missingGrantDetail(err, relation); ok {
 		return applyFailure{detail: led(detail), retryable: true}
 	}
 	// The target's extension schemas stay changed until someone changes the
@@ -883,7 +888,7 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 	// A trigger or function in the database that raises on the statement,
 	// such as an event trigger a DBA installed to guard DDL, raises again on
 	// every retry until someone changes it.
-	if detail, ok := raisedByDatabaseCodeDetail(err, table); ok {
+	if detail, ok := raisedByDatabaseCodeDetail(err, relation); ok {
 		return applyFailure{detail: led(detail)}
 	}
 	return applyFailure{detail: led(unclassifiedFailureDetail(err)), retryable: true}
@@ -902,14 +907,14 @@ const (
 // the database refused. The server's message is the one its author wrote for
 // whoever meets the refusal, but it is untrusted text, so the detail names
 // the SQLSTATE and points at the server log, where the message is.
-func raisedByDatabaseCodeDetail(err error, table string) (string, bool) {
+func raisedByDatabaseCodeDetail(err error, relation string) (string, bool) {
 	code, ok := raisedByDatabaseCode(err)
 	if !ok {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"a trigger or function in the database refused the statement on %s (SQLSTATE %s); its message is in the server log; change or disable it, then apply again",
-		quoteName(table), code)), true
+		"a trigger or function in the database refused the statement on %s (SQLSTATE %s). Its message is in the server log. Change or disable it, then apply again",
+		relation, code)), true
 }
 
 // raisedByDatabaseCode returns the SQLSTATE of a failure that a trigger or
@@ -961,9 +966,9 @@ func invalidIndexRetryable(invalidErr *executor.InvalidIndexError) bool {
 func unclassifiedFailureDetail(err error) string {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code != "" {
-		return sanitizeReasonText(fmt.Sprintf("PostgreSQL schema change failed (SQLSTATE %s); see server logs", pgErr.Code))
+		return sanitizeReasonText(fmt.Sprintf("PostgreSQL schema change failed (SQLSTATE %s). See the server logs", pgErr.Code))
 	}
-	return "PostgreSQL schema change failed; see server logs"
+	return "PostgreSQL schema change failed. See the server logs"
 }
 
 // lingeringHolderDetail says the step did not run, what to do if its retries
@@ -987,7 +992,7 @@ func lingeringHolderDetail(e *executor.LingeringHolderError) string {
 	detail := fmt.Sprintf("%s %s. %s still held one when the step's wait ended",
 		lingeringHolderRemedyLead, e.Table, session)
 	if e.State == pgStateIdleInTransaction {
-		detail += "; an idle transaction keeps its lock until its client commits or rolls back"
+		detail += ". An idle transaction keeps its lock until its client commits or rolls back"
 	}
 	return sanitizeReasonText(detail)
 }
@@ -1008,15 +1013,15 @@ const pgStateIdleInTransaction = "idle in transaction"
 // waits for the standbys to return. The detail uses fixed text and the
 // counts only: synchronous_standby_names names the target's standbys, so it
 // stays in the server log.
-func synchronousStandbyDetail(standbyErr *executor.SynchronousStandbyMissingError, table string) string {
+func synchronousStandbyDetail(standbyErr *executor.SynchronousStandbyMissingError, relation string) string {
 	if standbyErr.Hidden > 0 {
 		return sanitizeReasonText(fmt.Sprintf(
-			"the step on %s was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous; grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again",
-			quoteName(table)))
+			"the step on %s was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous. Grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again",
+			relation))
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"the step on %s was not run: every commit on this server waits for %d synchronous %s and %d %s connected, so its commit would hold its lock and block the table's reads; SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return",
-		quoteName(table), standbyErr.Required, pluralStandby(standbyErr.Required), standbyErr.Connected, isOrAre(standbyErr.Connected)))
+		"the step on %s was not run: every commit on this server waits for %d synchronous %s and %d %s connected, so its commit would hold its lock and block the table's reads. SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return",
+		relation, standbyErr.Required, pluralStandby(standbyErr.Required), standbyErr.Connected, isOrAre(standbyErr.Connected)))
 }
 
 func pluralStandby(n int) string {
@@ -1039,13 +1044,13 @@ func isOrAre(n int) string {
 // references, which only the server checks. The detail leaves out the
 // server's message, which names objects the plan did not, and the server log
 // keeps it.
-func missingGrantDetail(err error, table string) (string, bool) {
+func missingGrantDetail(err error, relation string) (string, bool) {
 	if !isInsufficientPrivilege(err) {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"the engine role lacks a privilege the statement on %s needs, such as REFERENCES on the table a foreign key references; the server log names it; grant it, then retry",
-		quoteName(table))), true
+		"the engine role lacks a privilege the statement on %s needs, such as REFERENCES on the table a foreign key references. The server log names it. Grant it, then retry",
+		relation)), true
 }
 
 // catalogErrorLogAttrs returns the server's DETAIL and HINT for a refusal
@@ -1094,7 +1099,7 @@ const maxDependentObjectsDetailLen = 300
 // no row values, so the detail carries it: the owner of a hosted deployment
 // cannot read the server log, and the dependents are what they have to
 // change.
-func dependentObjectsDetail(err error, table string) (string, bool) {
+func dependentObjectsDetail(err error, relation string) (string, bool) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateDependentObjectsStillExist {
 		return "", false
@@ -1104,15 +1109,15 @@ func dependentObjectsDetail(err error, table string) (string, bool) {
 	dependents := singleLine(strings.Join(strings.FieldsFunc(pgErr.Detail, func(r rune) bool { return r == '\n' }), ", "))
 	if dependents == "" {
 		return sanitizeReasonText(fmt.Sprintf(
-			"other objects depend on what the statement on %s drops, such as a publication that names the column; the server log names them; remove the dependency, then apply again",
-			quoteName(table))), true
+			"other objects depend on what the statement on %s drops, such as a publication that names the column. The server log names them. Remove the dependency, then apply again",
+			relation)), true
 	}
 	if runes := []rune(dependents); len(runes) > maxDependentObjectsDetailLen {
 		dependents = string(runes[:maxDependentObjectsDetailLen-1]) + "…"
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"other objects depend on what the statement on %s drops: %s; remove the dependency, then apply again",
-		quoteName(table), dependents)), true
+		"other objects depend on what the statement on %s drops: %s. Remove the dependency, then apply again",
+		relation, dependents)), true
 }
 
 // sqlstateForeignKeyViolation is the SQLSTATE the server raises when a row
@@ -1139,17 +1144,18 @@ const sqlstateUniqueViolation = "23505"
 // and the reviewed statement, never the server's message or DETAIL, because
 // those quote the offending rows' values. lead, when not empty, opens the
 // cause, so the finder is kept only when it fits beside it.
-func rowFaultDetail(rows violatingRows, table, lead string) string {
+func rowFaultDetail(rows violatingRows, step failedStep, lead string) string {
+	relation := step.relation()
 	var cause, fix string
 	switch rows.fault {
 	case rowFaultDuplicateKey:
-		cause = fmt.Sprintf("existing rows in %s hold duplicate values that unique key %s does not allow", quoteName(table), quoteName(rows.constraint))
+		cause = fmt.Sprintf("existing rows in %s hold duplicate values that unique key %s does not allow", relation, quoteName(rows.constraint))
 		fix = "remove or merge the duplicates, then apply again"
 	case rowFaultMissingParent:
 		if rows.parent != "" {
-			cause = fmt.Sprintf("existing rows in %s reference rows missing from %s, so they break foreign key %s", quoteName(table), rows.parent, quoteName(rows.constraint))
+			cause = fmt.Sprintf("existing rows in %s reference rows missing from %s, so they break foreign key %s", relation, rows.parent, quoteName(rows.constraint))
 		} else {
-			cause = fmt.Sprintf("existing rows in %s break foreign key %s: they reference rows that do not exist", quoteName(table), quoteName(rows.constraint))
+			cause = fmt.Sprintf("existing rows in %s break foreign key %s: they reference rows that do not exist", relation, quoteName(rows.constraint))
 		}
 		fix = "add the missing rows or change the references, then apply again"
 	case rowFaultMatchFullKey:
@@ -1159,16 +1165,16 @@ func rowFaultDetail(rows violatingRows, table, lead string) string {
 		if rows.parent != "" {
 			addParents = "add the missing rows to " + rows.parent
 		}
-		cause = fmt.Sprintf("existing rows in %s break MATCH FULL foreign key %s", quoteName(table), quoteName(rows.constraint))
+		cause = fmt.Sprintf("existing rows in %s break MATCH FULL foreign key %s", relation, quoteName(rows.constraint))
 		fix = addParents + ", or set every key column or none, then apply again"
 	case rowFaultFailedCheck:
-		cause = fmt.Sprintf("existing rows in %s break check constraint %s", quoteName(table), quoteName(rows.constraint))
+		cause = fmt.Sprintf("existing rows in %s break check constraint %s", relation, quoteName(rows.constraint))
 		fix = "fix those rows, then apply again"
 	case rowFaultNullColumn:
-		cause = fmt.Sprintf("existing rows in %s hold NULL in column %s, which NOT NULL does not allow", quoteName(table), quoteName(rows.column))
+		cause = fmt.Sprintf("existing rows in %s hold `NULL` in column %s, which `NOT NULL` does not allow", relation, quoteName(rows.column))
 		fix = "give each of them a value, then apply again"
 	}
-	return detailWithFinder(lead+cause, rows.query, "", "; "+fix, presentation.MaxErrorLen)
+	return detailWithFinder(lead+cause, rows.query, "", nextSentence(fix), presentation.MaxErrorLen)
 }
 
 // sqlstateTooManyColumns is the SQLSTATE of a statement that would give a
@@ -1184,15 +1190,15 @@ const sqlstateTooManyColumns = "54011"
 // added to a partitioned or inherited table is added to every partition and
 // child as well, and each one counts its own dropped columns, so the table at
 // the limit can be a child rather than the one the statement names.
-func tooManyColumnsDetail(err error, table string) (string, bool) {
+func tooManyColumnsDetail(err error, relation string) (string, bool) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateTooManyColumns {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"%s, or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE %s); "+
-			"copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again",
-		quoteName(table), sqlstateTooManyColumns)), true
+		"%s, or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE %s). "+
+			"Copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again",
+		relation, sqlstateTooManyColumns)), true
 }
 
 // invalidIndexAdvice renders the operator-facing cause and next step for an
@@ -1276,7 +1282,7 @@ func (w invalidIndexWording) namesRoom(stepClause string) int {
 // entry the retry itself removes and rebuilds.
 const (
 	invalidIndexRetryRemovesLead   = "the retry removes it"
-	invalidIndexRetryRemovesRemedy = " and rebuilds the index; drop it yourself only if the retries are exhausted"
+	invalidIndexRetryRemovesRemedy = " and rebuilds the index. Drop it yourself only if the retries are exhausted"
 )
 
 func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError) invalidIndexWording {
@@ -1290,7 +1296,7 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *own
 				causeBefore: "this build left its own invalid index ",
 				causeAfter:  fmt.Sprintf(" on the target after a trigger or function in the database refused it (SQLSTATE %s)", code),
 				lead:        "change the database code that refused it",
-				remedyRest:  ", or disable it, then apply again; its message is in the server log, and the next apply removes the leftover and rebuilds the index",
+				remedyRest:  ", or disable it, then apply again. Its message is in the server log, and the next apply removes the leftover and rebuilds the index",
 			}
 		}
 		// A leftover the bound's statement timeout produced says so, and the
@@ -1307,7 +1313,7 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *own
 				causeBefore: "this build left its own invalid index ",
 				causeAfter:  fmt.Sprintf(" on the target after running past %s (%s)", concurrentIndexBoundOption, budget),
 				lead:        invalidIndexRetryRemovesLead,
-				remedyRest: fmt.Sprintf(" and rebuilds the index under the same bound, so raise %s first; drop it yourself only if the retries are exhausted",
+				remedyRest: fmt.Sprintf(" and rebuilds the index under the same bound, so raise %s first. Drop it yourself only if the retries are exhausted",
 					concurrentIndexBoundOption),
 			}
 		}
@@ -1336,7 +1342,7 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *own
 			causeBefore: "an invalid index ",
 			causeAfter:  " occupies the name on the target table with a builder the engine role cannot observe",
 			lead:        "the retry proves it abandoned under the table's lock",
-			remedyRest:  ", removes it, and rebuilds the index; a build still holding the table stops that retry at its lock budget instead",
+			remedyRest:  ", removes it, and rebuilds the index. A build still holding the table stops that retry at its lock budget instead",
 		}
 	case executor.CodeInvalidIndexOtherTable:
 		return invalidIndexWording{
@@ -1344,7 +1350,7 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *own
 			causeAfter:  " already occupies the name on a different table",
 			namesTable:  invalidErr.Table != "",
 			lead:        "rename the index in the schema file",
-			remedyRest:  " and re-plan, or clear the entry through that table's own change; this change cannot claim it",
+			remedyRest:  " and re-plan, or clear the entry through that table's own change. This change cannot claim it",
 		}
 	case executor.CodeInvalidIndexNotDroppable:
 		// The kinds of index the server will not drop concurrently are
@@ -1414,7 +1420,7 @@ func ownLeftoverWording(invalidErr *executor.InvalidIndexError, cleanup *ownLeft
 		namesTable:  cleanup != nil && cleanup.onPartition,
 	}
 	thenFix := ", then " + fix.lead + " and re-run"
-	const rerunRemoves = ", then re-run; the rerun removes the invalid index once it proves no build holds it"
+	const rerunRemoves = ", then re-run. The rerun removes the invalid index once it proves no build holds it"
 	const operatorDrops = "an operator must drop it"
 	switch {
 	case cleanup != nil && cleanup.unwind != nil && len(cleanup.unwind.Remaining) == 0:
@@ -1452,7 +1458,7 @@ func ownLeftoverWording(invalidErr *executor.InvalidIndexError, cleanup *ownLeft
 		// under the name. That index is not this build's to drop, so the
 		// operator is told to leave it.
 		w.causeAfter += ", and another build now holds the name"
-		w.remedyRest = fmt.Sprintf(", then re-run once that build ends; leave its index, %s.%s, alone", quoteName(cleanup.existing.Schema), quoteName(cleanup.existing.Index))
+		w.remedyRest = fmt.Sprintf(", then re-run once that build ends. Leave its index, %s.%s, alone", quoteName(cleanup.existing.Schema), quoteName(cleanup.existing.Index))
 	case cleanup != nil && cleanup.existing != nil:
 		// The drop failed after it found the leftover, possibly after it
 		// quarantined it under a new name, which the rerun's build does not
@@ -1491,7 +1497,7 @@ func resourceExhaustedIndexWording(invalidErr *executor.InvalidIndexError) inval
 		causeBefore: "index ",
 		causeAfter:  " was not built: " + cause,
 		lead:        lead,
-		remedyRest:  ", then re-run; the rerun removes the invalid index once it proves no build holds it",
+		remedyRest:  ", then re-run. The rerun removes the invalid index once it proves no build holds it",
 	}
 	if errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
 		w.causeAfter += ", and its invalid leftover " + leftoverStillChecks(invalidErr.Build)
@@ -1690,7 +1696,7 @@ func invalidIndexNames(invalidErr *executor.InvalidIndexError, withTable bool, a
 // publish path, where no sequence-step clause intervenes.
 func invalidIndexDetail(invalidErr *executor.InvalidIndexError) string {
 	cause, remedy := invalidIndexAdvice(invalidErr, nil, "")
-	return sanitizeReasonText(cause + clauseSeparator + remedy)
+	return sanitizeReasonText(cause + nextSentence(remedy))
 }
 
 // refusal is a typed apply outcome that retrying cannot fix: the schema
@@ -1762,7 +1768,7 @@ func (r *refusal) compose(err error) {
 func (r *refusal) clauses(err error) (cause, remedy string) {
 	cause = r.cause
 	if clause := sequenceStepClause(err); clause != "" {
-		cause += clauseSeparator + clause
+		cause += nextSentence(clause)
 	}
 	remedy = r.remedy
 	var stepErr *executor.SequenceStepError
@@ -1770,7 +1776,7 @@ func (r *refusal) clauses(err error) (cause, remedy string) {
 		remedy = replanRemedy
 	}
 	if remedy != "" {
-		remedy = clauseSeparator + remedy
+		remedy = nextSentence(remedy)
 	}
 	return cause, remedy
 }
@@ -1778,8 +1784,15 @@ func (r *refusal) clauses(err error) (cause, remedy string) {
 const (
 	replanRemedy             = "re-plan against the current schema"
 	invariantViolationRemedy = "inspect the target and server logs before re-running"
-	clauseSeparator          = "; "
+	clauseSeparator          = ". "
 )
+
+// nextSentence starts clause as a new sentence after the one before it, so a
+// detail composed from a cause, a step clause, and a remedy reads as short
+// sentences rather than one clause chain.
+func nextSentence(clause string) string {
+	return clauseSeparator + ui.CapitalizeFirst(clause)
+}
 
 // sequenceStepClause names the failed step of a multi-statement create set
 // and, past the first step, that the CREATE TABLE committed; a statement that
@@ -1810,8 +1823,8 @@ func committedCreatePrefixDetail(err error, table string) (string, bool) {
 	if !errors.As(err, &stepErr) || stepErr.Step <= 1 {
 		return "", false
 	}
-	detail := fmt.Sprintf("step %d of %d failed after the CREATE TABLE for %s committed; %s",
-		stepErr.Step, stepErr.Total, quotedTable(table), replanRemedy)
+	detail := fmt.Sprintf("step %d of %d failed after the CREATE TABLE for %s committed. %s",
+		stepErr.Step, stepErr.Total, quotedTable(table), ui.CapitalizeFirst(replanRemedy))
 	return sanitizeReasonText(detail), true
 }
 
@@ -1822,7 +1835,7 @@ func committedCreatePrefixDetail(err error, table string) (string, bool) {
 func privilegeRemedy(err *preflight.PrivilegeError) string {
 	remedy := "provision with: " + err.Grant
 	if err.Hint != "" {
-		remedy += "; " + err.Hint
+		remedy += nextSentence(err.Hint)
 	}
 	return remedy
 }
@@ -2134,7 +2147,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 			remedy: "rename the index in the schema file and re-plan, or drop or rename the relation that holds the name"}, true
 	case executor.CodeForeignTablePartition:
 		return &refusal{reason: "foreign-table-partition",
-			cause:  fmt.Sprintf("a partition of %s is a foreign table, which cannot have an index; nothing was created", quotedTable(table)),
+			cause:  fmt.Sprintf("a partition of %s is a foreign table, which cannot have an index. Nothing was created", quotedTable(table)),
 			remedy: "detach the foreign table partition, or leave the index out of the schema file, then " + replanRemedy}, true
 	case executor.CodeUniqueIndexPartitionKey:
 		return &refusal{reason: "unique-index-partition-key",
@@ -2158,14 +2171,14 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// that has a DEFAULT partition; nothing ran, and a retry meets the
 		// same DEFAULT partition.
 		return &refusal{reason: "detach-default-partition",
-			cause:  fmt.Sprintf("%s has a DEFAULT partition, so PostgreSQL will not detach a partition from it concurrently; nothing ran", quotedTable(table)),
+			cause:  fmt.Sprintf("%s has a DEFAULT partition, so PostgreSQL will not detach a partition from it concurrently. Nothing ran", quotedTable(table)),
 			remedy: "detach the partition outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionUnsupportedShape:
 		// The online attach runs one ALTER TABLE ... ATTACH PARTITION ...
 		// FOR VALUES and nothing else; nothing ran, and a retry meets the
 		// same statement.
 		return &refusal{reason: "attach-partition-unsupported-shape",
-			cause:  fmt.Sprintf("the attach to %s is not one ATTACH PARTITION ... FOR VALUES, the only form SchemaBot runs; nothing ran", quotedTable(table)),
+			cause:  fmt.Sprintf("the attach to %s is not one ATTACH PARTITION ... FOR VALUES, the only form SchemaBot runs. Nothing ran", quotedTable(table)),
 			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionTable:
 		// The table to attach is missing, is not a plain table, is already a
@@ -2174,7 +2187,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// a plain table. Nothing was added, and attaching outside SchemaBot
 		// fails the same way until the table matches.
 		return &refusal{reason: "attach-partition-table",
-			cause:  fmt.Sprintf("the table to attach to %s isn't standalone or lacks the parent's columns, or the DEFAULT partition is not plain; nothing ran", quotedTable(table)),
+			cause:  fmt.Sprintf("the table to attach to %s isn't standalone or lacks the parent's columns, or the DEFAULT partition is not plain. Nothing ran", quotedTable(table)),
 			remedy: "make it match, or attach outside SchemaBot when the DEFAULT partition is the cause, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionDefaultWindow:
 		// Proving that the parent's DEFAULT partition holds no rows for the
@@ -2183,14 +2196,14 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// range fails with a check violation. SchemaBot never accepts that
 		// window on the operator's behalf; nothing was added.
 		return &refusal{reason: "attach-partition-default-window",
-			cause:  fmt.Sprintf("%s has a DEFAULT partition, so a write into the new range fails until the attach commits; nothing ran", quotedTable(table)),
+			cause:  fmt.Sprintf("%s has a DEFAULT partition, so a write into the new range fails until the attach commits. Nothing ran", quotedTable(table)),
 			remedy: "attach the partition outside SchemaBot, through a separately reviewed process, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionBoundUnprovable:
 		// The attach proves the bound with a CHECK the server accepts; for
 		// this partition key or these bound values none can be derived, so
 		// every rerun stops at the same place.
 		return &refusal{reason: "attach-partition-bound-unprovable",
-			cause:  fmt.Sprintf("no CHECK can prove the bound of the partition to attach to %s; nothing changed", quotedTable(table)),
+			cause:  fmt.Sprintf("no CHECK can prove the bound of the partition to attach to %s. Nothing changed", quotedTable(table)),
 			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionProofNameTaken:
 		// The occupant of the CHECK's name is left alone, so only an operator
@@ -2200,22 +2213,22 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 			remedy: "drop or rename the constraint that holds the name, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionColumnMissing:
 		return &refusal{reason: "attach-partition-column-missing",
-			cause:  fmt.Sprintf("the table to attach to %s lacks a column the parent declares NOT NULL", quotedTable(table)),
+			cause:  fmt.Sprintf("the table to attach to %s lacks a column the parent declares `NOT NULL`", quotedTable(table)),
 			remedy: "add the column to the table, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionNotNullNotValid:
 		// Setting the column NOT NULL would validate the constraint under
 		// ACCESS EXCLUSIVE; validating it first takes a weaker lock.
 		return &refusal{reason: "attach-partition-not-null-not-valid",
-			cause:  fmt.Sprintf("a NOT VALID not-null constraint on the table to attach to %s would be validated under an exclusive lock", quotedTable(table)),
+			cause:  fmt.Sprintf("a `NOT VALID` not-null constraint on the table to attach to %s would be validated under an exclusive lock", quotedTable(table)),
 			remedy: "validate the constraint on the table, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionColumnRowType:
 		return &refusal{reason: "attach-partition-column-row-type",
-			cause:  fmt.Sprintf("a composite-type column of the table to attach to %s must become NOT NULL, which needs a scan", quotedTable(table)),
-			remedy: "set the column NOT NULL outside SchemaBot, then " + replanRemedy}, true
+			cause:  fmt.Sprintf("a composite-type column of the table to attach to %s must become `NOT NULL`, which needs a scan", quotedTable(table)),
+			remedy: "set the column `NOT NULL` outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionIndexUnsupported:
 		// Such as an EXCLUDE constraint's index or a DEFERRABLE key's.
 		return &refusal{reason: "attach-partition-index-unsupported",
-			cause:  fmt.Sprintf("%s has an index or key the attach cannot build on the table; nothing was built for it", quotedTable(table)),
+			cause:  fmt.Sprintf("%s has an index or key the attach cannot build on the table. Nothing was built for it", quotedTable(table)),
 			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionUnderAnotherBound:
 		return &refusal{reason: "attach-partition-under-another-bound",
@@ -2227,7 +2240,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// ran, and only a plan made for that session's time zone changes the
 		// outcome.
 		return &refusal{reason: "time-zone-drift",
-			cause:  fmt.Sprintf("the timestamp type change on %s reached a non-UTC session, where it rewrites every row; nothing ran", quotedTable(table)),
+			cause:  fmt.Sprintf("the timestamp type change on %s reached a non-UTC session, where it rewrites every row. Nothing ran", quotedTable(table)),
 			remedy: replanRemedy}, true
 	case executor.CodePartitionedKeyNameTaken:
 		// The build left the occupant alone, so only an operator freeing the
@@ -2237,12 +2250,12 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 			remedy: "rename the constraint in the schema file and re-plan, or drop or rename what holds the name"}, true
 	case executor.CodePartitionedKeyConflict:
 		return &refusal{reason: "partitioned-key-conflict",
-			cause:  fmt.Sprintf("a partition of %s already has a key constraint that conflicts with the planned one; nothing was added", quotedTable(table)),
+			cause:  fmt.Sprintf("a partition of %s already has a key constraint that conflicts with the planned one. Nothing was added", quotedTable(table)),
 			remedy: "drop or change the partition's key, or change the key in the schema file, then " + replanRemedy}, true
 	case executor.CodePartitionedKeyNullableColumn:
 		return &refusal{reason: "partitioned-key-nullable-column",
-			cause:  fmt.Sprintf("the planned primary key on %s covers a column a partition allows to be NULL; nothing was built", quotedTable(table)),
-			remedy: "make the column NOT NULL on every partition, then " + replanRemedy}, true
+			cause:  fmt.Sprintf("the planned primary key on %s covers a column a partition allows to be `NULL`. Nothing was built", quotedTable(table)),
+			remedy: "make the column `NOT NULL` on every partition, then " + replanRemedy}, true
 	case executor.CodePartitionedKeyUnsupportedShape:
 		return &refusal{reason: "unsupported-statement-shape",
 			cause:  fmt.Sprintf("the key on partitioned table %s has no name or a clause its partitions cannot carry", quotedTable(table)),
@@ -2262,7 +2275,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 			remedy: "rename the foreign key in the schema file and re-plan, or drop or rename the constraint that holds the name"}, true
 	case executor.CodePartitionedForeignKeyConflict:
 		return &refusal{reason: "partitioned-foreign-key-conflict",
-			cause:  fmt.Sprintf("a partition of %s has duplicate foreign keys the parent's cannot adopt; nothing was added", quotedTable(table)),
+			cause:  fmt.Sprintf("a partition of %s has duplicate foreign keys the parent's cannot adopt. Nothing was added", quotedTable(table)),
 			remedy: "drop the partition's duplicate foreign keys, then " + replanRemedy}, true
 	case executor.CodePartitionedForeignKeyReferencedTable:
 		return &refusal{reason: "unsupported-statement-shape",
@@ -2282,7 +2295,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// The server accepts NOT VALID on the partitioned table, so a new
 		// plan routes the foreign key to the NOT VALID then VALIDATE steps.
 		return &refusal{reason: "partitioned-foreign-key-not-valid-supported",
-			cause:  fmt.Sprintf("the server adds a foreign key on partitioned table %s online without the partition build; nothing was created", quotedTable(table)),
+			cause:  fmt.Sprintf("the server adds a foreign key on partitioned table %s online without the partition build. Nothing was created", quotedTable(table)),
 			remedy: replanRemedy}, true
 	case executor.CodePartitionedIndexTablespace:
 		return &refusal{reason: "unsupported-statement-shape",
@@ -2331,6 +2344,13 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "dropped-table-has-dependents",
 			cause:  fmt.Sprintf("a view or other object depends on table %s", quotedTable(table)),
 			remedy: "drop or change the objects that depend on the table, then apply again"}, true
+	case executor.CodeQuarantineSchemaExists:
+		// quarantineTable tries the next name on this code, so an apply
+		// never ends on it; this arm keeps the switch total. Nothing was
+		// moved, and a new attempt chooses a new name.
+		return &refusal{reason: "quarantine-schema-exists",
+			cause:  fmt.Sprintf("the quarantine schema for table %s already exists", quotedTable(table)),
+			remedy: "apply again, so the quarantine chooses a new schema name"}, true
 	case executor.CodeAdoptedIndexDrift, executor.CodeValidatedConstraintDrift,
 		executor.CodeRenamedIndexDrift, executor.CodeDroppedIndexDrift:
 		// The index or constraint the planned statement names changed after
@@ -2370,6 +2390,14 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// enumTypeRefusal decides on the typed error first and names the
 		// type; this arm keeps the switch total.
 		return enumTypeCreateMismatchRefusal(table), true
+	case executor.CodeSequenceCreateMismatch:
+		// The CREATE SEQUENCE did not create the sequence, parameters and
+		// owner the engine checked, and rolled back with nothing created.
+		// SchemaBot does not run a standalone CREATE SEQUENCE through the
+		// engine; this arm keeps the switch total.
+		return &refusal{reason: "engine-invariant-violation",
+			cause:  fmt.Sprintf("creating sequence %s did not produce the sequence, parameters and owner the engine checked, so nothing was created", quotedTable(table)),
+			remedy: invariantViolationRemedy}, true
 	case executor.CodeEnumLabelExists, executor.CodeEnumNeighborMissing:
 		// The enum type gained the label the ADD VALUE adds, or lost the
 		// label it is placed next to, after planning, and nothing was added.
@@ -2552,7 +2580,7 @@ func createNameMismatchCause(table string, mismatch *executor.CreateNameMismatch
 
 const (
 	mismatchCauseFormat = "the CREATE TABLE for %s committed but the table does not own %s the schema file claims"
-	mismatchOwnedFormat = "; it owns %s instead"
+	mismatchOwnedFormat = ". It owns %s instead"
 )
 
 // mismatchNamesRoom is the byte room a mismatch cause has for the quoted
@@ -2772,7 +2800,7 @@ func createOwnerMismatchRefusal(table string, mismatch *executor.CreateOwnerMism
 	return &refusal{
 		reason: "create-owner-mismatch",
 		cause:  cause,
-		remedy: "nothing was repaired; inspect or drop the table, then " + replanRemedy,
+		remedy: "nothing was repaired. Inspect or drop the table, then " + replanRemedy,
 	}
 }
 
@@ -2785,7 +2813,7 @@ func createOwnerUnverifiedRefusal(table string) *refusal {
 	return &refusal{
 		reason: "create-owner-unverified",
 		cause:  fmt.Sprintf("the CREATE TABLE for %s committed but its owner could not be read back", quotedTable(table)),
-		remedy: "nothing was repaired; inspect or drop the table, then " + replanRemedy,
+		remedy: "nothing was repaired. Inspect or drop the table, then " + replanRemedy,
 	}
 }
 
@@ -3141,7 +3169,7 @@ type catalogOnlyProofError struct {
 }
 
 func (e *catalogOnlyProofError) Error() string {
-	return fmt.Sprintf("%s; proving the statement changes only the catalog failed: %s", e.size, e.proof)
+	return fmt.Sprintf("%s. Proving that the statement changes only the catalog failed: %s", e.size, e.proof)
 }
 
 func (e *catalogOnlyProofError) Unwrap() error { return e.proof }
@@ -3261,7 +3289,7 @@ var partitionedIndexBuild = executor.BuildPartitionedIndexWithProgress
 
 // partitionedIndexCancelledDetail is the operator-facing outcome of a
 // partitioned index build an operator cancelled.
-const partitionedIndexCancelledDetail = "Partitioned index build cancelled; the partitions already built keep their index, and applying the plan again resumes the build"
+const partitionedIndexCancelledDetail = "Partitioned index build cancelled. The partitions already built keep their index, and applying the plan again resumes the build"
 
 // buildPartitionedIndex adds an index to a partitioned table through
 // pg-sprite's partitioned index build: it creates the parent's index with ON
@@ -3856,9 +3884,9 @@ func cancelledIndexCleanupDetail(err error) string {
 	}
 	if cleanup.existing != nil && !cleanup.identityUncertain {
 		name = quoteName(cleanup.existing.Schema, cleanup.existing.Index)
-		return sanitizeReasonText(fmt.Sprintf("Concurrent index build cancelled; invalid index %s remains until an operator removes it; see the PostgreSQL invalid-index recovery guidance", name))
+		return sanitizeReasonText(fmt.Sprintf("Concurrent index build cancelled. Invalid index %s remains until someone removes it. See the PostgreSQL invalid-index recovery guidance", name))
 	}
-	return sanitizeReasonText(fmt.Sprintf("Concurrent index build cancelled; the invalid index remains under %s or an identity-derived pgsprite_abandoned_<oid> name; query pg_index joined to pg_class for invalid indexes on the table, then follow the PostgreSQL invalid-index recovery guidance", name))
+	return sanitizeReasonText(fmt.Sprintf("Concurrent index build cancelled. The invalid index remains under %s or an identity-derived pgsprite_abandoned_<oid> name. Query pg_index joined to pg_class for invalid indexes on the table, then follow the PostgreSQL invalid-index recovery guidance", name))
 }
 
 // cleanedIndexDetail words a completed cleanup from the executor's report: a
@@ -3869,12 +3897,12 @@ func cancelledIndexCleanupDetail(err error) string {
 func cleanedIndexDetail(name string, dropped []executor.DroppedIndex, skipped []executor.QuarantinedIndex) string {
 	switch {
 	case len(dropped) > 0:
-		return fmt.Sprintf("Concurrent index build cancelled; invalid index %s was removed", name)
+		return fmt.Sprintf("Concurrent index build cancelled. Invalid index %s was removed", name)
 	case len(skipped) > 0:
-		return fmt.Sprintf("Concurrent index build cancelled; invalid index %s remains quarantined as %s because the server refuses to drop it concurrently; an operator must remove it, see the PostgreSQL invalid-index recovery guidance",
+		return fmt.Sprintf("Concurrent index build cancelled. Invalid index %s remains quarantined as %s because the server refuses to drop it concurrently. Remove it yourself, following the PostgreSQL invalid-index recovery guidance",
 			name, quarantinedNames(skipped))
 	default:
-		return fmt.Sprintf("Concurrent index build cancelled; invalid index %s was already gone when the cleanup ran", name)
+		return fmt.Sprintf("Concurrent index build cancelled. Invalid index %s was already gone when the cleanup ran", name)
 	}
 }
 
@@ -3984,7 +4012,7 @@ type validationBoundError struct {
 // that follows it fit inside the status listing's kept width and the listing
 // still says what to do.
 func (e *validationBoundError) Error() string {
-	return fmt.Sprintf("constraint %s ran past %s (%s); it stays NOT VALID and checks new writes only",
+	return fmt.Sprintf("constraint %s ran past %s (%s). It stays `NOT VALID` and checks new writes only",
 		boundedQuote(e.constraint, quotedTableWidth), validationBoundOption, e.bound)
 }
 

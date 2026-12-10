@@ -22,9 +22,11 @@ func TestPreviewPlanDisclosuresSelectIndividually(t *testing.T) {
 	}{
 		{templates.PreviewCommentPlanIgnoredNamespaces, "excluded from this plan by `ignore_namespaces`"},
 		{templates.PreviewCommentPlanExemptTables, "kept because their names mark them as archives"},
+		{templates.PreviewCommentPlanUnmanagedNamespace, "Tables in `orders` are no longer managed by SchemaBot (no schema directory): `line_items`, `orders`"},
 		{templates.PreviewCommentPlanRollbackBlockers, "- `audit_log`: unlogged tables cannot be rendered as a desired schema"},
 		{templates.PreviewCommentPlanUnmanagedSchema, "- `services/inventory/schema` declares database `inventory`"},
 		{templates.PreviewCommentPlanIgnoreTables, "excluded by `ignore_tables`: `flyway_schema_history`"},
+		{templates.PreviewCommentPlanIgnoreTablesSharded, "Tables in 8 namespaces (`testapp_01`, `testapp_02`, `testapp_03`, and 5 more) excluded by `ignore_tables`: `flyway_schema_history`"},
 		{templates.PreviewCommentPlanDropTables, "DROP TABLE `_events_old`;"},
 		{templates.PreviewCommentPlanDropTablesUnmatched, "`drop_tables` entry `_events_olds` names no table on the target"},
 		{templates.PreviewCommentPlanWhoCanApply, "- Operators: `acme/testapp-operators`"},

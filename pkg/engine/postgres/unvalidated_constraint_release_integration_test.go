@@ -26,9 +26,9 @@ var brokenForeignKeyFiles = map[string]string{
 // brokenForeignKeyDetail is the failure of orders_user_id_fkey's validation
 // over the orphan row: it names the key and the missing parent, and hands
 // the owner a query that lists the rows.
-const brokenForeignKeyDetail = `existing rows in "orders" reference rows missing from public.users, so they break foreign key "orders_user_id_fkey"; ` +
-	"list them with `SELECT c.user_id FROM ONLY public.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM public.users p WHERE p.id = c.user_id) LIMIT 20`; " +
-	"add the missing rows or change the references, then apply again"
+const brokenForeignKeyDetail = `existing rows in "public"."orders" reference rows missing from public.users, so they break foreign key "orders_user_id_fkey". ` +
+	"List them with `SELECT c.user_id FROM ONLY public.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM public.users p WHERE p.id = c.user_id) LIMIT 20`. " +
+	"Add the missing rows or change the references, then apply again"
 
 // failForeignKeyOverAnOrphanRow plans orders_user_id_fkey over a table where
 // one row references a missing user, applies the plan, and checks it stops at
@@ -156,7 +156,7 @@ func TestEngineReleaseDropsAnUnvalidatedForeignKeyInANonPublicSchema(t *testing.
 // returns the first column of each row it lists.
 func finderQueryRows(t *testing.T, db *sql.DB, detail string) []string {
 	t.Helper()
-	_, rest, ok := strings.Cut(detail, "list them with `")
+	_, rest, ok := strings.Cut(detail, "List them with `")
 	require.True(t, ok, "the failure carries a finder query: %s", detail)
 	query, _, ok := strings.Cut(rest, "`")
 	require.True(t, ok, "the finder query is closed: %s", detail)

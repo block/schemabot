@@ -310,6 +310,7 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 	httpResp.ExistingCopies = existingCopiesFromProto(resp.ExistingCopies)
 	httpResp.ExemptTables = exemptTablesFromProto(resp.ExemptTables)
 	httpResp.UnmatchedDropTables = resp.GetUnmatchedDropTables()
+	httpResp.IgnoredManagedNamespaces = resp.GetIgnoredManagedNamespaces()
 
 	return httpResp
 }
@@ -346,6 +347,15 @@ func withheldTablesFromProto(groups []*ternv1.ExemptTables) []string {
 	return slices.Compact(tables)
 }
 
+// skippedByNamingConvention reports whether the plan discloses group's tables
+// as skipped by a naming convention, such as a leading "_" or an archive name.
+// A table the config withholds (ignore_tables) or one in a namespace SchemaBot
+// never managed is skipped for another reason, which a drop_tables or
+// ignore_tables entry naming it does not explain.
+func skippedByNamingConvention(group *ternv1.ExemptTables) bool {
+	return group != nil && group.Reason != engine.ExemptReasonIgnoreTables && group.Reason != engine.ExemptReasonUnmanagedNamespace
+}
+
 // splitEntriesSkippedByNaming separates, from ignore_tables entries that
 // withheld nothing, the ones naming a live table the planner already skips by
 // a naming convention, such as a "_" table on MySQL. Those entries did reach a
@@ -354,7 +364,7 @@ func withheldTablesFromProto(groups []*ternv1.ExemptTables) []string {
 func splitEntriesSkippedByNaming(unmatched []string, groups []*ternv1.ExemptTables) (stillUnmatched, redundant []string) {
 	skipped := make(map[string]bool)
 	for _, group := range groups {
-		if group == nil || group.Reason == engine.ExemptReasonIgnoreTables {
+		if !skippedByNamingConvention(group) {
 			continue
 		}
 		for _, table := range group.Tables {
@@ -400,7 +410,7 @@ func dropTablesEntriesStillSkipped(entries []string, changes []*ternv1.SchemaCha
 	}
 	skipped := make(map[string]bool)
 	for _, group := range groups {
-		if group == nil || group.Reason == engine.ExemptReasonIgnoreTables {
+		if !skippedByNamingConvention(group) {
 			continue
 		}
 		for _, table := range group.Tables {

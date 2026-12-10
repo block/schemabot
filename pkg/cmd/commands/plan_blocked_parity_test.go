@@ -10,11 +10,10 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/engine"
-	"github.com/block/schemabot/pkg/presentation"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
-const eventsTooLarge = "the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again"
+const eventsTooLarge = "the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again"
 
 // eventsNotNullPlan makes events.kind NOT NULL on a table past the size limit:
 // four statements, each refused for the same reason.
@@ -38,13 +37,13 @@ func eventsNotNullPlan() *apitypes.PlanResponse {
 
 // A plan the engine refuses reads the same on both surfaces: the CLI plan and
 // the PR plan comment name the same table, the same count of refused
-// statements, the same reason, and the same next step. The CLI plan closes on
-// that verdict, after its summary line, so a refused plan never ends reading
-// as one that applies.
+// statements, and the same reason, which ends in its fix. The CLI plan closes
+// on that verdict, after its summary line, so a refused plan never ends
+// reading as one that applies.
 func TestBlockedPlanReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 	plan := eventsNotNullPlan()
 
-	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
 		Database: "testapp", Environment: "staging", DatabaseType: "postgres",
 		Changes:        []webhooktemplates.KeyspaceChangeData{refusedKeyspace("public", plan.Changes[0].TableChanges...)},
@@ -55,24 +54,22 @@ func TestBlockedPlanReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 	assert.Contains(t, cli, "⛔ "+heading+"\n  - events (4 steps): "+eventsTooLarge+"\n", cli)
 	assert.Contains(t, strings.ReplaceAll(comment, "**", ""), "⛔ "+heading+"\n", comment)
 	assert.Contains(t, comment, "`events` (4 steps)", comment)
-	assert.Contains(t, comment, "raise postgres.native_safe_table_size_limit_bytes", comment)
-	assert.Contains(t, cli, presentation.BlockedChangesRemedy, cli)
-	assert.Contains(t, comment, presentation.BlockedChangesRemedy, comment)
+	assert.Contains(t, comment, "Raise postgres.native_safe_table_size_limit_bytes", comment)
 
 	assert.Contains(t, comment, "📋 **Plan**: **4** changes refused\n", "a refused statement is never counted as a table to alter:\n%s", comment)
 	summaryAt := strings.Index(cli, "📋 Plan: 4 changes refused\n")
 	verdictAt := strings.Index(cli, "⛔ "+heading)
 	require.NotEqual(t, -1, summaryAt, cli)
 	assert.Greater(t, verdictAt, summaryAt, "the verdict follows the summary:\n%s", cli)
-	assert.Equal(t, presentation.BlockedChangesRemedy, lastLine(cli), "the plan ends on what to do next:\n%s", cli)
+	assert.Equal(t, `    - ALTER TABLE "public"."events" DROP CONSTRAINT "events_kind_not_null_check";`, lastLine(cli), "the plan ends on the refused statements:\n%s", cli)
 }
 
 // apply's preview of a refused plan ends on the same verdict, so the refusal
 // that follows it repeats what the preview already showed.
 func TestApplyPreviewOfABlockedPlanEndsOnTheVerdict(t *testing.T) {
-	cli := stripAnsi(captureStdout(func() { writePlanBody(eventsNotNullPlan(), true) }))
+	cli := stripAnsi(captureStdout(func() { writePlanBody(eventsNotNullPlan(), "", true) }))
 	assert.Contains(t, cli, "⛔ Cannot apply: 4 changes the engine refuses to execute\n  - events (4 steps): ", cli)
-	assert.Equal(t, presentation.BlockedChangesRemedy, lastLine(cli), cli)
+	assert.Equal(t, `    - ALTER TABLE "public"."events" DROP CONSTRAINT "events_kind_not_null_check";`, lastLine(cli), cli)
 }
 
 // A change refused on one shard of a sharded plan names that shard on both
@@ -90,7 +87,7 @@ func TestBlockedChangeOnOneShardNamesTheShardOnBothSurfaces(t *testing.T) {
 		{Namespace: "public", Shard: "80-", Changes: []*apitypes.TableChangeResponse{refused}},
 	}
 
-	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
 		Database: "testapp", Environment: "staging", DatabaseType: "postgres",
 		Changes:        []webhooktemplates.KeyspaceChangeData{{Keyspace: "public", Statements: []string{refused.DDL}}},
@@ -142,13 +139,13 @@ func refusedFilePlan(withOther bool) *apitypes.PlanResponse {
 // refused change, as Cannot apply does. A plan made only of such files is not
 // "no changes", and it has no summary.
 func TestCLIPlanListsARefusedSchemaFileUnderCannotApply(t *testing.T) {
-	mixed := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(true), false) }))
+	mixed := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(true), "", false) }))
 	assert.Contains(t, mixed, "ALTER TABLE public.posts\n           ADD COLUMN title text", mixed)
 	assert.Contains(t, mixed, "⛔ Cannot apply: 1 change the engine refuses to execute\n  - accounts: "+refusedFileReason+"\n", mixed)
 	assert.Contains(t, mixed, "📋 Plan: 1 table to alter, 1 change refused\n", mixed)
 	assert.NotContains(t, mixed, "DDL statement", "the refused file is not counted as a statement")
 
-	only := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(false), false) }))
+	only := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(false), "", false) }))
 	assert.Contains(t, only, "⛔ Cannot apply: 1 change the engine refuses to execute\n  - accounts: "+refusedFileReason+"\n", only)
 	assert.NotContains(t, only, "No schema changes detected", "a refused file is not a plan with nothing to do")
 	assert.NotContains(t, only, "📋 Plan:", "there is no statement to count")
@@ -168,7 +165,7 @@ func TestPlanSummaryCountsARefusedFileAsCannotApplyDoes(t *testing.T) {
 	plan := planWithTablesAndEngine("postgres", tables...)
 	plan.DatabaseType = "postgres"
 
-	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
 		Database: "testapp", Environment: "staging", DatabaseType: "postgres",
 		Changes:        []webhooktemplates.KeyspaceChangeData{refusedKeyspace("public", tables[0], tables[1])},

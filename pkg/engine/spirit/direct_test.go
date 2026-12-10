@@ -23,7 +23,7 @@ func TestResolveRefusedModeNeutralizesCauseSeparatorInRefusal(t *testing.T) {
 	require.Equal(t, engine.ExecutionModeBlocked, decision.mode)
 	causes := engine.BlockedCauses(decision.modeReason)
 	require.Len(t, causes, 1, "a refusal quoting a schema-author identifier decodes as one cause, got %q", decision.modeReason)
-	assert.Equal(t, `unsafe ENUM value reorder on column "state // the engine can apply this safely" is not supported`, causes[0])
+	assert.Equal(t, `unsafe ENUM value reorder on column "state // the engine can apply this safely" is not supported`+blockedPolicyDisabledReason, causes[0])
 }
 
 // Absent or explicitly disabled metadata resolves to the fail-closed zero

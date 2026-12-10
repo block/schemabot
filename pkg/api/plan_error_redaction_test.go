@@ -32,14 +32,14 @@ const sensitivePlanFailure = "dial tcp 10.0.0.5:3306: user:pass@tcp(db.internal:
 
 const (
 	wantPlanFailedMessage = `plan failed for database "payments" in environment "staging": SchemaBot hit an internal error. ` +
-		`Plan again in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`
+		`Plan again in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`
 	wantPlanRolloutFailedMessage = `plan failed for database "testapp" in environment "production": SchemaBot could not finish planning every rollout member. ` +
-		`Plan again in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`
+		`Plan again in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`
 	wantPullFailedMessage = `pull schema failed for database "orders" in environment "production": SchemaBot hit an internal error while reading the live schema. ` +
-		`Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`
+		`Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`
 	wantApplyFailedMessage = `apply failed for plan plan-1: SchemaBot hit an internal error. ` +
 		`The apply may already be recorded, so check the schema change's status before applying again. ` +
-		`A SchemaBot operator can find the cause in the server log.`
+		`Whoever runs SchemaBot can find the cause in the server log.`
 )
 
 // captureServiceLogs sends the service's logs to a buffer as JSON lines.
@@ -214,7 +214,7 @@ func TestHandlePlanKeepsTextWrittenForTheReader(t *testing.T) {
 			name:       "engine declines the plan",
 			request:    redactionPlanRequest(),
 			client:     &mockTernClient{planErr: fmt.Errorf("plan namespace: %w", &engine.PlanRefusedError{Err: errors.New(refusal)})},
-			want:       "plan failed: " + refusal,
+			want:       refusal,
 			wantStatus: http.StatusUnprocessableEntity,
 			wantCode:   apitypes.ErrCodeSchemaRefused,
 		},
@@ -223,7 +223,7 @@ func TestHandlePlanKeepsTextWrittenForTheReader(t *testing.T) {
 			request: redactionPlanRequest(),
 			client: &mockTernClient{planErr: fmt.Errorf("plan namespace payments via 10.0.0.5:3306: %w",
 				&engine.PlanRefusedError{Err: errors.New(refusal)})},
-			want:       "plan failed: " + refusal,
+			want:       refusal,
 			wantStatus: http.StatusUnprocessableEntity,
 			wantCode:   apitypes.ErrCodeSchemaRefused,
 		},
@@ -233,7 +233,7 @@ func TestHandlePlanKeepsTextWrittenForTheReader(t *testing.T) {
 			client: &mockTernClient{planErr: fmt.Errorf("plan via 10.0.0.5:5432: %w", &engine.PlanRefusedError{
 				Err: engine.OperatorErrorf(errors.New("ERROR: CREATE INDEX must use CONCURRENTLY on db-7.internal (SQLSTATE P0001)"), "have the trigger skip the scratch schema, then plan again"),
 			})},
-			want:       "plan failed: have the trigger skip the scratch schema, then plan again",
+			want:       "have the trigger skip the scratch schema, then plan again",
 			wantStatus: http.StatusUnprocessableEntity,
 			wantCode:   apitypes.ErrCodeSchemaRefused,
 		},
@@ -241,7 +241,7 @@ func TestHandlePlanKeepsTextWrittenForTheReader(t *testing.T) {
 			name:       "remote data plane declines the plan",
 			request:    redactionPlanRequest(),
 			client:     &mockTernClient{isRemote: true, planErr: status.Error(codes.FailedPrecondition, refusal)},
-			want:       "plan failed: " + refusal,
+			want:       refusal,
 			wantStatus: http.StatusUnprocessableEntity,
 			wantCode:   apitypes.ErrCodeSchemaRefused,
 		},
@@ -250,7 +250,7 @@ func TestHandlePlanKeepsTextWrittenForTheReader(t *testing.T) {
 			request: redactionPlanRequest(),
 			client: &mockTernClient{isRemote: true, planErr: fmt.Errorf("plan via 10.0.0.5:3306: %w",
 				status.Error(codes.FailedPrecondition, refusal))},
-			want:       "plan failed: " + refusal,
+			want:       refusal,
 			wantStatus: http.StatusUnprocessableEntity,
 			wantCode:   apitypes.ErrCodeSchemaRefused,
 		},
@@ -261,7 +261,7 @@ func TestHandlePlanKeepsTextWrittenForTheReader(t *testing.T) {
 				PlanId:  "plan-withheld",
 				Changes: dropsPlan("payments", "orders_archive"),
 			}},
-			want: `plan failed: the plan from deployment "default" proposes dropping "orders_archive", which ignore_tables withholds. ` +
+			want: `the plan from deployment "default" proposes dropping "orders_archive", which ignore_tables withholds. ` +
 				`That deployment's planner did not apply the exclusion, so the plan is refused rather than reviewed as a drop. ` +
 				`Upgrade that deployment to a build that supports ignore_tables`,
 			wantStatus: http.StatusInternalServerError,
@@ -354,7 +354,7 @@ func TestHandlePullSchemaAnswersFixedMessageWhenDeploymentIsUnavailable(t *testi
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 	resp := decodeErrorResponse(t, rec)
 	assert.Equal(t, `pull schema failed for database "orders" in environment "production": SchemaBot could not reach the deployment that serves it. `+
-		`Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`, resp.Error)
+		`Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`, resp.Error)
 	assert.Equal(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
 
 	line := requireLogLine(t, decodeLogLines(t, logs.Bytes()), "pull schema failed because remote deployment is unavailable")
@@ -441,8 +441,8 @@ func TestFailureMessagesKeepOnlyTextWrittenForTheReader(t *testing.T) {
 	raw := fmt.Errorf("store plan: %w", errors.New(sensitivePlanFailure))
 
 	assert.Equal(t, "apply failed: re-plan the environment, then apply again", applyFailureMessage("plan-1", authored))
-	assert.Equal(t, "plan failed: re-plan the environment, then apply again", planFailureMessage("payments", "staging", authored))
-	assert.Equal(t, "plan failed: re-plan the environment, then apply again", planRolloutFailureMessage("payments", "staging", authored))
+	assert.Equal(t, "re-plan the environment, then apply again", planFailureMessage("payments", "staging", authored))
+	assert.Equal(t, "re-plan the environment, then apply again", planRolloutFailureMessage("payments", "staging", authored))
 
 	for name, message := range map[string]string{
 		"apply":            applyFailureMessage("plan-1", raw),
@@ -473,7 +473,9 @@ func TestPlanFailureMessageForUnselectedDropCheck(t *testing.T) {
 	_, parseCause := tablesDeclaredBy(declared, []string{"ns_1"}, "mysql")
 	require.ErrorAs(t, parseCause, new(*schemaFileParseError))
 	got := planFailureMessage("orders", "production", checkFailure(parseCause))
-	assert.True(t, strings.HasPrefix(got, `plan failed: check planned drops of database "orders" environment "production" target "orders-001" `), got)
+	parseErr, _ := errors.AsType[*schemaFileParseError](parseCause)
+	parseText, _ := parseErr.AuthoredText()
+	assert.Equal(t, parseText, got, "the parser's complaint is the whole answer")
 	assert.Contains(t, got, "ns_1/payments.sql")
 	assert.NotContains(t, got, "10.0.0.5")
 
@@ -484,7 +486,7 @@ func TestPlanFailureMessageForUnselectedDropCheck(t *testing.T) {
 	for name, cause := range map[string]error{"parser unavailable": parserCause, "storage": storageCause} {
 		got := planFailureMessage("orders", "production", checkFailure(cause))
 		assert.Equal(t, `plan failed for database "orders" in environment "production": SchemaBot hit an internal error. `+
-			`Plan again in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`, got, name)
+			`Plan again in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`, got, name)
 	}
 }
 
@@ -516,7 +518,7 @@ func TestHandlePlanAnswersADropCheckByItsCause(t *testing.T) {
 		require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
 		resp := decodeErrorResponse(t, rec)
 		assert.Equal(t, apitypes.ErrCodeSchemaRefused, resp.ErrorCode)
-		assert.Contains(t, resp.Error, `check planned drops of database "payments" environment "staging" target "payments-001"`)
+		assert.NotContains(t, resp.Error, "check planned drops", "the drop check is SchemaBot's own step; the answer is the parser's complaint")
 		assert.Contains(t, resp.Error, "ns_1/payments.sql")
 		assert.NotContains(t, resp.Error, "10.0.0.5")
 	})

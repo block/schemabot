@@ -36,6 +36,20 @@ func TestReadLeftConstraintsWhileRetrying(t *testing.T) {
 	}}, ReadLeftConstraints([]apitypes.LeftConstraint{retrying}, LeftConstraintView{Code: backticks, Text: plain}))
 }
 
+// A constraint a failed apply left reads as the failed schema change's, so
+// the operator does not go looking for a cancel nobody issued.
+func TestReadLeftConstraintsAfterAFailedApply(t *testing.T) {
+	failed := leftHelper
+	failed.Outcome = "failed"
+	failed.Retrying = true
+	failed.NextAttemptAt = "2026-11-29T14:05:00Z"
+	notices := ReadLeftConstraints([]apitypes.LeftConstraint{failed}, LeftConstraintView{Code: backticks, Text: plain})
+	assert.Len(t, notices, 1)
+	assert.Equal(t, "Constraint `users_name_not_null_check` is still on `public.users` and rejects writes that break CHECK (name IS NOT NULL). The failed schema change added it.",
+		notices[0].Headline)
+	assert.Equal(t, "SchemaBot retries dropping it until the drop succeeds, next at 14:05 UTC.", notices[0].Status)
+}
+
 // Once SchemaBot stopped retrying, the notice says why and the drop is the
 // operator's.
 func TestReadLeftConstraintsOnceRetryingStopped(t *testing.T) {

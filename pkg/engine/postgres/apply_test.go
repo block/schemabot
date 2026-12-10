@@ -30,6 +30,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // TestClassifyRefusal pins the boundary between permanent refusals (retrying
@@ -51,14 +52,14 @@ func TestClassifyRefusal(t *testing.T) {
 				Tier:  preflight.TierAlterInPlace,
 				Check: "pg_has_role(limited, app_owner, 'USAGE')",
 				Grant: `GRANT "app_owner" TO "limited" WITH INHERIT TRUE`,
-				Hint:  "membership must be inheritable",
+				Hint:  "Membership must be inheritable",
 			}),
 			wantReason: "insufficient-privileges",
 			wantDetail: []string{
 				"in-place changes that need ownership",
 				`table "users"`,
 				`GRANT "app_owner" TO "limited" WITH INHERIT TRUE`,
-				"membership must be inheritable",
+				"Membership must be inheritable",
 			},
 		},
 		{
@@ -72,7 +73,7 @@ func TestClassifyRefusal(t *testing.T) {
 			wantReason: "insufficient-privileges",
 			wantDetail: []string{
 				`GRANT "app/owner" TO "evil role"`,
-				"membership must be inheritable",
+				"Membership must be inheritable",
 			},
 		},
 		{
@@ -93,13 +94,13 @@ func TestClassifyRefusal(t *testing.T) {
 			name:       "IF NOT EXISTS create is a refusal that names the clause",
 			err:        fmt.Errorf("execute PostgreSQL CREATE TABLE %q: %w", "users", executor.ErrIfNotExistsUnsupported),
 			wantReason: "unsupported-create-step",
-			wantDetail: []string{"IF NOT EXISTS", "drop the clause"},
+			wantDetail: []string{"IF NOT EXISTS", "Drop the clause"},
 		},
 		{
 			name:       "create collision is a refusal whoever took the name first",
 			err:        fmt.Errorf("execute: %w", executor.ErrCreateCollision),
 			wantReason: "create-collision",
-			wantDetail: []string{"(table, view, index, or sequence)", createCollisionRemedy},
+			wantDetail: []string{"(table, view, index, or sequence)", ui.CapitalizeFirst(createCollisionRemedy)},
 		},
 		{
 			name: "create collision identifies the failed sequence step",
@@ -107,7 +108,7 @@ func TestClassifyRefusal(t *testing.T) {
 				Step: 2, Total: 3, Err: executor.ErrCreateCollision,
 			}),
 			wantReason:    "create-collision",
-			wantDetail:    []string{`for "users"`, "step 2 of 3 failed after the CREATE TABLE committed", createCollisionRemedy},
+			wantDetail:    []string{`for "users"`, "Step 2 of 3 failed after the CREATE TABLE committed", ui.CapitalizeFirst(createCollisionRemedy)},
 			wantNotDetail: []string{replanRemedy},
 		},
 		{
@@ -133,8 +134,8 @@ func TestClassifyRefusal(t *testing.T) {
 				`the CREATE TABLE for "users" committed`,
 				`"users_pkey", "users_id_seq"`,
 				`owns "users_pkey1", "users_id_seq1" instead`,
-				"step 1 of 3 failed",
-				"free the first-choice name and rename the owned relation to it, or drop the table, then re-plan against the current schema",
+				"Step 1 of 3 failed",
+				"Free the first-choice name and rename the owned relation to it, or drop the table, then re-plan against the current schema",
 			},
 			wantNotDetail: []string{"after the CREATE TABLE committed"},
 		},
@@ -153,7 +154,7 @@ func TestClassifyRefusal(t *testing.T) {
 			name:       "bare create name mismatch code still refuses",
 			err:        fmt.Errorf("execute: %w", executor.ErrCreateNameMismatch),
 			wantReason: "create-name-mismatch",
-			wantDetail: []string{`the CREATE TABLE for "users" committed but the table does not own a name the schema file claims`, createNameMismatchRemedy},
+			wantDetail: []string{`the CREATE TABLE for "users" committed but the table does not own a name the schema file claims`, ui.CapitalizeFirst(createNameMismatchRemedy)},
 		},
 		{
 			name:       "an application object in an extension schema refuses the create",
@@ -161,20 +162,20 @@ func TestClassifyRefusal(t *testing.T) {
 			wantReason: "non-extension-object",
 			wantDetail: []string{
 				`table "users" uses function make_id() in extension schema "extensions", which no extension installs`,
-				"move the object out of that schema, or stop listing the schema as an extension schema, then re-plan against the current schema",
+				"Move the object out of that schema, or stop listing the schema as an extension schema, then re-plan against the current schema",
 			},
 		},
 		{
 			name:       "create owner mismatch leaves the committed table untouched",
 			err:        &executor.CreateOwnerMismatchError{Expected: "app_owner", Actual: "engine"},
 			wantReason: "create-owner-mismatch",
-			wantDetail: []string{`the CREATE TABLE for "users" committed with owner "engine" instead of "app_owner"`, "nothing was repaired"},
+			wantDetail: []string{`the CREATE TABLE for "users" committed with owner "engine" instead of "app_owner"`, "Nothing was repaired"},
 		},
 		{
 			name:       "unverified create owner leaves the committed table untouched",
 			err:        fmt.Errorf("read owner: %w", executor.ErrCreateOwnerUnverified),
 			wantReason: "create-owner-unverified",
-			wantDetail: []string{`the CREATE TABLE for "users" committed`, "owner could not be read back", "nothing was repaired"},
+			wantDetail: []string{`the CREATE TABLE for "users" committed`, "owner could not be read back", "Nothing was repaired"},
 		},
 		{
 			name:       "a configured owner the target has no role for blocks the create before anything runs",
@@ -182,7 +183,7 @@ func TestClassifyRefusal(t *testing.T) {
 			wantReason: "insufficient-privileges",
 			wantDetail: []string{
 				`the configured table owner for "users" is not a role on the target`,
-				"create the role or correct the target's table_owner, then re-plan",
+				"Create the role or correct the target's table_owner, then re-plan",
 			},
 			wantNotDetail: []string{"GRANT", "engine role lacks access"},
 		},
@@ -195,8 +196,8 @@ func TestClassifyRefusal(t *testing.T) {
 			wantDetail: []string{
 				`the CREATE TABLE for "users" committed`,
 				"could not be read",
-				"step 1 of 2 failed",
-				"compare the table's constraint-index and sequence names against the schema file, then " + replanRemedy,
+				"Step 1 of 2 failed",
+				"Compare the table's constraint-index and sequence names against the schema file, then " + replanRemedy,
 			},
 			wantNotDetail: []string{context.Canceled.Error()},
 		},
@@ -227,7 +228,7 @@ func TestClassifyRefusal(t *testing.T) {
 				Missing: []string{"users_pkey"},
 			},
 			wantReason:    "create-name-mismatch",
-			wantDetail:    []string{`does not own "users_pkey" the schema file claims`, createNameMismatchRemedy},
+			wantDetail:    []string{`does not own "users_pkey" the schema file claims`, ui.CapitalizeFirst(createNameMismatchRemedy)},
 			wantNotDetail: []string{"instead", "no name"},
 		},
 		{
@@ -252,14 +253,14 @@ func TestClassifyRefusal(t *testing.T) {
 				Unclaimed: []string{strings.Repeat("o", 63)},
 			},
 			wantReason:    "create-name-mismatch",
-			wantDetail:    []string{`does not own "` + strings.Repeat("m", 63) + `", and 1 more the schema file claims; it owns 1 name instead`},
+			wantDetail:    []string{`does not own "` + strings.Repeat("m", 63) + `", and 1 more the schema file claims. It owns 1 name instead`},
 			wantNotDetail: []string{`"nnn`, `"ooo`},
 		},
 		{
 			name:       "invariant violation fails closed as a refusal",
 			err:        fmt.Errorf("execute: %w", executor.ErrInvariantViolation),
 			wantReason: "engine-invariant-violation",
-			wantDetail: []string{"inspect the target and server logs"},
+			wantDetail: []string{"Inspect the target and server logs"},
 		},
 		{
 			name: "external cancellation is operational",
@@ -318,7 +319,7 @@ func TestClassifyRefusal(t *testing.T) {
 			err: fmt.Errorf("build PostgreSQL index concurrently on table %q: %w", "users",
 				nameConcurrentIndexBound(&executor.BudgetError{Cause: executor.CauseStatement, Budget: 36 * time.Hour}, 36*time.Hour, 36*time.Hour)),
 			wantReason:    "concurrent-index-bound-exceeded",
-			wantDetail:    []string{"ran past postgres.concurrent_index_max_duration (36h0m0s)", "raise postgres.concurrent_index_max_duration and re-run"},
+			wantDetail:    []string{"ran past postgres.concurrent_index_max_duration (36h0m0s)", "Raise postgres.concurrent_index_max_duration and re-run"},
 			wantNotDetail: []string{"statement budget", replanRemedy},
 		},
 		{
@@ -327,7 +328,7 @@ func TestClassifyRefusal(t *testing.T) {
 				nameConcurrentIndexBound(fmt.Errorf("resolve target: %w", &pgconn.PgError{Code: sqlstateQueryCanceled}),
 					36*time.Hour, 36*time.Hour+time.Second)),
 			wantReason:    "concurrent-index-bound-exceeded",
-			wantDetail:    []string{"ran past postgres.concurrent_index_max_duration (36h0m0s)", "raise postgres.concurrent_index_max_duration and re-run"},
+			wantDetail:    []string{"ran past postgres.concurrent_index_max_duration (36h0m0s)", "Raise postgres.concurrent_index_max_duration and re-run"},
 			wantNotDetail: []string{"statement budget", replanRemedy},
 		},
 		{
@@ -336,8 +337,8 @@ func TestClassifyRefusal(t *testing.T) {
 				nameValidationBound(&executor.BudgetError{Cause: executor.CauseStatement, Budget: 36 * time.Hour}, "orders_user_id_fkey", 36*time.Hour)),
 			wantReason: "validation-bound-exceeded",
 			wantDetail: []string{
-				`constraint "orders_user_id_fkey" ran past postgres.validate_max_duration (36h0m0s); it stays NOT VALID and checks new writes only`,
-				"raise postgres.validate_max_duration and re-run",
+				"constraint \"orders_user_id_fkey\" ran past postgres.validate_max_duration (36h0m0s). It stays `NOT VALID` and checks new writes only",
+				"Raise postgres.validate_max_duration and re-run",
 			},
 			wantNotDetail: []string{"statement budget", replanRemedy},
 		},
@@ -353,7 +354,7 @@ func TestClassifyRefusal(t *testing.T) {
 			wantReason: "index-drop-timed-out",
 			wantDetail: []string{
 				`the drop of index "orders_status_idx" on "users" ran past 1h0m0s and was cancelled, which can leave the index invalid`,
-				`if index "orders_status_idx" is still on the table and invalid, finish the drop outside SchemaBot by running DROP INDEX CONCURRENTLY "sales"."orders_status_idx", then ` + replanRemedy,
+				`If index "orders_status_idx" is still on the table and invalid, finish the drop outside SchemaBot by running DROP INDEX CONCURRENTLY "sales"."orders_status_idx", then ` + replanRemedy,
 			},
 			wantNotDetail: []string{"statement budget"},
 		},
@@ -422,7 +423,7 @@ func TestClassifyRefusal(t *testing.T) {
 					preflight.ErrAddColumnProbeUnavailable, &pgconn.PgError{Code: "42501", Message: "permission denied for database app"})),
 			}),
 			wantReason:    "insufficient-privileges",
-			wantDetail:    []string{`table "users" is over the size limit`, "grant TEMPORARY on the database to the engine role"},
+			wantDetail:    []string{`table "users" is over the size limit`, "Grant TEMPORARY on the database to the engine role"},
 			wantNotDetail: []string{"permission denied for database app"},
 		},
 		{
@@ -454,7 +455,7 @@ func TestClassifyRefusal(t *testing.T) {
 			name:       "pool too small for the build's sessions is a refusal that names the pool",
 			err:        fmt.Errorf("admit concurrent build: %w", executor.ErrPoolTooSmall),
 			wantReason: "pool-too-small",
-			wantDetail: []string{"connection pool", `"users"`, "raise the pool size"},
+			wantDetail: []string{"connection pool", `"users"`, "Raise the pool size"},
 		},
 		{
 			name: "untyped error is operational",
@@ -492,7 +493,7 @@ func TestCreateCollisionRefusalEntryPathsMatch(t *testing.T) {
 	require.NotNil(t, executorRefusal)
 	assert.Equal(t, "create-collision", preflightRefusal.reason)
 	assert.Equal(t, preflightRefusal.detail, executorRefusal.detail)
-	assert.Equal(t, `a name the create set for "users" needs is already occupied (table, view, index, or sequence); re-plan, and if it recurs drop or rename the occupant or give the constraint, index, or sequence another name`, preflightRefusal.detail)
+	assert.Equal(t, `a name the create set for "users" needs is already occupied (table, view, index, or sequence). Re-plan, and if it recurs drop or rename the occupant or give the constraint, index, or sequence another name`, preflightRefusal.detail)
 }
 
 func TestApplyTablePreflightLimitFollowsStatementCost(t *testing.T) {
@@ -520,7 +521,7 @@ const (
 	statusReasonColumnWidth = apitypes.StatusFailureReasonWidth
 	statusReasonKeptWidth   = apitypes.StatusFailureReasonKeptWidth
 	maxIdentifierLength     = 63
-	createCollisionLead     = "; re-plan"
+	createCollisionLead     = ". Re-plan"
 )
 
 func TestCreateCollisionRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
@@ -562,7 +563,7 @@ func TestCreateCollisionRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 // alone or failed first in a create set of four or five digits, and the room
 // has no slack to lose in either direction at any of those widths.
 func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
-	const lead = clauseSeparator + createNameMismatchLead
+	lead := nextSentence(createNameMismatchLead)
 	longest := strings.Repeat("a", maxIdentifierLength)
 	widest := []string{longest, longest, longest, longest, longest}
 	tests := []struct {
@@ -580,7 +581,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 				Missing: []string{"users_pkey", "users_id_seq"}, Unclaimed: []string{"users_pkey1", "users_id_seq1"},
 			},
 			total:      3,
-			wantDetail: []string{`"users_pkey", "users_id_seq" the schema file claims; it owns "users_pkey1", "users_id_seq1" instead`},
+			wantDetail: []string{`"users_pkey", "users_id_seq" the schema file claims. It owns "users_pkey1", "users_id_seq1" instead`},
 		},
 		{
 			name:  "ordinary table name keeps one pair when two do not fit",
@@ -589,7 +590,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 				Missing: []string{"payment_methods_pkey", "payment_methods_id_seq"}, Unclaimed: []string{"payment_methods_pkey1", "payment_methods_id_seq1"},
 			},
 			total:      3,
-			wantDetail: []string{`"payment_methods_pkey", and 1 more the schema file claims; it owns "payment_methods_pkey1", and 1 more instead`},
+			wantDetail: []string{`"payment_methods_pkey", and 1 more the schema file claims. It owns "payment_methods_pkey1", and 1 more instead`},
 		},
 		{
 			name:  "longer table name names the missing side when a pair does not fit",
@@ -598,7 +599,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 				Missing: []string{"payment_method_attachments_pkey"}, Unclaimed: []string{"payment_method_attachments_pkey1"},
 			},
 			total:      3,
-			wantDetail: []string{`"payment_method_attachments_pkey" the schema file claims; it owns 1 name instead`},
+			wantDetail: []string{`"payment_method_attachments_pkey" the schema file claims. It owns 1 name instead`},
 		},
 		{
 			name:  "nothing owned unclaimed spends the owned clause's room on names",
@@ -616,7 +617,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 				Missing: []string{longest}, Unclaimed: []string{"tt_pkey_suffix1"},
 			},
 			total:      1200,
-			wantDetail: []string{`"` + longest + `" the schema file claims; it owns "tt_pkey_suffix1" instead`},
+			wantDetail: []string{`"` + longest + `" the schema file claims. It owns "tt_pkey_suffix1" instead`},
 			wantExact:  true,
 		},
 		{
@@ -626,7 +627,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 				Missing: []string{longest}, Unclaimed: []string{"tt_pkey_suffix10"},
 			},
 			total:      1200,
-			wantDetail: []string{`"` + longest + `" the schema file claims; it owns 1 name instead`},
+			wantDetail: []string{`"` + longest + `" the schema file claims. It owns 1 name instead`},
 		},
 		{
 			name:  "a five-digit create set charges its wider step clause to the names",
@@ -635,7 +636,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 				Missing: []string{longest}, Unclaimed: []string{"tt_pkey_suffix"},
 			},
 			total:      10000,
-			wantDetail: []string{`"` + longest + `" the schema file claims; it owns "tt_pkey_suffix" instead`},
+			wantDetail: []string{`"` + longest + `" the schema file claims. It owns "tt_pkey_suffix" instead`},
 			wantExact:  true,
 		},
 		{
@@ -645,7 +646,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 				Missing: []string{longest}, Unclaimed: []string{"tt_pkey_suffix1"},
 			},
 			total:      10000,
-			wantDetail: []string{`"` + longest + `" the schema file claims; it owns 1 name instead`},
+			wantDetail: []string{`"` + longest + `" the schema file claims. It owns 1 name instead`},
 		},
 		{
 			name:  "a single statement carries no step clause and spends its bytes on names",
@@ -654,7 +655,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 				Missing: []string{longest}, Unclaimed: []string{"tt_pkey_" + strings.Repeat("x", 30)},
 			},
 			total:      1,
-			wantDetail: []string{`"` + longest + `" the schema file claims; it owns "tt_pkey_` + strings.Repeat("x", 30) + `" instead`},
+			wantDetail: []string{`"` + longest + `" the schema file claims. It owns "tt_pkey_` + strings.Repeat("x", 30) + `" instead`},
 			wantExact:  true,
 		},
 		{
@@ -662,7 +663,7 @@ func TestCreateNameMismatchRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 			table:      longest,
 			mismatch:   &executor.CreateNameMismatchError{Missing: widest, Unclaimed: widest},
 			total:      120,
-			wantDetail: []string{"does not own 5 names the schema file claims; it owns 5 names instead"},
+			wantDetail: []string{"does not own 5 names the schema file claims. It owns 5 names instead"},
 		},
 		{
 			name:     "maximal table name with nothing owned unclaimed",
@@ -893,7 +894,7 @@ func invalidIndexLeadsInsideTheClamp(t *testing.T, fixture identifierFixture) {
 			_, remedy := invalidIndexAdvice(verdict, nil, "")
 
 			fixture.assertNotRaw(t, detail)
-			lead := clauseSeparator + remedyLead(remedy)
+			lead := nextSentence(remedyLead(remedy))
 			at := strings.Index(detail, lead)
 			require.GreaterOrEqual(t, at, 0, detail)
 			assert.LessOrEqual(t, at+len(lead), statusReasonKeptWidth, detail)
@@ -1281,17 +1282,17 @@ func TestPartitionedKeyAndDetachOutcomesNameTheirRemedies(t *testing.T) {
 		remedy string
 	}{
 		{code: executor.CodeDetachDefaultPartition, reason: "detach-default-partition",
-			cause:  `"users" has a DEFAULT partition, so PostgreSQL will not detach a partition from it concurrently; nothing ran`,
+			cause:  `"users" has a DEFAULT partition, so PostgreSQL will not detach a partition from it concurrently. Nothing ran`,
 			remedy: "detach the partition outside SchemaBot, then re-plan against the current schema"},
 		{code: executor.CodePartitionedKeyNameTaken, reason: "partitioned-key-name-taken",
 			cause:  `a name the key constraint on partitioned table "users" needs on a partition is held by something else`,
 			remedy: "rename the constraint in the schema file and re-plan, or drop or rename what holds the name"},
 		{code: executor.CodePartitionedKeyConflict, reason: "partitioned-key-conflict",
-			cause:  `a partition of "users" already has a key constraint that conflicts with the planned one; nothing was added`,
+			cause:  `a partition of "users" already has a key constraint that conflicts with the planned one. Nothing was added`,
 			remedy: "drop or change the partition's key, or change the key in the schema file, then re-plan against the current schema"},
 		{code: executor.CodePartitionedKeyNullableColumn, reason: "partitioned-key-nullable-column",
-			cause:  `the planned primary key on "users" covers a column a partition allows to be NULL; nothing was built`,
-			remedy: "make the column NOT NULL on every partition, then re-plan against the current schema"},
+			cause:  "the planned primary key on \"users\" covers a column a partition allows to be `NULL`. Nothing was built",
+			remedy: "make the column `NOT NULL` on every partition, then re-plan against the current schema"},
 		{code: executor.CodePartitionedKeyUnsupportedShape, reason: "unsupported-statement-shape",
 			cause:  `the key on partitioned table "users" has no name or a clause its partitions cannot carry`,
 			remedy: "name the key and drop that clause in the schema file, then re-plan against the current schema"},
@@ -1337,7 +1338,7 @@ func TestPartitionedIndexBuildOutcomesNameTheirRemedies(t *testing.T) {
 			cause:  `a name the index build on partitioned table "users" needs is held by another relation`,
 			remedy: "rename the index in the schema file and re-plan, or drop or rename the relation that holds the name"},
 		{code: executor.CodeForeignTablePartition, reason: "foreign-table-partition",
-			cause:  `a partition of "users" is a foreign table, which cannot have an index; nothing was created`,
+			cause:  `a partition of "users" is a foreign table, which cannot have an index. Nothing was created`,
 			remedy: "detach the foreign table partition, or leave the index out of the schema file, then re-plan against the current schema"},
 		{code: executor.CodeUniqueIndexPartitionKey, reason: "unique-index-partition-key",
 			cause:  `the unique index on "users" does not include every partition key column`,
@@ -1395,7 +1396,7 @@ func TestDropOutcomeUnknownFailsClosed(t *testing.T) {
 // pass the clamp check alone, and the pin is what makes the wording a
 // deliberate change rather than drift.
 func TestCreateNamesUnverifiedRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
-	const lead = "; compare the table's constraint-index and sequence names"
+	const lead = ". Compare the table's constraint-index and sequence names"
 	longest := strings.Repeat("a", maxIdentifierLength)
 	tests := []struct {
 		name       string
@@ -1405,8 +1406,8 @@ func TestCreateNamesUnverifiedRefusalLeadSurvivesStatusReasonClamp(t *testing.T)
 		{
 			name:  "maximal table name",
 			table: longest,
-			wantDetail: `the CREATE TABLE for "` + longest + `" committed but the names it owns could not be read back; ` +
-				`step 1 of 1200 failed; compare the table's constraint-index and sequence names against the schema file, then re-plan against the current schema`,
+			wantDetail: `the CREATE TABLE for "` + longest + `" committed but the names it owns could not be read back. ` +
+				`Step 1 of 1200 failed. Compare the table's constraint-index and sequence names against the schema file, then re-plan against the current schema`,
 		},
 		{name: "table name whose quoting doubles its bytes", table: strings.Repeat(`"`, maxIdentifierLength)},
 	}
@@ -1435,7 +1436,7 @@ func TestCreateNamesUnverifiedRefusalLeadSurvivesStatusReasonClamp(t *testing.T)
 // constraint name at the widest bound, including a name whose quoting doubles
 // its bytes, so the narrowest operator surface still says what to do.
 func TestValidationBoundRefusalKeepsItsRemedyInTheStatusWidth(t *testing.T) {
-	const remedy = "raise postgres.validate_max_duration and re-run"
+	const remedy = "Raise postgres.validate_max_duration and re-run"
 	for _, constraint := range []string{
 		strings.Repeat("a", maxIdentifierLength),
 		strings.Repeat(`"`, maxIdentifierLength),
@@ -1590,10 +1591,10 @@ func sweepRefusalLeads(t *testing.T, fixture identifierFixture) {
 						return
 					}
 					remedy = replanRemedy
-					assert.True(t, strings.HasSuffix(r.detail, clauseSeparator+replanRemedy), r.detail,
+					assert.True(t, strings.HasSuffix(r.detail, nextSentence(replanRemedy)), r.detail,
 						"a refusal without a remedy of its own that failed past the committed CREATE TABLE tells the operator to re-plan")
 				}
-				lead := clauseSeparator + remedyLead(remedy)
+				lead := nextSentence(remedyLead(remedy))
 				at := strings.Index(r.detail, lead)
 				require.GreaterOrEqual(t, at, 0, r.detail)
 				assert.LessOrEqual(t, at+len(lead), statusReasonKeptWidth, r.detail)
@@ -1604,7 +1605,7 @@ func sweepRefusalLeads(t *testing.T, fixture identifierFixture) {
 		detail, ok := committedCreatePrefixDetail(&executor.SequenceStepError{Step: 2, Total: widestCreateSet}, widest)
 
 		require.True(t, ok)
-		lead := clauseSeparator + remedyLead(replanRemedy)
+		lead := nextSentence(remedyLead(replanRemedy))
 		at := strings.Index(detail, lead)
 		require.GreaterOrEqual(t, at, 0, detail)
 		assert.LessOrEqual(t, at+len(lead), statusReasonKeptWidth, detail)
@@ -1640,7 +1641,7 @@ func refusalForSweep(err error, table string) *refusal {
 // conjunction or punctuation, which carries the verb and its object.
 func remedyLead(remedy string) string {
 	lead := remedy
-	for _, cut := range []string{", ", "; ", " and ", " or ", ": "} {
+	for _, cut := range []string{", ", ". ", " and ", " or ", ": "} {
 		if at := strings.Index(lead, cut); at >= 0 {
 			lead = lead[:at]
 		}
@@ -1655,7 +1656,7 @@ func TestCreateCollisionRefusalFitsStatusReasonColumn(t *testing.T) {
 
 	require.NotNil(t, r)
 	assert.LessOrEqual(t, len(r.detail), statusReasonColumnWidth, r.detail)
-	assert.True(t, strings.HasSuffix(r.detail, createCollisionRemedy), r.detail)
+	assert.True(t, strings.HasSuffix(r.detail, ui.CapitalizeFirst(createCollisionRemedy)), r.detail)
 }
 
 func TestCreateCollisionRefusalAfterCommittedCreateStep(t *testing.T) {
@@ -1664,9 +1665,9 @@ func TestCreateCollisionRefusalAfterCommittedCreateStep(t *testing.T) {
 	r := classifyRefusal(err, "users")
 
 	require.NotNil(t, r)
-	assert.Equal(t, `a name the create set for "users" needs is already occupied (table, view, index, or sequence); step 2 of 3 failed after the CREATE TABLE committed; re-plan, and if it recurs drop or rename the occupant or give the constraint, index, or sequence another name`, r.detail)
+	assert.Equal(t, `a name the create set for "users" needs is already occupied (table, view, index, or sequence). Step 2 of 3 failed after the CREATE TABLE committed. Re-plan, and if it recurs drop or rename the occupant or give the constraint, index, or sequence another name`, r.detail)
 	assert.NotContains(t, r.detail, replanRemedy)
-	assert.Equal(t, 1, strings.Count(r.detail, createCollisionRemedy))
+	assert.Equal(t, 1, strings.Count(r.detail, ui.CapitalizeFirst(createCollisionRemedy)))
 }
 
 // TestRefusalWithoutRemedyAtFirstStepGetsNoReplan pins the boundary of the
@@ -1681,7 +1682,7 @@ func TestRefusalWithoutRemedyAtFirstStepGetsNoReplan(t *testing.T) {
 
 	require.NotNil(t, r)
 	assert.Equal(t, "not-native-safe-budget-exceeded", r.reason)
-	assert.True(t, strings.HasSuffix(r.detail, "; step 1 of 3 failed"), r.detail)
+	assert.True(t, strings.HasSuffix(r.detail, ". Step 1 of 3 failed"), r.detail)
 	assert.NotContains(t, r.detail, "re-plan")
 }
 
@@ -1695,7 +1696,7 @@ func TestTableNotFoundRefusalCarriesItsOwnReplan(t *testing.T) {
 
 	require.NotNil(t, r)
 	assert.Equal(t, "table-not-found", r.reason)
-	assert.Equal(t, `table "users" does not exist on the target; step 1 of 3 failed; `+replanRemedy, r.detail)
+	assert.Equal(t, `table "users" does not exist on the target. Step 1 of 3 failed. `+ui.CapitalizeFirst(replanRemedy), r.detail)
 }
 
 // TestRefusalAfterCommittedCreateStepKeepsOwnRemedy pins the shape of every
@@ -1757,7 +1758,7 @@ func TestRefusalAfterCommittedCreateStepKeepsOwnRemedy(t *testing.T) {
 			err: &executor.InvalidIndexError{Schema: "public", Index: "users_ref_idx", Table: "shipments",
 				Cleanup: executor.ErrInvalidIndexOnOtherTable},
 			wantReason: "invalid-index-occupied",
-			wantRemedy: "rename the index in the schema file and re-plan, or clear the entry through that table's own change; this change cannot claim it",
+			wantRemedy: "rename the index in the schema file and re-plan, or clear the entry through that table's own change. This change cannot claim it",
 		},
 	}
 	for _, tt := range tests {
@@ -1768,10 +1769,10 @@ func TestRefusalAfterCommittedCreateStepKeepsOwnRemedy(t *testing.T) {
 
 			require.NotNil(t, r)
 			assert.Equal(t, tt.wantReason, r.reason)
-			step := `; step 2 of 3 failed after the CREATE TABLE committed; `
-			assert.True(t, strings.HasSuffix(r.detail, step+tt.wantRemedy), r.detail)
-			assert.Equal(t, 1, strings.Count(r.detail, tt.wantRemedy), r.detail)
-			assert.Equal(t, 1, strings.Count(r.detail, "; step 2 of 3 failed"), r.detail)
+			step := `. Step 2 of 3 failed after the CREATE TABLE committed. `
+			assert.True(t, strings.HasSuffix(r.detail, step+ui.CapitalizeFirst(tt.wantRemedy)), r.detail)
+			assert.Equal(t, 1, strings.Count(r.detail, ui.CapitalizeFirst(tt.wantRemedy)), r.detail)
+			assert.Equal(t, 1, strings.Count(r.detail, ". Step 2 of 3 failed"), r.detail)
 		})
 	}
 }
@@ -1785,7 +1786,7 @@ func TestRefusalAtFirstSequenceStepPlacesRemedyLast(t *testing.T) {
 	r := classifyRefusal(err, "users")
 
 	require.NotNil(t, r)
-	assert.Equal(t, `the planned statement for "users" carries IF NOT EXISTS, whose no-op outcome the native-safe path cannot prove; step 1 of 3 failed; drop the clause and re-plan`, r.detail)
+	assert.Equal(t, `the planned statement for "users" carries IF NOT EXISTS, whose no-op outcome the native-safe path cannot prove. Step 1 of 3 failed. Drop the clause and re-plan`, r.detail)
 	assert.NotContains(t, r.detail, "committed")
 }
 
@@ -1801,7 +1802,7 @@ func TestCommittedCreatePrefixDetail(t *testing.T) {
 	later := &executor.SequenceStepError{Step: 2, Total: 3, Err: errors.New("server failure")}
 	detail, committed = committedCreatePrefixDetail(later, "users")
 	assert.True(t, committed)
-	assert.Equal(t, `step 2 of 3 failed after the CREATE TABLE for "users" committed; re-plan against the current schema`, detail)
+	assert.Equal(t, `step 2 of 3 failed after the CREATE TABLE for "users" committed. Re-plan against the current schema`, detail)
 }
 
 // A step refused because the server's synchronous standbys are missing
@@ -1813,13 +1814,13 @@ func TestClassifyApplyFailureSynchronousStandbyMissing(t *testing.T) {
 	failure := classifyApplyFailure(missing, failedStep{table: "users"})
 	assert.True(t, failure.retryable)
 	assert.True(t, failure.standbyMissing, "the drive logs a missing standby as a wait, not a failed statement")
-	assert.Equal(t, `the step on "users" was not run: every commit on this server waits for 2 synchronous standbys and 1 is connected, so its commit would hold its lock and block the table's reads; SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return`, failure.detail)
+	assert.Equal(t, `the step on "users" was not run: every commit on this server waits for 2 synchronous standbys and 1 is connected, so its commit would hold its lock and block the table's reads. SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return`, failure.detail)
 	assert.NotContains(t, failure.detail, "replica_a")
 
 	hidden := &executor.SynchronousStandbyMissingError{StandbyNames: "replica_a", Required: 1, Hidden: 1}
 	failure = classifyApplyFailure(hidden, failedStep{table: "users"})
 	assert.True(t, failure.retryable)
-	assert.Equal(t, `the step on "users" was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous; grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again`, failure.detail)
+	assert.Equal(t, `the step on "users" was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous. Grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again`, failure.detail)
 	assert.NotContains(t, failure.detail, "replica_a")
 }
 
@@ -1841,8 +1842,8 @@ func TestClassifyApplyFailureLingeringHolder(t *testing.T) {
 	assert.True(t, failure.lockBudget, "the drive logs it as a lost lock budget")
 	assert.Equal(t, "The step did not run and did not block the table's reads or writes. "+
 		"SchemaBot retries it, and if the retries run out, apply again once no session holds a conflicting lock on public.accounts. "+
-		"Session 72617 (idle in transaction, transaction open for 40s) still held one when the step's wait ended; "+
-		"an idle transaction keeps its lock until its client commits or rolls back", failure.detail)
+		"Session 72617 (idle in transaction, transaction open for 40s) still held one when the step's wait ended. "+
+		"An idle transaction keeps its lock until its client commits or rolls back", failure.detail)
 	assert.NotContains(t, failure.detail, "report_job")
 
 	// A second session took over the conflicting lock 4 seconds before the
@@ -1881,8 +1882,8 @@ func TestClassifyApplyFailureCommittedCreatePrefix(t *testing.T) {
 	assert.False(t, failure.retryable)
 	assert.True(t, failure.committedPrefix)
 	assert.Contains(t, failure.detail, `CREATE TABLE for "users" committed`)
-	assert.Contains(t, failure.detail, "re-plan against the current schema")
-	assert.Equal(t, 1, strings.Count(failure.detail, "re-plan"))
+	assert.Contains(t, failure.detail, "Re-plan against the current schema")
+	assert.Equal(t, 1, strings.Count(failure.detail, "Re-plan"))
 }
 
 // A validation that existing rows fail names the key and the fix, ends the
@@ -1899,7 +1900,7 @@ func TestClassifyApplyFailureBrokenForeignKey(t *testing.T) {
 	failure := classifyApplyFailure(err, failedStep{table: "orders"})
 
 	assert.False(t, failure.retryable, "rows that break the key keep breaking it until someone fixes them")
-	assert.Equal(t, `existing rows in "orders" break foreign key "orders_user_id_fkey": they reference rows that do not exist; add the missing rows or change the references, then apply again`, failure.detail)
+	assert.Equal(t, `existing rows in "orders" break foreign key "orders_user_id_fkey": they reference rows that do not exist. Add the missing rows or change the references, then apply again`, failure.detail)
 	assert.NotContains(t, failure.detail, "99")
 }
 
@@ -1914,7 +1915,7 @@ func TestClassifyApplyFailureDuplicateKey(t *testing.T) {
 	failure := classifyApplyFailure(err, failedStep{table: "users"})
 
 	assert.False(t, failure.retryable, "duplicates stay until someone removes or merges them")
-	assert.Equal(t, `existing rows in "users" hold duplicate values that unique key "users_email_key" does not allow; remove or merge the duplicates, then apply again`, failure.detail)
+	assert.Equal(t, `existing rows in "users" hold duplicate values that unique key "users_email_key" does not allow. Remove or merge the duplicates, then apply again`, failure.detail)
 	assert.NotContains(t, failure.detail, "ada@example.com")
 }
 
@@ -1927,8 +1928,8 @@ func TestClassifyApplyFailureTooManyColumns(t *testing.T) {
 	failure := classifyApplyFailure(err, failedStep{table: "events"})
 
 	assert.False(t, failure.retryable, "the table stays at the limit until someone rebuilds it")
-	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
-		`copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failure.detail)
+	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011). `+
+		`Copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failure.detail)
 }
 
 // Only a failure that a retry cannot clear ends the apply at once. Rows that
@@ -1944,8 +1945,8 @@ func TestClassifyApplyFailureRetriesOnlyWhatARetryCanClear(t *testing.T) {
 
 	check := classifyApplyFailure(brokenCheck, failedStep{schema: "public", table: "users", sql: validateSQL, validates: validates})
 	assert.False(t, check.retryable, "rows that break the check do not change between retries")
-	assert.Equal(t, `existing rows in "users" break check constraint "users_name_check"; `+
-		"list them with `SELECT * FROM public.users WHERE NOT length(name) > 0 LIMIT 20`; fix those rows, then apply again", check.detail)
+	assert.Equal(t, `existing rows in "public"."users" break check constraint "users_name_check". `+
+		"List them with `SELECT * FROM public.users WHERE NOT length(name) > 0 LIMIT 20`. Fix those rows, then apply again", check.detail)
 
 	budget := classifyApplyFailure(lockBudget, failedStep{table: "users", sql: validateSQL, validates: validates})
 	assert.True(t, budget.retryable, "lock contention can subside before the next retry")
@@ -1953,7 +1954,7 @@ func TestClassifyApplyFailureRetriesOnlyWhatARetryCanClear(t *testing.T) {
 
 	dropped := classifyApplyFailure(connection, failedStep{table: "users", sql: validateSQL, validates: validates})
 	assert.True(t, dropped.retryable, "a connection can come back before the next retry")
-	assert.Equal(t, "PostgreSQL schema change failed; see server logs", dropped.detail)
+	assert.Equal(t, "PostgreSQL schema change failed. See the server logs", dropped.detail)
 }
 
 // A trigger or function in the database that raises on the statement, such
@@ -1968,7 +1969,7 @@ func TestClassifyApplyFailureRaisedByDatabaseCode(t *testing.T) {
 
 		assert.False(t, failure.retryable, code)
 		assert.Equal(t, `a trigger or function in the database refused the statement on "orders" (SQLSTATE `+code+
-			`); its message is in the server log; change or disable it, then apply again`, failure.detail)
+			`). Its message is in the server log. Change or disable it, then apply again`, failure.detail)
 		assert.NotContains(t, failure.detail, "DBA policy")
 	}
 }
@@ -1991,7 +1992,7 @@ func TestInvalidIndexBuildRaisedByDatabaseCodeIsTerminal(t *testing.T) {
 
 		assert.False(t, invalidIndexRetryable(invalidErr), code)
 		assert.Equal(t, `this build left its own invalid index "public"."orders_total_idx" on the target after a trigger or function in the database refused it (SQLSTATE `+code+
-			`); change the database code that refused it, or disable it, then apply again; its message is in the server log, and the next apply removes the leftover and rebuilds the index`,
+			`). Change the database code that refused it, or disable it, then apply again. Its message is in the server log, and the next apply removes the leftover and rebuilds the index`,
 			invalidIndexDetail(invalidErr))
 	}
 
@@ -2009,7 +2010,7 @@ func TestClassifyApplyFailureNamesAnUnclassifiedSQLSTATE(t *testing.T) {
 	failure := classifyApplyFailure(fmt.Errorf("execute: %w", &pgconn.PgError{Code: "XX000", Message: "internal detail"}), failedStep{table: "orders"})
 
 	assert.True(t, failure.retryable)
-	assert.Equal(t, "PostgreSQL schema change failed (SQLSTATE XX000); see server logs", failure.detail)
+	assert.Equal(t, "PostgreSQL schema change failed (SQLSTATE XX000). See the server logs", failure.detail)
 }
 
 // A statement the server refuses for a missing grant, such as a foreign key
@@ -2021,7 +2022,7 @@ func TestClassifyApplyFailureMissingGrant(t *testing.T) {
 	failure := classifyApplyFailure(err, failedStep{table: "orders"})
 
 	assert.True(t, failure.retryable)
-	assert.Equal(t, `the engine role lacks a privilege the statement on "orders" needs, such as REFERENCES on the table a foreign key references; the server log names it; grant it, then retry`, failure.detail)
+	assert.Equal(t, `the engine role lacks a privilege the statement on "orders" needs, such as REFERENCES on the table a foreign key references. The server log names it. Grant it, then retry`, failure.detail)
 }
 
 // A statement the server refuses because other objects depend on what it
@@ -2042,19 +2043,19 @@ func TestClassifyApplyFailureDependentObjects(t *testing.T) {
 	t.Run("names the dependents", func(t *testing.T) {
 		failure := classifyApplyFailure(refusal("publication of table orders in publication orders_pub depends on column amt of table orders\nview order_totals depends on column amt of table orders"), failedStep{table: "orders"})
 		assert.False(t, failure.retryable, "the dependency stays until someone removes it")
-		assert.Equal(t, `other objects depend on what the statement on "orders" drops: publication of table orders in publication orders_pub depends on column amt of table orders, view order_totals depends on column amt of table orders; remove the dependency, then apply again`, failure.detail)
+		assert.Equal(t, `other objects depend on what the statement on "orders" drops: publication of table orders in publication orders_pub depends on column amt of table orders, view order_totals depends on column amt of table orders. Remove the dependency, then apply again`, failure.detail)
 	})
 
 	t.Run("cuts a long list", func(t *testing.T) {
 		failure := classifyApplyFailure(refusal(strings.Repeat("view v depends on column amt of table orders\n", 20)), failedStep{table: "orders"})
-		assert.Contains(t, failure.detail, "…; remove the dependency, then apply again")
+		assert.Contains(t, failure.detail, "…. Remove the dependency, then apply again")
 		assert.Less(t, len([]rune(failure.detail)), maxDependentObjectsDetailLen+120)
 	})
 
 	t.Run("points at the server log without a list", func(t *testing.T) {
 		failure := classifyApplyFailure(refusal(""), failedStep{table: "orders"})
 		assert.False(t, failure.retryable)
-		assert.Equal(t, `other objects depend on what the statement on "orders" drops, such as a publication that names the column; the server log names them; remove the dependency, then apply again`, failure.detail)
+		assert.Equal(t, `other objects depend on what the statement on "orders" drops, such as a publication that names the column. The server log names them. Remove the dependency, then apply again`, failure.detail)
 	})
 }
 
@@ -2427,7 +2428,7 @@ func TestApplyClassifiesRequestedConcurrentBuildCancel(t *testing.T) {
 	}, backgroundApplyDeadline, 10*time.Millisecond)
 	terminal := pollProgress(t, eng, key)
 	assert.Equal(t, engine.StateCancelled, terminal.State)
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."users_email_idx" was removed`, terminal.ErrorMessage)
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public"."users_email_idx" was removed`, terminal.ErrorMessage)
 }
 
 func TestApplyKeepsCancelledOutcomeWhenIndexCleanupFails(t *testing.T) {
@@ -2452,7 +2453,7 @@ func TestApplyKeepsCancelledOutcomeWhenIndexCleanupFails(t *testing.T) {
 	}, backgroundApplyDeadline, 10*time.Millisecond)
 	terminal := pollProgress(t, eng, key)
 	assert.Equal(t, engine.StateCancelled, terminal.State)
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."pgsprite_abandoned_42" remains until an operator removes it; see the PostgreSQL invalid-index recovery guidance`, terminal.ErrorMessage)
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public"."pgsprite_abandoned_42" remains until someone removes it. See the PostgreSQL invalid-index recovery guidance`, terminal.ErrorMessage)
 }
 
 // A build cancelled from outside SchemaBot — an operator's pg_cancel_backend,
@@ -2632,7 +2633,7 @@ func TestCancelOfAValidationNamesItsBound(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, engine.IsUnsupportedOperation(err))
 	assert.True(t, engine.DeclinesRunningStepOnly(err), "the decline speaks for the running validation, so a queued step can still be cancelled")
-	assert.Equal(t, "A running constraint validation cannot be cancelled: it ends on its own within 1d, and leaves the constraint NOT VALID if the scan does not finish", err.Error())
+	assert.Equal(t, "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint `NOT VALID` if the scan runs out of time", err.Error())
 	assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a refused cancel leaves the validation running")
 
 	ctx, cancel := context.WithTimeout(t.Context(), backgroundApplyDeadline)
@@ -3695,7 +3696,7 @@ func TestBuildIndexConcurrentlyCleansUpAnOperatorCancelledBuild(t *testing.T) {
 
 	require.Error(t, err)
 	assert.True(t, isCancellation(err))
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."users_email_idx" was removed`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public"."users_email_idx" was removed`, cancelledIndexCleanupDetail(err))
 	require.Len(t, calls.drop, 1)
 	assert.Equal(t, concurrentIndexDDL, calls.drop[0].sql)
 	assert.Equal(t, executor.ConcurrentBudget{CallerOwned: true}, calls.drop[0].budget)
@@ -3734,7 +3735,7 @@ func TestBuildIndexConcurrentlyReportsAnUndroppableLeftoverAsQuarantined(t *test
 
 	require.Error(t, err)
 	assert.True(t, isCancellation(err))
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."users_email_idx" remains quarantined as "public"."pgsprite_abandoned_42" because the server refuses to drop it concurrently; an operator must remove it, see the PostgreSQL invalid-index recovery guidance`,
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public"."users_email_idx" remains quarantined as "public"."pgsprite_abandoned_42" because the server refuses to drop it concurrently. Remove it yourself, following the PostgreSQL invalid-index recovery guidance`,
 		cancelledIndexCleanupDetail(err))
 	assert.Contains(t, logs.String(), "level=WARN")
 	assert.Contains(t, logs.String(), "skipped=1")
@@ -3755,7 +3756,7 @@ func TestBuildIndexConcurrentlyReportsAnAlreadyGoneLeftover(t *testing.T) {
 
 	require.Error(t, err)
 	assert.True(t, isCancellation(err))
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."users_email_idx" was already gone when the cleanup ran`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public"."users_email_idx" was already gone when the cleanup ran`, cancelledIndexCleanupDetail(err))
 }
 
 func TestBuildIndexConcurrentlyKeepsCancelledOutcomeWhenCleanupFails(t *testing.T) {
@@ -3771,7 +3772,7 @@ func TestBuildIndexConcurrentlyKeepsCancelledOutcomeWhenCleanupFails(t *testing.
 
 	require.Error(t, err)
 	assert.True(t, isCancellation(err))
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."pgsprite_abandoned_42" remains until an operator removes it; see the PostgreSQL invalid-index recovery guidance`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public"."pgsprite_abandoned_42" remains until someone removes it. See the PostgreSQL invalid-index recovery guidance`, cancelledIndexCleanupDetail(err))
 	assert.Contains(t, logs.String(), `index=pgsprite_abandoned_42`)
 	require.Len(t, calls.drop, 1)
 }
@@ -3787,7 +3788,7 @@ func TestBuildIndexConcurrentlyDescribesBothNamesWhenCleanupDoesNotExposeIdentit
 	err := buildIndexConcurrently(t.Context(), nil, change, newTestTracker(t), slog.New(slog.DiscardHandler))
 
 	require.Error(t, err)
-	assert.Equal(t, `Concurrent index build cancelled; the invalid index remains under "public"."users_email_idx" or an identity-derived pgsprite_abandoned_<oid> name; query pg_index joined to pg_class for invalid indexes on the table, then follow the PostgreSQL invalid-index recovery guidance`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled. The invalid index remains under "public"."users_email_idx" or an identity-derived pgsprite_abandoned_<oid> name. Query pg_index joined to pg_class for invalid indexes on the table, then follow the PostgreSQL invalid-index recovery guidance`, cancelledIndexCleanupDetail(err))
 }
 
 func TestCancelledIndexCleanupDetailSanitizesIdentifier(t *testing.T) {
@@ -3797,7 +3798,7 @@ func TestCancelledIndexCleanupDetailSanitizesIdentifier(t *testing.T) {
 		dropped: []executor.DroppedIndex{{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}},
 	}
 
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public".U&"users/email\000aidx" was removed`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public".U&"users/email\000aidx" was removed`, cancelledIndexCleanupDetail(err))
 }
 
 func TestBuildIndexConcurrentlyCleansUpCancelledBuildWithUnobservableBuilder(t *testing.T) {
@@ -3810,7 +3811,7 @@ func TestBuildIndexConcurrentlyCleansUpCancelledBuildWithUnobservableBuilder(t *
 	err := buildIndexConcurrently(t.Context(), nil, change, newTestTracker(t), slog.New(slog.DiscardHandler))
 
 	require.Error(t, err)
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."users_email_idx" was removed`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public"."users_email_idx" was removed`, cancelledIndexCleanupDetail(err))
 	require.Len(t, calls.drop, 1)
 }
 
@@ -3826,7 +3827,7 @@ func TestBuildIndexConcurrentlyCleansUpAnOperatorCancelledRebuild(t *testing.T) 
 	err := buildIndexConcurrently(t.Context(), nil, change, newTestTracker(t), slog.New(slog.DiscardHandler))
 
 	require.Error(t, err)
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."users_email_idx" was removed`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled. Invalid index "public"."users_email_idx" was removed`, cancelledIndexCleanupDetail(err))
 	require.Len(t, calls.rebuild, 1)
 	require.Len(t, calls.drop, 1)
 }
@@ -4012,7 +4013,7 @@ func TestBuildIndexConcurrentlyNamesTheBoundThatEndedTheBuild(t *testing.T) {
 			require.NotNil(t, r, "a bound-ended build that left nothing is a refusal")
 			assert.Equal(t, "concurrent-index-bound-exceeded", r.reason)
 			assert.Contains(t, r.detail, "postgres.concurrent_index_max_duration (5ms)")
-			assert.Contains(t, r.detail, "raise postgres.concurrent_index_max_duration and re-run")
+			assert.Contains(t, r.detail, "Raise postgres.concurrent_index_max_duration and re-run")
 		})
 	}
 }
@@ -4048,7 +4049,7 @@ func TestBuildIndexConcurrentlyRefusesARecoveryTheBoundEnded(t *testing.T) {
 			name:         "the bound ends the recovery before it leaves an index",
 			rebuild:      fmt.Errorf("drop abandoned index: %w", context.DeadlineExceeded),
 			wantDrops:    0,
-			wantInDetail: "raise postgres.concurrent_index_max_duration and re-run",
+			wantInDetail: "Raise postgres.concurrent_index_max_duration and re-run",
 		},
 	}
 	for _, tc := range cases {
@@ -4241,7 +4242,7 @@ func TestInvalidIndexDetailMatchesVerdictOwnership(t *testing.T) {
 			name: "build in flight says wait and names the builder, never a drop",
 			err: &executor.InvalidIndexError{Schema: "public", Index: "big_ref_idx", Table: "orders",
 				BuilderPID: 4242, Cleanup: executor.ErrInvalidIndexBuildInFlight},
-			wantDetail:    []string{`"public"."big_ref_idx"`, "backend 4242", "still building it", "wait"},
+			wantDetail:    []string{`"public"."big_ref_idx"`, "backend 4242", "still building it", "Wait"},
 			wantNotDetail: []string{"retry removes it", "drop", "db-internal-1"},
 		},
 		{
@@ -4262,7 +4263,7 @@ func TestInvalidIndexDetailMatchesVerdictOwnership(t *testing.T) {
 			name: "entry on another table with no inspected table name still re-plans",
 			err: &executor.InvalidIndexError{Schema: "public", Index: "big_ref_idx",
 				Cleanup: executor.ErrInvalidIndexOnOtherTable},
-			wantDetail:    []string{`"public"."big_ref_idx"`, "different table;", "re-plan"},
+			wantDetail:    []string{`"public"."big_ref_idx"`, "different table.", "re-plan"},
 			wantNotDetail: []string{"retry removes it", "drop", `("")`},
 		},
 		{
@@ -4387,7 +4388,7 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 		detail := failure.detail
 		assert.True(t, strings.HasPrefix(detail, `recovering abandoned invalid index "public"."orders_ref_idx" failed: `), detail)
 		assert.Contains(t, detail, "lock budget")
-		assert.Contains(t, detail, "retry once lock contention subsides")
+		assert.Contains(t, detail, "Retry once lock contention subsides")
 	})
 
 	t.Run("pool too small stays a permanent refusal and names the index before the pool remedy", func(t *testing.T) {
@@ -4397,7 +4398,7 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 		assert.Equal(t, "pool-too-small", r.reason)
 		detail := recoveryContextDetail(err, r.detail)
 		assert.True(t, strings.HasPrefix(detail, `recovering abandoned invalid index "public"."orders_ref_idx" failed: `), detail)
-		assert.Contains(t, detail, "raise the pool size")
+		assert.Contains(t, detail, "Raise the pool size")
 	})
 
 	t.Run("a fresh invalid-index verdict from the recovery is the outcome", func(t *testing.T) {
@@ -4418,7 +4419,7 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 		r := classifyRefusal(err, "orders")
 		require.NotNil(t, r)
 		detail := recoveryContextDetail(err, r.detail)
-		assert.Equal(t, `index "public"."orders_ref_idx" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; correct the rows, then re-run`, detail)
+		assert.Equal(t, `index "public"."orders_ref_idx" was not built: rows duplicate its key (23505), and its invalid leftover was dropped. Correct the rows, then re-run`, detail)
 	})
 
 	// The lead counts against the detail's budget, so a finder that fits a
@@ -4436,7 +4437,7 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 			step, err := build(pad + 1)
 			rows, ok := findViolatingRows(err, step)
 			require.True(t, ok)
-			if !strings.Contains(rowFaultDetail(rows, step.table, ""), "list them with") {
+			if !strings.Contains(rowFaultDetail(rows, step, ""), "List them with") {
 				break
 			}
 			pad++
@@ -4445,18 +4446,18 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 		step, err := build(pad)
 		rows, ok := findViolatingRows(err, step)
 		require.True(t, ok)
-		require.Contains(t, rowFaultDetail(rows, step.table, ""), "list them with")
+		require.Contains(t, rowFaultDetail(rows, step, ""), "List them with")
 
 		detail := classifyApplyFailure(err, step).detail
 		assert.True(t, strings.HasPrefix(detail, lead), detail)
-		assert.NotContains(t, detail, "list them with")
-		assert.True(t, strings.HasSuffix(detail, "; fix those rows, then apply again"), detail)
+		assert.NotContains(t, detail, "List them with")
+		assert.True(t, strings.HasSuffix(detail, ". Fix those rows, then apply again"), detail)
 		assert.LessOrEqual(t, len([]rune(detail)), presentation.MaxErrorLen)
 	})
 
 	t.Run("a failure outside any recovery is left alone", func(t *testing.T) {
-		detail := recoveryContextDetail(errors.New("connection reset"), "PostgreSQL schema change failed; see server logs")
-		assert.Equal(t, "PostgreSQL schema change failed; see server logs", detail)
+		detail := recoveryContextDetail(errors.New("connection reset"), "PostgreSQL schema change failed. See the server logs")
+		assert.Equal(t, "PostgreSQL schema change failed. See the server logs", detail)
 	})
 }
 
@@ -4870,9 +4871,9 @@ func TestFindViolatingRowsNamesOnlyTheValidatedCheck(t *testing.T) {
 
 	rows, ok := findViolatingRows(fmt.Errorf("validate: %w", violation), step)
 	require.True(t, ok)
-	detail := rowFaultDetail(rows, step.table, "")
-	assert.Equal(t, `existing rows in "accounts" break check constraint "accounts_balance_check"; `+
-		"list them with `SELECT * FROM public.accounts WHERE NOT balance >= 0 LIMIT 20`; fix those rows, then apply again", detail)
+	detail := rowFaultDetail(rows, step, "")
+	assert.Equal(t, `existing rows in "public"."accounts" break check constraint "accounts_balance_check". `+
+		"List them with `SELECT * FROM public.accounts WHERE NOT balance >= 0 LIMIT 20`. Fix those rows, then apply again", detail)
 	assert.NotContains(t, detail, "Failing row")
 	assert.NotContains(t, detail, "-5")
 
@@ -4925,65 +4926,65 @@ func TestFindViolatingRowsNamesEachFaultAndItsRows(t *testing.T) {
 			name: "duplicates under a unique index",
 			err:  &pgconn.PgError{Code: sqlstateUniqueViolation, ConstraintName: "users_email_key", Detail: "Key (email)=(ada@example.com) is duplicated."},
 			step: failedStep{schema: "app", table: "users", sql: "CREATE UNIQUE INDEX CONCURRENTLY users_email_key ON app.users (lower(email)) WHERE deleted_at IS NULL"},
-			detail: `existing rows in "users" hold duplicate values that unique key "users_email_key" does not allow; ` +
-				"list them with `SELECT lower(email), count(*) FROM ONLY app.users WHERE lower(email) IS NOT NULL AND deleted_at IS NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20`; " +
-				"remove or merge the duplicates, then apply again",
+			detail: `existing rows in "app"."users" hold duplicate values that unique key "users_email_key" does not allow. ` +
+				"List them with `SELECT lower(email), count(*) FROM ONLY app.users WHERE lower(email) IS NOT NULL AND deleted_at IS NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20`. " +
+				"Remove or merge the duplicates, then apply again",
 		},
 		{
 			name: "duplicates under a unique key that treats NULLs as equal",
 			err:  &pgconn.PgError{Code: sqlstateUniqueViolation, ConstraintName: "users_team_handle_key"},
 			step: failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users ADD CONSTRAINT users_team_handle_key UNIQUE NULLS NOT DISTINCT (team_id, handle)"},
-			detail: `existing rows in "users" hold duplicate values that unique key "users_team_handle_key" does not allow; ` +
-				"list them with `SELECT team_id, handle, count(*) FROM ONLY app.users GROUP BY 1, 2 HAVING count(*) > 1 LIMIT 20`; " +
-				"remove or merge the duplicates, then apply again",
+			detail: `existing rows in "app"."users" hold duplicate values that unique key "users_team_handle_key" does not allow. ` +
+				"List them with `SELECT team_id, handle, count(*) FROM ONLY app.users GROUP BY 1, 2 HAVING count(*) > 1 LIMIT 20`. " +
+				"Remove or merge the duplicates, then apply again",
 		},
 		{
 			name: "rows that reference a missing parent",
 			err:  &pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "orders_user_id_fkey", Detail: `Key (user_id)=(99) is not present in table "users".`},
 			step: failedStep{schema: "app", table: "orders", sql: "ALTER TABLE app.orders VALIDATE CONSTRAINT orders_user_id_fkey",
 				validates: &schemadiff.ConstraintValidation{Constraint: "orders_user_id_fkey", Def: "FOREIGN KEY (user_id) REFERENCES app.users(id) NOT VALID"}},
-			detail: `existing rows in "orders" reference rows missing from app.users, so they break foreign key "orders_user_id_fkey"; ` +
-				"list them with `SELECT c.user_id FROM ONLY app.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.users p WHERE p.id = c.user_id) LIMIT 20`; " +
-				"add the missing rows or change the references, then apply again",
+			detail: `existing rows in "app"."orders" reference rows missing from app.users, so they break foreign key "orders_user_id_fkey". ` +
+				"List them with `SELECT c.user_id FROM ONLY app.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.users p WHERE p.id = c.user_id) LIMIT 20`. " +
+				"Add the missing rows or change the references, then apply again",
 		},
 		{
 			name: "MATCH FULL rows with a missing parent or a partly NULL key",
 			err:  &pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "lines_order_fkey", Detail: "MATCH FULL does not allow mixing of null and nonnull key values."},
 			step: failedStep{schema: "app", table: "lines", sql: "ALTER TABLE app.lines ADD CONSTRAINT lines_order_fkey FOREIGN KEY (shop_id, order_id) REFERENCES app.orders (shop_id, id) MATCH FULL"},
-			detail: `existing rows in "lines" break MATCH FULL foreign key "lines_order_fkey"; ` +
-				"list them with `SELECT c.shop_id, c.order_id FROM ONLY app.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; " +
-				"add the missing rows to app.orders, or set every key column or none, then apply again",
+			detail: `existing rows in "app"."lines" break MATCH FULL foreign key "lines_order_fkey". ` +
+				"List them with `SELECT c.shop_id, c.order_id FROM ONLY app.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`. " +
+				"Add the missing rows to app.orders, or set every key column or none, then apply again",
 		},
 		{
 			name: "MATCH FULL rows whose recorded definition names the parent unqualified outside public",
 			err:  &pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "lines_order_fkey", Detail: "MATCH FULL does not allow mixing of null and nonnull key values."},
 			step: failedStep{schema: "shop", table: "lines", sql: "ALTER TABLE shop.lines VALIDATE CONSTRAINT lines_order_fkey",
 				validates: &schemadiff.ConstraintValidation{Constraint: "lines_order_fkey", Def: "FOREIGN KEY (shop_id, order_id) REFERENCES orders(shop_id, id) MATCH FULL NOT VALID", ParentSchema: "shop"}},
-			detail: `existing rows in "lines" break MATCH FULL foreign key "lines_order_fkey"; ` +
-				"list them with `SELECT c.shop_id, c.order_id FROM ONLY shop.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM shop.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; " +
-				"add the missing rows to shop.orders, or set every key column or none, then apply again",
+			detail: `existing rows in "shop"."lines" break MATCH FULL foreign key "lines_order_fkey". ` +
+				"List them with `SELECT c.shop_id, c.order_id FROM ONLY shop.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM shop.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`. " +
+				"Add the missing rows to shop.orders, or set every key column or none, then apply again",
 		},
 		{
 			name: "NULLs under the check a SET NOT NULL validates first",
 			err:  &pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "users_name_not_null"},
 			step: failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users VALIDATE CONSTRAINT users_name_not_null",
 				validates: &schemadiff.ConstraintValidation{Constraint: "users_name_not_null", Def: "CHECK ((name IS NOT NULL)) NOT VALID"}},
-			detail: `existing rows in "users" hold NULL in column "name", which NOT NULL does not allow; ` +
-				"list them with `SELECT * FROM app.users WHERE name IS NULL LIMIT 20`; give each of them a value, then apply again",
+			detail: "existing rows in \"app\".\"users\" hold `NULL` in column \"name\", which `NOT NULL` does not allow. " +
+				"List them with `SELECT * FROM app.users WHERE name IS NULL LIMIT 20`. Give each of them a value, then apply again",
 		},
 		{
 			name: "NULLs under SET NOT NULL",
 			err:  &pgconn.PgError{Code: sqlstateNotNullViolation, ColumnName: "name"},
 			step: failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users ALTER COLUMN name SET NOT NULL"},
-			detail: `existing rows in "users" hold NULL in column "name", which NOT NULL does not allow; ` +
-				"list them with `SELECT * FROM app.users WHERE name IS NULL LIMIT 20`; give each of them a value, then apply again",
+			detail: "existing rows in \"app\".\"users\" hold `NULL` in column \"name\", which `NOT NULL` does not allow. " +
+				"List them with `SELECT * FROM app.users WHERE name IS NULL LIMIT 20`. Give each of them a value, then apply again",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rows, ok := findViolatingRows(fmt.Errorf("apply: %w", tc.err), tc.step)
 			require.True(t, ok)
-			detail := rowFaultDetail(rows, tc.step.table, "")
+			detail := rowFaultDetail(rows, tc.step, "")
 			assert.Equal(t, tc.detail, detail)
 			assert.NotContains(t, detail, "ada@example.com")
 			assert.NotContains(t, detail, "99")
@@ -4997,7 +4998,7 @@ func TestFindViolatingRowsNamesEachFaultAndItsRows(t *testing.T) {
 // than cut or rewritten, since such a query does not list the rows the
 // server refused. The detail still names the fault and the fix.
 func TestRowFaultDetailLeavesOutAFinderTheSurfacesWouldChange(t *testing.T) {
-	const plain = `existing rows in "users" break check constraint "users_name_check"; fix those rows, then apply again`
+	const plain = `existing rows in "app"."users" break check constraint "users_name_check". Fix those rows, then apply again`
 	for name, check := range map[string]string{
 		"too long for the clamp":     "name <> '" + strings.Repeat("x", 400) + "'",
 		"a backtick":                 "name <> 'a`b'",
@@ -5008,7 +5009,7 @@ func TestRowFaultDetailLeavesOutAFinderTheSurfacesWouldChange(t *testing.T) {
 			step := failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users ADD CONSTRAINT users_name_check CHECK (" + check + ")"}
 			rows, ok := findViolatingRows(&pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "users_name_check"}, step)
 			require.True(t, ok)
-			assert.Equal(t, plain, rowFaultDetail(rows, step.table, ""))
+			assert.Equal(t, plain, rowFaultDetail(rows, step, ""))
 		})
 	}
 }
@@ -5021,8 +5022,8 @@ func TestFindViolatingRowsGivesNoFinderFromAnotherConstraintsRecord(t *testing.T
 		validates: &schemadiff.ConstraintValidation{Constraint: "orders_shop_id_fkey", Def: "FOREIGN KEY (shop_id) REFERENCES app.shops(id) NOT VALID"}}
 	rows, ok := findViolatingRows(&pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "orders_user_id_fkey"}, step)
 	require.True(t, ok)
-	assert.Equal(t, `existing rows in "orders" break foreign key "orders_user_id_fkey": they reference rows that do not exist; `+
-		"add the missing rows or change the references, then apply again", rowFaultDetail(rows, step.table, ""))
+	assert.Equal(t, `existing rows in "app"."orders" break foreign key "orders_user_id_fkey": they reference rows that do not exist. `+
+		"Add the missing rows or change the references, then apply again", rowFaultDetail(rows, step, ""))
 }
 
 // A size refusal reads in units a person compares at a glance and names the
@@ -5101,7 +5102,7 @@ func failedDataFaultDrop(name string, found error) error {
 // the rerun's recovery to remove: the engine sends no more work to a server
 // short of a resource.
 func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
-	const remedyRest = `, then re-run; the rerun removes the invalid index once it proves no build holds it`
+	const remedyRest = `, then re-run. The rerun removes the invalid index once it proves no build holds it`
 	for name, tc := range map[string]struct {
 		build   error
 		cleanup error
@@ -5109,48 +5110,48 @@ func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
 	}{
 		"disk full, own leftover": {
 			build: &pgconn.PgError{Code: "53100", Message: `could not extend file "base/16384/16390": No space left on device`}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server ran out of disk or shared memory space (53100), and its invalid leftover is still checked on every write; ` +
-				`free disk space or shared memory on the server` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of disk or shared memory space (53100), and its invalid leftover is still checked on every write. ` +
+				`Free disk space or shared memory on the server` + remedyRest,
 		},
 		"disk full, leftover not proven its own": {
 			build: &pgconn.PgError{Code: "53100"}, cleanup: executor.ErrAbandonmentUnproven,
-			detail: `index "public"."users_email_idx" was not built: the server ran out of disk or shared memory space (53100), and an invalid index not proven its own holds the name; ` +
-				`free disk space or shared memory on the server` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of disk or shared memory space (53100), and an invalid index not proven its own holds the name. ` +
+				`Free disk space or shared memory on the server` + remedyRest,
 		},
 		"out of memory": {
 			build: &pgconn.PgError{Code: "53200"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server ran out of memory or locks (53200), and its invalid leftover is still checked on every write; ` +
-				`lower maintenance_work_mem or raise max_locks_per_transaction, which takes a restart` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of memory or locks (53200), and its invalid leftover is still checked on every write. ` +
+				`Lower maintenance_work_mem or raise max_locks_per_transaction, which takes a restart` + remedyRest,
 		},
 		"no connection slot": {
 			build: &pgconn.PgError{Code: "53300"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server had no connection slot left (53300), and its invalid leftover is still checked on every write; ` +
-				`free connection slots or raise max_connections, which takes a restart` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the server had no connection slot left (53300), and its invalid leftover is still checked on every write. ` +
+				`Free connection slots or raise max_connections, which takes a restart` + remedyRest,
 		},
 		"temp_file_limit is named with its value": {
 			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (8192kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the build hit temp_file_limit of 8192kB (53400), and its invalid leftover is still checked on every write; ` +
-				`raise temp_file_limit` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the build hit temp_file_limit of 8192kB (53400), and its invalid leftover is still checked on every write. ` +
+				`Raise temp_file_limit` + remedyRest,
 		},
 		"a configured limit raised with other text renders none of it": {
 			build: &pgconn.PgError{Code: "53400", Message: "row value secret@example.com exceeds limit"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
-				`raise the setting or fix the function` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write. ` +
+				`Raise the setting or fix the function` + remedyRest,
 		},
 		"a temp_file_limit lookalike carrying text renders none of it": {
 			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (secret@example.com kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
-				`raise the setting or fix the function` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write. ` +
+				`Raise the setting or fix the function` + remedyRest,
 		},
 		"configured limit without a message": {
 			build: &pgconn.PgError{Code: "53400"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
-				`raise the setting or fix the function` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write. ` +
+				`Raise the setting or fix the function` + remedyRest,
 		},
 		"another insufficient resource": {
 			build: &pgconn.PgError{Code: "53000"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a limit (53000), and its invalid leftover is still checked on every write; ` +
-				`free the resource or raise the limit` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a limit (53000), and its invalid leftover is still checked on every write. ` +
+				`Free the resource or raise the limit` + remedyRest,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -5189,15 +5190,15 @@ func TestBuildIndexConcurrentlyDropsTheIndexADataFaultLeft(t *testing.T) {
 	}{
 		"dropped": {
 			verdict: own(duplicate), drop: droppedOneIndex, drops: 1,
-			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; correct the rows, then re-run`,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover was dropped. Correct the rows, then re-run`,
 		},
 		"dropped after an expression failed on a row": {
 			verdict: own(expression), drop: droppedOneIndex, drops: 1,
-			detail: `index "public"."users_email_idx" was not built: the rows violate it (22012), and its invalid leftover was dropped; correct the rows, then re-run`,
+			detail: `index "public"."users_email_idx" was not built: the rows violate it (22012), and its invalid leftover was dropped. Correct the rows, then re-run`,
 		},
 		"already gone": {
 			verdict: own(duplicate), drop: droppedNothing, drops: 1,
-			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover was already gone; correct the rows, then re-run`,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover was already gone. Correct the rows, then re-run`,
 		},
 		"stepped over older debris": {
 			verdict: own(duplicate), drops: 1,
@@ -5205,8 +5206,8 @@ func TestBuildIndexConcurrentlyDropsTheIndexADataFaultLeft(t *testing.T) {
 				return executor.IndexRecoveryReport{Skipped: []executor.QuarantinedIndex{
 					{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}}}, nil
 			},
-			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and older invalid indexes stay quarantined; ` +
-				`an operator must drop them, named "public"."pgsprite_abandoned_42", since the server refuses to drop them concurrently (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and older invalid indexes stay quarantined. ` +
+				`An operator must drop them, named "public"."pgsprite_abandoned_42", since the server refuses to drop them concurrently (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 		"dropped one entry and stepped over another": {
 			verdict: own(duplicate), drops: 1,
@@ -5216,33 +5217,33 @@ func TestBuildIndexConcurrentlyDropsTheIndexADataFaultLeft(t *testing.T) {
 					Skipped: []executor.QuarantinedIndex{{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}},
 				}, nil
 			},
-			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and invalid indexes the server refuses to drop concurrently stay quarantined; ` +
-				`an operator must drop them, named "public"."pgsprite_abandoned_42" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and invalid indexes the server refuses to drop concurrently stay quarantined. ` +
+				`An operator must drop them, named "public"."pgsprite_abandoned_42" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 		"drop failed after quarantining the leftover": {
 			verdict: own(duplicate), drops: 1,
 			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "pgsprite_abandoned_42", Table: "users",
 				Cleanup: executor.ErrInvalidIndexBuilderUnobservable}),
-			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key; ` +
-				`an operator must drop it, named "public"."pgsprite_abandoned_42" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key. ` +
+				`An operator must drop it, named "public"."pgsprite_abandoned_42" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 		"another build now holds the name": {
 			verdict: own(duplicate), drops: 1,
 			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
 				BuilderPID: 7, Cleanup: executor.ErrInvalidIndexBuildInFlight}),
-			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and another build now holds the name; ` +
-				`correct the rows, then re-run once that build ends; leave its index, "public"."users_email_idx", alone`,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and another build now holds the name. ` +
+				`Correct the rows, then re-run once that build ends. Leave its index, "public"."users_email_idx", alone`,
 		},
 		"drop failed without saying where the leftover is": {
 			verdict: own(duplicate), drop: dropFailed(errors.New("lock not granted")), drops: 1,
-			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key; ` +
-				`an operator must drop it, under this name or a pgsprite_abandoned_<oid> name (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key. ` +
+				`An operator must drop it, under this name or a pgsprite_abandoned_<oid> name (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 		"not proven its own": {
 			verdict: &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
 				Build: duplicate, Cleanup: executor.ErrAbandonmentUnproven},
-			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and an invalid index not proven its own holds the name; ` +
-				`correct the rows, then re-run; the rerun removes the invalid index once it proves no build holds it`,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and an invalid index not proven its own holds the name. ` +
+				`Correct the rows, then re-run. The rerun removes the invalid index once it proves no build holds it`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -5313,35 +5314,35 @@ func TestBuildIndexConcurrentlyRefusesABuildTheBoundEnded(t *testing.T) {
 	}{
 		"dropped": {
 			drop:   droppedOneIndex,
-			detail: notBuilt + `and its invalid leftover was dropped; raise postgres.concurrent_index_max_duration, then re-run`,
+			detail: notBuilt + `and its invalid leftover was dropped. Raise postgres.concurrent_index_max_duration, then re-run`,
 		},
 		"already gone": {
 			drop:   droppedNothing,
-			detail: notBuilt + `and its invalid leftover was already gone; raise postgres.concurrent_index_max_duration, then re-run`,
+			detail: notBuilt + `and its invalid leftover was already gone. Raise postgres.concurrent_index_max_duration, then re-run`,
 		},
 		"stepped over older debris": {
 			drop: func() (executor.IndexRecoveryReport, error) {
 				return executor.IndexRecoveryReport{Skipped: []executor.QuarantinedIndex{
 					{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}}}, nil
 			},
-			detail: notBuilt + `and older invalid indexes stay quarantined; an operator must drop them, named "public"."pgsprite_abandoned_42", ` +
+			detail: notBuilt + `and older invalid indexes stay quarantined. An operator must drop them, named "public"."pgsprite_abandoned_42", ` +
 				`since the server refuses to drop them concurrently (see the PostgreSQL invalid-index recovery guidance), then raise postgres.concurrent_index_max_duration and re-run`,
 		},
 		"drop failed after quarantining the leftover": {
 			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "pgsprite_abandoned_42", Table: "users",
 				Cleanup: executor.ErrInvalidIndexBuilderUnobservable}),
-			detail: notBuilt + `and its invalid leftover is still checked on every write; an operator must drop it, named "public"."pgsprite_abandoned_42" ` +
+			detail: notBuilt + `and its invalid leftover is still checked on every write. An operator must drop it, named "public"."pgsprite_abandoned_42" ` +
 				`(see the PostgreSQL invalid-index recovery guidance), then raise postgres.concurrent_index_max_duration and re-run`,
 		},
 		"another build now holds the name": {
 			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
 				BuilderPID: 7, Cleanup: executor.ErrInvalidIndexBuildInFlight}),
-			detail: notBuilt + `and another build now holds the name; raise postgres.concurrent_index_max_duration, then re-run once that build ends; ` +
-				`leave its index, "public"."users_email_idx", alone`,
+			detail: notBuilt + `and another build now holds the name. Raise postgres.concurrent_index_max_duration, then re-run once that build ends. ` +
+				`Leave its index, "public"."users_email_idx", alone`,
 		},
 		"drop failed without saying where the leftover is": {
 			drop: dropFailed(errors.New("lock not granted")),
-			detail: notBuilt + `and its invalid leftover is still checked on every write; an operator must drop it, under this name or a pgsprite_abandoned_<oid> name ` +
+			detail: notBuilt + `and its invalid leftover is still checked on every write. An operator must drop it, under this name or a pgsprite_abandoned_<oid> name ` +
 				`(see the PostgreSQL invalid-index recovery guidance), then raise postgres.concurrent_index_max_duration and re-run`,
 		},
 	} {
@@ -5383,5 +5384,31 @@ func TestBuildIndexConcurrentlyLeavesABoundLeftoverOnAnotherTable(t *testing.T) 
 	require.Error(t, err)
 	assert.Empty(t, calls.drop)
 	assert.Nil(t, classifyRefusal(err, "users"))
-	assert.Contains(t, invalidIndexDetail(leaf), "the retry removes it and rebuilds the index under the same bound")
+	assert.Contains(t, invalidIndexDetail(leaf), "The retry removes it and rebuilds the index under the same bound")
+}
+
+// An apply can change a table named dup in two schemas, so the failure detail
+// names the table with its schema, in the same quoted form as the constraint
+// it names, rather than leaving the operator to guess which dup failed.
+func TestClassifyApplyFailureNamesTheTablesSchema(t *testing.T) {
+	step := failedStep{schema: "bulk", table: "dup"}
+
+	standby := &executor.SynchronousStandbyMissingError{StandbyNames: "replica_a", Required: 1, Hidden: 1}
+	assert.Contains(t, classifyApplyFailure(standby, step).detail, `the step on "bulk"."dup" was not run`)
+
+	raised := &pgconn.PgError{Code: sqlstateRaiseException, Message: "blocked"}
+	assert.Contains(t, classifyApplyFailure(raised, step).detail, `refused the statement on "bulk"."dup" (SQLSTATE `)
+
+	dependents := &pgconn.PgError{Code: "2BP01", Message: "cannot drop column", Detail: "view v depends on column w"}
+	assert.Contains(t, classifyApplyFailure(dependents, step).detail, `the statement on "bulk"."dup" drops: view v depends on column w`)
+
+	columns := &pgconn.PgError{Code: sqlstateTooManyColumns}
+	assert.Contains(t, classifyApplyFailure(columns, step).detail, `"bulk"."dup", or one of its partitions or child tables, has reached`)
+
+	validates := &schemadiff.ConstraintValidation{Constraint: "dup_w_ck", Def: "CHECK ((w > 0)) NOT VALID"}
+	broken := &pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "dup_w_ck"}
+	step.sql, step.validates = "ALTER TABLE bulk.dup VALIDATE CONSTRAINT dup_w_ck", validates
+	assert.Equal(t, `existing rows in "bulk"."dup" break check constraint "dup_w_ck". `+
+		"List them with `SELECT * FROM bulk.dup WHERE NOT w > 0 LIMIT 20`. Fix those rows, then apply again",
+		classifyApplyFailure(fmt.Errorf("validate: %w", broken), step).detail)
 }

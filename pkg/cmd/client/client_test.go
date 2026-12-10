@@ -519,6 +519,31 @@ func TestCallPlanAPI_SendsIgnoredNamespaces(t *testing.T) {
 	assert.NotContains(t, gotReq.SchemaFiles, "local_fixtures")
 }
 
+// An ignore_namespaces entry whose directory is gone removes nothing, so it is
+// not among the ignored namespaces the plan discloses, but the request still
+// names it: the server needs the configured list to stay silent about the
+// namespace's live tables.
+func TestCallPlanAPI_SendsIgnoreNamespacesWhoseDirectoryIsGone(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "payments"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "payments", "users.sql"), []byte("CREATE TABLE users (id INT)"), 0o644))
+
+	var gotReq apitypes.PlanRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(apitypes.PlanResponse{}))
+	}))
+	t.Cleanup(server.Close)
+
+	_, ignored, err := CallPlanAPI(server.URL, "orders", "postgres", "staging", dir, "", 0, PlanExclusions{Namespaces: []string{"ns85", "scratch_{env}"}}, false)
+	require.NoError(t, err)
+
+	assert.Empty(t, ignored)
+	assert.Empty(t, gotReq.IgnoredNamespaces)
+	assert.Equal(t, []string{"ns85", "scratch_staging"}, gotReq.IgnoreNamespaces)
+}
+
 // ignore_tables cannot be expressed by omission the way ignore_namespaces can
 // — the tables live on the target, not in the repository — so the entries have
 // to reach the server on the request itself or the plan proposes dropping the
@@ -643,11 +668,11 @@ func TestPlanAndApplyHelpers_SendRendersRolloutOnlyWhenTheCallerSaysSo(t *testin
 			return err
 		}, "/api/plan", false},
 		{"CallPlanAPIForTarget for a caller that renders the rollout", func() error {
-			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, "", true)
+			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, PlanNarrowing{}, true)
 			return err
 		}, "/api/plan", true},
 		{"CallPlanAPIForTarget for a caller that does not", func() error {
-			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, "", false)
+			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, PlanNarrowing{}, false)
 			return err
 		}, "/api/plan", false},
 		{"CallPlanAPIWithContext for a caller that renders the rollout", func() error {

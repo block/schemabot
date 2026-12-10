@@ -27,6 +27,15 @@ func (s *settledCutoverControlStore) GetByOperation(_ context.Context, _ int64, 
 	return s.cutover, nil
 }
 
+// UpdateMetadata rewrites the served cutover request's metadata, as the store
+// does under the request's row lock.
+func (s *settledCutoverControlStore) UpdateMetadata(ctx context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	if op != storage.ControlOperationCutover {
+		return false, nil
+	}
+	return updateServedRequestMetadata(ctx, s.cutover, update)
+}
+
 type settledCutoverStorage struct {
 	planControlStorage
 	controls *settledCutoverControlStore
@@ -58,28 +67,28 @@ func TestCutoverCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			name:       "the cutover ran and the schema change has since completed",
 			status:     storage.ControlRequestCompleted,
 			applyState: state.Apply.Completed,
-			want:       "the cutover ran. The schema change is now `completed`; the PR progress comment shows how it ended.",
+			want:       "the cutover ran. The schema change is now `completed`. The PR progress comment shows how it ended.",
 		},
 		{
 			name:       "the cutover failed and the schema change still waits for it",
 			status:     storage.ControlRequestFailed,
 			errMessage: "lock wait timed out on db-eu-west-1.internal",
 			applyState: state.Apply.WaitingForCutover,
-			want:       "the cutover request failed. The schema change is still waiting for cutover; the PR progress comment shows what is still waiting. To try again, comment `schemabot cutover apply-123 -e staging`.",
+			want:       "the cutover request failed. The schema change is still waiting for cutover. The PR progress comment shows what is still waiting. To try again, comment `schemabot cutover apply-123 -e staging`.",
 		},
 		{
 			name:       "the cutover failed and the schema change was since stopped",
 			status:     storage.ControlRequestFailed,
 			errMessage: "lock wait timed out on db-eu-west-1.internal",
 			applyState: state.Apply.Stopped,
-			want:       "the cutover request failed. The schema change is now `stopped`; the PR progress comment shows whether the cutover ran.",
+			want:       "the cutover request failed. The schema change is now `stopped`. The PR progress comment shows whether the cutover ran.",
 		},
 		{
 			name:       "the cutover's outcome was unconfirmed and the schema change has since completed",
 			status:     storage.ControlRequestFailed,
 			errMessage: "SchemaBot could not confirm the cutover: the database did not answer for 5 minutes after it was sent.",
 			applyState: state.Apply.Completed,
-			want:       "the cutover request failed. The schema change is now `completed`; the PR progress comment shows whether the cutover ran.",
+			want:       "the cutover request failed. The schema change is now `completed`. The PR progress comment shows whether the cutover ran.",
 			notWant:    "did not take effect",
 		},
 	}

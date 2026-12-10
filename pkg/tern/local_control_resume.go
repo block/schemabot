@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/state"
@@ -1691,17 +1692,18 @@ func (c *LocalClient) launchAtomicResume(ctx context.Context, apply *storage.App
 	// engine keys per-table progress on the same namespace/table pairs the
 	// tasks carry.
 	result, err := c.applyWithEngine(ctx, eng, &engine.ApplyRequest{
-		ApplyIdentifier: apply.ApplyIdentifier,
-		Database:        apply.Database,
-		PlanID:          plan.PlanIdentifier,
-		Changes:         changes,
-		TargetShards:    taskTargetShards(tasks),
-		SchemaFiles:     plan.SchemaFiles,
-		IgnoreTables:    plan.IgnoreTables(),
-		Options:         options,
-		ResumeState:     resumeState,
-		Credentials:     creds,
-		Logger:          c.logger.With(apply.IdentityLogAttrs()...),
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		Database:              apply.Database,
+		PlanID:                plan.PlanIdentifier,
+		Changes:               changes,
+		TargetShards:          taskTargetShards(tasks),
+		SchemaFiles:           plan.SchemaFiles,
+		IgnoreTables:          plan.IgnoreTables(),
+		Options:               options,
+		ResumeState:           resumeState,
+		Credentials:           creds,
+		Logger:                c.logger.With(apply.IdentityLogAttrs()...),
 		OnStateChange: func(rs *engine.ResumeState) error {
 			if rs == nil {
 				c.logger.Debug("OnStateChange: nil resume state", "apply_id", apply.ApplyIdentifier)
@@ -2531,17 +2533,18 @@ func (c *LocalClient) driveGroupFinalizer(ctx context.Context, apply *storage.Ap
 		"database", apply.Database,
 	)
 	result, err := c.applyWithEngine(ctx, eng, &engine.ApplyRequest{
-		ApplyIdentifier: apply.ApplyIdentifier,
-		Database:        apply.Database,
-		PlanID:          plan.PlanIdentifier,
-		Changes:         changes,
-		SchemaFiles:     plan.SchemaFiles,
-		IgnoreTables:    plan.IgnoreTables(),
-		Options:         apply.GetOptions().Map(),
-		ResumeState:     resumeState,
-		Credentials:     creds,
-		Logger:          c.logger.With(apply.IdentityLogAttrs()...),
-		OnStateChange:   saveResume,
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		Database:              apply.Database,
+		PlanID:                plan.PlanIdentifier,
+		Changes:               changes,
+		SchemaFiles:           plan.SchemaFiles,
+		IgnoreTables:          plan.IgnoreTables(),
+		Options:               apply.GetOptions().Map(),
+		ResumeState:           resumeState,
+		Credentials:           creds,
+		Logger:                c.logger.With(apply.IdentityLogAttrs()...),
+		OnStateChange:         saveResume,
 	})
 	if err != nil {
 		return settleApplyError(fmt.Errorf("group_finalizer %s (apply %s): %w", work, apply.ApplyIdentifier, err))
@@ -2923,7 +2926,7 @@ func failedTaskRefusingStart(tasks []*storage.Task) *storage.Task {
 // on the apply.
 func startRefusedForFailedTaskMessage(task *storage.Task) string {
 	return fmt.Sprintf("start refused: table %s failed before the apply was stopped (%s); plan the schema change again and apply the new plan",
-		task.TableName, settledTaskFailureMessage(task))
+		presentation.TaskReasonName(task), settledTaskFailureMessage(task))
 }
 
 // storedFailureAheadOfWork returns the task a previous drive failed permanently

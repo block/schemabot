@@ -12,7 +12,7 @@ import (
 // included, and only a flood past the cause's own bound is cut.
 func TestInlineBlockedCauseKeepsTheRemedy(t *testing.T) {
 	names := strings.Repeat(`"public"."daily_revenue_by_region", `, 14)
-	cause := "it changes the type of a column that views " + names + "read; outside SchemaBot, in one transaction, drop them, change the column, and recreate them, then plan again"
+	cause := "it changes the type of a column that views " + names + "read. Outside SchemaBot, in one transaction, drop them, change the column, and recreate them, then plan again"
 	assert.Greater(t, len([]rune(cause)), MaxErrorLen)
 	assert.Equal(t, cause, InlineBlockedCause(cause))
 	assert.True(t, strings.HasSuffix(InlineError(cause), "…"), "an error's bound would cut the remedy")

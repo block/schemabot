@@ -63,8 +63,12 @@ func (h *Handler) executeApply(
 	database := schemaResult.Database
 	dbType := schemaResult.Type
 	actionName := action.ApplyConfirm
+	// The plan the apply's --allow-unsafe was given against is disclosedPlan,
+	// as a stop for confirmation words it.
+	consentGivenOn := templates.UnsafeConsentGivenOnConfirmedPlan
 	if storedPlan != nil {
 		actionName = action.Apply
+		consentGivenOn = templates.UnsafeConsentGivenOnStartedPlan
 	}
 
 	// A refused automatic apply has no pending confirmation to resume.
@@ -84,14 +88,11 @@ func (h *Handler) executeApply(
 		return true
 	}
 
-	// apply-confirm names no target: it confirms the plan its apply posted, so
-	// a plan narrowed to one rollout member narrows the re-plan and the apply
-	// to that same member.
-	if result.Target == "" && disclosedPlan != nil && disclosedPlan.NarrowedTo != "" {
-		result.Target = disclosedPlan.NarrowedTo
-		h.logger.Info("apply narrowed to the rollout member its confirmed plan was made for",
+	if narrowed := narrowedLikeConfirmedPlan(result, disclosedPlan); narrowed.Target != result.Target || !slices.Equal(narrowed.Shards, result.Shards) {
+		h.logger.Info("apply narrowed to the rollout member and shards its confirmed plan was made for",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", disclosedPlan.NarrowedTo)
+			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", narrowed.Target, "narrowed_to_shards", narrowed.Shards)
+		result = narrowed
 	}
 	// Re-plan for drift detection
 	prNumber := int32(pr)
@@ -105,6 +106,7 @@ func (h *Handler) executeApply(
 		HeadSHA:           &schemaResult.HeadSHA,
 		SchemaPath:        schemaResult.SchemaPath,
 		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
+		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
 		IgnoreTables:      schemaResult.IgnoreTables,
 		DropTables:        schemaResult.DropTables,
 		SourceTrusted:     true,
@@ -113,6 +115,7 @@ func (h *Handler) executeApply(
 		// command carrying that decision is already resolved here.
 		GroupedExecution: storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover),
 		Target:           result.Target,
+		Shards:           result.Shards,
 	}
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
@@ -145,7 +148,7 @@ func (h *Handler) executeApply(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "action", actionName, "error", err)
 		h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-			"SchemaBot could not verify the current PR state. The apply was rejected; retry the command.")
+			"SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final PR freshness fetch failure")
 		return
 	}
@@ -207,7 +210,7 @@ func (h *Handler) executeApply(
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID)
 			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "the primary target has changes the confirmation did not cover")
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-				fmt.Sprintf("The comment this confirmation acts on showed target `%s` already at the desired schema, but it now has changes of its own, so nothing was applied. Run apply again for this environment to review and confirm the current plans.", primary))
+				fmt.Sprintf("The comment this confirmation acts on showed target %s already at the desired schema, but it now has changes of its own, so nothing was applied. Run apply again for this environment to review and confirm the current plans.", ui.CodeSpan(primary)))
 			return
 		case convergedRoundAccepts:
 		}
@@ -283,7 +286,7 @@ func (h *Handler) executeApply(
 		// confirmation, so an automatic apply rejects it here rather than
 		// pausing on a confirmation that would only be rejected in turn.
 		if storedPlan != nil && planResp.HasBlockedChanges() {
-			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, result, expectedPendingPlanID)
+			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, expectedPendingPlanID)
 			return
 		}
 		if !covered && storedPlan != nil {
@@ -303,7 +306,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"posted_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				cause, rolloutPreview, runsMemberWork); err != nil {
+				cause, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment showing the targets' changed plans, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -318,7 +321,7 @@ func (h *Handler) executeApply(
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
 				h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-					"The targets' plans changed before this apply could start. SchemaBot stopped the apply but could not record the confirmation; re-run `schemabot apply -e "+environment+"` to review them.")
+					"The targets' plans changed before this apply could start. SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review them.")
 			}
 			return
 		}
@@ -347,10 +350,10 @@ func (h *Handler) executeApply(
 		// the schema check reflects that the target is up to date, the same as the
 		// no-change plan path. A narrowed re-plan speaks for one target only, so
 		// it records nothing.
-		if planResp.NarrowedTo != "" {
-			h.logger.Info("narrowed target already has the change; stored check state is left unchanged",
+		if planNarrowed(planResp) {
+			h.logger.Info("narrowed re-plan has no changes; stored check state is left unchanged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
 			h.logger.Info("no-changes check after apply not stored because the PR is closed; the aggregate check is left alone",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
@@ -404,7 +407,7 @@ func (h *Handler) executeApply(
 	// statement newly resolved to blocked above instead, since how each
 	// statement runs is part of the confirmed plan it is held to.
 	if planResp.HasBlockedChanges() {
-		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, result, expectedPendingPlanID)
+		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, expectedPendingPlanID)
 		return
 	}
 
@@ -436,13 +439,13 @@ func (h *Handler) executeApply(
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, unverifiedReplan)
 			return
 		}
-		changedTables := objectsChangedSinceReview(storedPlan, current)
-		if !ddlMatchesStoredPlan(planResp, storedPlan) {
+		changedTables := objectsChangedSinceReview(narrowedApplyWork(storedPlan, current))
+		if !replanMatchesPostedStatements(planResp, storedPlan, current) {
 			h.logger.Info("automatic apply downgraded: DDL drift detected",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables_with_changed_objects", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				planDriftCause(planResp, storedPlan, changedTables), rolloutPreview, runsMemberWork); err != nil {
+				replanDriftCause(planResp, storedPlan, current, changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the DDL-drift downgrade comment, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "error", err)
@@ -458,7 +461,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork); err != nil {
+				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment showing the changed objects, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -492,7 +495,7 @@ func (h *Handler) executeApply(
 				"environment", environment, "action", actionName,
 				"plan_id", planResp.PlanID, "disclosed_plan_id", disclosedPlan.PlanIdentifier, "newly_direct", len(newlyDirect))
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork); err != nil {
+				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment disclosing the newly-direct changes, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -529,7 +532,7 @@ func (h *Handler) executeApply(
 		// lands must leave no consent behind: the next attempt stops and asks
 		// again rather than dispatching over a disclosure nobody read.
 		if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-			nil, rolloutPreview, runsMemberWork); err != nil {
+			nil, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 			h.logger.Error("failed to post the comment disclosing the discard, so no consent was recorded",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -546,7 +549,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-				"Applying would destroy work in progress on the target. SchemaBot stopped the apply but could not record the confirmation; re-run `schemabot apply -e "+environment+"` to see what is at stake.")
+				"Applying would destroy work in progress on the target. SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to see what is at stake.")
 		}
 		return
 	}
@@ -771,8 +774,36 @@ func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, pl
 	if err != nil {
 		return nil, fmt.Errorf("load the round the apply re-planned: %w", err)
 	}
-	started := roundWithPrimary(postedPrimary, posted)
-	now := roundWithPrimary(currentPrimary, current)
+	changed := changedRoundTargets(roundWithPrimary(postedPrimary, posted), roundWithPrimary(currentPrimary, current))
+	// One changed target is named in the heading, so its entries need not
+	// repeat it; with several, each entry says which target it is on.
+	entries := changedRoundTargetEntries(changed, len(changed) > 1)
+
+	heading := "The targets' plans changed before this apply could start"
+	switch {
+	case len(changed) == 1:
+		heading = fmt.Sprintf("The plan for target %s changed before this apply could start", ui.CodeSpan(changed[0].name))
+	case len(changed) > 1:
+		heading = fmt.Sprintf("The plans for %d targets changed before this apply could start", len(changed))
+	}
+	return &templates.PausedApplyCauseData{
+		Heading: heading,
+		Entries: entries,
+	}, nil
+}
+
+// changedRoundTarget is a target whose plan differs between two review rounds.
+// Either plan is nil when the target is in one round only.
+type changedRoundTarget struct {
+	name    string
+	was, is *storage.Plan
+}
+
+// changedRoundTargets returns, in member order, the targets whose plans differ
+// between the rounds started and now, each keyed by member with the primary
+// target's own plan included (see roundWithPrimary). A target only one round
+// has counts when its plan there has work.
+func changedRoundTargets(started, now map[string]*storage.Plan) []changedRoundTarget {
 	members := make(map[string]struct{}, len(started)+len(now))
 	for member := range started {
 		members[member] = struct{}{}
@@ -780,29 +811,29 @@ func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, pl
 	for member := range now {
 		members[member] = struct{}{}
 	}
-
-	type changedTarget struct {
-		name    string
-		was, is *storage.Plan
-	}
-	var changed []changedTarget
+	var changed []changedRoundTarget
 	for _, member := range slices.Sorted(maps.Keys(members)) {
 		was, is := started[member], now[member]
 		named, round := is, now
 		if named == nil {
 			named, round = was, started
 		}
-		target := changedTarget{name: roundMemberName(named, round), was: was, is: is}
+		target := changedRoundTarget{name: roundMemberName(named, round), was: was, is: is}
 		if len(targetPlanDriftEntries(target.was, target.is, "")) > 0 {
 			changed = append(changed, target)
 		}
 	}
-	// One changed target is named in the heading, so its entries need not
-	// repeat it; with several, each entry says which target it is on.
+	return changed
+}
+
+// changedRoundTargetEntries says, per table, how each changed target's plan
+// differs, starting each entry with the target's name when named is set, and
+// keeps the list to planDriftEntryCap entries.
+func changedRoundTargetEntries(changed []changedRoundTarget, named bool) []string {
 	var entries []string
 	for _, target := range changed {
 		name := ""
-		if len(changed) > 1 {
+		if named {
 			name = target.name
 		}
 		entries = append(entries, targetPlanDriftEntries(target.was, target.is, name)...)
@@ -812,18 +843,7 @@ func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, pl
 		entries = append(entries[:planDriftEntryCap:planDriftEntryCap],
 			fmt.Sprintf("and %d more %s", remaining, ui.PluralizeLabel("change", "changes", remaining)))
 	}
-
-	heading := "The targets' plans changed before this apply could start"
-	switch {
-	case len(changed) == 1:
-		heading = fmt.Sprintf("The plan for target `%s` changed before this apply could start", changed[0].name)
-	case len(changed) > 1:
-		heading = fmt.Sprintf("The plans for %d targets changed before this apply could start", len(changed))
-	}
-	return &templates.PausedApplyCauseData{
-		Heading: heading,
-		Entries: entries,
-	}, nil
+	return entries
 }
 
 // roundWithPrimary is a round's plans keyed by member, the primary target's
@@ -850,7 +870,7 @@ func targetPlanDriftEntries(was, is *storage.Plan, name string) []string {
 	}
 	tablePrefix, subject := "", "It"
 	if name != "" {
-		tablePrefix, subject = fmt.Sprintf("Target `%s`: ", name), fmt.Sprintf("Target `%s`", name)
+		tablePrefix, subject = "Target "+ui.CodeSpan(name)+": ", "Target "+ui.CodeSpan(name)
 	}
 	if entries := planDriftEntries(planDriftStatements(isIDs), planDriftStatements(wasIDs), tablePrefix); len(entries) > 0 {
 		if was != nil && is != nil {
@@ -904,12 +924,12 @@ func (h *Handler) rejectUnverifiedMemberWork(
 // would only force a manual unlock after the schema is rewritten.
 func (h *Handler) rejectBlockedChanges(
 	ctx context.Context, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
-	planResp *apitypes.PlanResponse, environment, requestedBy, actionName string, result CommandResult, expectedPendingPlanID string,
+	planResp *apitypes.PlanResponse, rolloutPreview *templates.DeploymentDriftData, environment, requestedBy, actionName string, result CommandResult, expectedPendingPlanID string,
 ) {
 	database, dbType := schemaResult.Database, schemaResult.Type
-	commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.logger.Info("apply rejected: re-plan contains engine-blocked changes",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 		"action", actionName, "plan_id", planResp.PlanID)
@@ -940,7 +960,7 @@ func applyExecutionErrorMessage(command, environment, tenant string, err error) 
 		tenant:      tenant,
 		lockIntentChanged: "The pending schema change changed while this command was running. " +
 			"The apply was rejected; review the latest plan and run the command again.",
-		replan:   fmt.Sprintf("Run `%s` to create a new plan.", templates.TenantCommand("schemabot "+action.Apply, environment, tenant)),
+		replan:   fmt.Sprintf("Run %s to create a new plan.", ui.CodeSpan(templates.TenantCommand("schemabot "+action.Apply, environment, tenant))),
 		internal: "Failed to execute apply. See SchemaBot server logs for details.",
 	})
 }
@@ -1060,7 +1080,7 @@ func unsupportedFeatureRemedy(feature schema.Feature, msgs dispatchMessages) str
 	if feature != schema.FeatureDeferredCutover {
 		return ""
 	}
-	return fmt.Sprintf("Run `%s` again without `--defer-cutover`.", templates.TenantCommand("schemabot "+msgs.command, msgs.environment, msgs.tenant))
+	return fmt.Sprintf("Run %s again without `--defer-cutover`.", ui.CodeSpan(templates.TenantCommand("schemabot "+msgs.command, msgs.environment, msgs.tenant)))
 }
 
 // rolloutShapeRefusalMessage is the PR comment line for an apply a multi-target
@@ -1078,9 +1098,9 @@ func unsupportedFeatureRemedy(feature schema.Feature, msgs dispatchMessages) str
 func rolloutShapeRefusalMessage(refused *api.RolloutShapeRefusedError, command, environment, tenant string) string {
 	switch refused.Refusal {
 	case api.RolloutDeferCutoverRefused:
-		return fmt.Sprintf("`--defer-cutover` is not supported on an apply to more than one target: each target runs its cutover as its table finishes. Run `%s` again without `--defer-cutover`.", templates.TenantCommand("schemabot "+command, environment, tenant))
+		return fmt.Sprintf("`--defer-cutover` is not supported on an apply to more than one target: each target runs its cutover as its table finishes. Run %s again without `--defer-cutover`.", ui.CodeSpan(templates.TenantCommand("schemabot "+command, environment, tenant)))
 	case api.RolloutMultiTargetDeploymentsRefused:
-		narrowed := fmt.Sprintf("`%s --target %s`", templates.TenantCommand("schemabot "+action.Apply, environment, tenant), refused.FirstTarget)
+		narrowed := ui.CodeSpan(templates.TenantCommand("schemabot "+action.Apply, environment, tenant) + " --target " + refused.FirstTarget)
 		if command == action.RollbackConfirm {
 			// The refused rollback still holds this PR's lock, which would
 			// block the apply the remedy names, so the remedy releases it first.
@@ -1088,7 +1108,7 @@ func rolloutShapeRefusalMessage(refused *api.RolloutShapeRefusedError, command, 
 			if tenant != "" {
 				unlock += " --tenant " + tenant
 			}
-			return fmt.Sprintf("A rollback to more than one deployment is not currently supported when a deployment has several targets. Release this PR's lock with `%s`, then revert the schema files in a new PR and apply it one target at a time, starting with %s.", unlock, narrowed)
+			return fmt.Sprintf("A rollback to more than one deployment is not currently supported when a deployment has several targets. Release this PR's lock with %s, then revert the schema files in a new PR and apply it one target at a time, starting with %s.", ui.CodeSpan(unlock), narrowed)
 		}
 		return "An apply to more than one deployment is not supported yet when a deployment has several targets. Apply one target at a time, starting with " + narrowed + "."
 	}
@@ -1110,19 +1130,19 @@ func deferredCutoverCapacityMessage(refused *api.DeferredCutoverCapacityError, c
 	if command == action.RollbackConfirm {
 		work, rerunCommand = "rollback", action.RollbackConfirm
 	}
-	rerun := templates.TenantCommand("schemabot "+rerunCommand, environment, tenant)
+	rerun := ui.CodeSpan(templates.TenantCommand("schemabot "+rerunCommand, environment, tenant))
 	if refused.Deployment != "" {
 		return deploymentDeferredCutoverCapacityMessage(refused, work, rerun)
 	}
 	switch {
 	case refused.ExceedsPerApplyCap():
-		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover, and one apply can use at most %d (`max_drivers_per_apply`). To defer it, raise `max_drivers_per_apply` to %d. Otherwise run `%s` without `--defer-cutover`.",
+		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover, and one apply can use at most %d (`max_drivers_per_apply`). To defer it, raise `max_drivers_per_apply` to %d. Otherwise run %s without `--defer-cutover`.",
 			work, refused.Operations, refused.PerApplyCap, refused.Operations, rerun)
 	case refused.NoLiveServers():
-		return fmt.Sprintf("This %s can't defer its cutover: no SchemaBot server running drivers has checked in during the last %s. Apply again once SchemaBot's drivers are running, or run `%s` without `--defer-cutover`.",
+		return fmt.Sprintf("This %s can't defer its cutover: no SchemaBot server running drivers has checked in during the last %s. Apply again once SchemaBot's drivers are running, or run %s without `--defer-cutover`.",
 			work, api.LiveWindowText(), rerun)
 	default:
-		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover, and SchemaBot's servers have %d drivers that can wait. To defer it, give the servers %d more by raising `drivers` or running more servers. Otherwise run `%s` without `--defer-cutover`.",
+		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover, and SchemaBot's servers have %d drivers that can wait. To defer it, give the servers %d more by raising `drivers` or running more servers. Otherwise run %s without `--defer-cutover`.",
 			work, refused.Operations, refused.Drivers, refused.Operations-refused.Drivers, rerun)
 	}
 }
@@ -1134,24 +1154,27 @@ func deferredCutoverCapacityMessage(refused *api.DeferredCutoverCapacityError, c
 func deploymentDeferredCutoverCapacityMessage(refused *api.DeferredCutoverCapacityError, work, rerun string) string {
 	switch {
 	case refused.Unreported:
-		return fmt.Sprintf("This %s can't defer its cutover: the `%s` deployment doesn't report its drivers. To defer it, upgrade SchemaBot there. Otherwise run `%s` without `--defer-cutover`.",
-			work, refused.Deployment, rerun)
+		return fmt.Sprintf("This %s can't defer its cutover: the %s deployment doesn't report its drivers. To defer it, upgrade SchemaBot there. Otherwise run %s without `--defer-cutover`.",
+			work, ui.CodeSpan(refused.Deployment), rerun)
 	case refused.ExceedsPerApplyCap():
-		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover on the `%s` deployment, and one apply can use at most %d there (`max_drivers_per_apply`). To defer it, raise `max_drivers_per_apply` on that deployment to %d. Otherwise run `%s` without `--defer-cutover`.",
-			work, refused.Operations, refused.Deployment, refused.PerApplyCap, refused.Operations, rerun)
+		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover on the %s deployment, and one apply can use at most %d there (`max_drivers_per_apply`). To defer it, raise `max_drivers_per_apply` on that deployment to %d. Otherwise run %s without `--defer-cutover`.",
+			work, refused.Operations, ui.CodeSpan(refused.Deployment), refused.PerApplyCap, refused.Operations, rerun)
 	case refused.NoLiveServers():
-		return fmt.Sprintf("This %s can't defer its cutover: no SchemaBot server running drivers on the `%s` deployment has checked in during the last %s. Apply again once its drivers are running, or run `%s` without `--defer-cutover`.",
-			work, refused.Deployment, api.LiveWindowText(), rerun)
+		return fmt.Sprintf("This %s can't defer its cutover: no SchemaBot server running drivers on the %s deployment has checked in during the last %s. Apply again once its drivers are running, or run %s without `--defer-cutover`.",
+			work, ui.CodeSpan(refused.Deployment), api.LiveWindowText(), rerun)
 	default:
-		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover on the `%s` deployment, and its servers have %d drivers that can wait. To defer it, give that deployment's servers %d more by raising `drivers` or running more servers. Otherwise run `%s` without `--defer-cutover`.",
-			work, refused.Operations, refused.Deployment, refused.Drivers, refused.Operations-refused.Drivers, rerun)
+		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover on the %s deployment, and its servers have %d drivers that can wait. To defer it, give that deployment's servers %d more by raising `drivers` or running more servers. Otherwise run %s without `--defer-cutover`.",
+			work, refused.Operations, ui.CodeSpan(refused.Deployment), refused.Drivers, refused.Operations-refused.Drivers, rerun)
 	}
 }
 
 // postAutoConfirmDowngrade posts the locked plan comment that pauses an
 // automatic apply for manual confirmation. It carries the original command's
 // flags and the lock owner so the coached apply-confirm command re-issues the
-// operator's full intent and the comment shows who holds the lock.
+// operator's full intent and the comment shows who holds the lock. The one
+// exception is --allow-unsafe, which it carries only when the re-plan's unsafe
+// changes were all on consentPlan, the plan the flag was given against, worded
+// on the comment as consentGivenOn (see compareUnsafeConsent).
 //
 // The re-plan this downgrade acts on is the first time an automatic apply sees
 // the live database, so it is also the first time it can see a destructive
@@ -1166,10 +1189,11 @@ func (h *Handler) postAutoConfirmDowngrade(
 	repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
 	planResp *apitypes.PlanResponse, environment string, result CommandResult, requestedBy string,
 	cause *templates.PausedApplyCauseData, rolloutPreview *templates.DeploymentDriftData, runsMemberWork bool,
+	consentPlan *storage.Plan, consentGivenOn string,
 ) error {
-	commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)
 	commentData.IsLocked = true
 	commentData.LockOwner = fmt.Sprintf("%s#%d", repo, pr)
@@ -1181,10 +1205,52 @@ func (h *Handler) postAutoConfirmDowngrade(
 	commentData.SkipRevert = result.SkipRevert
 	commentData.PendingManualConfirmation = true
 	commentData.PausedApplyCause = cause
+	h.compareUnsafeConsent(ctx, &commentData, repo, pr, planResp, environment, consentPlan, consentGivenOn)
 	// A confirmation of this comment covers the other targets' work only if
 	// the comment renders their plans.
 	commentData.DeploymentDrift = rolloutPreview
 	return h.postCommentReportingError(repo, pr, installationID, templates.RenderPlanComment(commentData))
+}
+
+// compareUnsafeConsent compares the unsafe changes of the re-plan a stop for
+// confirmation shows with those of consentPlan, the plan the apply's
+// --allow-unsafe was given against, and records the result on the comment, so
+// its apply-confirm carries the flag only when the re-plan has no unsafe
+// change consentPlan lacked. When the comparison cannot be made the comment
+// records none, and its apply-confirm leaves the flag out.
+func (h *Handler) compareUnsafeConsent(ctx context.Context, commentData *templates.PlanCommentData, repo string, pr int,
+	planResp *apitypes.PlanResponse, environment string, consentPlan *storage.Plan, consentGivenOn string,
+) {
+	if !commentData.AllowUnsafe {
+		h.logger.Debug("stop for confirmation has no --allow-unsafe to carry, so its unsafe changes are not compared",
+			"repo", repo, "pr", pr, "environment", environment, "plan_id", planResp.PlanID)
+		return
+	}
+	if consentPlan == nil {
+		h.logger.Info("stop for confirmation leaves --allow-unsafe out of its apply-confirm: there is no plan the flag was given against to compare the re-plan with",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID)
+		return
+	}
+	current, err := h.service.Storage().Plans().Get(ctx, planResp.PlanID)
+	if err != nil {
+		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: could not load the re-plan to compare its unsafe changes with the plan the flag was given against",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier, "error", err)
+		return
+	}
+	if current == nil {
+		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: the re-plan was not stored, so its unsafe changes cannot be compared with the plan the flag was given against",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier)
+		return
+	}
+	commentData.UnsafeConsentComparedWith = consentGivenOn
+	commentData.UnsafeChangesNotShown = unsafeChangesNotShown(consentPlan, current)
+	h.logger.Info("stop for confirmation compared the re-plan's unsafe changes with the plan --allow-unsafe was given against",
+		"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+		"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier,
+		"unsafe_changes_not_shown", len(commentData.UnsafeChangesNotShown))
 }
 
 // moveConfirmationToShownReplan moves the pending confirmation onto the
@@ -1211,7 +1277,7 @@ func (h *Handler) moveConfirmationToShownReplan(ctx context.Context, repo string
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 		"environment", environment, "plan_id", planID, "stop", stop, "error", err)
 	h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-		stopped+". SchemaBot stopped the apply but could not record the confirmation; re-run `schemabot apply -e "+environment+"` to review the new plan.")
+		stopped+". SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review the new plan.")
 }
 
 // repinPendingConfirmation moves this PR's apply lock onto the plan whose
@@ -1380,10 +1446,14 @@ func planDriftCause(planResp *apitypes.PlanResponse, storedPlan *storage.Plan, c
 
 	entries := append(planDriftEntries(now, started, ""), changedObjectEntries(changedTables, "")...)
 	return &templates.PausedApplyCauseData{
-		Heading: "Schema changes differ from the plan this apply was started from",
+		Heading: planDriftHeading,
 		Entries: capPlanDriftEntries(entries),
 	}
 }
+
+// planDriftHeading heads the cause of an automatic apply stopped because its
+// re-plan's statements differ from the posted plan's.
+const planDriftHeading = "Schema changes differ from the plan this apply was started from"
 
 // changedObjectEntries names, among the entries of a statement drift, each
 // table with an unchanged statement that now acts on an object the posted plan
@@ -1610,6 +1680,36 @@ func planDriftPhrase(now, started map[string]int) (string, bool) {
 	}
 }
 
+// replanMatchesPostedStatements reports whether the re-plan runs the
+// statements the posted plan showed. A re-plan narrowed to some shards leaves
+// every other shard out of its response, and its apply runs only those shards'
+// own changes, so it is compared with the posted plan by those shards alone: a
+// change on a shard the apply leaves for later is not drift in this apply. A
+// re-plan of every shard is compared change by change.
+func replanMatchesPostedStatements(planResp *apitypes.PlanResponse, posted, current *storage.Plan) bool {
+	if len(current.NarrowedToShards) == 0 {
+		return ddlMatchesStoredPlan(planResp, posted)
+	}
+	shown, work := narrowedApplyWork(posted, current)
+	return sameShardChanges(shown.Shards, work.Shards, sameStatement)
+}
+
+// replanDriftCause names how the re-plan's statements differ from the posted
+// plan's, by the same scope replanMatchesPostedStatements compared them on: the
+// named shards' own statements for a re-plan narrowed to some shards, and
+// every change otherwise.
+func replanDriftCause(planResp *apitypes.PlanResponse, posted, current *storage.Plan, changedTables []string) *templates.PausedApplyCauseData {
+	if len(current.NarrowedToShards) == 0 {
+		return planDriftCause(planResp, posted, changedTables)
+	}
+	shown, work := narrowedApplyWork(posted, current)
+	entries := append(shardStatementEntries(shown, work), changedObjectEntries(changedTables, "")...)
+	return &templates.PausedApplyCauseData{
+		Heading: planDriftHeading,
+		Entries: capPlanDriftEntries(entries),
+	}
+}
+
 // ddlMatchesStoredPlan reports whether the re-plan describes the same set of
 // table changes the operator reviewed in storedPlan. Comparison is
 // order-independent (the flattening helpers may emit changes in different order)
@@ -1709,4 +1809,22 @@ func (h *Handler) markAutoApplyCommentRefused(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "comment_id", comment.ID, "error", err)
 	}
+}
+
+// narrowedLikeConfirmedPlan returns result narrowed the way disclosedPlan, the
+// plan an apply-confirm confirms, was narrowed. apply-confirm names no target
+// or shard: it confirms the plan its apply posted, so a plan narrowed to one
+// rollout member narrows the re-plan and the apply to that same member, and a
+// plan narrowed to some shards applies those shards and no others.
+func narrowedLikeConfirmedPlan(result CommandResult, disclosedPlan *storage.Plan) CommandResult {
+	if disclosedPlan == nil {
+		return result
+	}
+	if result.Target == "" && disclosedPlan.NarrowedTo != "" {
+		result.Target = disclosedPlan.NarrowedTo
+	}
+	if len(result.Shards) == 0 && len(disclosedPlan.NarrowedToShards) > 0 {
+		result.Shards = slices.Clone(disclosedPlan.NarrowedToShards)
+	}
+	return result
 }

@@ -131,7 +131,7 @@ func TestApplyCommandCoreTerminalDispositions(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, retry, "an unconfigured-environment rejection is the command's answer, not a transient failure")
 		body := requireComment(t, comments, "environment-not-configured apply error")
-		assert.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+		assert.Contains(t, body, "database `orders` environment `staging` is not configured on this server")
 	})
 }
 
@@ -211,7 +211,7 @@ func TestApplyCommandCoreLockCheckFailureHidesTheCause(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, retry, "an unreadable lock is a transient storage failure a durable driver should re-drive")
 	body := requireComment(t, comments, "lock check failure comment")
-	assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the apply did not start. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "dial tcp")
 	assert.NotContains(t, body, "connection refused")
 }
@@ -237,17 +237,18 @@ func TestApplyCommandCorePRChangesCheckFailureHidesTheCause(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, retry, "an unreadable changed-file list is a transient GitHub failure a durable driver should re-drive")
 	body := requireComment(t, comments, "PR changes check failure comment")
-	assert.Contains(t, body, "SchemaBot could not check the schema changes in this PR for `staging`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	assert.Contains(t, body, "SchemaBot could not check the schema changes in this PR for `staging`, so the apply did not start. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "github unavailable")
 	assert.NotContains(t, body, "/repos/octocat/hello-world/pulls/1/files")
 }
 
 // prFileCapApplyLine is the comment line an apply or apply-confirm on a pull
-// request past GitHub's changed-file cap gets.
-const prFileCapApplyLine = "SchemaBot cannot apply this pull request. " +
+// request past GitHub's changed-file cap gets, the same line as every other
+// command.
+const prFileCapApplyLine = "SchemaBot could not complete this command. " +
 	"This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. " +
 	"Running the command again returns the same list. " +
-	"Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
+	"Split this pull request so GitHub reports the full changed-file list. If it carries schema changes, move them into their own smaller pull request."
 
 // applyCommandCores runs each apply command's core with the same arguments.
 var applyCommandCores = []struct {
@@ -358,7 +359,7 @@ func TestApplyCommandCoreRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 	_, refused := errors.AsType[*ghclient.QuotaReservedError](err)
 	require.True(t, refused, "the apply's read of the changed files is refused by the reserve: %v", err)
 	body := requireComment(t, comments, "quota reserve apply comment")
-	assert.Regexp(t, `SchemaBot is holding back its remaining GitHub API quota for check runs, so the apply did not start\. `+
+	assert.Regexp(t, `SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs\. `+
 		`Comment the command again after the quota resets at \d{2}:\d{2} UTC\.`, body)
 	assert.NotContains(t, body, planControlRetryLine)
 	assert.NotContains(t, body, "/git/trees/")
@@ -389,7 +390,7 @@ func TestApplyCommandCorePlanRemoteUnavailableHidesTheCause(t *testing.T) {
 	assert.True(t, retry, "an unreachable remote deployment is transient, so a durable driver should re-drive")
 	assert.Positive(t, remote.calls(), "the apply must have reached the plan request")
 	body := requireComment(t, comments, "remote unavailable plan failure comment")
-	assert.Contains(t, body, "SchemaBot could not reach the remote deployment `remote` for target `orders-target`, so the apply did not start. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.")
+	assert.Contains(t, body, "SchemaBot could not reach the remote deployment `remote` for target `orders-target`, so the apply did not start. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "dial tcp")
 	assert.NotContains(t, body, "connection refused")
 	assert.NotContains(t, body, "Raw error")
@@ -478,7 +479,7 @@ func TestApplyConfirmCommandCoreMissingPlanIsTerminalAndKeepsPendingLock(t *test
 	body := requireComment(t, comments, "unverifiable-plan apply-confirm comment")
 	assert.Contains(t, body, "Apply-confirm Refused — Staging")
 	assert.Contains(t, body, "could not verify which environment")
-	assert.Contains(t, body, "nothing was applied")
+	assert.Contains(t, body, "Nothing was applied")
 	assert.Contains(t, body, "To replace that confirmation with a fresh plan and apply it in one step")
 	assert.Contains(t, body, "```\nschemabot apply -e staging\n```")
 	assert.Contains(t, body, "_Requested by @hubot_")

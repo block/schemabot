@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -53,7 +54,7 @@ func (cmd *StatusCmd) Run(g *Globals) error {
 
 	// Mode 1: Show details for specific apply by ID
 	if cmd.ApplyIDArg != "" {
-		return showApplyByID(ep, cmd.ApplyIDArg, cmd.JSON, !cmd.JSON)
+		return showApplyByID(ep, cmd.ApplyIDArg, cmd.Environment, cmd.JSON, !cmd.JSON)
 	}
 
 	// Mode 2: Show history for a database
@@ -99,7 +100,9 @@ func (cmd *StatusCmd) Run(g *Globals) error {
 		if err != nil {
 			return err
 		}
-		templates.WriteStatusList(cmd.statusListData(result))
+		data := cmd.statusListData(result)
+		cmd.labelPartlyRetrying(ep, data.Applies)
+		templates.WriteStatusList(data)
 		return nil
 	}
 	return cmd.showSectionedStatus(ep, opts)
@@ -151,6 +154,7 @@ func (cmd *StatusCmd) showSectionedStatus(endpoint string, opts client.StatusOpt
 	}
 	data := cmd.statusListData(finished)
 	if finished.Active == nil {
+		cmd.labelPartlyRetrying(endpoint, data.Applies)
 		templates.WriteStatusList(data)
 		return nil
 	}
@@ -158,9 +162,33 @@ func (cmd *StatusCmd) showSectionedStatus(endpoint string, opts client.StatusOpt
 	if active != nil {
 		data.Active = activeApplyDataFromResponses(active.Applies)
 		data.ActiveHasMore = active.HasMore
+		cmd.labelPartlyRetrying(endpoint, data.Active)
 	}
 	templates.WriteStatusList(data)
 	return nil
+}
+
+// labelPartlyRetrying sets the STATE label of each retrying apply in applies
+// whose other shards still work, so the list reads it as running with the
+// retries beside it, as its progress view does. The stored state stays
+// retrying. Only a retrying row costs a progress read, and a read that fails
+// leaves the stored state's label with a warning. A --deployment list shows
+// one deployment's operation state, which this does not relabel.
+func (cmd *StatusCmd) labelPartlyRetrying(endpoint string, applies []templates.ActiveApplyData) {
+	if cmd.Deployment != "" {
+		return
+	}
+	for i := range applies {
+		if !state.IsState(applies[i].State, state.Apply.FailedRetryable) {
+			continue
+		}
+		progress, err := client.GetProgress(endpoint, applies[i].ApplyID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not read the progress of %s, so it shows its stored state: %s\n", applies[i].ApplyID, ui.TerminalSafeLine(err.Error()))
+			continue
+		}
+		applies[i].StateLabel = templates.PartlyRetryingStatusLabel(progress)
+	}
 }
 
 func (cmd *StatusCmd) statusListData(result *apitypes.StatusResponse) templates.StatusListData {
@@ -260,7 +288,7 @@ func activeApplyDataFromResponse(a *apitypes.ActiveApplyResponse) templates.Acti
 }
 
 // showApplyByID shows details for a specific apply by its ID.
-func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error {
+func showApplyByID(endpoint, applyID, environment string, outputJSON, showLoader bool) error {
 	var result *apitypes.ProgressResponse
 	err := withLoading("Loading schema change details...", showLoader, func() error {
 		var loadErr error
@@ -268,10 +296,7 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 		return loadErr
 	})
 	if err != nil {
-		if serverHasNoSuchApply(err) {
-			return applyNotFound(applyID)
-		}
-		return err
+		return applyNotFoundOr(applyID, err)
 	}
 
 	if outputJSON {
@@ -282,6 +307,7 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 	if result.State == "" || state.IsState(result.State, state.NoActiveChange) {
 		return applyNotFound(applyID)
 	}
+	noteApplyEnvironmentMismatch(applyID, environment, result.Environment)
 
 	// Display using the progress template
 	data := templates.ParseProgressResponse(result)
@@ -291,7 +317,16 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 }
 
 // applyNotFound is the answer for an apply ID this server has no record of.
+// A server answers an apply ID without being told its environment, so the
+// absence is about the server this run reached. A CLI that picks the server by
+// environment records the one it picked, and then the answer names it and says
+// how to reach another; without one, -e would not change the server, so the
+// answer sends the operator to the applies the server does list.
 func applyNotFound(applyID string) error {
+	if environment, ok := cliname.RouteValue("-e"); ok && environment != "" {
+		return &NotFoundError{Message: fmt.Sprintf("apply %s isn't in %s; it may have run in another environment. Rerun with -e <environment>.",
+			ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment))}
+	}
 	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies %s lists",
 		applyID, cliname.Command("status"))}
 }

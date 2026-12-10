@@ -331,6 +331,11 @@ type PlanCommentData struct {
 	// comment offers no apply.
 	Freezes *PlanFreezeNotice
 
+	// RunningApply is the apply that held this environment's database when it
+	// was planned, nil when none did or when the lookup failed. A comment with
+	// work to run ends in it, in place of the apply instruction.
+	RunningApply *RunningApplyNotice
+
 	// ScopedDatabase is the database this comment's copy-paste commands name,
 	// so the follow-up an operator is being asked for is one they can paste in
 	// a repository that configures several databases rather than one rejected
@@ -352,6 +357,12 @@ type PlanCommentData struct {
 	// metadata line names it, and the copy-paste apply carries it, because
 	// an apply of a narrowed plan has to name the same target.
 	Target string
+
+	// Shards are the shards a plan or apply was narrowed to with --shard,
+	// sorted. Empty means the comment covers every shard. The metadata line
+	// names them, and the copy-paste apply carries them, because an apply of
+	// the plan runs on those shards alone.
+	Shards []string
 
 	Tenant       string
 	HeadSHA      string
@@ -383,11 +394,12 @@ type PlanCommentData struct {
 	LintRuleNames []string
 	Errors        []string
 
-	// IgnoredNamespaces lists the namespaces whose schema files were excluded
-	// from this plan by the repository's ignore_namespaces config — only entries
-	// that actually removed a namespace, resolved and sorted. Disclosed on the
-	// comment so a reviewer can tell "this namespace has no changes" apart from
-	// "this namespace was withheld by config", which is what makes a PR that
+	// IgnoredNamespaces lists the namespaces the repository's ignore_namespaces
+	// config kept out of this plan, sorted: those whose schema directory an
+	// entry removed, and retired ones whose directory is gone but whose live
+	// tables on a target the entry withholds. Disclosed on the comment so a
+	// reviewer can tell "this namespace has no changes" apart from "this
+	// namespace was withheld by config", which is what makes a PR that
 	// introduces an ignore_namespaces entry visible in review.
 	IgnoredNamespaces []string
 
@@ -479,6 +491,22 @@ type PlanCommentData struct {
 	// signal that the apply is proceeding.
 	PausedApplyCause *PausedApplyCauseData
 
+	// UnsafeConsentComparedWith names the plan the apply's --allow-unsafe was
+	// given against, as the comment words it (one of the UnsafeConsentGivenOn
+	// phrases), when SchemaBot compared this paused plan's unsafe changes with
+	// that plan's. Empty when no comparison could be made. A paused comment
+	// carries the flag on its apply-confirm only when the comparison was made
+	// and found no unsafe change that plan lacked; every other paused comment
+	// leaves the flag out for the reader to add once they have read the unsafe
+	// changes.
+	UnsafeConsentComparedWith string
+
+	// UnsafeChangesNotShown are the unsafe changes a paused apply would run
+	// that the plan named by UnsafeConsentComparedWith did not have. The
+	// apply's --allow-unsafe was given against that plan, so it does not cover
+	// them: the comment names them, and its apply-confirm leaves the flag out.
+	UnsafeChangesNotShown []UnsafeChangeData
+
 	// RefusedByChangeGate marks the locked comment of an automatic apply that a
 	// change gate refused after the comment was posted. The comment announced an
 	// apply that never ran, so it is edited to say so: the footer no longer
@@ -515,6 +543,13 @@ type PlanCommentData struct {
 	// schema after the PR branched off it. Nil when it was not checked.
 	BaseSchema *BaseSchemaData
 
+	// PlanChangedCause says why this comment replaces the PR's earlier plan
+	// comment for the environment when nothing on the PR changed: what differs
+	// from the plan that comment showed, such as columns another PR's apply
+	// added that this branch would now drop. It leads the comment, in the shape
+	// of the other disclosures. Nil on every other plan comment.
+	PlanChangedCause *PausedApplyCauseData
+
 	// MemberApplyRefusal says why a PR apply cannot run the plan of
 	// MemberApplyRefusalTarget, one of the targets' plans this comment
 	// renders, whether or not the primary target has work of its own, naming
@@ -546,6 +581,10 @@ type PlanCommentData struct {
 	// already sits at the namespace heading's level, so the label never
 	// outranks the heading it sits under.
 	namespaceLabelsInline bool
+	// namespacePerTarget leaves out the label naming the changes' schema, for
+	// a target group whose targets each run the changes under a schema of
+	// their own that the comment lists beside them.
+	namespacePerTarget bool
 }
 
 // ExemptTablesData describes live tables exempt from a plan verdict.
@@ -618,6 +657,11 @@ type DeploymentDriftData struct {
 	// when a target could not be planned or the rollup was not computed,
 	// since what that target holds is unknown.
 	UnmatchedDropTables []string
+	// IgnoredManagedNamespaces are the namespaces ignore_namespaces kept out
+	// of the plan that SchemaBot managed on any target, primary included, and
+	// that still hold a table there, in name order. The plan comment lists
+	// them with the namespaces whose directory the entries removed.
+	IgnoredManagedNamespaces []string
 }
 
 // TargetExistingCopy is an unfinished copy on one rollout target.
@@ -650,6 +694,16 @@ type DeploymentPlanGroup struct {
 	// Members names the group's members the way an operator addresses them, in
 	// rollout order.
 	Members []string
+	// MemberNamespaces names, parallel to Members, the schema each member holds
+	// the database under, set when the members run the same DDL under schemas
+	// that are not all the same. Changes then name the first member's schema,
+	// so the comment names each member's own instead of that one.
+	MemberNamespaces []string
+	// MemberRefusals lists, parallel to Members, the statements each member's
+	// own plan refuses, by namespace, in the words of the group's first
+	// member. Changes mark a statement refused when any member refuses it, so
+	// a line that describes one member reads that member's refusals here.
+	MemberRefusals []map[string][]string
 	// Primary marks the group the primary target belongs to. Exactly one group
 	// carries it. The primary is planned first and its plan is what the
 	// comment's plan-wide sections describe, but it is no more reviewed than
@@ -758,12 +812,49 @@ func (d PlanCommentData) applyingWithoutConfirmation() bool {
 // disclosesUnsafeChanges reports whether this comment lists the plan's unsafe
 // changes: wherever the reader still decides whether they run. The plan
 // comment lists them for review, and a paused comment lists what its
-// apply-confirm consents to, since that command carries --allow-unsafe forward
-// and a plan can turn unsafe after the opt-in. The comment of an apply already
+// apply-confirm consents to, since a plan can turn unsafe after the opt-in
+// (see reasksUnsafeConsent). The comment of an apply already
 // running leaves them out: the operator consented to them on the plan comment,
 // and the DDL on this comment is the record of what the apply runs.
 func (d PlanCommentData) disclosesUnsafeChanges() bool {
 	return !d.applyingWithoutConfirmation()
+}
+
+// The plans a paused comment's UnsafeConsentComparedWith can name: the plan
+// an apply's --allow-unsafe was given against.
+const (
+	UnsafeConsentGivenOnPRPlan        = "the plan this PR showed"
+	UnsafeConsentGivenOnStartedPlan   = "the plan this apply was started from"
+	UnsafeConsentGivenOnConfirmedPlan = "the plan this confirmation was given against"
+)
+
+// unsafeConsentProven reports whether a comparison showed that this plan has
+// no unsafe change the plan the apply's --allow-unsafe was given against
+// lacked.
+func (d PlanCommentData) unsafeConsentProven() bool {
+	return d.UnsafeConsentComparedWith != "" && len(d.UnsafeChangesNotShown) == 0
+}
+
+// withholdsUnsafeConsent reports whether this paused comment leaves out of
+// its apply-confirm the --allow-unsafe the apply carried. An opt-in covers
+// only the unsafe changes of the plan it was given against, so it is carried
+// only when a comparison proved the paused plan has no other; a pause that
+// could not make the comparison fails closed and leaves the flag out.
+func (d PlanCommentData) withholdsUnsafeConsent() bool {
+	return d.IsLocked && d.PendingManualConfirmation && d.AllowUnsafe && !d.unsafeConsentProven()
+}
+
+// reasksUnsafeConsent reports whether this paused comment asks for
+// --allow-unsafe again: it withholds the flag the apply carried, and its plan
+// has unsafe changes for the reader to consent to. The apply-confirm it offers
+// leaves the flag out, as every retry of a consent does, and the reader types
+// it after reading them.
+func (d PlanCommentData) reasksUnsafeConsent() bool {
+	if !d.withholdsUnsafeConsent() {
+		return false
+	}
+	_, disclosed := disclosedUnsafeConsent(d)
+	return disclosed || len(d.UnsafeChangesNotShown) > 0
 }
 
 // directNotesDeferCutover reports whether the direct disclosure says
@@ -887,7 +978,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			sb.WriteString("\n🔓 **Lock released**\n")
 		}
 	case data.IsLocked && data.LockOwner != "":
-		fmt.Fprintf(&sb, "\n🔒 **Lock acquired by** `%s`", caller.Short(data.LockOwner))
+		fmt.Fprintf(&sb, "\n🔒 **Lock acquired by** %s", CallerMarkdown(data.LockOwner))
 		if data.LockAcquired != "" {
 			fmt.Fprintf(&sb, " at %s", data.LockAcquired)
 		}
@@ -899,7 +990,11 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// A branch missing newer base-branch schema changes is shown first, since
 	// it says the plan below may not be the change the PR means to make.
 	writeBaseSchema(&sb, data.BaseSchema)
-	writeWhoCanApplyIfApplyOffered(&sb, data)
+	// Why this comment replaced the PR's earlier one comes next, so a reader
+	// learns why the statements differ before reading them.
+	if data.PlanChangedCause != nil {
+		writePausedApplyCause(&sb, data.PlanChangedCause)
+	}
 	writePlanFreezesIfApplyOffered(&sb, data)
 	// Review-time deployment drift is shown before the change list — and before
 	// the no-changes short-circuit — because a non-primary deployment can drift
@@ -914,6 +1009,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		if data.PausedApplyCause != nil {
 			writePausedApplyCause(&sb, data.PausedApplyCause)
 		}
+		writeUnsafeChangesNotShown(&sb, data)
 		writeTargetPlans(&sb, data, budget, false)
 		summary.summarizeRollout(data)
 	}
@@ -945,8 +1041,8 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		if len(data.IgnoredNamespaces) > 0 || hasExemptTables(data.ExemptTables) || len(data.shownUnmatchedDropTables()) > 0 {
 			sb.WriteString("\n")
 			writeIgnoredNamespaces(&sb, data.IgnoredNamespaces)
-			writeExemptTables(&sb, data.ExemptTables)
-			writeUnmatchedDropTables(&sb, data.shownUnmatchedDropTables())
+			writeExemptTables(&sb, data.ExemptTables, data.Environment)
+			writeUnmatchedDropTables(&sb, data)
 		}
 		return appendAgentHint(sb.String(), data.AgentHint)
 	}
@@ -1010,6 +1106,9 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	if data.PausedApplyCause != nil && !targetPlans {
 		writePausedApplyCause(&sb, data.PausedApplyCause)
 	}
+	if !targetPlans {
+		writeUnsafeChangesNotShown(&sb, data)
+	}
 
 	// Unsafe changes warning — shown where the reader still decides whether
 	// they run (see disclosesUnsafeChanges). Target plans disclose them under
@@ -1049,6 +1148,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		// that consent again in the words every other apply instruction uses.
 		rerun := ApplyCommand(data.Environment, data.ScopedDatabase, ApplyCommandOptions{
 			Target:       data.Target,
+			Shards:       data.Shards,
 			Tenant:       data.Tenant,
 			DeferCutover: data.DeferCutover && !data.NoCutoverToDefer,
 			SkipRevert:   data.SkipRevert,
@@ -1065,7 +1165,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	case data.IsLocked:
 		applyConfirmCmd := scopedApplyCommand("schemabot apply-confirm", data.Environment, data.ScopedDatabase, ApplyCommandOptions{
 			Tenant:       data.Tenant,
-			AllowUnsafe:  data.AllowUnsafe,
+			AllowUnsafe:  data.AllowUnsafe && !data.withholdsUnsafeConsent(),
 			DeferCutover: data.DeferCutover && !data.NoCutoverToDefer,
 			SkipRevert:   data.SkipRevert,
 		})
@@ -1075,8 +1175,12 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			// The same sentence on every paused comment, whatever paused it.
 			// The cause is a disclosure above, so the footer is only ever the
 			// decision the reader is being asked for.
-			sb.WriteString("**Confirmation required** — review the plan above, then confirm manually:\n")
-			fmt.Fprintf(&sb, "```\n%s\n```\n", applyConfirmCmd)
+			if data.reasksUnsafeConsent() {
+				writeUnsafeReconsentConfirmation(&sb, data, applyConfirmCmd)
+			} else {
+				sb.WriteString("**Confirmation required** — review the plan above, then confirm manually:\n")
+				fmt.Fprintf(&sb, "```\n%s\n```\n", applyConfirmCmd)
+			}
 			sb.WriteString("\n🔓 To discard this plan and unlock, comment:\n")
 			unlockCmd := AppendTenantFlag(appendDatabaseFlag("schemabot unlock", data.ScopedDatabase), data.Tenant)
 			fmt.Fprintf(&sb, "```\n%s\n```\n", unlockCmd)
@@ -1088,13 +1192,17 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	case data.MemberApplyRefusal != "":
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)
 	case data.applyFailsOnRefusedChange():
-		writeRefusedChangeReplan(&sb, "this plan", AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant))
+		writeRefusedChangeReplan(&sb, "this plan", AppendTenantFlag(appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards), data.Tenant))
+	case data.waitingOnRunningApply():
+		writeWaitingOnRunningApply(&sb, data, false)
 	default:
-		applyCmd := appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target)
+		applyCmd := appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards)
 		if data.Tenant != "" {
 			applyCmd += fmt.Sprintf(" --tenant %s", data.Tenant)
 		}
 		writeApplyInstruction(&sb, appendFreezeOverride(applyCmd, data.Freezes), data)
+		writeNarrowedApplyFinish(&sb, data)
+		writeWhoCanApplyIfApplyOffered(&sb, data)
 	}
 
 	return appendAgentHint(sb.String(), data.AgentHint)
@@ -1103,11 +1211,11 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 // OffersApply reports whether the comment offers `schemabot apply`: the plan
 // has work to run (a change on the primary target, or on another target of a
 // rollout), and nothing withholds the apply instruction (a locked apply, a
-// member apply refusal, or a change the engine refuses). Only a comment that
-// offers an apply shows who can run it, so the handler checks the reader's
-// authorization only then.
+// change the engine refuses, or a running apply that holds the database). Only
+// a comment that offers an apply shows who can run it, so the handler checks
+// the reader's authorization only then.
 func (d PlanCommentData) OffersApply() bool {
-	return environmentHasWork(&d) && !d.IsLocked && !d.applyFailsOnRefusedChange()
+	return environmentHasWork(&d) && !d.IsLocked && !d.applyFailsOnRefusedChange() && !d.waitingOnRunningApply()
 }
 
 // OffersApply reports whether the comment offers `schemabot apply` for any
@@ -1117,12 +1225,32 @@ func (d MultiEnvPlanCommentData) OffersApply() bool {
 	return len(sortMultiEnvApplies(d).withChanges) > 0
 }
 
+// writeUnsafeReconsentConfirmation writes the confirmation a paused comment
+// asks for when it withholds the apply's --allow-unsafe: its plan gained
+// unsafe changes the plan the flag was given against did not have, or
+// SchemaBot could not compare the two. The copyable apply-confirm leaves the
+// flag out: the reader types it again, in the words every apply instruction
+// uses, which count every unsafe change the flag consents to.
+func writeUnsafeReconsentConfirmation(sb *strings.Builder, data PlanCommentData, applyConfirmCmd string) {
+	sb.WriteString("**Confirmation required** — review the plan above, then confirm manually.\n\n")
+	if len(data.UnsafeChangesNotShown) > 0 {
+		fmt.Fprintf(sb, "The `--allow-unsafe` on this apply was given before the plan gained the unsafe changes listed under **%s**, so the command below leaves it out.\n\n", unsafeChangesNotShownHeading(data))
+	} else {
+		sb.WriteString("SchemaBot could not check this plan's unsafe changes against the plan the `--allow-unsafe` on this apply was given for, so the command below leaves it out.\n\n")
+	}
+	consent, ok := disclosedUnsafeConsent(data)
+	if !ok {
+		consent = newUnsafeConsent(data.UnsafeChangesNotShown, data.DatabaseType, data.IsMySQL, !unsafeCountCoversEveryTarget(data.DeploymentDrift))
+	}
+	writeUnsafeConsentCommand(sb, "To confirm after reading them", consent, applyConfirmCmd)
+}
+
 // writeMemberApplyRefusal writes, in place of the apply instruction, why a PR
 // apply cannot run every target's plan the comment renders. Offering the
 // command there would coach an apply that is refused whatever its flags.
 func writeMemberApplyRefusal(sb *strings.Builder, target, reason string) {
-	reason = escapeProse(strings.Join(strings.Fields(reason), " "))
-	fmt.Fprintf(sb, glyph.Attention+" **This PR cannot apply every target's plan**: target %s: %s.\n\n", inlineCode(target), reason)
+	reason = engineReasonMarkdown(strings.Join(strings.Fields(reason), " "))
+	fmt.Fprintf(sb, glyph.Attention+" **This PR cannot apply every target's plan**: target %s: %s.\n\n", ui.CodeSpan(target), reason)
 	sb.WriteString("An apply runs every target or none, so nothing runs until that plan can. The schema check keeps blocking merge until every target has the change.\n")
 }
 
@@ -1173,7 +1301,7 @@ type ApplyAuthorizationData struct {
 }
 
 // writeWhoCanApplyIfApplyOffered writes who may run the apply when the
-// comment's footer offers one.
+// footer offers one.
 func writeWhoCanApplyIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
 	if !data.OffersApply() {
 		return
@@ -1181,29 +1309,29 @@ func writeWhoCanApplyIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
 	writeWhoCanApply(sb, data.Database, data.ApplyAuthorization)
 }
 
-// writeWhoCanApply writes who may run the apply. It sits under the comment's
-// header, ahead of the DDL, so a PR author who cannot run the apply learns it
-// and whom to ask before reading the plan, not after reaching its last line.
-// Principals and the reader render as inline code rather than @-mentions: the
-// plan comment is posted on every push, and a mention would notify every
-// listed team each time.
+// writeWhoCanApply writes who may run the apply, directly under the apply
+// command it qualifies, so a PR author who cannot run that command reads it
+// and whom to ask in the same place. The principals stay a list rather than
+// joining the apply sentence, because a database can have many operator teams
+// and admins. Principals and the reader render as inline code rather than
+// @-mentions: the plan comment is posted on every push, and a mention would
+// notify every listed team each time.
 func writeWhoCanApply(sb *strings.Builder, database string, auth *ApplyAuthorizationData) {
 	if auth == nil {
 		return
 	}
 	operators, others := auth.OperatorPrincipals, auth.OtherPrincipals
 	if len(operators) == 0 && len(others) == 0 {
-		fmt.Fprintf(sb, "🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n\n", inlineCode(database))
+		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n", ui.CodeSpan(database))
 		return
 	}
-	fmt.Fprintf(sb, "🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))
+	fmt.Fprintf(sb, "\n🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))
 	if len(operators) > 0 {
 		fmt.Fprintf(sb, "- Operators: %s\n", principalList(operators))
 	}
 	if len(others) > 0 {
 		fmt.Fprintf(sb, "- Admins: %s\n", principalList(others))
 	}
-	sb.WriteString("\n")
 }
 
 // whoCanApplySentence says who can run the apply and whom to ask, worded for
@@ -1239,9 +1367,9 @@ func whoCanApplySentence(database, deniedReader string, principals []string) str
 		ask = noun(users, "Ask them to run it:", "Ask one of them to run it:")
 	}
 	if deniedReader != "" {
-		return fmt.Sprintf("**%s cannot run `schemabot apply` for %s.** Only %s can. %s", inlineCode(deniedReader), inlineCode(database), who, ask)
+		return fmt.Sprintf("**%s cannot run `schemabot apply` for %s.** Only %s can. %s", ui.CodeSpan(deniedReader), ui.CodeSpan(database), who, ask)
 	}
-	return fmt.Sprintf("Only %s can run `schemabot apply` for %s. %s", who, inlineCode(database), ask)
+	return fmt.Sprintf("Only %s can run `schemabot apply` for %s. %s", who, ui.CodeSpan(database), ask)
 }
 
 // maxListedPrincipals bounds each who-can-apply line, so a database with a
@@ -1328,10 +1456,15 @@ func retryUnsafeConsent(data PlanCommentData) (unsafeConsent, bool) {
 // the apply with its --allow-unsafe consent, and so numbers the steps that
 // make a destructive drop safe ahead of it. The unsafe warning then leaves
 // the steps to the footer. A comment whose footer offers no such apply — one
-// paused for confirmation, refused, or queued behind a refused environment —
-// keeps them as tips beneath the warning.
+// paused for confirmation, refused, queued behind a refused environment, or
+// waiting on a running apply — keeps them as tips beneath the warning. A
+// paused comment that asks for --allow-unsafe again offers its apply-confirm
+// with the consent, so it carries them.
 func (d PlanCommentData) applyInstructionCarriesDropSteps() bool {
-	if d.IsLocked || d.MemberApplyRefusal != "" || d.applyWithheld {
+	if d.reasksUnsafeConsent() {
+		return true
+	}
+	if d.IsLocked || d.MemberApplyRefusal != "" || d.applyWithheld || d.waitingOnRunningApply() {
 		return false
 	}
 	_, ok := planUnsafeConsent(d)
@@ -1425,14 +1558,14 @@ func unsafeChangeTables(changes []UnsafeChangeData, databaseType string) string 
 		hidden := len(names) - unsafeConsentTablesShown
 		names = append(names[:unsafeConsentTablesShown:unsafeConsentTablesShown], fmt.Sprintf("%d more", hidden))
 	}
-	return joinWithAnd(names)
+	return ui.JoinWithAnd(names)
 }
 
 func unsafeConsentName(c UnsafeChangeData) string {
 	if c.VSchemaNamespace != "" {
-		return inlineCode(c.VSchemaNamespace) + " VSchema"
+		return ui.CodeSpan(c.VSchemaNamespace) + " VSchema"
 	}
-	return inlineCode(c.Table)
+	return ui.CodeSpan(c.Table)
 }
 
 // attributionStillActionable reports whether the attributed-changes
@@ -1476,7 +1609,7 @@ func writeAttributedChanges(sb *strings.Builder, changes []AttributedChangeData)
 	for _, table := range tables {
 		owners := byTable[table]
 		if slices.ContainsFunc(owners, func(d AttributedChangeData) bool { return d.Unresolved }) {
-			fmt.Fprintf(sb, "- %s: ownership could not be established; see server logs\n", inlineCode(table))
+			fmt.Fprintf(sb, "- %s: ownership could not be established. See server logs\n", ui.CodeSpan(table))
 			continue
 		}
 		// The owners named are the open pull requests whose work the plan
@@ -1488,10 +1621,10 @@ func writeAttributedChanges(sb *strings.Builder, changes []AttributedChangeData)
 			refs[i] = caller.PullRequestMarkdownLink(d.Repository, d.PullRequest)
 		}
 		if len(refs) == 1 {
-			fmt.Fprintf(sb, "- %s: changed by %s, which is still open\n", inlineCode(table), refs[0])
+			fmt.Fprintf(sb, "- %s: changed by %s, which is still open\n", ui.CodeSpan(table), refs[0])
 			continue
 		}
-		fmt.Fprintf(sb, "- %s: changed by %s, which are still open\n", inlineCode(table), joinWithAnd(refs))
+		fmt.Fprintf(sb, "- %s: changed by %s, which are still open\n", ui.CodeSpan(table), ui.JoinWithAnd(refs))
 	}
 	sb.WriteString("\nA plan diffs this PR's schema files against the live database, so what another PR applied before merging reads here as something to remove. If that is not what you intend, merge that PR, or bring this PR's schema files up to date with it, then re-plan.\n\n")
 }
@@ -1505,19 +1638,54 @@ func appendTargetFlag(command, target string) string {
 	return fmt.Sprintf("%s --target %s", command, target)
 }
 
+// AppendShardFlags appends one --shard flag per shard to a pasteable command
+// hint when the comment was narrowed to some shards. Each value is bound with
+// `=`, so a shard named `-80` stays the shard rather than reading as a flag.
+func AppendShardFlags(command string, shards []string) string {
+	if len(shards) == 0 {
+		return command
+	}
+	return command + " --shard=" + strings.Join(shards, ",")
+}
+
+// appendNarrowingFlags appends the --target and --shard flags a narrowed
+// comment's pasteable command has to carry.
+func appendNarrowingFlags(command, target string, shards []string) string {
+	return AppendShardFlags(appendTargetFlag(command, target), shards)
+}
+
+// writeNarrowedApplyFinish tells the operator of a plan narrowed to some
+// shards that its apply changes those shards alone, and which apply finishes
+// the change on the rest: the same apply without --shard, which keeps the
+// plan's database, target and tenant.
+func writeNarrowedApplyFinish(sb *strings.Builder, data PlanCommentData) {
+	if len(data.Shards) == 0 {
+		return
+	}
+	finish := AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant)
+	fmt.Fprintf(sb, "This apply changes only the shards named above. To finish the change on every other shard, comment %s after it completes.\n", ui.CodeSpan(finish))
+}
+
 // writePlanMetadata writes the metadata line for plan comments.
 // Schema name (the schema directory) is shown for MySQL. Vitess uses keyspace headers instead.
 func writePlanMetadata(sb *strings.Builder, data PlanCommentData) {
-	parts := []string{fmt.Sprintf("**Database**: %s", inlineCode(data.Database))}
+	parts := []string{fmt.Sprintf("**Database**: %s", ui.CodeSpan(data.Database))}
 	parts = append(parts, fmt.Sprintf("**Type**: `%s`", schemaChangePlanDatabaseTypeLabel(data.DatabaseType, data.IsMySQL)))
 	if data.IsMySQL && data.SchemaName != "" {
-		parts = append(parts, fmt.Sprintf("**Schema Name**: %s", inlineCode(data.SchemaName)))
+		parts = append(parts, fmt.Sprintf("**Schema Name**: %s", ui.CodeSpan(data.SchemaName)))
 	}
 	if data.Target != "" {
-		parts = append(parts, fmt.Sprintf("**Target**: %s", inlineCode(data.Target)))
+		parts = append(parts, fmt.Sprintf("**Target**: %s", ui.CodeSpan(data.Target)))
+	}
+	if len(data.Shards) > 0 {
+		spans := make([]string, len(data.Shards))
+		for i, shard := range data.Shards {
+			spans[i] = ui.CodeSpan(shard)
+		}
+		parts = append(parts, fmt.Sprintf("**Shards**: %s", strings.Join(spans, ", ")))
 	}
 	if data.Tenant != "" {
-		parts = append(parts, fmt.Sprintf("**Tenant**: %s", inlineCode(data.Tenant)))
+		parts = append(parts, fmt.Sprintf("**Tenant**: %s", ui.CodeSpan(data.Tenant)))
 	}
 	fmt.Fprintf(sb, "%s\n", strings.Join(parts, " | "))
 }
@@ -1648,8 +1816,8 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 			sb.WriteString("\n")
 		}
 		writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
-		writeExemptTables(sb, data.ExemptTables)
-		writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
+		writeExemptTables(sb, data.ExemptTables, data.Environment)
+		writeUnmatchedDropTables(sb, data)
 		return
 	}
 
@@ -1672,8 +1840,8 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 	// part of the plan result: what was counted, then what was withheld,
 	// then which drop_tables entries planned nothing.
 	writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
-	writeExemptTables(sb, data.ExemptTables)
-	writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
+	writeExemptTables(sb, data.ExemptTables, data.Environment)
+	writeUnmatchedDropTables(sb, data)
 	writeRollbackBlockers(sb, data.shownRollbackBlockers(), len(data.BlockedChanges) == 0)
 }
 
@@ -1700,10 +1868,10 @@ func writeRollbackBlockers(sb *strings.Builder, groups []RollbackBlockersData, a
 		if len(group.Tables) == 0 {
 			continue
 		}
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.RollbackNotCaptured(inlineCode(group.Namespace), applies))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.RollbackNotCaptured(ui.CodeSpan(group.Namespace), applies))
 		shown, more := presentation.RollbackBlockersShown(len(group.Tables))
 		for _, table := range group.Tables[:shown] {
-			fmt.Fprintf(sb, "- %s: %s\n", inlineCode(table.Table), exemptReason(table.Reason))
+			fmt.Fprintf(sb, "- %s: %s\n", ui.CodeSpan(table.Table), exemptReason(table.Reason))
 		}
 		if more > 0 {
 			fmt.Fprintf(sb, "- %s\n", presentation.RollbackBlockersMore(more))
@@ -1910,7 +2078,7 @@ func writeIgnoredNamespaces(sb *strings.Builder, ignored []string) {
 	}
 	quoted := make([]string, len(ignored))
 	for i, ns := range ignored {
-		quoted[i] = inlineCode(ns)
+		quoted[i] = ui.CodeSpan(ns)
 	}
 	fmt.Fprintf(sb, glyph.Info+" Namespaces excluded from this plan by `ignore_namespaces`: %s\n\n", strings.Join(quoted, ", "))
 }
@@ -1923,24 +2091,40 @@ func writeIgnoredNamespaces(sb *strings.Builder, ignored []string) {
 // without opening anything.
 const exemptTablesInlineLimit = 5
 
-// writeExemptTables renders one disclosure line per namespace holding live
-// tables no schema file declares that the plan leaves in place rather than
-// dropping, so a reviewer can tell an exempted table from a declared one.
-// No-op when nothing was exempted, which is the ordinary case.
-func writeExemptTables(sb *strings.Builder, groups []ExemptTablesData) {
-	for _, group := range groups {
-		writeExemptTablesGroup(sb, group, "")
+// writeExemptTables renders a disclosure line for the live tables no schema
+// file declares that the plan leaves in place rather than dropping, so a
+// reviewer can tell an exempted table from a declared one. Namespaces that
+// exempt the same tables for the same reason share one line. No-op when
+// nothing was exempted, which is the ordinary case.
+func writeExemptTables(sb *strings.Builder, groups []ExemptTablesData, environment string) {
+	for _, run := range groupExemptNamespaces(groups) {
+		writeExemptTablesGroup(sb, run, "", environment)
 	}
 }
 
-// writeExemptTablesGroup renders one namespace's exempt-table disclosure,
-// naming the environment when the caller breaks the disclosure down per
-// environment. The namespace and table names come from the target's catalog
-// and the reason is engine prose, so each is escaped for the surface it lands
-// on: markdown inline, HTML inside the <summary> of the collapsed form.
-func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env string) {
+// groupExemptNamespaces gathers the namespaces that exempt the same tables for
+// the same reason, so each run renders as one disclosure.
+func groupExemptNamespaces(groups []ExemptTablesData) [][]ExemptTablesData {
+	return presentation.GroupExemptNamespaces(groups, func(g ExemptTablesData) (string, []string) {
+		return g.Reason, g.Tables
+	})
+}
+
+// writeExemptTablesGroup renders the exempt-table disclosure shared by a run of
+// namespaces that exempt the same tables for the same reason, naming the
+// environment when the caller breaks the disclosure down per environment
+// (heading), and passing the plan's environment to the wording that depends on
+// it. The namespace and table names come from the target's catalog and the
+// reason is engine prose, so each is escaped for the surface it lands on:
+// markdown inline, HTML inside the <summary> of the collapsed form.
+func writeExemptTablesGroup(sb *strings.Builder, run []ExemptTablesData, env, environment string) {
+	group := run[0]
 	if len(group.Tables) == 0 {
 		return
+	}
+	namespaces := make([]string, len(run))
+	for i, g := range run {
+		namespaces[i] = g.Namespace
 	}
 	shown, more := presentation.ExemptTableNames(group.Tables)
 	names := strings.Join(inlineCodeList(shown), ", ")
@@ -1955,7 +2139,14 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 			prefix, noun = fmt.Sprintf("**%s**: ", capitalizeFirst(env)), "tables"
 		}
 		fmt.Fprintf(sb, glyph.Info+" %s%s in %s %s: %s\n\n",
-			prefix, noun, inlineCode(group.Namespace), exemptCauseMarkdown(cause), names)
+			prefix, noun, presentation.ExemptNamespacesLabel(namespaces, ui.CodeSpan), exemptCauseMarkdown(cause), names)
+		if cause.UnmanagedNamespace {
+			fmt.Fprintf(sb, "%s\n\n", presentation.UnmanagedNamespaceAction(group.Namespace, environment, ui.CodeSpan))
+		}
+		if presentation.ExemptNamespacesUnnamed(namespaces) {
+			fmt.Fprintf(sb, "<details>\n<summary>All %d namespaces</summary>\n\n%s\n\n</details>\n\n",
+				len(namespaces), strings.Join(inlineCodeList(namespaces), ", "))
+		}
 		return
 	}
 
@@ -1965,9 +2156,16 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 	if env != "" {
 		prefix = fmt.Sprintf("<b>%s</b>: ", html.EscapeString(capitalizeFirst(env)))
 	}
-	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in <code>%s</code> %s</summary>\n\n%s\n\n</details>\n\n",
-		prefix, len(group.Tables), html.EscapeString(flattenIdentifier(group.Namespace)),
-		exemptCauseHTML(cause), names)
+	body := names
+	if presentation.ExemptNamespacesUnnamed(namespaces) {
+		body = "Namespaces: " + strings.Join(inlineCodeList(namespaces), ", ") + "\n\nTables: " + names
+	}
+	if cause.UnmanagedNamespace {
+		body += "\n\n" + presentation.UnmanagedNamespaceAction(group.Namespace, environment, ui.CodeSpan)
+	}
+	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in %s %s</summary>\n\n%s\n\n</details>\n\n",
+		prefix, len(group.Tables), presentation.ExemptNamespacesLabel(namespaces, summaryCode),
+		exemptCauseHTML(cause), body)
 }
 
 // exemptCauseMarkdown renders why tables were exempted as markdown, with the
@@ -1976,7 +2174,7 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 func exemptCauseMarkdown(cause presentation.ExemptCause) string {
 	text := cause.Text
 	if cause.Setting != "" {
-		text += " " + inlineCode(cause.Setting)
+		text += " " + ui.CodeSpan(cause.Setting)
 	}
 	if cause.Unrecognized != "" {
 		text += " (" + escapeProse(presentation.InlineError(cause.Unrecognized)) + ")"
@@ -1985,14 +2183,16 @@ func exemptCauseMarkdown(cause presentation.ExemptCause) string {
 }
 
 // exemptCauseHTML renders why tables were exempted for a <summary>, which
-// GitHub renders as HTML rather than markdown.
+// GitHub renders as HTML rather than markdown. An engine reason SchemaBot has
+// no wording for is escaped as HTML with its mentions written as code, as the
+// markdown form writes them.
 func exemptCauseHTML(cause presentation.ExemptCause) string {
 	text := html.EscapeString(cause.Text)
 	if cause.Setting != "" {
 		text += " <code>" + html.EscapeString(cause.Setting) + "</code>"
 	}
 	if cause.Unrecognized != "" {
-		text += " (" + html.EscapeString(presentation.InlineError(cause.Unrecognized)) + ")"
+		text += " (" + codeMentionTags(html.EscapeString(presentation.InlineError(cause.Unrecognized))) + ")"
 	}
 	return text
 }
@@ -2031,12 +2231,12 @@ func writeMultiEnvExemptTables(sb *strings.Builder, data MultiEnvPlanCommentData
 		}
 	}
 	if identical {
-		writeExemptTables(sb, first)
+		writeExemptTables(sb, first, "")
 		return
 	}
 	for _, env := range data.Environments {
-		for _, group := range planExemptTables(data, env) {
-			writeExemptTablesGroup(sb, group, env)
+		for _, run := range groupExemptNamespaces(planExemptTables(data, env)) {
+			writeExemptTablesGroup(sb, run, env, env)
 		}
 	}
 }
@@ -2130,18 +2330,26 @@ func exemptTablesEqual(a, b ExemptTablesData) bool {
 	return a.Namespace == b.Namespace && a.Reason == b.Reason && slices.Equal(a.Tables, b.Tables)
 }
 
-// writeUnmatchedDropTables renders one line per drop_tables entry that names
-// no live table on the target, naming the first entries of a long list and
-// counting the rest. The entry comes from the repository's config, so it
-// renders as inline code whatever characters it holds. No-op when every entry
-// matched, which is the ordinary case.
-func writeUnmatchedDropTables(sb *strings.Builder, entries []string) {
+// writeUnmatchedDropTables renders one line per drop_tables entry the plan
+// reports as naming no live table, naming the first entries of a long list
+// and counting the rest. A rollout plan, one with a deployment rollup, says
+// no target has the table, since its entries are the ones no target matched.
+// The entry comes from the repository's config, so it renders as inline code
+// whatever characters it holds. No-op when every entry matched, which is the
+// ordinary case.
+func writeUnmatchedDropTables(sb *strings.Builder, data PlanCommentData) {
+	writeUnmatchedDropTableLines(sb, data.shownUnmatchedDropTables(), data.DeploymentDrift != nil)
+}
+
+// writeUnmatchedDropTableLines renders the unmatched entries, saying no
+// target has the table when rollout is set.
+func writeUnmatchedDropTableLines(sb *strings.Builder, entries []string, rollout bool) {
 	shown, more := presentation.UnmatchedDropTableEntries(entries)
 	for _, entry := range shown {
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesEntry("`drop_tables`", inlineCode(entry)))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesEntry("`drop_tables`", ui.CodeSpan(entry), rollout))
 	}
 	if more > 0 {
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesMore("`drop_tables`", more))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesMore("`drop_tables`", more, rollout))
 	}
 }
 
@@ -2162,14 +2370,24 @@ func (d PlanCommentData) shownUnmatchedDropTables() []string {
 // the all-environments-clean path, where no per-environment sections exist to
 // carry them. RenderMultiEnvPlanComment has already narrowed every plan to the
 // entries no environment matched, so the environments agree and the lines
-// render once.
+// render once. When any environment is a rollout, the lines say no target
+// has the table: an entry no environment matched is unmatched on every
+// target of every environment, so the sentence holds whichever environment
+// is listed first.
 func writeMultiEnvUnmatchedDropTables(sb *strings.Builder, data MultiEnvPlanCommentData) {
+	var entries []string
+	rollout := false
 	for _, env := range data.Environments {
-		if plan := data.Plans[env]; plan != nil {
-			writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
-			return
+		plan := data.Plans[env]
+		if plan == nil {
+			continue
 		}
+		if entries == nil {
+			entries = plan.shownUnmatchedDropTables()
+		}
+		rollout = rollout || plan.DeploymentDrift != nil
 	}
+	writeUnmatchedDropTableLines(sb, entries, rollout)
 }
 
 // multiEnvHasUnmatchedDropTables reports whether any environment's plan has a
@@ -2269,7 +2487,7 @@ func writeMultiEnvIgnoredNamespaces(sb *strings.Builder, data MultiEnvPlanCommen
 		}
 		quoted := make([]string, len(plan.IgnoredNamespaces))
 		for i, ns := range plan.IgnoredNamespaces {
-			quoted[i] = inlineCode(ns)
+			quoted[i] = ui.CodeSpan(ns)
 		}
 		fmt.Fprintf(sb, glyph.Info+" **%s**: namespaces excluded from this plan by `ignore_namespaces`: %s\n\n", capitalizeFirst(env), strings.Join(quoted, ", "))
 	}
@@ -2536,6 +2754,9 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 	// Skip the schema/keyspace heading when there's only one and it matches
 	// the database name — it's redundant with the metadata line.
 	singleKeyspace := len(data.Changes) == 1 && schemaNamespaces && data.Changes[0].Keyspace == data.Database
+	if data.namespacePerTarget && len(data.Changes) == 1 {
+		singleKeyspace = true
+	}
 
 	// The VSchema diff budget is per comment, not per keyspace: split it
 	// across the keyspaces that will render a diff so a multi-keyspace plan
@@ -2560,7 +2781,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if schemaNamespaces {
 				label = "Schema Name"
 			}
-			writeNamespaceLabel(sb, data, label, inlineCode(ks.Keyspace))
+			writeNamespaceLabel(sb, data, label, ui.CodeSpan(ks.Keyspace))
 		}
 
 		if hasVSchemaChanges {
@@ -2706,7 +2927,7 @@ func writeTableSizesSection(sb *strings.Builder, data PlanCommentData) {
 	}
 	if len(entries) <= presentation.TableSizesInlineLimit {
 		sb.WriteString("📊 **Table sizes**")
-		if scope := primaryTargetSizeScope(drift, inlineCode); scope != "" {
+		if scope := primaryTargetSizeScope(drift, ui.CodeSpan); scope != "" {
 			fmt.Fprintf(sb, " (%s)", scope)
 		}
 		sb.WriteString(":\n")
@@ -2758,7 +2979,7 @@ func primaryTargetSizeScope(drift *DeploymentDriftData, code func(string) string
 		return ""
 	}
 	if !drift.Computed || len(drift.Deployments) == 0 {
-		return "one target only; targets could not be listed"
+		return "one target only, because the targets could not be listed"
 	}
 	if len(drift.Deployments) == 1 {
 		return ""
@@ -2766,10 +2987,10 @@ func primaryTargetSizeScope(drift *DeploymentDriftData, code func(string) string
 	names := driftMemberNames(drift.Deployments)
 	for i, d := range drift.Deployments {
 		if d.Primary {
-			return fmt.Sprintf("%s only; other targets not shown", code(names[i]))
+			return fmt.Sprintf("%s only", code(names[i]))
 		}
 	}
-	return "one target only; other targets not shown"
+	return "one target only"
 }
 
 // tableSizeEntries flattens every keyspace's sized tables into section lines,
@@ -2826,7 +3047,7 @@ func targetTableSizeEntries(sizes []TargetTableSize) []tableSizeEntry {
 
 func writeTableSizeLines(sb *strings.Builder, entries []tableSizeEntry) {
 	for _, e := range entries {
-		fmt.Fprintf(sb, "- %s: %s\n", inlineCode(e.name), formatTableSizeEntry(e))
+		fmt.Fprintf(sb, "- %s: %s\n", ui.CodeSpan(e.name), formatTableSizeEntry(e))
 	}
 }
 
@@ -2836,7 +3057,7 @@ func formatTableSizeEntry(e tableSizeEntry) string {
 	if !e.multiTarget() {
 		return formatTableSize(e.size)
 	}
-	return presentation.FormatMemberTableSize(presentation.TargetNoun, e.memberSizes(), inlineCode)
+	return presentation.FormatMemberTableSize(presentation.TargetNoun, e.memberSizes(), ui.CodeSpan)
 }
 
 // hasSizeEstimate reports that the table's on-disk footprint is known. The
@@ -3140,9 +3361,13 @@ func writeNamespaceLabel(sb *strings.Builder, data PlanCommentData, label, value
 // however many targets the group holds; the names follow one per line, or as
 // a collapsed grid when too many to read inline. The names stay whole, as an
 // operator addresses each target.
-func writeTargetGroupHeading(sb *strings.Builder, level string, members []string, total int) {
+//
+// When the targets run the plan under schemas of their own, namespaces names
+// each one's, parallel to members, and the names are listed beside them
+// instead (writeTargetSchemaNames).
+func writeTargetGroupHeading(sb *strings.Builder, level string, members, namespaces []string, total int) {
 	if len(members) == 1 {
-		fmt.Fprintf(sb, "%s Target %s\n\n", level, inlineCode(members[0]))
+		fmt.Fprintf(sb, "%s Target %s\n\n", level, ui.CodeSpan(members[0]))
 		return
 	}
 	count := presentation.CoveragePhrase(targetNoun, len(members), total)
@@ -3150,6 +3375,10 @@ func writeTargetGroupHeading(sb *strings.Builder, level string, members []string
 		count = fmt.Sprintf("%d %s", total, targetNoun.Plural)
 	}
 	fmt.Fprintf(sb, "%s %s\n\n", level, count)
+	if len(namespaces) > 0 {
+		writeTargetSchemaNames(sb, members, namespaces)
+		return
+	}
 	if len(members) <= shardNamesInlineLimit {
 		for _, name := range inlineCodeList(members) {
 			fmt.Fprintf(sb, "- %s\n", name)
@@ -3158,6 +3387,25 @@ func writeTargetGroupHeading(sb *strings.Builder, level string, members []string
 		return
 	}
 	writeCollapsedNameGrid(sb, "", "Target names", members)
+}
+
+// writeTargetSchemaNames lists each target of a group beside the schema it
+// runs the group's plan under, as a table, collapsed when there are too many
+// targets to read inline. The group's DDL is the same on every target, so the
+// comment shows it once and this table says where it runs.
+func writeTargetSchemaNames(sb *strings.Builder, members, namespaces []string) {
+	collapsed := len(members) > shardNamesInlineLimit
+	if collapsed {
+		sb.WriteString("<details>\n<summary>Schema Name of each target</summary>\n\n")
+	}
+	sb.WriteString("| Target | Schema Name |\n|---|---|\n")
+	for i, member := range members {
+		fmt.Fprintf(sb, "| %s | %s |\n", inlineCodeCell(member), inlineCodeCell(namespaces[i]))
+	}
+	sb.WriteString("\n")
+	if collapsed {
+		sb.WriteString("</details>\n\n")
+	}
 }
 
 func writeGroupHeading(sb *strings.Builder, noun presentation.Noun, members []string, total int) {
@@ -3200,7 +3448,7 @@ func writeCollapsedNameGrid(sb *strings.Builder, indent, summary string, members
 // the row before it and gets a row of its own, without widening the columns
 // of the other names.
 //
-// Each name is flattened as inlineCode flattens it, so a line break or a
+// Each name is flattened as ui.CodeSpan flattens it, so a line break or a
 // format character in a name the PR author chose cannot add a row or disguise
 // a name. Widths are terminal cells rather than runes, so a wide character
 // such as a CJK ideograph counts twice and a combining mark not at all, and
@@ -3291,7 +3539,7 @@ func writeBaseSchema(sb *strings.Builder, base *BaseSchemaData) {
 	}
 	baseBranch := "the base branch"
 	if base.BaseBranch != "" {
-		baseBranch = inlineCode(base.BaseBranch)
+		baseBranch = ui.CodeSpan(base.BaseBranch)
 	}
 	switch {
 	case base.Unverified:
@@ -3587,6 +3835,10 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 	if !headed {
 		namespaceLabelsInline = data.namespaceLabelsInline
 	}
+	if !budget.listsTargetPlans() {
+		writeTargetPlanRows(sb, data, plans, level, budget)
+		return
+	}
 	for _, g := range plans {
 		if !g.showsPlan() {
 			if g.Primary {
@@ -3594,11 +3846,20 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 			}
 			continue
 		}
-		if headed {
-			writeTargetGroupHeading(sb, level, g.Members, changingTargetCount(drift))
+		switch {
+		case headed:
+			writeTargetGroupHeading(sb, level, g.Members, g.MemberNamespaces, changingTargetCount(drift))
+		case len(g.MemberNamespaces) > 0:
+			// A sole plan has no heading to list its targets under, so the
+			// schema each runs it under is listed above its DDL.
+			writeTargetSchemaNames(sb, g.Members, g.MemberNamespaces)
 		}
 		group := data
 		group.namespaceLabelsInline = namespaceLabelsInline
+		// The DDL names the first target's schema, which is not every
+		// target's, so it carries no schema label: the table above names
+		// each target's own.
+		group.namespacePerTarget = len(g.MemberNamespaces) > 0
 		group.Changes = targetPlanChanges(g, data)
 		group.PlanID = targetPlanID(g, data)
 		statements, vschema := countChanges(group.Changes)
@@ -3639,6 +3900,186 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 	}
 }
 
+// writeTargetPlanRows writes a rollout's target plans as a table with one row
+// per target, for a comment too large to hold a section per target group. A
+// row names the target, its schemas, what its plan changes, and the stored
+// plan that holds its DDL, so the reader can still review every target from
+// the comment and print any target's DDL by the ID in its row. What a section
+// would disclose beyond that still follows the table under a heading for the
+// group: the changes the engine refuses (RV-4), the changes that run as
+// direct DDL, and the unfinished copies applying discards, which an apply
+// asks consent for copy by copy (RV-3). Unsafe changes are counted in each
+// row, and the primary plan's are named under its group, as its section would
+// name them: they cover one plan, so they do not grow with the rollout. The
+// apply instructions ask for `--allow-unsafe` for every one.
+func writeTargetPlanRows(sb *strings.Builder, data PlanCommentData, plans []DeploymentPlanGroup, level string, budget *ddlBlockBudget) {
+	fmt.Fprintf(sb, "%s Target plans\n\n", level)
+	fmt.Fprintf(sb, "The targets' plans are too large to show in one comment, so each target is listed with what its plan changes. %s prints a target's full plan.\n\n",
+		ui.CodeSpan(cliCommand(data.CLIName, "list-plans "+environmentFlag(data.Environment)+" PLAN")))
+	namespaces := "Keyspaces"
+	if data.IsMySQL || schema.DialectForDatabaseType(data.DatabaseType) == schema.DialectPostgres {
+		namespaces = "Schemas"
+	}
+	fmt.Fprintf(sb, "| Target | %s | Changes | Plan |\n|---|---|---|---|\n", namespaces)
+	for _, g := range plans {
+		if !g.showsPlan() {
+			continue
+		}
+		group := data
+		group.Changes = targetPlanChanges(g, data)
+		if !g.Primary {
+			group.BlockedChanges = g.BlockedChanges
+		}
+		groupSchemas := tableCellText(strings.Join(inlineCodeList(planNamespaces(group.Changes)), ", "))
+		plan := inlineCodeCell(targetPlanID(g, data))
+		for i, member := range g.Members {
+			changes := targetRowSummary(group, g, i)
+			if unsafe := targetUnsafeFindingCount(data, g, member); unsafe > 0 {
+				changes += fmt.Sprintf(" · %d unsafe", unsafe)
+			}
+			fmt.Fprintf(sb, "| %s | %s | %s | %s |\n", inlineCodeCell(member), targetRowSchemas(g, i, groupSchemas), tableCellText(changes), plan)
+		}
+	}
+	sb.WriteString("\n")
+	for _, g := range plans {
+		if !targetGroupHasRowDisclosures(data, g) {
+			continue
+		}
+		// The rows above already name each target's schema, so the heading
+		// over a group's disclosures names only its targets.
+		writeTargetGroupHeading(sb, level+"#", g.Members, nil, changingTargetCount(data.DeploymentDrift))
+		if g.Primary {
+			writePrimaryExistingCopies(sb, data, g)
+		}
+		if len(g.BlockedChanges) > 0 {
+			writeBlockedChanges(sb, g.BlockedChanges, budget)
+		}
+		if len(g.DirectChanges) > 0 {
+			writeDirectChanges(sb, g.DirectChanges, data.DatabaseType, data.IsMySQL, data.directNotesDeferCutover())
+		}
+		if g.Primary {
+			writePrimaryPlanUnsafeWarning(sb, data, nil)
+		}
+		writeTargetDiscardedCopies(sb, data, g)
+	}
+}
+
+// targetRowSummary is the Changes cell of the row for a group's i-th member.
+// The group's Changes mark a statement refused when any of its members
+// refuses it, so the row counts only the refusals that member's own plan
+// makes, from MemberRefusals, and the refused changes with no statement that
+// name it. A group without MemberRefusals is summarized as a whole.
+func targetRowSummary(group PlanCommentData, g DeploymentPlanGroup, i int) string {
+	if i >= len(g.MemberRefusals) {
+		return SummarizeChanges(group)
+	}
+	member := group
+	member.Changes = withOnlyRefusals(group.Changes, g.MemberRefusals[i])
+	member.BlockedChanges = nil
+	for _, bc := range g.BlockedChanges {
+		// A refusal every member makes names no targets.
+		if len(bc.Targets) == 0 || slices.Contains(bc.Targets, g.Members[i]) {
+			member.BlockedChanges = append(member.BlockedChanges, bc)
+		}
+	}
+	return SummarizeChanges(member)
+}
+
+// RefusedByNamespace lists, by namespace, the statements changes mark refused.
+func RefusedByNamespace(changes []KeyspaceChangeData) map[string][]string {
+	var out map[string][]string
+	for _, ks := range changes {
+		for _, stmt := range keyspaceStatements(ks) {
+			if !ks.Refused[stmt] {
+				continue
+			}
+			if out == nil {
+				out = make(map[string][]string)
+			}
+			out[ks.Keyspace] = append(out[ks.Keyspace], stmt)
+		}
+	}
+	return out
+}
+
+// withOnlyRefusals is changes with exactly the statements refused, by
+// namespace, marked refused. changes is not modified.
+func withOnlyRefusals(changes []KeyspaceChangeData, refused map[string][]string) []KeyspaceChangeData {
+	out := slices.Clone(changes)
+	for i := range out {
+		out[i].Refused = nil
+		for _, stmt := range refused[out[i].Keyspace] {
+			if out[i].Refused == nil {
+				out[i].Refused = make(map[string]bool)
+			}
+			out[i].Refused[stmt] = true
+		}
+	}
+	return out
+}
+
+// targetUnsafeFindingCount counts the unsafe findings one target's own plan
+// carries, as the unsafe warning counts them. Targets that share DDL can
+// still differ in what is unsafe, since each verdict is read from that
+// target's schema, so the primary target counts the primary plan's findings
+// and every other target counts its group's findings that name it.
+func targetUnsafeFindingCount(data PlanCommentData, g DeploymentPlanGroup, target string) int {
+	if g.Primary && len(g.Members) > 0 && target == g.Members[0] {
+		if !data.HasUnsafeChanges {
+			return 0
+		}
+		return countUnsafeFindings(data.UnsafeChanges)
+	}
+	var own []UnsafeChangeData
+	for _, c := range g.UnsafeChanges {
+		// A change every member carries names no targets.
+		if len(c.Targets) == 0 || slices.Contains(c.Targets, target) {
+			own = append(own, c)
+		}
+	}
+	return countUnsafeFindings(own)
+}
+
+// targetGroupHasRowDisclosures reports whether a target group listed by row
+// has more to disclose than its rows say: refusals, direct changes, copies
+// already on its targets, or the primary plan's unsafe findings.
+func targetGroupHasRowDisclosures(data PlanCommentData, g DeploymentPlanGroup) bool {
+	if g.Primary && (hasExistingCopies(data) || primaryPlanDisclosesUnsafe(data)) {
+		return true
+	}
+	if len(g.BlockedChanges) > 0 || len(g.DirectChanges) > 0 {
+		return true
+	}
+	for _, c := range data.DeploymentDrift.DiscardedCopies {
+		if slices.Contains(g.Members, c.Target) {
+			return true
+		}
+	}
+	return false
+}
+
+// targetRowSchemas is the Schemas cell of the row for a group's i-th member.
+// A group whose members run its DDL under schemas of their own names each
+// member's schema in MemberNamespaces, since the group's Changes name only the
+// first member's. Any other group's members share the schemas its Changes name.
+func targetRowSchemas(g DeploymentPlanGroup, i int, groupSchemas string) string {
+	if i < len(g.MemberNamespaces) && g.MemberNamespaces[i] != "" {
+		return inlineCodeCell(g.MemberNamespaces[i])
+	}
+	return groupSchemas
+}
+
+// planNamespaces lists, in order, the namespaces a plan's changes name.
+func planNamespaces(changes []KeyspaceChangeData) []string {
+	var names []string
+	for _, ks := range changes {
+		if ks.Keyspace != "" && !slices.Contains(names, ks.Keyspace) {
+			names = append(names, ks.Keyspace)
+		}
+	}
+	return names
+}
+
 // writeTargetDiscardedCopies writes, under a target group's plan, the
 // unfinished copies applying its targets' own plans discards, one section per
 // target. The primary target's are written with its other disclosures. Each
@@ -3656,7 +4097,7 @@ func writeTargetDiscardedCopies(sb *strings.Builder, data PlanCommentData, g Dep
 			continue
 		}
 		if !headedByItself(data.DeploymentDrift, g) {
-			fmt.Fprintf(sb, "On target %s:\n\n", inlineCode(target))
+			fmt.Fprintf(sb, "On target %s:\n\n", ui.CodeSpan(target))
 		}
 		writeDiscardedCopies(sb, copies, data.applyingWithoutConfirmation())
 	}
@@ -3667,14 +4108,24 @@ func writeTargetDiscardedCopies(sb *strings.Builder, data PlanCommentData, g Dep
 // unsafe changes in its plan, with any its group's other targets carry beyond
 // them. Written after the last group instead, they would sit under whichever
 // target's heading came last and read as that target's. Copies are read from
-// the primary only, so in a group of several targets they name it. The
-// findings carry the same attribution notes the plan-wide warning would, since
-// the attribution section folds into them on the same condition.
+// the primary only, so in a group of several targets they name it.
 func writePrimaryTargetDisclosures(sb *strings.Builder, data PlanCommentData, g DeploymentPlanGroup) {
-	if hasExistingCopies(data) && !headedByItself(data.DeploymentDrift, g) {
-		fmt.Fprintf(sb, "On target %s:\n\n", inlineCode(g.Members[0]))
-	}
-	writeExistingCopies(sb, data)
+	writePrimaryExistingCopies(sb, data, g)
+	writePrimaryPlanUnsafeWarning(sb, data, g.unsafeBeyondPrimaryPlan())
+}
+
+// primaryPlanDisclosesUnsafe reports whether the comment names the primary
+// plan's unsafe findings.
+func primaryPlanDisclosesUnsafe(data PlanCommentData) bool {
+	return data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && data.disclosesUnsafeChanges()
+}
+
+// writePrimaryPlanUnsafeWarning writes the primary plan's unsafe findings,
+// followed by beyond, the findings the primary's group's other targets carry
+// beyond them. The findings carry the same attribution notes the plan-wide
+// warning would, since the attribution section folds into them on the same
+// condition.
+func writePrimaryPlanUnsafeWarning(sb *strings.Builder, data PlanCommentData, beyond []UnsafeChangeData) {
 	if !data.disclosesUnsafeChanges() {
 		return
 	}
@@ -3682,11 +4133,21 @@ func writePrimaryTargetDisclosures(sb *strings.Builder, data PlanCommentData, g 
 	if data.HasUnsafeChanges {
 		unsafe = append(unsafe, data.UnsafeChanges...)
 	}
-	unsafe = append(unsafe, g.unsafeBeyondPrimaryPlan()...)
+	unsafe = append(unsafe, beyond...)
 	if len(unsafe) > 0 {
 		notes, _ := unsafeAttributionNotes(data, data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && attributionStillActionable(data))
 		writeUnsafeWarning(sb, unsafe, notes, data.DatabaseType, data.IsMySQL, !data.applyInstructionCarriesDropSteps())
 	}
+}
+
+// writePrimaryExistingCopies writes the copies already on the primary target
+// under its group. They are read from the primary alone, so under a heading
+// that names several targets they name the one that holds them.
+func writePrimaryExistingCopies(sb *strings.Builder, data PlanCommentData, g DeploymentPlanGroup) {
+	if hasExistingCopies(data) && !headedByItself(data.DeploymentDrift, g) {
+		fmt.Fprintf(sb, "On target %s:\n\n", ui.CodeSpan(g.Members[0]))
+	}
+	writeExistingCopies(sb, data)
 }
 
 // headedByItself reports whether a target group renders under a heading that
@@ -3914,7 +4375,7 @@ func writeBlockedChanges(sb *strings.Builder, changes []BlockedChangeData, budge
 	if hidden := len(changes) - listed; hidden > 0 {
 		fmt.Fprintf(sb, "- …and %d more %s, listed by `plan` on the command line\n", hidden, pluralize("refusal", hidden))
 	}
-	sb.WriteString("\n" + presentation.BlockedChangesRemedy + "\n\n")
+	sb.WriteString("\n")
 }
 
 // maxRenderedBlockedChanges bounds how many refusals one Cannot apply section
@@ -3970,9 +4431,9 @@ func blockedChangeLabel(c BlockedChangeData) string {
 		details = append(details, planShardList(c.Shards, c.TotalShards))
 	}
 	if len(details) == 0 {
-		return inlineCode(c.Table)
+		return ui.CodeSpan(c.Table)
 	}
-	return fmt.Sprintf("%s (%s)", inlineCode(c.Table), strings.Join(details, "; "))
+	return fmt.Sprintf("%s (%s)", ui.CodeSpan(c.Table), strings.Join(details, "; "))
 }
 
 // directMySQLConsequence is the MySQL consequence sentence of the
@@ -4025,6 +4486,27 @@ func writePausedApplyCause(sb *strings.Builder, cause *PausedApplyCauseData) {
 	sb.WriteString("\n")
 }
 
+// writeUnsafeChangesNotShown names, on a paused comment that asks for
+// --allow-unsafe again, the unsafe changes the plan the flag was given against
+// did not have, so the reader sees which ones the apply's opt-in never covered
+// before typing the flag for them.
+func writeUnsafeChangesNotShown(sb *strings.Builder, data PlanCommentData) {
+	if !data.reasksUnsafeConsent() || len(data.UnsafeChangesNotShown) == 0 {
+		return
+	}
+	drops, rest := splitDestructiveDrops(data.UnsafeChangesNotShown, data.DatabaseType)
+	n := countUnsafeFindings(data.UnsafeChangesNotShown)
+	fmt.Fprintf(sb, "%s **%s**: %d unsafe %s\n", glyph.Attention, unsafeChangesNotShownHeading(data), n, pluralize("change", n))
+	writeUnsafeFindingList(sb, drops, rest, nil)
+	sb.WriteString("\n")
+}
+
+// unsafeChangesNotShownHeading names the section that lists the unsafe
+// changes the plan the apply's --allow-unsafe was given against did not have.
+func unsafeChangesNotShownHeading(data PlanCommentData) string {
+	return "Not in " + data.UnsafeConsentComparedWith
+}
+
 // writeDirectChanges writes the section for statements the direct execution
 // policy routes to native DDL, naming each table and the planner's reason
 // (the table's measured size). The footer says what running them does to the
@@ -4040,7 +4522,7 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 	n := len(changes)
 	fmt.Fprintf(sb, "⚙️ **Direct execution**: %d %s will run as %s\n", n, pluralize("change", n), headerNoun)
 	for _, c := range changes {
-		table := inlineCode(c.Table)
+		table := ui.CodeSpan(c.Table)
 		if len(c.Shards) > 0 {
 			table = fmt.Sprintf("%s (%s)", table, planShardList(c.Shards, c.TotalShards))
 		}
@@ -4068,7 +4550,7 @@ func writeBlockedChangeItem(sb *strings.Builder, c BlockedChangeData, label stri
 		}
 	}
 	if c.Unrefused > 0 {
-		fmt.Fprintf(sb, "  - %s\n", presentation.BlockedChangeOthersUnrefused(inlineCode(c.Table), c.Unrefused))
+		fmt.Fprintf(sb, "  - %s\n", presentation.BlockedChangeOthersUnrefused(ui.CodeSpan(c.Table), c.Unrefused))
 	}
 }
 
@@ -4085,10 +4567,10 @@ func writeEngineReasonItem(sb *strings.Builder, table, reason string) {
 		fmt.Fprintf(sb, "- %s\n", table)
 		return
 	}
-	fmt.Fprintf(sb, "- %s: %s\n", table, escapeProse(causes[0].Headline))
+	fmt.Fprintf(sb, "- %s: %s\n", table, engineReasonMarkdown(causes[0].Headline))
 	writeEngineReasonSteps(sb, "  ", causes[0].Steps)
 	for _, cause := range causes[1:] {
-		fmt.Fprintf(sb, "  - %s\n", escapeProse(cause.Headline))
+		fmt.Fprintf(sb, "  - %s\n", engineReasonMarkdown(cause.Headline))
 		writeEngineReasonSteps(sb, "    ", cause.Steps)
 	}
 }
@@ -4097,8 +4579,19 @@ func writeEngineReasonItem(sb *strings.Builder, table, reason string) {
 // under the bullet that names the cause.
 func writeEngineReasonSteps(sb *strings.Builder, indent string, steps []string) {
 	for i, step := range steps {
-		fmt.Fprintf(sb, "%s%d. %s\n", indent, i+1, escapeProse(step))
+		fmt.Fprintf(sb, "%s%d. %s\n", indent, i+1, engineReasonMarkdown(step))
 	}
+}
+
+// engineReasonMarkdown renders an engine's reason for refusing a change on one
+// line of Markdown. The code spans the engine wrote around table, type, and
+// relation names, and around the SQL it tells the reader to run, stay code
+// spans; every character outside them is escaped as prose, since the reason
+// carries names from the PR author's schema. A code span renders its contents
+// literally, so a name inside one cannot start a link, an HTML tag, or a
+// mention.
+func engineReasonMarkdown(reason string) string {
+	return mapOutsideCodeSpans(reason, escapeProse)
 }
 
 // writeUnsafeWarning lists the unsafe findings. attributionNotes carries the
@@ -4242,7 +4735,7 @@ func splitDestructiveDrops(changes []UnsafeChangeData, databaseType string) (dro
 // unsafeChangeLabel names an unsafe change's table, with the shards and the
 // targets that carry it when that is not all of them.
 func unsafeChangeLabel(c UnsafeChangeData) string {
-	table := inlineCode(c.Table)
+	table := ui.CodeSpan(c.Table)
 	if len(c.Shards) > 0 {
 		table = fmt.Sprintf("%s (%s)", table, planShardList(c.Shards, c.TotalShards))
 	}
@@ -4316,7 +4809,7 @@ func (n *unsafeAttribution) noteFor(c UnsafeChangeData, finding string) string {
 	if len(refs) == 1 {
 		return "changed by open PR " + refs[0]
 	}
-	return "changed by open PRs " + joinWithAnd(refs)
+	return "changed by open PRs " + ui.JoinWithAnd(refs)
 }
 
 // carriesNote reports whether any finding of a change carries an attribution
@@ -4728,7 +5221,7 @@ func writeLintTableGroups(sb *strings.Builder, list *lintList, warnings []LintVi
 			return
 		}
 		if group.table != "" {
-			fmt.Fprintf(sb, "**%s**\n\n", inlineCode(group.table))
+			fmt.Fprintf(sb, "**%s**\n\n", ui.CodeSpan(group.table))
 		}
 		for _, w := range group.warnings {
 			writeLintLine(sb, list, "", w)
@@ -4836,7 +5329,7 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 	}
 	indent := strings.Repeat(" ", len(marker))
 	if len(w.TieValues) > 0 {
-		fmt.Fprintf(sb, "%s%s\n", indent, presentation.LintTieSentence(w.TieValues, inlineCode))
+		fmt.Fprintf(sb, "%s%s\n", indent, presentation.LintTieSentence(w.TieValues, ui.CodeSpan))
 	}
 	// The linter's own advice, indented into the list item so it reads as part
 	// of the finding rather than as another one. A finding SchemaBot will not
@@ -4854,7 +5347,7 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 func lintLabel(table string, w LintViolationData) string {
 	var label string
 	if table != "" {
-		label = inlineCode(table)
+		label = ui.CodeSpan(table)
 	}
 	if len(w.Targets) == 0 {
 		return label
@@ -4881,7 +5374,7 @@ func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *Depl
 // planCommandFor is the CLI plan for an environment, the place a lint section
 // cut to fit the comment sends the reader for every finding.
 func planCommandFor(cliName, environment string) string {
-	return inlineCode(cliCommand(cliName, "plan "+environmentFlag(environment)))
+	return ui.CodeSpan(cliCommand(cliName, "plan "+environmentFlag(environment)))
 }
 
 // planLint is the plan's lint findings. A rollout that planned each target on
@@ -5208,12 +5701,6 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 		return appendAgentHint(sb.String(), data.AgentHint)
 	}
 
-	// Who can run the applies the footer offers, ahead of every environment's
-	// DDL (see writeWhoCanApply).
-	if data.OffersApply() {
-		writeWhoCanApply(&sb, data.Database, data.ApplyAuthorization)
-	}
-
 	if multiEnvPlansRenderOnce(data) {
 		// Identical plans: render once with combined header
 		fmt.Fprintf(&sb, "### %s\n\n", capitalizeEnvNames(data.Environments))
@@ -5223,7 +5710,8 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 	} else {
 		// Separate sections per environment. One the footer offers no apply
 		// for keeps its drop steps beside its unsafe warning.
-		behindRefused := sortMultiEnvApplies(data).behindRefused
+		applies := sortMultiEnvApplies(data)
+		withheld := slices.Concat(applies.behindRefused, applies.behindWaiting)
 		for _, env := range data.Environments {
 			fmt.Fprintf(&sb, "### %s\n\n", capitalizeFirst(env))
 
@@ -5244,10 +5732,10 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 				sb.WriteString("No plan result.\n\n")
 				continue
 			}
-			if slices.Contains(behindRefused, env) {
-				withheld := *plan
-				withheld.applyWithheld = true
-				plan = &withheld
+			if slices.Contains(withheld, env) {
+				withheldPlan := *plan
+				withheldPlan.applyWithheld = true
+				plan = &withheldPlan
 			}
 
 			writeEnvironmentPlanSection(&sb, plan, budget)
@@ -5388,8 +5876,8 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 		// enum label the file dropped that stays on the type.
 		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
-		writeExemptTables(sb, plan.ExemptTables)
-		writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
+		writeExemptTables(sb, plan.ExemptTables, plan.Environment)
+		writeUnmatchedDropTables(sb, *plan)
 		return
 	}
 
@@ -5488,6 +5976,11 @@ type multiEnvApplies struct {
 	// An environment whose plan carries a change the engine refuses is refused
 	// too, and is offered a re-plan in place of its apply.
 	failOnRefusedChange []string
+	// An environment whose database a running apply holds is offered the
+	// notice in place of its apply. The environments with work after it wait
+	// on it too, since their applies are refused until it has been applied.
+	waiting       []string
+	behindWaiting []string
 }
 
 func sortMultiEnvApplies(data MultiEnvPlanCommentData) multiEnvApplies {
@@ -5502,6 +5995,10 @@ func sortMultiEnvApplies(data MultiEnvPlanCommentData) multiEnvApplies {
 			case environmentHasWork(plan) && plan.applyFailsOnRefusedChange():
 				a.refused = append(a.refused, env)
 				a.failOnRefusedChange = append(a.failOnRefusedChange, env)
+			case plan.waitingOnRunningApply():
+				a.waiting = append(a.waiting, env)
+			case environmentHasWork(plan) && len(a.waiting) > 0:
+				a.behindWaiting = append(a.behindWaiting, env)
 			case environmentHasWork(plan):
 				a.withChanges = append(a.withChanges, env)
 			case plan.MemberApplyRefusal != "":
@@ -5520,6 +6017,8 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 	envsRefused := applies.refused
 	envsBehindRefused := applies.behindRefused
 	envsFailOnRefusedChange := applies.failOnRefusedChange
+	envsWaiting := applies.waiting
+	envsBehindWaiting := applies.behindWaiting
 
 	command := func(baseCommand, environment string) string {
 		return scopedCommand(baseCommand, environment, data.ScopedDatabase, data.Tenant)
@@ -5544,8 +6043,34 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 			sb.WriteString("▶️ **To apply** these changes, comment:\n")
 			fmt.Fprintf(sb, "```\n%s\n```\n", applyCommand(envsWithChanges[0]))
 		}
-	case len(envsWithErrors) == 0 && len(envsRefused) == 0:
+	case len(envsWaiting) == 0 && len(envsBehindWaiting) == 0 && len(envsWithErrors) == 0 && len(envsRefused) == 0:
 		sb.WriteString("No changes to apply.\n")
+	}
+	// Who can run the applies above, before the notices about environments
+	// that cannot apply yet.
+	if data.OffersApply() {
+		writeWhoCanApply(sb, data.Database, data.ApplyAuthorization)
+	}
+	// Each environment held by a running apply, or behind one, in promotion
+	// order, so a later environment's line follows the notice it waits on.
+	wroteBefore := len(envsWithChanges) > 0
+	held := ""
+	for _, env := range data.Environments {
+		isWaiting := slices.Contains(envsWaiting, env)
+		if !isWaiting && !slices.Contains(envsBehindWaiting, env) {
+			continue
+		}
+		if wroteBefore {
+			sb.WriteString("\n")
+		}
+		wroteBefore = true
+		if isWaiting {
+			held = env
+			writeWaitingOnRunningApply(sb, *data.Plans[env], true)
+			continue
+		}
+		fmt.Fprintf(sb, "%s **%s** applies only after %s, and %s is waiting on a running apply (see above).\n",
+			glyph.Attention, capitalizeFirst(env), held, held)
 	}
 	for _, env := range envsFailOnRefusedChange {
 		sb.WriteString("\n")
@@ -5646,6 +6171,7 @@ func scopedCommand(baseCommand, environment, database, tenant string) string {
 // hints: apply-confirm takes its target from the plan it confirms.
 type ApplyCommandOptions struct {
 	Target       string
+	Shards       []string
 	Tenant       string
 	AllowUnsafe  bool
 	DeferCutover bool
@@ -5691,7 +6217,7 @@ func writeRerunCommand(sb *strings.Builder, lead, consent, command, gap string) 
 // them.
 func scopedApplyCommand(baseCommand, environment, database string, opts ApplyCommandOptions) string {
 	command := appendDatabaseFlag(fmt.Sprintf("%s -e %s", baseCommand, environment), database)
-	command = AppendTenantFlag(appendTargetFlag(command, opts.Target), opts.Tenant)
+	command = AppendTenantFlag(appendNarrowingFlags(command, opts.Target, opts.Shards), opts.Tenant)
 	if opts.AllowUnsafe {
 		command += " --allow-unsafe"
 	}
@@ -5761,7 +6287,7 @@ func RenderConfirmationPlanForOtherEnvironment(data ConfirmationRefusalData) str
 	var sb strings.Builder
 
 	writeConfirmationRefusalHeader(&sb, data)
-	fmt.Fprintf(&sb, "The pending confirmation is for `%s`, not `%s`; nothing was applied.\n\n", data.PlanEnvironment, data.RequestedEnvironment)
+	fmt.Fprintf(&sb, "The pending confirmation is for `%s`, not `%s`. Nothing was applied.\n\n", data.PlanEnvironment, data.RequestedEnvironment)
 	confirmOptions := data.Options
 	confirmOptions.AllowUnsafe = false
 	writeRerunCommand(&sb, fmt.Sprintf("To apply the `%s` plan", data.PlanEnvironment), UnsafeReconsent(data.Options),
@@ -5786,7 +6312,7 @@ func RenderConfirmationPlanUnavailable(data ConfirmationRefusalData) string {
 	var sb strings.Builder
 
 	writeConfirmationRefusalHeader(&sb, data)
-	sb.WriteString("The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed; nothing was applied.\n\n")
+	sb.WriteString("The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed. Nothing was applied.\n\n")
 	writeApplyCommandBlock(&sb, "To replace that confirmation with a fresh plan and apply it in one step, subject to the environment ordering gate and pausing for `apply-confirm` only if its plan needs it",
 		data.RequestedEnvironment, data.Database, data.Options)
 	writeConfirmationRefusalFooter(&sb, data)

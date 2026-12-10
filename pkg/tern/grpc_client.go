@@ -232,9 +232,11 @@ type Config struct {
 // memory, and a control plane serves every database it routes for, so an
 // unbounded limit would let one oversized schema exhaust it. The value clears
 // the widest schemas seen in practice with room to spare while keeping that
-// bound meaningful. A database that outgrows it is narrowed per namespace
-// rather than answered by raising this further, since the API server's write
-// timeout becomes the real limit well before memory does.
+// bound meaningful. The Tern gRPC server serve.Run starts receives at most this
+// much, and the plan-time apply size check measures against it, so a database
+// whose apply request outgrows it is refused at plan time (ApplySizeRemedy).
+// Raising it is a SchemaBot change, weighed against the API server's write
+// timeout, which becomes the real limit well before memory does.
 const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 
 // retryServiceConfig enables client-side retries for idempotent RPCs.
@@ -247,7 +249,7 @@ const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 // Only RPCs that are safe to re-send are retried, in two budgets:
 //
 // Caller-facing reads (PullSchema, Plan, PlanDiff, CompareSchemaFileChange,
-// ResolveNamespaces) get a long budget: a
+// ResolveNamespaces, ListPendingDrops) get a long budget: a
 // human or review workflow is waiting on the response, and a data-plane pod
 // restart or mesh drain lasts seconds — well past a sub-second budget — so
 // these ride out up to roughly fifteen seconds before surfacing UNAVAILABLE.
@@ -277,7 +279,8 @@ const retryServiceConfig = `{
 			{"service": "tern.v1.Tern", "method": "Plan"},
 			{"service": "tern.v1.Tern", "method": "PlanDiff"},
 			{"service": "tern.v1.Tern", "method": "CompareSchemaFileChange"},
-			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"}
+			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"},
+			{"service": "tern.v1.Tern", "method": "ListPendingDrops"}
 		],
 		"retryPolicy": {
 			"maxAttempts": 5,
@@ -526,6 +529,11 @@ func (c *GRPCClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaReque
 	if err != nil && remotePullSchemaUnsupported(err) {
 		return nil, fmt.Errorf("remote data plane does not support pull schema for database %s: %w: %w", req.GetDatabase(), ErrPullSchemaUnsupportedType, err)
 	}
+	if err != nil {
+		if missing, ok := missingNamespaceFromStatus(err); ok {
+			return nil, fmt.Errorf("remote data plane has no namespace %q for database %s: %w: %w", req.GetNamespace(), req.GetDatabase(), missing, err)
+		}
+	}
 	return resp, err
 }
 
@@ -698,8 +706,18 @@ func (c *GRPCClient) logApplyStateTransition(ctx context.Context, apply *storage
 
 func (c *GRPCClient) logTaskStateTransition(ctx context.Context, applyID int64, task *storage.Task, message, oldState string) {
 	taskID := task.ID
-	c.logApplyEvent(ctx, applyID, &taskID, storage.LogLevelInfo, storage.LogEventStateTransition,
+	level := storage.LogLevelInfo
+	if taskFailedOrRetrying(task) {
+		level = storage.LogLevelWarn
+	}
+	c.logApplyEvent(ctx, applyID, &taskID, level, storage.LogEventStateTransition,
 		message, oldState, task.State)
+}
+
+// taskFailedOrRetrying reports whether a task's state is a failure, whether it
+// stopped there or SchemaBot retries it.
+func taskFailedOrRetrying(task *storage.Task) bool {
+	return state.IsState(task.State, state.Task.Failed, state.Task.FailedRetryable)
 }
 
 // remoteTaskStateChangeMessage names the table and, on a sharded target, the
@@ -707,10 +725,16 @@ func (c *GRPCClient) logTaskStateTransition(ctx context.Context, applyID int64, 
 // the apply's log. The old and new states are carried on the log entry itself
 // and rendered beside the message, so the message does not repeat them.
 func remoteTaskStateChangeMessage(task *storage.Task) string {
-	if task.Shard == "" {
-		return fmt.Sprintf("Remote task %s changed state", task.TableName)
+	message := fmt.Sprintf("Remote task %s changed state", task.TableName)
+	if task.Shard != "" {
+		message = fmt.Sprintf("Remote task %s on shard %s changed state", task.TableName, task.Shard)
 	}
-	return fmt.Sprintf("Remote task %s on shard %s changed state", task.TableName, task.Shard)
+	// A task that fails or waits to retry says why, so an operator reading
+	// the apply's log learns the cause without the data plane's server logs.
+	if taskFailedOrRetrying(task) && task.ErrorMessage != "" {
+		message += ": " + task.ErrorMessage
+	}
+	return message
 }
 
 // logApplyWarning records a warning that changes no state, so the entry
@@ -3246,6 +3270,7 @@ func (c *GRPCClient) dispatchRemoteVSchemaOnly(ctx context.Context, apply *stora
 		driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
 		options := driveOptions.Map()
 		c.setChangeEventApp(options, apply.Database)
+		options[originApplyIdentifierOption] = apply.ApplyIdentifier
 		target := options["target"]
 		if target == "" {
 			target = apply.Database
@@ -4227,6 +4252,7 @@ func (c *GRPCClient) dispatchRemoteApply(ctx context.Context, apply *storage.App
 	driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
 	options := driveOptions.Map()
 	c.setChangeEventApp(options, apply.Database)
+	options[originApplyIdentifierOption] = apply.ApplyIdentifier
 	target := options["target"]
 	if target == "" {
 		target = apply.Database
@@ -4470,8 +4496,8 @@ func explainApplySizeRefusal(err error) error {
 	if match == nil {
 		return err
 	}
-	return fmt.Errorf("apply request is %s bytes, over the %s-byte gRPC message size limit, and resending it fails the same way; "+
-		"plan fewer namespaces at a time so each apply's schema files fit: %w", match[1], match[2], err)
+	return fmt.Errorf("apply request is %s bytes, over the %s-byte gRPC message size limit, and resending it fails the same way. %s gRPC reported: %w",
+		match[1], match[2], ApplySizeRemedy, err)
 }
 
 // ApplyDispatchReserveBytes is the room a plan-time size check leaves for the

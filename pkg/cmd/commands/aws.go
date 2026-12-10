@@ -461,10 +461,6 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	return nil
 }
 
-// awsDeployGuide is the guide to running SchemaBot on AWS for real: your
-// own network, storage, databases, GitHub App and production.
-const awsDeployGuide = "https://github.com/block/schemabot/blob/main/docs/deploy-aws.md"
-
 // printAWSWaysOn ends create with the two ways on from a setup someone
 // tried: export it to run for real, or destroy it so nothing keeps billing,
 // and the guide to running it for real.
@@ -476,7 +472,7 @@ func printAWSWaysOn(out io.Writer, style awsStyles, export, destroy string) {
 	_, _ = fmt.Fprintln(out)
 	line("Keep it?", export, "hands you its Terraform to run for real")
 	line("Done trying it?", destroy, "removes what create made, so nothing keeps billing")
-	_, _ = fmt.Fprintf(out, "  %s  %s\n", style.faint.Render(fmt.Sprintf("%-15s", "Guide")), style.blue.Render(awsDeployGuide))
+	_, _ = fmt.Fprintf(out, "  %s  %s\n", style.faint.Render(fmt.Sprintf("%-15s", "Guide")), style.blue.Render(ui.AWSRunForRealDocURL))
 }
 
 // printAWSConnectGitHubNext says what connecting GitHub does before the

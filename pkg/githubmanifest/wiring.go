@@ -91,8 +91,12 @@ func CheckRepo(ctx context.Context, apiURL *url.URL, saved Saved, fullName strin
 	case err != nil:
 		return RepoAccess{}, fmt.Errorf("check app %s on %s: %w", saved.App.Slug, fullName, err)
 	}
+	githubURL, err := saved.App.GitHubURL()
+	if err != nil {
+		return RepoAccess{}, err
+	}
 	account := inst.GetAccount()
-	access := RepoAccess{FixURL: Installation{ID: inst.GetID(), Account: account.GetLogin(), AccountIsOrg: account.GetType() == "Organization"}.SettingsURL()}
+	access := RepoAccess{FixURL: Installation{ID: inst.GetID(), Account: account.GetLogin(), AccountIsOrg: account.GetType() == "Organization"}.SettingsURL(githubURL)}
 	if inst.SuspendedAt != nil {
 		access.Missing = append(access.Missing, "the installation on "+inst.GetAccount().GetLogin()+" is suspended")
 	}

@@ -8,6 +8,7 @@ import (
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
 
@@ -113,6 +114,24 @@ type DeploymentRollupEntry struct {
 	// is the outcome keying nothing was meant to prevent. Check Class before
 	// grouping, and leave an errored member out.
 	PlanFingerprint string
+	// WorkFingerprint keys ChangeSet by its work with the member's sole
+	// namespace left out (tern.ChangeSetWorkFingerprint), so members that each
+	// hold the database under a namespace of their own group when they run the
+	// same DDL. It is for display grouping only: drift and dedupe compare
+	// PlanFingerprint. Empty exactly when PlanFingerprint is.
+	WorkFingerprint string
+	// WorkNamespace is the one namespace every change in ChangeSet names, which
+	// WorkFingerprint leaves out. Empty when the change set names several
+	// namespaces, or none.
+	WorkNamespace string
+	// StatementIdentities maps each statement in ChangeSet, as the engine
+	// wrote it, to the identity WorkFingerprint keys it by
+	// (tern.ChangeSetStatementIdentities). Members that share a work
+	// fingerprint can still write a statement differently, such as DDL that
+	// names each member's own schema, so a display group matches one member's
+	// statement to another's by this identity rather than by its text. Nil
+	// when the entry keys its work by PlanFingerprint alone.
+	StatementIdentities map[string]string
 
 	// PlanIdentifier names the stored plan this member will run, set when the
 	// member was planned on its own and its plan was persisted as a row of its
@@ -136,6 +155,11 @@ type DeploymentRollupEntry struct {
 	// on this member. Empty for a member that errored, whose tables are
 	// unknown.
 	UnmatchedDropTables []string
+
+	// IgnoredManagedNamespaces are the namespaces ignore_namespaces kept out
+	// of this member's plan that SchemaBot managed on it and that still hold
+	// a table. Empty for a member that errored, whose tables are unknown.
+	IgnoredManagedNamespaces []string
 }
 
 // markErrored classifies a member as errored and drops the plan it was
@@ -154,8 +178,12 @@ func (e *DeploymentRollupEntry) markErrored(err error) {
 	e.Err = err
 	e.ChangeSet = tern.ChangeSet{}
 	e.PlanFingerprint = ""
+	e.WorkFingerprint = ""
+	e.WorkNamespace = ""
+	e.StatementIdentities = nil
 	e.LintViolations = nil
 	e.UnmatchedDropTables = nil
+	e.IgnoredManagedNamespaces = nil
 }
 
 // PlanRollup aggregates every rollout member's review-time classification for a
@@ -244,13 +272,14 @@ func RollupDeploymentDiffs(diffs []DeploymentPlanDiff, expectedMembers []routing
 	clean := true
 	for i, d := range diffs {
 		entry := DeploymentRollupEntry{
-			DatabaseType:           d.DatabaseType,
-			Deployment:             d.Deployment,
-			Target:                 d.Target,
-			ExistingCopies:         d.ExistingCopies,
-			ExistingCopiesReported: d.ExistingCopiesReported,
-			LintViolations:         d.LintViolations,
-			UnmatchedDropTables:    d.UnmatchedDropTables,
+			DatabaseType:             d.DatabaseType,
+			Deployment:               d.Deployment,
+			Target:                   d.Target,
+			ExistingCopies:           d.ExistingCopies,
+			ExistingCopiesReported:   d.ExistingCopiesReported,
+			LintViolations:           d.LintViolations,
+			UnmatchedDropTables:      d.UnmatchedDropTables,
+			IgnoredManagedNamespaces: d.IgnoredManagedNamespaces,
 		}
 		switch {
 		case d.Err != nil:
@@ -339,9 +368,40 @@ func recordMemberPlan(entry *DeploymentRollupEntry, dialect schema.Dialect, cs t
 		entry.markErrored(fmt.Errorf("member plan could not be keyed for grouping: %w", err))
 		return false
 	}
+	work, namespace := fingerprint, ""
+	var identities map[string]string
+	if namespacesAreTheTargetsDatabase(entry.DatabaseType) {
+		work, namespace, err = tern.ChangeSetWorkFingerprint(dialect, cs)
+		if err != nil {
+			entry.markErrored(fmt.Errorf("member plan could not be keyed for grouping: %w", err))
+			return false
+		}
+		identities, err = tern.ChangeSetStatementIdentities(dialect, cs)
+		if err != nil {
+			entry.markErrored(fmt.Errorf("member plan statements could not be keyed for grouping: %w", err))
+			return false
+		}
+	}
 	entry.ChangeSet = cs
 	entry.PlanFingerprint = fingerprint
+	entry.WorkFingerprint = work
+	entry.WorkNamespace = namespace
+	entry.StatementIdentities = identities
 	return true
+}
+
+// namespacesAreTheTargetsDatabase reports whether a namespace of this database
+// type is the schema a target holds the database under, which each target can
+// name for itself, so members that run the same DDL under schemas of their own
+// run the same work. A keyspace is a unit of the database's own layout that
+// every target shares by name, so a keyspace keeps its name in the grouping key.
+func namespacesAreTheTargetsDatabase(databaseType string) bool {
+	switch databaseType {
+	case storage.DatabaseTypeMySQL, storage.DatabaseTypePostgres:
+		return true
+	default:
+		return false
+	}
 }
 
 // rollupIndependentMembers classifies members that were each planned against
@@ -356,13 +416,14 @@ func rollupIndependentMembers(diffs []DeploymentPlanDiff) PlanRollup {
 	clean := true
 	for i, d := range diffs {
 		entry := DeploymentRollupEntry{
-			DatabaseType:           d.DatabaseType,
-			Deployment:             d.Deployment,
-			Target:                 d.Target,
-			ExistingCopies:         d.ExistingCopies,
-			ExistingCopiesReported: d.ExistingCopiesReported,
-			LintViolations:         d.LintViolations,
-			UnmatchedDropTables:    d.UnmatchedDropTables,
+			DatabaseType:             d.DatabaseType,
+			Deployment:               d.Deployment,
+			Target:                   d.Target,
+			ExistingCopies:           d.ExistingCopies,
+			ExistingCopiesReported:   d.ExistingCopiesReported,
+			LintViolations:           d.LintViolations,
+			UnmatchedDropTables:      d.UnmatchedDropTables,
+			IgnoredManagedNamespaces: d.IgnoredManagedNamespaces,
 		}
 		switch {
 		case d.Err != nil:

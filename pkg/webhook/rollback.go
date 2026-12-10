@@ -13,6 +13,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -189,6 +190,14 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		return false, nil
 	}
 
+	// An earlier attempt at this delivery already planned and pinned a
+	// rollback plan. Planning again would pin a second plan over whatever the
+	// lock holds now, which may be an operator's unlock or a newer command's
+	// pin, so the attempt resumes from what the earlier one recorded.
+	if result.Delivery != nil && result.Delivery.CommandProgress != nil {
+		return h.resumeRollbackCommand(ctx, repo, pr, installationID, requestedBy, apply, result)
+	}
+
 	if _, _, err := h.service.ValidateRollbackSourceApply(ctx, api.RollbackSourceRequest{
 		ApplyIdentifier:         applyID,
 		Environment:             result.Environment,
@@ -211,7 +220,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		h.logger.Error("failed to check lock; the rollback did not start",
 			append(apply.LogAttrs(), "command", action.Rollback, "error", err)...)
 		h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-			rollbackNotStartedMessage("check the lock for `"+database+"`"))
+			rollbackNotStartedMessage("check the lock for "+ui.CodeSpan(database)))
 		return true, fmt.Errorf("rollback command lock lookup %s#%d database %s: %w", repo, pr, database, err)
 	}
 
@@ -236,7 +245,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		}
 		if err := lockStore.Acquire(ctx, lock); err != nil {
 			h.logRollbackLockWriteFailure("acquire lock", apply, err)
-			message := rollbackLockFailureMessage(err, database, "take the lock for `"+database+"`")
+			message := rollbackLockFailureMessage(err, database, "take the lock for "+ui.CodeSpan(database))
 			if errors.Is(err, storage.ErrLockHeld) {
 				// Another command holds the lock now. The refusal is the
 				// command's answer, so a durable driver must not re-drive it.
@@ -358,10 +367,25 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		PullRequest:   pr,
 		PendingPlanID: rollbackPendingPlanID(planResp.PlanID),
 	}
-	if err := lockStore.Acquire(ctx, lock); err != nil {
+	// The pin replaces only the intent this command read before planning, so
+	// a pin another command made meanwhile, such as one a confirmed rollback
+	// runs from, is never overwritten by a plan nobody confirmed.
+	observedPin := ""
+	if existingLock != nil {
+		observedPin = existingLock.PendingPlanID
+	}
+	if err := lockStore.AcquireIfPendingPlanID(ctx, lock, observedPin); err != nil {
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
+		if errors.Is(err, storage.ErrLockIntentChanged) {
+			h.logger.Info("rollback plan not pinned: the lock was released or pinned to another plan while the rollback was planning; nothing was pinned",
+				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "observed_pending_plan_id", observedPin)...)
+			h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy,
+				rollbackCommandOutOfDateMessage(applyID, database, environment, h.deploymentTenant()))
+			h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
+			return false, nil
+		}
 		h.logRollbackLockWriteFailure("pin rollback plan on lock", apply, err, "plan_id", planResp.PlanID)
-		message := rollbackLockFailureMessage(err, database, "save the rollback plan on the lock for `"+database+"`")
+		message := rollbackLockFailureMessage(err, database, "save the rollback plan on the lock for "+ui.CodeSpan(database))
 		if errors.Is(err, storage.ErrLockHeld) {
 			// Another command holds the lock now. The refusal is the
 			// command's answer, so a durable driver must not re-drive it.
@@ -380,17 +404,272 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	// changes the operator was shown. A pin whose comment never landed would let
 	// that consent cover changes nobody saw, so the pin does not outlive a
 	// failed post.
+	//
+	// A durable delivery records the pin before posting, so an attempt that
+	// stops after this point is resumed from the record instead of planned
+	// again. Without the record a later attempt cannot find this pin, so it is
+	// withdrawn when the record cannot be written.
+	if result.Delivery != nil {
+		if err := h.webhookEventStore().RecordCommandPlan(ctx, result.Delivery.ID, result.Delivery.LeaseToken, storage.WebhookCommandPlan{
+			PlanID:             planResp.PlanID,
+			PriorPendingPlanID: observedPin,
+			LockOwner:          lockOwner,
+		}); err != nil {
+			h.logger.Error("failed to record the pinned rollback plan on the delivery; withdrawing the pin, which no later attempt could find",
+				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID, "error", err)...)
+			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, lock, lockAcquiredByCommand)
+			return true, errors.Join(
+				fmt.Errorf("rollback command record plan %s on delivery %s %s#%d: %w", planResp.PlanID, result.DeliveryID, repo, pr, err),
+				withdrawErr)
+		}
+	}
 	commentData := h.rollbackPlanCommentData(apply, planResp, requestedBy)
-	if err := h.postCommentReportingError(repo, pr, installationID, templates.RenderRollbackPlanComment(commentData)); err != nil {
+	return h.postPinnedRollbackPlan(ctx, repo, pr, installationID, requestedBy, result, apply, lock, lockAcquiredByCommand,
+		planResp.PlanID, templates.RenderRollbackPlanComment(commentData))
+}
+
+// postPinnedRollbackPlan posts the plan comment for a pinned rollback plan. On
+// a durable delivery the post is recorded before it is made, under the
+// delivery's lease, so an attempt another driver displaced never posts a plan
+// over the newer attempt's, and a later attempt can tell whether the comment
+// landed. Right before the post it reads the lock again and posts only while
+// the lock still pins this plan under this owner, so a plan another command
+// replaced is never shown as the pending rollback. A post that fails, or a
+// record that cannot be written for another reason, withdraws the pin, since
+// its comment never reached the PR, unless the attempt has lost the
+// delivery: the attempt holding it resumes from the recorded pin.
+func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, apply *storage.Apply, pinned *storage.Lock, acquiredByCommand bool, planID, body string) (bool, error) {
+	delivery := result.Delivery
+	if delivery != nil {
+		if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken); err != nil {
+			if rollbackAttemptDisplaced(ctx, err) {
+				// The attempt that holds the delivery now resumes from the
+				// recorded pin, so the pin stays and this attempt posts
+				// nothing.
+				h.logger.Warn("rollback plan comment not posted: this attempt lost the delivery, and the attempt that holds it resumes from the recorded plan",
+					append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
+				return true, fmt.Errorf("rollback command mark plan %s comment posting on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
+			}
+			h.logger.Error("failed to record that the rollback plan comment is being posted; withdrawing the pin so rollback-confirm cannot run a plan that was never shown",
+				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
+			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
+			return true, errors.Join(
+				fmt.Errorf("rollback command mark plan %s comment posting on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err),
+				withdrawErr)
+		}
+	}
+	stillPinned, err := h.rollbackPinStillPending(ctx, pinned)
+	if err != nil {
+		// The pin stays: a durable retry resumes from the recorded plan and
+		// posts it, and on a one-shot path the post was never attempted.
+		h.logger.Error("failed to read the lock again before posting the rollback plan comment; the delivery stays retryable",
+			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "error", err)...)
+		return true, fmt.Errorf("rollback command re-read lock before posting plan %s %s#%d database %s: %w", planID, repo, pr, apply.Database, err)
+	}
+	if !stillPinned {
+		h.logger.Info("rollback plan comment not posted: the lock no longer pins this plan, so it is answered as out of date and the lock is left as it is",
+			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID)...)
+		h.postCommandError(repo, pr, installationID, action.Rollback, apply.Environment, requestedBy,
+			rollbackCommandOutOfDateMessage(apply.ApplyIdentifier, apply.Database, apply.Environment, h.deploymentTenant()))
+		return false, nil
+	}
+	commentID, err := h.postCommentReportingID(repo, pr, installationID, body)
+	if err != nil {
+		if delivery != nil && h.rollbackDeliveryDisplaced(ctx, delivery) {
+			// The attempt holding the delivery resumes from the recorded
+			// pin and may already have posted it, so withdrawing here would
+			// take back a pin whose comment is on the PR.
+			h.logger.Warn("rollback plan comment failed to post after this attempt lost the delivery; leaving the pin for the attempt that holds it",
+				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
+			return true, fmt.Errorf("rollback command post plan comment %s#%d database %s plan %s: %w", repo, pr, apply.Database, planID, err)
+		}
 		h.logger.Error("failed to post the rollback plan comment the pinned rollback is confirmed against; withdrawing the pin so rollback-confirm cannot run a plan that was never shown",
-			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
-			"environment", environment, "apply_id", applyID, "plan_id", planResp.PlanID, "error", err)
-		withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, lock, lockAcquiredByCommand)
+			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "error", err)...)
+		withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
 		return true, errors.Join(
-			fmt.Errorf("rollback command post plan comment %s#%d database %s plan %s: %w", repo, pr, database, planResp.PlanID, err),
+			fmt.Errorf("rollback command post plan comment %s#%d database %s plan %s: %w", repo, pr, apply.Database, planID, err),
 			withdrawErr)
 	}
+	if delivery != nil {
+		if err := h.webhookEventStore().MarkCommandCommentPosted(ctx, delivery.ID, delivery.LeaseToken, commentID); err != nil {
+			// The comment is on the PR, which is the command's answer. A
+			// retry would post it a second time, so the failed record is
+			// logged rather than returned; a later attempt reads the post as
+			// unconfirmed and posts the plan again.
+			h.logger.Error("rollback plan comment posted, but recording it on the delivery failed; a re-drive of this delivery posts the plan again",
+				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "comment_id", commentID, "error", err)...)
+		}
+	}
 	return false, nil
+}
+
+// isWebhookEventLeaseGone reports whether a lease-guarded delivery write found
+// that this attempt no longer holds the delivery: another driver claimed it,
+// or the row is gone.
+func isWebhookEventLeaseGone(err error) bool {
+	return errors.Is(err, storage.ErrWebhookEventLeaseLost) || errors.Is(err, storage.ErrWebhookEventNotFound)
+}
+
+// rollbackAttemptDisplaced reports whether a failed lease-guarded delivery
+// write means this attempt no longer holds the delivery: the write found the
+// lease gone, or the attempt's context was cancelled, which the durable
+// driver does when a heartbeat finds the lease gone.
+func rollbackAttemptDisplaced(ctx context.Context, err error) bool {
+	return isWebhookEventLeaseGone(err) || ctx.Err() != nil
+}
+
+// rollbackDeliveryDisplaced reports whether this attempt has proven it no
+// longer holds the delivery, by its cancelled context or by a heartbeat that
+// finds the lease gone. A heartbeat that fails for another reason proves
+// nothing, so it reports false and the caller withdraws the pin: a pin
+// whose comment may not have posted must not stay where rollback-confirm
+// could run it.
+func (h *Handler) rollbackDeliveryDisplaced(ctx context.Context, delivery *storage.WebhookEvent) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	hbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
+	defer cancel()
+	err := h.webhookEventStore().Heartbeat(hbCtx, delivery.ID, delivery.LeaseToken, h.durableWebhookLeaseDuration)
+	if err == nil {
+		return false
+	}
+	if isWebhookEventLeaseGone(err) {
+		return true
+	}
+	h.logger.Warn("could not confirm the rollback delivery's lease after a failed plan comment post; withdrawing the pin",
+		"delivery_id", delivery.DeliveryID, "error", err)
+	return false
+}
+
+// rollbackPinStillPending reports whether the live lock still pins the
+// rollback plan pinned names, under the owner pinned names.
+func (h *Handler) rollbackPinStillPending(ctx context.Context, pinned *storage.Lock) (bool, error) {
+	locks := h.service.Storage().Locks()
+	if locks == nil {
+		return false, errors.New("lock store not configured")
+	}
+	lock, err := locks.Get(ctx, pinned.DatabaseName, pinned.DatabaseType)
+	if err != nil {
+		return false, fmt.Errorf("read lock for database %s type %s: %w", pinned.DatabaseName, pinned.DatabaseType, err)
+	}
+	return lock != nil && lock.Owner == pinned.Owner && lock.PendingPlanID == pinned.PendingPlanID, nil
+}
+
+// rollbackCommandOutOfDateMessage answers a rollback whose plan is no longer
+// the pending rollback on the lock: the lock was released, another command
+// pinned another plan, or the pin was taken back because its plan comment
+// could not be posted. Nothing is changed, and the remedy is a fresh plan.
+func rollbackCommandOutOfDateMessage(applyID, database, environment, tenant string) string {
+	return fmt.Sprintf("The rollback plan this command made for %s in %s is no longer the pending rollback: the lock was released, another command pinned another plan, or its plan comment could not be posted. Nothing was changed. Comment %s to make a fresh rollback plan.",
+		ui.CodeSpan(database), ui.CodeSpan(environment),
+		ui.CodeSpan(templates.TenantCommand("schemabot "+action.Rollback+" "+applyID, environment, tenant)))
+}
+
+// rollbackPinIntact reports whether the live lock still pins the rollback
+// plan a delivery recorded, under the owner it recorded it for.
+func rollbackPinIntact(lock *storage.Lock, progress *storage.WebhookCommandProgress) bool {
+	return lock != nil &&
+		lock.Owner == progress.LockOwner &&
+		lock.PendingPlanID == rollbackPendingPlanID(progress.PlanID)
+}
+
+// resumeRollbackCommand drives a rollback delivery an earlier attempt already
+// planned and pinned. It never plans again and never writes the lock: the
+// recorded plan is the only one this delivery may offer for confirmation.
+//
+//   - A rollback apply already stored from the recorded plan means
+//     rollback-confirm ran, so the attempt completes silently.
+//   - A lock that no longer pins the recorded plan under the recorded owner
+//     means the operator unlocked or another command pinned since, so the
+//     attempt answers that the plan is out of date.
+//   - A pin whose comment was recorded as posted completes silently.
+//   - Otherwise the plan comment is posted again from the stored plan.
+func (h *Handler) resumeRollbackCommand(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, apply *storage.Apply, result CommandResult) (bool, error) {
+	progress := result.Delivery.CommandProgress
+	attrs := append(apply.LogAttrs(), "command", action.Rollback, "plan_id", progress.PlanID, "delivery_id", result.DeliveryID)
+	stor := h.service.Storage()
+	plan, err := stor.Plans().Get(ctx, progress.PlanID)
+	if err != nil {
+		h.logger.Error("failed to load the rollback plan an earlier attempt pinned; the delivery stays retryable", append(attrs, "error", err)...)
+		return true, fmt.Errorf("rollback command load recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+	}
+	if plan == nil {
+		h.logger.Warn("the rollback plan an earlier attempt pinned is not stored; answering that the plan is out of date", attrs...)
+		h.postCommandError(repo, pr, installationID, action.Rollback, apply.Environment, requestedBy,
+			rollbackCommandOutOfDateMessage(apply.ApplyIdentifier, apply.Database, apply.Environment, h.deploymentTenant()))
+		return false, nil
+	}
+	confirmed, err := stor.Applies().GetByPlan(ctx, plan.ID)
+	if err != nil {
+		h.logger.Error("failed to check whether the pinned rollback plan already ran; the delivery stays retryable", append(attrs, "error", err)...)
+		return true, fmt.Errorf("rollback command look up apply for recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+	}
+	if confirmed != nil {
+		h.logger.Info("rollback delivery re-driven after rollback-confirm ran its plan; leaving the lock as it is and completing",
+			append(attrs, "rollback_apply_id", confirmed.ApplyIdentifier)...)
+		return false, nil
+	}
+	lock, err := stor.Locks().Get(ctx, apply.Database, apply.DatabaseType)
+	if err != nil {
+		h.logger.Error("failed to read the lock an earlier attempt pinned the rollback plan on; the delivery stays retryable", append(attrs, "error", err)...)
+		return true, fmt.Errorf("rollback command read lock for recorded plan %s %s#%d database %s: %w", progress.PlanID, repo, pr, apply.Database, err)
+	}
+	if !rollbackPinIntact(lock, progress) {
+		h.logger.Info("rollback delivery re-driven after its pinned plan stopped being the pending rollback; answering that the plan is out of date and leaving the lock as it is",
+			append(attrs, "lock_owner", progress.LockOwner, "lock_present", lock != nil)...)
+		h.postCommandError(repo, pr, installationID, action.Rollback, apply.Environment, requestedBy,
+			rollbackCommandOutOfDateMessage(apply.ApplyIdentifier, apply.Database, apply.Environment, h.deploymentTenant()))
+		return false, nil
+	}
+	if progress.CommentPostedAt != nil {
+		h.logger.Info("rollback delivery re-driven after its plan comment was posted; completing without posting again",
+			append(attrs, "comment_id", progress.CommentID)...)
+		return false, nil
+	}
+	// A post that was started but never recorded as landed may or may not be
+	// on the PR. Posting again risks a duplicate comment; not posting risks a
+	// pinned plan nobody was shown, which rollback-confirm would still run.
+	// A duplicate is the lesser harm, so the plan is posted again.
+	body, err := h.storedRollbackPlanComment(ctx, apply, plan, requestedBy)
+	if err != nil {
+		h.logger.Error("failed to rebuild the pinned rollback plan comment from storage; the delivery stays retryable", append(attrs, "error", err)...)
+		return true, fmt.Errorf("rollback command rebuild comment for recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+	}
+	h.logger.Info("rollback delivery re-driven before its plan comment was recorded as posted; posting the pinned plan again",
+		append(attrs, "comment_posting_started", progress.CommentPostingAt != nil)...)
+	// The command cannot tell whether it took this lock or found it held, so
+	// a withdrawal keeps the lock and clears only the pin.
+	return h.postPinnedRollbackPlan(ctx, repo, pr, installationID, requestedBy, result, apply, lock, false, plan.PlanIdentifier, body)
+}
+
+// storedRollbackPlanComment renders the plan comment for a stored rollback
+// plan, as the command that pinned it rendered it, with the changes the
+// rollback keeps read from the source apply's plan. Lint warnings and the
+// tables the rollback leaves alone are not stored with a plan, so the comment
+// omits them; the unsafe changes come from the stored plan, as rollback-confirm
+// gates on them.
+func (h *Handler) storedRollbackPlanComment(ctx context.Context, apply *storage.Apply, plan *storage.Plan, requestedBy string) (string, error) {
+	source, err := h.service.Storage().Plans().GetByID(ctx, apply.PlanID)
+	if err != nil {
+		return "", fmt.Errorf("load source plan of apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	if source == nil {
+		return "", fmt.Errorf("source plan of apply %s not found", apply.ApplyIdentifier)
+	}
+	kept, err := api.RollbackKeptChanges(source)
+	if err != nil {
+		return "", fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
+	}
+	planResp := api.PlanContentFromStorage(plan)
+	planResp.RollbackKeeps = kept
+	if len(kept) > 0 {
+		planResp.RollbackKeepsPlanID = source.PlanIdentifier
+	}
+	commentData := h.rollbackPlanCommentData(apply, planResp, requestedBy)
+	commentData.UnsafeChanges = rollbackPlanUnsafeChanges(plan)
+	commentData.HasUnsafeChanges = len(commentData.UnsafeChanges) > 0
+	return templates.RenderRollbackPlanComment(commentData), nil
 }
 
 // withdrawUndisclosedRollbackPin takes back a rollback pin whose plan comment
@@ -455,7 +734,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 		Database:         database,
 		Environment:      environment,
 		RequestedBy:      requestedBy,
-		OperationsAtOnce: h.operationsAtOnce(),
+		OperationsAtOnce: h.plannedOperationsAtOnce(environment, plannedDeployments(planResp, nil)...),
 		DatabaseType:     dbType,
 		IsMySQL:          dbType == "mysql",
 		ApplyID:          sourceApplyID,
@@ -739,7 +1018,23 @@ type rollbackConfirmRejectionError struct{ err error }
 func (e *rollbackConfirmRejectionError) Error() string { return e.err.Error() }
 func (e *rollbackConfirmRejectionError) Unwrap() error { return e.err }
 
+// rollbackConfirmRejection marks err as the command's answer. Every rejection
+// SchemaBot raises today is a rollbackConfirmRefusal; a cause that is not an
+// authored refusal still renders as the generic line, never as its own text.
 func rollbackConfirmRejection(err error) error { return &rollbackConfirmRejectionError{err: err} }
+
+// rollbackConfirmRefusalError is a rollback-confirm rejection whose words
+// SchemaBot wrote for the person who ran the command, from the lock and plan
+// identifiers, so a PR comment shows them as they stand.
+type rollbackConfirmRefusalError struct{ message string }
+
+func (e *rollbackConfirmRefusalError) Error() string { return e.message }
+
+// rollbackConfirmRefusal is rollbackConfirmRejection for a refusal SchemaBot
+// words itself.
+func rollbackConfirmRefusal(format string, args ...any) error {
+	return rollbackConfirmRejection(&rollbackConfirmRefusalError{message: fmt.Sprintf(format, args...)})
+}
 
 func isRollbackConfirmRejection(err error) bool {
 	var rejection *rollbackConfirmRejectionError
@@ -898,8 +1193,8 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 			"plan_created_at", rollbackPlan.CreatedAt, "command_requested_at", result.RequestedAt,
 			"delivery_id", result.DeliveryID)
 		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-			fmt.Sprintf(msgRollbackConfirmPredatesPlan, environment,
-				templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())))
+			fmt.Sprintf(msgRollbackConfirmPredatesPlan, ui.CodeSpan(environment),
+				ui.CodeSpan(templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant()))))
 		return false, nil
 	}
 
@@ -1189,7 +1484,7 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 			"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 			"environment", environment, "plan_id", plan.PlanIdentifier, "command", action.RollbackConfirm, "error", err)
 		h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-			fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in `%s`, so nothing ran. %s", environment, rollbackRetryAdvice))
+			fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in %s, so nothing ran. %s", ui.CodeSpan(environment), rerunAdvice))
 		return true, true, fmt.Errorf("rollback-confirm command look up apply for rollback plan %s %s#%d: %w", plan.PlanIdentifier, repo, pr, err)
 	}
 	if existing == nil {
@@ -1217,7 +1512,7 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 			h.logger.Error("rollback-confirm could not read whether the running rollback apply's check and progress comment are in place; nothing was posted",
 				append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", err)...)
 			h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-				fmt.Sprintf("The rollback for `%s` in `%s` is already running, but SchemaBot could not check whether its required status check and progress comment are in place. %s", plan.Database, environment, rollbackRetryAdvice))
+				fmt.Sprintf("The rollback for %s in %s is already running, but SchemaBot could not check whether its required status check and progress comment are in place. %s", ui.CodeSpan(plan.Database), ui.CodeSpan(environment), rerunAdvice))
 			return true, true, fmt.Errorf("rollback-confirm command read start state of running rollback apply %s %s#%d: %w",
 				existing.ApplyIdentifier, repo, pr, err)
 		}
@@ -1419,7 +1714,7 @@ func rollbackPlanUnsafeChanges(plan *storage.Plan) []templates.UnsafeChangeData 
 // an unlock, a newer rollback, or an apply re-pinned it. Nothing ran, and the
 // plan the operator reviewed is no longer the one the lock names, so the
 // recovery is a fresh rollback plan rather than re-confirming.
-const msgRollbackLockIntentChanged = "The pending rollback changed while this command was running. The rollback was rejected and nothing was applied; run the rollback command again to review a fresh rollback plan before confirming."
+const msgRollbackLockIntentChanged = "The pending rollback changed while this command was running. The rollback was rejected and nothing was applied. Run the rollback command again to review a fresh rollback plan before confirming."
 
 // rollbackExecutionErrorMessage renders the PR-facing detail for a failed
 // rollback dispatch. It shares the apply renderer so a rollback rejected for a
@@ -1444,9 +1739,9 @@ func rollbackExecutionErrorMessage(environment, tenant string, err error) string
 		tenant:            tenant,
 		lockIntentChanged: msgRollbackLockIntentChanged,
 		afterRefusal:      "The pending rollback stays pinned for it.",
-		replan: fmt.Sprintf("Run `%s` followed by the apply ID from the rollback plan comment to create a new rollback plan, then confirm it with `%s`.",
-			templates.TenantCommand("schemabot "+action.Rollback, environment, tenant),
-			templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, tenant)),
+		replan: fmt.Sprintf("Run %s followed by the apply ID from the rollback plan comment to create a new rollback plan, then confirm it with %s.",
+			ui.CodeSpan(templates.TenantCommand("schemabot "+action.Rollback, environment, tenant)),
+			ui.CodeSpan(templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, tenant))),
 		internal: "Failed to execute rollback. See SchemaBot server logs for details.",
 	})
 }
@@ -1471,8 +1766,8 @@ func (h *Handler) rollbackConfirmPlanForPR(ctx context.Context, repo string, pr 
 			continue
 		}
 		if lock.Owner != lockOwner {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("rollback lock for %s/%s belongs to %s, not %s",
-				lock.DatabaseName, lock.DatabaseType, lock.Owner, lockOwner))
+			return nil, nil, rollbackConfirmRefusal("rollback lock for %s/%s belongs to %s, not %s",
+				lock.DatabaseName, lock.DatabaseType, lock.Owner, lockOwner)
 		}
 
 		plan, err := h.rollbackPlanForLock(ctx, lock)
@@ -1493,10 +1788,10 @@ func (h *Handler) rollbackConfirmPlanForPR(ctx context.Context, repo string, pr 
 			continue
 		}
 		if mismatch := rollbackPlanCommandMismatch(plan, repo, pr, lock.DatabaseName, lock.DatabaseType, environment); mismatch != "" {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("rollback lock %s/%s has mismatched pinned plan: %s", lock.DatabaseName, lock.DatabaseType, mismatch))
+			return nil, nil, rollbackConfirmRefusal("rollback lock %s/%s has mismatched pinned plan: %s", lock.DatabaseName, lock.DatabaseType, mismatch)
 		}
 		if matchedPlan != nil {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment))
+			return nil, nil, rollbackConfirmRefusal("multiple rollback plans are pending for environment %s. Cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment)
 		}
 		matchedLock = lock
 		matchedPlan = plan
@@ -1533,7 +1828,7 @@ func (h *Handler) rollbackPlanForLock(ctx context.Context, lock *storage.Lock) (
 		return nil, fmt.Errorf("load rollback plan %s: %w", planID, err)
 	}
 	if plan == nil {
-		return nil, rollbackConfirmRejection(fmt.Errorf("rollback plan not found: %s", planID))
+		return nil, rollbackConfirmRefusal("rollback plan not found: %s", planID)
 	}
 	return plan, nil
 }

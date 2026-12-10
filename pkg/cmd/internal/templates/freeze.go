@@ -153,7 +153,7 @@ func FrozenRetrySummary(environment string, freezes []apitypes.Freeze) string {
 			held = append(held, fmt.Sprintf("%s (%s)", ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Reason)))
 		}
 	}
-	return fmt.Sprintf("%s is frozen by %s, so replace the --override placeholder with why this change can't wait",
+	return fmt.Sprintf("%s is frozen by %s. Replace the --override placeholder with why this change can't wait.",
 		ui.TerminalSafeLine(environment), strings.Join(held, ", "))
 }
 

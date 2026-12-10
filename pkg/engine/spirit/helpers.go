@@ -134,7 +134,7 @@ func namespaceForTable(table string, declaredIn map[string]string, sf schema.Sch
 			return nsName, nil
 		}
 	}
-	return "", &engine.PlanRefusedError{Err: fmt.Errorf("DROP TABLE %q cannot be placed: namespaces %v all diff against database %q. Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN", table, namespaceNames(sf), database)}
+	return "", &engine.PlanRefusedError{Err: fmt.Errorf("DROP TABLE %q cannot be placed: namespaces %v all diff against database %q. Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN", table, namespaceNames(sf), database)}
 }
 
 // namespaceNames returns the sorted namespace keys for inclusion in error

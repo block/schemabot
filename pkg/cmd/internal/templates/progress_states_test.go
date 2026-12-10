@@ -38,7 +38,7 @@ func TestFormatProgressState_PlanetScalePhases(t *testing.T) {
 	assert.Contains(t, FormatProgressState(state.Apply.ValidatingBranch), "Validating branch")
 	assert.Contains(t, FormatProgressState(state.Apply.CreatingDeployRequest), "Creating deploy request")
 	assert.Contains(t, FormatProgressState(state.Apply.ValidatingDeployRequest), "Validating deploy request")
-	assert.Contains(t, FormatProgressState(state.Apply.Cancelled), "Cancelled")
+	assert.Contains(t, FormatProgressState(state.Apply.Cancelled), "🚫 Cancelled")
 	assert.Contains(t, FormatProgressState(state.Apply.FailedRetryable), "Retrying")
 	assert.Contains(t, FormatProgressState(state.Apply.Recovering), "Recovering")
 	assert.Contains(t, FormatProgressState(state.Apply.RunningDegraded), "Running (degraded)")
@@ -471,16 +471,16 @@ func TestWriteDatabaseHistoryTable(t *testing.T) {
 	})
 
 	expected := strings.Join([]string{
-		ANSIBold + "Schema change history for orders-db" + ANSIReset,
+		ANSIBold() + "Schema change history for orders-db" + ANSIReset(),
 		"",
-		"  " + ANSIDim + "APPLY ID         ENV         STATE           STARTED         DURATION  SOURCE" + ANSIReset,
-		"  apply_abc123     staging     " + ANSIGreen + "Completed     " + ANSIReset + "  1 hour ago      15m       cli:jdoe",
-		"  apply_def456789  production  " + ANSIRed + "Failed        " + ANSIReset + "  6 hours ago     30m       github:acme/shop#42",
-		"  apply_ghi        staging     " + ANSICyan + "Running       " + ANSIReset + "  30 minutes ago  30m       cli:ops",
+		"  " + ANSIDim() + "APPLY ID         ENV         STATE           STARTED         DURATION  SOURCE" + ANSIReset(),
+		"  apply_abc123     staging     " + ANSIGreen() + "Completed     " + ANSIReset() + "  1 hour ago      15m       cli:jdoe",
+		"  apply_def456789  production  " + ANSIRed() + "Failed        " + ANSIReset() + "  6 hours ago     30m       github:acme/shop#42",
+		"  apply_ghi        staging     " + ANSICyan() + "Running       " + ANSIReset() + "  30 minutes ago  30m       cli:ops",
 		"  apply_unknown    staging     SOME_NEW_STATE  -               -         cli:ops",
 		"  apply_bare       staging     -               -               -         -",
 		"",
-		ANSIDim + "Use 'schemabot status <apply_id>' to view details" + ANSIReset,
+		ANSIDim() + "Use 'schemabot status <apply_id>' to view details" + ANSIReset(),
 		"",
 	}, "\n")
 	assert.Equal(t, expected, output)
@@ -492,7 +492,7 @@ func TestWriteDatabaseHistoryEmpty(t *testing.T) {
 	output := captureStdout(t, func() {
 		WriteDatabaseHistory(DatabaseHistoryData{Database: "new-db"})
 	})
-	assert.Equal(t, ANSIDim+"No applies recorded for database 'new-db'"+ANSIReset+"\n", output)
+	assert.Equal(t, ANSIDim()+"No applies recorded for database 'new-db'"+ANSIReset()+"\n", output)
 }
 
 // TestWriteDatabaseHistoryEmptyNamesTheEnvironment pins that a history filtered
@@ -501,7 +501,7 @@ func TestWriteDatabaseHistoryEmptyNamesTheEnvironment(t *testing.T) {
 	output := captureStdout(t, func() {
 		WriteDatabaseHistory(DatabaseHistoryData{Database: "orders", Environment: "staging"})
 	})
-	assert.Equal(t, ANSIDim+"No applies recorded for database 'orders' in staging"+ANSIReset+"\n", output)
+	assert.Equal(t, ANSIDim()+"No applies recorded for database 'orders' in staging"+ANSIReset()+"\n", output)
 }
 
 // TestWriteStatusListColoredStateCellBytes pins the colored STATE cell's
@@ -521,9 +521,9 @@ func TestWriteStatusListColoredStateCellBytes(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, ANSICyan+"Running  "+ANSIReset+"  ",
+	assert.Contains(t, output, ANSICyan()+"Running  "+ANSIReset()+"  ",
 		"a state narrower than its column is padded inside the escape, with the separator outside")
-	assert.Contains(t, output, ANSIGreen+"Completed"+ANSIReset+"  ",
+	assert.Contains(t, output, ANSIGreen()+"Completed"+ANSIReset()+"  ",
 		"the column-width state closes its escape before the separator")
 }
 
@@ -542,9 +542,9 @@ func TestWriteDatabaseHistoryAlignsMultiByteCells(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "  apply_wide   生産環境    "+ANSIGreen+"Completed"+ANSIReset+"  ",
+	assert.Contains(t, output, "  apply_wide   生産環境    "+ANSIGreen()+"Completed"+ANSIReset()+"  ",
 		"an eight-cell CJK name in a ten-cell column gets two cells of padding")
-	assert.Contains(t, output, "  apply_ascii  production  "+ANSIRed+"Failed   "+ANSIReset+"  ",
+	assert.Contains(t, output, "  apply_ascii  production  "+ANSIRed()+"Failed   "+ANSIReset()+"  ",
 		"the ASCII row pads to the same visible width, not to the CJK value's byte length")
 }
 
@@ -552,18 +552,18 @@ func TestWriteDatabaseHistoryAlignsMultiByteCells(t *testing.T) {
 // tables it resumed and how many had already finished, each under its own
 // label, and leaves out a count that is zero.
 func TestWriteStartSuccess(t *testing.T) {
-	header := ANSIBold + ANSIGreen + "▶️  Schema change resumed" + ANSIReset + "\n\n" +
+	header := ANSIBold() + ANSIGreen() + "▶️  Schema change resumed" + ANSIReset() + "\n\n" +
 		"Database:    orders\n" +
 		"Environment: staging\n"
-	footer := "\n" + ANSIDim + "Resuming from checkpoint..." + ANSIReset + "\n"
+	footer := "\n" + ANSIDim() + "Resuming from checkpoint..." + ANSIReset() + "\n"
 
 	t.Run("resumed and skipped tables", func(t *testing.T) {
 		output := captureStdout(t, func() {
 			WriteStartSuccess(StartData{Database: "orders", Environment: "staging", ApplyID: "apply-example", StartedCount: 2, SkippedCount: 1})
 		})
 		assert.Equal(t, header+
-			"Resumed:     2 table(s)\n"+
-			"Skipped:     1 table(s) (already complete)\n"+
+			"Resumed:     2 tables\n"+
+			"Skipped:     1 table (already complete)\n"+
 			footer, output)
 	})
 
@@ -571,7 +571,7 @@ func TestWriteStartSuccess(t *testing.T) {
 		output := captureStdout(t, func() {
 			WriteStartSuccess(StartData{Database: "orders", Environment: "staging", ApplyID: "apply-example", StartedCount: 3})
 		})
-		assert.Equal(t, header+"Resumed:     3 table(s)\n"+footer, output)
+		assert.Equal(t, header+"Resumed:     3 tables\n"+footer, output)
 	})
 }
 
@@ -876,14 +876,15 @@ func TestThrottledHeaderEveryPhase(t *testing.T) {
 // comment's docs line does: the docs glyph, a readable label, and the page's
 // short path as the hyperlink text.
 func TestFormatTableProgress_ThrottleHyperlink(t *testing.T) {
+	setColors(t, true)
 	enableHyperlinks(t)
 	output := FormatThrottleReference([]TableProgress{{
 		TableName: "orders", ChangeType: "alter", Status: state.Apply.Running,
 		RowsCopied: 45000, RowsTotal: 100000, PercentComplete: 45,
 		Throttled: true, ThrottleReason: "commit-latency 120ms >= 100ms",
 	}})
-	assert.Contains(t, output, glyph.Docs+" Docs: "+ANSIBlue+ui.Link("docs/mysql.md", ui.MySQLThrottleDocURL)+ANSIReset)
-	assert.NotContains(t, output, ANSIDim, "the docs line is not dimmed")
+	assert.Contains(t, output, glyph.Docs+" Docs: "+ANSIBlue()+ui.Link("docs/mysql.md", ui.MySQLThrottleDocURL)+ANSIReset())
+	assert.NotContains(t, output, ANSIDim(), "the docs line is not dimmed")
 }
 
 func TestFormatTableProgress_InstantDDL(t *testing.T) {
@@ -1134,7 +1135,7 @@ func TestFormatTableProgress_EstimateExceededEndsLikeEveryBlock(t *testing.T) {
 
 	output := FormatTableProgress(finalizing) + FormatTableProgress(queued)
 
-	tooltip := ui.EstimateExceededTooltip + ANSIReset + "\n"
+	tooltip := ui.EstimateExceededTooltip + ANSIReset() + "\n"
 	require.Contains(t, output, tooltip)
 	assert.Contains(t, output, tooltip+"\n"+indentTable+progressSymbol("alter")+"deposits: ⏳ Queued",
 		"a blank line separates the finalizing table from the next one")
@@ -1216,28 +1217,29 @@ func everyApplyState(t *testing.T) []string {
 // terminal states (stopped, cancelled, reverted) are deliberate outcomes and
 // render orange instead, so a routine revert never reads as a failure.
 func TestStateColorsReserveRedForFailure(t *testing.T) {
+	setColors(t, true)
 	allStates := everyApplyState(t)
 	for _, s := range allStates {
 		if fn := stateColorFunc(s); fn != nil {
 			colored := fn(state.Label(s))
 			if s == state.Apply.Failed {
-				assert.Contains(t, colored, ANSIRed, "Failed must render red")
+				assert.Contains(t, colored, ANSIRed(), "Failed must render red")
 			} else {
-				assert.NotContains(t, colored, ANSIRed, "state %q must not render red — red is reserved for Failed", s)
+				assert.NotContains(t, colored, ANSIRed(), "state %q must not render red — red is reserved for Failed", s)
 			}
 		}
 		formatted := FormatProgressState(s)
 		if s == state.Apply.Failed {
-			assert.Contains(t, formatted, ANSIRed, "FormatProgressState(Failed) must render red")
+			assert.Contains(t, formatted, ANSIRed(), "FormatProgressState(Failed) must render red")
 		} else {
-			assert.NotContains(t, formatted, ANSIRed, "FormatProgressState(%q) must not render red", s)
+			assert.NotContains(t, formatted, ANSIRed(), "FormatProgressState(%q) must not render red", s)
 		}
 	}
 
 	for _, s := range []string{state.Apply.Stopped, state.Apply.Cancelled, state.Apply.Reverted} {
 		fn := stateColorFunc(s)
 		require.NotNil(t, fn, "expected color function for state %q", s)
-		assert.Contains(t, fn(state.Label(s)), ANSIOrange, "operator-halted state %q must render orange", s)
+		assert.Contains(t, fn(state.Label(s)), ANSIOrange(), "operator-halted state %q must render orange", s)
 	}
 }
 

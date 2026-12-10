@@ -34,6 +34,7 @@ CREATE TABLE `applies` (
   UNIQUE KEY `idx_idempotency_key` (`idempotency_key`),
   KEY `idx_lock_id` (`lock_id`),
   KEY `idx_plan_id` (`plan_id`),
+  KEY `idx_external_id` (`external_id`),
   KEY `idx_database_env` (`database_name`,`database_type`,`environment`),
   KEY `idx_database_env_deployment` (`database_name`,`database_type`,`environment`,`deployment`),
   KEY `idx_repo_pr` (`repository`,`pull_request`),
@@ -42,5 +43,6 @@ CREATE TABLE `applies` (
   KEY `idx_state_created_id` (`state`,`created_at`,`id`),
   KEY `idx_state_updated` (`state`,`updated_at`),
   KEY `idx_environment_state_created_id` (`environment`,`state`,`created_at`,`id`),
-  KEY `idx_completed_at_state` (`completed_at`,`state`)
+  KEY `idx_completed_at_state` (`completed_at`,`state`),
+  KEY `idx_database_environment_created_id` (`database_name`,`environment`,`created_at`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci

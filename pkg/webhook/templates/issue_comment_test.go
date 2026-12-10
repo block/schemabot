@@ -96,8 +96,8 @@ func TestRenderStopCommandAcceptedStartWithdrawn(t *testing.T) {
 		StoppedCount: 2,
 	})
 	assert.Contains(t, rendered, "Stop Request Accepted")
-	assert.Contains(t, rendered, "this stop withdrew it. The schema change stays stopped; start it again to resume.")
-	assert.NotContains(t, rendered, "Tasks selected for stop")
+	assert.Contains(t, rendered, "this stop withdrew it. The schema change stays stopped. Start it again to resume.")
+	assert.NotContains(t, rendered, "Tables selected for stop")
 	assert.NotContains(t, rendered, "SchemaBot will stop this schema change")
 }
 
@@ -106,7 +106,7 @@ func TestRenderStartWithdrawn(t *testing.T) {
 		"**Apply**: `apply_abc123`\n"+
 		"**Environment**: `staging`\n"+
 		"**Stopped by**: @alice\n"+
-		"\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped; start it again to resume.\n",
+		"\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped. Start it again to resume.\n",
 		RenderStartWithdrawn(StartWithdrawnData{ApplyID: "apply_abc123", Environment: "staging", StoppedBy: "alice"}))
 
 	anonymous := RenderStartWithdrawn(StartWithdrawnData{ApplyID: "apply_abc123", Environment: "staging"})
@@ -131,7 +131,7 @@ func TestRenderCancelCommandAccepted(t *testing.T) {
 	assert.Contains(t, rendered, "`staging`")
 	assert.Contains(t, rendered, "@alice")
 	assert.Contains(t, rendered, "1 cancelled, 2 skipped")
-	assert.Contains(t, rendered, "SchemaBot will permanently cancel this schema change; status remains available from the PR progress comment or CLI.")
+	assert.Contains(t, rendered, "SchemaBot will permanently cancel this schema change. The PR progress comment and the CLI show its status.")
 	assert.NotContains(t, rendered, "cannot be interrupted")
 
 	// On PostgreSQL a running step that cannot be interrupted finishes
@@ -193,7 +193,7 @@ func TestRenderStartCommandAlreadyHandled(t *testing.T) {
 			modify: func(d *StartCommandAlreadyHandledData) {
 				d.ApplyState = "running"
 			},
-			want: "SchemaBot already handled this start command. The schema change is now `running`; the PR progress comment shows where it is.\n",
+			want: "SchemaBot already handled this start command. The schema change is now `running`. The PR progress comment shows where it is.\n",
 		},
 		{
 			name: "handled, schema change settled",
@@ -201,7 +201,7 @@ func TestRenderStartCommandAlreadyHandled(t *testing.T) {
 				d.ApplyState = "completed"
 				d.Settled = true
 			},
-			want: "SchemaBot already handled this start command. The schema change is now `completed`; the PR progress comment shows how it ended.\n",
+			want: "SchemaBot already handled this start command. The schema change is now `completed`. The PR progress comment shows how it ended.\n",
 		},
 		{
 			name: "handled, schema change stopped again on a tenanted deployment",
@@ -228,7 +228,7 @@ func TestRenderStartCommandAlreadyHandled(t *testing.T) {
 				d.Settled = true
 				d.Failed = true
 			},
-			want: "SchemaBot already handled this start command, and it did not finish successfully. The schema change is now `failed`; the PR progress comment shows how it ended.\n",
+			want: "SchemaBot already handled this start command, and it did not finish successfully. The schema change is now `failed`. The PR progress comment shows how it ended.\n",
 		},
 		{
 			name: "apply could not be read",
@@ -303,7 +303,7 @@ func TestRenderReleaseCommandAlreadyHandled(t *testing.T) {
 			ApplyState:  "cancelled",
 			Terminal:    true,
 		})
-		assert.Contains(t, rendered, "the rollout was released. The schema change is now `cancelled`; the PR progress comment shows how it ended.")
+		assert.Contains(t, rendered, "the rollout was released. The schema change is now `cancelled`. The PR progress comment shows how it ended.")
 		assert.NotContains(t, rendered, "continue on their own", "nothing runs on after the schema change ended")
 		assert.NotContains(t, rendered, "schemabot release")
 	})
@@ -524,7 +524,7 @@ func TestRenderRevertWindowCommandAlreadyHandled(t *testing.T) {
 			Terminal:    true,
 		})
 		assert.Contains(t, rendered, "## Skip-Revert Already Handled")
-		assert.Contains(t, rendered, "SchemaBot already handled this skip-revert command, and the skip-revert ran. The schema change is now `completed`; the PR progress comment shows how it ended.")
+		assert.Contains(t, rendered, "SchemaBot already handled this skip-revert command, and the skip-revert ran. The schema change is now `completed`. The PR progress comment shows how it ended.")
 		assert.NotContains(t, rendered, "schemabot skip-revert", "a skip-revert that ran needs no retry")
 		assert.NotContains(t, rendered, "Requested by")
 	})

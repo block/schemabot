@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // LeftConstraintNotice is how every surface reads one constraint a cancelled
@@ -41,7 +42,7 @@ type LeftConstraintView struct {
 	Snapshot bool
 }
 
-// ReadLeftConstraints reads what a cancelled schema change left on the
+// ReadLeftConstraints reads what a cancelled or failed schema change left on the
 // target, as view renders it.
 func ReadLeftConstraints(left []apitypes.LeftConstraint, view LeftConstraintView) []LeftConstraintNotice {
 	notices := make([]LeftConstraintNotice, 0, len(left))
@@ -56,13 +57,23 @@ func ReadLeftConstraints(left []apitypes.LeftConstraint, view LeftConstraintView
 		}
 		status, action := leftConstraintStatus(c, view)
 		notices = append(notices, LeftConstraintNotice{
-			Headline:    fmt.Sprintf("Constraint %s %s %s and %s. The cancelled schema change added it.", view.Code(c.Name), verb, where, view.Text(oneLine(c.Effect))),
+			Headline:    fmt.Sprintf("Constraint %s %s %s and %s. The %s schema change added it.", view.Code(c.Name), verb, where, view.Text(oneLine(c.Effect)), leftConstraintOutcome(c)),
 			Status:      status,
 			ActionLabel: action,
 			Removal:     c.Removal,
 		})
 	}
 	return notices
+}
+
+// leftConstraintOutcome is how the schema change that left c ended, in the
+// words the headline uses. A response from a server that sends no outcome
+// reads as a cancel.
+func leftConstraintOutcome(c apitypes.LeftConstraint) string {
+	if c.Outcome == "failed" {
+		return "failed"
+	}
+	return "cancelled"
 }
 
 // leftConstraintStatus says whether SchemaBot still retries dropping c, and
@@ -118,5 +129,5 @@ func stoppedDropLabel(c apitypes.LeftConstraint, view LeftConstraintView) string
 
 // oneLine collapses s to one line of printable text.
 func oneLine(s string) string {
-	return strings.Join(strings.Fields(StripControlText(s)), " ")
+	return strings.Join(strings.Fields(ui.StripControlText(s)), " ")
 }

@@ -116,18 +116,23 @@ const (
 	ErrCodeLockInUse               = "lock_in_use"               // Lock release pinned to a lock row refused: an apply that can still change records that row as its lock; lock_holder names it
 	ErrCodeLockReplaced            = "lock_replaced"             // Lock release pinned to a lock row refused: a different lock now holds the database; nothing was released
 	ErrCodeRateLimited             = "rate_limited"              // Caller or target exceeded its request budget; retry after the advertised delay
-	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change; retry with allow_unsafe=true to consent to it
+	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change. Retry with allow_unsafe=true to consent to it
 	ErrCodePlanBlocked             = "plan_blocked"              // Plan carries a change the engine refuses; no retry or option can apply it
 	ErrCodeSchemaRefused           = "schema_refused"            // Plan refused for the declared schema as written; follow the remedy the error names, then plan again, since an immediate retry gets the same answer
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
 	ErrCodeAlreadyFinished         = "already_finished"          // Stop or cancel refused: the schema change already finished, so the command has nothing to act on
+	ErrCodeStoppedAfterStart       = "stopped_after_start"       // Start refused: a stop sent after it keeps the schema change stopped; send a new start to resume it
 	ErrCodeStopUnsupportedCancel   = "stop_unsupported_cancel"   // Stop refused: the engine can't pause this schema change; cancel ends it
 	ErrCodeStopUnsupportedFinishes = "stop_unsupported_finishes" // Stop refused: the engine can't pause this schema change, which finishes on its own; follow its progress
 	ErrCodeStopUnsupported         = "stop_unsupported"          // Stop refused: the engine can't pause this schema change; cancel ends it, and progress follows it if it finishes on its own
 	ErrCodeDeferredCutoverCapacity = "deferred_cutover_capacity" // --defer-cutover refused: the apply would hold more drivers at its cutover than are left for deferred work; apply without the flag
 	ErrCodeChangeGateRefused       = "change_gate_refused"       // Apply, start or cutover refused by a change gate, such as a freeze; the blockers say why
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
+	ErrCodeRouteNotConfigured      = "route_not_configured"      // Plan or pull names a database or environment this server does not configure; the message says where the configured ones are
+	ErrCodePendingDropsUnsupported = "pending_drops_unsupported" // Pending drops request refused: the database's engine has no pending drops quarantine
+	ErrCodeDataPlaneOutdated       = "data_plane_outdated"       // Refused: the data plane runs a SchemaBot version without the request's RPC; upgrade it and try again
 	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
+	ErrCodePendingDropRefused      = "pending_drop_refused"      // Pending drop restore refused: the target or the copy is in a state that makes the rename unsafe; nothing changed, and the message says what to fix
 )
 
 var retryableErrorCodes = map[string]bool{
@@ -148,6 +153,57 @@ var retryableErrorCodes = map[string]bool{
 // on the code alone ignores it.
 func IsRetryableErrorCode(code string) bool {
 	return retryableErrorCodes[code]
+}
+
+// authoredErrorCodes are the error codes whose message the server writes as a
+// refusal the operator can act on as it stands: complete sentences that end in
+// the next action, with no "step: cause" prefix chain before the first sentence
+// ends. The CLI prints such a message alone, since the code is what identifies
+// the answer as SchemaBot's own: a gateway or identity provider in front of the
+// server can answer with a JSON "error" field too, but never with one of these
+// codes. The general codes stay out, since their messages can carry the step
+// that failed and its cause, and so do the codes of a refusal built from a
+// stored plan's findings or an engine's refusal text (unsafe_opt_in_required,
+// plan_blocked, schema_refused). A new code joins only once every message sent
+// under it reads as sentences that end in the next action.
+var authoredErrorCodes = map[string]bool{
+	ErrCodeNotFound:                true,
+	ErrCodeActiveApplyExists:       true,
+	ErrCodeSourcePolicyDenied:      true,
+	ErrCodeLockNotOwned:            true,
+	ErrCodeLockInUse:               true,
+	ErrCodeLockReplaced:            true,
+	ErrCodeLockChanged:             true,
+	ErrCodeRateLimited:             true,
+	ErrCodeAlreadyFinished:         true,
+	ErrCodeStoppedAfterStart:       true,
+	ErrCodeStopUnsupportedCancel:   true,
+	ErrCodeStopUnsupportedFinishes: true,
+	ErrCodeStopUnsupported:         true,
+	ErrCodeDeferredCutoverCapacity: true,
+	ErrCodeChangeGateRefused:       true,
+	ErrCodeChangeGateUnavailable:   true,
+	ErrCodeRouteNotConfigured:      true,
+	ErrCodePendingDropsUnsupported: true,
+	ErrCodeDataPlaneOutdated:       true,
+}
+
+// IsAuthoredErrorCode reports whether the server writes the message sent under
+// code as sentences for the operator, which the CLI prints without the prefix
+// it would add to any other error.
+func IsAuthoredErrorCode(code string) bool {
+	return authoredErrorCodes[code]
+}
+
+// AuthoredErrorCodes returns every code IsAuthoredErrorCode reports true for,
+// in sorted order.
+func AuthoredErrorCodes() []string {
+	codes := make([]string, 0, len(authoredErrorCodes))
+	for code := range authoredErrorCodes {
+		codes = append(codes, code)
+	}
+	slices.Sort(codes)
+	return codes
 }
 
 // ErrorResponse is the standard error response body for non-200 HTTP responses.
@@ -264,7 +320,7 @@ const (
 	// once: a refused operator has not made the requests being counted, and a
 	// message blaming "this caller" would send them looking for a fault in
 	// their own tooling instead of at the server's auth configuration.
-	PullRateLimitSharedReason = "too many pull requests; this server does not authenticate callers, so every client shares one request budget"
+	PullRateLimitSharedReason = "too many pull requests. This server does not authenticate callers, so every client shares one request budget"
 )
 
 // The reasons a check inspection is refused for exceeding its request budget,
@@ -272,7 +328,7 @@ const (
 // per-caller one on a server that does not authenticate callers.
 const (
 	ChecksInspectRateLimitCallerReason = "too many check inspections from this caller"
-	ChecksInspectRateLimitSharedReason = "too many check inspections; this server does not authenticate callers, so every client shares one request budget"
+	ChecksInspectRateLimitSharedReason = "too many check inspections. This server does not authenticate callers, so every client shares one request budget"
 )
 
 // NewRateLimitedResponse builds the body of a 429 refusal from the budget that
@@ -286,7 +342,7 @@ const (
 func NewRateLimitedResponse(reason string, retryAfter time.Duration) ErrorResponse {
 	seconds := max(int(math.Ceil(retryAfter.Seconds())), 1)
 	return ErrorResponse{
-		Error:             fmt.Sprintf("%s; retry in %ds", reason, seconds),
+		Error:             fmt.Sprintf("%s. Retry in %ds", reason, seconds),
 		ErrorCode:         ErrCodeRateLimited,
 		RetryAfterSeconds: seconds,
 	}
@@ -992,6 +1048,11 @@ type PlanRequest struct {
 	// target as one unit (a database-scoped MySQL DSN), where a withheld
 	// namespace's live tables would otherwise be planned as drops.
 	IgnoredNamespaces []string `json:"ignored_namespaces,omitempty"`
+	// IgnoreNamespaces is the config's ignore_namespaces resolved for the
+	// environment, whether or not a schema directory matched an entry.
+	// IgnoredNamespaces names only the entries that removed a directory, so
+	// an entry whose directory is gone appears here alone.
+	IgnoreNamespaces []string `json:"ignore_namespaces,omitempty"`
 	// IgnoreTables lists the live tables the config's ignore_tables withholds
 	// from the planner, so a live table no schema file declares is not proposed
 	// for DROP TABLE. Unlike ignored namespaces the exclusion cannot be
@@ -1013,6 +1074,10 @@ type PlanRequest struct {
 	// Target narrows the plan to one rollout member of the environment, named
 	// by its target or by deployment/target. Empty plans the rollout primary.
 	Target string `json:"target,omitempty"`
+	// Shards narrows the plan of a sharded target to the shards it names, so
+	// its apply runs on them before the rest. The engine must apply a plan to
+	// some shards first, and the database must have one target.
+	Shards []string `json:"shards,omitempty"`
 	// RendersRollout is a client capability flag: it says this client reads
 	// the plan's rollout block, shows the operator what applies on every
 	// member, and refuses an apply for the members the rollout lists as
@@ -1074,6 +1139,12 @@ type ControlRequest struct {
 	// (ControlStatusAlreadyHandled) and is not run again. Only in-process
 	// callers set it: the HTTP routes never read it.
 	CommandID string `json:"-"`
+	// SentAt is when the operator sent the command, for a caller that can
+	// deliver it late, such as a PR comment that waits in the event inbox. A
+	// start sent before the apply's latest stop is refused, so a late start
+	// never undoes a stop sent after it. Only in-process callers set it: the
+	// HTTP routes never read it, and a zero SentAt skips the check.
+	SentAt time.Time `json:"-"`
 }
 
 // =============================================================================
@@ -1107,11 +1178,16 @@ type PlanResponse struct {
 	// a narrowed plan was made for. Empty for a plan of the whole rollout. A
 	// narrowed plan says nothing about the environment's other members, so it
 	// is applied to that member alone and never passes a check.
-	NarrowedTo  string                   `json:"narrowed_to,omitempty"`
-	Engine      string                   `json:"engine"`
-	Changes     []*SchemaChangeResponse  `json:"changes"`
-	LintResults []*LintViolationResponse `json:"lint_violations"`
-	Errors      []string                 `json:"errors"`
+	NarrowedTo string `json:"narrowed_to,omitempty"`
+	// NarrowedToShards names, sorted, the shards a plan narrowed to some of
+	// its shards was made for. Empty for a plan of every shard. A plan
+	// narrowed this way says nothing about the other shards, so it is applied
+	// to those shards alone and never passes a check.
+	NarrowedToShards []string                 `json:"narrowed_to_shards,omitempty"`
+	Engine           string                   `json:"engine"`
+	Changes          []*SchemaChangeResponse  `json:"changes"`
+	LintResults      []*LintViolationResponse `json:"lint_violations"`
+	Errors           []string                 `json:"errors"`
 	// Shards carries the per-shard plan for a sharded engine: each changing shard
 	// and the changes it needs. The namespace-level Changes above collapse a
 	// keyspace to one entry, so a keyspace whose shards diverge is represented
@@ -1135,6 +1211,15 @@ type PlanResponse struct {
 	// time and a stored plan does not retain it. Empty when every entry
 	// matched or the config lists none.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
+	// IgnoredManagedNamespaces lists the namespaces SchemaBot managed on the
+	// target, still holding a table the unmanaged namespace disclosure would
+	// name, that the request's ignore_namespaces kept out of the plan, in
+	// name order. Each would otherwise be disclosed as no longer managed, so
+	// the entry naming it excludes something even when no schema directory
+	// matches it. Like UnmatchedDropTables it describes the target at
+	// planning time and a stored plan does not retain it. A data plane that
+	// predates the field leaves it empty.
+	IgnoredManagedNamespaces []string `json:"ignored_managed_namespaces,omitempty"`
 	// Rollout describes the plan of every member of the rollout when the
 	// environment fans out to more than one: the members grouped by the plan
 	// each runs, and the members that need attention before an apply can run
@@ -1149,6 +1234,13 @@ type PlanResponse struct {
 	// request only. Empty when no freeze covers the change, or when SchemaBot
 	// could not read the freezes.
 	Freezes []Freeze `json:"freezes,omitempty"`
+	// RunningApply names the apply that already holds the database this plan
+	// was made for, so a reader knows an apply of the plan is refused until
+	// that apply finishes. Like Freezes it describes the target at planning
+	// time and is carried on the response to the plan request only. Nil when
+	// no apply holds the database, or when SchemaBot could not read the
+	// applies.
+	RunningApply *RunningApplyResponse `json:"running_apply,omitempty"`
 	// RollbackKeeps lists, on a rollback plan only, the changes the apply
 	// being rolled back made that the rollback leaves in place, in the order
 	// the apply ran them. A rollback restores the namespace's tables, so a
@@ -1212,6 +1304,11 @@ type PlanRolloutResponse struct {
 	// lists can still drop a table on another member. Empty when a member
 	// could not be planned, since what its target holds is unknown.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
+	// IgnoredManagedNamespaces lists, in name order, the namespaces
+	// ignore_namespaces kept out of the plan that SchemaBot managed on any
+	// member, primary included, and that still hold a table there. The
+	// top-level IgnoredManagedNamespaces describes the primary member alone.
+	IgnoredManagedNamespaces []string `json:"ignored_managed_namespaces,omitempty"`
 	// LintResults are the advisory lint findings of every planned member, each
 	// once, sorted by table, when each member was planned against its own live
 	// schema. A finding names the members that raised it in Targets when only
@@ -1276,6 +1373,12 @@ type PlanMemberGroupResponse struct {
 	Primary bool                    `json:"primary,omitempty"`
 	Changes []*SchemaChangeResponse `json:"changes"`
 	Shards  []*ShardPlanResponse    `json:"shards,omitempty"`
+	// MemberNamespaces names, parallel to Members, the schema each member
+	// holds the database under, set when the members run the same DDL under
+	// schemas that are not all the same. Changes and Shards then name the
+	// first member's schema, so a reader names each member's own instead of
+	// that one.
+	MemberNamespaces []string `json:"member_namespaces,omitempty"`
 }
 
 // PlanMemberAttentionResponse is a rollout member an apply cannot run on as
@@ -1360,6 +1463,22 @@ func (r *PlanResponse) MemberPlans() []*PlanResponse {
 		})
 	}
 	return plans
+}
+
+// ExcludedManagedNamespaces returns, in name order, the namespaces
+// ignore_namespaces kept out of the plan that SchemaBot managed on the primary
+// target or on any other rollout member and that still hold a table. An entry
+// naming one excludes something even when no schema directory matches it.
+func (r *PlanResponse) ExcludedManagedNamespaces() []string {
+	if r == nil {
+		return nil
+	}
+	namespaces := slices.Clone(r.IgnoredManagedNamespaces)
+	if rollout := r.WholeRollout(); rollout != nil {
+		namespaces = append(namespaces, rollout.IgnoredManagedNamespaces...)
+	}
+	slices.Sort(namespaces)
+	return slices.Compact(namespaces)
 }
 
 // RolloutHasChanges reports whether an apply of the rollout would run work on
@@ -1465,6 +1584,128 @@ type ExistingCopyResponse struct {
 	// Treat it as how to describe the copy, never as proof that work is live:
 	// what applying does to the copy is carried by Disposition.
 	Running bool `json:"running,omitempty"`
+}
+
+// KeepNarrowedShards holds a plan narrowed to some of its shards to the work
+// its apply runs, so every surface that renders or gates on the plan sees only
+// that work: Shards keeps the named shards alone, and a sharded namespace's
+// Changes keep only the tables a named shard changes, each carrying every
+// statement that shard runs on it. A narrowed apply holds back each
+// namespace's finalizer, its VSchema change included, for the apply that
+// finishes every shard, so the narrowed plan carries no finalizer or VSchema
+// work either. A plan of every shard is left as it is. The stored plan keeps
+// every shard, so the checks that judge a narrowing still see the shards it
+// leaves for later.
+func (r *PlanResponse) KeepNarrowedShards() {
+	if r == nil || len(r.NarrowedToShards) == 0 {
+		return
+	}
+	named := make(map[string]bool, len(r.NarrowedToShards))
+	for _, shard := range r.NarrowedToShards {
+		named[shard] = true
+	}
+	sharded := make(map[string]bool)
+	runs := make(map[string]map[string][]*TableChangeResponse)
+	var kept []*ShardPlanResponse
+	for _, sp := range r.Shards {
+		if sp == nil {
+			continue
+		}
+		sharded[sp.Namespace] = true
+		if !named[sp.Shard] {
+			continue
+		}
+		kept = append(kept, sp)
+		if runs[sp.Namespace] == nil {
+			runs[sp.Namespace] = make(map[string][]*TableChangeResponse)
+		}
+		for table, statements := range tableStatements(sp.Changes) {
+			if _, seen := runs[sp.Namespace][table]; !seen {
+				runs[sp.Namespace][table] = statements
+			}
+		}
+	}
+	r.Shards = kept
+	changes := r.Changes[:0]
+	for _, sc := range r.Changes {
+		if sc == nil {
+			continue
+		}
+		dropHeldBackNamespaceWork(sc)
+		if sharded[sc.Namespace] {
+			sc.TableChanges = narrowedTableChanges(sc.TableChanges, runs[sc.Namespace])
+		}
+		if len(sc.TableChanges) == 0 && len(sc.Metadata) == 0 && len(sc.RollbackBlockers) == 0 {
+			continue
+		}
+		changes = append(changes, sc)
+	}
+	r.Changes = changes
+}
+
+// tableStatements groups a shard's changes by table, each table's statements
+// in the order the shard runs them.
+func tableStatements(changes []*TableChangeResponse) map[string][]*TableChangeResponse {
+	byTable := make(map[string][]*TableChangeResponse)
+	for _, tc := range changes {
+		if tc == nil {
+			continue
+		}
+		byTable[tc.TableName] = append(byTable[tc.TableName], tc)
+	}
+	return byTable
+}
+
+// dropHeldBackNamespaceWork removes the finalizer and VSchema work from a
+// namespace of a narrowed plan, since its apply holds that work back.
+func dropHeldBackNamespaceWork(sc *SchemaChangeResponse) {
+	for _, key := range []string{NeedsFinalizerMetadataKey, VSchemaChangedMetadataKey, VSchemaDiffMetadataKey, VSchemaGeneratedOnlyMetadataKey} {
+		delete(sc.Metadata, key)
+	}
+	if len(sc.Metadata) == 0 {
+		sc.Metadata = nil
+	}
+}
+
+// narrowedTableChanges is a sharded namespace's table list as a narrowed plan
+// shows it: each table a named shard changes, in the namespace's order, with
+// every statement that shard runs on it.
+func narrowedTableChanges(entries []*TableChangeResponse, runs map[string][]*TableChangeResponse) []*TableChangeResponse {
+	var tables []*TableChangeResponse
+	listed := make(map[string]bool)
+	for _, tc := range entries {
+		if tc == nil || listed[tc.TableName] {
+			continue
+		}
+		statements, ok := runs[tc.TableName]
+		if !ok {
+			continue
+		}
+		listed[tc.TableName] = true
+		for _, run := range statements {
+			tables = append(tables, narrowedTableChange(entries, tc, run))
+		}
+	}
+	return tables
+}
+
+// narrowedTableChange is a namespace's entry for one statement a named shard
+// runs: the namespace's own entry for that statement when it has one, and
+// otherwise the shard's change, carrying the table's sizes from first, the
+// namespace's first entry for the table.
+func narrowedTableChange(entries []*TableChangeResponse, first, run *TableChangeResponse) *TableChangeResponse {
+	for _, entry := range entries {
+		if entry != nil && entry.TableName == run.TableName && entry.DDL == run.DDL {
+			return entry
+		}
+	}
+	change := *run
+	change.Namespace = first.Namespace
+	change.EstimatedRows = first.EstimatedRows
+	change.ShardCount = first.ShardCount
+	change.LargestShardRows = first.LargestShardRows
+	change.EstimatedBytes = first.EstimatedBytes
+	return &change
 }
 
 // ShardPlanResponse is one changing shard's plan: the keyspace it belongs to and
@@ -1815,10 +2056,13 @@ func (g *blockedChangeGroups) carriedByShards(namespace string, t *TableChangeRe
 // withoutTableSubject drops the engine's "statement for table "t"" lead-in
 // from each cause of a blocked reason. Every surface that lists blocked
 // changes names the table beside its reason, so the lead-in would say it
-// twice. A cause whose sentence continues from the lead-in, rather than after
-// a colon, keeps "the statement" as its subject.
+// twice, and the list's heading already says the changes are refused, so a
+// refusal reads from its verb: "adds NOT NULL column ...". A cause whose
+// sentence continues from the lead-in, rather than after a colon, keeps "the
+// statement" as its subject.
 func withoutTableSubject(table, reason string) string {
 	subject := fmt.Sprintf("statement for table %q", table)
+	reason = strings.ReplaceAll(reason, subject+" is refused: it ", "")
 	reason = strings.ReplaceAll(reason, subject+": ", "")
 	return strings.ReplaceAll(reason, subject+" ", "the statement ")
 }
@@ -2201,6 +2445,20 @@ type SchemaChangeResponse struct {
 	RollbackBlockers []SkippedTable `json:"rollback_blockers,omitempty"`
 }
 
+// RunningApplyResponse is the apply that holds a database while a plan is made
+// for it: the one an apply of the plan is refused for.
+type RunningApplyResponse struct {
+	// ApplyID is the running apply's identifier, the one `status` takes.
+	ApplyID string `json:"apply_id"`
+	// State is the running apply's state, such as "running" or
+	// "waiting_for_cutover".
+	State string `json:"state"`
+	// Repository and PullRequest are the pull request the apply came from,
+	// as stored with it. Both are empty for an apply started from the CLI.
+	Repository  string `json:"repository,omitempty"`
+	PullRequest int    `json:"pull_request,omitempty"`
+}
+
 // TableChangeResponse represents a DDL change in the HTTP response.
 type TableChangeResponse struct {
 	TableName    string `json:"table_name"`
@@ -2428,6 +2686,9 @@ const (
 type StopResponse struct {
 	Accepted     bool   `json:"accepted"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// StoppedCount is the number of tables the stop acts on, and SkippedCount
+	// the tables that had already finished. A table is one table on one
+	// rollout member, however many tasks it carries.
 	StoppedCount int64  `json:"stopped_count"`
 	SkippedCount int64  `json:"skipped_count"`
 	Status       string `json:"status,omitempty"`
@@ -2435,8 +2696,11 @@ type StopResponse struct {
 
 // CancelResponse is the HTTP response for POST /api/cancel.
 type CancelResponse struct {
-	Accepted       bool   `json:"accepted"`
-	ErrorMessage   string `json:"error_message,omitempty"`
+	Accepted     bool   `json:"accepted"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	// CancelledCount is the number of tables the cancel acts on, and
+	// SkippedCount the tables that had already finished. A table is one table
+	// on one rollout member, however many tasks it carries.
 	CancelledCount int64  `json:"cancelled_count"`
 	SkippedCount   int64  `json:"skipped_count"`
 	Status         string `json:"status,omitempty"`
@@ -2453,6 +2717,9 @@ type StartResponse struct {
 	Accepted     bool   `json:"accepted"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// SkippedCount is the number of tables that had already finished, and
+	// StartedCount the tables the start resumes. A table is one table on one
+	// rollout member, however many tasks it carries.
 	SkippedCount int64  `json:"skipped_count"`
 	Status       string `json:"status,omitempty"`
 	StartedCount int64  `json:"started_count"`
@@ -2512,13 +2779,13 @@ type ProgressResponse struct {
 	// against this apply, so a caller that issued one can tell whether it took
 	// effect. Set only on apply-id lookups.
 	ControlRequests []ControlRequestOutcome `json:"control_requests,omitempty"`
-	// LeftConstraints names the constraints a cancelled schema change added
+	// LeftConstraints names the constraints a cancelled or failed schema change added
 	// and could not remove, which still check writes on the target. Empty
 	// when nothing it added is left.
 	LeftConstraints []LeftConstraint `json:"left_constraints,omitempty"`
 }
 
-// LeftConstraint is one constraint a cancelled schema change left on a live
+// LeftConstraint is one constraint a cancelled or failed schema change left on a live
 // table, and what SchemaBot is doing about it.
 type LeftConstraint struct {
 	// Deployment is the deployment whose target holds the constraint.
@@ -2531,6 +2798,9 @@ type LeftConstraint struct {
 	Effect string `json:"effect"`
 	// Removal is the statement that drops it.
 	Removal string `json:"removal"`
+	// Outcome is how the schema change that added it ended: "cancelled" or
+	// "failed".
+	Outcome string `json:"outcome"`
 	// Retrying reports that SchemaBot still retries dropping it. It is false
 	// once SchemaBot stopped retrying, which leaves the drop to the operator.
 	Retrying bool `json:"retrying"`

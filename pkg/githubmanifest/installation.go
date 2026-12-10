@@ -34,13 +34,14 @@ type Installation struct {
 	Requested bool
 }
 
-// SettingsURL is where the account's owner reviews the installation: its
-// repositories, and permissions waiting to be accepted.
-func (i Installation) SettingsURL() string {
+// SettingsURL is where the account's owner reviews the installation on
+// githubURL, the GitHub the App lives on: its repositories, and permissions
+// waiting to be accepted.
+func (i Installation) SettingsURL(githubURL string) string {
 	if i.AccountIsOrg {
-		return fmt.Sprintf("%s/organizations/%s/settings/installations/%d", DefaultGitHubURL, i.Account, i.ID)
+		return fmt.Sprintf("%s/organizations/%s/settings/installations/%d", githubURL, i.Account, i.ID)
 	}
-	return fmt.Sprintf("%s/settings/installations/%d", DefaultGitHubURL, i.ID)
+	return fmt.Sprintf("%s/settings/installations/%d", githubURL, i.ID)
 }
 
 // RepoTotal is how many repositories the App can see when the user chose

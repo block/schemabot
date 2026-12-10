@@ -18,6 +18,7 @@ import (
 type Storage struct {
 	changeEvents      *changeEventRecorder
 	db                *rebindDB
+	dialect           Dialect
 	locks             *lockStore
 	plans             *planStore
 	applies           *applyStore
@@ -35,6 +36,7 @@ type Storage struct {
 	webhookEvents     *webhookEventStore
 	driverPools       *driverPoolStore
 	artifactReleases  *artifactReleaseStore
+	pendingDrops      *pendingDropStore
 }
 
 var _ storage.Storage = (*Storage)(nil)
@@ -92,6 +94,7 @@ func NewWithDependencies(deps Dependencies) *Storage {
 	}
 	store := &Storage{
 		db:                rdb,
+		dialect:           deps.Dialect,
 		locks:             &lockStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		plans:             &planStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier, dialect: deps.Dialect},
 		applies:           &applyStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
@@ -109,6 +112,7 @@ func NewWithDependencies(deps Dependencies) *Storage {
 		webhookEvents:     &webhookEventStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		driverPools:       &driverPoolStore{db: rdb, dialect: deps.Dialect},
 		artifactReleases:  &artifactReleaseStore{db: rdb, dialect: deps.Dialect, locker: deps.Locker, classifier: deps.Classifier},
+		pendingDrops:      &pendingDropStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity},
 	}
 	if deps.Options.ChangeEvents != nil {
 		logger := deps.Options.ChangeEventLog
@@ -207,6 +211,11 @@ func (s *Storage) DriverPools() storage.DriverPoolStore {
 // constraint on a live table.
 func (s *Storage) ArtifactReleases() storage.ArtifactReleaseStore {
 	return s.artifactReleases
+}
+
+// PendingDrops returns the pending drop store.
+func (s *Storage) PendingDrops() storage.PendingDropStore {
+	return s.pendingDrops
 }
 
 // Ping verifies the database connection is alive.

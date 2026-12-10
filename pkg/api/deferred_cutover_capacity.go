@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -76,13 +77,13 @@ func (e *DeferredCutoverCapacityError) Error() string {
 	}
 	switch {
 	case e.ExceedsPerApplyCap():
-		return fmt.Sprintf("%s/%s can't defer its cutover: it would keep %d drivers waiting for the cutover, and one apply can use at most %d (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to %d; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover, and one apply can use at most %d (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to %d; otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Operations, e.PerApplyCap, e.Operations)
 	case e.NoLiveServers():
-		return fmt.Sprintf("%s/%s can't defer its cutover: no SchemaBot server running drivers has checked in during the last %s. Apply again once SchemaBot's drivers are running, or apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because no SchemaBot server running drivers has checked in during the last %s. Apply again once SchemaBot's drivers are running, or apply without --defer-cutover",
 			e.Database, e.Environment, LiveWindowText())
 	default:
-		return fmt.Sprintf("%s/%s can't defer its cutover: it would keep %d drivers waiting for the cutover, and SchemaBot's servers have %d drivers that can wait. To defer it, give the servers %d more by raising drivers or running more servers; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover, and SchemaBot's servers have %d drivers that can wait. To defer it, give the servers %d more by raising drivers or running more servers; otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Operations, e.Drivers, e.Operations-e.Drivers)
 	}
 }
@@ -90,16 +91,16 @@ func (e *DeferredCutoverCapacityError) Error() string {
 func (e *DeferredCutoverCapacityError) deploymentError() string {
 	switch {
 	case e.Unreported:
-		return fmt.Sprintf("%s/%s can't defer its cutover: the %s deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because the %s deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Deployment)
 	case e.ExceedsPerApplyCap():
-		return fmt.Sprintf("%s/%s can't defer its cutover: it would keep %d drivers waiting for the cutover on the %s deployment, and one apply can use at most %d there (max_drivers_per_apply). To defer it, raise max_drivers_per_apply on that deployment to %d; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover on the %s deployment, and one apply can use at most %d there (max_drivers_per_apply). To defer it, raise max_drivers_per_apply on that deployment to %d; otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Operations, e.Deployment, e.PerApplyCap, e.Operations)
 	case e.NoLiveServers():
-		return fmt.Sprintf("%s/%s can't defer its cutover: no SchemaBot server running drivers on the %s deployment has checked in during the last %s. Apply again once its drivers are running, or apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because no SchemaBot server running drivers on the %s deployment has checked in during the last %s. Apply again once its drivers are running, or apply without --defer-cutover",
 			e.Database, e.Environment, e.Deployment, LiveWindowText())
 	default:
-		return fmt.Sprintf("%s/%s can't defer its cutover: it would keep %d drivers waiting for the cutover on the %s deployment, and its servers have %d drivers that can wait. To defer it, give that deployment's servers %d more by raising drivers or running more servers; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover on the %s deployment, and its servers have %d drivers that can wait. To defer it, give that deployment's servers %d more by raising drivers or running more servers; otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Operations, e.Deployment, e.Drivers, e.Operations-e.Drivers)
 	}
 }
@@ -225,7 +226,7 @@ func (s *Service) deferredCutoverDataPlaneRefusal(ctx context.Context, plan *sto
 				"environment", environment, "deployment", deployment)
 			continue
 		}
-		capacity, err := s.readDriverCapacity(ctx, client)
+		capacity, err := s.readDriverCapacity(ctx, client, slog.LevelWarn)
 		if err != nil {
 			return nil, fmt.Errorf("read driver capacity of deployment %s/%s to check the deferred cutover of %s: %w", deployment, environment, plan.Database, err)
 		}
@@ -266,11 +267,13 @@ func (s *Service) deferredCutoverDataPlaneRefusal(ctx context.Context, plan *sto
 
 // readDriverCapacity asks a remote deployment for the drivers its operators
 // run, bounded like a health check. A client that cannot ask reports nothing,
-// as an older deployment does.
-func (s *Service) readDriverCapacity(ctx context.Context, client tern.Client) (*tern.DriverCapacity, error) {
+// as an older deployment does, and is logged at unreadableLevel: a request
+// that a missing answer refuses warns, and the periodic cap refresh, which
+// would repeat the same line every tick, logs it at debug.
+func (s *Service) readDriverCapacity(ctx context.Context, client tern.Client, unreadableLevel slog.Level) (*tern.DriverCapacity, error) {
 	reader, ok := client.(tern.DriverCapacityReader)
 	if !ok {
-		s.logger.Warn("deferred cutover capacity: the remote deployment's client cannot read its drivers, so it is treated as not reporting them",
+		s.logger.Log(ctx, unreadableLevel, "driver capacity: the remote deployment's client cannot read its drivers, so it is treated as not reporting them",
 			"client_type", fmt.Sprintf("%T", client))
 		return nil, nil
 	}
@@ -386,6 +389,9 @@ func (s *Service) DeferredCutoverCapacityRefusal(ctx context.Context, req ApplyR
 	if !applyOpts.DeferCutover {
 		return nil, nil
 	}
+	// The apply takes its shard narrowing from the plan, as createStoredApply
+	// does, so the check counts only the named shards' operations.
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	groups, err := s.preflightApplyOperationGroups(ctx, plan, req, applyOpts)
 	if err != nil {
 		if _, ok := errors.AsType[*applyStorageError](err); ok {

@@ -122,6 +122,22 @@ func TestCheckRepoOnAPersonalAccount(t *testing.T) {
 	assert.Equal(t, "https://github.com/settings/installations/7", access.FixURL)
 }
 
+// An App on a GitHub other than github.com is sent to its installation's
+// settings on that GitHub, the one its own page is on.
+func TestCheckRepoLinksTheAppsOwnGitHub(t *testing.T) {
+	saved := savedWithRealKey(t)
+	saved.App.HTMLURL = "https://github.example.com/apps/schemabot-acme"
+	api := fakeAppAPI{installs: map[string]map[string]any{
+		"acme-corp/schemabot-test": {"id": 9, "account": map[string]any{"login": "acme-corp", "type": "Organization"}, "permissions": requiredPermissions()},
+	}}
+
+	access, err := CheckRepo(t.Context(), api.serve(t), saved, "acme-corp/schemabot-test")
+
+	require.NoError(t, err)
+	assert.Empty(t, access.Missing)
+	assert.Equal(t, "https://github.example.com/organizations/acme-corp/settings/installations/9", access.FixURL)
+}
+
 // A repository the App is not installed on points at the install page.
 func TestCheckRepoWhereTheAppIsNotInstalled(t *testing.T) {
 	saved := savedWithRealKey(t)

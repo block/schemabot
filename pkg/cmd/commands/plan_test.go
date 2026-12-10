@@ -22,6 +22,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -401,7 +402,33 @@ func TestOutputMultiEnvPlanResult_IdenticalPlans(t *testing.T) {
 
 	// Should NOT show separate environment headers for identical plans
 	assert.NotContains(t, output, "Staging\n", "Expected no separate 'Staging' header for identical plans")
-	assert.NotContains(t, output, "Production\n", "Expected no separate 'Production' header for identical plans")
+	assert.NotContains(t, output, "\nProduction\n", "Expected no separate 'Production' header for identical plans")
+	assert.Contains(t, output, "Staging & Production")
+}
+
+// The combined plan of identical environments names no environment, as the
+// PR comment's does, so a plain directory whose name holds an environment's
+// name, such as staging_reports, is named as the directory to restore on both
+// surfaces.
+func TestOutputMultiEnvPlanResult_IdenticalPlansNameTheDirectoryToRestore(t *testing.T) {
+	plan := func() *apitypes.PlanResponse {
+		result := planWithTablesAndEngine("postgres", &apitypes.TableChangeResponse{
+			DDL: "CREATE TABLE users (id bigint PRIMARY KEY)", ChangeType: "CREATE", TableName: "users",
+		})
+		result.ExemptTables = []*apitypes.ExemptTablesResponse{{
+			Namespace: "staging_reports", Tables: []string{"daily"}, Reason: engine.ExemptReasonUnmanagedNamespace,
+		}}
+		return result
+	}
+	results := map[string]*apitypes.PlanResponse{"staging": plan(), "production": plan()}
+
+	output := captureStdout(func() {
+		outputMultiEnvPlanResult(results, "testapp", "testapp")
+	})
+
+	assert.Contains(t, output, "Staging & Production")
+	assert.Contains(t, output, `Restore "staging_reports/" to keep managing them`)
+	assert.NotContains(t, output, "the schema directory that declared")
 }
 
 func TestOutputMultiEnvPlanResult_DifferentPlans(t *testing.T) {
@@ -692,6 +719,27 @@ func TestWritePlanHeader(t *testing.T) {
 	assert.Contains(t, output, "╯", "Expected closing box-drawing character in header")
 }
 
+// A PostgreSQL plan's header carries only the title and the database. The
+// schema directory's name is left out, since in PostgreSQL "schema" means a
+// namespace, which the plan's namespace headers name.
+func TestWritePlanHeaderPostgresShowsTitleAndDatabase(t *testing.T) {
+	output := captureStdout(func() {
+		templates.WritePlanHeader(templates.PlanHeaderData{
+			Engine:     "postgres",
+			Database:   "shop",
+			SchemaName: "schema",
+			IsMySQL:    true,
+		})
+	})
+
+	border := strings.Repeat("─", 45)
+	assert.Equal(t, "╭"+border+"╮\n"+
+		"│  "+fmt.Sprintf("%-43s", "PostgreSQL Schema Change Plan")+"│\n"+
+		"│"+strings.Repeat(" ", 45)+"│\n"+
+		"│  "+fmt.Sprintf("%-43s", "Database: shop")+"│\n"+
+		"╰"+border+"╯\n\n", output)
+}
+
 func TestWritePlanHeader_Vitess(t *testing.T) {
 	output := captureStdout(func() {
 		templates.WritePlanHeader(templates.PlanHeaderData{
@@ -750,7 +798,7 @@ func TestWriteSQLChangesLabelsCatalogOnly(t *testing.T) {
 		templates.WriteSQLChanges(changes, schema.DialectPostgres)
 	}))
 
-	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders\n           ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only; no table rewrite.\n")
+	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders\n           ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only. The table is not rewritten.\n")
 	assert.Equal(t, 1, strings.Count(output, "Changes the catalog only"), output)
 }
 
@@ -1046,7 +1094,7 @@ func TestPlanOutputPreservesTargetDialect(t *testing.T) {
 			second := `ALTER TABLE "OrderHistory" ADD COLUMN "Archived" boolean DEFAULT false;`
 			table := &apitypes.TableChangeResponse{TableName: "OrderHistory", ChangeType: "alter", DDL: first}
 			result := &apitypes.PlanResponse{Database: "shop", DatabaseType: databaseType, Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{table, {TableName: "OrderHistory", ChangeType: "alter", DDL: second}}}}}
-			output := captureOutput(t, func() { writePlanBody(result, false) })
+			output := captureOutput(t, func() { writePlanBody(result, "", false) })
 			shownFirst, shownSecond := first, second
 			if databaseType == "postgres" {
 				shownFirst = `ALTER TABLE "OrderHistory"` + "\n           " + `ADD COLUMN "DeliveryNote" text DEFAULT 'Leave at reception, ring bell';`
@@ -1161,7 +1209,7 @@ func TestWritePlanBody_ShowsDropOfUnderscoreTable(t *testing.T) {
 
 	for name, isApply := range map[string]bool{"plan": false, "apply": true} {
 		t.Run(name, func(t *testing.T) {
-			out := stripAnsi(captureStdout(func() { writePlanBody(plan, isApply) }))
+			out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", isApply) }))
 			assert.Contains(t, out, "- _jobs_old\n       DROP TABLE `_jobs_old`;", "the statement is shown under its table:\n%s", out)
 			assert.Contains(t, out, "📋 Plan: 1 table to drop", "the summary counts the drop:\n%s", out)
 			if !isApply {

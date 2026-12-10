@@ -2402,6 +2402,62 @@ func TestApplies(t *testing.T, h Harness) {
 		require.Error(t, store.Applies().WithTargetHeld(ctx, "apply_held_target_db", storage.DatabaseTypeVitess, "staging", nil))
 	})
 
+	// Work that changes a target outside any apply asks first whether an apply
+	// can still change it. A settled apply cannot; a stopped one can be started
+	// again, and a settled parent whose operation is still under way can be
+	// reopened by that operation's drive. Other targets do not count.
+	t.Run("UnsettledWorkOnTarget", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "unsettled_work_db", storage.DatabaseTypeMySQL)
+		unsettled := func() *storage.UnsettledWork {
+			work, err := store.Applies().UnsettledWorkOnTarget(ctx, "Unsettled_Work_DB", "MySQL", "Staging")
+			require.NoError(t, err)
+			return work
+		}
+
+		CreateApplyWithStateEnvDeployment(t, store, lock, "apply_unsettled_completed", 941, state.Apply.Completed, "staging", "default")
+		CreateApplyWithStateEnvDeployment(t, store, lock, "apply_unsettled_other_env", 942, state.Apply.Running, "production", "default")
+		assert.Nil(t, unsettled(), "a settled apply and an apply in another environment leave the target settled")
+
+		stopped := CreateApplyWithStateEnvDeployment(t, store, lock, "apply_unsettled_stopped", 943, state.Apply.Stopped, "staging", "default")
+		assert.Equal(t, &storage.UnsettledWork{ApplyIdentifier: "apply_unsettled_stopped", ApplyState: state.Apply.Stopped}, unsettled(),
+			"a stopped apply can be started again")
+		stopped.State = state.Apply.Cancelled
+		require.NoError(t, store.Applies().Update(ctx, stopped))
+		assert.Nil(t, unsettled())
+
+		failed := &storage.Apply{
+			ApplyIdentifier: "apply_unsettled_failed_rollout",
+			LockID:          lock.ID,
+			Database:        "unsettled_work_db",
+			DatabaseType:    storage.DatabaseTypeMySQL,
+			Environment:     "staging",
+			Deployment:      "default",
+			State:           state.Apply.Failed,
+		}
+		_, err := store.Applies().CreateWithGroupedOperations(ctx, failed, []*storage.ApplyOperationWithTasks{
+			{
+				Operation: &storage.ApplyOperation{Deployment: "eu", OperationKey: "eu", State: state.ApplyOperation.Failed},
+				Tasks:     []*storage.Task{newTask(failed, "task_apply_unsettled_eu", "users", time.Now())},
+			},
+			{
+				Operation: &storage.ApplyOperation{Deployment: "us", OperationKey: "us", State: state.ApplyOperation.Running},
+				Tasks:     []*storage.Task{newTask(failed, "task_apply_unsettled_us", "users", time.Now())},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, &storage.UnsettledWork{
+			ApplyIdentifier:     "apply_unsettled_failed_rollout",
+			ApplyState:          state.Apply.Failed,
+			OperationDeployment: "us",
+			OperationState:      state.ApplyOperation.Running,
+		}, unsettled(), "a failed parent still holds the target while an operation runs")
+
+		_, err = store.Applies().UnsettledWorkOnTarget(ctx, "unsettled_work_db", storage.DatabaseTypeMySQL, "")
+		require.Error(t, err, "a target without an environment cannot be read")
+	})
+
 	dbErrorTests := map[string]func(t *testing.T, store storage.ApplyStore) error{
 		"WithExclusiveTarget_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			return store.WithExclusiveTarget(t.Context(), &storage.Apply{
@@ -2548,6 +2604,10 @@ func TestApplies(t *testing.T, h Harness) {
 		},
 		"FindTerminalWithInProgressCheck_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			_, err := store.FindTerminalWithInProgressCheck(t.Context(), 10)
+			return err
+		},
+		"FindTerminalWithUnpublishedCheck_DBError": func(t *testing.T, store storage.ApplyStore) error {
+			_, err := store.FindTerminalWithUnpublishedCheck(t.Context(), time.Minute, 0, 10)
 			return err
 		},
 		"GetByPR_DBError": func(t *testing.T, store storage.ApplyStore) error {

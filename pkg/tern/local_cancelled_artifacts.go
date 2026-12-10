@@ -178,7 +178,10 @@ var (
 // application's writes. Only the failed task's table is in scope, since a
 // sequential drive starts a table's statements only after the ones before
 // them finished. A release that does not complete is logged to the server log
-// and the apply log and does not change the apply's outcome.
+// and the apply log and does not change the apply's outcome. A constraint it
+// added and could not drop, such as one a reader of the table kept it from
+// dropping, is recorded as the operation's pending release, which the
+// operator retries until the constraint is gone, as it does after a cancel.
 func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, failedTask *storage.Task) {
 	if failedTask == nil || !state.IsState(failedTask.State, state.Task.Failed) {
 		return
@@ -206,7 +209,11 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 			sameTable = append(sameTable, task)
 		}
 	}
-	if _, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease); err != nil {
+	remaining, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease)
+	if len(remaining) > 0 {
+		c.recordPendingRelease(ctx, apply, taskOperationID(failedTask), failedRelease, remaining, err)
+	}
+	if err != nil {
 		c.logSkippedArtifactRelease(ctx, apply, failedRelease, err)
 	}
 }
@@ -358,12 +365,15 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		added, leftDefinitions = retriedConstraints(physical, artifacts.addedConstraints, kind.left)
 	}
 	supported, result, err := kind.release(ctx, eng, &engine.ReleaseArtifactsRequest{
-		Database:             physical,
-		Tables:               artifacts.tables,
-		Credentials:          creds,
-		AddedConstraints:     added,
-		ValidatedConstraints: artifacts.validatedConstraints,
-		LeftDefinitions:      leftDefinitions,
+		Database:              physical,
+		Tables:                artifacts.tables,
+		Credentials:           creds,
+		AddedConstraints:      added,
+		ValidatedConstraints:  artifacts.validatedConstraints,
+		LeftDefinitions:       leftDefinitions,
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		CanonicalSchemas:      canonicalSchemaOf(physical, namespace),
 	})
 	if !supported {
 		// The engine leaves nothing on the target that this way of stopping
@@ -637,6 +647,16 @@ func heldConstraintMessage(constraint engine.EngineConstraint, outcome, heldBeca
 		constraint.Name, constraint.Table, outcome, heldBecause, constraint.Effect, constraint.Removal)
 }
 
+// canonicalSchemaOf maps physical to the schema repository's name for it when
+// the two differ, so a release derives the drop IDs of the copies it keeps
+// from the repository's name, as the apply's own DROP TABLE does.
+func canonicalSchemaOf(physical, namespace string) map[string]string {
+	if physical == namespace {
+		return nil
+	}
+	return map[string]string{physical: namespace}
+}
+
 // releasedArtifactsMessage describes a release for the apply log, naming where
 // preserved data was put so it can be found while it is still recoverable.
 func releasedArtifactsMessage(result *engine.ReleaseArtifactsResult) string {
@@ -646,7 +666,11 @@ func releasedArtifactsMessage(result *engine.ReleaseArtifactsResult) string {
 
 	destinations := make([]string, 0, len(result.Preserved))
 	for _, artifact := range result.Preserved {
-		destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s", artifact.Source, artifact.Destination))
+		if artifact.DropID == "" {
+			destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s", artifact.Source, artifact.Destination))
+			continue
+		}
+		destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s as %s", artifact.Source, artifact.Destination, artifact.DropID))
 	}
 	return fmt.Sprintf("Reclaimed the cancelled schema change's copy: %s", strings.Join(destinations, ", "))
 }

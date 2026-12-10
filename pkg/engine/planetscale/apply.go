@@ -508,15 +508,6 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 		})
 	}
 
-	// Determine instant DDL eligibility. Prefer instant when PlanetScale reports
-	// it as eligible — instant DDL modifies metadata only (no row copy), so it
-	// completes immediately and has no revert window regardless of skip_revert.
-	// Because there is no revert window, an unsafe change always takes the
-	// row-copy path instead.
-	instantEligible := dr.Deployment != nil && dr.Deployment.InstantDDLEligible
-	unsafe, unsafeReason := e.changesContainUnsafe(req.Changes, req.Database)
-	useInstant := useInstantDDL(dr, deferCutover, unsafe)
-
 	// Log the raw deploy request fields for debugging instant DDL detection.
 	if dr.Deployment != nil {
 		e.logger.Info("deploy request deployment info",
@@ -532,33 +523,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 			"deploy_state", dr.DeploymentState,
 		)
 	}
-	e.logger.Info("instant DDL decision",
-		"database", req.Database,
-		"deploy_request", dr.Number,
-		"has_deployment", dr.Deployment != nil,
-		"instant_eligible", instantEligible,
-		"use_instant", useInstant,
-		"defer_cutover", deferCutover,
-		"defer_deploy", deferDeploy,
-		"unsafe", unsafe,
-		"deploy_state", dr.DeploymentState,
-	)
-
-	if instantEligible && !useInstant {
-		if unsafe {
-			e.logger.Info("declining instant DDL because the change is unsafe — the row copy keeps a revert window",
-				"database", req.Database,
-				"deploy_request", dr.Number,
-				"reason", unsafeReason,
-			)
-		} else {
-			e.logger.Info("declining instant DDL so the deferred cutover has a gate to hold",
-				"database", req.Database,
-				"deploy_request", dr.Number,
-			)
-		}
-		emitEvent(rowCopyDeclineEvent(unsafe, unsafeReason))
-	}
+	useInstant := e.decideInstantDDL(req, dr, deferCutover, "fresh")
 
 	drElapsed := ui.FormatHumanDuration(time.Since(drStart).Round(time.Second))
 	readyMsg := fmt.Sprintf("Deploy request #%d ready (%s)", dr.Number, drElapsed)
@@ -778,7 +743,17 @@ func keyspaceRetryEvent(keyspace, branch string, attempt int, delay time.Duratio
 // snapshotRetryReason says how much of the snapshot window is left, so a retry
 // late in the window does not read as though the whole window were still ahead.
 func snapshotRetryReason(left time.Duration) string {
-	return fmt.Sprintf("PlanetScale is taking a schema snapshot of the branch, retrying for up to %s more", ui.FormatHumanDuration(left.Round(time.Second)))
+	return fmt.Sprintf("PlanetScale is taking a schema snapshot of the branch. SchemaBot retries for up to %s more.", ui.FormatHumanDuration(left.Round(time.Second)))
+}
+
+// codeSpans renders names as code spans in an English list, for the tables a
+// refusal names.
+func codeSpans(names []string) string {
+	spans := make([]string, len(names))
+	for i, name := range names {
+		spans[i] = ui.CodeSpan(name)
+	}
+	return ui.JoinWithAnd(spans)
 }
 
 // transientRetryReason says how many more transient failures in a row the
@@ -788,7 +763,7 @@ func transientRetryReason(left int) string {
 	if left == 1 {
 		retries = "time"
 	}
-	return fmt.Sprintf("the previous attempt failed with a transient error, retrying up to %d more %s; see server logs", left, retries)
+	return fmt.Sprintf("the previous attempt hit a temporary error. SchemaBot retries up to %d more %s. The server log has the cause.", left, retries)
 }
 
 // applyKeyspaceChangesOnce applies VSchema and DDL for a single keyspace in one attempt.
@@ -1012,12 +987,12 @@ func remainingPlannedChanges(planned []engine.SchemaChange, branchDiff map[strin
 		}
 	}
 	if len(unplanned) > 0 {
-		return nil, engine.NewPermanentError("branch differs from the declared schema on tables the plan does not change (%s); refusing to run DDL outside the plan — re-plan and apply again",
-			strings.Join(unplanned, ", "))
+		return nil, engine.NewPermanentError("The branch differs from the declared schema on %s, which the plan does not change. SchemaBot will not run DDL outside the plan. Plan and apply again.",
+			codeSpans(unplanned))
 	}
 	if len(unreviewed) > 0 {
-		return nil, engine.NewPermanentError("branch still needs changes on planned tables that differ from the reviewed DDL (%s); refusing to run DDL outside the plan — re-plan and apply again",
-			strings.Join(unreviewed, ", "))
+		return nil, engine.NewPermanentError("The branch still needs changes on %s that differ from the reviewed DDL. SchemaBot will not run DDL outside the plan. Plan and apply again.",
+			codeSpans(unreviewed))
 	}
 
 	var remaining []engine.SchemaChange
@@ -1084,12 +1059,13 @@ func (e *Engine) eventEmitter(req *engine.ApplyRequest) func(engine.ApplyEvent) 
 // rowCopyDeclineEvent is the operator-facing event for an instant-eligible
 // change that takes the row-copy path instead. It states the trade the decline
 // bought, since the operator otherwise sees only that an eligible change took
-// the slow path. Unsafety outranks the deferred cutover as the stated reason:
-// it declines instant DDL even when nothing was deferred.
-func rowCopyDeclineEvent(unsafe bool, unsafeReason string) engine.ApplyEvent {
-	if unsafe {
+// the slow path. A change that must keep a revert window outranks the deferred
+// cutover as the stated reason: it declines instant DDL even when nothing was
+// deferred.
+func rowCopyDeclineEvent(needsRevertWindow bool, reason string) engine.ApplyEvent {
+	if needsRevertWindow {
 		return engine.ApplyEvent{
-			Message: fmt.Sprintf("Deploying with a row copy rather than instant DDL: %s. The row copy keeps a revert window open to undo the change.", unsafeReason),
+			Message: fmt.Sprintf("Deploying with a row copy rather than instant DDL: %s. The row copy keeps a revert window open to undo the change.", reason),
 		}
 	}
 	return engine.ApplyEvent{
@@ -1311,8 +1287,8 @@ func (e *Engine) resumeApply(ctx context.Context, client psclient.PSClient, org 
 			"branch", meta.BranchName,
 			"deploy_requests", numbers,
 		)
-		return nil, engine.NewPermanentError("branch %s has %d open deploy requests into %s (%s), and SchemaBot will not choose which one deploys; close all of them in PlanetScale, then plan and apply again",
-			meta.BranchName, len(open), main, strings.Join(numbers, ", "))
+		return nil, engine.NewPermanentError("Branch %s has %d open deploy requests into %s (%s), and SchemaBot will not pick one. Close them all in PlanetScale, then plan and apply again.",
+			ui.CodeSpan(meta.BranchName), len(open), ui.CodeSpan(main), strings.Join(numbers, ", "))
 	}
 
 	// An adopted deploy request whose deploy may already have started is past
@@ -1466,28 +1442,7 @@ func (e *Engine) resumeApply(ctx context.Context, client psclient.PSClient, org 
 		}
 	}
 
-	// Deploy — prefer instant when eligible, unless the cutover was deferred or
-	// the change is unsafe, both of which need the row-copy path (the gate to
-	// hold, and the revert window to undo the change).
-	instantEligible := dr.Deployment != nil && dr.Deployment.InstantDDLEligible
-	unsafe, unsafeReason := e.changesContainUnsafe(req.Changes, req.Database)
-	useInstant := useInstantDDL(dr, deferCutover, unsafe)
-	if instantEligible && !useInstant {
-		if unsafe {
-			e.logger.Info("declining instant DDL on resume because the change is unsafe — the row copy keeps a revert window",
-				"database", req.Database,
-				"deploy_request", dr.Number,
-				"reason", unsafeReason,
-			)
-		} else {
-			e.logger.Info("declining instant DDL on resume so the deferred cutover has a gate to hold",
-				"database", req.Database,
-				"deploy_request", dr.Number,
-			)
-		}
-		emitEvent(rowCopyDeclineEvent(unsafe, unsafeReason))
-	}
-
+	useInstant := e.decideInstantDDL(req, dr, deferCutover, "resume")
 	meta.IsInstant = useInstant
 
 	// Deferred deploy on resume: don't start the deploy yet.
@@ -1704,9 +1659,9 @@ func (e *Engine) resumeExistingDeployRequest(ctx context.Context, client psclien
 		// decision read from it would always be "row copy". Re-taking it keeps
 		// the two recovered paths and the fresh path on one gate: instant DDL
 		// swaps the schema as the deploy runs, so it is declined while the
-		// operator holds the cutover and for an unsafe change that needs a
+		// operator holds the cutover and for a change that must keep a
 		// revert window.
-		useInstant := e.decideRecoveredInstantDDL(req, dr, deferCutover, "deploy")
+		useInstant := e.decideInstantDDL(req, dr, deferCutover, "recovered deploy")
 		// Re-encode so stored state carries the decision this drive took:
 		// Progress reads IsInstant to shape per-table reporting, and a later
 		// consumer of the stored value must see what was actually deployed.
@@ -1853,7 +1808,7 @@ func isDeployRequestNotFound(err error) bool {
 func (e *Engine) failRecoveredDeployRequestNotFound(req *engine.ApplyRequest, meta *psMetadata, err error) error {
 	e.applyLogger(req).Error("deploy request not found on resume; failing the apply rather than starting a second schema change",
 		"database", req.Database, "branch", meta.BranchName, "deploy_request", meta.DeployRequestID, "error", err)
-	return engine.NewPermanentError("deploy request #%d not found on resume; check that the credentials can read it, then plan and apply again: %w", meta.DeployRequestID, err)
+	return engine.NewPermanentError("Deploy request #%d was not found on resume. Check that the credentials can read it, then plan and apply again: %w", meta.DeployRequestID, err)
 }
 
 // deployRequestNeedsResumeDeploy reports whether a recovered deploy request must
@@ -1900,28 +1855,103 @@ func deployRequestAwaitsDeferredDeployRecord(dr *ps.DeployRequest, meta *psMetad
 	return deferDeploy && !meta.DeferredDeploy && dr.DeploymentState == deployState.Ready && dr.DeployedAt == nil
 }
 
-// decideRecoveredInstantDDL takes the instant DDL decision for a deploy request
-// recovered on resume, through the same gate the fresh path uses once a request
-// is ready (useInstantDDL): instant only when PlanetScale reports the request
-// eligible, the operator did not defer the cutover, and the change is safe. When
-// an eligible request is declined, the reason is logged and announced on the
-// apply's timeline so the operator can see why the deploy took the row-copy
-// path. recoveredAs names the resume path in the log line.
-func (e *Engine) decideRecoveredInstantDDL(req *engine.ApplyRequest, dr *ps.DeployRequest, deferCutover bool, recoveredAs string) bool {
+// decideInstantDDL takes the instant DDL decision for a ready deploy request
+// through useInstantDDL: instant only when PlanetScale reports the request
+// eligible, the operator did not defer the cutover, and no statement needs a
+// revert window. Every path that deploys a request decides through here, so a
+// fresh apply, a resumed one, and a recovered deploy request always reach the
+// same answer for the same change. path names the caller in the log line.
+//
+// The decision is announced on the apply's timeline whenever it is not the
+// obvious one: when an eligible request takes the row-copy path, the event says
+// why, and when an instant deploy drops columns, the event says those drops
+// have no revert window.
+func (e *Engine) decideInstantDDL(req *engine.ApplyRequest, dr *ps.DeployRequest, deferCutover bool, path string) bool {
 	instantEligible := dr.Deployment != nil && dr.Deployment.InstantDDLEligible
-	unsafe, unsafeReason := e.changesContainUnsafe(req.Changes, req.Database)
-	useInstant := useInstantDDL(dr, deferCutover, unsafe)
-	if instantEligible && !useInstant {
-		if unsafe {
-			e.logger.Info("declining instant DDL on the recovered deploy request because the change is unsafe — the row copy keeps a revert window",
-				"database", req.Database, "deploy_request", dr.Number, "recovered_as", recoveredAs, "reason", unsafeReason)
-		} else {
-			e.logger.Info("declining instant DDL on the recovered deploy request so the deferred cutover has a gate to hold",
-				"database", req.Database, "deploy_request", dr.Number, "recovered_as", recoveredAs)
+	needsWindow, windowReason := e.changesNeedRevertWindow(req.Changes, req.Database)
+	useInstant := useInstantDDL(dr, deferCutover, needsWindow)
+	e.logger.Info("instant DDL decision",
+		"database", req.Database,
+		"deploy_request", dr.Number,
+		"path", path,
+		"instant_eligible", instantEligible,
+		"use_instant", useInstant,
+		"defer_cutover", deferCutover,
+		"needs_revert_window", needsWindow,
+		"deploy_state", dr.DeploymentState,
+	)
+	emitEvent := e.eventEmitter(req)
+	switch {
+	case useInstant:
+		if tables := e.tablesDroppingColumns(req.Changes, req.Database); len(tables) > 0 {
+			e.logger.Info("running column drops as instant DDL, so they have no revert window",
+				"database", req.Database, "deploy_request", dr.Number, "path", path, "tables", tables)
+			emitEvent(instantColumnDropEvent(tables))
 		}
-		e.eventEmitter(req)(rowCopyDeclineEvent(unsafe, unsafeReason))
+	case instantEligible && needsWindow:
+		e.logger.Info("declining instant DDL because the change must keep a revert window",
+			"database", req.Database, "deploy_request", dr.Number, "path", path, "reason", windowReason)
+		emitEvent(rowCopyDeclineEvent(true, windowReason))
+	case instantEligible:
+		e.logger.Info("declining instant DDL so the deferred cutover has a gate to hold",
+			"database", req.Database, "deploy_request", dr.Number, "path", path)
+		emitEvent(rowCopyDeclineEvent(false, ""))
+	default:
+		e.logger.Debug("deploy request is not eligible for instant DDL, taking the row-copy path",
+			"database", req.Database, "deploy_request", dr.Number, "path", path)
 	}
 	return useInstant
+}
+
+// tablesDroppingColumns returns, in order and without repeats, the tables whose
+// statements drop columns, each qualified by its keyspace so that tables of the
+// same name in two keyspaces stay apart. It runs only after the instant
+// decision, which already sent a statement that cannot be parsed down the
+// row-copy path, so a parse failure here is logged and that statement left out
+// of the list.
+func (e *Engine) tablesDroppingColumns(changes []engine.SchemaChange, database string) []string {
+	var tables []string
+	seen := map[string]bool{}
+	for _, sc := range changes {
+		for _, tc := range sc.TableChanges {
+			dropping, err := ddl.TablesDroppingColumns(tc.DDL)
+			if err != nil {
+				e.logger.Warn("could not read which columns a statement drops; leaving it out of the instant column drop announcement",
+					"database", database, "namespace", sc.Namespace, "error", err)
+				continue
+			}
+			for _, table := range dropping {
+				qualified := qualifiedTable(sc.Namespace, table)
+				if seen[qualified] {
+					continue
+				}
+				seen[qualified] = true
+				tables = append(tables, qualified)
+			}
+		}
+	}
+	return tables
+}
+
+// qualifiedTable names a table as keyspace.table, or by its bare name when the
+// change carries no keyspace.
+func qualifiedTable(namespace, table string) string {
+	if namespace == "" {
+		return table
+	}
+	return namespace + "." + table
+}
+
+// instantColumnDropEvent tells the operator that the deploy drops columns as
+// instant DDL, so the drops take effect at once and cannot be reverted.
+func instantColumnDropEvent(tables []string) engine.ApplyEvent {
+	quoted := make([]string, len(tables))
+	for i, table := range tables {
+		quoted[i] = ui.CodeSpan(table)
+	}
+	return engine.ApplyEvent{
+		Message: fmt.Sprintf("Dropping columns from %s as instant DDL. The drop takes effect at once and has no revert window.", strings.Join(quoted, ", ")),
+	}
 }
 
 // recordRecoveredDeferredDeploy finishes what the fresh deferred path does once
@@ -1937,7 +1967,7 @@ func (e *Engine) recordRecoveredDeferredDeploy(ctx context.Context, client pscli
 		}
 	}
 
-	useInstant := e.decideRecoveredInstantDDL(req, dr, deferCutover, "deferred deploy")
+	useInstant := e.decideInstantDDL(req, dr, deferCutover, "recovered deferred deploy")
 
 	meta.DeployRequestURL = dr.HtmlURL
 	meta.IsInstant = useInstant

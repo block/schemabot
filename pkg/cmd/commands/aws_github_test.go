@@ -39,6 +39,9 @@ type fakeGitHub struct {
 	// branches are the test repository's branches besides main, such as
 	// one an earlier demo pull request left.
 	branches []string
+	// orders is schema/public/orders.sql at main's head; empty means the
+	// shop sample's.
+	orders string
 }
 
 // included answers like gh api --include: a status line, headers, a blank
@@ -66,6 +69,21 @@ func (f *fakeGitHub) gh(_ context.Context, stdin []byte, args ...string) ([]byte
 		}
 		return included(http.StatusNotFound, `{"message":"Not Found"}`), fmt.Errorf("gh %s: exit status 1", call)
 	}
+	if call == "api --include repos/alex/schemabot-test/contents/schema/public/orders.sql?ref=base123" {
+		orders := f.orders
+		if orders == "" {
+			sample, err := awsdeploy.SampleSchema("postgres")
+			if err != nil {
+				return nil, err
+			}
+			orders = sample["public/orders.sql"]
+		}
+		body, err := json.Marshal(map[string]string{"sha": "blob456", "content": base64.StdEncoding.EncodeToString([]byte(orders))})
+		if err != nil {
+			return nil, err
+		}
+		return included(http.StatusOK, string(body)), nil
+	}
 	if strings.HasPrefix(call, "api --include ") {
 		if f.rulesetStatus != 0 {
 			return included(f.rulesetStatus, `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}`), fmt.Errorf("gh %s: exit status 1", call)
@@ -90,9 +108,6 @@ func (f *fakeGitHub) gh(_ context.Context, stdin []byte, args ...string) ([]byte
 		return []byte(`{"object":{"sha":"base123"}}`), nil
 	case "api --method POST repos/alex/schemabot-test/git/refs --input -":
 		return []byte(`{"ref":"refs/heads/try-schemabot"}`), nil
-	case "api repos/alex/schemabot-test/contents/schema/public/orders.sql?ref=try-schemabot",
-		"api repos/alex/schemabot-test/contents/schema/public/orders.sql?ref=try-schemabot-2":
-		return []byte(`{"sha":"blob456"}`), nil
 	case "api --method PUT repos/alex/schemabot-test/contents/schema/public/orders.sql --input -":
 		return []byte(`{}`), nil
 	case "api --method POST repos/alex/schemabot-test/pulls --input -":
@@ -164,6 +179,19 @@ func TestWaitForPlan(t *testing.T) {
 			require.ErrorContains(t, err, "no completed plan from schemabot-alex on alex/schemabot-test#1")
 		})
 	}
+}
+
+// The demo change replaces the whole orders file, so a file someone edited
+// since create pushed the sample stops the demo before it makes a branch,
+// rather than undoing the edits.
+func TestOpenDemoPRLeavesAnEditedFileAlone(t *testing.T) {
+	fake := &fakeGitHub{orders: "CREATE TABLE orders (id bigint PRIMARY KEY, total numeric);\n"}
+
+	_, err := openDemoPR(t.Context(), fake.gh, "alex/schemabot-test", "postgres")
+
+	require.EqualError(t, err, "schema/public/orders.sql in alex/schemabot-test is no longer the PostgreSQL shop sample's, and the demo change would undo the edits. Run create again and choose a new test repository")
+	assert.NotContains(t, fake.calls, "api --method POST repos/alex/schemabot-test/git/refs --input -")
+	assert.NotContains(t, fake.calls, "api --method PUT repos/alex/schemabot-test/contents/schema/public/orders.sql --input -")
 }
 
 // A test repository an earlier demo pull request used still has its

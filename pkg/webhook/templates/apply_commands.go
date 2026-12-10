@@ -6,9 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/glyph"
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -166,7 +167,7 @@ func RenderPRCommandDatabaseNotConfigured(data ActorAuthorizationCommentData) st
 	sb.WriteString("## SchemaBot Command Not Authorized\n\n")
 	writeDBEnvLine(&sb, data.Database, data.Environment)
 	sb.WriteString("\n")
-	fmt.Fprintf(&sb, "`schemabot %s` cannot run because database %s is not configured on this SchemaBot instance.\n\n", data.CommandName, inlineCode(data.Database))
+	fmt.Fprintf(&sb, "`schemabot %s` cannot run because database %s is not configured on this SchemaBot instance.\n\n", data.CommandName, ui.CodeSpan(data.Database))
 	sb.WriteString("Verify the database name, or run the command against the SchemaBot instance that manages this database.\n")
 
 	return offerSupportChannel(sb.String())
@@ -253,7 +254,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 	}
 	writeRelatedGuidance(&sb, data.disclosesEverySeverity())
 
-	applyCmd := appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target)
+	applyCmd := appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards)
 	if data.Tenant != "" {
 		applyCmd += fmt.Sprintf(" --tenant %s", data.Tenant)
 	}
@@ -314,7 +315,9 @@ func RenderBlockedChangesRollbackRejected(data PlanCommentData) string {
 type blockedRejection struct {
 	title   string
 	heading string
-	fix     string
+	// fix closes the list when the reasons' own fixes do not cover the next
+	// step. An apply's reasons each end in theirs, so it has none.
+	fix string
 	// rollback marks a rejected rollback. Its fix is a PR that undoes the
 	// apply, so it names the enum labels the apply added, which no PR can
 	// remove.
@@ -325,12 +328,11 @@ var (
 	blockedApplyRejection = blockedRejection{
 		title:   "Schema Change Plan",
 		heading: "Apply rejected",
-		fix:     presentation.BlockedChangesFix,
 	}
 	blockedRollbackRejection = blockedRejection{
 		title:    "Schema Rollback Plan",
 		heading:  "Rollback rejected",
-		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.",
 		rollback: true,
 	}
 )
@@ -367,7 +369,9 @@ func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejecti
 	for _, c := range data.BlockedChanges {
 		writeBlockedChangeItem(&sb, c, blockedChangeLabel(c))
 	}
-	sb.WriteString("\n" + words.fix + "\n")
+	if words.fix != "" {
+		sb.WriteString("\n" + words.fix + "\n")
+	}
 	if words.rollback {
 		writeRejectedRollbackLabels(&sb, data.RollbackKeeps.Changes)
 	}
@@ -493,7 +497,7 @@ func RenderUnlockSuccess(database, environment, releasedBy string, applied *Unlo
 	if len(names) > 1 {
 		change = "those changes"
 	}
-	fmt.Fprintf(&sb, "\n%s %s applied %s to this database. ", glyph.Attention, holder, joinWithAnd(names))
+	fmt.Fprintf(&sb, "\n%s %s applied %s to this database. ", glyph.Attention, holder, ui.JoinWithAnd(names))
 	if applied.MergeUnknown {
 		fmt.Fprintf(&sb, "If %s has not merged, other PRs plan to undo %s until it does, so merge %s before another PR applies here.\n", it, change, it)
 	} else {
@@ -515,14 +519,14 @@ func RenderApplyBlockedByOtherPR(data ApplyLockConflictData) string {
 	isCLI := data.LockPR == 0
 	if isCLI {
 		sb.WriteString("A CLI session currently holds the lock for this database.\n\n")
-		fmt.Fprintf(&sb, "**Locked by**: `%s`\n", caller.Short(data.LockOwner))
+		fmt.Fprintf(&sb, "**Locked by**: %s\n", CallerMarkdown(data.LockOwner))
 	} else {
 		sb.WriteString("Another PR currently holds the lock for this database.\n\n")
 		if data.LockRepo != "" {
 			fmt.Fprintf(&sb, "**Locked by**: %s\n",
 				caller.PullRequestMarkdownLink(data.LockRepo, data.LockPR))
 		} else {
-			fmt.Fprintf(&sb, "**Locked by**: `%s`\n", caller.Short(data.LockOwner))
+			fmt.Fprintf(&sb, "**Locked by**: %s\n", CallerMarkdown(data.LockOwner))
 		}
 	}
 	fmt.Fprintf(&sb, "**Since**: %s\n\n", data.LockCreated.UTC().Format("2006-01-02 15:04:05 UTC"))
@@ -855,6 +859,10 @@ type BaseSchemaFreshnessRejectionData struct {
 	Environment       string
 	SchemaPath        string
 	VerificationError bool
+	// LinkTarget is the path the base branch changed when SchemaPath reads it
+	// through a symlink, so the schema directory's own files are unchanged.
+	// It is empty when the change is to SchemaPath itself.
+	LinkTarget string
 	// SharedSchemaPeer names the database whose files changed on the base
 	// branch when SchemaPath is that database's, not this one's. This
 	// database's ignore_tables were compared with that database's files.
@@ -873,12 +881,18 @@ func RenderBaseSchemaFreshnessRejection(data BaseSchemaFreshnessRejectionData) s
 	switch {
 	case data.VerificationError:
 		sb.WriteString("SchemaBot could not verify whether this PR includes the current base branch's schema changes. The apply was rejected to avoid reverting a change that may already be on the base branch.\n\n")
-		sb.WriteString("Retry the command. If verification continues to fail, contact a SchemaBot operator.\n")
+		sb.WriteString("Retry the command. If verification continues to fail, contact whoever runs SchemaBot.\n")
+	case data.SharedSchemaPeer != "" && data.LinkTarget != "":
+		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, which %s, the schema of %s, reads through a symlink. That database shares a schema with this one, and this PR was compared with the older version of it.\n\n", ui.CodeSpan(data.LinkTarget), ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
+		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
 	case data.SharedSchemaPeer != "":
-		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, the schema of %s, which shares a schema with this database. This PR was compared with the older version of it.\n\n", inlineCode(data.SchemaPath), inlineCode(data.SharedSchemaPeer))
+		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, the schema of %s, which shares a schema with this database. This PR was compared with the older version of it.\n\n", ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
+		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
+	case data.LinkTarget != "":
+		fmt.Fprintf(&sb, "The base branch contains newer changes to %s that are not included in this PR. The schema directory %s reads those files through a symlink, so applying this branch could revert those changes.\n\n", ui.CodeSpan(data.LinkTarget), ui.CodeSpan(data.SchemaPath))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
 	default:
-		fmt.Fprintf(&sb, "The base branch contains newer changes to the schema directory %s that are not included in this PR. Applying this branch could revert those changes.\n\n", inlineCode(data.SchemaPath))
+		fmt.Fprintf(&sb, "The base branch contains newer changes to the schema directory %s that are not included in this PR. Applying this branch could revert those changes.\n\n", ui.CodeSpan(data.SchemaPath))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
 	}
 
@@ -920,7 +934,7 @@ func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, actio
 func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL string) string {
 	var sb strings.Builder
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
-	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), ui.CodeSpan(database))
 	fmt.Fprintf(&sb, "The %s check is blocking this apply. [Open the %s check](%s) for details.\n", priorEnv, priorEnv, checkURL)
 	return offerSupportChannel(sb.String())
 }
@@ -929,7 +943,7 @@ func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL st
 func RenderPendingPriorDatabases(database, environment, priorEnv, tenant string, pending []string) string {
 	var sb strings.Builder
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
-	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), ui.CodeSpan(database))
 	command := func(name string) string {
 		return AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s -d %s", priorEnv, name), tenant)
 	}
@@ -1036,7 +1050,7 @@ func RenderApplyBlockedByCheckStatusError(environment string, err error, details
 			}
 			sb.WriteString("\nGrant or accept those permissions, then retry:\n")
 		case details != nil && details.ChecksReadable && details.CommitStatusesReadable:
-			sb.WriteString("Diagnostic REST probes could read both **Checks** and **Commit statuses**, so the check-status read failed even though the underlying permissions appear readable. Retry the command; if it keeps failing, inspect the SchemaBot logs for the exact GitHub API error:\n")
+			sb.WriteString("Diagnostic REST probes could read both **Checks** and **Commit statuses**, so the check-status read failed even though the underlying permissions appear readable. Retry the command. If it keeps failing, inspect the SchemaBot logs for the exact GitHub API error:\n")
 		default:
 			sb.WriteString("Verify the app installation has access to this repository and has permission to read both **Checks** and **Commit statuses**, then retry:\n")
 		}
@@ -1044,7 +1058,7 @@ func RenderApplyBlockedByCheckStatusError(environment string, err error, details
 		return sb.String()
 	}
 
-	sb.WriteString("Unable to verify PR check statuses; see server logs for details.\n\n")
+	sb.WriteString("Unable to verify PR check statuses. See server logs for details.\n\n")
 	sb.WriteString("Retry:\n")
 	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
 

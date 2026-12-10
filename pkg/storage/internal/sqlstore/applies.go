@@ -901,6 +901,9 @@ func applyTargetForUpdate(ctx context.Context, db queryRower, apply *storage.App
 
 // Create stores a new apply and returns its ID.
 func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, error) {
+	if err := refusePendingDropRecording(apply, "create apply"); err != nil {
+		return 0, err
+	}
 	if len(apply.TakesOverApplyIDs) > 0 {
 		return 0, fmt.Errorf("create apply %s: taking over stopped applies is recorded only by the create paths that write rows in one transaction", apply.ApplyIdentifier)
 	}
@@ -1004,6 +1007,9 @@ type applyCreateWriter func(ctx context.Context, tx *rebindTx, apply *storage.Ap
 // reader observes a partially-populated apply.
 func (s *applyStore) CreateWithTasksAndOperations(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, operations []*storage.ApplyOperation) (int64, error) {
 	const opName = "create apply with tasks"
+	if err := refusePendingDropRecording(apply, opName); err != nil {
+		return 0, err
+	}
 	deployments := []string{apply.Deployment}
 	for _, op := range operations {
 		deployments = append(deployments, op.Deployment)
@@ -1011,6 +1017,16 @@ func (s *applyStore) CreateWithTasksAndOperations(ctx context.Context, apply *st
 	return s.createWithRows(ctx, apply, opName, deployments, func(ctx context.Context, tx *rebindTx, apply *storage.Apply, applyID int64) error {
 		return insertApplyTasksAndOperations(ctx, tx, s.identity, s.classifier, apply, applyID, tasks, operations)
 	})
+}
+
+// refusePendingDropRecording fails a create path that writes no pending drops
+// when the caller asked for them, so an admission built on the wrong path
+// errors instead of admitting an apply whose drops nothing tracks.
+func refusePendingDropRecording(apply *storage.Apply, opName string) error {
+	if apply.RecordsPendingDrops {
+		return fmt.Errorf("%s %s: pending drops are recorded only by CreateWithGroupedOperations", opName, apply.ApplyIdentifier)
+	}
+	return nil
 }
 
 // CreateWithGroupedOperations stores an apply with per-operation task groups in one transaction.
@@ -1023,7 +1039,13 @@ func (s *applyStore) CreateWithGroupedOperations(ctx context.Context, apply *sto
 		}
 	}
 	return s.createWithRows(ctx, apply, opName, deployments, func(ctx context.Context, tx *rebindTx, apply *storage.Apply, applyID int64) error {
-		return insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups)
+		if err := insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups); err != nil {
+			return err
+		}
+		if !apply.RecordsPendingDrops {
+			return nil
+		}
+		return insertPendingDrops(ctx, tx, s.identity, apply, applyID, groups)
 	})
 }
 
@@ -3291,6 +3313,55 @@ func (s *applyStore) WithTargetHeld(ctx context.Context, database, dbType, envir
 	return fn(ctx)
 }
 
+// UnsettledWorkOnTarget returns an apply of the target whose work can still
+// change it: one that has not settled, or a settled one with an operation that
+// has not settled.
+func (s *applyStore) UnsettledWorkOnTarget(ctx context.Context, database, dbType, environment string) (*storage.UnsettledWork, error) {
+	database = storage.CanonicalKey(database)
+	dbType = storage.CanonicalKey(dbType)
+	environment = storage.CanonicalKey(environment)
+	if !hasApplyTarget(database, dbType, environment) {
+		return nil, fmt.Errorf("apply target %s/%s/%s is incomplete: database, type, and environment are all required to read its unsettled work", database, dbType, environment)
+	}
+	settled := settledApplyStates()
+
+	var work storage.UnsettledWork
+	err := s.db.QueryRowContext(ctx, `
+		SELECT apply_identifier, state FROM applies
+		WHERE database_name = ? AND database_type = ? AND environment = ?
+		AND state NOT IN (`+placeholders(len(settled))+`)
+		ORDER BY created_at, id
+		LIMIT 1`,
+		append([]any{database, dbType, environment}, stringArgs(settled)...)...).Scan(&work.ApplyIdentifier, &work.ApplyState)
+	switch {
+	case err == nil:
+		return &work, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, fmt.Errorf("read unsettled applies of %s/%s/%s: %w", database, dbType, environment, err)
+	}
+
+	args := []any{database, dbType, environment}
+	args = append(args, stringArgs(settled)...)
+	args = append(args, stringArgs(settled)...)
+	err = s.db.QueryRowContext(ctx, `
+		SELECT a.apply_identifier, a.state, o.deployment, o.state
+		FROM applies a
+		JOIN apply_operations o ON o.apply_id = a.id
+		WHERE a.database_name = ? AND a.database_type = ? AND a.environment = ?
+		AND a.state IN (`+placeholders(len(settled))+`)
+		AND o.state NOT IN (`+placeholders(len(settled))+`)
+		ORDER BY a.created_at, a.id, o.id
+		LIMIT 1`, args...).Scan(&work.ApplyIdentifier, &work.ApplyState, &work.OperationDeployment, &work.OperationState)
+	switch {
+	case err == nil:
+		return &work, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("read unsettled operations of settled applies of %s/%s/%s: %w", database, dbType, environment, err)
+	}
+}
+
 // checkTargetUnclaimed reports whether any active apply other than this one
 // owns the target, as ErrActiveApplyExists.
 func (s *applyStore) checkTargetUnclaimed(ctx context.Context, conn *rebindConn, apply *storage.Apply, database, dbType, environment, deployment string) error {
@@ -4086,31 +4157,36 @@ func (s *applyStore) GetByDatabase(ctx context.Context, database, dbType, enviro
 // filter. Applies created in the same instant are ordered by id, so the answer
 // does not depend on how the database breaks the tie.
 func (s *applyStore) GetLatestByDatabase(ctx context.Context, database, dbType, environment string) (*storage.Apply, error) {
-	database = storage.CanonicalKey(database)
-	dbType = storage.CanonicalKey(dbType)
-	environment = storage.CanonicalKey(environment)
+	query, args := latestByDatabaseQuery(database, dbType, environment)
+	apply, err := scanApply(s.db.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		return nil, fmt.Errorf("query latest apply for database %s: %w", storage.CanonicalKey(database), err)
+	}
+	return apply, nil
+}
 
+// latestByDatabaseQuery builds the GetLatestByDatabase query. When it names an
+// environment, idx_database_environment_created_id lets the engine read the
+// database's applies in that environment newest first and stop at the first
+// that matches, so the cost does not grow with the database's history. Without
+// an environment no index serves the order; the logs lookup always names one.
+func latestByDatabaseQuery(database, dbType, environment string) (string, []any) {
 	query := `
 		SELECT ` + applyColumns + `
 		FROM applies
 		WHERE database_name = ?`
-	args := []any{database}
+	args := []any{storage.CanonicalKey(database)}
 
-	if dbType != "" {
+	if dbType = storage.CanonicalKey(dbType); dbType != "" {
 		query += " AND database_type = ?"
 		args = append(args, dbType)
 	}
-	if environment != "" {
+	if environment = storage.CanonicalKey(environment); environment != "" {
 		query += " AND environment = ?"
 		args = append(args, environment)
 	}
 	query += " ORDER BY created_at DESC, id DESC LIMIT 1"
-
-	apply, err := scanApply(s.db.QueryRowContext(ctx, query, args...))
-	if err != nil {
-		return nil, fmt.Errorf("query latest apply for database %s: %w", database, err)
-	}
-	return apply, nil
+	return query, args
 }
 
 // GetNextOnDeployment returns the first apply after apply on its target that
@@ -4255,6 +4331,77 @@ func (s *applyStore) FindTerminalWithInProgressCheck(ctx context.Context, limit 
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate terminal applies with in-progress stored check state: %w", err)
+	}
+	return applies, nil
+}
+
+// unpublishedOutcomeLookbackHours is storage.UnpublishedOutcomeLookback in the
+// whole hours the interval literal takes.
+const unpublishedOutcomeLookbackHours = uint64(storage.UnpublishedOutcomeLookback / time.Hour)
+
+// FindTerminalWithUnpublishedCheck returns the newest apply for each target
+// whose completed stored check state still carries an outcome publish token.
+// The row is matched to its apply by target rather than by apply_id, because
+// the action-required outcomes release the row's ownership. Recency and the
+// settle floor are judged on the check row's updated_at, which the write that
+// set the token stamped. Pages walk the apply id, which a failed publish does
+// not move, so the rows that keep failing cannot take every page.
+func (s *applyStore) FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, afterApplyID int64, limit int) ([]*storage.Apply, error) {
+	settled := "TRUE"
+	var settledArgs []any
+	if settledFor > 0 {
+		settled = "c.updated_at <= " + s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, ParameterIntervalAmount(), IntervalSecond)
+		settledArgs = []any{int64(settledFor / time.Second)}
+	}
+	args := []any{checkStatusCompleted}
+	args = append(args, settledArgs...)
+	args = append(args, state.Apply.Completed, state.Apply.Failed, state.Apply.Reverted, state.Apply.Cancelled, afterApplyID, limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+applyColumnsForApplyAlias+`
+		FROM checks c
+		JOIN applies a
+		  ON a.repository = c.repository
+		 AND a.pull_request = c.pull_request
+		 AND a.environment = c.environment
+		 AND a.database_type = c.database_type
+		 AND a.database_name = c.database_name
+		WHERE c.outcome_publish_token IS NOT NULL
+		  AND c.status = ?
+		  AND c.updated_at > `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(unpublishedOutcomeLookbackHours), IntervalHour)+`
+		  AND `+settled+`
+		  AND a.repository != ''
+		  AND a.pull_request > 0
+		  AND a.installation_id > 0
+		  AND a.state IN (?, ?, ?, ?)
+		  AND a.id > ?
+		  AND NOT EXISTS (
+		    SELECT 1
+		    FROM applies newer
+		    WHERE newer.repository = c.repository
+		      AND newer.pull_request = c.pull_request
+		      AND newer.environment = c.environment
+		      AND newer.database_type = c.database_type
+		      AND newer.database_name = c.database_name
+		      AND newer.id > a.id
+		  )
+		ORDER BY a.id
+		LIMIT ?
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("find terminal applies after apply row %d whose stored check outcome is unpublished: %w", afterApplyID, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var applies []*storage.Apply
+	for rows.Next() {
+		apply, err := scanApplyInto(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan terminal apply whose stored check outcome is unpublished: %w", err)
+		}
+		applies = append(applies, apply)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate terminal applies whose stored check outcome is unpublished: %w", err)
 	}
 	return applies, nil
 }

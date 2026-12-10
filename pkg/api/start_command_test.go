@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,7 +53,7 @@ func (f *startCommandFixture) send(t *testing.T, commandID string) (*apitypes.St
 // and returns the status it answered with.
 func (f *startCommandFixture) sendOverHTTP(t *testing.T) (*apitypes.StartResponse, int) {
 	t.Helper()
-	resp, httpStatus, err := f.svc.executeStartForApply(t.Context(), &mockTernClient{}, f.apply, "cli:bob", "", "")
+	resp, httpStatus, err := f.svc.executeStartForApply(t.Context(), &mockTernClient{}, f.apply, "cli:bob", "", "", time.Time{})
 	require.NoError(t, err)
 	return resp, httpStatus
 }
@@ -127,7 +128,7 @@ func TestExecuteStart_RecordsEachCommandOnce(t *testing.T) {
 		completed := f.stored(t)
 		f.apply.State = state.Apply.Completed
 
-		resp, httpStatus, err := f.svc.executeStartForApply(t.Context(), &mockTernClient{}, f.apply, "github:alice@octocat/hello-world#7", command, "")
+		resp, httpStatus, err := f.svc.executeStartForApply(t.Context(), &mockTernClient{}, f.apply, "github:alice@octocat/hello-world#7", command, "", time.Time{})
 		require.NoError(t, err, "a re-send of a settled command is answered, not rejected for the schema change's current state")
 		assert.Equal(t, http.StatusAccepted, httpStatus)
 		assert.True(t, resp.Accepted)
@@ -267,18 +268,56 @@ func TestExecuteStart_CommandJoiningAPendingStartIsAnsweredOnceItSettles(t *test
 	})
 }
 
-// settlingStartControlStore settles the apply's pending start just before a
+// A start comment is redelivered after its start settled and a later start
+// from the CLI re-armed the request. The CLI start names no command, so the
+// request keeps the command it already carries. Once that start settles too,
+// the redelivered comment is answered as handled and never starts the schema
+// change again, and while the CLI start is still pending it is answered as
+// already requested.
+func TestExecuteStart_RedeliveredCommentAfterACLIReArmIsAnsweredAsHandled(t *testing.T) {
+	f := newStartCommandFixture(t)
+	comment100 := storage.NewControlCommandID(f.apply.ID, 100)
+
+	_, err := f.send(t, comment100)
+	require.NoError(t, err)
+	require.NoError(t, f.control.CompletePending(t.Context(), f.apply.ID, storage.ControlOperationStart))
+
+	resp, httpStatus := f.sendOverHTTP(t)
+	assert.Equal(t, http.StatusOK, httpStatus)
+	assert.Equal(t, startResponseStatusQueued, resp.Status, "the CLI start is a new start and re-arms the request")
+	reArmed := f.stored(t)
+	assert.Equal(t, storage.ControlRequestPending, reArmed.Status)
+	assert.Equal(t, comment100, f.storedCommand(t), "the re-arm carries the command the request already holds")
+
+	pendingResend, err := f.send(t, comment100)
+	require.NoError(t, err)
+	assert.Equal(t, apitypes.ControlStatusAlreadyRequested, pendingResend.Status, "the CLI start is still pending")
+	assert.Equal(t, reArmed.Revision, f.stored(t).Revision)
+
+	require.NoError(t, f.control.CompletePending(t.Context(), f.apply.ID, storage.ControlOperationStart))
+	settled := f.stored(t)
+
+	redelivered, err := f.send(t, comment100)
+	require.NoError(t, err)
+	assert.True(t, redelivered.Accepted)
+	assert.Equal(t, apitypes.ControlStatusAlreadyHandled, redelivered.Status)
+	stored := f.stored(t)
+	assert.Equal(t, storage.ControlRequestCompleted, stored.Status, "the redelivery does not re-arm the start")
+	assert.Equal(t, settled.Revision, stored.Revision)
+}
+
+// settlingControlStore completes the apply's pending request just before a
 // metadata write locks it, the way a driver on another pod does between the
-// intake's read of the pending start and its join.
-type settlingStartControlStore struct {
+// intake's read of the pending request and its join.
+type settlingControlStore struct {
 	*memoryControlRequestStore
 }
 
-func (s *settlingStartControlStore) UpdateMetadata(ctx context.Context, applyID int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+func (s *settlingControlStore) RecordCommandOnObserved(ctx context.Context, applyID int64, op storage.ControlOperation, observed int64, commandID string) (storage.CommandRecord, error) {
 	if err := s.CompletePending(ctx, applyID, op); err != nil {
-		return false, err
+		return storage.CommandRecord{}, err
 	}
-	return s.memoryControlRequestStore.UpdateMetadata(ctx, applyID, op, update)
+	return s.memoryControlRequestStore.RecordCommandOnObserved(ctx, applyID, op, observed, commandID)
 }
 
 // staleStartReadControlStore answers the first read of the apply's start
@@ -331,7 +370,7 @@ func TestExecuteStart_JoinNeverReArmsAStartThatSettled(t *testing.T) {
 	_, err := f.send(t, first)
 	require.NoError(t, err)
 	settledRevision := f.stored(t).Revision
-	f.svc.storage.(*mockStorageWithApplyStores).controls = &settlingStartControlStore{memoryControlRequestStore: f.control}
+	f.svc.storage.(*mockStorageWithApplyStores).controls = &settlingControlStore{memoryControlRequestStore: f.control}
 
 	resp, err := f.send(t, second)
 	require.NoError(t, err)

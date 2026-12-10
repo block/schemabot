@@ -196,7 +196,7 @@ func (h *Handler) scheduleAggregateRefoldIfConfigured(ctx context.Context, repo 
 // A pass that breaks before it can fold re-arms (when configured, bounded) so
 // the retry chain survives transient client and PR-fetch failures.
 func (h *Handler) refoldAggregateForPR(repo string, pr int, installationID int64, trigger string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := aggregateFoldContext()
 	defer cancel()
 
 	client, err := h.clientForRepo(repo, installationID)

@@ -91,7 +91,7 @@ func (d SchemaErrorData) AvailableConfigLines() []string {
 	}
 	lines := make([]string, 0, len(d.AvailableConfigs))
 	for _, cfg := range d.AvailableConfigs {
-		lines = append(lines, inlineCode(cfg.Database)+" ("+inlineCode(cfg.SchemaPath)+")")
+		lines = append(lines, ui.CodeSpan(cfg.Database)+" ("+ui.CodeSpan(cfg.SchemaPath)+")")
 	}
 	return lines
 }
@@ -108,7 +108,7 @@ func (d SchemaErrorData) MultipleUnregisteredConfigs() bool {
 func (d SchemaErrorData) UnregisteredConfigLines() []string {
 	lines := make([]string, 0, len(d.UnregisteredConfigs))
 	for _, cfg := range d.UnregisteredConfigs {
-		lines = append(lines, inlineCode(cfg.SchemaPath)+" declares database "+inlineCode(cfg.Database))
+		lines = append(lines, ui.CodeSpan(cfg.SchemaPath)+" declares database "+ui.CodeSpan(cfg.Database))
 	}
 	return lines
 }
@@ -118,7 +118,7 @@ func (d SchemaErrorData) UnregisteredConfigLines() []string {
 // deployment serves more than one environment.
 func (d SchemaErrorData) DeploymentHeader() string {
 	if d.Deployment != "" {
-		return "**Deployment**: " + inlineCode(d.Deployment)
+		return "**Deployment**: " + ui.CodeSpan(d.Deployment)
 	}
 	return d.EnvironmentHeader()
 }
@@ -130,7 +130,7 @@ func (d SchemaErrorData) DeploymentSubject() string {
 	case d.Deployment != "":
 		return "The " + flattenIdentifier(d.Deployment) + " SchemaBot deployment"
 	case len(d.DeploymentEnvironments) > 0:
-		return "The SchemaBot deployment serving " + joinWithAnd(inlineCodeList(d.DeploymentEnvironments))
+		return "The SchemaBot deployment serving " + ui.JoinWithAnd(inlineCodeList(d.DeploymentEnvironments))
 	default:
 		return "This SchemaBot deployment"
 	}
@@ -142,7 +142,7 @@ func (d SchemaErrorData) DeploymentSubjectLower() string {
 	case d.Deployment != "":
 		return "the " + flattenIdentifier(d.Deployment) + " SchemaBot deployment"
 	case len(d.DeploymentEnvironments) > 0:
-		return "the SchemaBot deployment serving " + joinWithAnd(inlineCodeList(d.DeploymentEnvironments))
+		return "the SchemaBot deployment serving " + ui.JoinWithAnd(inlineCodeList(d.DeploymentEnvironments))
 	default:
 		return "this SchemaBot deployment"
 	}
@@ -165,13 +165,13 @@ func (d SchemaErrorData) DatabaseTypeOptions() string {
 // DatabaseNameCode renders the database the command or the PR's config named
 // as a code span the name cannot break out of.
 func (d SchemaErrorData) DatabaseNameCode() string {
-	return inlineCode(d.DatabaseName)
+	return ui.CodeSpan(d.DatabaseName)
 }
 
 // DatabaseDeclarationCode renders the schemabot.yaml line that would declare
 // the database the command named, as a code span the name cannot break out of.
 func (d SchemaErrorData) DatabaseDeclarationCode() string {
-	return inlineCode("database: " + d.DatabaseName)
+	return ui.CodeSpan("database: " + d.DatabaseName)
 }
 
 // SetupConfigBlock renders a starter schemabot.yaml for the database the
@@ -186,7 +186,7 @@ func (d SchemaErrorData) SetupConfigBlock() string {
 // SchemaPathCode renders the schema directory the PR's config declared as a
 // code span the path cannot break out of.
 func (d SchemaErrorData) SchemaPathCode() string {
-	return inlineCode(d.SchemaPath)
+	return ui.CodeSpan(d.SchemaPath)
 }
 
 // AllowedDirsKey renders the server config key that would authorize the
@@ -197,7 +197,7 @@ func (d SchemaErrorData) AllowedDirsKey() string {
 }
 
 func allowedDirsKey(database string) string {
-	return inlineCode("databases." + database + ".allowed_dirs")
+	return ui.CodeSpan("databases." + database + ".allowed_dirs")
 }
 
 // EnvironmentHeader renders the environment header segment: the single
@@ -207,13 +207,13 @@ func allowedDirsKey(database string) string {
 // segment — never an empty code span or a vague placeholder.
 func (d SchemaErrorData) EnvironmentHeader() string {
 	if d.Environment != "" {
-		return "**Environment**: " + inlineCode(d.Environment)
+		return "**Environment**: " + ui.CodeSpan(d.Environment)
 	}
 	switch len(d.Environments) {
 	case 0:
 		return ""
 	case 1:
-		return "**Environment**: " + inlineCode(d.Environments[0])
+		return "**Environment**: " + ui.CodeSpan(d.Environments[0])
 	default:
 		return "**Environments**: " + strings.Join(inlineCodeList(d.Environments), ", ")
 	}
@@ -275,7 +275,7 @@ const databaseNotConfiguredTemplate = "## " + glyph.Attention + ` Database Not C
 
 This SchemaBot instance has no {{.DatabaseNameCode}} entry under ` + "`databases`" + ` in its server configuration, so it cannot plan or apply schema changes for it. A ` + "`schemabot.yaml`" + ` declaring {{.DatabaseDeclarationCode}} is not enough on its own: the database also has to be configured on the SchemaBot server.
 
-Check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves, or ask a SchemaBot operator to configure the database.`
+Check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves, or ask whoever runs SchemaBot to configure the database.`
 
 const databaseNotRegisteredTemplate = "## " + glyph.Attention + ` {{if .MultipleUnregisteredConfigs}}Databases Not Registered{{else}}Database Not Registered{{end}}
 
@@ -289,9 +289,9 @@ const databaseNotRegisteredTemplate = "## " + glyph.Attention + ` {{if .Multiple
 
 {{range .UnregisteredConfigLines}}- {{.}}
 {{end}}
-For each database that is new to SchemaBot, ask a SchemaBot operator to register it with its schema directory. For each one already registered, move its ` + "`schemabot.yaml`" + ` and schema files under the schema directory registered for it.{{else}}{{.DeploymentSubject}} has no {{.DatabaseNameCode}} entry under ` + "`databases`" + `, and this schema directory is not under any path it expects another deployment to report on.
+For each database that is new to SchemaBot, ask whoever runs SchemaBot to register it with its schema directory. For each one already registered, move its ` + "`schemabot.yaml`" + ` and schema files under the schema directory registered for it.{{else}}{{.DeploymentSubject}} has no {{.DatabaseNameCode}} entry under ` + "`databases`" + `, and this schema directory is not under any path it expects another deployment to report on.
 
-If {{.DatabaseNameCode}} is new to SchemaBot, ask a SchemaBot operator to register it with this schema directory. If it is already registered, move the ` + "`schemabot.yaml`" + ` and its schema files under the schema directory registered for it.{{end}}`
+If {{.DatabaseNameCode}} is new to SchemaBot, ask whoever runs SchemaBot to register it with this schema directory. If it is already registered, move the ` + "`schemabot.yaml`" + ` and its schema files under the schema directory registered for it.{{end}}`
 
 const databaseRepoNotAllowedTemplate = "## " + glyph.Attention + ` Database Not Available to This Repository
 
@@ -301,7 +301,7 @@ const databaseRepoNotAllowedTemplate = "## " + glyph.Attention + ` Database Not 
 
 The SchemaBot server configures {{.DatabaseNameCode}} to accept schema changes from other repositories only: this repository is not in the database's ` + "`allowed_repos`" + `, so no ` + "`schemabot.yaml`" + ` in it can manage the database and none was searched.
 
-Ask a SchemaBot operator to add this repository to the database's ` + "`allowed_repos`" + ` if it should manage the database, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, names the right database.`
+Ask whoever runs SchemaBot to add this repository to the database's ` + "`allowed_repos`" + ` if it should manage the database, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, names the right database.`
 
 const repositoryTreeTruncatedTemplate = "## " + glyph.Attention + ` Repository Too Large to Search
 
@@ -313,7 +313,7 @@ const repositoryTreeTruncatedTemplate = "## " + glyph.Attention + ` Repository T
 
 GitHub returned a truncated repository tree, so SchemaBot could not search this repository for ` + "`schemabot.yaml`" + ` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server{{if .DatabaseName}}, and it has none it can search exhaustively for {{.DatabaseNameCode}}: the database is not configured on this instance, or its ` + "`allowed_dirs`" + ` leave the location of its config open{{else}} for this repository's databases, and those do not bound where every config may live{{end}}.
 
-{{if .DatabaseName}}Ask a SchemaBot operator to configure the database with an ` + "`allowed_dirs`" + ` entry naming its schema directory, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves.{{else}}Ask a SchemaBot operator to give each of this repository's databases an ` + "`allowed_dirs`" + ` entry naming its schema directory.{{end}}`
+{{if .DatabaseName}}Ask whoever runs SchemaBot to configure the database with an ` + "`allowed_dirs`" + ` entry naming its schema directory, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves.{{else}}Ask whoever runs SchemaBot to give each of this repository's databases an ` + "`allowed_dirs`" + ` entry naming its schema directory.{{end}}`
 
 const invalidConfigTemplate = "## " + glyph.Attention + ` No Valid SchemaBot Configuration Found
 
@@ -386,7 +386,7 @@ SchemaBot found a ` + "`schemabot.yaml`" + ` configuration, but {{.DeploymentSub
 
 **Schema directory**: {{.SchemaPathCode}}
 
-Ask a SchemaBot operator to add this directory to {{.AllowedDirsKey}} in the server config, or move the schema config and files under an allowed directory.`
+Ask whoever runs SchemaBot to add this directory to {{.AllowedDirsKey}} in the server config, or move the schema config and files under an allowed directory.`
 
 const unmanagedSchemaConfigsNoticeTemplate = "## " + glyph.Attention + ` Schema Changes Not Managed by SchemaBot
 {{with .Environments}}
@@ -398,7 +398,7 @@ This PR changes schema under the following path(s), which SchemaBot is not confi
 {{end}}
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
-If SchemaBot should manage them, ask a SchemaBot operator to add the directory to the database's ` + "`allowed_dirs`" + ` in the server config; otherwise remove these schema changes from this PR.`
+If SchemaBot should manage them, ask whoever runs SchemaBot to add the directory to the database's ` + "`allowed_dirs`" + ` in the server config. Otherwise, remove these schema changes from this PR.`
 
 const multipleConfigsTemplate = "## " + glyph.Attention + ` Multiple Databases Detected
 
@@ -427,8 +427,8 @@ const commandFailedHeaderTemplate = "## " + glyph.Failed + ` {{.CommandName}} Fa
 
 {{end}}{{.Attribution}}`
 
-// nothingToControlTemplate answers a stop or cancel that found nothing to act
-// on. The command did not fail, so the heading names the outcome.
+// nothingToControlTemplate answers a control command that found nothing to
+// act on. The command did not fail, so the heading names the outcome.
 const nothingToControlTemplate = "## " + glyph.Info + ` Nothing to {{.CommandName}}
 
 {{with .EnvironmentHeader}}{{.}}
@@ -526,8 +526,8 @@ func RenderNoConfig(data SchemaErrorData) string {
 func RenderConfigNotAuthorizedLine(database, schemaPath string) string {
 	return strings.Join([]string{
 		"SchemaBot found a `schemabot.yaml` configuration, but this SchemaBot deployment is not configured to manage its schema directory.",
-		"Schema directory: " + inlineCode(schemaPath) + ".",
-		"Ask a SchemaBot operator to add this directory to " + allowedDirsKey(database) + " in the server config, or move the schema config and files under an allowed directory.",
+		"Schema directory: " + ui.CodeSpan(schemaPath) + ".",
+		"Ask whoever runs SchemaBot to add this directory to " + allowedDirsKey(database) + " in the server config, or move the schema config and files under an allowed directory.",
 	}, " ")
 }
 
@@ -556,8 +556,8 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 	normalized := make([]UnmanagedSchemaConfigNoticeData, len(configs))
 	for i, cfg := range configs {
 		normalized[i] = UnmanagedSchemaConfigNoticeData{
-			Database:   inlineCode(cfg.Database),
-			SchemaPath: inlineCode(cfg.SchemaPath),
+			Database:   ui.CodeSpan(cfg.Database),
+			SchemaPath: ui.CodeSpan(cfg.SchemaPath),
 		}
 	}
 	var sb strings.Builder
@@ -583,13 +583,13 @@ func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSc
 	scope := "in any environment"
 	title = "No schema changes managed by SchemaBot"
 	if environment != "" {
-		scope = "in " + inlineCode(environment)
+		scope = "in " + ui.CodeSpan(environment)
 		title = "No schema changes managed in " + flattenIdentifier(environment)
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "This PR changes schema only under paths SchemaBot does not manage %s, so there is nothing to plan or apply %s:\n\n", scope, scope)
 	for _, cfg := range configs {
-		fmt.Fprintf(&sb, "- %s declares database %s\n", inlineCode(cfg.SchemaPath), inlineCode(cfg.Database))
+		fmt.Fprintf(&sb, "- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
 	}
 	return title, sb.String()
 }
@@ -609,9 +609,9 @@ func RenderUnmanagedSchemaPlanNote(environments []string, configs []UnmanagedSch
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s This PR also changes schema under paths SchemaBot does not manage in %s, so this plan does not cover them:\n\n",
-		glyph.Info, joinWithAnd(inlineCodeList(environments)))
+		glyph.Info, ui.JoinWithAnd(inlineCodeList(environments)))
 	for _, cfg := range configs {
-		fmt.Fprintf(&sb, "- %s declares database %s\n", inlineCode(cfg.SchemaPath), inlineCode(cfg.Database))
+		fmt.Fprintf(&sb, "- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
 	}
 	return sb.String()
 }
@@ -645,8 +645,9 @@ func RenderGenericError(data SchemaErrorData) string {
 	return offerSupportChannel(renderTemplate(tmplGenericError, data))
 }
 
-// RenderNothingToControl answers a stop or cancel of a schema change that has
-// nothing left for the command to act on, such as one that already finished.
+// RenderNothingToControl answers a control command that has nothing left to
+// act on, such as a stop of a schema change that already finished, or a start
+// that a stop sent after it keeps from running.
 // ErrorDetail is the line that says why. It is sanitized like any error
 // detail, but shown as a sentence rather than quoted as an error.
 func RenderNothingToControl(data SchemaErrorData) string {
@@ -701,7 +702,7 @@ func RenderInvalidEnv(action string, available []string) string {
 func inlineCodeList(values []string) []string {
 	quoted := make([]string, len(values))
 	for i, v := range values {
-		quoted[i] = inlineCode(v)
+		quoted[i] = ui.CodeSpan(v)
 	}
 	return quoted
 }
@@ -747,7 +748,7 @@ func renderTemplate(tmpl *template.Template, data SchemaErrorData) string {
 // that target's plan instead of in the primary plan.
 func MemberPlanBlockedDetail(target, table string) string {
 	return fmt.Sprintf("Target %s has a change on table %s that its engine refuses to execute, so nothing was applied. Fix what that target's plan names as the reason, then run the command again.",
-		inlineCode(target), inlineCode(table))
+		ui.CodeSpan(target), ui.CodeSpan(table))
 }
 
 // MemberPlanUnsafeWithoutOptInDetail is the error line for an apply whose
@@ -756,12 +757,12 @@ func MemberPlanBlockedDetail(target, table string) string {
 // built from names SchemaBot controls; table is empty for a VSchema change in
 // namespace.
 func MemberPlanUnsafeWithoutOptInDetail(target, table, namespace string) string {
-	subject := "table " + inlineCode(table)
+	subject := "table " + ui.CodeSpan(table)
 	if table == "" {
-		subject = "the VSchema of namespace " + inlineCode(namespace)
+		subject = "the VSchema of namespace " + ui.CodeSpan(namespace)
 	}
 	return fmt.Sprintf("Target %s has an unsafe change on %s, so nothing was applied. Run the command again with `--allow-unsafe` to apply it.",
-		inlineCode(target), subject)
+		ui.CodeSpan(target), subject)
 }
 
 // MemberPlanUndisclosedUnsafeDetail is the error line for an apply whose
@@ -774,12 +775,12 @@ func MemberPlanUnsafeWithoutOptInDetail(target, table, namespace string) string 
 // MemberPlanBlockedDetail, it is built from names SchemaBot controls; table is
 // empty for a VSchema change in namespace.
 func MemberPlanUndisclosedUnsafeDetail(target, table, namespace string) string {
-	subject := "table " + inlineCode(table)
+	subject := "table " + ui.CodeSpan(table)
 	if table == "" {
-		subject = "the VSchema of namespace " + inlineCode(namespace)
+		subject = "the VSchema of namespace " + ui.CodeSpan(namespace)
 	}
 	return fmt.Sprintf("Target %s has an unsafe change on %s that the plan comment never showed, so nothing was applied. Run apply again for this environment: its comment shows each target's own plan, and `--allow-unsafe` can then consent to this change.",
-		inlineCode(target), subject)
+		ui.CodeSpan(target), subject)
 }
 
 // The plan refusal details below answer a dispatch whose stored plan cannot be
@@ -790,14 +791,14 @@ func MemberPlanUndisclosedUnsafeDetail(target, table, namespace string) string {
 // PlanNotFoundDetail is the error line for a dispatch whose stored plan no
 // longer exists.
 func PlanNotFoundDetail(planID, replan string) string {
-	return fmt.Sprintf("Plan %s no longer exists, so nothing was applied. %s", inlineCode(planID), replan)
+	return fmt.Sprintf("Plan %s no longer exists, so nothing was applied. %s", ui.CodeSpan(planID), replan)
 }
 
 // PlanEnvironmentMismatchDetail is the error line for a dispatch whose stored
 // plan was created for a different environment than the command targets.
 func PlanEnvironmentMismatchDetail(planID, planEnvironment, requestedEnvironment, replan string) string {
 	return fmt.Sprintf("Plan %s was created for %s, not %s, so nothing was applied. %s",
-		inlineCode(planID), inlineCode(planEnvironment), inlineCode(requestedEnvironment), replan)
+		ui.CodeSpan(planID), ui.CodeSpan(planEnvironment), ui.CodeSpan(requestedEnvironment), replan)
 }
 
 // PlanRoutingMetadataDetail is the error line for a dispatch whose stored plan
@@ -805,5 +806,5 @@ func PlanEnvironmentMismatchDetail(planID, planEnvironment, requestedEnvironment
 // to run it.
 func PlanRoutingMetadataDetail(planID, field, replan string) string {
 	return fmt.Sprintf("Plan %s was stored without its %s, so SchemaBot cannot route it and nothing was applied. %s",
-		inlineCode(planID), inlineCode(field), replan)
+		ui.CodeSpan(planID), ui.CodeSpan(field), replan)
 }

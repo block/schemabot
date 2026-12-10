@@ -28,14 +28,9 @@ func (cmd *StopCmd) Run(g *Globals) error {
 	}
 
 	// Check current state first
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
 	if err != nil {
-		return fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
+		return err
 	}
 	populateControlDisplayFields(&cmd.Database, result)
 
@@ -139,7 +134,7 @@ func stopUnsupportedRefusal(err error, applyID, environment string) (string, boo
 		return "This schema change can't be paused, and it finishes on its own. To follow it: " + progress, true
 	case apitypes.ErrCodeStopUnsupported:
 		return "This schema change can't be paused. If it is a single index build, end it with " + command("cancel") +
-			"; anything else finishes on its own. To follow it: " + progress, true
+			". Anything else finishes on its own. To follow it: " + progress, true
 	default:
 		return "", false
 	}

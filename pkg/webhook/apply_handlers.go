@@ -14,6 +14,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -277,7 +278,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 					"pending_plan_id", existingLock.PendingPlanID, "error", rbErr)
 				if !result.SuppressRetryComments {
 					h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-						"SchemaBot could not check this PR's pending rollback. The apply was rejected; retry the command, and see server logs if it persists.")
+						"SchemaBot could not check this PR's pending rollback. The apply was rejected. Retry the command, and see server logs if it persists.")
 				}
 				return true, fmt.Errorf("apply command check pending rollback %s#%d: %w", repo, pr, rbErr)
 			}
@@ -307,7 +308,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 				"observed_pending_plan_id", existingLock.PendingPlanID, "error", relErr)
 			if !result.SuppressRetryComments {
 				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-					"SchemaBot could not release this PR's stale lock. The apply was rejected; retry the command, and see server logs if it persists.")
+					"SchemaBot could not release this PR's stale lock. The apply was rejected. Retry the command, and see server logs if it persists.")
 			}
 			return true, fmt.Errorf("apply command release stale lock %s#%d: %w", repo, pr, relErr)
 		}
@@ -336,7 +337,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", prErr)
 		if !result.SuppressRetryComments {
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-				"SchemaBot could not verify the current PR state. The apply was rejected; retry the command.")
+				"SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
 		}
 		return true, fmt.Errorf("apply command fetch PR for stale-schema check %s#%d: %w", repo, pr, prErr)
 	}
@@ -361,6 +362,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		HeadSHA:           &schemaResult.HeadSHA,
 		SchemaPath:        schemaResult.SchemaPath,
 		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
+		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
 		IgnoreTables:      schemaResult.IgnoreTables,
 		DropTables:        schemaResult.DropTables,
 		SourceTrusted:     true,
@@ -372,6 +374,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// A --target apply plans, and then applies, only the rollout member it
 		// names; the other targets are neither planned nor ordered against it.
 		Target: result.Target,
+		// A --shard apply plans every shard but applies only those it names;
+		// the plan records them, and apply creation reads them from there.
+		Shards: result.Shards,
 	}
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
@@ -386,7 +391,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Error("plan execution failed", "repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment, "error", err)
 		if isTransientRemotePlanError(err) {
 			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyRemoteUnavailableMessage(err))
+				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, remoteUnavailableNotStartedMessage(err, "apply"))
 			}
 			return true, fmt.Errorf("apply command plan %s#%d: %w", repo, pr, err)
 		}
@@ -477,19 +482,19 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	case !primaryTargetConverged:
 		h.logger.Debug("apply: only the primary target's own plan runs",
 			"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planResp.PlanID)
-	case planResp.NarrowedTo != "":
+	case planNarrowed(planResp):
 		// The named target already has the change. Its empty plan says nothing
 		// about the other targets, so it records no stored check state.
 		h.logger.Info("apply: the target the apply was narrowed to has no changes; posting its plan without updating stored check state",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
-		commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
+		commentData := h.commandPlanCommentData(schemaResult, planResp, nil, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
-		commentData.Target = result.Target
+		narrowPlanComment(&commentData, planResp, result.Target)
 		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		return false, nil
 	default:
-		commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+		commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
 		commentData.DeploymentDrift = rolloutPreview
 		if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
@@ -523,9 +528,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// toward --allow-unsafe for a guaranteed failure. No lock is held yet, so
 	// the rejection needs no release.
 	if planResp.HasBlockedChanges() {
-		commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+		commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
-		commentData.Target = narrowedTarget(planResp, result.Target)
+		narrowPlanComment(&commentData, planResp, result.Target)
 		h.logger.Info("apply rejected: plan contains engine-blocked changes",
 			"repo", repo, "pr", pr, "database", database, "environment", environment)
 		h.postComment(repo, pr, installationID, templates.RenderBlockedChangesApplyRejected(commentData))
@@ -655,9 +660,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// apply proceeds automatically and the unsafe opt-in already solicited
 	// consent for every attributed table, where the re-plan choice the
 	// disclosure coaches is no longer open.
-	commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)
 	commentData.IsLocked = true
 	commentData.LockOwner = lockOwner
@@ -739,6 +744,16 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// plan whose comment began posting but was never recorded as posted.
 	shown, shownErr := h.planThisPRShowedBefore(ctx, storedPlan)
 	switch {
+	case errors.Is(shownErr, errShownPlanCommentUntracked):
+		h.logger.Warn("automatic apply downgraded: this PR showed a plan of an earlier head that no tracked plan comment accounts for, so which plan the PR shows is unknown",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", planResp.PlanID, "head_sha", storedPlan.HeadSHA, "error", shownErr)
+		commentData.PendingManualConfirmation = true
+		commentData.PausedApplyCause = &templates.PausedApplyCauseData{
+			Heading: "SchemaBot could not confirm which plan this PR showed last",
+		}
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "PR plan comment untracked")
 	case shownErr != nil:
 		h.logger.Warn("automatic apply downgraded: could not read the plans this PR was shown",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
@@ -760,11 +775,20 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan publication unrecorded")
 	case shown != nil && prPlanChanged(shown, storedPlan):
+		// The apply's --allow-unsafe was given against the plan the PR showed,
+		// so it does not consent to an unsafe change that plan did not have:
+		// the comment names each one and its apply-confirm asks for the flag
+		// again. This is the one pause here that can make the comparison;
+		// every other one leaves the flag out (see withholdsUnsafeConsent).
+		notShown := unsafeChangesNotShown(shown, storedPlan)
 		h.logger.Info("automatic apply downgraded: the database changed since the plan this PR showed",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA)
+			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA,
+			"unsafe_changes_not_shown", len(notShown))
 		commentData.PendingManualConfirmation = true
 		commentData.PausedApplyCause = planChangedSincePRPlanCause(shown, storedPlan)
+		commentData.UnsafeConsentComparedWith = templates.UnsafeConsentGivenOnPRPlan
+		commentData.UnsafeChangesNotShown = notShown
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan drift")
 	case shown == nil:
@@ -1295,15 +1319,15 @@ func (h *Handler) rollbackAwaitsConfirmation(ctx context.Context, lock *storage.
 // first. The rollback's environment is named when its plan loaded.
 func pendingRollbackApplyRefusal(database string, rollbackPlan *storage.Plan) string {
 	if rollbackPlan == nil {
-		return fmt.Sprintf("The lock this PR holds on `%s` belongs to a rollback plan that is unavailable, and a new apply would discard it. "+
-			"Use `schemabot unlock` to cancel it, then retry the apply.", database)
+		return fmt.Sprintf("The lock this PR holds on %s belongs to a rollback plan that is unavailable, and a new apply would discard it. "+
+			"Use `schemabot unlock` to cancel it, then retry the apply.", ui.CodeSpan(database))
 	}
 	confirm := "schemabot rollback-confirm"
 	if rollbackPlan.Environment != "" {
 		confirm += " -e " + rollbackPlan.Environment
 	}
-	return fmt.Sprintf("The lock this PR holds on `%s` belongs to a rollback plan that has not been confirmed, and a new apply would discard it. "+
-		"Use `%s` to execute the rollback, or `schemabot unlock` to cancel it, then retry the apply.", database, confirm)
+	return fmt.Sprintf("The lock this PR holds on %s belongs to a rollback plan that has not been confirmed, and a new apply would discard it. "+
+		"Use %s to execute the rollback, or `schemabot unlock` to cancel it, then retry the apply.", ui.CodeSpan(database), ui.CodeSpan(confirm))
 }
 
 // applyLockIntentChangedRefusal tells the operator that another command pinned
@@ -1328,6 +1352,7 @@ func applyLockIntentChangedRefusal(commandName, database, environment, requested
 func applyCommandOptionsOf(result CommandResult) templates.ApplyCommandOptions {
 	return templates.ApplyCommandOptions{
 		Target:       result.Target,
+		Shards:       result.Shards,
 		Tenant:       result.Tenant,
 		AllowUnsafe:  result.AllowUnsafe,
 		DeferCutover: result.DeferCutover,
@@ -1581,7 +1606,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 				"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType, "error", err)
 			if !result.SuppressRetryComments {
 				h.postCommandError(repo, pr, installationID, action.Unlock, "", requestedBy,
-					"Failed to verify active applies for database `"+lock.DatabaseName+"`. No locks were released; retry the command.")
+					"Failed to verify active applies for database "+ui.CodeSpan(lock.DatabaseName)+". No locks were released. Retry the command.")
 			}
 			return true, fmt.Errorf("unlock command verify active applies %s#%d database %s: %w", repo, pr, lock.DatabaseName, err)
 		}
@@ -1942,7 +1967,7 @@ func (h *Handler) locksForUnlock(ctx context.Context, repo string, pr int, resul
 				continue
 			}
 			if lock.PullRequest != 0 && (lock.Repository != repo || lock.PullRequest != pr) {
-				return nil, unlockRefusal(fmt.Sprintf("lock for %s is held by %s#%d; run `schemabot unlock` on that PR to release it", result.Database, lock.Repository, lock.PullRequest), nil)
+				return nil, unlockRefusal(fmt.Sprintf("lock for %s is held by %s#%d. Run `schemabot unlock` on that PR to release it", result.Database, lock.Repository, lock.PullRequest), nil)
 			}
 			matches = append(matches, lock)
 		}
@@ -1997,16 +2022,16 @@ func (h *Handler) inferUnlockDatabase(ctx context.Context, repo string, pr int, 
 			if multiple, ok := errors.AsType[*ghclient.MultipleConfigsError](err); ok {
 				described := make([]string, 0, len(multiple.Candidates))
 				for _, candidate := range multiple.Candidates {
-					described = append(described, fmt.Sprintf("`%s` (%s)", candidate.Database, candidate.SchemaDir))
+					described = append(described, fmt.Sprintf("%s (%s)", ui.CodeSpan(candidate.Database), candidate.SchemaDir))
 				}
 				message += ": " + strings.Join(described, ", ")
 			}
-			return "", unlockRefusal(message+"; retry with `schemabot unlock -d <database> --force`", err)
+			return "", unlockRefusal(message+". Retry with `schemabot unlock -d <database> --force`", err)
 		}
 		return "", err
 	}
 	if config == nil || config.Database == "" {
-		return "", unlockRefusal("the SchemaBot config for this PR names no database; retry with `schemabot unlock -d <database> --force`", nil)
+		return "", unlockRefusal("the SchemaBot config for this PR names no database. Retry with `schemabot unlock -d <database> --force`", nil)
 	}
 	return config.Database, nil
 }
@@ -2024,6 +2049,8 @@ func activeApplyLeavesWork(active *storage.Apply) string {
 		return "reverting"
 	case storage.ParseApplyOptions(active.Options).NarrowedTo != "":
 		return "narrowed to one target"
+	case len(storage.ParseApplyOptions(active.Options).NarrowedToShards) > 0:
+		return "narrowed to some shards"
 	}
 	return ""
 }
@@ -2062,6 +2089,11 @@ func (h *Handler) activeApplyAppliesLatestCommit(ctx context.Context, environmen
 	if plan.NarrowedTo != "" {
 		h.logger.Debug("active apply's plan was narrowed to one target, leaving the others to a later apply; the comment offers the apply again",
 			append(active.LogAttrs(), "head_sha", headSHA, "narrowed_to", plan.NarrowedTo)...)
+		return false
+	}
+	if len(plan.NarrowedToShards) > 0 {
+		h.logger.Debug("active apply's plan was narrowed to some shards, leaving the others to a later apply; the comment offers the apply again",
+			append(active.LogAttrs(), "head_sha", headSHA, "narrowed_to_shards", plan.NarrowedToShards)...)
 		return false
 	}
 	return plan.HeadSHA != "" && plan.HeadSHA == headSHA

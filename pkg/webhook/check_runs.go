@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
@@ -48,6 +49,17 @@ const aggregateSentinel = checkstate.AggregateSentinel
 type checkBlockReason struct {
 	blockingReason string
 	message        string
+	// title is the failing aggregate Check Run's title when this block is
+	// posted, for a block whose message would contradict the default "Plan
+	// failed". Empty keeps the default. It changes only the words: the Check
+	// Run still fails.
+	title string
+}
+
+// checkTitle is the title a failing aggregate Check Run shows when b is
+// posted: b's own title, or "Plan failed" when it names none.
+func (b checkBlockReason) checkTitle() string {
+	return cmp.Or(b.title, planFailedCheckText)
 }
 
 // schemaRemovedAfterApplyBlock is used when the latest PR commit removes a
@@ -56,7 +68,7 @@ type checkBlockReason struct {
 // users in per-database check state.
 var schemaRemovedAfterApplyBlock = checkBlockReason{
 	blockingReason: checkstate.BlockSchemaRemovedAfterApplyStarted,
-	message:        "The current PR no longer contains a schema change whose apply has already started; reconciliation is required before this check can pass.",
+	message:        "The current PR no longer contains a schema change whose apply has already started. Reconciliation is required before this check can pass.",
 }
 
 // rollbackCompletedBlock is used after a rollback succeeds. The target
@@ -75,7 +87,7 @@ var rollbackCompletedBlock = checkBlockReason{
 // confirms whether the PR still requests the schema change.
 var applyCancelledBlock = checkBlockReason{
 	blockingReason: checkstate.BlockApplyCancelled,
-	message:        "The apply was cancelled before completion; re-plan and re-apply if the schema change is still wanted, or remove it and re-run `schemabot plan` to converge this check.",
+	message:        "The apply was cancelled before completion. Re-plan and re-apply if the schema change is still wanted, or remove it and re-run `schemabot plan` to converge this check.",
 }
 
 // applyCancelledAfterTaskCompletedBlock is used when a forward task for the
@@ -86,7 +98,7 @@ var applyCancelledBlock = checkBlockReason{
 // and the plan they then run releases the gate (MG-10).
 var applyCancelledAfterTaskCompletedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockApplyCancelledAfterTaskCompleted,
-	message:        "Part of this PR's schema change completed in this environment before the apply was cancelled; reconcile the PR and live schema before this check can pass.",
+	message:        "Part of this PR's schema change completed in this environment before the apply was cancelled. Reconcile the PR and live schema before this check can pass.",
 }
 
 // githubConfigDiscoveryUnavailableBlock is used when GitHub is unavailable
@@ -123,7 +135,7 @@ var configDiscoveryFailedBlock = checkBlockReason{
 // discovery-failed reason because it is the same block to every reader.
 var invalidConfigBlock = checkBlockReason{
 	blockingReason: checkstate.BlockConfigDiscoveryFailed,
-	message:        "SchemaBot failed this check closed because a schemabot.yaml at this commit is not a valid config. Fix the file and push a commit; re-running this check reads the same file.",
+	message:        "SchemaBot failed this check closed because a schemabot.yaml at this commit is not a valid config. Fix the file and push a commit. Re-running this check reads the same file.",
 }
 
 // githubQuotaReservedBlock is used when the installation's GitHub quota is
@@ -131,16 +143,18 @@ var invalidConfigBlock = checkBlockReason{
 // discover the PR's schema changes were not sent. Nothing is wrong with the
 // PR or its configuration, and the reads go out again once the quota resets,
 // so its message is built per refusal by githubQuotaReservedBlockFor to name
-// the reset time.
+// the reset time. Nothing failed, so its title says what the check waits for.
 var githubQuotaReservedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockGitHubQuotaReserved,
+	title:          "Waiting for the GitHub quota to reset",
 }
 
 // githubQuotaReservedBlockFor returns githubQuotaReservedBlock with a message
 // naming when the quota resets and what happens then. retriedAtReset is true
-// only when the durable delivery that posts the block re-runs the discovery
-// itself after the reset; otherwise the author has to re-run the check, since
-// every fold skips a stored aggregate block.
+// only when a durable delivery re-runs the auto-plan after the reset: the one
+// that posts the block, or a re-plan queued for the reset. Otherwise the
+// author has to re-run the check, since every fold skips a stored aggregate
+// block.
 func githubQuotaReservedBlockFor(resetAt time.Time, retriedAtReset bool) checkBlockReason {
 	block := githubQuotaReservedBlock
 	block.message = "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. "
@@ -194,8 +208,22 @@ var prFileCapExceededBlock = checkBlockReason{
 // way.
 const (
 	prFileCapExceededSentence = "This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete."
-	prFileCapSplitAdvice      = "Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
+	prFileCapSplitAdvice      = "Split this pull request so GitHub reports the full changed-file list. If it carries schema changes, move them into their own smaller pull request."
 )
+
+// prFileCapCommandMessage is the PR comment line for a command that failed
+// because the pull request is past GitHub's changed-file cap.
+const prFileCapCommandMessage = "SchemaBot could not complete this command. " + prFileCapExceededSentence +
+	" Running the command again returns the same list. " + prFileCapSplitAdvice
+
+// quotaReservedCommandMessage is the PR comment line for a command whose
+// GitHub reads the quota reserve held back. The refusal's own text carries the
+// installation's remaining quota and reserve, which belong in the server log;
+// the author needs only when the reads go out again.
+func quotaReservedCommandMessage(resetAt time.Time) string {
+	return "SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. " +
+		"Comment the command again after the quota resets at " + quotaResetTime(resetAt) + "."
+}
 
 var prSchemaCapBlock = checkBlockReason{
 	blockingReason: checkstate.BlockPRSchemaCapExceeded,
@@ -222,7 +250,7 @@ var managedDirMissingConfigBlock = checkBlockReason{
 // (e.g. an apply-time plan) that did not re-evaluate drift.
 var reviewTimeDeploymentDriftBlock = checkBlockReason{
 	blockingReason: checkstate.BlockReviewTimeDeploymentDrift,
-	message:        "One or more deployments differ from the reviewed plan, or could not be confirmed to match it; reconcile the deployment drift or replan once the deployments match before this check can pass.",
+	message:        "One or more deployments differ from the reviewed plan, or could not be confirmed to match it. Reconcile the deployment drift or replan once the deployments match before this check can pass.",
 }
 
 // schemaChangedReplanFailedBlock is used when the live schema of a check's
@@ -258,7 +286,7 @@ var schemaChangedReplanDeferredBlock = checkBlockReason{
 // re-run of the check or a new commit does (namespacePlacementUnstoredSummary).
 var namespacePlacementRefusedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockNamespacePlacementRefused,
-	message:        "SchemaBot could not plan this environment because its targets entries and the schema files disagree on where a namespace lives, or its plan proposed dropping tables in a namespace the target's entry does not select; make the fix the plan comment names, then re-run plan, or re-run this check if the refusal could not be recorded, before this check can pass.",
+	message:        "SchemaBot could not plan this environment because its targets entries and the schema files disagree on where a namespace lives, or its plan proposed dropping tables in a namespace the target's entry does not select. Make the fix the plan comment names, then re-run plan, or re-run this check if the refusal could not be recorded, before this check can pass.",
 }
 
 // narrowedApplyBlock is used for an apply narrowed to one rollout member with

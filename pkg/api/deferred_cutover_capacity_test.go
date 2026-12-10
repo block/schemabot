@@ -134,17 +134,17 @@ func TestDeferredCutoverCapacityErrorMessages(t *testing.T) {
 		{
 			name:    "wider than the fleet",
 			refused: DeferredCutoverCapacityError{Database: "commerce", Environment: "production", Operations: 128, Drivers: 84, LiveServers: 12},
-			want:    "commerce/production can't defer its cutover: it would keep 128 drivers waiting for the cutover, and SchemaBot's servers have 84 drivers that can wait. To defer it, give the servers 44 more by raising drivers or running more servers; otherwise apply without --defer-cutover",
+			want:    "commerce/production can't defer its cutover because it would keep 128 drivers waiting for the cutover, and SchemaBot's servers have 84 drivers that can wait. To defer it, give the servers 44 more by raising drivers or running more servers; otherwise apply without --defer-cutover",
 		},
 		{
 			name:    "wider than max_drivers_per_apply",
 			refused: DeferredCutoverCapacityError{Database: "commerce", Environment: "production", Operations: 128, PerApplyCap: 2},
-			want:    "commerce/production can't defer its cutover: it would keep 128 drivers waiting for the cutover, and one apply can use at most 2 (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to 128; otherwise apply without --defer-cutover",
+			want:    "commerce/production can't defer its cutover because it would keep 128 drivers waiting for the cutover, and one apply can use at most 2 (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to 128; otherwise apply without --defer-cutover",
 		},
 		{
 			name:    "no live server",
 			refused: DeferredCutoverCapacityError{Database: "commerce", Environment: "production", Operations: 4},
-			want:    "commerce/production can't defer its cutover: no SchemaBot server running drivers has checked in during the last minute. Apply again once SchemaBot's drivers are running, or apply without --defer-cutover",
+			want:    "commerce/production can't defer its cutover because no SchemaBot server running drivers has checked in during the last minute. Apply again once SchemaBot's drivers are running, or apply without --defer-cutover",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -167,11 +167,11 @@ func TestDeferredCutoverRefusalStatusAndCode(t *testing.T) {
 		message     string
 	}{
 		{name: "no live server", perApplyCap: 3, status: http.StatusConflict,
-			message: "apply rejected: testdb/staging can't defer its cutover: no SchemaBot server running drivers has checked in during the last minute. Apply again once SchemaBot's drivers are running, or apply without --defer-cutover"},
+			message: "testdb/staging can't defer its cutover because no SchemaBot server running drivers has checked in during the last minute. Apply again once SchemaBot's drivers are running, or apply without --defer-cutover."},
 		{name: "wider than the fleet", perApplyCap: 3, servers: []int{2, 2}, status: http.StatusUnprocessableEntity,
-			message: "apply rejected: testdb/staging can't defer its cutover: it would keep 3 drivers waiting for the cutover, and SchemaBot's servers have 2 drivers that can wait. To defer it, give the servers 1 more by raising drivers or running more servers; otherwise apply without --defer-cutover"},
+			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover, and SchemaBot's servers have 2 drivers that can wait. To defer it, give the servers 1 more by raising drivers or running more servers; otherwise apply without --defer-cutover."},
 		{name: "wider than max_drivers_per_apply", servers: []int{8}, status: http.StatusUnprocessableEntity,
-			message: "apply rejected: testdb/staging can't defer its cutover: it would keep 3 drivers waiting for the cutover, and one apply can use at most 2 (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to 3; otherwise apply without --defer-cutover"},
+			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover, and one apply can use at most 2 (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to 3; otherwise apply without --defer-cutover."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			applies := &capturingApplyStore{}
@@ -217,6 +217,27 @@ func TestDeferredCutoverCapacityRefusalAheadOfApplyCreation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, refused)
 	assert.Nil(t, applies.apply, "the check stores nothing")
+}
+
+// A plan narrowed to two of its three shards keeps two drivers waiting at its
+// deferred cutover, not three, so the check ahead of apply creation counts
+// only the named shards' operations, as apply creation does.
+func TestDeferredCutoverCapacityRefusalCountsOnlyTheNarrowedShards(t *testing.T) {
+	plan := threeShardQueueApplyTestPlan()
+	plan.NarrowedToShards = []string{"-40", "40-80"}
+	svc, _ := newQueueApplyTestService(plan, ampleDataPlane(), &capturingApplyStore{})
+	svc.config.MaxDriversPerApply = 3
+	seedLiveServers(t, svc, 1)
+
+	refused, err := svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
+	require.NoError(t, err)
+	require.NotNil(t, refused)
+	assert.Equal(t, DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Operations: 2, Drivers: 1, LiveServers: 1}, *refused)
+
+	seedLiveServers(t, svc, 2, 2)
+	refused, err = svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
+	require.NoError(t, err)
+	assert.Nil(t, refused, "two drivers that can wait fit the two named shards")
 }
 
 // The check ahead of apply creation returns an error only when it cannot read
@@ -387,7 +408,7 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Operations: 3, PerApplyCap: 2},
 			status:  http.StatusUnprocessableEntity,
-			message: "apply rejected: testdb/staging can't defer its cutover: it would keep 3 drivers waiting for the cutover on the default deployment, and one apply can use at most 2 there (max_drivers_per_apply). To defer it, raise max_drivers_per_apply on that deployment to 3; otherwise apply without --defer-cutover",
+			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover on the default deployment, and one apply can use at most 2 there (max_drivers_per_apply). To defer it, raise max_drivers_per_apply on that deployment to 3; otherwise apply without --defer-cutover.",
 		},
 		{
 			name: "wider than the data plane's drivers",
@@ -397,7 +418,7 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Operations: 3, Drivers: 2, LiveServers: 2},
 			status:  http.StatusUnprocessableEntity,
-			message: "apply rejected: testdb/staging can't defer its cutover: it would keep 3 drivers waiting for the cutover on the default deployment, and its servers have 2 drivers that can wait. To defer it, give that deployment's servers 1 more by raising drivers or running more servers; otherwise apply without --defer-cutover",
+			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover on the default deployment, and its servers have 2 drivers that can wait. To defer it, give that deployment's servers 1 more by raising drivers or running more servers; otherwise apply without --defer-cutover.",
 		},
 		{
 			name: "no live server on the data plane",
@@ -407,14 +428,14 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Operations: 3},
 			status:  http.StatusConflict,
-			message: "apply rejected: testdb/staging can't defer its cutover: no SchemaBot server running drivers on the default deployment has checked in during the last minute. Apply again once its drivers are running, or apply without --defer-cutover",
+			message: "testdb/staging can't defer its cutover because no SchemaBot server running drivers on the default deployment has checked in during the last minute. Apply again once its drivers are running, or apply without --defer-cutover.",
 		},
 		{
 			name:    "deployment does not report its drivers",
 			client:  &mockTernClient{isRemote: true},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Unreported: true, Operations: 3},
 			status:  http.StatusUnprocessableEntity,
-			message: "apply rejected: testdb/staging can't defer its cutover: the default deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover",
+			message: "testdb/staging can't defer its cutover because the default deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover.",
 		},
 		{
 			name: "deployment reports its drivers without its max_drivers_per_apply",
@@ -424,7 +445,7 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Unreported: true, Operations: 3},
 			status:  http.StatusUnprocessableEntity,
-			message: "apply rejected: testdb/staging can't defer its cutover: the default deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover",
+			message: "testdb/staging can't defer its cutover because the default deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover.",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

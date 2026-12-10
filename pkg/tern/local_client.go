@@ -576,10 +576,14 @@ func (c *LocalClient) physicalNamespace(namespace string) (string, error) {
 	}
 	physical, ok := c.config.SchemaOverrides[namespace]
 	if !ok {
+		// The overrides are the namespaces the target serves, named as callers
+		// know them, so they are what a pull of an unserved name is told to use.
+		served := slices.Sorted(maps.Keys(c.config.SchemaOverrides))
+		missing := &engine.MissingNamespaceError{Namespace: namespace, Available: served}
 		if c.config.Type == storage.DatabaseTypeMySQL {
-			return "", fmt.Errorf("target does not authorize MySQL namespace %q; configured schema overrides map only %v", namespace, slices.Sorted(maps.Keys(c.config.SchemaOverrides)))
+			return "", fmt.Errorf("target does not authorize MySQL namespace %q; configured schema overrides map only %v: %w", namespace, served, missing)
 		}
-		return "", fmt.Errorf("target does not authorize namespace %q; configured schema overrides map only %v", namespace, slices.Sorted(maps.Keys(c.config.SchemaOverrides)))
+		return "", fmt.Errorf("target does not authorize namespace %q; configured schema overrides map only %v: %w", namespace, served, missing)
 	}
 	c.logger.Debug("resolved schema override for namespace",
 		"database", c.config.Database,
@@ -679,7 +683,27 @@ func (c *LocalClient) canonicalizePlanResult(result *engine.PlanResult) error {
 		}
 		exempt.Namespace = canonical
 	}
+	for i, namespace := range result.IgnoredManagedNamespaces {
+		canonical, err := c.canonicalNamespace(namespace)
+		if err != nil {
+			return fmt.Errorf("canonicalize ignored managed namespace: %w", err)
+		}
+		result.IgnoredManagedNamespaces[i] = canonical
+	}
+	slices.Sort(result.IgnoredManagedNamespaces)
 	return nil
+}
+
+// canonicalNamespaceIfMapped is canonicalNamespace for a caller that treats a
+// physical namespace no override maps as not SchemaBot's, rather than as an
+// error.
+func (c *LocalClient) canonicalNamespaceIfMapped(namespace string) (string, bool) {
+	for canonical, physical := range c.config.SchemaOverrides {
+		if physical == namespace {
+			return canonical, true
+		}
+	}
+	return "", false
 }
 
 // remapsPostgresNamespaces reports whether this target translates canonical
@@ -689,9 +713,78 @@ func (c *LocalClient) remapsPostgresNamespaces() bool {
 	return c.config.Type == storage.DatabaseTypePostgres && len(c.config.SchemaOverrides) > 0
 }
 
+// applyRequestWithCanonicalSchemas returns req naming, for each physical
+// schema this target names differently from the schema repository, the
+// repository's name for it (engine.ApplyRequest.CanonicalSchemas), so
+// identifiers the engine derives agree with every other target of the apply.
+// A target names a schema differently through its schema overrides, or
+// through a MySQL target DSN that names its database, which then runs the
+// request's namespace. A target that names its schemas as the repository
+// does gets req back unchanged. The request is copied rather than written
+// through, as the caller keeps it.
+func (c *LocalClient) applyRequestWithCanonicalSchemas(req *engine.ApplyRequest) (*engine.ApplyRequest, error) {
+	canonical := make(map[string]string, len(c.config.SchemaOverrides)+1)
+	for name, physical := range c.config.SchemaOverrides {
+		canonical[physical] = name
+	}
+	bound, namespace, err := c.dsnBoundNamespace(req)
+	if err != nil {
+		return nil, err
+	}
+	if bound != "" && bound != namespace {
+		canonical[bound] = namespace
+	}
+	if len(canonical) == 0 {
+		return req, nil
+	}
+	named := *req
+	named.CanonicalSchemas = canonical
+	return &named, nil
+}
+
+// dsnBoundNamespace returns, for a MySQL target whose DSN names its database,
+// that database and the namespace the request runs in it, as the request's
+// changes name it. It returns empty names for any other target, and for a
+// request whose changes name no namespace. Such a target runs every change in
+// the DSN's database, so changes that name more than one namespace are an
+// error.
+func (c *LocalClient) dsnBoundNamespace(req *engine.ApplyRequest) (string, string, error) {
+	if !usesPerNamespaceCredentials(c.config.Type) {
+		return "", "", nil
+	}
+	database, err := mysqlDSNDatabase(c.config.TargetDSN)
+	if err != nil {
+		return "", "", fmt.Errorf("inspect MySQL target DSN for the repository's schema names: %w", err)
+	}
+	if database == "" {
+		return "", "", nil
+	}
+	namespace := ""
+	for _, change := range req.Changes {
+		if change.Namespace == "" || change.Namespace == namespace {
+			continue
+		}
+		if namespace != "" {
+			return "", "", fmt.Errorf("target DSN names database %q, but the changes span namespaces %q and %q", database, namespace, change.Namespace)
+		}
+		namespace = change.Namespace
+	}
+	if namespace == "" {
+		c.logger.Debug("LocalClient: changes name no namespace, so the target DSN's database is the repository's name for it",
+			"database", c.config.Database, "dsn_database", database)
+		return "", "", nil
+	}
+	return database, namespace, nil
+}
+
 func (c *LocalClient) applyWithEngine(ctx context.Context, eng engine.Engine, req *engine.ApplyRequest) (*engine.ApplyResult, error) {
 	ctx = withDriveWorkOwner(ctx)
 	req = applyRequestWithStatedDirectExecution(req)
+	named, err := c.applyRequestWithCanonicalSchemas(req)
+	if err != nil {
+		return nil, fmt.Errorf("name the repository's schemas for apply %s: %w", req.ApplyIdentifier, err)
+	}
+	req = named
 	if !c.remapsPostgresNamespaces() {
 		c.observeOperationDispatch(ctx)
 		return eng.Apply(ctx, req)
@@ -1010,7 +1103,7 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 func (c *LocalClient) missingMappedNamespaceRefusal(namespace string, missing *engine.MissingNamespaceError, cause error) error {
 	c.logger.Warn("PostgreSQL pull refused: the schema a schema override maps to does not exist on the target",
 		"database", c.config.Database, "namespace", namespace, "physical_schema", missing.Namespace, "error", cause)
-	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(&engine.ConfigurationRefusalError{Err: cause},
 		"namespace %q maps through the target's schema overrides to a schema that does not exist on the target. "+
 			"Create the mapped schema on the target, or correct the schema override for %q in the server config; the server log names the schema",
 		namespace, namespace)}
@@ -1029,6 +1122,51 @@ func (c *LocalClient) unmappedNamespaceRefusal(namespace string, cause error) er
 	}
 	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
 		"namespace %q is not one this target serves. Pull one of %s", namespace, strings.Join(served, ", "))}
+}
+
+// namespaceIsRequestedDatabase reports whether a MySQL pull connects to the
+// database its caller named, so a database the server confirms is absent is the
+// caller's to correct. A target whose DSN names its database, or whose schema
+// overrides map the namespace to a database of their own, chose the database
+// itself: its absence is a fault of the target, which keeps its authentication
+// classification so the operator is sent to the configuration.
+func (c *LocalClient) namespaceIsRequestedDatabase() bool {
+	if len(c.config.SchemaOverrides) > 0 {
+		return false
+	}
+	bound, err := mysqlDSNHasDatabase(c.config.TargetDSN)
+	if err != nil {
+		// The DSN already parsed to open this connection, so this is not
+		// reachable; treating the database as the target's keeps the refusal
+		// from blaming the caller for a fault in the configuration.
+		c.logger.Warn("inspect MySQL target DSN for the database a pull connects to", "database", c.config.Database, "error", err)
+		return false
+	}
+	return !bound
+}
+
+// missingMySQLNamespaceRefusal answers a pull of a namespace the MySQL server
+// confirmed does not exist. The answer names the schemas the target's own
+// session can see, so the caller picks one instead of retrying a name that is
+// refused every time. A target that refuses to list them still gets the
+// refusal, without the list.
+func (c *LocalClient) missingMySQLNamespaceRefusal(ctx context.Context, namespace string, cause error) error {
+	missing := &engine.MissingNamespaceError{Namespace: namespace}
+	listDSN, err := mysqlDSNWithDatabase(c.config.TargetDSN, "")
+	if err == nil {
+		var available []string
+		if available, err = c.listMySQLPullNamespaces(ctx, listDSN); err == nil {
+			missing.Available = available
+		}
+	}
+	if err != nil {
+		c.logger.Warn("MySQL pull could not list the schemas the target has; the refusal of the requested namespace will not name them",
+			"database", c.config.Database, "namespace", namespace, "error", err)
+	}
+	c.logger.Warn("MySQL pull refused: the requested namespace does not exist on the target",
+		"database", c.config.Database, "namespace", namespace, "available_count", len(missing.Available), "error", cause)
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(fmt.Errorf("%w: %w", missing, cause),
+		"namespace %q does not exist. Pull again without a namespace to get every namespace", namespace)}
 }
 
 // canonicalNameOf returns the namespace a caller knows a physical schema by,
@@ -1087,11 +1225,17 @@ func (c *LocalClient) discoverPullNamespaces(ctx context.Context) ([]string, err
 		return namespaces, nil
 	}
 
+	return c.listMySQLPullNamespaces(ctx, c.config.TargetDSN)
+}
+
+// listMySQLPullNamespaces lists the schemas the session of dsn can see, without
+// the reserved ones, in name order.
+func (c *LocalClient) listMySQLPullNamespaces(ctx context.Context, dsn string) ([]string, error) {
 	attrs := []any{"database", c.config.Database}
-	attrs = append(attrs, dsnLogAttrs(c.config.TargetDSN)...)
+	attrs = append(attrs, dsnLogAttrs(dsn)...)
 	c.logger.Info("LocalClient.PullSchema: discovering live namespaces", attrs...)
 
-	db, err := mysqlconn.Open(c.config.TargetDSN)
+	db, err := mysqlconn.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database target for namespace discovery: %w", err)
 	}
@@ -1176,18 +1320,27 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 		return nil, fmt.Errorf("open database %s namespace %s for schema pull: %w", c.config.Database, namespace, err)
 	}
 	defer utils.CloseAndLog(db)
-	limitPullConnections(db, pullConnectionLimit(req))
+	connectionLimit := pullConnectionLimit(req)
+	limitPullConnections(db, connectionLimit)
 
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
+	connectStart := time.Now()
 	if err := db.PingContext(ctx); err != nil {
+		if targetauth.Classify(err) == targetauth.AuthNoDatabase && c.namespaceIsRequestedDatabase() {
+			return nil, c.missingMySQLNamespaceRefusal(ctx, namespace, err)
+		}
 		return nil, fmt.Errorf("ping database %s namespace %s for schema pull: %w", c.config.Database, namespace, targetauth.Wrap(err))
 	}
 
+	connectDuration := time.Since(connectStart)
+
+	loadStart := time.Now()
 	tables, err := spirittable.LoadSchemaFromDB(ctx, db, spirittable.WithoutUnderscoreTables, spirittable.WithoutArchiveTables, spirittable.WithStrippedAutoIncrement)
 	if err != nil {
 		return nil, fmt.Errorf("load live schema for database %s namespace %s: %w", c.config.Database, namespace, err)
 	}
+	loadDuration := time.Since(loadStart)
 	sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name })
 
 	pulledTables := make(map[string]string, len(tables))
@@ -1198,15 +1351,28 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 		}
 		pulledTables[tbl.Name] = content
 	}
+	catalogStart := time.Now()
 	catalog, err := c.pullNamespaceCatalog(ctx, db, namespace, physical, pulledTables, req.GetCatalogDetail())
 	if err != nil {
 		return nil, err
 	}
+	catalogDuration := time.Since(catalogStart)
 
+	// Where a slow pull spent its time: opening the first connection, reading
+	// the table definitions, or reading the catalog. The pool keeps every
+	// connection it opened until the pull ends, so its open count is how many
+	// the table reads used.
+	pool := db.Stats()
 	c.logger.Info("LocalClient.PullSchema: loaded live schema",
 		"database", c.config.Database,
 		"namespace", namespace,
 		"table_count", len(tables),
+		"connect_ms", connectDuration.Milliseconds(),
+		"load_ms", loadDuration.Milliseconds(),
+		"catalog_ms", catalogDuration.Milliseconds(),
+		"max_connections", connectionLimit,
+		"connections_opened", pool.OpenConnections,
+		"connection_wait_ms", pool.WaitDuration.Milliseconds(),
 	)
 
 	return &ternv1.PullSchemaResponse{
@@ -1665,7 +1831,8 @@ func (c *LocalClient) credentialsForMySQLPullNamespace(namespace string) (*engin
 	}
 	if database != "" {
 		if database != namespace {
-			return nil, "", fmt.Errorf("target DSN database %q does not match requested namespace %q", database, namespace)
+			missing := &engine.MissingNamespaceError{Namespace: namespace, Available: []string{database}}
+			return nil, "", fmt.Errorf("target DSN database %q does not match requested namespace %q: %w", database, namespace, missing)
 		}
 		return c.credentials(), namespace, nil
 	}
@@ -1697,10 +1864,32 @@ func pulledSchemaFileContent(database string, tableName string, tableDDL string)
 	return content, nil
 }
 
+// logPlanFailure logs a plan that failed at error level. A plan its caller
+// cancelled was stopped, not failed: the caller reports the stop once, so the
+// interrupted plan logs only at debug. A plan that ran out of time, or that
+// failed for its own reason after its context ended, is still logged as a
+// failure, so a target that hung the plan is named in the data plane's logs.
+func (c *LocalClient) logPlanFailure(ctx context.Context, msg string, err error, attrs ...any) {
+	if planCancelled(ctx, err) {
+		c.logger.Debug(msg+": the plan was cancelled before the engine finished", append([]any{"error", err, "context_error", ctx.Err(), "database", c.config.Database}, attrs...)...)
+		return
+	}
+	c.logger.Error(msg, append([]any{"error", err, "database", c.config.Database}, attrs...)...)
+}
+
+// planCancelled reports whether a plan failed because its caller cancelled
+// it, as opposed to running out of time or failing on its own.
+func planCancelled(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled)
+}
+
 // Plan generates a schema change plan from declarative schema files.
 func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
 	if c.getEngine() == nil {
 		return nil, fmt.Errorf("no engine available for database type %q", c.config.Type)
+	}
+	if err := c.refuseUnsupportedShardNarrowing(req); err != nil {
+		return nil, err
 	}
 
 	// Convert schema files from proto to engine type.
@@ -1716,7 +1905,7 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 
 	result, err := c.planWithEngine(ctx, req, c.config.Database, schemaFiles)
 	if err != nil {
-		c.logger.Error("plan failed", "error", err, "database", c.config.Database)
+		c.logPlanFailure(ctx, "plan failed", err)
 		return nil, err // Error already has clear prefix (SQL syntax/usage error)
 	}
 
@@ -1770,12 +1959,21 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			// An entry that names no table drops nothing, so a clean plan
 			// is also where it has to be reported.
 			UnmatchedDropTables: result.UnmatchedDropTables,
+			// An ignore_namespaces entry that keeps a retired namespace out
+			// of the plan excludes something even when nothing else changes.
+			IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 			// A plan with nothing to run can still carry a finding, such as
 			// an enum label the file dropped that stays on the type.
 			LintViolations: protoLintViolations(result.LintViolations),
+			// Stated on every plan, so the control plane reads the engine's
+			// answer rather than a data plane's silence.
+			AppliesShardSubsets: engine.AppliesShardSubsets(c.getEngine()),
 		}, nil
 	}
 
+	if err := c.refuseShardNarrowingOutsideChanges(req, allShardPlans); err != nil {
+		return nil, err
+	}
 	plan := &storage.Plan{
 		PlanIdentifier: result.PlanID,
 		Database:       c.config.Database,
@@ -1790,7 +1988,11 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		Namespaces:     namespaces,
 		Shards:         allShardPlans,
 		HeadSHA:        req.HeadSha,
-		CreatedAt:      time.Now(),
+		// Recorded on the row the data plane stores, so a control plane that
+		// finds this row under the plan's identifier reads the same narrowing
+		// it asked for.
+		NarrowedToShards: storage.NormalizeShardNarrowing(req.GetNarrowToShards()),
+		CreatedAt:        time.Now(),
 	}
 	plan.RecordIgnoreTables(req.GetIgnoreTables())
 	plan.RecordDropTables(req.GetDropTables())
@@ -1815,15 +2017,78 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 
 	changes, violations, protoShards := c.planResultToProtoChanges(result)
 	return &ternv1.PlanResponse{
-		PlanId:              result.PlanID,
-		Engine:              c.protoEngine(),
-		Changes:             changes,
-		LintViolations:      violations,
-		Shards:              protoShards,
-		ExistingCopies:      c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
-		ExemptTables:        protoExemptTables(result.ExemptTables),
-		UnmatchedDropTables: result.UnmatchedDropTables,
+		PlanId:                   result.PlanID,
+		Engine:                   c.protoEngine(),
+		Changes:                  changes,
+		LintViolations:           violations,
+		Shards:                   protoShards,
+		ExistingCopies:           c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
+		ExemptTables:             protoExemptTables(result.ExemptTables),
+		UnmatchedDropTables:      result.UnmatchedDropTables,
+		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
+		AppliesShardSubsets:      engine.AppliesShardSubsets(c.getEngine()),
 	}, nil
+}
+
+// refuseDispatchOutsideShardNarrowing refuses a dispatch of a plan narrowed
+// to some shards unless it runs one of those shards. A whole-target dispatch
+// would run every shard, a namespace finalizer is held back until every shard
+// has the change, and any other shard is one the narrowing leaves for later.
+func refuseDispatchOutsideShardNarrowing(plan *storage.Plan, scope dispatchScope) error {
+	narrowed := plan.NarrowedToShards
+	if len(narrowed) == 0 {
+		return nil
+	}
+	switch {
+	case scope.finalizer:
+		return fmt.Errorf("plan %s is narrowed to shards %s, so its namespace finalizer waits until every shard has the change; refusing the finalizer dispatch", plan.PlanIdentifier, strings.Join(narrowed, ", "))
+	case scope.shard == "":
+		return fmt.Errorf("plan %s is narrowed to shards %s, so it runs one shard at a time; refusing a dispatch that would run the whole target", plan.PlanIdentifier, strings.Join(narrowed, ", "))
+	case !slices.Contains(narrowed, scope.shard):
+		return fmt.Errorf("plan %s is narrowed to shards %s, not shard %s; refusing to run a shard the plan leaves for later", plan.PlanIdentifier, strings.Join(narrowed, ", "), scope.shard)
+	}
+	return nil
+}
+
+// refuseShardNarrowingOutsideChanges refuses, before the plan row is stored,
+// a narrowing that names a shard the plan does not change or every shard it
+// does. The control plane holds the plan to the same rule, but a data plane
+// sharing its storage would already have stored the row by then.
+func (c *LocalClient) refuseShardNarrowingOutsideChanges(req *ternv1.PlanRequest, shards []storage.ShardPlan) error {
+	narrowing := storage.NormalizeShardNarrowing(req.GetNarrowToShards())
+	if len(narrowing) == 0 {
+		return nil
+	}
+	unchanged, namesEvery := storage.ShardsOutsideChanges(shards, narrowing)
+	var cause error
+	switch {
+	case len(unchanged) > 0:
+		cause = fmt.Errorf("this plan does not change shards %s; name only shards the plan changes", strings.Join(unchanged, ", "))
+	case namesEvery:
+		cause = fmt.Errorf("this plan changes only shards %s, so narrowing it to them leaves no shard for later; plan it without naming shards", strings.Join(narrowing, ", "))
+	default:
+		return nil
+	}
+	c.logger.Warn("plan refused: its shard narrowing falls outside the shards it changes; no plan row is stored",
+		"database", c.config.Database, "database_type", c.config.Type, "environment", req.GetEnvironment(),
+		"repository", req.GetRepository(), "pull_request", req.GetPullRequest(),
+		"narrow_to_shards", narrowing, "unchanged_shards", unchanged, "error", cause)
+	return &engine.PlanRefusedError{Err: cause}
+}
+
+// refuseUnsupportedShardNarrowing refuses a plan narrowed to some of its
+// shards when this data plane's engine cannot apply a plan that way. The
+// control plane checks the engine's answer on the response as well, since a
+// data plane that predates the narrowing plans every shard without refusing.
+func (c *LocalClient) refuseUnsupportedShardNarrowing(req *ternv1.PlanRequest) error {
+	shards := req.GetNarrowToShards()
+	if len(shards) == 0 || engine.AppliesShardSubsets(c.getEngine()) {
+		return nil
+	}
+	c.logger.Warn("plan refused: it is narrowed to some shards, and this engine applies a plan to every shard it changes together",
+		"database", c.config.Database, "database_type", c.config.Type, "environment", req.GetEnvironment(),
+		"repository", req.GetRepository(), "pull_request", req.GetPullRequest(), "narrow_to_shards", shards)
+	return &engine.PlanRefusedError{Err: fmt.Errorf("the %s engine cannot apply a schema change to shards %s before the rest of the shards", c.config.Type, strings.Join(shards, ", "))}
 }
 
 // ResolveNamespaces reports the schema each requested namespace addresses on
@@ -1987,9 +2252,11 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 	planLogAttrs = append(planLogAttrs, "schema_file_count", len(schemaFiles))
 	c.logger.Info("LocalClient.PlanDiff: calling engine", planLogAttrs...)
 
+	planStart := time.Now()
 	result, err := c.planWithEngine(ctx, req, c.config.Database, schemaFiles)
+	planDuration := time.Since(planStart)
 	if err != nil {
-		c.logger.Error("plan diff failed", "error", err, "database", c.config.Database)
+		c.logPlanFailure(ctx, "plan diff failed", err, "plan_ms", planDuration.Milliseconds())
 		return nil, err // Error already has clear prefix (SQL syntax/usage error)
 	}
 
@@ -2004,6 +2271,7 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 	c.logger.Info("LocalClient.PlanDiff: plan diff response",
 		"database", c.config.Database,
 		"change_count", changeCount,
+		"plan_ms", planDuration.Milliseconds(),
 	)
 	for _, ch := range changes {
 		for _, tc := range ch.TableChanges {
@@ -2021,6 +2289,9 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		Changes:        changes,
 		LintViolations: violations,
 		Shards:         protoShards,
+		// A plan built from this diff states the engine's capability as Plan
+		// does, so it never reads as one that can only apply every shard.
+		AppliesShardSubsets: engine.AppliesShardSubsets(c.getEngine()),
 		// A member's diff can become the plan an apply runs on that member, so
 		// it discloses the copies that apply would continue or destroy exactly
 		// as Plan does. It claims to have reported them only when the engine
@@ -2033,6 +2304,10 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// every member's diff says so, so each member reports its own.
 		UnmatchedDropTables: result.UnmatchedDropTables,
 		ExemptTables:        protoExemptTables(result.ExemptTables),
+		// The caller treats an ignore_namespaces entry as excluding something
+		// when any member's diff kept a namespace it managed out, so each
+		// member reports its own.
+		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 	}, nil
 }
 
@@ -2186,6 +2461,10 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		if c.config.Type == storage.DatabaseTypePostgres {
 			if history := c.newAppliedHistory(req.Environment); history != nil {
 				planReq.AppliedSchemaFiles = history.LastApplied
+				if req.GetReportUnmanagedNamespaces() {
+					planReq.NamespacesManaged = history.managedNamespacesFunc(
+						slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces(), req.GetSelectedNamespaces())
+				}
 			}
 		}
 		result, err := eng.Plan(ctx, planReq)
@@ -2276,6 +2555,7 @@ func (c *LocalClient) enginePlanRequest(req *ternv1.PlanRequest, database string
 		GroupedExecution: groupedExecution,
 		IgnoreTables:     req.GetIgnoreTables(),
 		DropTables:       req.GetDropTables(),
+		Target:           req.GetTarget(),
 	}
 }
 
@@ -2299,7 +2579,8 @@ type appliedHistory struct {
 	environment string
 
 	mu        sync.Mutex
-	completed []*storage.Apply // nil until the applies are first read
+	loaded    bool             // whether completed holds the applies, possibly none
+	completed []*storage.Apply // the completed applies, newest first
 	next      int              // the next apply in completed to read
 	found     map[string]*schema.Namespace
 }
@@ -2336,30 +2617,116 @@ func (h *appliedHistory) LastApplied(ctx context.Context, namespace string) (*sc
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	files, _, err := h.lookup(ctx, stored)
+	return files, err
+}
+
+// lookup returns the files of the newest completed apply that addressed the
+// canonical namespace stored, and whether any did. The caller holds h.mu.
+func (h *appliedHistory) lookup(ctx context.Context, stored string) (*schema.Namespace, bool, error) {
+	c := h.client
 	if files, ok := h.found[stored]; ok {
-		return files, nil
+		return files, true, nil
 	}
-	if h.completed == nil {
+	if !h.loaded {
 		applies, err := c.storage.Applies().GetByDatabase(ctx, c.config.Database, c.config.Type, h.environment)
 		if err != nil {
-			return nil, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
+			return nil, false, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
 		}
 		h.completed = completedNewestFirst(applies)
+		h.loaded = true
 	}
 	for h.next < len(h.completed) {
 		apply := h.completed[h.next]
 		if err := h.read(ctx, apply); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		h.next++
 		if files, ok := h.found[stored]; ok {
-			return files, nil
+			return files, true, nil
 		}
 	}
 	c.logger.Debug("no completed apply addressed the namespace; its files are read as written",
 		"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment,
 		"namespace", stored, "applies_read", len(h.completed))
-	return nil, nil
+	return nil, false, nil
+}
+
+// managedNamespacesFunc is the plan's engine.NamespacesManaged. The ignored
+// list is the plan's ignore_namespaces, resolved for the environment, and
+// unselected and selected are the target entry's selection, all in the
+// canonical names the schema files use. They are the whole policy the config
+// states, not the namespaces the current files still hold, so a namespace
+// whose directory is gone is withheld the same way it was while the directory
+// existed.
+func (h *appliedHistory) managedNamespacesFunc(ignored, unselected, selected []string) engine.NamespacesManaged {
+	return func(ctx context.Context, namespaces []string) (engine.ManagedNamespaces, error) {
+		managed, ignoredManaged, err := h.Managed(ctx, namespaces, ignored, unselected, selected)
+		if err != nil {
+			return engine.ManagedNamespaces{}, err
+		}
+		return engine.ManagedNamespaces{Managed: managed, Ignored: ignoredManaged}, nil
+	}
+}
+
+// withheldFromTarget reports whether the target's entry leaves the canonical
+// namespace to another target: it names the namespace as unselected, or selects
+// namespaces and this is not among them.
+func withheldFromTarget(namespace string, unselected, selected []string) bool {
+	return slices.Contains(unselected, namespace) || (len(selected) > 0 && !slices.Contains(selected, namespace))
+}
+
+// Managed returns the namespaces, among those the engine names (physical names
+// on its side), that SchemaBot managed on this route: a completed apply
+// addressed one. A namespace the target does not select is never returned. A
+// namespace ignore_namespaces withholds is never among managed; when a
+// completed apply addressed it, it is returned in ignoredManaged instead, so
+// the engine can report it when it still holds a table the notice would have
+// named. Both lists use the engine's names. The applies are read by one walk that stops when
+// every name is found.
+func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unselected, selected []string) (managed, ignoredManaged []string, err error) {
+	c := h.client
+	stored := make(map[string]string, len(namespaces)) // canonical -> the engine's name
+	for _, namespace := range namespaces {
+		canonical := namespace
+		if c.remapsPostgresNamespaces() {
+			var ok bool
+			if canonical, ok = c.canonicalNamespaceIfMapped(namespace); !ok {
+				c.logger.Debug("namespace is not one this target maps; SchemaBot never managed it",
+					"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", namespace)
+				continue
+			}
+		}
+		if withheldFromTarget(canonical, unselected, selected) {
+			c.logger.Debug("namespace is left to another target by the targets entry; no notice for it",
+				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", canonical)
+			continue
+		}
+		stored[canonical] = namespace
+	}
+	if len(stored) == 0 {
+		return nil, nil, nil
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, canonical := range slices.Sorted(maps.Keys(stored)) {
+		_, applied, lookupErr := h.lookup(ctx, canonical)
+		if lookupErr != nil {
+			return nil, nil, lookupErr
+		}
+		if !applied {
+			continue
+		}
+		if slices.Contains(ignored, canonical) {
+			c.logger.Debug("namespace is ignored by ignore_namespaces; no notice for it",
+				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", canonical)
+			ignoredManaged = append(ignoredManaged, stored[canonical])
+			continue
+		}
+		managed = append(managed, stored[canonical])
+	}
+	return managed, ignoredManaged, nil
 }
 
 // read remembers each namespace apply's plans on this deployment addressed
@@ -2398,6 +2765,11 @@ func (c *LocalClient) appliedPlanIDs(ctx context.Context, apply *storage.Apply) 
 		return nil, fmt.Errorf("load the operations of completed apply %s on database %q: %w", apply.ApplyIdentifier, c.config.Database, err)
 	}
 	if len(ops) == 0 {
+		if apply.Deployment != "" && apply.Deployment != c.config.Database {
+			c.logger.Debug("completed apply ran on another deployment; it adds no schema files last applied",
+				append(apply.LogAttrs(), "operation_deployment", c.config.Database)...)
+			return nil, nil
+		}
 		return []int64{apply.PlanID}, nil
 	}
 	var planIDs []int64
@@ -3080,7 +3452,7 @@ func rejectUnsafeDDLChangesWithoutOptIn(planIdentifier string, changes []storage
 	}
 	for _, change := range changes {
 		if change.RequiresUnsafeOptIn() {
-			return fmt.Errorf("stored plan %s contains unsafe change for table %q: %s; retry with allow_unsafe=true", planIdentifier, change.Table, change.UnsafeOptInReason())
+			return fmt.Errorf("stored plan %s contains unsafe change for table %q: %s. Retry with allow_unsafe=true", planIdentifier, change.Table, change.UnsafeOptInReason())
 		}
 	}
 	return nil
@@ -3103,7 +3475,7 @@ func rejectUnsafeVSchemaChangesWithoutOptIn(plan *storage.Plan, applyOpts storag
 		return nil
 	}
 	change := changes[0]
-	return fmt.Errorf("stored plan %s contains an unsafe VSchema change in namespace %q: %s; retry with allow_unsafe=true", plan.PlanIdentifier, change.Namespace, change.Reason)
+	return fmt.Errorf("stored plan %s contains an unsafe VSchema change in namespace %q: %s. Retry with allow_unsafe=true", plan.PlanIdentifier, change.Namespace, change.Reason)
 }
 
 // existingIdempotentApply returns the apply previously created for
@@ -3674,6 +4046,7 @@ func (c *LocalClient) attachDispatchOperation(ctx context.Context, req *ternv1.A
 	applyOpts.Target = plan.Target
 	applyOpts.DirectExecution = DirectExecutionPolicyFromProto(req.GetDirectExecution())
 	applyOpts.OperationKeysLeadWithTarget = scope.memberTarget != ""
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	if err := rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, applyOpts); err != nil {
 		return &ternv1.ApplyResponse{
 			Accepted:     false,
@@ -4049,6 +4422,9 @@ func (c *LocalClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ter
 	// orders-001's deployment-scoped finalizer even before a sibling target
 	// attaches, and every later attach is held to the same key shape.
 	applyOpts.OperationKeysLeadWithTarget = scope.memberTarget != ""
+	// The apply records the plan's shard narrowing, so its success is never
+	// read as every shard having the change.
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	if err := rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, applyOpts); err != nil {
 		return &ternv1.ApplyResponse{
 			Accepted:     false,
@@ -4093,6 +4469,10 @@ func (c *LocalClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ter
 	}
 	if app := req.GetOptions()[changeEventAppOption]; app != "" {
 		applyOpts.ChangeEventApp = app
+		apply.SetOptions(applyOpts)
+	}
+	if origin := req.GetOptions()[originApplyIdentifierOption]; origin != "" {
+		applyOpts.OriginApplyIdentifier = origin
 		apply.SetOptions(applyOpts)
 	}
 

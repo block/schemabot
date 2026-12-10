@@ -70,10 +70,10 @@ func plannedPrimaryMember(planResp *apitypes.PlanResponse) routing.ExecutionTarg
 // comparison is against exactly what was reviewed. primaryMember is the
 // deployment and target that plan was created against.
 func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, primaryPlan *ternv1.PlanResponse, planResp *apitypes.PlanResponse, repo string, pr int) (reviewDriftOutcome, *templates.DeploymentDriftData) {
-	if planResp.NarrowedTo != "" {
-		h.logger.Info("skipping review-time drift rollup: the plan was narrowed to one rollout member",
+	if planNarrowed(planResp) {
+		h.logger.Info("skipping review-time drift rollup: the plan was narrowed to one rollout member or to some shards",
 			"repo", repo, "pr", pr, "database", planReq.Database, "environment", planReq.Environment,
-			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		return reviewDriftOutcome{state: driftNotEvaluated}, nil
 	}
 	primaryMember := plannedPrimaryMember(planResp)
@@ -100,8 +100,11 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 		// check is failing closed.
 		return reviewDriftOutcome{
 			state:   driftBlocked,
-			summary: "drift check failed; see logs",
+			summary: "drift check failed (see the server logs)",
 		}, &templates.DeploymentDriftData{Computed: false}
+	}
+	if planResp.RunningApply != nil {
+		rollup = rollup.WithoutInvalidIndexRebuildNotes()
 	}
 	preview := reviewDriftPreview(rollup,
 		"repo", repo, "pr", pr, "database", planReq.Database, "environment", planReq.Environment)
@@ -119,7 +122,7 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 // deployment whose diff could not be computed. The raw error is untrusted for
 // PR markdown (it can carry internal hostnames, IPs, or DSN fragments) and is
 // logged server-side instead.
-const erroredDriftDetail = "diff failed; see server logs"
+const erroredDriftDetail = "diff failed (see the server logs)"
 
 // reviewDriftPreview builds the PR-preview rendering data for a computed
 // rollup, carrying each target's table sizes when the rollup is clean so the
@@ -192,11 +195,12 @@ func deploymentDriftPreview(rollup api.PlanRollup) *templates.DeploymentDriftDat
 	}
 	independent := rollup.Planning == api.PlanIndependent
 	data := &templates.DeploymentDriftData{
-		Deployments:         entries,
-		Clean:               rollup.Clean,
-		Computed:            true,
-		Independent:         independent,
-		UnmatchedDropTables: rollup.UnmatchedDropTables(),
+		Deployments:              entries,
+		Clean:                    rollup.Clean,
+		Computed:                 true,
+		Independent:              independent,
+		UnmatchedDropTables:      rollup.UnmatchedDropTables(),
+		IgnoredManagedNamespaces: rollup.IgnoredManagedNamespaces(),
 	}
 	// Grouping describes the targets that were planned, so it is only meaningful
 	// once every one of them was. A blocked rollup lists each member on its own
@@ -248,8 +252,9 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 // deploymentPlanGroups groups the rollout's members by the plan each would run,
 // one entry per distinct plan.
 //
-// Members are grouped on api.ChangeLabelsKey: the plan fingerprint, which two
-// members share exactly when their plans are the same work, together with the
+// Members are grouped on api.ChangeLabelsKey: the work fingerprint, which two
+// members share exactly when their plans are the same work, wherever each
+// member's schema name is its own, together with the
 // catalog-only label and the notes of each change, which each member derives
 // from its own catalog — so a group can be described once and attributed to all of its
 // members without comparing every pair. Groups come out
@@ -267,6 +272,9 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// establishes that, in a package of its own — a later caller that groups a
 	// rollup that did not pass has to key the members itself.
 	byPlan := make(map[string]int, len(rollup.Entries))
+	// groupFirst is each group's first member, whose plan the group's Changes
+	// show.
+	var groupFirst []api.DeploymentRollupEntry
 	for i, e := range rollup.Entries {
 		// A group renders its first member's catalog-only labels and notes, so
 		// members whose labels or notes differ are kept apart.
@@ -280,12 +288,24 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 			})
 			at = len(groups) - 1
 			byPlan[key] = at
-		} else {
+			groupFirst = append(groupFirst, e)
+		}
+		groups[at].MemberNamespaces = append(groups[at].MemberNamespaces, e.WorkNamespace)
+		// The merges below match a member's refusals, verdicts, and findings
+		// to the group's by namespace, table, and statement, and a member
+		// grouped under a schema of its own names that schema, in its DDL
+		// too, so it is read in the words of the group's first member.
+		e = e.InGroupOf(groupFirst[at])
+		changes := memberPlanChanges(e.ChangeSet)
+		if ok {
 			// The group renders its first member's DDL, and a later member
 			// can refuse a statement the first runs, so the summary counts
 			// it as refused for the whole group.
-			groups[at].Changes = templates.WithRefusals(groups[at].Changes, memberPlanChanges(e.ChangeSet))
+			groups[at].Changes = templates.WithRefusals(groups[at].Changes, changes)
 		}
+		// A line that describes this member alone, such as its row when the
+		// comment lists targets one row each, counts only its own refusals.
+		groups[at].MemberRefusals = append(groups[at].MemberRefusals, templates.RefusedByNamespace(changes))
 		groups[at].Members = append(groups[at].Members, names[i])
 		for _, bc := range memberBlockedChanges(e.ChangeSet) {
 			addModeTarget(&groups[at].BlockedChanges, bc, names[i])
@@ -311,6 +331,7 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// A change every target in the group carries needs no names beside it: the
 	// group heading already lists them.
 	for gi := range groups {
+		groups[gi].MemberNamespaces = api.GroupMemberNamespaces(groups[gi].MemberNamespaces)
 		qualifyModeTables(groups[gi].BlockedChanges)
 		qualifyModeTables(groups[gi].DirectChanges)
 		members := len(groups[gi].Members)

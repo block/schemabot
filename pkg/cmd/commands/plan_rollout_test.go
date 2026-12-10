@@ -61,7 +61,7 @@ func TestWritePlanBody_ThreeTargetRolloutGroupsTargetsByPlan(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002", "%s", out)
 	assert.Contains(t, out, "▸ target prod/payments-003", "%s", out)
 	assertBefore(t, out, "▸ targets prod/payments-001, prod/payments-002", "ADD COLUMN `region`")
@@ -87,7 +87,7 @@ func TestWritePlanBody_SixtyFourTargetRolloutFoldsItsMembers(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.NotContains(t, out, "diverge", "one plan across the rollout is not divergence")
 	assert.Contains(t, out, "▸ all 64 targets", "%s", out)
 	assert.Contains(t, out, "prod/payments-001, prod/payments-002,", "%s", out)
@@ -115,7 +115,7 @@ func TestWritePlanBody_LongTargetNamesFoldUnderTheHeading(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "▸ all 3 targets\n  prod/payments-ledger-primary-001, prod/payments-ledger-primary-002,\n  prod/payments-ledger-primary-003\n", "%s", out)
 	for line := range strings.SplitSeq(out, "\n") {
 		assert.LessOrEqual(t, utf8.RuneCountInString(line), 76, "every line fits the terminal: %q", line)
@@ -141,7 +141,7 @@ func TestWritePlanBody_RolloutWithNoGroupsShowsOnlyItsAttention(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "2 targets need attention before an apply can run on them", "%s", out)
 	assert.NotContains(t, out, "ADD COLUMN `region`", "the primary's changes are not the rollout's plan")
 	assert.NotContains(t, out, "No schema changes detected", "unknown work is never reported as none")
@@ -169,7 +169,7 @@ func TestWritePlanBody_DivergingRolloutEndsOnOneSummary(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	want := strings.Join([]string{
 		"▸ 61 of 64 targets",
 		"  prod/payments-001, prod/payments-002, prod/payments-003,",
@@ -225,7 +225,7 @@ func TestWritePlanBody_RolloutSummaryCountsEachChangeOnce(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Equal(t, 1, strings.Count(out, "📋 Plan:"), "%s", out)
 	assert.True(t, strings.HasSuffix(out, "📋 Plan: 1 table to alter, 1 index to create\n\n"), "the one summary closes the plan:\n%s", out)
 }
@@ -258,7 +258,7 @@ func TestWritePlanBody_RolloutSummaryCountsATableEveryGroupAltersOnce(t *testing
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "▸ targets primary/testapp_1, primary/testapp_2\n", "%s", out)
 	assert.Contains(t, out, "▸ target primary/testapp_3\n", "%s", out)
 	assert.True(t, strings.HasSuffix(out, "\n📋 Plan: 1 table to alter\n\n"), "the one summary closes the plan as the comment's does:\n%s", out)
@@ -295,7 +295,7 @@ func TestWritePlanBody_RolloutGroupHeadingAndNamespaceHeaderAreOneBlankLineApart
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002\n\n  ── ns_0 ──\n", "%s", out)
 	assert.NotContains(t, out, "prod/payments-002\n\n\n", "no second blank line under the heading:\n%s", out)
 	assert.Contains(t, out, "▸ target prod/payments-003\n\n  No schema changes detected\n", "%s", out)
@@ -315,7 +315,7 @@ func TestWritePlanBody_ConvergedRolloutEndsOnNoChanges(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Equal(t, "▸ targets prod/payments-001, prod/payments-002, prod/payments-003\n\n✓ No schema changes detected.\n\n", out)
 }
 
@@ -334,12 +334,12 @@ func TestWritePlanBody_ConvergedGroupsBesideAnUnplannedTargetGetNoVerdict(t *tes
 			Independent: true,
 			Groups:      []*apitypes.PlanMemberGroupResponse{{Members: paymentsTargets(1, 2), Primary: true, Changes: []*apitypes.SchemaChangeResponse{}}},
 			Attention: []*apitypes.PlanMemberAttentionResponse{
-				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned; see server logs for the cause, then plan again"},
+				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned. See server logs for the cause, then plan again"},
 			},
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assertBefore(t, out, "• prod/payments-003 — could not be planned", "▸ targets prod/payments-001, prod/payments-002")
 	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002\n\n  No schema changes detected\n", "%s", out)
 	assert.NotContains(t, out, "✓", "no rollout-wide verdict while a target's work is unknown:\n%s", out)
@@ -381,7 +381,7 @@ func TestWritePlanBody_DirectExecutionNoticeNamesEachNamespace(t *testing.T) {
 		assert.Equal(t, reason, n.Reason)
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "1. ns_0.refunds: "+reason+"\n  2. ns_1.refunds: "+reason+"\n", "%s", out)
 }
 
@@ -443,7 +443,7 @@ func TestWritePlanBody_SixtyFourTargetRolloutSplitStatesCoverage(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assertBefore(t, out, "▸ 40 of 64 targets", "ADD COLUMN `region`")
 	assertBefore(t, out, "ADD COLUMN `region`", "▸ 24 of 64 targets")
 	assertBefore(t, out, "▸ 24 of 64 targets", "ADD COLUMN `zone`")
@@ -473,7 +473,7 @@ func TestWritePlanBody_RolloutDisclosesDirectExecutionUnderTheTargetThatRunsIt(t
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	const notice = "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:"
 	assert.Equal(t, 1, strings.Count(out, notice), "only the target that runs it natively discloses it:\n%s", out)
 	assertBefore(t, out, "▸ target prod/payments-002", notice)
@@ -487,7 +487,7 @@ func TestWritePlanBody_RolloutDisclosesDirectExecutionUnderTheTargetThatRunsIt(t
 // the rollout lists every other target as not planned. Those targets follow
 // the errors, so the errors are not read as the verdict on every target.
 func TestWritePlanBody_ErroredPrimaryNamesTheTargetsThatWereNotPlanned(t *testing.T) {
-	const notPlanned = "not planned, because the primary's plan reported errors; fix them, then plan again"
+	const notPlanned = "not planned, because the primary's plan reported errors. Fix them, then plan again"
 	plan := &apitypes.PlanResponse{
 		Database: "orders",
 		Engine:   "spirit",
@@ -502,7 +502,7 @@ func TestWritePlanBody_ErroredPrimaryNamesTheTargetsThatWereNotPlanned(t *testin
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Equal(t, "Errors:\n  • orders.sql: syntax error\n\n"+
 		"⚠️ 2 targets need attention before an apply can run on them:\n"+
 		"  • prod/payments-002 — "+notPlanned+"\n"+
@@ -521,14 +521,14 @@ func TestWritePlanBody_RolloutNamesUnplannedMembersFirst(t *testing.T) {
 			Independent: true,
 			Groups:      []*apitypes.PlanMemberGroupResponse{{Members: []string{"prod/payments-001", "prod/payments-002"}, Primary: true, Changes: addColumnTo("region")}},
 			Attention: []*apitypes.PlanMemberAttentionResponse{
-				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned; see server logs for the cause, then plan again"},
+				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned. See server logs for the cause, then plan again"},
 			},
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assertBefore(t, out, "1 target needs attention before an apply can run on it:", "▸ targets prod/payments-001, prod/payments-002")
-	assert.Contains(t, out, "• prod/payments-003 — could not be planned; see server logs for the cause, then plan again")
+	assert.Contains(t, out, "• prod/payments-003 — could not be planned. See server logs for the cause, then plan again")
 }
 
 // An apply is gated on every member's plan: a rollout whose primary is
@@ -644,7 +644,7 @@ func TestApplyCmd_RefusesWhileARolloutMemberNeedsAttention(t *testing.T) {
 			Independent: true,
 			Groups:      []*apitypes.PlanMemberGroupResponse{{Members: paymentsTargets(1, 2), Primary: true, Changes: addColumnTo("region")}},
 			Attention: []*apitypes.PlanMemberAttentionResponse{
-				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned; see server logs for the cause, then plan again"},
+				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned. See server logs for the cause, then plan again"},
 			},
 		},
 	})
@@ -778,8 +778,8 @@ func TestApplyCmd_RefusesTargetsARolloutWideApplyCannotRunBesidePrimaryWork(t *t
 	assert.Contains(t, out, "apply -s "+schemaDir+" -e production --target us-main --allow-unsafe", "%s", out)
 	assert.NotContains(t, out, "--target us ", "a deployment's display name is not a selector")
 	assert.NotContains(t, out, "--target payments-002", "no apply runs a change its engine refuses")
-	assert.NotContains(t, out, "retry with", "no opt-in the server would refuse is suggested")
-	assert.Contains(t, out, "No apply can run the changes of the 1 target whose engine refuses them; change the schema files so each target's engine accepts them.", "%s", out)
+	assert.NotContains(t, out, "Retry with", "no opt-in the server would refuse is suggested")
+	assert.Contains(t, out, "No apply can run the changes of the 1 target whose engine refuses them. Change the schema files so each target's engine accepts them.", "%s", out)
 	assert.Contains(t, out, "Apply each other target on its own, under its own plan and its own consent:", "%s", out)
 	assert.NotContains(t, out, "then apply the rollout again", "the rollout stays refused while a target's engine refuses its change:\n%s", out)
 }
@@ -808,7 +808,7 @@ func TestApplyCmd_RefusesARolloutWhoseOnlyRefusalIsBlocked(t *testing.T) {
 
 	require.ErrorIs(t, runErr, ErrSilent)
 	assert.NotContains(t, *paths, "/api/apply")
-	assert.Contains(t, out, "No apply can run these changes; change the schema files so each target's engine accepts them.", "%s", out)
+	assert.Contains(t, out, "No apply can run these changes. Change the schema files so each target's engine accepts them.", "%s", out)
 	assert.NotContains(t, out, "--target", "%s", out)
 	assert.NotContains(t, out, "Apply each", "%s", out)
 }
@@ -852,7 +852,7 @@ func TestApplyCmd_JSONOutputNamesTheMembersThatNeedAttention(t *testing.T) {
 			Independent: true,
 			Groups:      []*apitypes.PlanMemberGroupResponse{{Members: paymentsTargets(1, 2), Primary: true, Changes: addColumnTo("region")}},
 			Attention: []*apitypes.PlanMemberAttentionResponse{
-				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned; see server logs for the cause, then plan again"},
+				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned. See server logs for the cause, then plan again"},
 			},
 		},
 	})
@@ -862,7 +862,7 @@ func TestApplyCmd_JSONOutputNamesTheMembersThatNeedAttention(t *testing.T) {
 	out := stripAnsi(captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) }))
 
 	require.Error(t, runErr)
-	assert.Equal(t, "1 of 3 rollout members cannot be applied as planned; resolve each one, then apply again: prod/payments-003 (could not be planned; see server logs for the cause, then plan again)", runErr.Error())
+	assert.Equal(t, "1 of 3 rollout members cannot be applied as planned. Resolve each one, then apply again: prod/payments-003 (could not be planned. See server logs for the cause, then plan again)", runErr.Error())
 	assert.NotContains(t, out, "• prod/payments-003", "the member list is not printed in JSON mode:\n%s", out)
 	assert.NotContains(t, *paths, "/api/apply")
 }
@@ -894,8 +894,8 @@ func TestApplyCmd_JSONOutputNamesTheRefusedTargets(t *testing.T) {
 
 	require.Error(t, runErr)
 	assert.Equal(t, "an apply of the whole rollout cannot run the plan of 2 of 3 rollout members: "+
-		"prod/payments-002 (carries changes its target's engine refuses; no apply runs it, so change the schema files); "+
-		`prod/payments-003 (carries an unsafe change for table "legacy" that the primary target's plan does not carry; run it with: `+cliname.Name()+" apply -s "+schemaDir+" -e production --target payments-003 --allow-unsafe)",
+		"prod/payments-002 (carries changes its target's engine refuses. No apply runs it, so change the schema files); "+
+		`prod/payments-003 (carries an unsafe change for table "legacy" that the primary target's plan does not carry. Run it with: `+cliname.Name()+" apply -s "+schemaDir+" -e production --target payments-003 --allow-unsafe)",
 		runErr.Error())
 	assert.NotContains(t, out, "Apply blocked", "the human refusal is not printed in JSON mode:\n%s", out)
 	assert.Equal(t, []string{"/api/status", "/api/plan"}, *paths, "no lock is checked or taken and no apply is requested")
@@ -927,7 +927,7 @@ func TestApplyCmd_JSONOutputNamesTheUnsafeChanges(t *testing.T) {
 
 			require.Error(t, runErr)
 			assert.NotErrorIs(t, runErr, ErrSilent, "nothing else reports the refusal in JSON mode")
-			assert.Equal(t, "apply blocked: 1 unsafe change(s) detected (legacy: drops a table); to proceed with these destructive changes, re-run with: "+cliname.Name()+" "+tc.rerun, runErr.Error())
+			assert.Equal(t, "apply blocked by 1 unsafe change(s) (legacy: drops a table). To proceed with these destructive changes, rerun with `"+cliname.Name()+" "+tc.rerun+"`.", runErr.Error())
 			assert.NotContains(t, out, "Apply blocked", "the human warning is not printed in JSON mode:\n%s", out)
 			assert.NotContains(t, *paths, "/api/apply")
 		})
@@ -1052,7 +1052,7 @@ func TestApplyCmd_RefusesAnUnsupportedMultiTargetShapeBeforeLocking(t *testing.T
 		"--defer-cutover on several targets": {
 			rollout:      &apitypes.PlanRolloutResponse{Members: 2, MultiTarget: true},
 			deferCutover: true,
-			want:         "--defer-cutover is not supported on an apply to more than one target; apply again without --defer-cutover, or apply one target with --target",
+			want:         "--defer-cutover is not supported on an apply to more than one target. Apply again without --defer-cutover, or apply one target with --target",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1088,4 +1088,34 @@ func TestApplyCmd_ConvergedUnsupportedMultiTargetShapeIsANoOp(t *testing.T) {
 	require.NoError(t, runErr)
 	assert.Contains(t, out, "No changes. Your schema is up-to-date.")
 	assert.Equal(t, []string{"/api/status", "/api/plan"}, *paths, "nothing is locked or applied:\n%s", out)
+}
+
+// Targets that each hold the database under a schema of their own and run
+// the same DDL read as one group, as they do on the PR comment: the heading
+// names each target beside its schema, and the DDL opens without a schema
+// header that would claim the first target's schema for all of them.
+func TestWritePlanBody_SameDDLUnderOwnSchemasReadsAsOneGroup(t *testing.T) {
+	changes := addColumnTo("region")
+	changes[0].Namespace = "orders_1_production"
+	changes[0].TableChanges[0].Namespace = "orders_1_production"
+	plan := &apitypes.PlanResponse{
+		Database: "orders",
+		Engine:   "spirit",
+		Changes:  changes,
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members:     2,
+			Independent: true,
+			Groups: []*apitypes.PlanMemberGroupResponse{{
+				Members:          []string{"prod/payments-001", "prod/payments-002"},
+				MemberNamespaces: []string{"orders_1_production", "orders_2_production"},
+				Primary:          true,
+				Changes:          changes,
+			}},
+		},
+	}
+
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
+	assert.Contains(t, out, "▸ all 2 targets\n  prod/payments-001 (orders_1_production),\n  prod/payments-002 (orders_2_production)\n", "%s", out)
+	assert.NotContains(t, out, "── orders_1_production ──", "%s", out)
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "the DDL is shown once")
 }

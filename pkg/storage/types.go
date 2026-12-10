@@ -490,6 +490,23 @@ type Check struct {
 	// Empty on per-database rows.
 	AggregateRender []byte `json:"-"`
 
+	// OutcomePublishToken is set by every write that records an apply's
+	// terminal outcome on the row, in the same statement, and names that
+	// write. It stays set until an aggregate fold that started after the
+	// write either writes the GitHub Check Run that gates the row's
+	// environment or finds that SchemaBot gates nothing on the PR, and
+	// clears it with ClearOutcomePublishToken. A row that still carries one
+	// has a stored outcome no Check Run is known to show, and terminal check
+	// reconciliation publishes it again. Empty when nothing is owed.
+	OutcomePublishToken string `json:"-"`
+
+	// WriteRevision counts the writes to the row since it was inserted. Every
+	// write that updates the row raises it, including one that stores the
+	// values the row already holds, so close cleanup can tell a rewrite from
+	// an untouched row when both carry the same whole-second timestamp.
+	// ListRemovableOnPRClose loads it; other reads do not.
+	WriteRevision int64 `json:"-"`
+
 	// CreatedAt is when the check was created.
 	CreatedAt time.Time
 
@@ -1432,6 +1449,14 @@ type Plan struct {
 	// about the other members, so an apply of it runs on that member alone.
 	NarrowedTo string
 
+	// NarrowedToShards names, in sorted order, the shards a plan narrowed to
+	// some of its shards was made for, as a canary rollout plans its first
+	// step. Empty for a plan of every shard it changes. A shard named here is
+	// that shard of every namespace the plan changes it in. An apply of the
+	// plan changes those shards alone and holds each namespace's finalizer,
+	// which waits for the apply that brings every shard the change.
+	NarrowedToShards []string
+
 	// PostingAt is when a PR comment rendering this plan was first about to be
 	// posted, recorded before the post and cleared when the post fails. With
 	// ShownAt nil it means the comment is still posting, or posted without
@@ -1952,6 +1977,15 @@ type Apply struct {
 	// on this apply's own row.
 	TakesOverApplyIDs []int64
 
+	// RecordsPendingDrops says this apply is being admitted on the plane that
+	// tracks its pending drops. CreateWithGroupedOperations then writes a
+	// pending drop for each table the apply drops in the transaction that
+	// creates it, and every other create path refuses an apply that sets it.
+	// A data plane's own apply for a dispatched
+	// operation leaves it unset, so only one plane ever drives a drop. It is
+	// never stored on the apply's row.
+	RecordsPendingDrops bool
+
 	// Engine is the schema change engine: "spirit", "planetscale", etc.
 	Engine string
 
@@ -2426,6 +2460,13 @@ type ApplyOptions struct {
 	// options.
 	ChangeEventApp string `json:"change_event_app,omitempty"`
 
+	// OriginApplyIdentifier names the apply as the control plane that
+	// dispatched it names it, so a resumed drive passes the engine the same
+	// origin as the first (engine.ApplyRequest.OriginApplyIdentifier). It is
+	// stored on the data plane's apply and kept out of engine options, and is
+	// empty when this server admitted the apply itself.
+	OriginApplyIdentifier string `json:"origin_apply_identifier,omitempty"`
+
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
 	AllowUnsafe bool `json:"allow_unsafe,omitempty"`
 
@@ -2485,6 +2526,13 @@ type ApplyOptions struct {
 	// recorded at creation and never read from caller options, so a rollback
 	// can tell an apply that changed one member from one that changed them all.
 	NarrowedTo string `json:"narrowed_to,omitempty"`
+
+	// NarrowedToShards names, in sorted order, the shards an apply narrowed to
+	// some of its plan's shards ran on. Empty for an apply of every shard the
+	// plan changes. It is recorded at creation from the plan and never read
+	// from caller options, so the apply's success is never read as the whole
+	// environment having the change.
+	NarrowedToShards []string `json:"narrowed_to_shards,omitempty"`
 
 	// OperationKeysLeadWithTarget marks an apply whose operations are each
 	// keyed behind their own target (storage.TargetOperationKey): a data-plane
@@ -2710,6 +2758,73 @@ func WithControlCommandID(metadata []byte, commandID string) ([]byte, error) {
 	return encoded, nil
 }
 
+// stopSentAtMetadataKey records on an apply's stop request when the latest
+// stop to reach it was sent. A start sent before then is refused, so a start
+// that is delivered late never undoes a stop sent after it (CO-4).
+const stopSentAtMetadataKey = "sent_at"
+
+// WithStopSentAt returns stop request metadata with sentAt recorded as when
+// its stop was sent, keeping a later time already recorded there, so the
+// record only moves forward. changed is false when metadata already records
+// sentAt or a later time, and metadata is then returned as it is.
+func WithStopSentAt(metadata []byte, sentAt time.Time) (updated []byte, changed bool, err error) {
+	payload := map[string]any{}
+	if len(metadata) > 0 {
+		if err := json.Unmarshal(metadata, &payload); err != nil {
+			return nil, false, fmt.Errorf("parse stop request metadata to record when the stop was sent: %w", err)
+		}
+	}
+	recorded, found, err := stopSentAtFromPayload(payload)
+	if err != nil {
+		return nil, false, err
+	}
+	if found && !sentAt.After(recorded) {
+		return metadata, false, nil
+	}
+	payload[stopSentAtMetadataKey] = sentAt.UTC().Format(time.RFC3339Nano)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode stop request metadata with when the stop was sent: %w", err)
+	}
+	return encoded, true, nil
+}
+
+// StopSentAt returns when the latest stop to reach this stop request was sent
+// (WithStopSentAt). found is false when the request records no time, as a
+// stop recorded by an older server does. Metadata that does not parse is an
+// error, so a start is never let through on a record that could not be read.
+func (r *ApplyControlRequest) StopSentAt() (sentAt time.Time, found bool, err error) {
+	if r == nil || len(r.Metadata) == 0 {
+		return time.Time{}, false, nil
+	}
+	payload := map[string]any{}
+	if err := json.Unmarshal(r.Metadata, &payload); err != nil {
+		return time.Time{}, false, fmt.Errorf("parse metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	sentAt, found, err = stopSentAtFromPayload(payload)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("read metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return sentAt, found, nil
+}
+
+// stopSentAtFromPayload reads the stop's sent time from decoded metadata.
+func stopSentAtFromPayload(payload map[string]any) (time.Time, bool, error) {
+	raw, found := payload[stopSentAtMetadataKey]
+	if !found {
+		return time.Time{}, false, nil
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return time.Time{}, false, fmt.Errorf("stop request %s is %T, not a timestamp", stopSentAtMetadataKey, raw)
+	}
+	sentAt, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("parse stop request %s %q: %w", stopSentAtMetadataKey, text, err)
+	}
+	return sentAt, true, nil
+}
+
 // NewControlCommandID names an operator command sent from another plane by
 // where it was issued (origin) and its place in the commands issued there
 // (sequence). Commands from one origin are ordered by sequence, so a data plane
@@ -2809,6 +2924,32 @@ func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error
 		return true, nil
 	}
 	return supersedesControlCommand(commandID, recorded), nil
+}
+
+// CommandRecordOutcome is what ControlRequestStore.RecordCommandOnObserved did
+// with the command it was asked to record.
+type CommandRecordOutcome string
+
+const (
+	// CommandRecorded means the command is now the one the request carries.
+	CommandRecorded CommandRecordOutcome = "recorded"
+	// CommandKept means the request keeps the command it already carries,
+	// because the given command is the same, an earlier one from the same
+	// origin, one with no order against it, or none at all.
+	CommandKept CommandRecordOutcome = "kept"
+	// CommandRevisionMoved means the request was re-armed after the caller read
+	// it. It is a later request and is left as it is.
+	CommandRevisionMoved CommandRecordOutcome = "revision_moved"
+	// CommandRequestMissing means the apply has no request for the operation.
+	CommandRequestMissing CommandRecordOutcome = "request_missing"
+)
+
+// CommandRecord is the answer of ControlRequestStore.RecordCommandOnObserved.
+// Request is the request as it stands after the call, in whatever status it
+// has reached, and is nil when Outcome is CommandRequestMissing.
+type CommandRecord struct {
+	Outcome CommandRecordOutcome
+	Request *ApplyControlRequest
 }
 
 // supersedesControlCommand reports whether the recorded command was issued
@@ -3213,6 +3354,45 @@ func (op *ApplyOperation) ParseProgressMetadata() (map[string]string, error) {
 	return metadata, nil
 }
 
+// Narrowed reports whether the apply ran on part of its environment: one
+// rollout member of several, or some shards of its one target. Either way its
+// success says nothing about the rest, so it never passes a check.
+func (o ApplyOptions) Narrowed() bool {
+	return o.NarrowedTo != "" || len(o.NarrowedToShards) > 0
+}
+
+// NormalizeShardNarrowing returns the shard names a plan or apply is narrowed
+// to in the form both record them: sorted, without repeats, and nil for a
+// narrowing to no shards, which is no narrowing at all.
+func NormalizeShardNarrowing(shards []string) []string {
+	if len(shards) == 0 {
+		return nil
+	}
+	normalized := slices.Clone(shards)
+	sort.Strings(normalized)
+	return slices.Compact(normalized)
+}
+
+// ShardsOutsideChanges reports how a shard narrowing falls outside the shards
+// a plan changes: the named shards the plan does not change, and whether the
+// narrowing names every shard the plan does change, which leaves none for
+// later. A shard changes when it carries changes of its own.
+func ShardsOutsideChanges(shards []ShardPlan, narrowing []string) (unchanged []string, namesEvery bool) {
+	changing := make(map[string]bool)
+	for _, shard := range shards {
+		if len(shard.Changes) > 0 {
+			changing[shard.Shard] = true
+		}
+	}
+	named := NormalizeShardNarrowing(narrowing)
+	for _, name := range named {
+		if !changing[name] {
+			unchanged = append(unchanged, name)
+		}
+	}
+	return unchanged, len(named) > 0 && len(named)-len(unchanged) == len(changing)
+}
+
 // ParseApplyOptions parses the JSON options into ApplyOptions.
 // Returns empty options if parsing fails or options is nil/empty.
 func ParseApplyOptions(data []byte) ApplyOptions {
@@ -3512,8 +3692,8 @@ type ApplyComment struct {
 // PlanComment tracks a plan comment posted on a PR so a newer plan comment for
 // the same database can retire it on GitHub. Rows are written only when a
 // comment is actually posted — a plan whose comment was suppressed leaves no
-// row. Retirement takes one of two forms: a comment whose head an apply owns
-// is minimized (collapsed in the PR timeline but still expandable as the
+// row. Retirement takes one of two forms: a comment an apply acted on is
+// minimized (collapsed in the PR timeline but still expandable as the
 // record of what was planned for that apply), while a comment no apply ever
 // acted on is deleted from the timeline entirely. The row itself is never
 // deleted, so the identifiers of a deleted comment remain available for
@@ -3578,7 +3758,9 @@ type PlanComment struct {
 	// fully visible on the PR.
 	DeletedAt *time.Time
 
-	// CreatedAt is when the comment was posted.
+	// CreatedAt is when the comment's row was recorded, just after GitHub
+	// published the comment, so the comment can have been on the PR a little
+	// earlier.
 	CreatedAt time.Time
 
 	// UpdatedAt is when this record last changed.
@@ -3795,7 +3977,9 @@ const (
 //     reconciler sweep terminalized a wedged row), but a later attempt could
 //     still succeed — the cause was transient or unproven. GitHub Redeliver
 //     reopens it. A synthesized row (SynthesizedWebhookDeliveryIDPrefix) has
-//     no Redeliver lever, so the reconciler re-synthesizes its head at once;
+//     no Redeliver lever, so the reconciler re-synthesizes its head at once,
+//     which reopens it and counts the reopen in Reopens, until the driver
+//     dead-letters a recovery that has been reopened too often;
 //     an organic row stops covering its head after
 //     WebhookEventFailedCoverageCoolOff, so the reconciler re-plans it even
 //     when nobody redelivers it.
@@ -4046,4 +4230,47 @@ type WebhookEvent struct {
 	// the PR: a crash, a listen-only repository, or a failed post leaves it set
 	// with no comment. Nil means no note was attempted.
 	QuotaWaitNotedAt *time.Time
+	// Reopens counts how many times a later Create of the same delivery GUID
+	// reopened this row after it had finished or been abandoned. Each reopen
+	// resets Attempts, so Reopens is the only count of how many attempt
+	// budgets the delivery has spent. For a synthesized recovery delivery it
+	// counts the recoveries of its head after the first.
+	Reopens int
+	// CommandProgress is what the PR comment command this delivery carries
+	// recorded, through RecordCommandPlan and the comment marks, about the
+	// plan it pinned and the comment that discloses it. Nil means no plan was
+	// recorded for this delivery.
+	CommandProgress *WebhookCommandProgress
+}
+
+// WebhookCommandPlan identifies the plan a PR comment command pinned on a
+// database lock while driving one delivery. It is what a later attempt at the
+// same delivery compares with the live lock to tell whether its pin is intact.
+type WebhookCommandPlan struct {
+	// PlanID is the plan the command made.
+	PlanID string
+	// PriorPendingPlanID is the lock's pending plan pin the command found
+	// before it pinned its own plan. Empty means the command found no lock, or
+	// a lock with no plan pinned.
+	PriorPendingPlanID string
+	// LockOwner is the lock owner the command pinned the plan under.
+	LockOwner string
+}
+
+// WebhookCommandProgress is a delivery's recorded plan and the progress of
+// the comment that discloses it to the pull request. Its timestamps are for
+// display: they can be stored at a precision of one second, so two of them
+// can tie. Test whether each is set rather than comparing them.
+type WebhookCommandProgress struct {
+	WebhookCommandPlan
+	// CommentPostingAt is when the command recorded that it was about to post
+	// the plan comment. It is written before the post, so a set value with no
+	// CommentPostedAt means a post was attempted and its result is unknown:
+	// the comment may or may not be on the PR.
+	CommentPostingAt *time.Time
+	// CommentPostedAt is when the command recorded the posted plan comment.
+	CommentPostedAt *time.Time
+	// CommentID is the GitHub ID of the posted plan comment, zero until
+	// CommentPostedAt is set.
+	CommentID int64
 }

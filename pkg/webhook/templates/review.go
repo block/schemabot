@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/schema"
@@ -124,7 +126,7 @@ func writeUncomparedApprovers(sb *strings.Builder, approvers []string) {
 		commits, approvals = "earlier commits", "those approvals do"
 	}
 	fmt.Fprintf(sb, "\n**This apply needs an approval of the latest commit.** %s approved %s. An earlier approval still counts when the PR's schema change is the same at the latest commit, but SchemaBot hit an error checking that, so %s not count. Operators can find the error in the server logs.\n",
-		joinWithAnd(mentions(approvers)), commits, approvals)
+		ui.JoinWithAnd(mentions(approvers)), commits, approvals)
 }
 
 // writeUnauthorizedApprovers says who approved the PR without being an
@@ -139,7 +141,7 @@ func writeUnauthorizedApprovers(sb *strings.Builder, data ReviewGateData) {
 		verb, approvals = "aren't authorized reviewers", "those approvals don't"
 	}
 	fmt.Fprintf(sb, "\n%s approved, but %s for `%s`, so %s count.\n",
-		joinWithAnd(mentions(data.UnauthorizedApprovers)), verb, data.Database, approvals)
+		ui.JoinWithAnd(mentions(data.UnauthorizedApprovers)), verb, data.Database, approvals)
 }
 
 // writeCommandAppApprovers says which command Apps approved the PR and that
@@ -154,7 +156,7 @@ func writeCommandAppApprovers(sb *strings.Builder, data ReviewGateData) {
 		what = "they are Apps that run SchemaBot commands, so their approvals never count"
 	}
 	fmt.Fprintf(sb, "\n%s approved, but %s. A person has to approve.\n",
-		joinWithAnd(mentions(data.CommandAppApprovers)), what)
+		ui.JoinWithAnd(mentions(data.CommandAppApprovers)), what)
 }
 
 // writeChangedApprovers says who approved an earlier commit, what changed
@@ -171,7 +173,7 @@ func writeChangedApprovers(sb *strings.Builder, data ReviewGateData) {
 	if plural {
 		commits, approvals, count = "earlier commits", "Those approvals", "count"
 	}
-	who := joinWithAnd(mentions(data.ChangedApprovers))
+	who := ui.JoinWithAnd(mentions(data.ChangedApprovers))
 
 	fmt.Fprintf(sb, "\n%s approved %s", who, commits)
 	switch {
@@ -198,13 +200,13 @@ func changedPathsClause(paths []string) string {
 	if len(paths) == 1 {
 		return "this PR's change to " + inlineCodeList(paths)[0] + " is different now"
 	}
-	return "this PR's changes to " + joinWithAnd(inlineCodeList(paths)) + " are different now"
+	return "this PR's changes to " + ui.JoinWithAnd(inlineCodeList(paths)) + " are different now"
 }
 
 // changedBaseClause says paths are unchanged since the approval but now build
 // on a different version of the base branch, so they run different DDL.
 func changedBaseClause(paths []string) string {
-	names := joinWithAnd(inlineCodeList(paths))
+	names := ui.JoinWithAnd(inlineCodeList(paths))
 	if len(paths) == 1 {
 		return names + " has not changed since then, but the base branch it builds on has, so applying it now would run different DDL."
 	}
@@ -234,9 +236,9 @@ func writeChangedStatements(sb *strings.Builder, changes []ChangedStatements, bu
 		// path goes in a <code> tag and is escaped as HTML.
 		fmt.Fprintf(sb, "\n<details>\n<summary>How <code>%s</code> changed since the approval</summary>\n\n",
 			html.EscapeString(flattenIdentifier(change.Path)))
-		writeCommitStatements(sb, "Approved at "+inlineCode(shortSHA(change.ApprovedSHA)), change.Dialect, change.Approved, budget)
+		writeCommitStatements(sb, "Approved at "+ui.CodeSpan(shortSHA(change.ApprovedSHA)), change.Dialect, change.Approved, budget)
 		sb.WriteString("\n")
-		writeCommitStatements(sb, "Latest commit "+inlineCode(shortSHA(change.HeadSHA)), change.Dialect, change.Head, budget)
+		writeCommitStatements(sb, "Latest commit "+ui.CodeSpan(shortSHA(change.HeadSHA)), change.Dialect, change.Head, budget)
 		sb.WriteString("\n</details>\n")
 	}
 }
@@ -312,14 +314,14 @@ func writeReviewersAndNextSteps(sb *strings.Builder, data ReviewGateData) {
 		}
 		teams := joinWithOr(mentions(operatorTeams))
 		if len(headApprovers) > 0 {
-			step += fmt.Sprintf(", or add %s to %s", joinWithAnd(mentions(headApprovers)), teams)
+			step += fmt.Sprintf(", or add %s to %s", ui.JoinWithAnd(mentions(headApprovers)), teams)
 			teams = "it"
 			if len(operatorTeams) > 1 {
 				teams = "one of them"
 			}
 		}
 		if len(data.UnauthorizedEarlierApprovers) > 0 {
-			step += fmt.Sprintf(", or add %s to %s and ask them to approve the latest commit", joinWithAnd(mentions(data.UnauthorizedEarlierApprovers)), teams)
+			step += fmt.Sprintf(", or add %s to %s and ask them to approve the latest commit", ui.JoinWithAnd(mentions(data.UnauthorizedEarlierApprovers)), teams)
 		}
 	}
 	fmt.Fprintf(sb, "1. %s\n", step)

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
@@ -17,6 +18,8 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/lint"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -25,7 +28,7 @@ import (
 
 // handlePlanCommand handles the "schemabot plan -e <env>" command. A non-empty
 // target narrows the plan to that one rollout member of the environment.
-func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
+func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target string, shards []string, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
 	ctx, cancel, client, err := h.commandBootstrap(context.Background(), repo, installationID)
 	if err != nil {
 		h.logger.Error("plan: failed to bootstrap command", "error", err)
@@ -160,10 +163,12 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		HeadSHA:           &schemaResult.HeadSHA,
 		SchemaPath:        schemaResult.SchemaPath,
 		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
+		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
 		IgnoreTables:      schemaResult.IgnoreTables,
 		DropTables:        schemaResult.DropTables,
 		SourceTrusted:     true,
 		Target:            target,
+		Shards:            shards,
 	}
 
 	// The databases sharing this one's schema must agree on who owns each
@@ -194,13 +199,14 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan refused by namespace placement"})
 		return
 	}
-	if narrowedPlanFailureLeavesEnvironmentCheck(err, target) {
-		// A plan narrowed to one target speaks for that target only, so its
-		// failure (an unknown target included) answers on the comment and leaves
-		// the environment's check as its last plan of every target recorded it.
-		api.PlanFailureLog(h.logger, err)("plan narrowed to one target failed; leaving the environment's check unchanged",
+	if narrowedPlanFailureLeavesEnvironmentCheck(err, target, shards) {
+		// A plan narrowed to one target or to some shards speaks for those
+		// alone, so its failure (an unknown target or a refused narrowing
+		// included) answers on the comment and leaves the environment's check
+		// as its last plan of everything recorded it.
+		api.PlanFailureLog(h.logger, err)("narrowed plan failed; leaving the environment's check unchanged",
 			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
-			"deployment", deployment, "environment", environment, "target", target, "error", err)
+			"deployment", deployment, "environment", environment, "target", target, "shards", shards, "error", err)
 		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, schemaResult.Type, err)
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan failed"})
 		return
@@ -226,7 +232,8 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		return
 	}
 
-	if planResp.NarrowedTo != "" {
+	h.annotatePlanRunningApply(ctx, planReq, planResp)
+	if planNarrowed(planResp) {
 		h.postNarrowedPlan(ctx, client, w, repo, pr, installationID, schemaResult, planResp, environment, databaseName, target, tenant, requestedBy)
 		return
 	}
@@ -241,7 +248,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 
 	// Build plan comment data
-	commentData := h.planCommentData(schemaResult, planResp, environment, tenant, requestedBy)
+	commentData := h.planCommentData(schemaResult, planResp, driftPreview, environment, tenant, requestedBy)
 	commentData.BaseSchema = h.planBaseSchema(ctx, client, repo, pr, schemaResult, environment)
 	commentData.ScopedDatabase = databaseName
 	commentData.DeploymentDrift = driftPreview
@@ -305,22 +312,24 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 }
 
 // postNarrowedPlan posts the comment for a plan narrowed to one rollout member
-// with --target. The plan covers that member alone, so it says nothing about
+// with --target, or to some shards with --shard. The plan covers that member
+// or those shards alone, so it says nothing about
 // whether the environment as a whole matches the PR: it records no stored
 // check state and does not recompute the aggregate, leaving the check exactly
 // where the last rollout-wide plan or apply put it (MG-12). Review-time drift
 // is not rolled up either, because the rollup compares every deployment to the
 // rollout's primary member and this plan is not of the primary.
 func (h *Handler) postNarrowedPlan(ctx context.Context, client *ghclient.InstallationClient, w http.ResponseWriter, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, databaseName, target, tenant, requestedBy string) {
-	h.logger.Info("plan narrowed to one target; stored check state and the aggregate check are left unchanged",
+	h.logger.Info("narrowed plan posted; stored check state and the aggregate check are left unchanged",
 		"repo", repo, "pr", pr, "database", schemaResult.Database, "environment", environment,
-		"target", target, "narrowed_to", planResp.NarrowedTo, "plan_id", planResp.PlanID, "head_sha", schemaResult.HeadSHA)
-	commentData := h.planCommentData(schemaResult, planResp, environment, tenant, requestedBy)
+		"target", target, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards,
+		"plan_id", planResp.PlanID, "head_sha", schemaResult.HeadSHA)
+	commentData := h.planCommentData(schemaResult, planResp, nil, environment, tenant, requestedBy)
 	commentData.BaseSchema = h.planBaseSchema(ctx, client, repo, pr, schemaResult, environment)
 	commentData.ScopedDatabase = databaseName
-	commentData.Target = target
+	narrowPlanComment(&commentData, planResp, target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, nil, repo, pr, environment)
-	h.annotatePlanFreezes(ctx, &commentData, planResp, schemaResult.Database, environment, true, repo, pr)
+	h.annotatePlanFreezes(ctx, &commentData, planResp, schemaResult.Database, environment, planResp.NarrowedTo != "", repo, pr)
 	if commentData.OffersApply() {
 		commentData.ApplyAuthorization = h.applyAuthorizationForPlanComment(ctx, client, repo, pr, schemaResult.Database, requestedBy)
 	}
@@ -392,12 +401,13 @@ func planRefusedBySourcePolicy(err error) bool {
 }
 
 // narrowedPlanFailureLeavesEnvironmentCheck reports whether a failed plan was
-// narrowed to one target and failed for that target alone, so the
-// environment's check stays as its last plan of every target recorded it. A
+// narrowed to one target or to some shards and failed for those alone, so the
+// environment's check stays as its last plan of everything recorded it. A
 // source policy refusal is not such a failure: the policy refuses the pull
-// request's source for the database, whichever target the plan named.
-func narrowedPlanFailureLeavesEnvironmentCheck(err error, target string) bool {
-	if err == nil || target == "" {
+// request's source for the database, whichever target or shards the plan
+// named.
+func narrowedPlanFailureLeavesEnvironmentCheck(err error, target string, shards []string) bool {
+	if err == nil || (target == "" && len(shards) == 0) {
 		return false
 	}
 	return !planRefusedBySourcePolicy(err)
@@ -902,6 +912,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			HeadSHA:           &schemaResult.HeadSHA,
 			SchemaPath:        schemaResult.SchemaPath,
 			IgnoredNamespaces: schemaResult.IgnoredNamespaces,
+			IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
 			IgnoreTables:      schemaResult.IgnoreTables,
 			DropTables:        schemaResult.DropTables,
 			SourceTrusted:     true,
@@ -947,6 +958,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			continue
 		}
 
+		h.annotatePlanRunningApply(ctx, planReq, planResp)
 		// Roll up every deployment's diff against the primary plan so drift on a
 		// non-primary deployment fails the check closed at review time.
 		drift, driftPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
@@ -985,7 +997,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			headSHA = sha
 		}
 
-		commentData := h.planCommentData(schemaResult, planResp, env, tenant, requestedBy)
+		commentData := h.planCommentData(schemaResult, planResp, driftPreview, env, tenant, requestedBy)
 		plannedSchemas[env] = schemaResult
 		commentData.ScopedDatabase = planCommentDatabaseFlag(databaseName, schemaDatabase, isAutoPlan, commandScopeDatabases)
 		h.annotateAttributedChanges(ctx, client, &commentData, planResp, driftPreview, repo, pr, env)
@@ -1166,12 +1178,20 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 
 	// Who can apply is read only once the comment is certain to post, so a
 	// refresh that keeps the visible comment makes no team lookups.
+	authorizationStart := time.Now()
 	if multiEnvData.OffersApply() {
 		multiEnvData.ApplyAuthorization = h.applyAuthorizationForPlanComment(ctx, client, repo, pr, multiEnvData.Database, h.planCommentReader(ctx, client, repo, pr, requestedBy))
 	}
+	authorizationMS := time.Since(authorizationStart).Milliseconds()
 
 	// Post a single combined comment
-	h.postTrackedPlanComment(repo, pr, installationID, slot, templates.RenderMultiEnvPlanComment(multiEnvData))
+	renderStart := time.Now()
+	body := templates.RenderMultiEnvPlanComment(multiEnvData)
+	h.logger.Info("plan comment rendered",
+		"repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType,
+		"head_sha", slot.HeadSHA, "environments", len(slot.Environments), "rendered_bytes", len(body),
+		"authorization_ms", authorizationMS, "render_ms", time.Since(renderStart).Milliseconds())
+	h.postTrackedPlanComment(repo, pr, installationID, slot, body)
 }
 
 // planCommentUpToDate reports whether the plan shows nothing to act on: no
@@ -1845,6 +1865,21 @@ func markRefused(ks *templates.KeyspaceChangeData, statement string, refused boo
 	ks.Refused[statement] = true
 }
 
+// runningApplyNotice is the plan comment's notice for the apply the plan
+// response names, nil when it names none. repo and pr are the comment's PR.
+func runningApplyNotice(running *apitypes.RunningApplyResponse, repo string, pr int) *templates.RunningApplyNotice {
+	if running == nil || running.ApplyID == "" {
+		return nil
+	}
+	return &templates.RunningApplyNotice{
+		ApplyID:     running.ApplyID,
+		State:       running.State,
+		Repository:  running.Repository,
+		PullRequest: running.PullRequest,
+		FromThisPR:  running.PullRequest > 0 && running.PullRequest == pr && strings.EqualFold(running.Repository, repo),
+	}
+}
+
 // addChangeNotes records the engine's notes about statement on ks, for the
 // plan to show above the statement's SQL.
 func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []string) {
@@ -1934,28 +1969,75 @@ func planTableSizes(schema *ghclient.SchemaRequestResult, sc *apitypes.SchemaCha
 // commandPlanCommentData builds the plan comment a command posts, stamped with
 // the time the command was posted. Its "Requested by" line then reads when the
 // operator asked, however long planning took, rather than when it rendered.
-func (h *Handler) commandPlanCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, result CommandResult) templates.PlanCommentData {
-	data := h.planCommentData(schemaResult, planResp, environment, result.Tenant, requestedBy)
+func (h *Handler) commandPlanCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData, environment, requestedBy string, result CommandResult) templates.PlanCommentData {
+	data := h.planCommentData(schemaResult, planResp, rollout, environment, result.Tenant, requestedBy)
 	data.RequestedAt = result.RequestedAt
 	return data
 }
 
 // planCommentData builds the plan comment this server posts, stating how many
-// of the apply's operations its drivers run at once.
-func (h *Handler) planCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, tenant, requestedBy string) templates.PlanCommentData {
+// of the apply's operations its drivers run at once. Rollout is the rollout's
+// review-time drift preview, nil for a plan of one target; it supplies the
+// namespaces ignore_namespaces kept out on the other targets, whether or not
+// the comment renders the other targets' plans.
+func (h *Handler) planCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData, environment, tenant, requestedBy string) templates.PlanCommentData {
 	data := buildPlanCommentData(schemaResult, planResp, environment, tenant, requestedBy, h.agentHint(), h.cliName())
-	data.OperationsAtOnce = h.operationsAtOnce()
+	data.OperationsAtOnce = h.plannedOperationsAtOnce(environment, plannedDeployments(planResp, rollout)...)
+	data.IgnoredNamespaces = excludedNamespaces(schemaResult, planResp, rollout)
+	h.warnUnmatchedIgnoreNamespaces(schemaResult, environment, data.IgnoredNamespaces)
 	return data
 }
 
-// operationsAtOnce is how many of an apply's operations this server's drivers
-// run at once. The drivers that run an apply are this server's and its peers',
-// which share its config and so its per-apply limit.
-func (h *Handler) operationsAtOnce() int {
+// excludedNamespaces returns the namespaces ignore_namespaces kept out of the
+// plan (see presentation.ExcludedNamespaces), from the directories an entry
+// removed, the primary plan, and every other rollout target.
+func excludedNamespaces(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData) []string {
+	var members []string
+	if rollout != nil {
+		members = rollout.IgnoredManagedNamespaces
+	}
+	return presentation.ExcludedNamespaces(schemaResult.IgnoredNamespaces, planResp.ExcludedManagedNamespaces(), members)
+}
+
+// warnUnmatchedIgnoreNamespaces logs the ignore_namespaces entries that
+// excluded nothing from the plan. Such an entry is a typo, a case mismatch, or
+// a stale entry for a namespace no target holds, and the namespace it names is
+// fully reconciled, so the config implies an exclusion that is not happening.
+func (h *Handler) warnUnmatchedIgnoreNamespaces(schemaResult *ghclient.SchemaRequestResult, environment string, excluded []string) {
+	unmatched := schema.UnmatchedIgnoreEntries(schemaResult.IgnoreNamespaces, environment, excluded)
+	if len(unmatched) == 0 {
+		return
+	}
+	h.logger.Warn("ignore_namespaces entries matched no namespace and excluded nothing",
+		"repo", schemaResult.Repository, "pr", schemaResult.PullRequest, "database", schemaResult.Database,
+		"environment", environment, "schema_root", schemaResult.SchemaPath, "unmatched_entries", unmatched)
+}
+
+// plannedOperationsAtOnce is how many of a planned apply's operations could run
+// at once in environment across deployments. The drivers that claim an apply
+// are this server's and its peers', which share its config and so its
+// per-apply limit, and a remote deployment that runs fewer of its operations
+// at once holds its share lower. A plan does not yet say how many operations
+// each deployment runs, so each is counted as able to fill the server's limit.
+func (h *Handler) plannedOperationsAtOnce(environment string, deployments ...string) int {
 	if h.service == nil {
 		return 0
 	}
-	return h.service.Config().OperationsAtOnce()
+	serverCap := h.service.Config().OperationsAtOnce()
+	operationsByDeployment := make(map[string]int, len(deployments))
+	for _, deployment := range deployments {
+		operationsByDeployment[deployment] = serverCap
+	}
+	return h.service.OperationsAtOnceFor(environment, operationsByDeployment)
+}
+
+// operationsAtOnceForApply is operationsAtOnce over a running apply's own
+// operation rows.
+func (h *Handler) operationsAtOnceForApply(apply *storage.Apply, ops []*storage.ApplyOperation) int {
+	if h.service == nil {
+		return 0
+	}
+	return h.service.OperationsAtOnceForApply(apply, ops)
 }
 
 // buildPlanCommentData converts plan results into template data.
@@ -1974,6 +2056,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		IgnoredNamespaces:   schema.IgnoredNamespaces,
 		PlanID:              planResp.PlanID,
 		UnmatchedDropTables: planResp.UnmatchedDropTables,
+		RunningApply:        runningApplyNotice(planResp.RunningApply, schema.Repository, schema.PullRequest),
 	}
 	for _, change := range planResp.Changes {
 		if change == nil || len(change.RollbackBlockers) == 0 {
@@ -2165,4 +2248,19 @@ func multiEnvPlanIDs(data templates.MultiEnvPlanCommentData) []string {
 		}
 	}
 	return ids
+}
+
+// plannedDeployments names the deployments a plan's apply would run on: the
+// plan's own and, for a rollout, every member's.
+func plannedDeployments(planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData) []string {
+	var deployments []string
+	if planResp != nil {
+		deployments = append(deployments, planResp.Deployment)
+	}
+	if rollout != nil {
+		for _, member := range rollout.Deployments {
+			deployments = append(deployments, member.Deployment)
+		}
+	}
+	return deployments
 }

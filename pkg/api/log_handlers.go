@@ -259,9 +259,9 @@ func (sc logScope) operations(where string, ops []*storage.ApplyOperation) ([]in
 	}
 	shards := storage.DistinctOperationShards(ops)
 	if len(shards) == 0 {
-		return nil, fmt.Sprintf("%s runs no per-shard operations; omit shard", where)
+		return nil, fmt.Sprintf("%s runs no per-shard operations. Omit shard", where)
 	}
-	return nil, fmt.Sprintf("shard %q has no operations in %s; its shards are %s", sc.shard, where, strings.Join(shards, ", "))
+	return nil, fmt.Sprintf("shard %q has no operations in %s. Its shards are %s", sc.shard, where, strings.Join(shards, ", "))
 }
 
 // targetNotInApplyMessage names the targets ops do run on, so a mistyped
@@ -270,9 +270,9 @@ func (sc logScope) operations(where string, ops []*storage.ApplyOperation) ([]in
 func targetNotInApplyMessage(where string, ops []*storage.ApplyOperation, target string) string {
 	targets := storage.DistinctOperationTargets(ops)
 	if len(targets) == 0 {
-		return fmt.Sprintf("%s has no per-target operations; omit target", where)
+		return fmt.Sprintf("%s has no per-target operations. Omit target", where)
 	}
-	return fmt.Sprintf("target %q has no operations in %s; its targets are %s", target, where, strings.Join(targets, ", "))
+	return fmt.Sprintf("target %q has no operations in %s. Its targets are %s", target, where, strings.Join(targets, ", "))
 }
 
 type deploymentLogFetch struct {
@@ -398,11 +398,11 @@ func (s *Service) handleDeploymentLogs(w http.ResponseWriter, r *http.Request, a
 		s.logger.Error("failed to resolve deployment for data-plane logs",
 			append(apply.LogAttrs(),
 				"operation", deploymentLogsOperation, "operation_deployment", deployment, "error", err)...)
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot resolve deployment %q; check server logs", deployment))
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot resolve deployment %q. Check server logs", deployment))
 		return
 	}
 	if !client.IsRemote() {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("deployment %q is local-only; omit --deployment to read control-plane logs", deployment))
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("deployment %q is local-only. Omit --deployment to read control-plane logs", deployment))
 		return
 	}
 	fetches, undispatched := deploymentLogFetches(apply, ops, deployment)
@@ -436,7 +436,7 @@ func (s *Service) handleDeploymentLogs(w http.ResponseWriter, r *http.Request, a
 				"operation", deploymentLogsOperation, "operation_deployment", deployment, "operation_key", op.OperationKey, "target", op.Target)...)
 	}
 	if len(fetches) == 0 {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("deployment %q has no remote operation logs; omit --deployment to read control-plane logs", deployment))
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("deployment %q has no remote operation logs. Omit --deployment to read control-plane logs", deployment))
 		return
 	}
 	result := &apitypes.DeploymentLogsResponse{ApplyID: apply.ApplyIdentifier, Deployment: deployment, Target: scope.target, Shard: scope.shard, Sources: []*apitypes.DeploymentLogSource{}, Errors: []*apitypes.DeploymentLogError{}}
@@ -521,12 +521,12 @@ func deploymentLogEntry(applyID string, log *ternv1.ApplyLog) (*apitypes.LogEntr
 // log reads needs an upgrade, and one that finds nothing to read for the
 // requested scope will answer the same way every time.
 func deploymentLogError(fetch *deploymentLogFetch, scope logScope, err error) *apitypes.DeploymentLogError {
-	result := &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeReadFailed, Reason: apitypes.DeploymentLogReasonReadFailed, Message: "Data-plane logs could not be read; check server logs and retry."}
+	result := &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeReadFailed, Reason: apitypes.DeploymentLogReasonReadFailed, Message: "Data-plane logs could not be read. Check server logs and retry."}
 	switch status.Code(err) {
 	case codes.Unimplemented:
 		result.Code = apitypes.DeploymentLogCodeUnsupported
 		result.Reason = apitypes.DeploymentLogReasonUpgradeRequired
-		result.Message = "The selected data plane does not support log reads; upgrade it and retry."
+		result.Message = "The selected data plane does not support log reads. Upgrade it and retry."
 	case codes.NotFound:
 		result.Code = apitypes.DeploymentLogCodeNotFound
 		result.Reason = apitypes.DeploymentLogReasonNotFound
@@ -541,9 +541,9 @@ func deploymentLogError(fetch *deploymentLogFetch, scope logScope, err error) *a
 // without the shard is the way to see the source's entries.
 func remoteLogNotFoundMessage(scope logScope) string {
 	if scope.shard != "" {
-		return "The selected data plane records no operation on this shard; read the log without --shard."
+		return "The selected data plane records no operation on this shard. Read the log without --shard."
 	}
-	return "The selected data plane has no log for this apply; check server logs."
+	return "The selected data plane has no log for this apply. Check server logs."
 }
 
 // deploymentLogsOperation and engineLogsOperation name the two callers of the
@@ -558,20 +558,20 @@ const (
 // deploymentLogTargetUnsupportedError reports a source whose data plane did
 // not narrow a target-scoped read, because it predates target reads.
 func deploymentLogTargetUnsupportedError(fetch *deploymentLogFetch) *apitypes.DeploymentLogError {
-	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeUnsupported, Reason: apitypes.DeploymentLogReasonUpgradeRequired, Message: "The selected data plane does not support reading one target's logs; upgrade it or omit --target."}
+	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeUnsupported, Reason: apitypes.DeploymentLogReasonUpgradeRequired, Message: "The selected data plane does not support reading one target's logs. Upgrade it or omit --target."}
 }
 
 // deploymentLogShardUnsupportedError reports a source whose data plane did
 // not narrow a shard-scoped read, because it predates shard reads.
 func deploymentLogShardUnsupportedError(fetch *deploymentLogFetch) *apitypes.DeploymentLogError {
-	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeUnsupported, Reason: apitypes.DeploymentLogReasonUpgradeRequired, Message: "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard."}
+	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeUnsupported, Reason: apitypes.DeploymentLogReasonUpgradeRequired, Message: "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard."}
 }
 
 // deploymentLogRecordError reports a source whose log records could not be
 // decoded. Unlike a transport failure, retrying cannot help — the data plane
 // returned records the control plane does not understand.
 func deploymentLogRecordError(fetch *deploymentLogFetch) *apitypes.DeploymentLogError {
-	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeMalformed, Reason: apitypes.DeploymentLogReasonMalformed, Message: "The data plane returned log records SchemaBot could not decode; check server logs."}
+	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeMalformed, Reason: apitypes.DeploymentLogReasonMalformed, Message: "The data plane returned log records SchemaBot could not decode. Check server logs."}
 }
 
 // recordDeploymentLogFailure logs a data-plane read that failed. The caller

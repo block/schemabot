@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -74,7 +75,9 @@ func PreviewCommentSummaryPostgresMultiStatementFailed() string {
 	data := samplePostgresApplyData(state.Apply.Failed, tables)
 	data.StartedAt = sampleTime().Add(-3 * time.Minute).UTC().Format(time.RFC3339)
 	data.CompletedAt = sampleTime().UTC().Format(time.RFC3339)
-	data.ErrorMessage = "table users failed: schema change failed: canceling statement due to lock timeout"
+	data.ErrorMessage = presentation.TableFailedReason(
+		presentation.QualifiedTableName(tables[1].Namespace, tables[1].TableName),
+		"schema change failed: canceling statement due to lock timeout")
 	return RenderApplySummaryComment(data)
 }
 
@@ -97,7 +100,7 @@ func PreviewCommentSummaryPostgresSetNotNullFailed() string {
 	})
 	data.StartedAt = sampleTime().Add(-1 * time.Minute).UTC().Format(time.RFC3339)
 	data.CompletedAt = sampleTime().UTC().Format(time.RFC3339)
-	data.ErrorMessage = "existing rows in \"orders\" hold NULL in column \"coupon_code\", which NOT NULL does not allow; " +
-		"list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again"
+	data.ErrorMessage = "existing rows in \"orders\" hold `NULL` in column \"coupon_code\", which `NOT NULL` does not allow. " +
+		"List them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`. Give each of them a value, then apply again"
 	return RenderApplySummaryComment(data)
 }
