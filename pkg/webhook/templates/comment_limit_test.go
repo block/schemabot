@@ -923,3 +923,19 @@ func TestPlanCommentRowsKeepEachTargetsOwnDisclosures(t *testing.T) {
 	assert.Contains(t, body, "On target `us/shop_001`:\n\n⚠️ **Applying destroys work in progress**")
 	assert.Contains(t, body, "**Check before applying**: 1 destructive change SchemaBot cannot attribute to this PR")
 }
+
+// A rollout listed by row can still hold a group whose targets run the same
+// DDL under schemas of their own. Each target's row names the schema that
+// target runs the plan under, not the first target's.
+func TestPlanCommentRowsNameEachGroupedTargetsOwnSchema(t *testing.T) {
+	data := planRolloutTargetRowsData(200)
+	drift := data.DeploymentDrift
+	drift.Plans[0].Members = []string{"us/shop_001", "us/shop_002"}
+	drift.Plans[0].MemberNamespaces = []string{"shop_001", "shop_002"}
+	drift.Plans = slices.Delete(drift.Plans, 1, 2)
+
+	body := RenderPlanComment(data)
+	require.Contains(t, body, "| Target | Schemas | Changes | Plan |", "the rollout is listed by row")
+	assert.Contains(t, body, "| `us/shop_001` | `shop_001` | 1 create, 1 alter · 1 unsafe | `plan_001` |")
+	assert.Contains(t, body, "| `us/shop_002` | `shop_002` | 1 create, 1 alter · 1 unsafe | `plan_001` |")
+}

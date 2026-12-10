@@ -64,9 +64,9 @@ func TestE2EPlanEngineRefusalFailsCheckAndExplainsOnComment(t *testing.T) {
 
 	// The PR comment shows the engine's refusal, not the fixed line an
 	// unrecognized failure gets, and no detail of the target. The comment
-	// escapes the refusal's quotes as HTML entities, which GitHub renders as
-	// quotes.
-	refusal := fmt.Sprintf("table \"orders\" is declared by both schema files \"%[1]s/orders.sql\" and \"%[1]s/orders_extras.sql\". Declare each table in exactly one schema file", dbName)
+	// shows the quoted table name as inline code and escapes the quotes
+	// around each file path as HTML entities, which GitHub renders as quotes.
+	refusal := fmt.Sprintf("table `orders` is declared by both schema files \"%[1]s/orders.sql\" and \"%[1]s/orders_extras.sql\". Declare each table in exactly one schema file", dbName)
 	comment := awaitCommentContaining(t, result, "> "+html.EscapeString(refusal))
 	assert.Contains(t, comment, "## ❌ Plan Failed")
 	assert.NotContains(t, comment, unexpectedFailureMessage)

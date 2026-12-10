@@ -497,8 +497,9 @@ func cleanSingleLintReason(reason string) string {
 }
 
 // Lint and safety messages quote SQL identifiers and types with double
-// quotes ("idx_category", "varchar"). The token pattern is restricted to
-// identifier and type characters — including the comma and single quote that
+// quotes ("idx_category", "varchar", "orders-001"). The token pattern is
+// restricted to identifier and type characters — including the hyphen that
+// target and database names carry, and the comma and single quote that
 // parameterised and enumerated types carry ("decimal(10,2)",
 // "enum('active','archived')") — so prose in quotes ("should not be
 // dropped") is left alone. Two quoted shapes carry spaces and are still
@@ -508,9 +509,9 @@ func cleanSingleLintReason(reason string) string {
 // double quote inside a token is how PostgreSQL spells a quote in a name
 // ("a""b"), so it stays part of the one identifier.
 var (
-	doubleQuotedIdentifier = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),']|"")+)"`)
+	doubleQuotedIdentifier = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),'-]|"")+)"`)
 	quotedSQLFragment      = regexp.MustCompile(`"((?:ALTER|CREATE|DROP|RENAME|TRUNCATE|DISCARD|COALESCE)\b[^"]*)"`)
-	quotedTokenWithSuffix  = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),']|"")+(?: (?:unsigned|signed|zerofill|precision|varying|DESC))+)"`)
+	quotedTokenWithSuffix  = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),'-]|"")+(?: (?:unsigned|signed|zerofill|precision|varying|DESC))+)"`)
 )
 
 // ansiEscapeRe matches ANSI terminal escape sequences (colors, cursor

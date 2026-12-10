@@ -253,6 +253,11 @@ func TestCodeQuoteIdentifiers(t *testing.T) {
 			expect: "Index `idx_status` should be made invisible before dropping",
 		},
 		{
+			name:   "hyphenated target name",
+			input:  `target "orders-001" selects namespace "ns_2"`,
+			expect: "target `orders-001` selects namespace `ns_2`",
+		},
+		{
 			name:   "double-quoted type name",
 			input:  `Using "varchar" as primary key is discouraged`,
 			expect: "Using `varchar` as primary key is discouraged",
