@@ -10,14 +10,18 @@ import (
 )
 
 // WritePendingDropRestore writes what a restore renamed back and, on a
-// database with several targets, which targets still hold their copy.
+// database with several targets, which targets still hold their copy and which
+// an earlier run of the same restore already restored.
 func WritePendingDropRestore(resp *apitypes.PendingDropRestoreResponse) {
-	var restored, notRestored, noCopy []apitypes.PendingDropRestoreTarget
+	var restored, already, notRestored, noCopy []apitypes.PendingDropRestoreTarget
 	var copies []apitypes.PendingDropCopy
 	for _, target := range resp.Targets {
 		switch target.Outcome {
 		case apitypes.PendingDropRestoreRestored:
 			restored = append(restored, target)
+		case apitypes.PendingDropRestoreAlreadyRestored:
+			restored = append(restored, target)
+			already = append(already, target)
 		case apitypes.PendingDropRestoreNotRestored:
 			notRestored = append(notRestored, target)
 		case apitypes.PendingDropRestoreNoCopy:
@@ -29,6 +33,10 @@ func WritePendingDropRestore(resp *apitypes.PendingDropRestoreResponse) {
 	holding := len(restored) + len(notRestored)
 
 	switch {
+	case len(already) > 0 && len(already) == holding:
+		fmt.Printf("%s was already restored.\n", table)
+	case len(already) > 0:
+		writeRetriedRestoreHeadline(table, len(restored)-len(already), len(restored), holding)
 	case holding <= 1 && len(notRestored) == 0:
 		fmt.Printf("Restored %s.\n", table)
 	case len(restored) == 0 && holding == 1:
@@ -62,6 +70,20 @@ func WritePendingDropRestore(resp *apitypes.PendingDropRestoreResponse) {
 	// restored one, and the next plan drops it until the file is back.
 	if source := restoredSourceTable(copies); source != "" {
 		fmt.Printf("Now restore %s.sql in the schema repository. Without it, the next plan drops the table again.\n", source)
+	}
+}
+
+// writeRetriedRestoreHeadline writes the headline of a restore run again after
+// an earlier run restored some targets: how many this run renamed back, and
+// how many of the targets holding a copy are now restored.
+func writeRetriedRestoreHeadline(table string, renamed, restored, holding int) {
+	switch {
+	case restored < holding:
+		fmt.Printf("Restored %s on %d more %s. %d of %d targets are restored.\n", table, renamed, ui.Pluralize("target", renamed), restored, holding)
+	case renamed == 1:
+		fmt.Printf("Restored %s on the last target. All %d targets are restored.\n", table, holding)
+	default:
+		fmt.Printf("Restored %s on the %d remaining targets. All %d targets are restored.\n", table, renamed, holding)
 	}
 }
 
