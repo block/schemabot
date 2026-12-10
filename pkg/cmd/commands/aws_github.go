@@ -278,8 +278,15 @@ type demoPR struct {
 
 // openDemoPR commits the sample's first change on a new branch and opens a
 // pull request for it, all through GitHub's API, so it needs no checkout.
+// The change replaces the whole file, so it goes in only while the file is
+// still the shop sample's: anything else someone committed to it would be
+// undone by the demo.
 func openDemoPR(ctx context.Context, gh ghCLI, fullName, engine string) (demoPR, error) {
 	file, content, err := awsdeploy.SampleChange(engine)
+	if err != nil {
+		return demoPR{}, err
+	}
+	sample, err := awsdeploy.SampleSchema(engine)
 	if err != nil {
 		return demoPR{}, err
 	}
@@ -297,6 +304,16 @@ func openDemoPR(ctx context.Context, gh ghCLI, fullName, engine string) (demoPR,
 	if err := ghJSON(ctx, gh, nil, &base, "api", "repos/"+fullName+"/git/ref/heads/"+repo.DefaultBranch); err != nil {
 		return demoPR{}, fmt.Errorf("read branch %s: %w", repo.DefaultBranch, err)
 	}
+	filePath := path.Join(sampleSchemaDir, file)
+	current, found, err := repoFile(ctx, gh, fullName, filePath, base.Object.SHA)
+	switch {
+	case err != nil:
+		return demoPR{}, err
+	case !found:
+		return demoPR{}, fmt.Errorf("%s has no %s, so the demo change has nothing to change. Run create again and choose a new test repository", fullName, filePath)
+	case strings.TrimSpace(current.Text) != strings.TrimSpace(sample[file]):
+		return demoPR{}, fmt.Errorf("%s in %s is no longer the %s shop sample's, and the demo change would undo the edits. Run create again and choose a new test repository", filePath, fullName, engineTitle(engine))
+	}
 	branch, err := freeDemoBranch(ctx, gh, fullName)
 	if err != nil {
 		return demoPR{}, err
@@ -309,13 +326,8 @@ func openDemoPR(ctx context.Context, gh ghCLI, fullName, engine string) (demoPR,
 	}); err != nil {
 		return demoPR{}, fmt.Errorf("create branch %s: %w", branch, err)
 	}
-	filePath := path.Join("schema", file)
-	var current struct {
-		SHA string `json:"sha"`
-	}
-	if err := ghJSON(ctx, gh, nil, &current, "api", "repos/"+fullName+"/contents/"+filePath+"?ref="+branch); err != nil {
-		return demoPR{}, fmt.Errorf("read %s: %w", filePath, err)
-	}
+	// The branch starts at the commit just read, so the file on it is the
+	// same blob.
 	update, err := json.Marshal(map[string]any{
 		"message": "Add a note column to orders",
 		"content": base64.StdEncoding.EncodeToString([]byte(content)),
