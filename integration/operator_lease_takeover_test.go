@@ -29,6 +29,8 @@ import (
 )
 
 // leaseTakeoverPollDeadline bounds each wait in the lease takeover scenario.
+// The wait for the reclaiming drive to finish is bounded per stretch without
+// progress instead, since that drive copies most of the table again.
 const leaseTakeoverPollDeadline = 30 * time.Second
 
 // leaseTakeoverSeedRows sizes the table so the original copy is still running
@@ -282,7 +284,7 @@ func testLeaseTakeoverDoesNotOrphanTheEngineRun(t *testing.T, deferCutover bool)
 	originalAlive := true
 	cutoverRequested := false
 	refusedClaimAged := false
-	testutil.Poll(t, leaseTakeoverPollDeadline, 50*time.Millisecond, func() bool {
+	settled := func() bool {
 		holder := spiritLockHolder(t, ctx, target, appDBName, table)
 		current, err := shared.Applies().Get(ctx, apply.ID)
 		require.NoError(t, err)
@@ -319,9 +321,25 @@ func testLeaseTakeoverDoesNotOrphanTheEngineRun(t *testing.T, deferCutover bool)
 			cutoverRequested = true
 		}
 		return !originalAlive && state.IsTerminalApplyState(current.State)
+	}
+	lastObserved := func() string {
+		return fmt.Sprintf("original copy alive=%t, last state %q attempt %d: %s",
+			originalAlive, last.State, last.Attempt, last.ErrorMessage)
+	}
+
+	// The displaced driver brings its copy down promptly once it learns it
+	// was displaced.
+	testutil.Poll(t, leaseTakeoverPollDeadline, 50*time.Millisecond, func() bool {
+		settled()
+		return !originalAlive
 	}, func() string {
-		return fmt.Sprintf("apply %s did not settle after the takeover: original copy alive=%t, last state %q attempt %d: %s",
-			applyIdentifier, originalAlive, last.State, last.Attempt, last.ErrorMessage)
+		return fmt.Sprintf("the displaced copy of apply %s kept holding the table after the takeover: %s", applyIdentifier, lastObserved())
+	})
+	// The reclaiming driver then copies what the original left, which is most
+	// of the table, so this wait is bounded by progress rather than by how
+	// fast the runner copies.
+	pollWhileApplyAdvances(t, shared, apply.ID, 50*time.Millisecond, settled, func() string {
+		return fmt.Sprintf("apply %s did not settle after the takeover: %s", applyIdentifier, lastObserved())
 	})
 
 	assert.Equal(t, state.Apply.Completed, last.State, "the reclaiming driver finishes the schema change: %s", last.ErrorMessage)
@@ -336,6 +354,47 @@ func testLeaseTakeoverDoesNotOrphanTheEngineRun(t *testing.T, deferCutover bool)
 		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name LIKE '\\_"+table+"\\_%'",
 		appDBName).Scan(&shadowTables))
 	assert.Zero(t, shadowTables, "no shadow or checkpoint table is left on the target")
+}
+
+// pollWhileApplyAdvances polls cond every interval until it reports true. The
+// polling deadline bounds each stretch in which the apply makes no progress,
+// not the whole wait: any change to the apply's state, or to a task's state or
+// its copy, checksum, or cutover counters, starts a fresh window, and a window
+// with no change fails the test. A copy that keeps moving is allowed to take
+// as long as the runner needs, and one that stops fails within the deadline.
+func pollWhileApplyAdvances(t *testing.T, store storage.Storage, applyID int64, interval time.Duration, cond func() bool, failureMsg func() string) {
+	t.Helper()
+	mark := applyProgressMark(t, store, applyID)
+	deadline := time.Now().Add(leaseTakeoverPollDeadline)
+	for !cond() {
+		if next := applyProgressMark(t, store, applyID); next != mark {
+			mark = next
+			deadline = time.Now().Add(leaseTakeoverPollDeadline)
+		}
+		if time.Now().After(deadline) {
+			require.FailNowf(t, "apply stopped advancing", "%s; no progress for %s at %s", failureMsg(), leaseTakeoverPollDeadline, mark)
+		}
+		time.Sleep(interval)
+	}
+}
+
+// applyProgressMark summarizes how far an apply has got: its state and, for
+// each task, the task's state and the copy, checksum, and cutover counters the
+// drive records as it works.
+func applyProgressMark(t *testing.T, store storage.Storage, applyID int64) string {
+	t.Helper()
+	apply, err := store.Applies().Get(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, apply, "apply %d disappeared from storage", applyID)
+	tasks, err := store.Tasks().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	var mark strings.Builder
+	mark.WriteString(apply.State)
+	for _, task := range tasks {
+		fmt.Fprintf(&mark, " %s=%s rows=%d checksum=%d cutovers=%d",
+			task.TableName, task.State, task.RowsCopied, task.ChecksumRowsChecked, task.CutoverAttempts)
+	}
+	return mark.String()
 }
 
 // applyLogMentions reports whether any entry in the apply's durable log
