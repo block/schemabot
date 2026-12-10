@@ -386,5 +386,5 @@ func TestShardNarrowedApplyBlocksCheckOnceItCompletes(t *testing.T) {
 	assert.Equal(t, narrowedApplyBlock.blockingReason, completed.BlockingReason)
 	assert.True(t, completed.HasChanges, "nothing shows shard 80- has the change")
 	assert.Zero(t, completed.ApplyID, "ownership is released so a plan of every shard can lift the block")
-	assert.Equal(t, "shard `-80` applied; apply every shard to finish", completed.ChangeSummary)
+	assert.Equal(t, "shard `-80` applied. Apply every shard to finish", completed.ChangeSummary)
 }
