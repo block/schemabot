@@ -336,6 +336,10 @@ to a fixed line, since a Check Run has to carry some summary, while a comment si
 error block rather than rendering an empty quote.
 Text bound for a table cell is additionally flattened to one line with the cell separator
 neutralized, so it cannot break the layout around it.
+On the operator's terminal, text the server sent, including names and statements from the schema
+files it planned, reaches the CLI's human-readable output with its control and bidi-format
+characters removed, and a value that belongs on one line, such as a name, is held to it; only a
+statement, a diff or a message keeps its line breaks.
 
 Sanitizing is a property of the rendering boundary rather than of each call site, which is what
 makes it hold: the callers that pass an error through to a comment do not individually decide to
@@ -363,7 +367,14 @@ refusals, and throttle reasons
 summary sanitizer and its markup escaper (`pkg/webhook/check_publisher.go`); the drift summary
 clamp (`pkg/webhook/plan_drift.go`); the log-text sanitizer applied to every line, level, and
 group heading in the failed-summary log fold (`pkg/webhook/templates/failure_logs.go`); the
-request body limit (`pkg/webhook/handler.go`).
+request body limit (`pkg/webhook/handler.go`). On the terminal: the cleaners `TerminalSafe`,
+`TerminalSafeLine` and `TerminalSafeInline` (`pkg/ui/link.go`), applied at each site where the CLI
+prints the server's text, with `TestHumanOutputDropsTerminalEscapesFromServerText` and
+`TestTerminalOutputDropsControlRunesFromServerText` (`pkg/cmd/commands/terminal_safe_output_test.go`)
+rendering the human-readable surfaces they list from a response whose every string field carries
+control runes and a line break, and failing when one gets through; and
+`TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
+lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
 ### AV-9: SchemaBot never destroys its own storage to start
 
@@ -1478,7 +1489,9 @@ default, not a substitute for the direct endpoint.
 *Breaks if violated:* two pods converge the same storage schema, and later drive the same apply,
 each believing it holds the lock. *Enforced:* the session affinity probe
 (`Postgres.VerifySessionAffinity`, `pkg/namedlock/postgres_affinity.go`), refused at bootstrap
-(`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`); the release-answer
+(`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`) and, for the pending drops
+cleanup lock, on every pass, which then skips that target (`cleanTarget`,
+`pkg/pendingdrops/cleaner.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
 lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
@@ -1999,7 +2012,12 @@ the CLI and the apply status comment, while
 `TestSharedCutoverTableReadsTheSameFromStoredTasksAndFromProgress` in `pkg/webhook` holds the comment
 built from stored tasks to the same reading. A table on one shard or one target lists none under it
 on either surface (`ListsEachPart` in `pkg/presentation/part_listing.go`, pinned by
-`TestATableOnOneShardListsNoShardsOnEverySurface`). These tests prove the surfaces read the same
+`TestATableOnOneShardListsNoShardsOnEverySurface`). Whether a table waiting for the cutover shows its
+statement is read once as well, for each rollout member on its own (`OmittedStatements`, pinned by
+`TestWaitingTablesShowTheirStatementOnlyWhenNothingElseIsInFlight`,
+`TestAWaitingDeploymentShowsItsStatementWhileAnotherStillCopies` with its PR comment counterpart
+`TestFormatApplyStatusComment_AWaitingDeploymentShowsItsStatementWhileAnotherStillCopies` in
+`pkg/webhook`, and `TestTheShardedApplyCommentShowsWaitingStatementsOnlyWhenNothingElseIsInFlight`). These tests prove the surfaces read the same
 facts alike; which facts an engine reports is pinned by that engine's own progress tests.
 
 ### UX-9: A sharded apply's failed shards read the same on every surface
