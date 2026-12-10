@@ -38,7 +38,7 @@ func TestFormatProgressState_PlanetScalePhases(t *testing.T) {
 	assert.Contains(t, FormatProgressState(state.Apply.ValidatingBranch), "Validating branch")
 	assert.Contains(t, FormatProgressState(state.Apply.CreatingDeployRequest), "Creating deploy request")
 	assert.Contains(t, FormatProgressState(state.Apply.ValidatingDeployRequest), "Validating deploy request")
-	assert.Contains(t, FormatProgressState(state.Apply.Cancelled), "Cancelled")
+	assert.Contains(t, FormatProgressState(state.Apply.Cancelled), "🚫 Cancelled")
 	assert.Contains(t, FormatProgressState(state.Apply.FailedRetryable), "Retrying")
 	assert.Contains(t, FormatProgressState(state.Apply.Recovering), "Recovering")
 	assert.Contains(t, FormatProgressState(state.Apply.RunningDegraded), "Running (degraded)")

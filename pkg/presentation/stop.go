@@ -33,7 +33,7 @@ const RetryLabel = "To retry once the failure above is resolved — a new apply 
 
 // RetryOnceSettledNote follows stop while a failure waits on a rollout that
 // is still active, where a new apply for the same targets is refused.
-const RetryOnceSettledNote = "A new apply can retry the failure once this one finishes or is stopped; it " + NewApplyRunsWhatRemains + "."
+const RetryOnceSettledNote = "A new apply can retry the failure once this one finishes or is stopped. It " + NewApplyRunsWhatRemains + "."
 
 // OffersStop reports whether an apply, or one member of it, in state s is
 // doing work an operator can stop: the running family, the engine setup

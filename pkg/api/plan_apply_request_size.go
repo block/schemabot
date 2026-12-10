@@ -47,7 +47,6 @@ func (s *Service) refuseOversizedApplyRequest(req PlanRequest, resp *ternv1.Plan
 		"limit_bytes", limit,
 		"reserved_bytes", tern.ApplyDispatchReserveBytes)
 	return &engine.PlanRefusedError{Err: &engine.OperatorMessage{Message: fmt.Sprintf(
-		"An apply of this plan would be refused: its schema files and changes come to %d bytes, and the data plane accepts at most %d bytes per apply request, %d of them kept for what the apply adds when it is sent. "+
-			"Plan fewer namespaces at a time so each apply's schema files and changes fit",
-		size, limit, tern.ApplyDispatchReserveBytes)}}
+		"An apply of this plan would be refused: its schema files and changes come to %d bytes, and the data plane accepts at most %d bytes per apply request, %d of them kept for what the apply adds when it is sent. %s",
+		size, limit, tern.ApplyDispatchReserveBytes, tern.ApplySizeRemedy)}}
 }
