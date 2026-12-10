@@ -38,11 +38,11 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 			}},
 		})
 	})
-	assert.Contains(t, out, "Pending drops for shop (staging): 3 quarantined tables")
+	assert.Contains(t, out, "Pending drops on the server for shop (staging): 3 quarantined tables\nThe quarantine belongs to the server, so it can hold other databases' tables.\n")
 	assert.Contains(t, out, "  20261208143022123_users\n    ID:          drop-3e9b0c7d21a4f586\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
 	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded\n")
-	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC); the cleaner drops it on its next pass\n")
-	assert.Contains(t, out, "  hand_made\n    Source:      not recorded\n    Quarantined: unknown\n    Expires:     never; the name has no timestamp, so the cleaner leaves it for you to drop\n")
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). The cleaner drops it on its next pass.\n")
+	assert.Contains(t, out, "  hand_made\n    Source:      not recorded\n    Quarantined: unknown\n    Expires:     never. The name has no timestamp, so the cleaner leaves it for you to drop.\n")
 	assert.NotContains(t, out, "RENAME TABLE", "the list never asks for a hand-run rename")
 	assert.NotContains(t, out, "Target ", "a single target is not labelled")
 }
@@ -51,9 +51,9 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 // it, since a dry-run or absent cleaner keeps it.
 func TestDueCleanupNote(t *testing.T) {
 	for cleanup, want := range map[string]string{
-		apitypes.PendingDropsCleanupDrops:  "; the cleaner drops it on its next pass",
-		apitypes.PendingDropsCleanupDryRun: "; this deployment's cleanup runs in dry-run mode, so it does not drop the table",
-		apitypes.PendingDropsCleanupOff:    "; this deployment's cleanup is off, so it does not drop the table",
+		apitypes.PendingDropsCleanupDrops:  ". The cleaner drops it on its next pass.",
+		apitypes.PendingDropsCleanupDryRun: ". This deployment's cleanup runs in dry-run mode, so it keeps the table.",
+		apitypes.PendingDropsCleanupOff:    ". This deployment does not drop it.",
 		"":                                 "",
 	} {
 		assert.Equal(t, want, dueCleanupNote(cleanup), cleanup)
@@ -66,10 +66,12 @@ func TestWritePendingDropsEmpty(t *testing.T) {
 	out := captureStdout(t, func() {
 		WritePendingDrops(&apitypes.PendingDropsResponse{Database: "shop", Environment: "staging", Targets: []apitypes.PendingDropsTarget{{QuarantineEnabled: false}}})
 	})
-	assert.Equal(t, "No quarantined tables for shop (staging).\nPending drops is off, so DROP TABLE runs as written.\n", out)
+	assert.Equal(t, "No quarantined tables on the server for shop (staging).\nPending drops is off, so DROP TABLE runs as written.\n", out)
 }
 
-// A database with several targets lists each target's copies under its name.
+// A database with several targets lists each target's copies under its name
+// with that target's own count. Targets can share a server and list the same
+// copies, so the heading sums nothing across them.
 func TestWritePendingDropsLabelsEachTarget(t *testing.T) {
 	pinPendingDropsNow(t)
 	out := captureStdout(t, func() {
@@ -78,7 +80,8 @@ func TestWritePendingDropsLabelsEachTarget(t *testing.T) {
 			{Deployment: "us", Target: "shop-us", QuarantineEnabled: false},
 		}})
 	})
-	assert.Contains(t, out, "Target eu/shop-eu\n\n  hand_made\n")
-	assert.Contains(t, out, "Target us/shop-us\n\n  Pending drops is off on target us/shop-us, so DROP TABLE runs as written.")
-	assert.Contains(t, out, "  No quarantined tables.\n")
+	assert.Contains(t, out, "Pending drops on the servers for shop (staging)\nThe quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.\n")
+	assert.Contains(t, out, "Target eu/shop-eu: 1 quarantined table\n\n  hand_made\n")
+	assert.Contains(t, out, "Target us/shop-us: 0 quarantined tables\n  Pending drops is off on target us/shop-us, so DROP TABLE runs as written.\n")
+	assert.NotContains(t, out, "These tables were quarantined", "a target with no copies has none to explain")
 }

@@ -335,7 +335,8 @@ quarantine holds for a database in one environment:
 
 ```console
 $ schemabot pending-drops -d orders -e staging
-Pending drops for orders (staging): 2 quarantined tables
+Pending drops on the server for orders (staging): 2 quarantined tables
+The quarantine belongs to the server, so it can hold other databases' tables.
 
   20261208143022123_refunds
     ID:          drop-3e9b0c7d21a4f586
@@ -348,14 +349,16 @@ Pending drops for orders (staging): 2 quarantined tables
   20261201090000000__line_items_new
     Source:      not recorded
     Quarantined: 7 days ago
-    Expires:     due now (2026-12-08 09:00 UTC); the cleaner drops it on its next pass
+    Expires:     due now (2026-12-08 09:00 UTC). The cleaner drops it on its next pass.
     Size:        ~0 rows, ~16.4 KB
 ```
 
 `Source` and `Apply` come from the quarantine log. A copy with no log row, such
 as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
 past retention, `Expires` says whether the cleaner drops it, keeps it in
-dry-run mode, or does not reap the server at all. Pass `--json` for the same
+dry-run mode, or does not reap this target. The quarantine belongs to the
+server, so the list shows every database's copies there, and targets that
+share a server list the same copies under each target's own count. Pass `--json` for the same
 list in a script. The list covers MySQL databases only.
 
 ## Plan and apply a change
