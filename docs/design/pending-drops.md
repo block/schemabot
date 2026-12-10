@@ -386,6 +386,7 @@ Not restored:
   app-shard-017   the target could not be reached
   app-shard-063   the target could not be reached
 Run the same command again to restore the rest.
+Now restore orders.sql in the schema repository. Without it, the next plan drops the table again.
 
 $ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
 Restored app.orders on the 2 remaining targets. All 100 targets are restored.
