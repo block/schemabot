@@ -15358,7 +15358,7 @@ Now restore refunds.sql in the schema repository. Without it, the next plan drop
 
 ```
 
-Did not restore refunds in orders on any of the 2 targets that hold a copy.
+Did not restore refunds in orders on any of the 2 targets checked.
 Not restored:
   default/orders-001   20261208143022123_refunds   the target could not be reached
   default/orders-002                               its copy left the quarantine after the check

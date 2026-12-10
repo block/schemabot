@@ -42,7 +42,7 @@ func WritePendingDropRestore(resp *apitypes.PendingDropRestoreResponse) {
 	case holding == 1:
 		writeOneTargetLeftHeadline(table, notRestored[0])
 	case len(restored) == 0:
-		fmt.Printf("Did not restore %s on any of the %d targets that hold a copy.\n", table, holding)
+		fmt.Printf("Did not restore %s on any of the %d %s checked.\n", table, holding, ui.Pluralize("target", holding))
 	default:
 		fmt.Printf("Restored %s on %d of %d %s.\n", table, len(restored), holding, ui.Pluralize("target", holding))
 	}
@@ -112,6 +112,9 @@ func writeNotRestored(targets []apitypes.PendingDropRestoreTarget) {
 // how many of the targets holding a copy are now restored.
 func writeRetriedRestoreHeadline(table string, renamed, restored, holding int) {
 	switch {
+	case renamed == 0:
+		left := holding - restored
+		fmt.Printf("Did not restore %s on the %d %s left. %d of %d targets are restored.\n", table, left, ui.Pluralize("target", left), restored, holding)
 	case restored < holding:
 		fmt.Printf("Restored %s on %d more %s. %d of %d targets are restored.\n", table, renamed, ui.Pluralize("target", renamed), restored, holding)
 	case renamed == 1:
