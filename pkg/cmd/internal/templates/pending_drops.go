@@ -9,16 +9,19 @@ import (
 )
 
 // WritePendingDrops writes the tables held in the pending drops quarantine of
-// each target of a database's environment.
+// each target of a database's environment. The quarantine belongs to the
+// server, so a target lists every database's copies on its server, and
+// targets that share a server list the same copies. Counts are therefore
+// given per target and never summed across targets.
 func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 	database := ui.TerminalSafeLine(resp.Database)
 	environment := ui.TerminalSafeLine(resp.Environment)
-	total := 0
-	for _, target := range resp.Targets {
-		total += len(target.Copies)
+	servers := "the server"
+	if len(resp.Targets) > 1 {
+		servers = "the servers"
 	}
-	if total == 0 {
-		fmt.Printf("No quarantined tables for %s (%s).\n", database, environment)
+	if !anyPendingDropCopies(resp) {
+		fmt.Printf("No quarantined tables on %s for %s (%s).\n", servers, database, environment)
 		for _, target := range resp.Targets {
 			if !target.QuarantineEnabled {
 				fmt.Printf("Pending drops is off%s, so DROP TABLE runs as written.\n", targetSuffix(resp, target))
@@ -27,18 +30,31 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 		return
 	}
 
-	fmt.Printf("Pending drops for %s (%s): %d %s\n", database, environment, total, ui.PluralizeLabel("quarantined table", "quarantined tables", total))
-	for _, target := range resp.Targets {
-		fmt.Println()
+	if len(resp.Targets) == 1 {
+		copies := len(resp.Targets[0].Copies)
+		fmt.Printf("Pending drops on the server for %s (%s): %d %s\n", database, environment, copies, quarantinedTables(copies))
+		fmt.Println("The quarantine belongs to the server, so it can hold other databases' tables.")
+	} else {
+		fmt.Printf("Pending drops on the servers for %s (%s)\n", database, environment)
+		fmt.Println("The quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.")
+	}
+	for i, target := range resp.Targets {
+		// Each copy ends with a blank line, so a target after one that listed
+		// copies is already set apart.
+		if i == 0 || len(resp.Targets[i-1].Copies) == 0 {
+			fmt.Println()
+		}
+		wroteLine := false
 		if len(resp.Targets) > 1 {
-			fmt.Printf("Target %s\n\n", targetLabel(target))
+			fmt.Printf("Target %s: %d %s\n", targetLabel(target), len(target.Copies), quarantinedTables(len(target.Copies)))
+			wroteLine = true
 		}
 		if !target.QuarantineEnabled {
-			fmt.Printf("  Pending drops is off%s, so DROP TABLE runs as written. These tables were quarantined before it was turned off.\n\n", targetSuffix(resp, target))
+			fmt.Printf("  Pending drops is off%s, so DROP TABLE runs as written.%s\n", targetSuffix(resp, target), quarantinedBeforeOff(target))
+			wroteLine = true
 		}
-		if len(target.Copies) == 0 {
-			fmt.Println("  No quarantined tables.")
-			continue
+		if wroteLine && len(target.Copies) > 0 {
+			fmt.Println()
 		}
 		for _, copied := range target.Copies {
 			writePendingDropCopy(copied, target.Cleanup)
@@ -66,7 +82,7 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
 	expiresAt, expiresOK := parsePendingDropTime(copied.ExpiresAt)
 	switch {
 	case !quarantinedOK:
-		fmt.Println("    Expires:     never; the name has no timestamp, so the cleaner leaves it for you to drop")
+		fmt.Println("    Expires:     never. The name has no timestamp, so the cleaner leaves it for you to drop.")
 	case !expiresOK:
 		fmt.Println("    Expires:     unknown")
 	case !expiresAt.After(ui.NowFunc()):
@@ -76,6 +92,28 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
 	}
 	fmt.Printf("    Size:        %s %s, %s\n", ui.FormatApproxRows(copied.Rows), ui.Pluralize("row", int(copied.Rows)), ui.FormatApproxBytes(copied.Bytes))
 	fmt.Println()
+}
+
+func anyPendingDropCopies(resp *apitypes.PendingDropsResponse) bool {
+	for _, target := range resp.Targets {
+		if len(target.Copies) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// quarantinedBeforeOff explains the copies a target whose quarantine is off
+// still lists, or returns "" when it lists none.
+func quarantinedBeforeOff(target apitypes.PendingDropsTarget) string {
+	if len(target.Copies) == 0 {
+		return ""
+	}
+	return " These tables were quarantined before it was turned off."
+}
+
+func quarantinedTables(n int) string {
+	return ui.PluralizeLabel("quarantined table", "quarantined tables", n)
 }
 
 func parsePendingDropTime(value string) (time.Time, bool) {
@@ -114,11 +152,11 @@ func targetSuffix(resp *apitypes.PendingDropsResponse, target apitypes.PendingDr
 func dueCleanupNote(cleanup string) string {
 	switch cleanup {
 	case apitypes.PendingDropsCleanupDrops:
-		return "; the cleaner drops it on its next pass"
+		return ". The cleaner drops it on its next pass."
 	case apitypes.PendingDropsCleanupDryRun:
-		return "; this deployment's cleanup runs in dry-run mode, so it does not drop the table"
+		return ". This deployment's cleanup runs in dry-run mode, so it keeps the table."
 	case apitypes.PendingDropsCleanupOff:
-		return "; this deployment's cleanup is off, so it does not drop the table"
+		return ". This deployment does not drop it."
 	default:
 		return ""
 	}
