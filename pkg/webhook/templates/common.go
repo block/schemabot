@@ -259,7 +259,7 @@ func sanitizeCommentError(msg string) string {
 // redacts each reason before it counts it; the sanitizer the whole detail goes
 // through then has nothing left to lengthen.
 func RedactedReason(reason string, limit int) string {
-	reason = strings.TrimSpace(presentation.RedactConnectionDetails(presentation.StripControlText(reason)))
+	reason = strings.TrimSpace(presentation.RedactConnectionDetails(ui.StripControlText(reason)))
 	if runes := []rune(reason); len(runes) > limit {
 		reason = strings.TrimSpace(presentation.TrimPartialRedactionMarker(string(runes[:limit-1]))) + "…"
 	}
@@ -292,6 +292,11 @@ func sanitizeCellError(msg string) string {
 // as inline code, which notifies nobody; a code span the message already holds
 // is left as written, since a mention inside it is already inert.
 //
+// Identifiers the message quotes, such as "orders", first become code spans,
+// as ui.CodeQuoteIdentifiers makes them in plan reasons, so a name reads the
+// same in an apply error as in the plan that preceded it. Text already in a
+// code span is not requoted.
+//
 // Text outside a code span is HTML-escaped and its mentions are written
 // afterwards, so the markup added for a mention is never escaped and a
 // character reference such as &#64; becomes the text "&amp;#64;" instead of
@@ -308,7 +313,8 @@ func sanitizeCellError(msg string) string {
 // through this function, so a new one has one place to get mention handling
 // from (AV-8).
 func errorDetailMarkdown(sanitized string) string {
-	return mapCodeSpans(sanitized, true, func(prose string) string {
+	quoted := mapCodeSpans(sanitized, true, ui.CodeQuoteIdentifiers, func(span string) string { return span })
+	return mapCodeSpans(quoted, true, func(prose string) string {
 		return codeMentionTags(html.EscapeString(prose))
 	}, escapeMultilineCodeSpan)
 }
@@ -439,9 +445,9 @@ func escapeRelativeTimeDatetime(timestamp string) string {
 // writeDBEnvLine writes the **Database** | **Environment** metadata line.
 func writeDBEnvLine(sb *strings.Builder, database, environment string) {
 	if environment != "" {
-		fmt.Fprintf(sb, "**Database**: %s | **Environment**: %s\n", inlineCode(database), inlineCode(environment))
+		fmt.Fprintf(sb, "**Database**: %s | **Environment**: %s\n", ui.CodeSpan(database), ui.CodeSpan(environment))
 	} else {
-		fmt.Fprintf(sb, "**Database**: %s\n", inlineCode(database))
+		fmt.Fprintf(sb, "**Database**: %s\n", ui.CodeSpan(database))
 	}
 }
 
@@ -449,5 +455,5 @@ func writeDBLine(sb *strings.Builder, database string) {
 	if database == "" {
 		return
 	}
-	fmt.Fprintf(sb, "**Database**: %s\n", inlineCode(database))
+	fmt.Fprintf(sb, "**Database**: %s\n", ui.CodeSpan(database))
 }

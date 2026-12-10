@@ -988,14 +988,16 @@ func splitRepo(repo string) (owner, repoName string) {
 
 // CreateIssueComment posts a comment on a PR/issue. It returns the REST
 // comment ID (used for edits) and the GraphQL node ID (used to minimize the
-// comment when a newer one supersedes it).
+// comment when a newer one supersedes it). A failure that GitHub may clear on
+// a later request (a 5xx, a timeout, a dropped connection) satisfies
+// IsUnavailableError, so a caller that can retry the post knows to.
 func (ic *InstallationClient) CreateIssueComment(ctx context.Context, repo string, pr int, body string) (int64, string, error) {
 	owner, repoName := splitRepo(repo)
 	comment, _, err := ic.client.Issues.CreateComment(ctx, owner, repoName, pr, &gh.IssueComment{
 		Body: new(body),
 	})
 	if err != nil {
-		return 0, "", fmt.Errorf("create issue comment: %w", err)
+		return 0, "", fmt.Errorf("create issue comment: %w", classifyGitHubAPIError(err))
 	}
 	return comment.GetID(), comment.GetNodeID(), nil
 }
