@@ -1,0 +1,306 @@
+package tern
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// outageTestOperatorPollInterval stands in for api.OperatorPollInterval, the
+// longest a paused finalizer waits for the claim that re-drives it. The api
+// package imports this one, so the test cannot read the constant itself.
+const outageTestOperatorPollInterval = 10 * time.Second
+
+// outageTestFailedPollRun is how long one drive's run of failed progress polls
+// lasts at the default poll interval with no jitter: the waits after the first
+// failure up to the one that spends the budget, 1, 2, 4 and 8 intervals and
+// then the 16-interval cap.
+const outageTestFailedPollRun = (1 + 2 + 4 + 8 + 16*(maxConsecutiveProgressPollErrors-5)) * defaultTaskPollInterval
+
+// finalizerOutageOperationStore adds to the in-memory operation store the
+// writes a group_finalizer drive makes, and records any write that would move
+// a failed row, which nothing may revive (ST-2).
+type finalizerOutageOperationStore struct {
+	*mockApplyOperationStore
+	revivals []string
+}
+
+func (s *finalizerOutageOperationStore) noteRevival(id int64, to string) {
+	if op := s.ops[id]; op != nil && state.IsState(op.State, state.ApplyOperation.Failed) {
+		s.revivals = append(s.revivals, to)
+	}
+}
+
+func (s *finalizerOutageOperationStore) MarkStarted(_ context.Context, id int64) error {
+	op, ok := s.ops[id]
+	if !ok {
+		return storage.ErrApplyOperationNotFound
+	}
+	s.noteRevival(id, state.ApplyOperation.Running)
+	if op.StartedAt == nil {
+		now := time.Now()
+		op.StartedAt = &now
+	}
+	op.State = state.ApplyOperation.Running
+	return nil
+}
+
+func (s *finalizerOutageOperationStore) MarkFailedRetryable(ctx context.Context, id int64, errMsg string) error {
+	s.noteRevival(id, state.ApplyOperation.FailedRetryable)
+	return s.mockApplyOperationStore.MarkFailedRetryable(ctx, id, errMsg)
+}
+
+func (s *finalizerOutageOperationStore) GetEngineResumeState(_ context.Context, id int64) (*storage.EngineResumeState, error) {
+	op, ok := s.ops[id]
+	if !ok {
+		return nil, storage.ErrApplyOperationNotFound
+	}
+	if op.EngineResumeContext == "" && op.EngineResumeMetadata == "" {
+		return nil, storage.ErrEngineResumeStateNotFound
+	}
+	return &storage.EngineResumeState{ApplyOperationID: id, MigrationContext: op.EngineResumeContext, Metadata: op.EngineResumeMetadata}, nil
+}
+
+func (s *finalizerOutageOperationStore) ClearEngineResumeState(_ context.Context, id int64) error {
+	op, ok := s.ops[id]
+	if !ok {
+		return storage.ErrApplyOperationNotFound
+	}
+	op.EngineResumeContext, op.EngineResumeMetadata = "", ""
+	return nil
+}
+
+// finalizerOutageStorage serves the finalizer's operation store in place of the
+// plain in-memory one.
+type finalizerOutageStorage struct {
+	*mockStorage
+	ops *finalizerOutageOperationStore
+}
+
+func (s *finalizerOutageStorage) ApplyOperations() storage.ApplyOperationStore { return s.ops }
+
+// finalizerOutageEngine accepts the finalizer's VSchema deploy and answers
+// its progress polls with progress, recording the row's state and attempt at
+// every poll.
+type finalizerOutageEngine struct {
+	engine.Engine
+	progress func() (*engine.ProgressResult, error)
+	polls    []finalizerOutagePoll
+}
+
+// finalizerOutagePoll is the finalizer row as one progress poll found it.
+type finalizerOutagePoll struct {
+	at      time.Duration
+	state   string
+	attempt int
+}
+
+func (e *finalizerOutageEngine) Name() string { return "finalizer-outage" }
+
+func (e *finalizerOutageEngine) Apply(context.Context, *engine.ApplyRequest) (*engine.ApplyResult, error) {
+	return &engine.ApplyResult{Accepted: true, ResumeState: &engine.ResumeState{MigrationContext: "deploy-ns-0"}}, nil
+}
+
+func (e *finalizerOutageEngine) Progress(context.Context, *engine.ProgressRequest) (*engine.ProgressResult, error) {
+	return e.progress()
+}
+
+// finalizerOutageFixture is one group_finalizer whose deploy the engine
+// accepts, driven by a client with the default poll interval and no jitter.
+type finalizerOutageFixture struct {
+	client *LocalClient
+	eng    *finalizerOutageEngine
+	ops    *finalizerOutageOperationStore
+	apply  *storage.Apply
+	op     *storage.ApplyOperation
+	start  time.Time
+}
+
+func newFinalizerOutageFixture(progress func(elapsed time.Duration) (*engine.ProgressResult, error)) *finalizerOutageFixture {
+	op := &storage.ApplyOperation{
+		ID: 3, ApplyID: 1, Deployment: "orders", Target: "orders",
+		OperationKey: "ns_0/group_finalizer", OperationKind: storage.ApplyOperationKindGroupFinalizer,
+		State: state.ApplyOperation.Pending,
+	}
+	ops := &finalizerOutageOperationStore{mockApplyOperationStore: &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		1: {ID: 1, ApplyID: 1, Deployment: "orders", Target: "orders", OperationKey: "ns_0", OperationKind: storage.ApplyOperationKindWork, State: state.ApplyOperation.Completed},
+		3: op,
+	}}}
+	plan := &storage.Plan{ID: 1, PlanIdentifier: "plan-finalizer-outage", Database: "orders", Namespaces: map[string]*storage.NamespacePlanData{
+		"ns_0": {Artifacts: map[string]string{storage.VSchemaArtifactName: `{"sharded": true}`}},
+	}}
+	f := &finalizerOutageFixture{
+		ops:   ops,
+		op:    op,
+		apply: &storage.Apply{ID: 1, ApplyIdentifier: "apply-finalizer-outage", PlanID: 1, Database: "orders", DatabaseType: storage.DatabaseTypeVitess, State: state.Apply.Running},
+		start: time.Now(),
+	}
+	f.eng = &finalizerOutageEngine{}
+	f.eng.progress = func() (*engine.ProgressResult, error) {
+		f.eng.polls = append(f.eng.polls, finalizerOutagePoll{at: time.Since(f.start), state: op.State, attempt: op.Attempt})
+		return progress(time.Since(f.start))
+	}
+	f.client = &LocalClient{
+		config:             LocalConfig{Database: "orders", Type: storage.DatabaseTypeVitess},
+		logger:             discardLogger(),
+		storage:            &finalizerOutageStorage{mockStorage: &mockStorage{plans: &mockPlanStore{plan: plan}}, ops: ops},
+		planetscaleEngine:  f.eng,
+		progressPollJitter: noProgressPollJitter,
+	}
+	return f
+}
+
+// driveUntilSettled drives the finalizer the way the operator does. A drive
+// that leaves the row failed_retryable is re-driven at the next operator poll
+// while the row has recovery attempts left, and that redispatch spends one
+// (FindNextApplyOperation); a row whose budget is spent is failed for good
+// (ExpireRetryable). It returns when the row is completed or failed.
+func (f *finalizerOutageFixture) driveUntilSettled(t *testing.T) {
+	t.Helper()
+	for {
+		require.NoError(t, f.client.driveGroupFinalizer(t.Context(), f.apply, f.op), "a stored pause is the drive's outcome, not a drive failure")
+		switch {
+		case state.IsState(f.op.State, state.ApplyOperation.Completed):
+			return
+		case !state.IsState(f.op.State, state.ApplyOperation.FailedRetryable):
+			require.Failf(t, "unexpected finalizer state", "the drive left the row %s", f.op.State)
+		case f.op.Attempt >= storage.MaxRecoveryAttempts:
+			f.op.State = state.ApplyOperation.Failed
+			return
+		}
+		time.Sleep(outageTestOperatorPollInterval)
+		f.op.Attempt++
+		f.op.State = state.ApplyOperation.Running
+	}
+}
+
+// firstRedriveAt returns how long after the finalizer started its first
+// re-drive began, read from the first poll that found an attempt spent.
+func (f *finalizerOutageFixture) firstRedriveAt(t *testing.T) time.Duration {
+	t.Helper()
+	for _, poll := range f.eng.polls {
+		if poll.attempt > 0 {
+			return poll.at
+		}
+	}
+	require.Fail(t, "the finalizer was never re-driven")
+	return 0
+}
+
+func connectionRefused(time.Duration) (*engine.ProgressResult, error) {
+	return nil, errors.New("get deploy request: dial tcp 10.0.0.1:443: connect: connection refused")
+}
+
+// The progress endpoint of a VSchema deploy the engine accepted goes down and
+// stays down. For the first hour after the finalizer started, its drive keeps
+// polling at the capped backoff: the row reads running and spends no recovery
+// attempt. Once the allowance runs out, the run of failed polls pauses the row
+// and every re-drive spends an attempt as before, so the finalizer still
+// fails for good a bounded time later and is never revived (ST-2, ST-9).
+func TestGroupFinalizer_ProgressOutageSpendsNoAttemptUntilTheAllowanceRunsOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFinalizerOutageFixture(connectionRefused)
+
+		f.driveUntilSettled(t)
+
+		redriveAt := f.firstRedriveAt(t)
+		for _, poll := range f.eng.polls {
+			if poll.at < finalizerProgressOutageAllowance {
+				assert.Equal(t, state.ApplyOperation.Running, poll.state, "the finalizer is not paused while the allowance lasts (poll at %s)", poll.at)
+				assert.Zero(t, poll.attempt, "the outage spends no attempt while the allowance lasts (poll at %s)", poll.at)
+			}
+		}
+		firstPause := redriveAt - outageTestOperatorPollInterval
+		assert.GreaterOrEqual(t, firstPause, finalizerProgressOutageAllowance, "the first drive pauses only once the allowance has run out")
+		assert.Less(t, firstPause, finalizerProgressOutageAllowance+progressPollBackoffCapMultiple*defaultTaskPollInterval,
+			"the first drive pauses on the first failed poll after the allowance runs out")
+
+		assert.Equal(t, state.ApplyOperation.Failed, f.op.State)
+		assert.Equal(t, storage.MaxRecoveryAttempts, f.op.Attempt)
+		assert.Equal(t, firstPause+storage.MaxRecoveryAttempts*(outageTestOperatorPollInterval+outageTestFailedPollRun), time.Since(f.start),
+			"after the allowance every re-drive spends an attempt on one run of failed polls")
+		assert.Empty(t, f.ops.revivals, "no write moves a failed finalizer (ST-2)")
+	})
+}
+
+// A progress endpoint that fails with an error that is not a transport or
+// rate-limit error gets no allowance: each drive pauses after one run of
+// failed polls and each re-drive spends an attempt, so the whole budget is
+// spent in about ten minutes and the finalizer fails for good, even though
+// the allowance, measured from its start, has not run out.
+func TestGroupFinalizer_NonTransportProgressErrorsSpendTheBudgetAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFinalizerOutageFixture(func(time.Duration) (*engine.ProgressResult, error) {
+			return nil, errors.New("get deploy request: decode response: unexpected end of JSON input")
+		})
+
+		f.driveUntilSettled(t)
+
+		assert.Equal(t, outageTestOperatorPollInterval+outageTestFailedPollRun, f.firstRedriveAt(t),
+			"the first drive pauses after one run of failed polls")
+		assert.Equal(t, state.ApplyOperation.Failed, f.op.State)
+		assert.Equal(t, storage.MaxRecoveryAttempts, f.op.Attempt)
+		budget := outageTestFailedPollRun + storage.MaxRecoveryAttempts*(outageTestOperatorPollInterval+outageTestFailedPollRun)
+		assert.Equal(t, budget, time.Since(f.start))
+		assert.Less(t, budget, finalizerProgressOutageAllowance)
+		assert.Empty(t, f.ops.revivals, "no write moves a failed finalizer (ST-2)")
+	})
+}
+
+// A run of outage errors broken by one error of another kind loses the
+// allowance for the rest of that run: the drive pauses when the run reaches
+// the poll budget and the re-drive spends an attempt.
+func TestGroupFinalizer_OneNonTransportErrorEndsTheAllowanceForItsRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		polls := 0
+		f := newFinalizerOutageFixture(func(elapsed time.Duration) (*engine.ProgressResult, error) {
+			polls++
+			if polls == 3 {
+				return nil, errors.New("get deploy request: decode response: unexpected end of JSON input")
+			}
+			if elapsed >= outageTestFailedPollRun+outageTestOperatorPollInterval {
+				return &engine.ProgressResult{State: engine.StateCompleted}, nil
+			}
+			return connectionRefused(elapsed)
+		})
+
+		f.driveUntilSettled(t)
+
+		assert.Equal(t, state.ApplyOperation.Completed, f.op.State)
+		assert.Equal(t, 1, f.op.Attempt, "the run with a non-transport error spends an attempt")
+		assert.Equal(t, outageTestOperatorPollInterval+outageTestFailedPollRun, f.firstRedriveAt(t))
+	})
+}
+
+// A progress outage that ends inside the allowance costs the finalizer
+// nothing: the drive that saw it follows the deploy to completion without a
+// pause or a spent attempt.
+func TestGroupFinalizer_ProgressOutageInsideTheAllowanceCompletesWithoutSpendingAnAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const outage = 45 * time.Minute
+		f := newFinalizerOutageFixture(func(elapsed time.Duration) (*engine.ProgressResult, error) {
+			if elapsed < outage {
+				return connectionRefused(elapsed)
+			}
+			return &engine.ProgressResult{State: engine.StateCompleted}, nil
+		})
+
+		f.driveUntilSettled(t)
+
+		assert.Equal(t, state.ApplyOperation.Completed, f.op.State)
+		assert.Zero(t, f.op.Attempt)
+		assert.Less(t, time.Since(f.start), outage+progressPollBackoffCapMultiple*defaultTaskPollInterval)
+		for _, poll := range f.eng.polls {
+			assert.Equal(t, state.ApplyOperation.Running, poll.state)
+		}
+	})
+}

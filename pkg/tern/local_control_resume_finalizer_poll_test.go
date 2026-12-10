@@ -55,7 +55,7 @@ func driveFinalizerPoll(t *testing.T, eng engine.Engine, persist func(*engine.Re
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	apply := &storage.Apply{ApplyIdentifier: "apply-finalizer-poll", Database: "appdb"}
-	return client.driveFinalizerToTerminal(ctx, eng, apply, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, persist)
+	return client.driveFinalizerToTerminal(ctx, eng, apply, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, persist, time.Time{})
 }
 
 // A finalizer polling a deploy whose progress never answers must stop after the
@@ -90,7 +90,7 @@ func TestDriveFinalizerToTerminal_PacesPollsFromTheClientsPollInterval(t *testin
 		apply := &storage.Apply{ApplyIdentifier: "apply-finalizer-poll", Database: "appdb"}
 
 		start := time.Now()
-		_, err := client.driveFinalizerToTerminal(t.Context(), eng, apply, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {})
+		_, err := client.driveFinalizerToTerminal(t.Context(), eng, apply, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {}, time.Time{})
 
 		require.Error(t, err)
 		require.Equal(t, maxConsecutiveProgressPollErrors, eng.calls)
@@ -110,7 +110,7 @@ func TestDriveFinalizerToTerminal_FailedPollWarningsCarryApplyIdentityAndErrorCo
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	_, err := client.driveFinalizerToTerminal(ctx, eng, driveLoggerTestApply(state.Apply.Running), nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {})
+	_, err := client.driveFinalizerToTerminal(ctx, eng, driveLoggerTestApply(state.Apply.Running), nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {}, time.Time{})
 	require.Error(t, err)
 
 	var warnings []capturedLog

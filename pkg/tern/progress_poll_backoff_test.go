@@ -189,7 +189,7 @@ func progressDrives() []progressDrive {
 				client := finalizerPollClient(discardLogger(), interval)
 				client.progressPollJitter = noProgressPollJitter
 				apply := &storage.Apply{ApplyIdentifier: "apply-finalizer-poll", Database: "appdb"}
-				_, err := client.driveFinalizerToTerminal(ctx, eng, apply, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {})
+				_, err := client.driveFinalizerToTerminal(ctx, eng, apply, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {}, time.Time{})
 				return err
 			},
 			cancelledErr: context.Canceled,

@@ -1063,6 +1063,9 @@ func TestLocalClient_FinalizerProgressOutageDispositionFollowsDatabaseType(t *te
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFinalizerControlFixtureWith(t, state.ApplyOperation.Running, finalizerControlOptions{databaseType: tt.databaseType})
 			f.client.taskPollIntervalOverride = time.Millisecond
+			// The outage has already outlasted the finalizer's outage
+			// allowance, so the drive ends at the poll budget.
+			f.client.finalizerOutageAllowanceOverride = time.Nanosecond
 			f.eng.applyResult = &engine.ApplyResult{Accepted: true, ResumeState: &engine.ResumeState{MigrationContext: "deploy-ns-0"}}
 			f.eng.progressErr = fmt.Errorf("get deploy request: connection reset")
 

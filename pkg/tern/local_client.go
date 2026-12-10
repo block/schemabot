@@ -245,6 +245,12 @@ type LocalClient struct {
 	// observe the hand-back.
 	controlReadOutageWindowOverride time.Duration
 
+	// finalizerOutageAllowanceOverride, when positive, replaces
+	// finalizerProgressOutageAllowance as how long after a group_finalizer
+	// first starts its drives keep polling through a progress outage without
+	// pausing. Tests may lower it to reach the pause quickly.
+	finalizerOutageAllowanceOverride time.Duration
+
 	// progressPollJitter, when set, replaces rand.Int64N as the source of the
 	// random amount progressPollWait takes off a backed-off wait. It returns a
 	// value in [0, n). Tests set it to pin the schedule.
