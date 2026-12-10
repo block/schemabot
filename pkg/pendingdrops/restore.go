@@ -148,6 +148,11 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 	}
 	defer releaseRestoreLock(ctx, logger, conn, locker, lockName, req)
 
+	if !req.CheckOnly {
+		if err := upgradeLogToMark(ctx, db, logger, req); err != nil {
+			return nil, err
+		}
+	}
 	copies, landed, err := checkRestorable(ctx, db, logger, req)
 	if err != nil {
 		return nil, err
@@ -296,11 +301,11 @@ type landedRestores struct {
 // A record marked restoring whose copy is still there is a rename that did
 // not land, and List returns that copy for the restore to rename.
 func restoredCopies(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRequest) (landedRestores, error) {
-	hasDropID, err := logHasDropIdentifier(ctx, db)
+	hasStatus, err := logHasColumn(ctx, db, statusColumn)
 	if err != nil {
 		return landedRestores{}, err
 	}
-	if !hasDropID {
+	if !hasStatus {
 		logger.Debug("pending drops: the quarantine log has no statuses, so no restore has marked a record",
 			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
 		return landedRestores{}, nil
@@ -365,6 +370,25 @@ func restoredCopies(ctx context.Context, db *sql.DB, logger *slog.Logger, req Re
 		landed.unmarked = append(landed.unmarked, record.copied.Table)
 	}
 	return landed, nil
+}
+
+// upgradeLogToMark adds the columns a restore marks to a quarantine log
+// created before they existed, so the restore can mark each record it renames
+// back. A server with no log has no record to mark.
+func upgradeLogToMark(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRequest) error {
+	hasLog, err := serverHasTable(ctx, db, Database, LogTable)
+	if err != nil {
+		return err
+	}
+	if !hasLog {
+		logger.Info("pending drops: the server has no quarantine log, so the restore has no record to mark",
+			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
+		return nil
+	}
+	if err := upgradeLog(ctx, db, logger); err != nil {
+		return fmt.Errorf("upgrade the quarantine log to restore %s: %w", req.DropID, err)
+	}
+	return nil
 }
 
 // markRestoreState sets the status of the record of the copy named
