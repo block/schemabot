@@ -476,6 +476,22 @@ func TestRestorePendingDropRefusesBeforeRenamingAnything(t *testing.T) {
 			status:   http.StatusNotImplemented,
 			contains: "A data plane for staging runs a SchemaBot version that cannot restore pending drops.",
 		},
+		"one data plane does not answer and another predates listing the quarantine": {
+			targets: map[string]*restoreTarget{
+				"shop-001": {unreachable: true},
+				"shop-002": {outdated: true},
+			},
+			status:   http.StatusNotImplemented,
+			contains: "A data plane for staging runs a SchemaBot version that cannot restore pending drops.",
+		},
+		"a copy an earlier restore renamed back names another apply": {
+			targets: map[string]*restoreTarget{
+				"shop-001": {server: "uuid-1", landed: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-other")}},
+				"shop-002": {server: "uuid-2", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022456_refunds", "shop", "apply-drop")}},
+			},
+			status:   http.StatusConflict,
+			contains: "A copy of drop-3e9b0c7d21a4f586 on shop-001 was quarantined by apply apply-other, not apply-drop",
+		},
 		"the drop was made in another environment": {
 			applies: []*storage.Apply{{ApplyIdentifier: "apply-drop", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "production", State: state.Apply.Completed}},
 			targets: map[string]*restoreTarget{
