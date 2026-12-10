@@ -126,7 +126,7 @@ func TestEnginePlanTableOwner(t *testing.T) {
 			name:        "owner the engine role cannot assume",
 			owner:       "unheld_owner",
 			wantBlocked: true,
-			wantReason:  []string{"provision with: GRANT", `GRANT "unheld_owner" TO "plan_engine"`},
+			wantReason:  []string{"Provision with: GRANT", `GRANT "unheld_owner" TO "plan_engine"`},
 		},
 		{
 			name:          "owner the target has no role for",

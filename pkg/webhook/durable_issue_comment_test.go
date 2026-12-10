@@ -107,6 +107,9 @@ func TestIssueCommentGateBlockParity(t *testing.T) {
 		{name: "rollback misplaced defer-cutover", comment: "schemabot rollback apply_123 -e production --defer-cutover -t alpha", want: issueCommentGateDeferCutover},
 		{name: "unsupported database", comment: "schemabot stop -e production -d accounts -t alpha", want: issueCommentGateDatabase},
 		{name: "unsupported target", comment: "schemabot apply-confirm -e production --target payments-002 -t alpha", want: issueCommentGateTarget},
+		{name: "unsupported shard", comment: "schemabot apply-confirm -e production --shard=-80 -t alpha", want: issueCommentGateShard},
+		{name: "shards pass on apply", comment: "schemabot apply -e production --shard=-80 --shard 80- -t alpha", want: issueCommentGatePass},
+		{name: "shard-narrowed plan missing environment", comment: "schemabot plan --shard=-80 -t alpha", want: issueCommentGateMissingEnvironment},
 		{name: "unsupported override", comment: `schemabot rollback apply_123 -e production --override "fix" -t alpha`, want: issueCommentGateOverride},
 		{name: "override passes on apply", comment: `schemabot apply -e production --override "fix" -t alpha`, want: issueCommentGatePass},
 		{name: "blank override reason", comment: `schemabot apply -e production --override "" -t alpha`, want: issueCommentGateOverrideReason},
@@ -759,7 +762,7 @@ func TestDurableIssueCommentDriverAnswersApplyThroughCore(t *testing.T) {
 	require.Empty(t, store.failed)
 	body := requireComment(t, comments, "environment-not-configured apply answer")
 	require.Contains(t, body, "## ❌ Apply Failed")
-	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+	require.Contains(t, body, "database `orders` environment `staging` is not configured on this server")
 }
 
 // A routed apply-confirm command must reach its own core, not apply's: the
@@ -779,7 +782,7 @@ func TestDurableIssueCommentDriverAnswersApplyConfirmThroughCore(t *testing.T) {
 	require.Empty(t, store.failed)
 	body := requireComment(t, comments, "environment-not-configured apply-confirm answer")
 	require.Contains(t, body, "## ❌ Apply-confirm Failed")
-	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+	require.Contains(t, body, "database `orders` environment `staging` is not configured on this server")
 }
 
 // A routed unlock command must reach the command core through the driver: with
@@ -1234,9 +1237,16 @@ func TestDurableIssueCommentDriverAnswersAReDrivenReleaseWhileItIsPending(t *tes
 // durable test delivery, as its one member.
 func newDurableFreezeApproveHarness(t *testing.T, events storage.WebhookEventStore, overrides storage.FreezeOverrideStore) (*Handler, chan string) {
 	t.Helper()
+	return newDurableFreezeApproveHarnessPosting(t, events, overrides, commentRecorder)
+}
+
+// newDurableFreezeApproveHarnessPosting is newDurableFreezeApproveHarness with
+// the handler that serves the PR's comment posts chosen by the caller.
+func newDurableFreezeApproveHarnessPosting(t *testing.T, events storage.WebhookEventStore, overrides storage.FreezeOverrideStore, postComment func(*testing.T, chan<- string) http.HandlerFunc) (*Handler, chan string) {
+	t.Helper()
 	st := &durableWebhookTestStorage{webhookEvents: events, overrides: overrides}
 	h, comments := newDurableDriverHarness(t, st, nil, func(mux *http.ServeMux, comments chan string) {
-		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", postComment(t, comments))
 		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusOK, "testuser")
 	})
 	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
@@ -1349,6 +1359,150 @@ func TestDurableIssueCommentDriverAnswersAReDrivenFreezeApprove(t *testing.T) {
 			assert.Empty(t, comments, "the answer must be the only comment")
 		})
 	}
+}
+
+// failingCommentPoster serves a PR's comment posts for a test: the first
+// failures posts are answered with status and every later one is recorded.
+// posts counts every post, whatever its answer.
+func failingCommentPoster(t *testing.T, comments chan<- string, posts *atomic.Int32, status, failures int) http.HandlerFunc {
+	t.Helper()
+	record := commentRecorder(t, comments)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if int(posts.Add(1)) <= failures {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, err := fmt.Fprint(w, `{"message":"post refused"}`)
+			require.NoError(t, err)
+			return
+		}
+		record(w, r)
+	}
+}
+
+// A freeze approve whose answer GitHub refuses with a 503 is answered on the
+// re-drive. The first attempt reaches the answer, GitHub fails to take it, and
+// the delivery stays retryable instead of completing with nothing on the PR.
+// The next attempt runs the command to the same answer, the PR gets it exactly
+// once, and the delivery completes. This holds for a refusal and for an
+// approval, which the re-drive announces rather than recording a second time.
+func TestDurableIssueCommentDriverReDrivesAFreezeApproveAnswerGitHubRefused(t *testing.T) {
+	alreadyApproved := durableFreezeApproveTestRequest()
+	approvedAt := time.Now().Add(-time.Minute)
+	alreadyApproved.ApprovedBy = storage.GitHubIdentity("erin")
+	alreadyApproved.ApprovedAt = &approvedAt
+	alreadyApproved.ExpiresAt = time.Now().Add(time.Hour)
+
+	tests := []struct {
+		name      string
+		overrides storage.FreezeOverrideStore
+		want      string
+	}{
+		{
+			name:      "a refusal",
+			overrides: &freezeApproveOverrideStore{request: alreadyApproved, approveErr: storage.ErrFreezeOverrideAlreadyApproved},
+			want:      "⛔ Nothing was approved. Override request `ovr-1a2b3c` is already approved.",
+		},
+		{
+			name:      "an approval",
+			overrides: &freezeApproveOverrideStore{request: durableFreezeApproveTestRequest()},
+			want:      "@testuser approved `ovr-1a2b3c`",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			first := durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c")
+			redrive := *first
+			redrive.Attempts = 1
+			store := newScriptedWebhookEventStore(first, &redrive)
+			var posts atomic.Int32
+			h, comments := newDurableFreezeApproveHarnessPosting(t, store, tc.overrides, func(t *testing.T, comments chan<- string) http.HandlerFunc {
+				return failingCommentPoster(t, comments, &posts, http.StatusServiceUnavailable, 1)
+			})
+
+			before := time.Now()
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case failure := <-store.failed:
+				require.NotNil(t, failure.retryAfter, "a command whose answer was not posted must stay retryable")
+				require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+				require.Contains(t, failure.errMsg, errAnswerNotPosted.Error())
+			default:
+				require.FailNow(t, "expected the unposted freeze approve answer to be marked failed for retry")
+			}
+			require.Empty(t, store.completed, "the delivery must not complete with no answer on the PR")
+			require.Empty(t, comments)
+			require.EqualValues(t, 1, posts.Load())
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the re-driven freeze approve command to complete its delivery")
+			}
+			require.Empty(t, store.failed)
+			body := requireComment(t, comments, "re-driven freeze approve answer")
+			assert.Contains(t, body, tc.want)
+			assert.Empty(t, comments, "the answer must be posted exactly once")
+			assert.EqualValues(t, 2, posts.Load())
+		})
+	}
+}
+
+// An answer GitHub rejects outright (the App may not write, the PR is gone, the
+// comment is invalid) is rejected the same way on every attempt, so the
+// delivery completes on that attempt instead of retrying to the end of its
+// budget.
+func TestDurableIssueCommentDriverCompletesWhenGitHubRejectsTheAnswer(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
+			var posts atomic.Int32
+			h, comments := newDurableFreezeApproveHarnessPosting(t,
+				store, &freezeApproveOverrideStore{request: durableFreezeApproveTestRequest()},
+				func(t *testing.T, comments chan<- string) http.HandlerFunc {
+					return failingCommentPoster(t, comments, &posts, status, 1)
+				})
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected a delivery whose answer GitHub rejects to complete")
+			}
+			require.Empty(t, store.failed)
+			require.Empty(t, comments)
+			assert.EqualValues(t, 1, posts.Load())
+		})
+	}
+}
+
+// When GitHub refuses the answer on every attempt, the last attempt ends the
+// delivery without posting a failure comment: the command did not fail, and a
+// generic failure comment would be refused the same way.
+func TestDurableIssueCommentDriverFinalAttemptDoesNotReplaceAnUnpostedAnswer(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	var posts atomic.Int32
+	h, comments := newDurableFreezeApproveHarnessPosting(t,
+		store, &freezeApproveOverrideStore{request: durableFreezeApproveTestRequest()},
+		func(t *testing.T, comments chan<- string) http.HandlerFunc {
+			return failingCommentPoster(t, comments, &posts, http.StatusServiceUnavailable, 100)
+		})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.Nil(t, failure.retryAfter, "the final attempt is terminal")
+	default:
+		require.FailNow(t, "expected the unposted answer to end the delivery as failed")
+	}
+	require.Empty(t, comments)
+	assert.EqualValues(t, 1, posts.Load(), "no failure comment follows the answer GitHub refused")
 }
 
 // When the approver teams cannot be read on any attempt, the final durable
@@ -1701,7 +1855,7 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneRetryFailure(t *testing.T)
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal unlock failure")
 	require.Contains(t, body, "Unlock Failed")
-	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	require.NotContains(t, body, "lock lookup failed")
 	require.Empty(t, comments, "the final attempt must post only one answer")
 }

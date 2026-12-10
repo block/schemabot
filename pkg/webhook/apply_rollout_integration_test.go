@@ -1445,7 +1445,7 @@ func TestE2EApplyLockAcquireFailureHidesTheCause(t *testing.T) {
 
 	apply := runRolloutCommand(t, svc, dbName, "schemabot apply -e "+driftEnv)
 	body := awaitCommentContaining(t, apply,
-		"SchemaBot could not take the lock for `webhook_rollout_lock_fail`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+		"SchemaBot could not take the lock for `webhook_rollout_lock_fail`, so the apply did not start. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "dial tcp")
 	assert.NotContains(t, body, "connection refused")
 

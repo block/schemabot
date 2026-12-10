@@ -668,11 +668,11 @@ func TestPlanAndApplyHelpers_SendRendersRolloutOnlyWhenTheCallerSaysSo(t *testin
 			return err
 		}, "/api/plan", false},
 		{"CallPlanAPIForTarget for a caller that renders the rollout", func() error {
-			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, "", true)
+			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, PlanNarrowing{}, true)
 			return err
 		}, "/api/plan", true},
 		{"CallPlanAPIForTarget for a caller that does not", func() error {
-			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, "", false)
+			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, PlanNarrowing{}, false)
 			return err
 		}, "/api/plan", false},
 		{"CallPlanAPIWithContext for a caller that renders the rollout", func() error {

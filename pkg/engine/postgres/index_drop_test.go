@@ -45,21 +45,21 @@ func TestIndexDropForApply(t *testing.T) {
 		want     string
 	}{
 		{name: "blocking drop with no replacement", sql: "DROP INDEX public.orders_status_idx", reviewed: reviewed,
-			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement; re-plan and apply again`},
+			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement. Re-plan and apply again`},
 		{name: "cascading drop", sql: "DROP INDEX CONCURRENTLY public.orders_status_idx CASCADE", reviewed: reviewed,
-			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement; re-plan and apply again`},
+			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement. Re-plan and apply again`},
 		{name: "cascading blocking drop of a replaced index", sql: "DROP INDEX public.orders_status_idx CASCADE", reviewed: reviewed, replaced: true,
-			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement; re-plan and apply again`},
+			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement. Re-plan and apply again`},
 		{name: "another schema", sql: "DROP INDEX CONCURRENTLY billing.orders_status_idx", reviewed: reviewed,
-			want: `apply PostgreSQL table "orders": the planned index drop names schema "billing" but the apply targets schema "public"; the target's schema route changed after planning, so plan again`},
+			want: `apply PostgreSQL table "orders": the planned index drop names schema "billing" but the apply targets schema "public". The target's schema route changed after planning, so plan again`},
 		{name: "no record", sql: "DROP INDEX CONCURRENTLY public.orders_status_idx", reviewed: nil,
-			want: `apply PostgreSQL table "orders": the plan's record of the index this statement drops does not name index "orders_status_idx"; re-plan and apply again`},
+			want: `apply PostgreSQL table "orders": the plan's record of the index this statement drops does not name index "orders_status_idx". Re-plan and apply again`},
 		{name: "record of another index", sql: "DROP INDEX CONCURRENTLY public.orders_status_idx",
 			reviewed: &schemadiff.DroppedObject{Kind: schemadiff.DroppedIndex, Name: "orders_placed_idx", Definition: reviewed.Definition},
-			want:     `apply PostgreSQL table "orders": the plan's record of the index this statement drops does not name index "orders_status_idx"; re-plan and apply again`},
+			want:     `apply PostgreSQL table "orders": the plan's record of the index this statement drops does not name index "orders_status_idx". Re-plan and apply again`},
 		{name: "record of a constraint", sql: "DROP INDEX CONCURRENTLY public.orders_status_idx",
 			reviewed: &schemadiff.DroppedObject{Kind: schemadiff.DroppedConstraint, Name: "orders_status_idx", Definition: "UNIQUE (status)"},
-			want:     `apply PostgreSQL table "orders": the plan's record of the index this statement drops does not name index "orders_status_idx"; re-plan and apply again`},
+			want:     `apply PostgreSQL table "orders": the plan's record of the index this statement drops does not name index "orders_status_idx". Re-plan and apply again`},
 	}
 	for _, tt := range refusals {
 		t.Run(tt.name, func(t *testing.T) {
