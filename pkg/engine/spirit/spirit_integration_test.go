@@ -1210,8 +1210,8 @@ func TestEngine_FetchCurrentSchema(t *testing.T) {
 // A cancel that reaches a still-running schema change must clear the
 // resumability artifacts so a later apply starts cleanly, while preserving the
 // user's live base table. It disposes of them under the same policy as a cancel
-// that finds no runner alive: the copies and the metadata describing them are
-// all dropped, and nothing goes to the quarantine.
+// that finds no runner alive: the copies are preserved in the quarantine, the
+// metadata describing them is dropped.
 func TestEngine_CancelledArtifactCleanup(t *testing.T) {
 	dsn, db := setupTestMySQL(t)
 	cleanupTables(t, db)
@@ -1252,7 +1252,8 @@ func TestEngine_CancelledArtifactCleanup(t *testing.T) {
 	for _, artifact := range append(copies, metadata...) {
 		assert.False(t, tableExists(t, db, artifact), "artifact should leave the target: %s", artifact)
 	}
-	assert.False(t, quarantineDatabaseExists(t, db), "a cancelled copy is dropped, not quarantined")
+	assert.Len(t, listQuarantinedTables(t, db), len(copies),
+		"the copies must be preserved rather than dropped")
 }
 
 // Archive tables are maintained outside declarative schema files, so a plan

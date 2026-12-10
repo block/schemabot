@@ -418,8 +418,8 @@ type ReleaseArtifactsRequest struct {
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
-// alone, so a caller can tell an operator what was dropped and what is still
-// on the target. Every field is empty when the schema change left nothing
+// alone, so a caller can tell an operator where their copy went and what is
+// still on the target. Every field is empty when the schema change left nothing
 // behind, which is the ordinary outcome for a cancel that arrives before any
 // copying started.
 //
@@ -428,6 +428,8 @@ type ReleaseArtifactsRequest struct {
 // schema from context — including the lines naming tables that left the schema
 // the release ran against.
 type ReleaseArtifactsResult struct {
+	// Preserved names each table whose data was kept, and where it was kept.
+	Preserved []PreservedArtifact
 	// Discarded names each table that was removed outright.
 	Discarded []string
 	// Retained names each artifact the release deliberately left on the target
@@ -468,6 +470,13 @@ type EngineConstraint struct {
 	// Removal is the statement that drops the constraint by hand. Set only
 	// on a remaining or preexisting constraint.
 	Removal string
+}
+
+// PreservedArtifact records where a cancelled schema change's copied data was
+// put, so an operator can find it while it is still recoverable.
+type PreservedArtifact struct {
+	Source      string
+	Destination string
 }
 
 // ReleaseCancelledArtifacts reclaims eng's leftovers for the given target when

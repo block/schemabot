@@ -97,12 +97,22 @@ recorded copy that retention has since removed fails too: the drop is final,
 and the message says so and asks for the schema change to be planned again
 against the live schema.
 
-**Cancelling a schema change drops its copy outright.** A cancelled change
-leaves a shadow table holding the rows copied so far, and, if its cutover had
-already run, the original table it swapped out. Neither is quarantined. The
-shadow table holds only rows the original table still has, so dropping it
-loses nothing, and cancelling frees its disk at once. The checkpoint tables and
-the deferred cutover sentinel are dropped with it.
+**Cancelling a schema change quarantines its copy too.** A cancelled change
+leaves a shadow table holding every row copied so far, and — if its cutover had already
+run — the original table it swapped out. Both hold data the change may
+have spent days producing, so both go through the same quarantine as a table an
+operator deleted from a schema file, under the same retention. The metadata
+describing where the copy had got to (the checkpoint tables and the deferred
+cutover sentinel) is dropped outright, because a checkpoint whose shadow table
+is gone describes a copy that no longer exists.
+
+The operational consequence is the one below: **cancelling no longer frees disk
+immediately.** Before the quarantine, cancelling dropped the shadow table and
+returned its space. Now the copy survives until retention expires, and the
+quarantine rename is metadata-only — it does not release the tablespace. An
+operator cancelling a change *because the target is running out of disk* must
+drop the quarantined copy by hand to get the space back, exactly as they would
+to reclaim space from a quarantined `DROP TABLE`.
 
 ## Recovering a dropped table
 
@@ -290,8 +300,9 @@ startup, naming the consequence:
   until an operator removes the referencing constraints. Plans that drop a
   parent table should drop the referencing tables or constraints in the same
   change.
-- **Disk space**: quarantined tables keep their data, so dropping a large
-  table frees no space until the retention period expires. The quarantine rename is
+- **Disk space**: quarantined tables keep their data, so neither dropping a
+  large table nor cancelling a schema change part-way through copying one frees
+  space until the retention period expires. The quarantine rename is
   metadata-only and does not release the tablespace. Reclaiming the space
   sooner means dropping the quarantined table by hand.
 
