@@ -211,6 +211,22 @@ func PreviewCommentShardedApplyRunningPastFailure() string {
 	})
 }
 
+// PreviewCommentShardedApplyPartlyRetrying renders a 16-shard apply where two
+// shards wait to retry a lock timeout while four others still copy: the apply
+// is stored as retrying, and its status line reads it as running with the
+// retries beside it.
+func PreviewCommentShardedApplyPartlyRetrying() string {
+	retrying := presentation.Operation{State: state.ApplyOperation.FailedRetryable, Error: "lock wait timeout exceeded"}
+	running := presentation.Operation{State: state.ApplyOperation.Running}
+	return RenderShardedApplyComment(ShardedApplyData{
+		State: state.Apply.FailedRetryable, Environment: "production", Database: "cdb_resolute",
+		ApplyID: "apply-a1b2c3d4e5f6", RequestedBy: previewRequestedBy,
+		Keyspaces: []ShardedKeyspace{previewManyShards(state.Apply.FailedRetryable, []presentation.Operation{
+			retrying, retrying, running, running, running, running,
+		})},
+	})
+}
+
 // PreviewCommentShardedSummaryCompleted renders the terminal summary for a
 // sharded apply whose shards all completed alongside a keyspace VSchema
 // update: the applied verdict header and outcome line over the final

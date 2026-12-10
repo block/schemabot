@@ -154,6 +154,7 @@ func (cmd *StatusCmd) showSectionedStatus(endpoint string, opts client.StatusOpt
 	}
 	data := cmd.statusListData(finished)
 	if finished.Active == nil {
+		cmd.labelPartlyRetrying(endpoint, data.Applies)
 		templates.WriteStatusList(data)
 		return nil
 	}

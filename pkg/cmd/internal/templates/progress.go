@@ -1335,7 +1335,10 @@ func statusFilterPhrases(data StatusListData) []string {
 // request's filters by state. The counts come from the server unbounded by
 // limit, so the line stays truthful when the table below it is a truncated
 // page. Ordered by count descending (ties by state name) so the dominant
-// outcome reads first.
+// outcome reads first. The counts are of stored states, so a partly retrying
+// sharded apply counts as retrying here even where its row reads as running:
+// relabelling a row takes a progress read, and the counts cover applies that
+// are not on the page.
 func writeStatusStateSummary(counts map[string]int) {
 	if len(counts) == 0 {
 		return

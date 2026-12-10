@@ -13360,6 +13360,76 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 </details>
 
 <details>
+<summary><a name="apply-with-shards-waiting-to-retry"></a><strong>Apply With Shards Waiting To Retry</strong></summary>
+
+
+## Schema Change Status — Production
+
+**Database**: `cdb_resolute` | **Type**: `Strata` | **Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+**Status**: Running · 2 shards waiting to retry — 0 of 1 change applied
+
+**Shards**: 2 retrying, 4 running table copy, 10 queued
+
+> ⚠️ **Retrying after a failure on shards `-10`, `10-20`:** lock wait timeout exceeded
+
+#### Keyspace `cdb_resolute_sharded`
+
+**`mutes`**: 🔄 Row copy in progress
+
+```sql
+ALTER TABLE `mutes`
+    ADD UNIQUE `uk_target`(`target_id`);
+```
+- Shards: 16 (4 copying, 12 queued)
+  - ◉ `20-30`: copying
+  - ◉ `30-40`: copying
+  - ◉ `40-50`: copying
+  - ◉ `50-60`: copying
+
+<details>
+<summary>🔁 2 retrying</summary>
+
+| Shard | Status |
+| --- | --- |
+| `-10` | 🔁 retrying — lock wait timeout exceeded |
+| `10-20` | 🔁 retrying — lock wait timeout exceeded |
+
+</details>
+
+<details>
+<summary>🔄 4 running table copy</summary>
+
+```
+20-30  30-40  40-50  50-60
+```
+
+</details>
+
+<details>
+<summary>⏳ 10 queued</summary>
+
+```
+60-70  70-80  80-90  90-a0  a0-b0  b0-c0  c0-d0  d0-e0  e0-f0  f0-
+```
+
+</details>
+
+
+---
+
+An error interrupted this schema change. SchemaBot retries automatically and marks it failed if retries are exhausted. To stop retrying:
+```
+schemabot stop apply-a1b2c3d4e5f6 -e production
+```
+
+_Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
+
+</details>
+
+<details>
 <summary><a name="apply-with-divergent-shards"></a><strong>Apply With Divergent Shards</strong></summary>
 
 
