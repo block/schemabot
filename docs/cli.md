@@ -353,8 +353,8 @@ The quarantine belongs to the server, so it can hold other databases' tables.
     Size:        ~0 rows, ~16.4 KB
 ```
 
-`Source` and `Apply` come from the quarantine log. A copy with no log row shows
-`not recorded`. Once a copy is
+`Source` and `Apply` come from the quarantine log. A copy with no log row, such
+as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
 past retention, `Expires` says whether the cleaner drops it, keeps it in
 dry-run mode, or does not reap this target. The quarantine belongs to the
 server, so the list shows every database's copies there, and targets that

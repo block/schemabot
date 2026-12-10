@@ -133,7 +133,7 @@ type recordedSource struct {
 // an error, so a copy is never shown as unrecorded because its record was
 // unreadable.
 func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource, error) {
-	hasDropID, err := logHasDropIdentifier(ctx, db)
+	hasDropID, err := logHasColumn(ctx, db, dropIdentifierColumn)
 	if err != nil {
 		return nil, err
 	}

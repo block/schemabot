@@ -90,39 +90,6 @@ func seedPendingDropReplayTables(t *testing.T, db *sql.DB, rows int) {
 	}
 }
 
-// quarantinedCopies returns the tables held in the pending drops quarantine for
-// one table, with their row counts. The quarantine is shared by everything
-// running against this target, so entries are matched by the table's own name
-// rather than read wholesale.
-func quarantinedCopies(t *testing.T, dsn, table string) map[string]int {
-	t.Helper()
-	db, err := sql.Open("block-mysql", dsn)
-	require.NoError(t, err)
-	defer spiritutils.CloseAndLog(db)
-
-	rows, err := db.QueryContext(t.Context(),
-		"SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name LIKE ?",
-		pendingdrops.Database, "%"+table)
-	require.NoError(t, err)
-	var names []string
-	for rows.Next() {
-		var name string
-		require.NoError(t, rows.Scan(&name))
-		names = append(names, name)
-	}
-	require.NoError(t, rows.Err())
-	spiritutils.CloseAndLog(rows)
-
-	counts := map[string]int{}
-	for _, name := range names {
-		var count int
-		require.NoError(t, db.QueryRowContext(t.Context(),
-			fmt.Sprintf("SELECT COUNT(*) FROM `%s`.`%s`", pendingdrops.Database, name)).Scan(&count))
-		counts[name] = count
-	}
-	return counts
-}
-
 // requireQuarantinedOnce asserts the table has left the target and that the
 // pending drops quarantine holds exactly one copy of it, with every row.
 func requireQuarantinedOnce(t *testing.T, dsn, table string, rows int) {

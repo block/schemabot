@@ -15,8 +15,6 @@ import (
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
@@ -150,20 +148,8 @@ func (s *Service) findPendingDrop(ctx context.Context, environment, dropID strin
 	if err != nil {
 		return nil, err
 	}
-	listed := make([]apitypes.PendingDropsTarget, len(routes))
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(pendingDropsListConcurrency)
-	for i, route := range routes {
-		g.Go(func() error {
-			out, err := s.listTargetPendingDrops(gctx, route.database, environment, route.target)
-			if err != nil {
-				return s.searchFailure(route, environment, dropID, err)
-			}
-			listed[i] = out
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
+	listed, err := s.searchQuarantines(ctx, routes, environment, dropID)
+	if err != nil {
 		return nil, err
 	}
 	recordedApplies := map[string]bool{}
@@ -253,14 +239,67 @@ func (s *Service) pendingDropSearchRoutes(environment, dropID string) ([]pending
 	return routes, nil
 }
 
+// searchQuarantines lists the quarantine of every route, as many at once as a
+// list reads, and returns the listings in route order. Every route is read to
+// the end, so a failure is logged only for a quarantine that could not be
+// read. When some cannot be, the error is the same whichever answers first:
+// the first by route order that retrying will not clear, and otherwise the
+// first by route order.
+func (s *Service) searchQuarantines(ctx context.Context, routes []pendingDropSearchRoute, environment, dropID string) ([]apitypes.PendingDropsTarget, error) {
+	listed := make([]apitypes.PendingDropsTarget, len(routes))
+	failures := make([]error, len(routes))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, pendingDropsListConcurrency)
+	for i, route := range routes {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			out, err := s.listTargetPendingDrops(ctx, route.database, environment, route.target)
+			if err != nil {
+				failures[i] = err
+				return
+			}
+			listed[i] = out
+		})
+	}
+	wg.Wait()
+	failed := -1
+	for i, err := range failures {
+		if err == nil {
+			continue
+		}
+		if !isRemoteDeploymentUnavailable(err) {
+			failed = i
+			break
+		}
+		if failed < 0 {
+			failed = i
+		}
+	}
+	for i, err := range failures {
+		if err != nil && i != failed {
+			s.logSearchFailure(routes[i], environment, dropID, err)
+		}
+	}
+	if failed >= 0 {
+		return nil, s.searchFailure(routes[failed], environment, dropID, failures[failed])
+	}
+	return listed, nil
+}
+
+// logSearchFailure logs a quarantine the search could not read.
+func (s *Service) logSearchFailure(route pendingDropSearchRoute, environment, dropID string, err error) {
+	s.logger.Error("restore pending drop failed because a quarantine could not be read; nothing was restored",
+		"database", route.database, "environment", environment, "deployment", route.target.Deployment, "target", route.target.Target,
+		"drop_id", dropID, "error", err)
+}
+
 // searchFailure is the error a search returns when a quarantine cannot be
 // read. Only a data plane that does not answer is worth retrying; any other
 // failure, such as a data plane too old to list, is returned as it is so the
 // response says what to fix.
 func (s *Service) searchFailure(route pendingDropSearchRoute, environment, dropID string, err error) error {
-	s.logger.Error("restore pending drop failed because a quarantine could not be read; nothing was restored",
-		"database", route.database, "environment", environment, "deployment", route.target.Deployment, "target", route.target.Target,
-		"drop_id", dropID, "error", err)
+	s.logSearchFailure(route, environment, dropID, err)
 	if isRemoteDeploymentUnavailable(err) {
 		return refuseRestore(apitypes.ErrCodeEngineUnavailable, http.StatusServiceUnavailable,
 			"SchemaBot could not read the quarantine of %s, so it cannot tell where %s is. Nothing was restored. Try again once it answers.",
@@ -421,6 +460,9 @@ func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop,
 			return nil, checkRefusalError(drop, target, resp.GetRefusal(), resp.GetRefusedCopy())
 		}
 		if len(resp.GetCopies()) == 0 {
+			if err := s.checkCopiesBelongToDrop(ctx, drop, target, resp.GetAlreadyRestored()); err != nil {
+				return nil, err
+			}
 			entry, counted := s.alreadyRestoredTarget(drop, target, resp, restoredOn)
 			if counted {
 				alreadyRestored++
