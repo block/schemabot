@@ -57,7 +57,12 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	if cmd.NoLock && cmd.Yield {
 		return fmt.Errorf("--yield requires locking to release after completion. Remove --no-lock to use it")
 	}
-	if err := refuseEmptyShardNames(cmd.Shards); err != nil {
+	shards, err := normalizeShardNames(cmd.Shards)
+	if err != nil {
+		return err
+	}
+	cmd.Shards = shards
+	if err := refuseShardsOfPullRequest(cmd.Shards, cmd.Repository, cmd.PullRequest); err != nil {
 		return err
 	}
 

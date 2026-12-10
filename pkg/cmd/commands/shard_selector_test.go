@@ -55,6 +55,32 @@ func TestPlanAndApplyCmdsRefuseAnEmptyShardName(t *testing.T) {
 	assert.EqualError(t, apply.Run(t.Context(), &Globals{Endpoint: "http://unreachable.invalid"}), want)
 }
 
+// A space after a comma is not part of the shard name, so --shard="-80, 80-c0"
+// sends 80-c0 and the server judges the shard the operator meant.
+func TestApplyCmdTrimsSpacesAroundShardNames(t *testing.T) {
+	recorded, endpoint := newNarrowedPlanServer(t, shardNarrowedPlanOf([]string{"-80", "80-c0"}, createUsers()))
+
+	cmd := shardNarrowedApplyCmd(t)
+	cmd.Shards = []string{"-80", " 80-c0"}
+	captureStdout(func() {
+		require.NoError(t, cmd.Run(t.Context(), &Globals{Endpoint: endpoint}))
+	})
+
+	recorded.mu.Lock()
+	defer recorded.mu.Unlock()
+	assert.Equal(t, []string{"-80", "80-c0"}, recorded.planReq.Shards)
+}
+
+// A pull request's plan cannot be applied to some of its shards from the
+// CLI, so apply refuses --shard with --repository and --pull-request before
+// it plans or asks for confirmation.
+func TestApplyCmdRefusesShardsOfAPullRequest(t *testing.T) {
+	cmd := shardNarrowedApplyCmd(t)
+	cmd.Repository, cmd.PullRequest = "octo/shop", 42
+	err := cmd.Run(t.Context(), &Globals{Endpoint: "http://unreachable.invalid"})
+	assert.EqualError(t, err, "--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Apply without --shard, or without --repository and --pull-request")
+}
+
 // The unsafe-change retry names every shard of the plan in one list, so the
 // operator re-runs the change on the same shards.
 func TestBlockUnsafeApplyRetryListsEveryShard(t *testing.T) {

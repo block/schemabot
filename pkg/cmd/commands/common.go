@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -798,13 +797,33 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 	return ep, nil
 }
 
-// refuseEmptyShardNames refuses a --shard list with an empty name in it, such
-// as --shard=-80,,80-c0 or a trailing comma, which names no shard.
-func refuseEmptyShardNames(shards []string) error {
-	if slices.Contains(shards, "") {
-		return fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+// normalizeShardNames trims the spaces around each --shard name, so
+// --shard="-80, 80-c0" names 80-c0, and refuses a list with an empty name in
+// it, such as --shard=-80,,80-c0 or a trailing comma, which names no shard.
+func normalizeShardNames(shards []string) ([]string, error) {
+	if len(shards) == 0 {
+		return shards, nil
 	}
-	return nil
+	out := make([]string, len(shards))
+	for i, shard := range shards {
+		out[i] = strings.TrimSpace(shard)
+		if out[i] == "" {
+			return nil, fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+		}
+	}
+	return out, nil
+}
+
+// refuseShardsOfPullRequest refuses --shard on an apply tracked to a pull
+// request. The server refuses an HTTP apply of a pull request's plan narrowed
+// to shards, since nothing would keep the pull request's check blocked until
+// every shard has the change, and refusing here does so before the plan and
+// the confirmation prompt rather than after them.
+func refuseShardsOfPullRequest(shards []string, repository string, pullRequest int) error {
+	if len(shards) == 0 || repository == "" || pullRequest <= 0 {
+		return nil
+	}
+	return fmt.Errorf("--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Apply without --shard, or without --repository and --pull-request")
 }
 
 // writeNarrowedTo tells the operator a plan covers one rollout member, so a

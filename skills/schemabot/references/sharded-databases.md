@@ -69,7 +69,7 @@ schemabot apply -s schema -e <env> --shard=-80,80-c0
 schemabot apply -s schema -e <env>
 ```
 
-The narrowed apply changes only the shards it names, and it never makes the check pass. The last apply, without `--shard`, finishes every shard that still needs the change. A narrowed apply cannot be rolled back: to undo it, take the change out of the schema files and apply that with the same `--shard`. These are terminal applies, so hand over each of them, the narrowed one and the one that follows (see the [command policy](command-policy.md#terminal-commands-that-change-schemabot-itself)).
+The narrowed apply changes only the shards it names, and it never makes the check pass. The last apply, without `--shard`, finishes every shard that still needs the change. A narrowed apply cannot be rolled back: to undo it, take the change out of the schema files and apply that without `--shard`. Only the shards the narrowed apply changed differ from those files, so that apply changes only them, and naming them again is refused because it leaves no shard for later. `--shard` is refused together with `--repository` and `--pull-request`, since nothing would keep the pull request's check blocked until every shard has the change. These are terminal applies, so hand over each of them, the narrowed one and the one that follows (see the [command policy](command-policy.md#terminal-commands-that-change-schemabot-itself)).
 
 ### When a target fails
 

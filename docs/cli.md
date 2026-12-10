@@ -687,7 +687,16 @@ records a passing GitHub check result.
 The server refuses `--shard` when the engine applies every shard together, when
 the environment has more than one target, together with `--target`, for a
 shard the plan does not change, and when the shards named are every shard the
-plan changes, since then nothing is left for a second apply.
+plan changes, since then nothing is left for a second apply. The CLI refuses
+`apply --shard` together with `--repository` and `--pull-request` before it
+plans, since nothing would keep the pull request's check blocked until every
+shard has the change. A space after a comma in the list is not part of a
+shard name.
+
+An apply narrowed to shards cannot be rolled back. To undo it, take the change
+out of the schema files and apply that without `--shard`: only the shards the
+narrowed apply changed differ from those files, so that apply changes only
+them.
 
 ### Understand a refusal
 
