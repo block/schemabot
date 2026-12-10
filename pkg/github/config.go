@@ -97,8 +97,9 @@ var (
 	// ErrConfigDiscoveryTruncated is the config-discovery case of
 	// ErrGitTreeTruncated, which it wraps: the tree was truncated and the
 	// server-configured schema directories could not bound where a
-	// schemabot.yaml may live, so no scoped probe could stand in for the
-	// whole-repository scan. Schema-file loading below an already discovered
+	// schemabot.yaml may live, either because they leave it open or because
+	// one of them is itself too large to list, so no scoped probe could stand
+	// in for the whole-repository scan. Schema-file loading below an already discovered
 	// config returns the bare ErrGitTreeTruncated instead, so callers can tell
 	// "could not find the config" from "found it, could not list its files".
 	ErrConfigDiscoveryTruncated = fmt.Errorf("%w; the configured schema directories do not bound where schemabot.yaml may live", ErrGitTreeTruncated)
@@ -477,6 +478,12 @@ func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, 
 	levelCache := make(map[string][]TreeEntry)
 	for _, dir := range dirs {
 		entries, found, err := ic.fetchGitSubtreeCached(ctx, repo, ref, dir, levelCache)
+		if errors.Is(err, ErrGitTreeTruncated) {
+			// A configured directory too large to list leaves where a config
+			// may live as open as the truncated repository tree did, and only
+			// a narrower allowed_dirs entry, not the author, can bound it.
+			return nil, fmt.Errorf("scan configured schema dir %s: %w: %w", dir, ErrConfigDiscoveryTruncated, err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("scan configured schema dir %s: %w", dir, err)
 		}
@@ -753,8 +760,19 @@ func (ic *InstallationClient) FindConfigsForPRFiles(ctx context.Context, repo, r
 		probes[configDir] = config
 	}
 
-	for _, schemaFile := range DiscoverySchemaPaths(files) {
-		config, configDir, err := ic.findNearestConfig(ctx, repo, ref, schemaFile, probes)
+	scope := ic.managedConfigScope(repo)
+	for _, input := range discoverySchemaInputs(files) {
+		if input.vacated && scope.rulesOutConfigsAbove(path.Dir(input.path)) {
+			// With the server's directories covering every config location, a
+			// config above a schema path vacated outside them, by a removal or by
+			// a rename that moved the file away, is one this server never
+			// manages, and vacating a path there is not a change to managed
+			// schema, so the walk would only spend requests.
+			ic.logger.Debug("vacated schema path is outside every configured schema directory, so the directories above it are not probed for a config",
+				"repo", repo, "ref", ref, "path", input.path)
+			continue
+		}
+		config, configDir, err := ic.findNearestConfig(ctx, repo, ref, input.path, probes)
 		if err != nil {
 			return nil, err
 		}
@@ -895,14 +913,30 @@ func isRenamedPRFile(status string) bool {
 // path is never read as "no schema files changed".
 func DiscoverySchemaPaths(files []PRFile) []string {
 	var result []string
+	for _, input := range discoverySchemaInputs(files) {
+		result = append(result, input.path)
+	}
+	return result
+}
+
+// discoverySchemaInput is a schema path discovery walks up from. vacated is
+// set when the change takes the path away from the default branch's schema:
+// the file was removed, or a rename moved it away.
+type discoverySchemaInput struct {
+	path    string
+	vacated bool
+}
+
+func discoverySchemaInputs(files []PRFile) []discoverySchemaInput {
+	var result []discoverySchemaInput
 	for _, file := range files {
 		// A changed symlink, such as an environment link, sits inside the
 		// config directory it changes, so discovery walks up from it too.
 		if file.Symlink || IsSchemaFile(file.Filename) {
-			result = append(result, file.Filename)
+			result = append(result, discoverySchemaInput{path: file.Filename, vacated: isRemovedPRFile(file.Status)})
 		}
 		if vacated, ok := renamedAwaySchemaPath(file); ok {
-			result = append(result, vacated)
+			result = append(result, discoverySchemaInput{path: vacated, vacated: true})
 		}
 	}
 	return result

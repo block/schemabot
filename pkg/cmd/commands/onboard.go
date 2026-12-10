@@ -669,7 +669,7 @@ func (p *onboardWritePlan) strayFiles() (strays, withheldStrays []string, err er
 // this an operator diffing the output against the catalog sees tables missing
 // with no stated reason.
 func (p *onboardWritePlan) printExclusionDisclosure() {
-	templates.WriteExemptTables(p.withheld)
+	templates.WriteExemptTables(p.withheld, "")
 	for _, group := range p.skipped {
 		templates.WriteOnboardSkippedTables(group.Namespace, group.Tables)
 	}
@@ -764,7 +764,7 @@ func printStrayFileWarning(strays []string) {
 		return
 	}
 	fmt.Println()
-	fmt.Printf("%sWarning:%s the schema root contains schema files this pull did not write. Verification will fail on them, and an onboard PR would propose the spurious changes they describe (recreating absent tables, or an unexpected VSchema change):\n", templates.ANSIYellow, templates.ANSIReset)
+	fmt.Printf("%sWarning:%s the schema root contains schema files this pull did not write. Verification will fail on them, and an onboard PR would propose the spurious changes they describe (recreating absent tables, or an unexpected VSchema change):\n", templates.ANSIYellow(), templates.ANSIReset())
 	for _, path := range strays {
 		fmt.Printf("  %s\n", path)
 	}
@@ -781,7 +781,7 @@ func printWithheldStrayFileWarning(strays []string) {
 		return
 	}
 	fmt.Println()
-	fmt.Printf("%sWarning:%s the schema root declares tables that ignore_tables withholds. A table cannot be both withheld from the planner and declared to it, so every plan will refuse this repository until these files are gone:\n", templates.ANSIYellow, templates.ANSIReset)
+	fmt.Printf("%sWarning:%s the schema root declares tables that ignore_tables withholds. A table cannot be both withheld from the planner and declared to it, so every plan will refuse this repository until these files are gone:\n", templates.ANSIYellow(), templates.ANSIReset())
 	for _, path := range strays {
 		fmt.Printf("  %s\n", path)
 	}

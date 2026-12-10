@@ -2550,6 +2550,10 @@ func TestApplies(t *testing.T, h Harness) {
 			_, err := store.FindTerminalWithInProgressCheck(t.Context(), 10)
 			return err
 		},
+		"FindTerminalWithUnpublishedCheck_DBError": func(t *testing.T, store storage.ApplyStore) error {
+			_, err := store.FindTerminalWithUnpublishedCheck(t.Context(), time.Minute, 0, 10)
+			return err
+		},
 		"GetByPR_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			_, err := store.GetByPR(t.Context(), "org/repo", 1)
 			return err

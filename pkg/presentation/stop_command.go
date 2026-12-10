@@ -31,7 +31,7 @@ func StopCommand(engine string, work apitypes.BuildWork, stepsTotal int) string 
 	switch {
 	case strings.EqualFold(engine, storage.EnginePlanetScale):
 		return StopCommandCancel
-	case isPostgresEngine(engine):
+	case IsPostgresEngine(engine):
 		if work.IsConcurrentIndexBuild() && stepsTotal <= 1 {
 			return StopCommandCancel
 		}
@@ -44,7 +44,3 @@ func StopCommand(engine string, work apitypes.BuildWork, stepsTotal int) string 
 // progressAPIPostgresEngine is the name the progress API reports for the
 // engine storage records as storage.EnginePostgres.
 const progressAPIPostgresEngine = "PostgreSQL"
-
-func isPostgresEngine(engine string) bool {
-	return strings.EqualFold(engine, storage.EnginePostgres) || strings.EqualFold(engine, progressAPIPostgresEngine)
-}

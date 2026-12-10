@@ -1327,8 +1327,12 @@ second and spend the new quota down to the reserve. For three hours after the
 event arrived that wait does not use up its retry attempts. After those three
 hours each refusal uses one of the event's five attempts, so an event the quota
 keeps refusing at every hourly reset stops being retried about eight hours
-after it arrived, and its check stays failing until the next push or check
-re-run. A read refused while one database is being planned still fails that
+after it arrived. When finding a pull request's configs is refused anywhere
+that retry does not cover, such as that last attempt, a command checked against
+the PR database limit, or a checks backfill run with planning, SchemaBot plans
+the pull request again after the reset instead, so its check does not wait for
+a push or a check re-run. A checks backfill run without planning leaves the plan
+to the operator, so its check asks for a re-run after the reset. A read refused while one database is being planned still fails that
 plan until the next push or check re-run.
 
 GitHub's own primary rate limit is handled the same way, whether or not
@@ -1835,10 +1839,17 @@ pass that fails logs at error level and the next interval tries again. The two
 tables are purged independently, so a failure on one does not stop the other.
 
 Read a dry run's log line before turning deletion on: set `enabled: true`, let a
-pass run, and check `rows_would_delete` for each table, `webhook_events` and,
-when you set `apply_logs`, `apply_logs`. Each count has one minute to finish; a
-table whose count runs out of time logs a warning that the pass has no figure
-for it, rather than a count of zero, and the other table is still counted.
+pass run, and check `rows_would_delete` on the
+`storage retention dry run complete` line for each table, `webhook_events` and,
+when you set `apply_logs`, `apply_logs`. The figure is an estimate as of that
+pass: rows keep aging into the window, so a later pass can delete more or
+fewer. Each count has one minute to finish. A table whose count runs out of
+time logs a warning that its count is unavailable for that pass, with no
+`rows_would_delete` at all rather than a count of zero, and the other table is
+still counted. Once `dry_run: false` is set, each table's pass logs
+`storage retention pass complete` with `rows_deleted` instead, or
+`storage retention pass stopped at its batch cap` when a backlog is left for
+the next pass.
 
 ### Apply log window
 
@@ -1872,9 +1883,21 @@ The inbox is also how SchemaBot tells whether it has already planned a pull
 request's latest commit. For each pull request the pass keeps the newest
 finished delivery that planned a commit, however old. Retention never makes a
 commit that was not planned read as planned. At worst the webhook reconciler
-plans a pull request once more, for example when the pull request goes back to
-an older commit whose delivery has aged out. The table therefore keeps about
-one row per pull request, plus every delivery newer than the window.
+plans a pull request's latest commit once more, which happens in two cases:
+
+- **The pull request was retargeted and then went quiet.** Changing a pull
+  request's base branch plans it again, but the reconciler checks the
+  retarget's delivery, not the opened or push delivery the pass keeps. Once
+  the retarget's delivery ages out, the next time the pull request shows
+  activity, such as a review comment, the reconciler plans it again.
+- **The pull request went back to an older commit**, for example after a force
+  push back, and the delivery that planned that commit has aged out.
+
+Either way the pull request is planned once more, and the delivery that runs
+that plan becomes the one the pass keeps, so the next scan finds it planned.
+If the delivery that aged out had failed for good, that failure runs once more
+and is then recorded again. The table therefore keeps about one row per pull
+request, plus every delivery newer than the window.
 
 Finished deliveries include failed ones. A delivery that failed for good is
 kept for the window like any other, then deleted, and it stops counting in the
@@ -2104,6 +2127,17 @@ driver resolves for the final DSN, so a mode weakened by the embedding
 program's connection options is reported the same way as one carried by the
 DSN, and a registered config is judged by what it verifies rather than by its
 name.
+
+A MySQL DSN can also require a post-quantum TLS key exchange with
+`requirePQTLS=true`, either in the DSN itself or as `requirePQTLS: "true"` in a
+`dsn_from` target's `params`. It needs verified TLS: an RDS endpoint gets it by
+default, and any other host needs `tls=true` or a registered config that
+verifies the server. With it set, `tls=false`, `tls=skip-verify`,
+`tls=preferred`, and `allowFallbackToPlaintext=true` are refused when the DSN
+is parsed rather than honored. A
+server that cannot complete a post-quantum exchange over TLS 1.3 refuses the
+connection with an error that wraps `mysql.ErrNoPQTLS`. Without the parameter,
+connections behave as described above.
 
 A PostgreSQL RDS DSN without an explicit `sslmode` gets `sslmode=require`
 injected, which encrypts the connection but does not by itself authenticate

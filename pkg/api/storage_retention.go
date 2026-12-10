@@ -301,15 +301,19 @@ func (s *Service) purgeTable(
 		wouldDelete, err := count(countCtx, window)
 		if err != nil && ctx.Err() == nil && errors.Is(countCtx.Err(), context.DeadlineExceeded) {
 			// The count ran out of time, not the server: there is no figure for
-			// this pass, which is not the same as nothing to delete.
-			logger.Warn("storage retention dry run could not count the rows a purge would delete before its deadline; this pass reports no figure for the table",
+			// this pass, which is not the same as nothing to delete, so the line
+			// carries no rows_would_delete at all.
+			logger.Warn("storage retention dry run could not count the rows a purge would delete before its deadline; the count is unavailable for this pass, which does not mean there is nothing to delete",
 				"count_timeout", settings.countTimeout.String(), "error", err)
 			return err
 		}
 		if err != nil {
 			return logStorageRetentionFailure(ctx, logger, 0, 0, err)
 		}
-		logger.Info("storage retention pass complete", "rows_would_delete", wouldDelete, "batches", 0)
+		// Rows keep aging into the window and leases come and go, so the count
+		// holds only as of this pass.
+		logger.Info("storage retention dry run complete; rows_would_delete is an estimate as of this pass, and nothing was deleted",
+			"rows_would_delete", wouldDelete, "batches", 0)
 		return nil
 	}
 
