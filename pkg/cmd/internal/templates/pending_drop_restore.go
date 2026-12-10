@@ -57,8 +57,9 @@ func WritePendingDropRestore(resp *apitypes.PendingDropRestoreResponse) {
 	}
 	if len(notRestored) > 0 {
 		fmt.Println("Run the same command again to restore the rest.")
-		return
 	}
+	// A restored copy is a live table again whether or not every target
+	// restored one, and the next plan drops it until the file is back.
 	if source := restoredSourceTable(copies); source != "" {
 		fmt.Printf("Now restore %s.sql in the schema repository. Without it, the next plan drops the table again.\n", source)
 	}
