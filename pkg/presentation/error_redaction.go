@@ -3,9 +3,9 @@ package presentation
 import (
 	"regexp"
 	"strings"
-	"unicode"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // MaxErrorLen bounds an untrusted error a surface renders, so a pathological
@@ -113,9 +113,6 @@ var (
 	infrastructureHostnameRe = regexp.MustCompile(`\b(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+(?:internal|rds\.amazonaws\.com)\b`)
 	// ipEndpointRe matches IPv4 addresses with an optional port.
 	ipEndpointRe = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
-	// ansiEscapeRe matches ANSI terminal escape sequences (colors, cursor
-	// movement) that some tools embed in their error output.
-	ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 )
 
 // grpcStatusPrefixRe matches the "rpc error: code = X desc = " text a gRPC
@@ -134,7 +131,7 @@ var grpcStatusPrefixRe = regexp.MustCompile(`rpc error: code = [A-Za-z]+ desc = 
 func RedactError(msg string, limit int) string {
 	msg = strings.ReplaceAll(msg, "\r\n", "\n")
 	msg = strings.ReplaceAll(msg, "\r", "\n")
-	msg = StripControlText(msg)
+	msg = ui.StripControlText(msg)
 	msg = grpcStatusPrefixRe.ReplaceAllString(msg, "")
 	msg = RedactRowValues(msg)
 	msg = RedactConnectionDetails(msg)
@@ -345,20 +342,4 @@ func RedactConnectionDetails(msg string) string {
 	msg = infrastructureHostnameRe.ReplaceAllString(msg, "[endpoint redacted]")
 	msg = ipEndpointRe.ReplaceAllString(msg, "[endpoint redacted]")
 	return msg
-}
-
-// StripControlText removes ANSI escape sequences and control and format
-// characters (including bidi overrides usable for visual spoofing) from
-// untrusted text, keeping newlines and tabs.
-func StripControlText(msg string) string {
-	msg = ansiEscapeRe.ReplaceAllString(msg, "")
-	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' {
-			return r
-		}
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, msg)
 }

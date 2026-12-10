@@ -149,10 +149,7 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 			}
 		}
 		var names []string
-		for _, child := range cli.Model.Children {
-			if child.Type != kong.CommandNode {
-				continue
-			}
+		for _, child := range cliCommandsAndSubcommands(cli.Model.Node) {
 			names = append(names, child.Name)
 			kind, classified := cliCommandKinds[child.Name]
 			if !classified && slices.Contains(webhook.CommandNames(), child.Name) {
@@ -173,7 +170,7 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 					"the command policy must name %s --json as a safe snapshot", child.Name)
 				continue
 			}
-			if kind == cliChangesSchemaBot {
+			if kind == cliChangesSchemaBot || kind == cliChangesADatabase {
 				named := strings.Contains(handOverPart, "`"+child.Name+"`") || strings.Contains(handOverPart, "`"+child.Name+" ")
 				assert.True(t, named, "the command policy must tell an agent to hand over %q", child.Name)
 			}
@@ -285,6 +282,7 @@ var policyNeutralFlags = map[string]string{
 	"-d":              "picks one database of the PR",
 	"-t":              "picks one tenant of the environment",
 	"--target":        "narrows the command to one rollout member",
+	"--shard":         "narrows the command to some shards of the target",
 	"--defer-cutover": "waits for a separate cutover, which has its own row",
 	"-y":              "is refused on a PR comment",
 }
@@ -316,34 +314,63 @@ const (
 	cliWorksLocally     cliKind = "works on the local machine or the worktree"
 	cliRunsAServer      cliKind = "runs a SchemaBot server"
 	cliChangesSchemaBot cliKind = "changes SchemaBot itself"
+	// cliChangesADatabase changes one team's live database outside the PR
+	// flow, as a data recovery does.
+	cliChangesADatabase cliKind = "changes one team's live database"
 )
+
+// cliCommandsAndSubcommands returns the CLI's top-level commands, and in place
+// of a command whose subcommands cliCommandKinds classifies one by one, those
+// subcommands, each named by its path, such as "pending-drops restore".
+func cliCommandsAndSubcommands(root *kong.Node) []*kong.Node {
+	var out []*kong.Node
+	for _, child := range root.Children {
+		if child.Type != kong.CommandNode {
+			continue
+		}
+		out = append(out, child)
+		for _, sub := range child.Children {
+			path := child.Name + " " + sub.Name
+			if _, ok := cliCommandKinds[path]; sub.Type == kong.CommandNode && ok {
+				named := *sub
+				named.Name = path
+				out = append(out, &named)
+			}
+		}
+	}
+	return out
+}
 
 // cliCommandKinds classifies each CLI command that has no PR comment form, or
 // whose CLI form does more than the comment. A command that changes SchemaBot
-// itself must be named in the command policy, which tells an agent to hand it
-// over; a new CLI command fails the test until it is classified here.
+// itself or a team's database must be named in the command policy, which tells
+// an agent to hand it over; a new CLI command fails the test until it is
+// classified here. A subcommand that does more than its command is classified
+// by its path.
 var cliCommandKinds = map[string]cliKind{
-	"init":       cliWorksLocally,
-	"onboard":    cliWorksLocally,
-	"pull":       cliReadsOnly,
-	"progress":   cliWatchHasControls,
-	"databases":  cliReadsOnly,
-	"locks":      cliReadsOnly,
-	"logs":       cliReadsOnly,
-	"status":     cliReadsOnly,
-	"list-plans": cliReadsOnly,
-	"preview":    cliWorksLocally,
-	"configure":  cliWorksLocally,
-	"login":      cliWorksLocally,
-	"version":    cliReadsOnly,
-	"freeze":     cliChangesSchemaBot,
-	"unfreeze":   cliChangesSchemaBot,
-	"settings":   cliChangesSchemaBot,
-	"checks":     cliChangesSchemaBot,
-	"storage":    cliChangesSchemaBot,
-	"github":     cliChangesSchemaBot,
-	"serve":      cliRunsAServer,
-	"local":      cliRunsAServer,
+	"init":                  cliWorksLocally,
+	"onboard":               cliWorksLocally,
+	"pull":                  cliReadsOnly,
+	"progress":              cliWatchHasControls,
+	"databases":             cliReadsOnly,
+	"locks":                 cliReadsOnly,
+	"logs":                  cliReadsOnly,
+	"status":                cliReadsOnly,
+	"list-plans":            cliReadsOnly,
+	"pending-drops":         cliReadsOnly,
+	"pending-drops restore": cliChangesADatabase,
+	"preview":               cliWorksLocally,
+	"configure":             cliWorksLocally,
+	"login":                 cliWorksLocally,
+	"version":               cliReadsOnly,
+	"freeze":                cliChangesSchemaBot,
+	"unfreeze":              cliChangesSchemaBot,
+	"settings":              cliChangesSchemaBot,
+	"checks":                cliChangesSchemaBot,
+	"storage":               cliChangesSchemaBot,
+	"github":                cliChangesSchemaBot,
+	"serve":                 cliRunsAServer,
+	"local":                 cliRunsAServer,
 }
 
 // policyRows reads the at-a-glance table into one rule per command or flag
@@ -516,6 +543,8 @@ func assertParsesAsPRComment(t *testing.T, where string, args []string) {
 			assert.NotEmpty(t, result.Target, "%s: --target is not supported by %s", where, args[0])
 		case arg == "-d":
 			assert.NotEmpty(t, result.Database, "%s: -d is not supported by %s", where, args[0])
+		case strings.HasPrefix(arg, "--shard="):
+			assert.Equal(t, strings.Split(strings.TrimPrefix(arg, "--shard="), ","), result.Shards, "%s: --shard is not supported by %s", where, args[0])
 		case arg == "--defer-cutover":
 			assert.True(t, result.DeferCutover, "%s: --defer-cutover is not supported by %s", where, args[0])
 		case arg == "--allow-unsafe":

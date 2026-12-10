@@ -91,17 +91,18 @@ func (c *LocalClient) executeGroupedApply(ctx context.Context, apply *storage.Ap
 	// Grouped mode: all DDLs in one engine call. Use the apply identifier so all
 	// table work shares one context for progress tracking.
 	result, err := c.applyWithEngine(ctx, eng, &engine.ApplyRequest{
-		ApplyIdentifier: apply.ApplyIdentifier,
-		Database:        apply.Database,
-		PlanID:          plan.PlanIdentifier,
-		Changes:         changes,
-		TargetShards:    taskTargetShards(tasks),
-		SchemaFiles:     plan.SchemaFiles,
-		IgnoreTables:    plan.IgnoreTables(),
-		Options:         options,
-		ResumeState:     &engine.ResumeState{MigrationContext: apply.ApplyIdentifier},
-		Credentials:     creds,
-		Logger:          logger,
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		Database:              apply.Database,
+		PlanID:                plan.PlanIdentifier,
+		Changes:               changes,
+		TargetShards:          taskTargetShards(tasks),
+		SchemaFiles:           plan.SchemaFiles,
+		IgnoreTables:          plan.IgnoreTables(),
+		Options:               options,
+		ResumeState:           &engine.ResumeState{MigrationContext: apply.ApplyIdentifier},
+		Credentials:           creds,
+		Logger:                logger,
 		OnEvent: func(event engine.ApplyEvent) {
 			oldState := apply.State
 			newState := deriveApplyPhase(event)
@@ -948,7 +949,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 				logger.Warn("engine reports no active schema change for an in-flight apply and target verification failed; the drive re-verifies at the next poll",
 					append(apply.MutableLogAttrs(), "engine_state", result.State, "consecutive_errors", ps.consecutiveErrors, "next_poll_in", ps.nextPollWait, "error", settleErr)...)
 				if ps.consecutiveErrors >= maxConsecutiveProgressPollErrors {
-					ps.terminalErr = c.markApplyRetryableWithTasks(ctx, apply, tasks, fmt.Sprintf("engine reports no active schema change for an in-flight apply and the target could not be verified; %d consecutive errors across progress polls and target verification; see server logs", ps.consecutiveErrors))
+					ps.terminalErr = c.markApplyRetryableWithTasks(ctx, apply, tasks, fmt.Sprintf("engine reports no active schema change for an in-flight apply and the target could not be verified after %d consecutive errors across progress polls and target verification. See server logs", ps.consecutiveErrors))
 					return true
 				}
 				return false

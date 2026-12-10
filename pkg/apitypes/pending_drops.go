@@ -1,0 +1,132 @@
+package apitypes
+
+// PendingDropsResponse is the response for GET /api/pending-drops/{database}:
+// the tables held in the pending drops quarantine of each server the
+// database's environment executes against.
+type PendingDropsResponse struct {
+	Database    string `json:"database"`
+	Environment string `json:"environment"`
+	// Targets holds one entry per execution target. Targets on one server
+	// report the same copies, because the quarantine belongs to the server.
+	Targets []PendingDropsTarget `json:"targets"`
+}
+
+// PendingDropsTarget is one execution target's pending drops quarantine.
+type PendingDropsTarget struct {
+	Deployment string `json:"deployment,omitempty"`
+	Target     string `json:"target,omitempty"`
+	// QuarantineEnabled reports whether the deployment that executes against
+	// this target quarantines DROP TABLE. When it is false, DROP TABLE runs
+	// as written and any copies listed predate the change.
+	QuarantineEnabled bool `json:"quarantine_enabled"`
+	// RetentionSeconds is how long a copy is kept before the cleaner drops it,
+	// or zero when the deployment does not report it.
+	RetentionSeconds int64 `json:"retention_seconds,omitempty"`
+	// Cleanup is what the deployment's cleaner does with an expired copy:
+	// PendingDropsCleanupDrops, PendingDropsCleanupDryRun, or
+	// PendingDropsCleanupOff. It is empty when the deployment does not say.
+	Cleanup string            `json:"cleanup,omitempty"`
+	Copies  []PendingDropCopy `json:"copies"`
+}
+
+// The values of PendingDropsTarget.Cleanup.
+const (
+	// PendingDropsCleanupDrops means the cleaner drops expired copies.
+	PendingDropsCleanupDrops = "drops"
+	// PendingDropsCleanupDryRun means the reporting deployment's cleanup logs
+	// expired copies and does not drop them.
+	PendingDropsCleanupDryRun = "dry_run"
+	// PendingDropsCleanupOff means the reporting deployment's cleanup is off,
+	// so it does not drop expired copies.
+	PendingDropsCleanupOff = "off"
+)
+
+// PendingDropCopy is one quarantined table.
+type PendingDropCopy struct {
+	// Table is the copy's name in the _pending_drops database.
+	Table string `json:"table"`
+	// DropID is the copy's drop identifier. It is empty for a copy the
+	// quarantine log has no record of, and for one recorded before drop
+	// identifiers existed.
+	DropID string `json:"drop_id,omitempty"`
+	// QuarantinedAt is when the copy was made, in RFC 3339 UTC. ExpiresAt is
+	// when the cleaner drops it. Both are empty for a copy whose name carries
+	// no timestamp, which the cleaner never drops, and ExpiresAt is empty
+	// when the retention is unknown.
+	QuarantinedAt string `json:"quarantined_at,omitempty"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
+	// SourceSchema and SourceTable name the table the copy was made from, and
+	// ApplyID the apply that made it. They are empty when the quarantine log
+	// has no record of the copy, as for the shadow table a cancelled schema
+	// change leaves.
+	SourceSchema string `json:"source_schema,omitempty"`
+	SourceTable  string `json:"source_table,omitempty"`
+	ApplyID      string `json:"apply_id,omitempty"`
+	// Rows is the server's estimate of the copy's row count, and Bytes the
+	// space its data and indexes take on disk.
+	Rows  int64 `json:"rows"`
+	Bytes int64 `json:"bytes"`
+}
+
+// PendingDropRestoreRequest asks to restore a drop on every target of the
+// environment that holds a copy of it. The database is read from the apply
+// that made the drop, never from the caller.
+type PendingDropRestoreRequest struct {
+	Environment string `json:"environment"`
+	// DropID names the drop, as the list reports it.
+	DropID string `json:"drop_id"`
+}
+
+// PendingDropRestoreResponse reports what a restore did on each target.
+type PendingDropRestoreResponse struct {
+	Database    string `json:"database"`
+	Environment string `json:"environment"`
+	DropID      string `json:"drop_id"`
+	// ApplyID is the apply whose drop was restored.
+	ApplyID string `json:"apply_id"`
+	// SourceTable is the table the drop dropped, as its copies record it.
+	SourceTable string `json:"source_table,omitempty"`
+	// Complete is true when every copy the check found was restored. When it
+	// is false, each target whose outcome is PendingDropRestoreNotRestored
+	// names the copies it still holds, which running the restore again
+	// restores. A target whose copy expired after the check names none.
+	Complete bool                       `json:"complete"`
+	Targets  []PendingDropRestoreTarget `json:"targets"`
+}
+
+// PendingDropRestoreTarget is the outcome of a restore on one target.
+type PendingDropRestoreTarget struct {
+	Deployment string `json:"deployment,omitempty"`
+	Target     string `json:"target,omitempty"`
+	// Outcome is one of the PendingDropRestore values below.
+	Outcome string `json:"outcome"`
+	// Restored are the copies the target renamed back, as they were before
+	// the rename, including any an earlier restore renamed back.
+	Restored []PendingDropCopy `json:"restored,omitempty"`
+	// NotRestored names the copies the target still holds, and Reason says
+	// why, when Outcome is PendingDropRestoreNotRestored.
+	NotRestored []string `json:"not_restored,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+	// LogRecordsKept names restored copies whose quarantine log records could
+	// not be marked restored. The tables are restored, a later restore reads
+	// the records the same, and the cleaner deletes them after retention.
+	LogRecordsKept []string `json:"log_records_kept,omitempty"`
+}
+
+// The values of PendingDropRestoreTarget.Outcome.
+const (
+	// PendingDropRestoreRestored means the target renamed its copies back.
+	PendingDropRestoreRestored = "restored"
+	// PendingDropRestoreNoCopy means the target holds no copy of the drop:
+	// its copy expired, or the drop never reached it.
+	PendingDropRestoreNoCopy = "no_copy"
+	// PendingDropRestoreSameServer means the target reaches the server and
+	// schemas of another target in the list, which restored the copies once.
+	PendingDropRestoreSameServer = "same_server"
+	// PendingDropRestoreNotRestored means the target still holds a copy.
+	PendingDropRestoreNotRestored = "not_restored"
+	// PendingDropRestoreAlreadyRestored means an earlier restore renamed the
+	// target's copies back, as a retry finds after a restore that stopped
+	// part-way. Restored lists them.
+	PendingDropRestoreAlreadyRestored = "already_restored"
+)
