@@ -154,11 +154,11 @@ or lets it expire:
 
 **On the target.** The quarantined tables and a log, both in the server's
 `_pending_drops` database. The log row says which schema, table, apply, and
-drop ID a copy came from. A `DROP TABLE` writes it before the rename today.
-The other paths will too, so that a copy never exists without its record: a
-cancelled schema change's shadow table and the original it swapped out, which
-move without a record today, and a move that names no apply, which will write
-a row that names no apply instead of skipping it. The quarantine
+drop ID a copy came from. A `DROP TABLE` writes it before the rename, and so
+does a cancelled schema change for its shadow table and the original it
+swapped out. A move that names no apply will too, so that a copy never exists
+without its record: it will write a row that names no apply instead of
+skipping it. The quarantine
 belongs to the server, not to a database: every database on a server shares
 one `_pending_drops`. A copy's name starts with the time it was moved, which is
 how its age is told.
@@ -240,8 +240,9 @@ and its tasks also writes a `pending_drops` row for each `DROP TABLE` and an
 where a keyed or sharded apply runs several operations against one target. No
 table a `DROP TABLE` moves has a row in SchemaBot before it moves, the same rule
 the target log follows. A cancel's copies are the one exception, since the cancel
-is not known at admission. Their log rows are written first, and the confirm
-arm records their storage rows when the apply settles.
+is not known at admission: the transaction that cancels the apply writes their
+rows, as the cancel decision above says, and the target writes their log rows
+before it moves them.
 
 **Only the plane that admits the apply writes them.** That is the control plane
 in split mode, and the one server in bundled mode. A data plane creates an apply

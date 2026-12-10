@@ -415,6 +415,17 @@ type ReleaseArtifactsRequest struct {
 	// unchanged, and reports one that differs as preexisting: it was replaced
 	// under the name since, so it is not the one the apply added.
 	LeftDefinitions map[string]map[string]string
+	// ApplyIdentifier names the cancelled apply, as ApplyRequest's does. An
+	// engine that keeps what the schema change built, by moving it into a
+	// quarantine, records each copy it moves under this apply on the target
+	// before it moves it, so the copy is listed, restored, and expired as the
+	// apply's. Empty when the caller drives no stored apply.
+	ApplyIdentifier string
+	// OriginApplyIdentifier and CanonicalSchemas are ApplyRequest's. An engine
+	// derives each kept copy's drop ID from them, as it does a dropped
+	// table's, so the copy has one ID on every target of the apply.
+	OriginApplyIdentifier string
+	CanonicalSchemas      map[string]string
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
@@ -477,6 +488,9 @@ type EngineConstraint struct {
 type PreservedArtifact struct {
 	Source      string
 	Destination string
+	// DropID is the ID a restore takes to bring the copy back, or empty when
+	// the release recorded no apply for it.
+	DropID string
 }
 
 // ReleaseCancelledArtifacts reclaims eng's leftovers for the given target when
