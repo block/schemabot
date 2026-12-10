@@ -576,7 +576,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released so a re-drive can start over")
 		body := requireComment(t, comments, "plan unavailability comment")
 		assert.Contains(t, body, "SchemaBot could not reach the remote deployment `tenant-a` for target `orders-staging`, so the rollback did not start. "+
-			"Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.")
+			"Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.")
 		assert.NotContains(t, body, "connection refused")
 		assert.NotContains(t, body, "Raw error")
 	})
@@ -795,7 +795,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		assert.False(t, retry, "a deterministic guardrail rejection is the command's answer; re-driving would re-reject")
 		body := requireComment(t, comments, "guardrail rejection comment")
 		assert.Contains(t, body, "Rollback Not Allowed")
-		assert.Contains(t, body, "rollback requires a completed apply")
+		assert.Contains(t, body, "Rollback requires a completed apply")
 	})
 
 	t.Run("missing source plan invariant is terminal", func(t *testing.T) {
@@ -994,7 +994,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released after the failed plan")
 		body := requireComment(t, comments, "engine rejection comment")
 		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+
-			"Running the command again fails the same way until the cause is fixed; the SchemaBot server logs have the cause.")
+			"Running the command again fails the same way until the cause is fixed. The SchemaBot server logs have the cause.")
 		assert.NotContains(t, body, "Run the command again")
 		assert.NotContains(t, body, "rollback DDL rejected by engine")
 	})

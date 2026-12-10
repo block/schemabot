@@ -251,7 +251,7 @@ any size, so the size limit does not apply to them.
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
 The plan comment and `schemabot plan` mark a change made only of these with
-`ℹ️ Changes the catalog only; no table rewrite.` beneath it.
+`ℹ️ Changes the catalog only. The table is not rewritten.` beneath it.
 
 A change SchemaBot runs in several steps, such as a `NOT NULL` or a foreign
 key added through a validation, shows as one SQL block holding every step in

@@ -1225,7 +1225,7 @@ Content-Type: application/json
 Retry-After: 1
 
 {
-  "error": "too many pull requests for this database and environment; retry in 1s",
+  "error": "too many pull requests for this database and environment. Retry in 1s",
   "error_code": "rate_limited",
   "retry_after_seconds": 1
 }

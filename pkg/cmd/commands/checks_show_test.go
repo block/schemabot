@@ -609,7 +609,7 @@ func TestChecksShowTargetRefusesAnAmbiguousOrIncompletePullRequest(t *testing.T)
 		cmd := ChecksShowCmd{PullRequest: "acme/store"}
 		_, _, err := cmd.target()
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "add the number")
+		assert.Contains(t, err.Error(), "Add the number")
 	})
 
 	t.Run("a bare number names no repository", func(t *testing.T) {

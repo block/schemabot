@@ -2520,7 +2520,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.NotContains(t, result, "500 Internal Server Error",
 			"raw error text must never render in PR markdown")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
@@ -2569,7 +2569,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
 			"retry command must be inside a fenced code block immediately after the retry copy")
 	})

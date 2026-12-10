@@ -278,7 +278,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 					"pending_plan_id", existingLock.PendingPlanID, "error", rbErr)
 				if !result.SuppressRetryComments {
 					h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-						"SchemaBot could not check this PR's pending rollback. The apply was rejected; retry the command, and see server logs if it persists.")
+						"SchemaBot could not check this PR's pending rollback. The apply was rejected. Retry the command, and see server logs if it persists.")
 				}
 				return true, fmt.Errorf("apply command check pending rollback %s#%d: %w", repo, pr, rbErr)
 			}
@@ -308,7 +308,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 				"observed_pending_plan_id", existingLock.PendingPlanID, "error", relErr)
 			if !result.SuppressRetryComments {
 				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-					"SchemaBot could not release this PR's stale lock. The apply was rejected; retry the command, and see server logs if it persists.")
+					"SchemaBot could not release this PR's stale lock. The apply was rejected. Retry the command, and see server logs if it persists.")
 			}
 			return true, fmt.Errorf("apply command release stale lock %s#%d: %w", repo, pr, relErr)
 		}
@@ -337,7 +337,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", prErr)
 		if !result.SuppressRetryComments {
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-				"SchemaBot could not verify the current PR state. The apply was rejected; retry the command.")
+				"SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
 		}
 		return true, fmt.Errorf("apply command fetch PR for stale-schema check %s#%d: %w", repo, pr, prErr)
 	}
@@ -1602,7 +1602,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 				"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType, "error", err)
 			if !result.SuppressRetryComments {
 				h.postCommandError(repo, pr, installationID, action.Unlock, "", requestedBy,
-					"Failed to verify active applies for database "+ui.CodeSpan(lock.DatabaseName)+". No locks were released; retry the command.")
+					"Failed to verify active applies for database "+ui.CodeSpan(lock.DatabaseName)+". No locks were released. Retry the command.")
 			}
 			return true, fmt.Errorf("unlock command verify active applies %s#%d database %s: %w", repo, pr, lock.DatabaseName, err)
 		}
@@ -1963,7 +1963,7 @@ func (h *Handler) locksForUnlock(ctx context.Context, repo string, pr int, resul
 				continue
 			}
 			if lock.PullRequest != 0 && (lock.Repository != repo || lock.PullRequest != pr) {
-				return nil, unlockRefusal(fmt.Sprintf("lock for %s is held by %s#%d; run `schemabot unlock` on that PR to release it", result.Database, lock.Repository, lock.PullRequest), nil)
+				return nil, unlockRefusal(fmt.Sprintf("lock for %s is held by %s#%d. Run `schemabot unlock` on that PR to release it", result.Database, lock.Repository, lock.PullRequest), nil)
 			}
 			matches = append(matches, lock)
 		}
@@ -2022,12 +2022,12 @@ func (h *Handler) inferUnlockDatabase(ctx context.Context, repo string, pr int, 
 				}
 				message += ": " + strings.Join(described, ", ")
 			}
-			return "", unlockRefusal(message+"; retry with `schemabot unlock -d <database> --force`", err)
+			return "", unlockRefusal(message+". Retry with `schemabot unlock -d <database> --force`", err)
 		}
 		return "", err
 	}
 	if config == nil || config.Database == "" {
-		return "", unlockRefusal("the SchemaBot config for this PR names no database; retry with `schemabot unlock -d <database> --force`", nil)
+		return "", unlockRefusal("the SchemaBot config for this PR names no database. Retry with `schemabot unlock -d <database> --force`", nil)
 	}
 	return config.Database, nil
 }

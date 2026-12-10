@@ -1596,7 +1596,7 @@ func writeAttributedChanges(sb *strings.Builder, changes []AttributedChangeData)
 	for _, table := range tables {
 		owners := byTable[table]
 		if slices.ContainsFunc(owners, func(d AttributedChangeData) bool { return d.Unresolved }) {
-			fmt.Fprintf(sb, "- %s: ownership could not be established; see server logs\n", ui.CodeSpan(table))
+			fmt.Fprintf(sb, "- %s: ownership could not be established. See server logs\n", ui.CodeSpan(table))
 			continue
 		}
 		// The owners named are the open pull requests whose work the plan
@@ -2909,7 +2909,7 @@ func primaryTargetSizeScope(drift *DeploymentDriftData, code func(string) string
 		return ""
 	}
 	if !drift.Computed || len(drift.Deployments) == 0 {
-		return "one target only; targets could not be listed"
+		return "one target only, because the targets could not be listed"
 	}
 	if len(drift.Deployments) == 1 {
 		return ""
@@ -2917,10 +2917,10 @@ func primaryTargetSizeScope(drift *DeploymentDriftData, code func(string) string
 	names := driftMemberNames(drift.Deployments)
 	for i, d := range drift.Deployments {
 		if d.Primary {
-			return fmt.Sprintf("%s only; other targets not shown", code(names[i]))
+			return fmt.Sprintf("%s only", code(names[i]))
 		}
 	}
-	return "one target only; other targets not shown"
+	return "one target only"
 }
 
 // tableSizeEntries flattens every keyspace's sized tables into section lines,
@@ -6012,7 +6012,7 @@ func RenderConfirmationPlanForOtherEnvironment(data ConfirmationRefusalData) str
 	var sb strings.Builder
 
 	writeConfirmationRefusalHeader(&sb, data)
-	fmt.Fprintf(&sb, "The pending confirmation is for `%s`, not `%s`; nothing was applied.\n\n", data.PlanEnvironment, data.RequestedEnvironment)
+	fmt.Fprintf(&sb, "The pending confirmation is for `%s`, not `%s`. Nothing was applied.\n\n", data.PlanEnvironment, data.RequestedEnvironment)
 	confirmOptions := data.Options
 	confirmOptions.AllowUnsafe = false
 	writeRerunCommand(&sb, fmt.Sprintf("To apply the `%s` plan", data.PlanEnvironment), UnsafeReconsent(data.Options),
@@ -6037,7 +6037,7 @@ func RenderConfirmationPlanUnavailable(data ConfirmationRefusalData) string {
 	var sb strings.Builder
 
 	writeConfirmationRefusalHeader(&sb, data)
-	sb.WriteString("The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed; nothing was applied.\n\n")
+	sb.WriteString("The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed. Nothing was applied.\n\n")
 	writeApplyCommandBlock(&sb, "To replace that confirmation with a fresh plan and apply it in one step, subject to the environment ordering gate and pausing for `apply-confirm` only if its plan needs it",
 		data.RequestedEnvironment, data.Database, data.Options)
 	writeConfirmationRefusalFooter(&sb, data)

@@ -1593,7 +1593,7 @@ func TestHandleLogsScopesToTarget(t *testing.T) {
 	w = httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in apply \"apply-control\"; its targets are shop-001, shop-002`)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in apply \"apply-control\". Its targets are shop-001, shop-002`)
 }
 
 // An apply whose operations name no target has no per-target history to read,
@@ -1615,13 +1615,13 @@ func TestHandleLogsRefusesTargetOnUntargetedApply(t *testing.T) {
 	w := httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `apply \"apply-control\" has no per-target operations; omit target`)
+	assert.Contains(t, w.Body.String(), `apply \"apply-control\" has no per-target operations. Omit target`)
 
 	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&target=shop-001", nil)
 	w = httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `deployment \"region-a\" of apply \"apply-control\" has no per-target operations; omit target`)
+	assert.Contains(t, w.Body.String(), `deployment \"region-a\" of apply \"apply-control\" has no per-target operations. Omit target`)
 	assert.Empty(t, client.logsReqs, "a refused target fetches nothing")
 }
 
@@ -1659,7 +1659,7 @@ func TestHandleDeploymentLogsScopesToTarget(t *testing.T) {
 	w = httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in deployment \"region-a\" of apply \"apply-control\"; its targets are shop-001, shop-002`)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in deployment \"region-a\" of apply \"apply-control\". Its targets are shop-001, shop-002`)
 	assert.Len(t, client.logsReqs, 1, "a refused target fetches nothing")
 }
 
@@ -1693,7 +1693,7 @@ func TestHandleDeploymentLogsRefusesUnnarrowedTargetRead(t *testing.T) {
 	assert.Equal(t, "shop-002", response.Errors[0].Target)
 	assert.Equal(t, "UnsupportedCapability", response.Errors[0].Code)
 	assert.Equal(t, "upgrade_required", response.Errors[0].Reason)
-	assert.Equal(t, "The selected data plane does not support reading one target's logs; upgrade it or omit --target.", response.Errors[0].Message)
+	assert.Equal(t, "The selected data plane does not support reading one target's logs. Upgrade it or omit --target.", response.Errors[0].Message)
 
 	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a", nil)
 	w = httptest.NewRecorder()
@@ -1744,11 +1744,11 @@ func TestHandleLogsScopesToShard(t *testing.T) {
 
 	w = read("target=shop-002&shard=80-")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `shard \"80-\" has no operations in target \"shop-002\" of apply \"apply-control\"; its shards are -80`)
+	assert.Contains(t, w.Body.String(), `shard \"80-\" has no operations in target \"shop-002\" of apply \"apply-control\". Its shards are -80`)
 
 	w = read("target=shop-003&shard=-80")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `target \"shop-003\" of apply \"apply-control\" runs no per-shard operations; omit shard`)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" of apply \"apply-control\" runs no per-shard operations. Omit shard`)
 }
 
 // A sharded apply on a single target keys its operations by shard alone, with
@@ -1783,7 +1783,7 @@ func TestHandleLogsScopesSingleTargetApplyToShard(t *testing.T) {
 
 	w = read("shard=c0-")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in apply \"apply-control\"; its shards are -80, 80-`)
+	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in apply \"apply-control\". Its shards are -80, 80-`)
 }
 
 // A deployment read scoped to one shard asks the shared data-plane apply for
@@ -1820,7 +1820,7 @@ func TestHandleDeploymentLogsScopesToShard(t *testing.T) {
 	w = httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in deployment \"region-a\" of apply \"apply-control\"; its shards are -80, 80-`)
+	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in deployment \"region-a\" of apply \"apply-control\". Its shards are -80, 80-`)
 	assert.Len(t, client.logsReqs, 1, "a refused shard fetches nothing")
 }
 
@@ -1853,7 +1853,7 @@ func TestHandleDeploymentLogsRefusesUnnarrowedShardRead(t *testing.T) {
 	assert.Equal(t, "remote-a", response.Errors[0].ExternalID)
 	assert.Equal(t, "UnsupportedCapability", response.Errors[0].Code)
 	assert.Equal(t, "upgrade_required", response.Errors[0].Reason)
-	assert.Equal(t, "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard.", response.Errors[0].Message)
+	assert.Equal(t, "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard.", response.Errors[0].Message)
 }
 
 func TestDeploymentLogEntryRejectsMalformedRecords(t *testing.T) {
@@ -1888,12 +1888,12 @@ func TestDeploymentLogErrorIsSanitizedAndIncludesProvenance(t *testing.T) {
 	got = deploymentLogError(fetch, logScope{shard: "-80"}, status.Error(codes.NotFound, "apply remote-a runs no per-shard operations on target cluster-a"))
 	assert.Equal(t, "RemoteLogNotFound", got.Code)
 	assert.Equal(t, "remote_log_not_found", got.Reason)
-	assert.Equal(t, "The selected data plane records no operation on this shard; read the log without --shard.", got.Message)
+	assert.Equal(t, "The selected data plane records no operation on this shard. Read the log without --shard.", got.Message)
 	assert.NotContains(t, got.Message, "retry")
 
 	got = deploymentLogError(fetch, logScope{}, status.Error(codes.NotFound, "apply remote-a not found"))
 	assert.Equal(t, "RemoteLogNotFound", got.Code)
-	assert.Equal(t, "The selected data plane has no log for this apply; check server logs.", got.Message)
+	assert.Equal(t, "The selected data plane has no log for this apply. Check server logs.", got.Message)
 
 	// The gRPC client wraps Unimplemented with upgrade guidance before it
 	// reaches this mapping; detection must see through the wrapping.
@@ -3375,7 +3375,7 @@ func TestPullSchemaHandlerRejectsDatabaseWithApp(t *testing.T) {
 	mux.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-	assert.Contains(t, w.Body.String(), "set exactly one")
+	assert.Contains(t, w.Body.String(), "Set exactly one")
 	assert.Nil(t, client.pullSchemaReq, "rejected request must not reach the data plane")
 }
 
@@ -5017,7 +5017,7 @@ func TestProgressByApplyIDWhenTernClientIsUnavailable(t *testing.T) {
 			},
 			wantStatus:   http.StatusServiceUnavailable,
 			wantCode:     apitypes.ErrCodeEngineUnavailable,
-			wantContains: "a SchemaBot operator can find the cause in the server log",
+			wantContains: "whoever runs SchemaBot can find the cause in the server log",
 		},
 		{
 			name:         "named deployment is not in the server config",
@@ -5085,7 +5085,7 @@ func TestProgressByApplyIDAnswers503WhenEngineProgressFails(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
 	assert.Equal(t, "SchemaBot could not read this apply's progress from its schema change engine. "+
-		"Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.", resp.Error)
+		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.", resp.Error)
 	assert.NotContains(t, w.Body.String(), connectionFragment)
 }
 
@@ -6076,7 +6076,7 @@ func TestValidateRollbackSourceApplyNamesTheTablesThatKeptThePlanFromSaving(t *t
 	require.Error(t, err)
 	assert.Equal(t, "apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
 		"documents (row security is managed on this table), notes (row security is managed on this table). "+
-		"To undo apply_blocked, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+		"To undo apply_blocked, apply schema files without its change: revert it in its open PR, or in a new PR if it merged. If it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // A plan blocked from saving by many tables with long reasons lists as many
@@ -6124,7 +6124,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Running
 				return nil
 			},
-			want: "apply_src is running; rollback requires a completed apply. Run the rollback again after it completes.",
+			want: "apply_src is running. Rollback requires a completed apply. Run the rollback again after it completes.",
 		},
 		{
 			name: "apply failed",
@@ -6132,7 +6132,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Failed
 				return nil
 			},
-			want: "apply_src is failed; rollback requires a completed apply. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src is failed. Rollback requires a completed apply. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged. If it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name: "apply cancelled",
@@ -6140,7 +6140,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Cancelled
 				return nil
 			},
-			want: "apply_src is cancelled; rollback requires a completed apply. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src is cancelled. Rollback requires a completed apply. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged. If it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name: "apply stopped",
@@ -6148,7 +6148,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Stopped
 				return nil
 			},
-			want: "apply_src is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is stopped and still holds the database. Rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply superseded while stopped",
@@ -6165,7 +6165,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.WaitingForDeploy
 				return nil
 			},
-			want: "apply_src is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.",
+			want: "apply_src is waiting for its deferred deploy to start. Rollback requires a completed apply. Start it and run the rollback again once it completes.",
 		},
 		{
 			name: "apply waiting for cutover",
@@ -6173,7 +6173,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.WaitingForCutover
 				return nil
 			},
-			want: "apply_src is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is waiting for cutover. Rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply in its revert window",
@@ -6181,7 +6181,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.RevertWindow
 				return nil
 			},
-			want: "apply_src is in its revert window; rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.",
+			want: "apply_src is in its revert window. Rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.",
 		},
 		{
 			name: "apply paused",
@@ -6189,7 +6189,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Paused
 				return nil
 			},
-			want: "apply_src is paused after a failed deployment; rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.",
+			want: "apply_src is paused after a failed deployment. Rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.",
 		},
 		{
 			name: "apply waiting for a retry",
@@ -6197,7 +6197,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.FailedRetryable
 				return nil
 			},
-			want: "apply_src is waiting for a retry; rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is waiting for a retry. Rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply reverted",
@@ -6237,12 +6237,12 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				p.Namespaces["orders"].OriginalFilesCaptured = false
 				return nil
 			},
-			want: "apply_src can't be rolled back: its plan didn't save the schema it started from. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src can't be rolled back: its plan didn't save the schema it started from. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged. If it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name:  "no completed task",
 			setup: func(*storage.Apply, *storage.Plan) []*storage.Task { return nil },
-			want:  "no completed schema change task found for database orders environment staging. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want:  "no completed schema change task found for database orders environment staging. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged. If it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 	}
 	for _, tc := range cases {
@@ -6283,7 +6283,7 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 
 	require.Error(t, err)
 	assert.Equal(t, "apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply_newer (org/repo#2). "+
-		"To undo apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+		"To undo apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged. If it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // When the latest schema change is itself a rollback, the refusal says so: a
@@ -6309,8 +6309,8 @@ func TestValidateRollbackSourceApplyNamesALatestRollbackAsOne(t *testing.T) {
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, "apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply_rollback (org/repo#1), a rollback; "+
-		"rolling it back redoes the change it undid. To undo apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+	assert.Equal(t, "apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply_rollback (org/repo#1), a rollback. "+
+		"Rolling it back redoes the change it undid. To undo apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged. If it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // A rollout whose targets are each planned against their own schema runs every
@@ -7174,7 +7174,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
-		assert.Equal(t, `apply rejected: plan plan-1 was created for environment "staging", not "production"; apply it to "staging" or create a plan for "production"`, resp.Error)
+		assert.Equal(t, `apply rejected: plan plan-1 was created for environment "staging", not "production". Apply it to "staging" or create a plan for "production"`, resp.Error)
 		assert.Nil(t, applies.apply, "a mismatched environment must not store an apply")
 		assert.Empty(t, tasks.tasks)
 	})
@@ -7204,7 +7204,7 @@ func TestApplyHandler(t *testing.T) {
 				var resp apitypes.ErrorResponse
 				require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 				assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
-				assert.Equal(t, fmt.Sprintf(`apply rejected: plan plan-1 is missing server-side routing metadata field %q; create a new plan and retry apply`, field), resp.Error)
+				assert.Equal(t, fmt.Sprintf(`apply rejected: plan plan-1 is missing server-side routing metadata field %q. Create a new plan and retry apply`, field), resp.Error)
 				assert.Nil(t, applies.apply, "a plan without routing metadata must not store an apply")
 				assert.Empty(t, tasks.tasks)
 			})
@@ -7225,7 +7225,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeStorageError, resp.ErrorCode)
-		assert.Equal(t, "apply failed: failed to get plan plan-1; see server logs, then retry", resp.Error)
+		assert.Equal(t, "apply failed: failed to get plan plan-1. See server logs, then retry", resp.Error)
 		assert.NotContains(t, w.Body.String(), "10.0.0.5")
 	})
 
@@ -8091,7 +8091,7 @@ func TestStopHandler(t *testing.T) {
 		mux.ServeHTTP(w, req)
 
 		assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-		assert.Contains(t, w.Body.String(), "use cancel")
+		assert.Contains(t, w.Body.String(), "Use cancel")
 		assert.Nil(t, mock.stopReq)
 		controlReq, err := svc.storage.ControlRequests().GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 		require.NoError(t, err)
@@ -8600,7 +8600,7 @@ func TestStartHandler(t *testing.T) {
 			{
 				name:        "waiting for cutover",
 				applyState:  state.Apply.WaitingForCutover,
-				wantMessage: "use cutover",
+				wantMessage: "Use cutover",
 			},
 			{
 				name:        "cutting over",
@@ -8610,12 +8610,12 @@ func TestStartHandler(t *testing.T) {
 			{
 				name:        "revert window",
 				applyState:  state.Apply.RevertWindow,
-				wantMessage: "use revert or skip-revert",
+				wantMessage: "Use revert or skip-revert",
 			},
 			{
 				name:        "paused",
 				applyState:  state.Apply.Paused,
-				wantMessage: "paused after a failed deployment; use release",
+				wantMessage: "paused after a failed deployment. Use release",
 			},
 			{
 				name:        "preparing branch",

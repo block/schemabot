@@ -21,7 +21,7 @@ import (
 // could not be planned, with what to do next. The raw error can carry dial
 // failures and internal hostnames, so it is logged with the member rather
 // than returned.
-const unplannedMemberDetail = "could not be planned; see server logs for the cause, then plan again"
+const unplannedMemberDetail = "could not be planned. See server logs for the cause, then plan again"
 
 // unplannedDetail is the attention detail for a member that could not be
 // planned. A member the engine refused for the declared schema gets the
@@ -56,7 +56,7 @@ func MemberRefusalDetail(err error) (string, bool) {
 // notPlannedBesideErroredPrimaryDetail is the detail a plan response gives
 // for a member that was not planned because the primary's plan reported
 // errors, which the response carries.
-const notPlannedBesideErroredPrimaryDetail = "not planned, because the primary's plan reported errors; fix them, then plan again"
+const notPlannedBesideErroredPrimaryDetail = "not planned, because the primary's plan reported errors. Fix them, then plan again"
 
 // divergedMemberDetail is the detail a plan response gives for a member whose
 // own plan differs from the primary plan it is expected to mirror, with what
@@ -64,7 +64,7 @@ const notPlannedBesideErroredPrimaryDetail = "not planned, because the primary's
 // out is a narrowed apply: of this member when it lacks the change, or of the
 // others when it already has it. selector is what --target accepts for it.
 func divergedMemberDetail(selector string) string {
-	return fmt.Sprintf("its live schema differs from the primary's, so the primary's plan does not describe it; apply each target on its own with --target until they match (this one is --target %s), then plan again", selector)
+	return fmt.Sprintf("its live schema differs from the primary's, so the primary's plan does not describe it. Apply each target on its own with --target until they match (this one is --target %s), then plan again", selector)
 }
 
 // planRollout plans the other members of a rollout for a plan requested
@@ -112,7 +112,7 @@ func (s *Service) planRollout(ctx context.Context, req PlanRequest, primaryPlan 
 	// itself.
 	primary := routing.ExecutionTarget{Deployment: planResp.Deployment, Target: planResp.Target, Namespaces: planResp.SelectedNamespaces}
 	if primary.MemberID() != targets[0].MemberID() {
-		return nil, fmt.Errorf("plan %s for %s/%s was made for rollout member %s, not the rollout primary %s; the other members are planned only beside the primary's plan",
+		return nil, fmt.Errorf("plan %s for %s/%s was made for rollout member %s, not the rollout primary %s. The other members are planned only beside the primary's plan",
 			primaryPlan.GetPlanId(), req.Database, req.Environment, primary.MemberID(), targets[0].MemberID())
 	}
 	rollup, err := s.planRolloutMembers(ctx, req, primaryPlan, primary, targets)
@@ -728,7 +728,7 @@ type RolloutUnrenderedError struct {
 }
 
 func (e *RolloutUnrenderedError) Error() string {
-	return fmt.Sprintf("%s/%s has %d rollout members, and this client does not show the plan of each one; upgrade the schemabot CLI to plan or apply a multi-target environment, or plan and apply one member with its target",
+	return fmt.Sprintf("%s/%s has %d rollout members, and this client does not show the plan of each one. Upgrade the schemabot CLI to plan or apply a multi-target environment, or plan and apply one member with its target",
 		e.Database, e.Environment, e.Members)
 }
 

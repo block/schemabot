@@ -32,7 +32,23 @@ import (
 // Generic is what an unrecognized failure reports. It says where the reason is
 // rather than guessing at it, so callers are expected to log the underlying
 // error with the target identifiers.
-const Generic = "The schema change failed on the target; see the server logs for the reason."
+const Generic = "The schema change failed on the target. See the server logs for the reason."
+
+// storedGeneric is an earlier wording of Generic. A failure reason is stored
+// on the apply and its operations as written, so a reason recorded under that
+// wording is still rendered and must still be recognized as the generic one.
+const storedGeneric = "The schema change failed on the target; see the server logs for the reason."
+
+// trimGeneric returns what follows the generic sentence in reason, in either
+// its current or its stored wording, and whether reason starts with it.
+func trimGeneric(reason string) (string, bool) {
+	for _, generic := range []string{Generic, storedGeneric} {
+		if rest, ok := strings.CutPrefix(reason, generic); ok {
+			return rest, true
+		}
+	}
+	return "", false
+}
 
 // GenericRenderedLogs is what an unrecognized failure reports on a surface
 // that carries the engine's own lines with it. It says the same thing Generic
@@ -40,7 +56,7 @@ const Generic = "The schema change failed on the target; see the server logs for
 // to the logs in front of them rather than to a server they may not be able to
 // reach. Only a surface that renders those lines may use it: see
 // PointToRenderedLogs.
-const GenericRenderedLogs = "The schema change failed on the target; the engine's account of it is in the logs below."
+const GenericRenderedLogs = "The schema change failed on the target. The engine's account of it is in the logs below."
 
 // PointToRenderedLogs rewrites a reason for a surface that renders the
 // engine's own lines beside it. Only the generic sentence is rewritten, and
@@ -49,44 +65,46 @@ const GenericRenderedLogs = "The schema change failed on the target; the engine'
 // a failure the engine never got far enough to describe. A reason this package
 // did not write, or one that points somewhere else, is returned unchanged.
 func PointToRenderedLogs(reason string) string {
-	if !strings.HasPrefix(reason, Generic) {
+	rest, ok := trimGeneric(reason)
+	if !ok {
 		return reason
 	}
-	return GenericRenderedLogs + strings.TrimPrefix(reason, Generic)
+	return GenericRenderedLogs + rest
 }
 
 // GenericOnShard is Generic for one shard of a sharded apply. A sharded apply
 // runs the same change on every shard of a keyspace, so the part that failed
 // is a shard, and "the target" would read as a rollout target instead.
-const GenericOnShard = "The schema change failed on the shard; see the server logs for the reason."
+const GenericOnShard = "The schema change failed on the shard. See the server logs for the reason."
 
 // OnShard rewrites a reason for a shard of a sharded apply. Only the generic
 // sentence is rewritten, and only its noun, so any code it carries stays. A
 // reason this package did not write, or a sentence chosen by code, is
 // returned unchanged.
 func OnShard(reason string) string {
-	if !strings.HasPrefix(reason, Generic) {
+	rest, ok := trimGeneric(reason)
+	if !ok {
 		return reason
 	}
-	return GenericOnShard + strings.TrimPrefix(reason, Generic)
+	return GenericOnShard + rest
 }
 
 // Unreachable is what a failure to reach the target at all reports. It is kept
 // apart from Generic because the two send an operator to different places: one
 // is a schema change that ran and stopped, the other never got to run.
-const Unreachable = "SchemaBot could not reach the target database; see the server logs for the connection error."
+const Unreachable = "SchemaBot could not reach the target database. See the server logs for the connection error."
 
 // ConnectionLost is what a change that reached the target and then lost it
 // reports. It is kept apart from Unreachable because the two leave the target
 // in different states: a change that never connected did nothing to it, while
 // one cut off partway through has a copy in progress to account for.
-const ConnectionLost = "The connection to the target was lost while the schema change was running; see the server logs for the connection error."
+const ConnectionLost = "The connection to the target was lost while the schema change was running. See the server logs for the connection error."
 
 // Timeout is what an exceeded deadline reports. The target was reached and the
 // change was running, so it is neither Unreachable nor a failure the target
 // described — the budget that ran out is SchemaBot's or the engine's, and the
 // log names which one.
-const Timeout = "The schema change ran out of time before it finished; see the server logs for the step that timed out."
+const Timeout = "The schema change ran out of time before it finished. See the server logs for the step that timed out."
 
 // InstantDDLRefused is what a target reports when MySQL will not run an ALTER
 // as ALGORITHM=INSTANT. The way forward depends on the engine that asked for
