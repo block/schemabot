@@ -29,8 +29,8 @@ import (
 )
 
 // cancelledArtifactReleaseTimeout bounds the exclusive hold the release takes on
-// the apply's target. The work under it is a schema lookup and a drop of the
-// copy and the metadata tables, all of which can wait on a
+// the apply's target. The work under it is a schema lookup, a rename of the copy
+// into quarantine and a drop of the metadata tables, all of which can wait on a
 // metadata lock held by unrelated traffic. The budget is generous enough for that
 // wait and short enough that a target blocked on something else does not hold
 // every apply queued behind it: the hold is what other applies wait on, so an
@@ -365,12 +365,15 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		added, leftDefinitions = retriedConstraints(physical, artifacts.addedConstraints, kind.left)
 	}
 	supported, result, err := kind.release(ctx, eng, &engine.ReleaseArtifactsRequest{
-		Database:             physical,
-		Tables:               artifacts.tables,
-		Credentials:          creds,
-		AddedConstraints:     added,
-		ValidatedConstraints: artifacts.validatedConstraints,
-		LeftDefinitions:      leftDefinitions,
+		Database:              physical,
+		Tables:                artifacts.tables,
+		Credentials:           creds,
+		AddedConstraints:      added,
+		ValidatedConstraints:  artifacts.validatedConstraints,
+		LeftDefinitions:       leftDefinitions,
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		CanonicalSchemas:      canonicalSchemaOf(physical, namespace),
 	})
 	if !supported {
 		// The engine leaves nothing on the target that this way of stopping
@@ -386,8 +389,8 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 	}
 	kind.markSettled(result)
 	// What the release did is recorded before its error is returned: a release
-	// that fails part-way has still dropped what came before the failure, and
-	// the entry naming it tells an operator what is left on the target.
+	// that fails part-way has still moved the copy, and the entry naming where
+	// it went is what an operator follows to recover it.
 	reclaimed := c.recordReleaseResult(ctx, apply, namespace, kind.outcome, withoutReported(result, kind.reported), heldByQualifiedTable(physical, artifacts.heldConstraints))
 	// Only the first release, which runs before the apply's outcome is
 	// recorded, marks the steps it undid: the summary posted with the outcome
@@ -536,11 +539,12 @@ func (c *LocalClient) recordReleaseResult(ctx context.Context, apply *storage.Ap
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
 			preexistingConstraintMessage(constraint, outcome), "", "")
 	}
-	reclaimed := len(result.Discarded) > 0 || len(result.RemovedConstraints) > 0
-	if len(result.Discarded) > 0 {
+	reclaimed := len(result.Preserved) > 0 || len(result.Discarded) > 0 || len(result.RemovedConstraints) > 0
+	if len(result.Preserved) > 0 || len(result.Discarded) > 0 {
 		c.logger.Info("reclaimed cancelled schema change artifacts",
 			append(apply.LogAttrs(),
 				"namespace", namespace,
+				"preserved", len(result.Preserved),
 				"discarded", len(result.Discarded))...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventInfo, storage.LogSourceSchemaBot,
 			releasedArtifactsMessage(result), "", "")
@@ -643,9 +647,32 @@ func heldConstraintMessage(constraint engine.EngineConstraint, outcome, heldBeca
 		constraint.Name, constraint.Table, outcome, heldBecause, constraint.Effect, constraint.Removal)
 }
 
-// releasedArtifactsMessage describes a release for the apply log.
+// canonicalSchemaOf maps physical to the schema repository's name for it when
+// the two differ, so a release derives the drop IDs of the copies it keeps
+// from the repository's name, as the apply's own DROP TABLE does.
+func canonicalSchemaOf(physical, namespace string) map[string]string {
+	if physical == namespace {
+		return nil
+	}
+	return map[string]string{physical: namespace}
+}
+
+// releasedArtifactsMessage describes a release for the apply log, naming where
+// preserved data was put so it can be found while it is still recoverable.
 func releasedArtifactsMessage(result *engine.ReleaseArtifactsResult) string {
-	return fmt.Sprintf("Dropped %s left by the cancelled schema change: %s", pluralizeTables(len(result.Discarded)), strings.Join(result.Discarded, ", "))
+	if len(result.Preserved) == 0 {
+		return fmt.Sprintf("Reclaimed %s left by the cancelled schema change", pluralizeTables(len(result.Discarded)))
+	}
+
+	destinations := make([]string, 0, len(result.Preserved))
+	for _, artifact := range result.Preserved {
+		if artifact.DropID == "" {
+			destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s", artifact.Source, artifact.Destination))
+			continue
+		}
+		destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s as %s", artifact.Source, artifact.Destination, artifact.DropID))
+	}
+	return fmt.Sprintf("Reclaimed the cancelled schema change's copy: %s", strings.Join(destinations, ", "))
 }
 
 // retainedArtifactsMessage names what the release deliberately left behind and

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/pendingdrops"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -46,6 +47,8 @@ func seedAbandonedCopy(t *testing.T, dsn, table string, rows int) {
 	defer spiritutils.CloseAndLog(db)
 	require.NoError(t, db.PingContext(t.Context()))
 
+	// The quarantine is shared with everything else running against this target,
+	// so only this artifact's own entries are cleared from it.
 	cleanupCtx := context.WithoutCancel(t.Context())
 	t.Cleanup(func() {
 		cleanupDB, err := sql.Open("block-mysql", dsn)
@@ -55,6 +58,24 @@ func seedAbandonedCopy(t *testing.T, dsn, table string, rows int) {
 		defer spiritutils.CloseAndLog(cleanupDB)
 		for _, name := range []string{spiritutils.NewTableName(table), spiritutils.CheckpointTableName(table)} {
 			_, _ = cleanupDB.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS `"+name+"`")
+		}
+		rows, err := cleanupDB.QueryContext(cleanupCtx,
+			"SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name LIKE ?",
+			pendingdrops.Database, "%"+spiritutils.NewTableName(table))
+		if err != nil {
+			return
+		}
+		var quarantined []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				break
+			}
+			quarantined = append(quarantined, name)
+		}
+		spiritutils.CloseAndLog(rows)
+		for _, name := range quarantined {
+			_, _ = cleanupDB.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`.`%s`", pendingdrops.Database, name))
 		}
 	})
 
@@ -82,6 +103,39 @@ func targetTableExists(t *testing.T, dsn, table string) bool {
 		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
 		table).Scan(&count))
 	return count > 0
+}
+
+// quarantinedCopies returns the tables held in the pending drops quarantine for
+// one artifact, with their row counts. The quarantine is shared by everything
+// running against this target, so entries are matched by the artifact's own name
+// rather than read wholesale.
+func quarantinedCopies(t *testing.T, dsn, artifact string) map[string]int {
+	t.Helper()
+	db, err := sql.Open("block-mysql", dsn)
+	require.NoError(t, err)
+	defer spiritutils.CloseAndLog(db)
+
+	rows, err := db.QueryContext(t.Context(),
+		"SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name LIKE ?",
+		pendingdrops.Database, "%"+artifact)
+	require.NoError(t, err)
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+	spiritutils.CloseAndLog(rows)
+
+	counts := map[string]int{}
+	for _, name := range names {
+		var count int
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			fmt.Sprintf("SELECT COUNT(*) FROM `%s`.`%s`", pendingdrops.Database, name)).Scan(&count))
+		counts[name] = count
+	}
+	return counts
 }
 
 // stopApplyAndTasks puts the apply and its tasks in the state a schema change
@@ -161,9 +215,9 @@ func driveCancelForStoppedApply(t *testing.T, stor storage.Storage, client *Loca
 
 // Cancelling a schema change that stopped partway through its row copy reclaims
 // what it left on the target. No runner is alive to ask by then, so the release
-// works from the target and the apply's tables alone. The copy holds only rows
-// the original table still has, so it is dropped outright along with the
-// checkpoint describing it.
+// works from the target and the apply's tables alone: the copied rows move to
+// the pending drops quarantine where they stay recoverable, and the checkpoint
+// describing them is dropped.
 func TestLocalClient_CancelReclaimsStoppedApplyArtifacts(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
@@ -203,14 +257,21 @@ func TestLocalClient_CancelReclaimsStoppedApplyArtifacts(t *testing.T) {
 	assert.Equal(t, state.Apply.Cancelled, settled.State)
 
 	assert.False(t, targetTableExists(t, dsn, spiritutils.NewTableName("abandoned_users")),
-		"the abandoned copy must be dropped")
+		"the abandoned copy must leave the target")
 	assert.False(t, targetTableExists(t, dsn, spiritutils.CheckpointTableName("abandoned_users")),
 		"the checkpoint describing the copy must be dropped")
 
+	quarantined := quarantinedCopies(t, dsn, spiritutils.NewTableName("abandoned_users"))
+	require.Len(t, quarantined, 1, "the copy must be preserved, not dropped")
+	for name, rowCount := range quarantined {
+		assert.Contains(t, name, spiritutils.NewTableName("abandoned_users"))
+		assert.Equal(t, 6, rowCount, "the copied rows must survive the cancel")
+	}
+
 	logs, err := stor.ApplyLogs().GetByApply(ctx, apply.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, countLogMessagesContaining(logs, "left by the cancelled schema change: testdb."+spiritutils.NewTableName("abandoned_users")),
-		"the schema change's log must name the copy it dropped")
+	assert.Equal(t, 1, countLogMessagesContaining(logs, "is recoverable at"),
+		"the schema change's log must name where the copy was kept")
 }
 
 // A cancel cannot tell an abandoned copy from one another apply is actively
@@ -262,8 +323,8 @@ func TestLocalClient_CancelLeavesArtifactsWhileAnotherApplyOwnsTheTarget(t *test
 
 	assert.True(t, targetTableExists(t, dsn, spiritutils.NewTableName("contested_users")),
 		"the copy the live apply may own must be left alone")
-	assert.True(t, targetTableExists(t, dsn, spiritutils.CheckpointTableName("contested_users")),
-		"a refused release must drop nothing")
+	assert.Empty(t, quarantinedCopies(t, dsn, spiritutils.NewTableName("contested_users")),
+		"a refused release must move nothing")
 
 	logs, err := stor.ApplyLogs().GetByApply(ctx, apply.ID)
 	require.NoError(t, err)
@@ -356,6 +417,8 @@ func TestLocalClient_CancelRetainsSharedArtifactsWhileTheSchemaIsBusy(t *testing
 
 	assert.False(t, targetTableExists(t, dsn, spiritutils.NewTableName("stranded_users")),
 		"the cancelled schema change's own copy is still reclaimed")
+	assert.Len(t, quarantinedCopies(t, dsn, spiritutils.NewTableName("stranded_users")), 1,
+		"its rows are still preserved")
 
 	for _, survivor := range []string{sharedCheckpoint, cutoverSentinel, outsiderCopy} {
 		assert.True(t, targetTableExists(t, dsn, survivor),
@@ -366,13 +429,13 @@ func TestLocalClient_CancelRetainsSharedArtifactsWhileTheSchemaIsBusy(t *testing
 	require.NoError(t, err)
 	assert.Equal(t, 1, countLogMessagesContaining(logs, "testdb."+cutoverSentinel),
 		"an operator reclaiming the shared tables by hand must find them named")
-	assert.Equal(t, 1, countLogMessagesContaining(logs, "left by the cancelled schema change: testdb."+spiritutils.NewTableName("stranded_users")),
-		"the log must name the copy that was dropped")
+	assert.Equal(t, 1, countLogMessagesContaining(logs, "is recoverable at"),
+		"the copy that was reclaimed must still be findable")
 }
 
 // pinTargetTable makes dropping a target table fail, by pointing a foreign key
 // at it from a table outside the release, so a test can stop a release after it
-// has already dropped the copy.
+// has already moved the copy.
 func pinTargetTable(t *testing.T, dsn, table string) {
 	t.Helper()
 	const holder = "artifact_pin"
@@ -398,10 +461,11 @@ func pinTargetTable(t *testing.T, dsn, table string) {
 	})
 }
 
-// A release that drops the copy and then fails to drop the checkpoint has not
-// left the copy in place. The schema change's log names the copy it dropped and
-// says the release stopped part-way, rather than telling an operator to look
-// for the copy where it no longer is. The cancel still completes.
+// A release that moves the copy into the quarantine and then fails to drop the
+// checkpoint has not left the copy in place. The schema change's log names
+// where the copy went and says the release stopped part-way, rather than
+// telling an operator to look for the copy where it no longer is. The cancel
+// still completes.
 func TestLocalClient_CancelReportsAReleaseThatStoppedPartWay(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
@@ -442,17 +506,17 @@ func TestLocalClient_CancelReportsAReleaseThatStoppedPartWay(t *testing.T) {
 	require.NotNil(t, settled)
 	assert.Equal(t, state.Apply.Cancelled, settled.State, "a failed release must not abandon the cancel")
 
-	assert.False(t, targetTableExists(t, dsn, spiritutils.NewTableName(table)),
-		"the copy must have been dropped before the failure")
+	quarantined := quarantinedCopies(t, dsn, spiritutils.NewTableName(table))
+	require.Len(t, quarantined, 1, "the copy must have reached the quarantine before the failure")
 	assert.True(t, targetTableExists(t, dsn, spiritutils.CheckpointTableName(table)),
 		"the pinned checkpoint must still be on the target")
 
 	logs, err := stor.ApplyLogs().GetByApply(ctx, apply.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, countLogMessagesContaining(logs, "left by the cancelled schema change: testdb."+spiritutils.NewTableName(table)),
-		"the schema change's log must name the copy it dropped")
+	assert.Equal(t, 1, countLogMessagesContaining(logs, "is recoverable at"),
+		"the schema change's log must name where the copy was kept")
 	assert.Equal(t, 1, countLogMessagesContaining(logs, "stopped in testdb because the release failed"),
 		"the schema change's log must say where the release stopped")
 	assert.Zero(t, countLogMessagesContaining(logs, "was not reclaimed because"),
-		"the copy was dropped, so the log must not say it was left in place")
+		"the copy moved, so the log must not say it was left in place")
 }

@@ -230,7 +230,7 @@ func TestCleaner_GivesRecordsWrittenBeforeDropIdentifiersTheIDTheirColumnsDerive
 	createRecordedCopy(t, db, unattributed)
 
 	require.NoError(t, testCleaner(t, DefaultRetention, true).Run(t.Context()))
-	hasDropID, err := logHasDropIdentifier(t.Context(), db)
+	hasDropID, err := logHasColumn(t.Context(), db, dropIdentifierColumn)
 	require.NoError(t, err)
 	assert.False(t, hasDropID, "a dry run does not change the log")
 
