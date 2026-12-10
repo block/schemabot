@@ -356,11 +356,11 @@ func TestPlansPageRefusesAPlanFromAnotherListing(t *testing.T) {
 		query url.Values
 		want  string
 	}{
-		{"unknown plan", url.Values{"starting_after": {"plan-missing"}}, "starting_after plan plan-missing does not exist; pass the last plan ID from the previous page"},
-		{"database", url.Values{"database": {"billing"}, "starting_after": {"plan-orders"}}, "starting_after plan plan-orders is for database orders, not billing; repeat the previous page's filters"},
-		{"environment", url.Values{"environment": {"production"}, "starting_after": {"plan-orders"}}, "starting_after plan plan-orders is in environment staging, not production; repeat the previous page's filters"},
-		{"repository", url.Values{"repository": {"org/other"}, "starting_after": {"plan-orders"}}, "starting_after plan plan-orders is from repository org/repo, not org/other; repeat the previous page's filters"},
-		{"pull request", url.Values{"repository": {"org/repo"}, "pull_request": {"8"}, "starting_after": {"plan-orders"}}, "starting_after plan plan-orders is from pull request 7, not 8; repeat the previous page's filters"},
+		{"unknown plan", url.Values{"starting_after": {"plan-missing"}}, "starting_after plan plan-missing does not exist. Pass the last plan ID from the previous page"},
+		{"database", url.Values{"database": {"billing"}, "starting_after": {"plan-orders"}}, "starting_after plan plan-orders is for database orders, not billing. Repeat the previous page's filters"},
+		{"environment", url.Values{"environment": {"production"}, "starting_after": {"plan-orders"}}, "starting_after plan plan-orders is in environment staging, not production. Repeat the previous page's filters"},
+		{"repository", url.Values{"repository": {"org/other"}, "starting_after": {"plan-orders"}}, "starting_after plan plan-orders is from repository org/repo, not org/other. Repeat the previous page's filters"},
+		{"pull request", url.Values{"repository": {"org/repo"}, "pull_request": {"8"}, "starting_after": {"plan-orders"}}, "starting_after plan plan-orders is from pull request 7, not 8. Repeat the previous page's filters"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/plans?"+tc.query.Encode(), nil)

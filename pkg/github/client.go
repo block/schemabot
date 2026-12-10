@@ -88,7 +88,7 @@ type Client struct {
 
 	// appTransportBase is the transport requests signed with the App JWT go
 	// out on (the slug fetch, installation lookups, the installation list).
-	// Nil means http.DefaultTransport; WithAppTransport sets it, and tests set
+	// Nil means githubTransport; WithAppTransport sets it, and tests set
 	// it to answer without GitHub.
 	appTransportBase http.RoundTripper
 
@@ -156,7 +156,7 @@ func WithTrustedCheckAppSlugs(slugs []string) ClientOption {
 
 // WithAppTransport sets the transport that requests signed with the App
 // JWT go out on, such as the delivery log reads. Nil keeps
-// http.DefaultTransport.
+// githubTransport.
 func WithAppTransport(transport http.RoundTripper) ClientOption {
 	return func(c *Client) {
 		c.appTransportBase = transport
@@ -263,7 +263,7 @@ func NewClient(appID int64, privateKey []byte, logger *slog.Logger, opts ...Clie
 func (c *Client) appBaseTransport() http.RoundTripper {
 	base := c.appTransportBase
 	if base == nil {
-		base = http.DefaultTransport
+		base = githubTransport
 	}
 	return newGitHubRateLimitTransport(newGitHubMetricsTransport(base, 0, c.loadAppSlug))
 }
@@ -316,7 +316,7 @@ func (c *Client) fetchAppSlug(ctx context.Context) {
 // the metrics transport directly, because it reads the App and installation
 // identity for its cooldown telemetry from that transport.
 func newInstallationBaseTransport(installationID int64, appSlug func() string) http.RoundTripper {
-	return newGitHubRateLimitTransport(newGitHubMetricsTransport(http.DefaultTransport, installationID, appSlug))
+	return newGitHubRateLimitTransport(newGitHubMetricsTransport(githubTransport, installationID, appSlug))
 }
 
 // newInstallationTransport builds the transport an installation client sends
@@ -988,14 +988,16 @@ func splitRepo(repo string) (owner, repoName string) {
 
 // CreateIssueComment posts a comment on a PR/issue. It returns the REST
 // comment ID (used for edits) and the GraphQL node ID (used to minimize the
-// comment when a newer one supersedes it).
+// comment when a newer one supersedes it). A failure that GitHub may clear on
+// a later request (a 5xx, a timeout, a dropped connection) satisfies
+// IsUnavailableError, so a caller that can retry the post knows to.
 func (ic *InstallationClient) CreateIssueComment(ctx context.Context, repo string, pr int, body string) (int64, string, error) {
 	owner, repoName := splitRepo(repo)
 	comment, _, err := ic.client.Issues.CreateComment(ctx, owner, repoName, pr, &gh.IssueComment{
 		Body: new(body),
 	})
 	if err != nil {
-		return 0, "", fmt.Errorf("create issue comment: %w", err)
+		return 0, "", fmt.Errorf("create issue comment: %w", classifyGitHubAPIError(err))
 	}
 	return comment.GetID(), comment.GetNodeID(), nil
 }

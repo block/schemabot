@@ -116,7 +116,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			want = ddl.StatementAlterType
 		case schemadiff.ChangeCreateEnumType:
 			if len(report.Statements) != 1 {
-				return nil, fmt.Errorf("plan for enum type %q creates the type among %d statements; a create is the only statement planned for a type", report.Type, len(report.Statements))
+				return nil, fmt.Errorf("plan for enum type %q creates the type among %d statements. A create is the only statement planned for a type", report.Type, len(report.Statements))
 			}
 			want = ddl.StatementCreateType
 		default:
