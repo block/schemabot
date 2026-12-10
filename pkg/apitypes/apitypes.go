@@ -1074,6 +1074,10 @@ type PlanRequest struct {
 	// Target narrows the plan to one rollout member of the environment, named
 	// by its target or by deployment/target. Empty plans the rollout primary.
 	Target string `json:"target,omitempty"`
+	// Shards narrows the plan of a sharded target to the shards it names, so
+	// its apply runs on them before the rest. The engine must apply a plan to
+	// some shards first, and the database must have one target.
+	Shards []string `json:"shards,omitempty"`
 	// RendersRollout is a client capability flag: it says this client reads
 	// the plan's rollout block, shows the operator what applies on every
 	// member, and refuses an apply for the members the rollout lists as
