@@ -282,7 +282,7 @@ func TestCancelRequiresAutoApproveInJSON(t *testing.T) {
 // flag, so an agent is never steered into sending a cancel the step would
 // decline. Nothing is sent, and the command fails as a declined cancel does.
 func TestCancelReportsADeclineBeforeAskingForAutoApproveInJSON(t *testing.T) {
-	const reason = "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1h, and leaves the constraint NOT VALID if the scan runs out of time"
+	const reason = "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1h, and leaves the constraint `NOT VALID` if the scan runs out of time"
 	server, requests := serveControlTestStub(t, controlTestStub{
 		applyState: state.Apply.Running, controlPath: "/api/cancel",
 		controlBody: apitypes.CancelResponse{Accepted: true},

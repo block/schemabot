@@ -1676,7 +1676,7 @@ func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal command answer")
 	require.Contains(t, body, "Apply Failed")
-	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	require.NotContains(t, body, "10.1.2.3")
 	require.NotContains(t, body, "connection refused")
 	require.Contains(t, logs.String(), "durable webhook delivery exhausted its retry budget and is now terminal")

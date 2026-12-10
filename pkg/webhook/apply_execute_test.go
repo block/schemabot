@@ -136,7 +136,7 @@ func TestRollbackExecutionErrorMessage(t *testing.T) {
 		msg := rollbackExecutionErrorMessage("staging", "", fmt.Errorf("store apply and tasks: %w", storage.ErrLockIntentChanged))
 		assert.Equal(t, msgRollbackLockIntentChanged, msg)
 		assert.Contains(t, msg, "nothing was applied")
-		assert.Contains(t, msg, "run the rollback command again")
+		assert.Contains(t, msg, "Run the rollback command again")
 		assert.NotContains(t, msg, storage.ErrLockIntentChanged.Error())
 	})
 
