@@ -272,14 +272,15 @@ func TestCreateStoredApplyRefusesAStoredRowNarrowedToAnUnchangedShard(t *testing
 // apply runs, and a plan with no pull request has no check to block.
 func TestRefuseHTTPApplyOfPullRequestShardNarrowing(t *testing.T) {
 	plan := canaryShardedPlan()
-	plan.NarrowedToShards = []string{"-40"}
+	plan.NarrowedToShards = []string{"-40", "40-80"}
+	plan.Environment = "production"
 	plan.Repository = "octo/app"
 	plan.PullRequest = 42
 
 	err := refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{viaHTTP: true})
 	var refusal *ShardNarrowingError
 	require.ErrorAs(t, err, &refusal)
-	assert.Equal(t, "Plan `plan-1` is narrowed to shard `-40` and belongs to pull request #42 in `octo/app`. Apply it with a comment on the pull request, which keeps the pull request's check blocked until every shard has the change.", refusal.Reason)
+	assert.Equal(t, "Plan `plan-1` is narrowed to shards `-40`, `40-80` and belongs to pull request #42 in `octo/app`. Comment `schemabot apply -e production --shard=-40,40-80` on the pull request instead, which keeps its check blocked until every shard has the change.", refusal.Reason)
 
 	assert.NoError(t, refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{}), "the pull request comment applies in process")
 

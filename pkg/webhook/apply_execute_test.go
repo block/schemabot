@@ -970,3 +970,45 @@ func TestNarrowedLikeConfirmedPlan(t *testing.T) {
 	assert.Equal(t, confirm, narrowedLikeConfirmedPlan(confirm, &storage.Plan{}), "a plan of every shard leaves the confirm as it is")
 	assert.Equal(t, confirm, narrowedLikeConfirmedPlan(confirm, nil), "no confirmed plan leaves the confirm as it is")
 }
+
+// An automatic apply narrowed to shard -80 re-plans only -80, while the plan
+// its comment posted holds every shard. The re-plan is held to the posted
+// plan's -80 statements alone: shard 80- dropping `legacy` is work the apply
+// leaves for later and is not drift, while a new statement on -80 is drift and
+// the cause names that shard.
+func TestNarrowedReplanIsHeldToThePostedPlansNamedShards(t *testing.T) {
+	addIndex := storage.TableChange{Table: "orders", Namespace: "shop", Operation: "alter", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"}
+	dropLegacy := storage.TableChange{Table: "legacy", Namespace: "shop", Operation: "drop", DDL: "DROP TABLE `legacy`", IsUnsafe: true, UnsafeReason: "DROP TABLE legacy"}
+	plan := func(narrowedTo []string, low, high []storage.TableChange) *storage.Plan {
+		return &storage.Plan{
+			NarrowedToShards: narrowedTo,
+			Namespaces:       map[string]*storage.NamespacePlanData{"shop": {Tables: high, Finalize: true}},
+			Shards: []storage.ShardPlan{
+				{Namespace: "shop", Shard: "-80", Changes: low},
+				{Namespace: "shop", Shard: "80-", Changes: high},
+			},
+		}
+	}
+	narrowedResponse := func(changes ...storage.TableChange) *apitypes.PlanResponse {
+		sc := &apitypes.SchemaChangeResponse{Namespace: "shop"}
+		for _, c := range changes {
+			sc.TableChanges = append(sc.TableChanges, &apitypes.TableChangeResponse{TableName: c.Table, ChangeType: c.Operation, DDL: c.DDL})
+		}
+		return &apitypes.PlanResponse{NarrowedToShards: []string{"-80"}, Changes: []*apitypes.SchemaChangeResponse{sc}}
+	}
+	posted := plan([]string{"-80"}, []storage.TableChange{addIndex}, []storage.TableChange{addIndex, dropLegacy})
+
+	unchanged := plan([]string{"-80"}, []storage.TableChange{addIndex}, []storage.TableChange{addIndex, dropLegacy})
+	assert.True(t, replanMatchesPostedStatements(narrowedResponse(addIndex), posted, unchanged),
+		"the other shard's statements are not drift in an apply of -80")
+	assert.Empty(t, objectsChangedSinceReview(narrowedApplyWork(posted, unchanged)))
+
+	namedShardChanged := plan([]string{"-80"}, []storage.TableChange{addIndex, dropLegacy}, []storage.TableChange{addIndex, dropLegacy})
+	assert.False(t, replanMatchesPostedStatements(narrowedResponse(addIndex, dropLegacy), posted, namedShardChanged),
+		"a new statement on -80 is drift")
+	cause := replanDriftCause(narrowedResponse(addIndex, dropLegacy), posted, namedShardChanged, nil)
+	assert.Equal(t, planDriftHeading, cause.Heading)
+	require.NotEmpty(t, cause.Entries)
+	assert.Contains(t, strings.Join(cause.Entries, "\n"), "-80")
+	assert.NotContains(t, strings.Join(cause.Entries, "\n"), "80-`", "the cause names only the shard the apply runs")
+}

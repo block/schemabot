@@ -439,13 +439,13 @@ func (h *Handler) executeApply(
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, unverifiedReplan)
 			return
 		}
-		changedTables := objectsChangedSinceReview(storedPlan, current)
-		if !ddlMatchesStoredPlan(planResp, storedPlan) {
+		changedTables := objectsChangedSinceReview(narrowedApplyWork(storedPlan, current))
+		if !replanMatchesPostedStatements(planResp, storedPlan, current) {
 			h.logger.Info("automatic apply downgraded: DDL drift detected",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables_with_changed_objects", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				planDriftCause(planResp, storedPlan, changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
+				replanDriftCause(planResp, storedPlan, current, changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the DDL-drift downgrade comment, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "error", err)
@@ -1446,10 +1446,14 @@ func planDriftCause(planResp *apitypes.PlanResponse, storedPlan *storage.Plan, c
 
 	entries := append(planDriftEntries(now, started, ""), changedObjectEntries(changedTables, "")...)
 	return &templates.PausedApplyCauseData{
-		Heading: "Schema changes differ from the plan this apply was started from",
+		Heading: planDriftHeading,
 		Entries: capPlanDriftEntries(entries),
 	}
 }
+
+// planDriftHeading heads the cause of an automatic apply stopped because its
+// re-plan's statements differ from the posted plan's.
+const planDriftHeading = "Schema changes differ from the plan this apply was started from"
 
 // changedObjectEntries names, among the entries of a statement drift, each
 // table with an unchanged statement that now acts on an object the posted plan
@@ -1673,6 +1677,36 @@ func planDriftPhrase(now, started map[string]int) (string, bool) {
 		return "", false
 	default:
 		return "now runs a different statement", true
+	}
+}
+
+// replanMatchesPostedStatements reports whether the re-plan runs the
+// statements the posted plan showed. A re-plan narrowed to some shards leaves
+// every other shard out of its response, and its apply runs only those shards'
+// own changes, so it is compared with the posted plan by those shards alone: a
+// change on a shard the apply leaves for later is not drift in this apply. A
+// re-plan of every shard is compared change by change.
+func replanMatchesPostedStatements(planResp *apitypes.PlanResponse, posted, current *storage.Plan) bool {
+	if len(current.NarrowedToShards) == 0 {
+		return ddlMatchesStoredPlan(planResp, posted)
+	}
+	shown, work := narrowedApplyWork(posted, current)
+	return sameShardChanges(shown.Shards, work.Shards, sameStatement)
+}
+
+// replanDriftCause names how the re-plan's statements differ from the posted
+// plan's, by the same scope replanMatchesPostedStatements compared them on: the
+// named shards' own statements for a re-plan narrowed to some shards, and
+// every change otherwise.
+func replanDriftCause(planResp *apitypes.PlanResponse, posted, current *storage.Plan, changedTables []string) *templates.PausedApplyCauseData {
+	if len(current.NarrowedToShards) == 0 {
+		return planDriftCause(planResp, posted, changedTables)
+	}
+	shown, work := narrowedApplyWork(posted, current)
+	entries := append(shardStatementEntries(shown, work), changedObjectEntries(changedTables, "")...)
+	return &templates.PausedApplyCauseData{
+		Heading: planDriftHeading,
+		Entries: capPlanDriftEntries(entries),
 	}
 }
 

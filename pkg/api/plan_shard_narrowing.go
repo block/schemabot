@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
@@ -143,9 +144,10 @@ func refuseHTTPApplyOfPullRequestShardNarrowing(plan *storage.Plan, req ApplyReq
 	if !req.viaHTTP || len(plan.NarrowedToShards) == 0 || plan.Repository == "" || plan.PullRequest <= 0 {
 		return nil
 	}
+	comment := fmt.Sprintf("schemabot apply -e %s --shard=%s", plan.Environment, strings.Join(plan.NarrowedToShards, ","))
 	return &ShardNarrowingError{Reason: fmt.Sprintf(
-		"Plan %s is narrowed to %s and belongs to pull request #%d in %s. Apply it with a comment on the pull request, which keeps the pull request's check blocked until every shard has the change.",
-		ui.CodeSpan(plan.PlanIdentifier), ui.ShardList(plan.NarrowedToShards), plan.PullRequest, ui.CodeSpan(plan.Repository))}
+		"Plan %s is narrowed to %s and belongs to pull request #%d in %s. Comment %s on the pull request instead, which keeps its check blocked until every shard has the change.",
+		ui.CodeSpan(plan.PlanIdentifier), ui.ShardList(plan.NarrowedToShards), plan.PullRequest, ui.CodeSpan(plan.Repository), ui.CodeSpan(comment))}
 }
 
 // refuseShardNarrowedRollback refuses a rollback of an apply narrowed to some
