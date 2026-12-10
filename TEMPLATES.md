@@ -6591,6 +6591,22 @@ _Requested by @jackjackbits_
 </details>
 
 <details>
+<summary><a name="apply-blocked-symlink-target-changed-since-pr-diverged"></a><strong>Apply Blocked: Symlink Target Changed Since PR Diverged</strong></summary>
+
+
+## ⚠️ Apply rejected — base schema is newer — Staging
+
+**Database**: `testapp`
+
+The base branch contains newer changes to `schema/shared/orders` that are not included in this PR. The schema directory `schema/staging` reads those files through a symlink, so applying this branch could revert those changes.
+
+Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.
+
+_Requested by @jackjackbits_
+
+</details>
+
+<details>
 <summary><a name="apply-blocked-shared-schema-changed-since-pr-diverged"></a><strong>Apply Blocked: Shared Schema Changed Since PR Diverged</strong></summary>
 
 
