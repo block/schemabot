@@ -2553,9 +2553,11 @@ type ApplyOperationStore interface {
 	// re-leased without changing its state — recovering an in-flight cutover whose
 	// driver died, which carries no ordering gate.
 	//
-	// owner identifies the claiming driver and is required. Returns the claimed
-	// row, or nil if nothing is ready to cut over.
-	FindNextApplyOperationCutover(ctx context.Context, owner string) (*ApplyOperation, error)
+	// owner identifies the claiming driver and is required. opts carry the
+	// deployment caps (CapDeploymentDrivers) that also bound how many of a
+	// deployment's operations cut over at once. Returns the claimed row, or nil
+	// if nothing is ready to cut over.
+	FindNextApplyOperationCutover(ctx context.Context, owner string, opts ...OperationClaimOption) (*ApplyOperation, error)
 
 	// CutoverBlocker returns the earliest earlier operation of another rollout
 	// member (deployment, target) that holds the operation's cutover, or nil

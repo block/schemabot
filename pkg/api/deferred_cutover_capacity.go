@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -225,7 +226,7 @@ func (s *Service) deferredCutoverDataPlaneRefusal(ctx context.Context, plan *sto
 				"environment", environment, "deployment", deployment)
 			continue
 		}
-		capacity, err := s.readDriverCapacity(ctx, client)
+		capacity, err := s.readDriverCapacity(ctx, client, slog.LevelWarn)
 		if err != nil {
 			return nil, fmt.Errorf("read driver capacity of deployment %s/%s to check the deferred cutover of %s: %w", deployment, environment, plan.Database, err)
 		}
@@ -266,11 +267,13 @@ func (s *Service) deferredCutoverDataPlaneRefusal(ctx context.Context, plan *sto
 
 // readDriverCapacity asks a remote deployment for the drivers its operators
 // run, bounded like a health check. A client that cannot ask reports nothing,
-// as an older deployment does.
-func (s *Service) readDriverCapacity(ctx context.Context, client tern.Client) (*tern.DriverCapacity, error) {
+// as an older deployment does, and is logged at unreadableLevel: a request
+// that a missing answer refuses warns, and the periodic cap refresh, which
+// would repeat the same line every tick, logs it at debug.
+func (s *Service) readDriverCapacity(ctx context.Context, client tern.Client, unreadableLevel slog.Level) (*tern.DriverCapacity, error) {
 	reader, ok := client.(tern.DriverCapacityReader)
 	if !ok {
-		s.logger.Warn("driver capacity: the remote deployment's client cannot read its drivers, so it is treated as not reporting them",
+		s.logger.Log(ctx, unreadableLevel, "driver capacity: the remote deployment's client cannot read its drivers, so it is treated as not reporting them",
 			"client_type", fmt.Sprintf("%T", client))
 		return nil, nil
 	}

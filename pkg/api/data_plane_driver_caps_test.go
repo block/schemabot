@@ -19,7 +19,8 @@ import (
 // deployment to the lower cap. A deployment reporting a cap at least as high
 // as the server's, and one running on this plane's own drivers, add nothing to
 // the claim. A deployment that cannot be read keeps the cap it last reported,
-// and one that stops reporting a cap is bounded by the server's cap alone.
+// and one that stops reporting a cap, or moves onto this plane, is bounded by
+// the server's cap alone.
 func TestOperatorClaimsHoldEachDeploymentToTheLowerOfTheTwoCaps(t *testing.T) {
 	eastStaging := &capacityReportingTernClient{
 		mockTernClient: &mockTernClient{isRemote: true},
@@ -64,6 +65,13 @@ func TestOperatorClaimsHoldEachDeploymentToTheLowerOfTheTwoCaps(t *testing.T) {
 	eastStaging.capacity, eastStaging.err = &tern.DriverCapacity{LiveServers: 4, Drivers: 128}, nil
 	svc.refreshDataPlaneDriverCaps(t.Context())
 	assert.Empty(t, claimCaps(), "a deployment that reports no cap is bounded by the server's cap alone")
+
+	eastStaging.capacity = &tern.DriverCapacity{LiveServers: 4, Drivers: 128, MaxDriversPerApply: 32}
+	svc.refreshDataPlaneDriverCaps(t.Context())
+	assert.Equal(t, eastStagingAt32, claimCaps(), "a deployment that reports its cap again is held to it")
+	eastStaging.isRemote = false
+	svc.refreshDataPlaneDriverCaps(t.Context())
+	assert.Empty(t, claimCaps(), "a deployment that moved onto this plane drops the cap it reported while remote")
 }
 
 // A data plane an embedder registers at runtime, with no endpoint in the
@@ -146,4 +154,35 @@ func TestOperationsAtOnceNamesTheCapTheDataPlaneHoldsTheApplyTo(t *testing.T) {
 	assert.Equal(t, 32, svc.OperationsAtOnceFor("staging", map[string]int{"east": 40, "north": 40}),
 		"the server's cap bounds the apply as a whole")
 	assert.Equal(t, 32, svc.OperationsAtOnceFor("staging", nil), "no deployments leaves the server's cap")
+}
+
+// cutoverClaimRecordingStore records the filter each cutover claim runs under
+// and finds nothing to cut over.
+type cutoverClaimRecordingStore struct {
+	stubApplyOperationStore
+	filters []storage.OperationClaimFilter
+}
+
+func (s *cutoverClaimRecordingStore) FindNextApplyOperationCutover(_ context.Context, _ string, opts ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
+	s.filters = append(s.filters, storage.BuildOperationClaimFilter(opts...))
+	return nil, nil
+}
+
+// A deployment whose data plane runs 8 of an apply's operations at once is
+// held to 8 at the cutover as well as at the copy, so the cutover claim carries
+// the same deployment caps the copy claim does.
+func TestOperatorCutoverClaimsHoldEachDeploymentToItsCap(t *testing.T) {
+	cfg := testServerConfig()
+	cfg.MaxDriversPerApply = 64
+	ops := &cutoverClaimRecordingStore{}
+	svc := New(&recoverTestStorage{applies: &casApplyStore{}, ops: ops, control: &fakeControlRequestStore{}}, cfg, nil,
+		slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+	svc.storeDataPlaneDriverCap(deploymentCapKey{deployment: "west", environment: "staging"}, 8)
+
+	assert.Equal(t, claimFellThrough, svc.recoverApplyOperationCutover(t.Context(), 1, "driver-1"))
+
+	if assert.Len(t, ops.filters, 1, "the cutover claim runs once") {
+		assert.Equal(t, []storage.DeploymentDriverCap{{Deployment: "west", Environment: "staging", MaxDriversPerApply: 8}},
+			ops.filters[0].DeploymentDriverCaps)
+	}
 }

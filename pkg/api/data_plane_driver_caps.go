@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -100,9 +101,12 @@ func (s *Service) refreshDataPlaneDriverCap(ctx context.Context, key deploymentC
 	if !client.IsRemote() {
 		s.logger.Debug("data plane driver caps: deployment runs on this plane's drivers, which this server's cap already bounds",
 			"deployment", key.deployment, "environment", key.environment)
+		// A deployment that moved onto this plane drops the cap it reported
+		// while it was remote, which no longer bounds anything.
+		s.storeDataPlaneDriverCap(key, 0)
 		return
 	}
-	capacity, err := s.readDriverCapacity(ctx, client)
+	capacity, err := s.readDriverCapacity(ctx, client, slog.LevelDebug)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			s.logger.Debug("data plane driver caps: read stopped because the context is done",

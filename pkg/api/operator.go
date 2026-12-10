@@ -2080,7 +2080,7 @@ func (s *Service) settledOperationOutcome(ctx context.Context, driverID int, op 
 // is what makes the next operation's cutover claimable. It falls through only
 // when nothing is ready to cut over.
 func (s *Service) recoverApplyOperationCutover(ctx context.Context, driverID int, owner string) claimOutcome {
-	op, err := s.storage.ApplyOperations().FindNextApplyOperationCutover(ctx, owner)
+	op, err := s.storage.ApplyOperations().FindNextApplyOperationCutover(ctx, owner, s.dataPlaneDriverCapClaimOptions()...)
 	if err != nil {
 		s.logClaimFailure(ctx, "operator: failed to claim apply_operation cutover", "operation_cutover_storage_error",
 			"driver", driverID, "lease_owner", owner, "error", err)

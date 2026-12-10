@@ -1982,10 +1982,22 @@ func cutoverPhaseOperationStates() []string {
 // at most maxDriversPerApply fresh leases mid-cutover at once. Copies count
 // against the copy claim's cap (driverCapClause), which counts cutovers too,
 // so the drivers one apply holds stay bounded at twice the cap.
-func (s *applyOperationStore) cutoverCapClause(staleClaimCutoff string) (string, []any) {
+//
+// Each deployment cap in caps bounds that deployment's cutovers alone, as
+// driverCapClause bounds its copies, so the stricter of the two caps decides.
+func (s *applyOperationStore) cutoverCapClause(staleClaimCutoff string, caps []storage.DeploymentDriverCap) (string, []any) {
 	cutoverStates := cutoverPhaseOperationStates()
-	clause := fmt.Sprintf(freshLeaseCountSQL, placeholders(len(cutoverStates)), staleClaimCutoff) + " < ?"
-	return clause, append(stringArgs(cutoverStates), s.maxDriversPerApply)
+	statePlaceholders := placeholders(len(cutoverStates))
+	var clause strings.Builder
+	clause.WriteString(fmt.Sprintf(freshLeaseCountSQL, statePlaceholders, staleClaimCutoff) + " < ?")
+	args := append(stringArgs(cutoverStates), s.maxDriversPerApply)
+	for _, deploymentCap := range caps {
+		fmt.Fprintf(&clause, deploymentLeaseCountSQL, statePlaceholders, staleClaimCutoff)
+		args = append(args, deploymentCap.Deployment, deploymentCap.Environment)
+		args = append(args, stringArgs(cutoverStates)...)
+		args = append(args, deploymentCap.MaxDriversPerApply)
+	}
+	return clause.String(), args
 }
 
 // releasedFailureExemptionArgs returns the positional arguments for
@@ -2915,7 +2927,7 @@ func moveRedispatchToRunning(ctx context.Context, tx *rebindTx, ad *storage.Appl
 // back, and it cannot wedge, since each drops out of the count as its
 // cutover settles. The recovery arm is uncapped for the same reason the copy
 // claim's is: a stale mid-cutover row must always be re-leasable.
-func (s *applyOperationStore) FindNextApplyOperationCutover(ctx context.Context, owner string) (*storage.ApplyOperation, error) {
+func (s *applyOperationStore) FindNextApplyOperationCutover(ctx context.Context, owner string, opts ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	if owner == "" {
 		return nil, fmt.Errorf("operator owner is required to claim apply_operation cutover: %w", storage.ErrApplyLeaseLost)
 	}
@@ -2948,7 +2960,8 @@ func (s *applyOperationStore) FindNextApplyOperationCutover(ctx context.Context,
 	// cutting_over/revert_window row outside this population reached that state
 	// via the copy/manual path, so recovering it here would steal legitimate work.
 	staleClaimCutoff := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
-	cutoverCap, cutoverCapArgs := s.cutoverCapClause(staleClaimCutoff)
+	deploymentCaps := storage.BuildOperationClaimFilter(opts...).DeploymentDriverCaps
+	cutoverCap, cutoverCapArgs := s.cutoverCapClause(staleClaimCutoff, deploymentCaps)
 	queryArgs := []any{storage.CutoverPolicyBarrier, storage.CutoverPolicyParallel}
 	// Start-a-parked-cutover gate (see SQL below). A waiting_for_cutover row is
 	// claimable unless an earlier operation of the apply holds it: one of an
@@ -3034,7 +3047,7 @@ func (s *applyOperationStore) FindNextApplyOperationCutover(ctx context.Context,
 	leaseAcquiredAt := time.Now()
 
 	if ad.State == state.ApplyOperation.WaitingForCutover {
-		admitted, err := s.admitCutoverUnderCap(ctx, tx, ad, owner, staleClaimCutoff)
+		admitted, err := s.admitCutoverUnderCap(ctx, tx, ad, owner, staleClaimCutoff, deploymentCaps)
 		if err != nil {
 			return nil, err
 		}
@@ -3133,7 +3146,7 @@ func claimContention(ctx context.Context, tx *rebindTx, claimQuery string, args 
 // row while it holds the candidate operation's row lock. A claim that finds
 // the parent locked backs off, and the candidate is claimable again on the
 // next poll.
-func (s *applyOperationStore) admitCutoverUnderCap(ctx context.Context, tx *rebindTx, ad *storage.ApplyOperation, owner, staleClaimCutoff string) (bool, error) {
+func (s *applyOperationStore) admitCutoverUnderCap(ctx context.Context, tx *rebindTx, ad *storage.ApplyOperation, owner, staleClaimCutoff string, deploymentCaps []storage.DeploymentDriverCap) (bool, error) {
 	var parentID int64
 	err := tx.QueryRowContext(ctx, `SELECT id FROM applies WHERE id = ? FOR UPDATE SKIP LOCKED`, ad.ApplyID).Scan(&parentID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -3145,7 +3158,7 @@ func (s *applyOperationStore) admitCutoverUnderCap(ctx context.Context, tx *rebi
 		return false, fmt.Errorf("lock parent apply to admit the cutover of apply_operation %d: %w", ad.ID, err)
 	}
 
-	capClause, capArgs := s.cutoverCapClause(staleClaimCutoff)
+	capClause, capArgs := s.cutoverCapClause(staleClaimCutoff, deploymentCaps)
 	var underCap int
 	err = tx.QueryRowContext(ctx, fmt.Sprintf(`
 		SELECT CASE WHEN %s THEN 1 ELSE 0 END
