@@ -381,6 +381,26 @@ output names it, the command exits non-zero, and running it again restores the
 rest. While an apply of the database can still run, the restore is refused,
 because the apply could drop the table again.
 
+### Restore a quarantined table
+
+Restore a dropped table by its ID. The command renames every copy of the drop
+back, on every target of the database whose apply dropped it:
+
+```console
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
+Restored orders.refunds.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+```
+
+You name only the ID and the environment. SchemaBot finds the database from the
+apply that dropped the table and checks that you may change it. It checks every
+target before it renames on any, so a problem it can see in advance, such as a
+new `orders.refunds` already in place, restores nothing and says what to fix. A
+rename that fails after the checks leaves that target holding its copy. The
+output names it, the command exits non-zero, and running it again restores the
+rest. While an apply of the database can still run, the restore is refused,
+because the apply could drop the table again.
+
 ## Plan and apply a change
 
 This walkthrough adds an index to an existing `orders` table. You edit the
@@ -678,6 +698,48 @@ plan, not how the environment is configured now, so respelling the targets as
 mirrored deployments, or removing all but the first, does not let the rollback
 through. An apply that ran one plan on every target is refused only if its
 targets are now each planned against their own schema.
+
+### Apply to some shards first
+
+A sharded target applies a schema change to every shard by default. When its
+engine can apply a plan to some shards before the rest, pass `--shard` to try
+the change on those shards first, then apply again without it to finish:
+
+```console
+$ schemabot apply -s ./schema -e production --shard=-80
+...
+Shards: -80 (an apply of this plan runs on these shards alone; apply again without --shard to finish)
+
+Do you want to apply these changes? Only 'yes' will be accepted: yes
+```
+
+`--shard` takes a comma-separated list, as in `--shard=-80,80-c0`, and can
+also be repeated. A shard name that starts with `-` is joined to the flag with
+`=`. `plan` takes the same flag and needs `-e` with it. A shard name selects
+that shard in every namespace the plan changes it in. The PR comment commands
+take it the same way: `schemabot apply -e production --shard=-80,80-c0`.
+
+The apply runs on the named shards alone and holds back the work that has to
+wait until every shard has the change. The apply without `--shard` plans again,
+finds the first shards already done, and runs the rest of the shards and the
+held work. Like a narrowed target, a plan or apply narrowed to shards never
+records a passing GitHub check result.
+
+The server refuses `--shard` when the engine applies every shard together, when
+the environment has more than one target, together with `--target`, for a
+shard the plan does not change, and when the shards named are every shard the
+plan changes, since then nothing is left for a second apply. The CLI refuses
+`plan --shard` and `apply --shard` together with `--repository` and
+`--pull-request` before anything is sent, and names the PR comment to use
+instead, since only an apply from the comment keeps the pull request's check
+blocked until every shard has the change. A space after a comma in the list is
+not part of a
+shard name.
+
+An apply narrowed to shards cannot be rolled back. To undo it, take the change
+out of the schema files and apply that without `--shard`: only the shards the
+narrowed apply changed differ from those files, so that apply changes only
+them.
 
 ### Understand a refusal
 

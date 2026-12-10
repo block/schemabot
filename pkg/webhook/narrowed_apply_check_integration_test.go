@@ -341,3 +341,50 @@ func TestNarrowedApplyKeepsRollupBlock(t *testing.T) {
 		})
 	}
 }
+
+// An operator canaries a column on shard -80 before shard 80- while the PR's
+// check for production reads success from an earlier plan. The apply changes
+// one shard of the target, so the check must block from the moment it starts,
+// keep blocking once it completes, and name the shard, so the canary is never
+// read as the whole target having the change (MG-12).
+func TestShardNarrowedApplyBlocksCheckOnceItCompletes(t *testing.T) {
+	ctx := t.Context()
+	f := newNarrowedApplyCheckFixture(t, "octocat/shard-narrowed-apply-check", 10, "shard_narrowed_apply_check_db")
+	require.NoError(t, f.st.Checks().Upsert(ctx, &storage.Check{
+		Repository: f.repo, PullRequest: f.pr, HeadSHA: f.headSHA, Environment: f.env,
+		DatabaseType: "mysql", DatabaseName: f.schema.Database, CheckRunID: 1,
+		Status: checkStatusCompleted, Conclusion: checkConclusionSuccess,
+	}))
+
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-shard-canary",
+		Database:        f.schema.Database,
+		DatabaseType:    "mysql",
+		Repository:      f.repo,
+		PullRequest:     f.pr,
+		Environment:     f.env,
+		Engine:          storage.EngineSpirit,
+		InstallationID:  4242,
+		State:           state.Apply.Running,
+		Options:         storage.MarshalApplyOptions(storage.ApplyOptions{NarrowedToShards: []string{"-80"}}),
+	}
+	applyID, err := f.st.Applies().Create(ctx, apply)
+	require.NoError(t, err)
+	apply.ID = applyID
+
+	require.NoError(t, f.h.updateCheckRecordForApplyStart(ctx, f.client, f.repo, f.pr, f.schema, f.env, apply, applyChangeSummary{}))
+	started := f.check(t)
+	assert.NotEqual(t, checkConclusionSuccess, started.Conclusion, "a running canary never reads as a pass")
+
+	apply.State = state.Apply.Completed
+	require.NoError(t, f.st.Applies().Update(ctx, apply))
+	f.h.refreshChecksForTerminalApply(ctx, apply, "test shard-narrowed apply terminal")
+
+	completed := f.check(t)
+	assert.Equal(t, checkStatusCompleted, completed.Status)
+	assert.Equal(t, checkConclusionActionRequired, completed.Conclusion, "a completed canary must not pass the check")
+	assert.Equal(t, narrowedApplyBlock.blockingReason, completed.BlockingReason)
+	assert.True(t, completed.HasChanges, "nothing shows shard 80- has the change")
+	assert.Zero(t, completed.ApplyID, "ownership is released so a plan of every shard can lift the block")
+	assert.Equal(t, "shard `-80` applied. Apply every shard to finish", completed.ChangeSummary)
+}

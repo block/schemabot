@@ -282,6 +282,7 @@ var policyNeutralFlags = map[string]string{
 	"-d":              "picks one database of the PR",
 	"-t":              "picks one tenant of the environment",
 	"--target":        "narrows the command to one rollout member",
+	"--shard":         "narrows the command to some shards of the target",
 	"--defer-cutover": "waits for a separate cutover, which has its own row",
 	"-y":              "is refused on a PR comment",
 }
@@ -542,6 +543,8 @@ func assertParsesAsPRComment(t *testing.T, where string, args []string) {
 			assert.NotEmpty(t, result.Target, "%s: --target is not supported by %s", where, args[0])
 		case arg == "-d":
 			assert.NotEmpty(t, result.Database, "%s: -d is not supported by %s", where, args[0])
+		case strings.HasPrefix(arg, "--shard="):
+			assert.Equal(t, strings.Split(strings.TrimPrefix(arg, "--shard="), ","), result.Shards, "%s: --shard is not supported by %s", where, args[0])
 		case arg == "--defer-cutover":
 			assert.True(t, result.DeferCutover, "%s: --defer-cutover is not supported by %s", where, args[0])
 		case arg == "--allow-unsafe":

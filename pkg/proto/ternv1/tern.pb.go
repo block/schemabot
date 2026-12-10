@@ -2391,8 +2391,14 @@ type PlanRequest struct {
 	// a dispatch or a resume) leaves it off: it plans only the namespaces its
 	// source changed, so every other namespace would read as unmanaged.
 	ReportUnmanagedNamespaces bool `protobuf:"varint,19,opt,name=report_unmanaged_namespaces,json=reportUnmanagedNamespaces,proto3" json:"report_unmanaged_namespaces,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// The shards the caller asks this plan to be applied to ahead of the rest,
+	// as a canary rollout's first step. A shard named here is that shard of
+	// every namespace the plan changes it in. Empty plans every shard together.
+	// The data plane records the narrowing on the plan it stores, and refuses
+	// it when its engine cannot apply a plan to some shards first.
+	NarrowToShards []string `protobuf:"bytes,20,rep,name=narrow_to_shards,json=narrowToShards,proto3" json:"narrow_to_shards,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PlanRequest) Reset() {
@@ -2549,6 +2555,13 @@ func (x *PlanRequest) GetReportUnmanagedNamespaces() bool {
 		return x.ReportUnmanagedNamespaces
 	}
 	return false
+}
+
+func (x *PlanRequest) GetNarrowToShards() []string {
+	if x != nil {
+		return x.NarrowToShards
+	}
+	return nil
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses
@@ -7109,7 +7122,7 @@ const file_tern_proto_rawDesc = "" +
 	"tableCount\x1aW\n" +
 	"\x0fNamespacesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xf7\x06\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xa1\a\n" +
 	"\vPlanRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12H\n" +
@@ -7133,7 +7146,8 @@ const file_tern_proto_rawDesc = "" +
 	"dropTables\x12+\n" +
 	"\x11ignore_namespaces\x18\x11 \x03(\tR\x10ignoreNamespaces\x12/\n" +
 	"\x13selected_namespaces\x18\x12 \x03(\tR\x12selectedNamespaces\x12>\n" +
-	"\x1breport_unmanaged_namespaces\x18\x13 \x01(\bR\x19reportUnmanagedNamespaces\x1aT\n" +
+	"\x1breport_unmanaged_namespaces\x18\x13 \x01(\bR\x19reportUnmanagedNamespaces\x12(\n" +
+	"\x10narrow_to_shards\x18\x14 \x03(\tR\x0enarrowToShards\x1aT\n" +
 	"\x10SchemaFilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.tern.v1.SchemaFilesR\x05value:\x028\x01B\x14\n" +

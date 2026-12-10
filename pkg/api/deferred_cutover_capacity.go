@@ -389,6 +389,9 @@ func (s *Service) DeferredCutoverCapacityRefusal(ctx context.Context, req ApplyR
 	if !applyOpts.DeferCutover {
 		return nil, nil
 	}
+	// The apply takes its shard narrowing from the plan, as createStoredApply
+	// does, so the check counts only the named shards' operations.
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	groups, err := s.preflightApplyOperationGroups(ctx, plan, req, applyOpts)
 	if err != nil {
 		if _, ok := errors.AsType[*applyStorageError](err); ok {

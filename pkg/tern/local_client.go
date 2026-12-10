@@ -1888,6 +1888,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 	if c.getEngine() == nil {
 		return nil, fmt.Errorf("no engine available for database type %q", c.config.Type)
 	}
+	if err := c.refuseUnsupportedShardNarrowing(req); err != nil {
+		return nil, err
+	}
 
 	// Convert schema files from proto to engine type.
 	schemaFiles, err := c.normalizeSchemaFiles(protoToSchemaFiles(req.SchemaFiles))
@@ -1968,6 +1971,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		}, nil
 	}
 
+	if err := c.refuseShardNarrowingOutsideChanges(req, allShardPlans); err != nil {
+		return nil, err
+	}
 	plan := &storage.Plan{
 		PlanIdentifier: result.PlanID,
 		Database:       c.config.Database,
@@ -1982,7 +1988,11 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		Namespaces:     namespaces,
 		Shards:         allShardPlans,
 		HeadSHA:        req.HeadSha,
-		CreatedAt:      time.Now(),
+		// Recorded on the row the data plane stores, so a control plane that
+		// finds this row under the plan's identifier reads the same narrowing
+		// it asked for.
+		NarrowedToShards: storage.NormalizeShardNarrowing(req.GetNarrowToShards()),
+		CreatedAt:        time.Now(),
 	}
 	plan.RecordIgnoreTables(req.GetIgnoreTables())
 	plan.RecordDropTables(req.GetDropTables())
@@ -2018,6 +2028,67 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 		AppliesShardSubsets:      engine.AppliesShardSubsets(c.getEngine()),
 	}, nil
+}
+
+// refuseDispatchOutsideShardNarrowing refuses a dispatch of a plan narrowed
+// to some shards unless it runs one of those shards. A whole-target dispatch
+// would run every shard, a namespace finalizer is held back until every shard
+// has the change, and any other shard is one the narrowing leaves for later.
+func refuseDispatchOutsideShardNarrowing(plan *storage.Plan, scope dispatchScope) error {
+	narrowed := plan.NarrowedToShards
+	if len(narrowed) == 0 {
+		return nil
+	}
+	switch {
+	case scope.finalizer:
+		return fmt.Errorf("plan %s is narrowed to shards %s, so its namespace finalizer waits until every shard has the change; refusing the finalizer dispatch", plan.PlanIdentifier, strings.Join(narrowed, ", "))
+	case scope.shard == "":
+		return fmt.Errorf("plan %s is narrowed to shards %s, so it runs one shard at a time; refusing a dispatch that would run the whole target", plan.PlanIdentifier, strings.Join(narrowed, ", "))
+	case !slices.Contains(narrowed, scope.shard):
+		return fmt.Errorf("plan %s is narrowed to shards %s, not shard %s; refusing to run a shard the plan leaves for later", plan.PlanIdentifier, strings.Join(narrowed, ", "), scope.shard)
+	}
+	return nil
+}
+
+// refuseShardNarrowingOutsideChanges refuses, before the plan row is stored,
+// a narrowing that names a shard the plan does not change or every shard it
+// does. The control plane holds the plan to the same rule, but a data plane
+// sharing its storage would already have stored the row by then.
+func (c *LocalClient) refuseShardNarrowingOutsideChanges(req *ternv1.PlanRequest, shards []storage.ShardPlan) error {
+	narrowing := storage.NormalizeShardNarrowing(req.GetNarrowToShards())
+	if len(narrowing) == 0 {
+		return nil
+	}
+	unchanged, namesEvery := storage.ShardsOutsideChanges(shards, narrowing)
+	var cause error
+	switch {
+	case len(unchanged) > 0:
+		cause = fmt.Errorf("this plan does not change shards %s; name only shards the plan changes", strings.Join(unchanged, ", "))
+	case namesEvery:
+		cause = fmt.Errorf("this plan changes only shards %s, so narrowing it to them leaves no shard for later; plan it without naming shards", strings.Join(narrowing, ", "))
+	default:
+		return nil
+	}
+	c.logger.Warn("plan refused: its shard narrowing falls outside the shards it changes; no plan row is stored",
+		"database", c.config.Database, "database_type", c.config.Type, "environment", req.GetEnvironment(),
+		"repository", req.GetRepository(), "pull_request", req.GetPullRequest(),
+		"narrow_to_shards", narrowing, "unchanged_shards", unchanged, "error", cause)
+	return &engine.PlanRefusedError{Err: cause}
+}
+
+// refuseUnsupportedShardNarrowing refuses a plan narrowed to some of its
+// shards when this data plane's engine cannot apply a plan that way. The
+// control plane checks the engine's answer on the response as well, since a
+// data plane that predates the narrowing plans every shard without refusing.
+func (c *LocalClient) refuseUnsupportedShardNarrowing(req *ternv1.PlanRequest) error {
+	shards := req.GetNarrowToShards()
+	if len(shards) == 0 || engine.AppliesShardSubsets(c.getEngine()) {
+		return nil
+	}
+	c.logger.Warn("plan refused: it is narrowed to some shards, and this engine applies a plan to every shard it changes together",
+		"database", c.config.Database, "database_type", c.config.Type, "environment", req.GetEnvironment(),
+		"repository", req.GetRepository(), "pull_request", req.GetPullRequest(), "narrow_to_shards", shards)
+	return &engine.PlanRefusedError{Err: fmt.Errorf("the %s engine cannot apply a schema change to shards %s before the rest of the shards", c.config.Type, strings.Join(shards, ", "))}
 }
 
 // ResolveNamespaces reports the schema each requested namespace addresses on
@@ -3975,6 +4046,7 @@ func (c *LocalClient) attachDispatchOperation(ctx context.Context, req *ternv1.A
 	applyOpts.Target = plan.Target
 	applyOpts.DirectExecution = DirectExecutionPolicyFromProto(req.GetDirectExecution())
 	applyOpts.OperationKeysLeadWithTarget = scope.memberTarget != ""
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	if err := rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, applyOpts); err != nil {
 		return &ternv1.ApplyResponse{
 			Accepted:     false,
@@ -4350,6 +4422,9 @@ func (c *LocalClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ter
 	// orders-001's deployment-scoped finalizer even before a sibling target
 	// attaches, and every later attach is held to the same key shape.
 	applyOpts.OperationKeysLeadWithTarget = scope.memberTarget != ""
+	// The apply records the plan's shard narrowing, so its success is never
+	// read as every shard having the change.
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	if err := rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, applyOpts); err != nil {
 		return &ternv1.ApplyResponse{
 			Accepted:     false,
