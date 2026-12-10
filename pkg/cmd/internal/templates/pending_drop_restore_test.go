@@ -30,7 +30,8 @@ func TestWritePendingDropRestoreOneTarget(t *testing.T) {
 
 // On a database with several targets, a rename that failed after the checks
 // leaves that target holding its copy. The operator sees which targets still
-// hold one and why, and that the same command restores the rest.
+// hold one and why, that the same command restores the rest, and that the
+// copies already restored need their schema file back.
 func TestWritePendingDropRestoreNamesTheTargetsLeft(t *testing.T) {
 	out := captureStdout(t, func() {
 		WritePendingDropRestore(&apitypes.PendingDropRestoreResponse{
@@ -45,7 +46,8 @@ func TestWritePendingDropRestoreNamesTheTargetsLeft(t *testing.T) {
 	assert.Equal(t, "Restored app.users on 2 of 3 targets.\n"+
 		"Not restored:\n"+
 		"  dataplane/app-shard-017   the target could not be reached\n"+
-		"Run the same command again to restore the rest.\n", out)
+		"Run the same command again to restore the rest.\n"+
+		"Now restore users.sql in the schema repository. Without it, the next plan drops the table again.\n", out)
 }
 
 // Targets whose copy the cleaner already dropped are named, so the operator

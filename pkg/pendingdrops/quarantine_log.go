@@ -214,6 +214,21 @@ func identifyUnidentifiedRecords(ctx context.Context, db *sql.DB, logger *slog.L
 			Database, LogTable, dropID, name); err != nil {
 			return fmt.Errorf("give the %s.%s record of %s a drop identifier: %w", Database, LogTable, name, err)
 		}
+		// A writer that lost the race to another left that writer's ID, so
+		// the log names the stored ID, which is the one operators restore by.
+		var stored sql.NullString
+		if err := db.QueryRowContext(ctx,
+			"SELECT "+dropIdentifierColumn+" FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?", name).Scan(&stored); err != nil {
+			return fmt.Errorf("read back the drop identifier of the %s.%s record of %s: %w", Database, LogTable, name, err)
+		}
+		if !stored.Valid || stored.String == "" {
+			return fmt.Errorf("the %s.%s record of %s has no drop identifier after one was given", Database, LogTable, name)
+		}
+		if stored.String != dropID {
+			logger.Info("pending drops: another writer gave a quarantine log record written before drop identifiers its own first",
+				"quarantine_log", Database+"."+LogTable, "quarantine_table", name, "drop_id", stored.String)
+			continue
+		}
 		logger.Info("pending drops: gave a quarantine log record written before drop identifiers its own",
 			"quarantine_log", Database+"."+LogTable, "quarantine_table", name, "drop_id", dropID)
 	}
