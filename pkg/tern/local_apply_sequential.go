@@ -272,7 +272,7 @@ func (c *LocalClient) checkTaskReady(ctx context.Context, logger *slog.Logger, t
 // drive paths already set TargetShards via taskTargetShards; this is the
 // single-task path's equivalent. The identity-bound drive logger rides along
 // so engine lines for this task inherit the apply's triage identity.
-func sequentialEngineApplyRequest(applyIdentifier string, task *storage.Task, options map[string]string, creds *engine.Credentials, logger *slog.Logger) *engine.ApplyRequest {
+func sequentialEngineApplyRequest(applyIdentifier, originApplyIdentifier string, task *storage.Task, options map[string]string, creds *engine.Credentials, logger *slog.Logger) *engine.ApplyRequest {
 	change := engine.SchemaChange{
 		Namespace:    task.Namespace,
 		TableChanges: []engine.TableChange{{Table: task.TableName, DDL: task.DDL}},
@@ -281,13 +281,14 @@ func sequentialEngineApplyRequest(applyIdentifier string, task *storage.Task, op
 		change.Shard = engine.Shard{Name: task.Shard}
 	}
 	req := &engine.ApplyRequest{
-		ApplyIdentifier: applyIdentifier,
-		Database:        task.Database,
-		Changes:         []engine.SchemaChange{change},
-		Options:         options,
-		ResumeState:     sequentialDriveResumeState(task),
-		Credentials:     creds,
-		Logger:          logger,
+		ApplyIdentifier:       applyIdentifier,
+		OriginApplyIdentifier: originApplyIdentifier,
+		Database:              task.Database,
+		Changes:               []engine.SchemaChange{change},
+		Options:               options,
+		ResumeState:           sequentialDriveResumeState(task),
+		Credentials:           creds,
+		Logger:                logger,
 	}
 	if task.Shard != "" {
 		req.TargetShards = []string{task.Shard}
@@ -670,7 +671,7 @@ func (c *LocalClient) runEngineTaskAttempt(ctx context.Context, apply *storage.A
 	// Sequential mode: one DDL per engine call. The task identifier is used as the
 	// engine resume key (ResumeState.MigrationContext) so each table's schema
 	// change is tracked independently.
-	request := sequentialEngineApplyRequest(apply.ApplyIdentifier, task, options, taskCreds, logger)
+	request := sequentialEngineApplyRequest(apply.ApplyIdentifier, apply.GetOptions().OriginApplyIdentifier, task, options, taskCreds, logger)
 	metadata, err := c.taskChangeMetadata(ctx, apply, task, plan, planMetadata)
 	if err != nil {
 		logger.Error("task failed to read the engine metadata its plan stored",
@@ -1398,7 +1399,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 					c.logger.Warn("engine reports no active schema change for an in-flight task and target verification failed; the drive re-verifies at the next poll",
 						append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "engine_state", result.State, "consecutive_errors", consecutiveErrors, "next_poll_in", nextPollWait, "error", settleErr)...)
 					if consecutiveErrors >= maxConsecutiveProgressPollErrors {
-						return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskRetryable(ctx, task, fmt.Sprintf("engine reports no active schema change for an in-flight task and the target could not be verified; %d consecutive errors across progress polls and target verification; see server logs", consecutiveErrors)))
+						return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskRetryable(ctx, task, fmt.Sprintf("engine reports no active schema change for an in-flight task and the target could not be verified after %d consecutive errors across progress polls and target verification. See server logs", consecutiveErrors)))
 					}
 					continue
 				}

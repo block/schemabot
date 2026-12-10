@@ -75,7 +75,7 @@ func TestPostCommandError_RendersTimestamp(t *testing.T) {
 // other error, so a dial failure or a storage error never reaches the pull
 // request with its addresses.
 func TestUserFacingError(t *testing.T) {
-	const retryLine = "SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause."
+	const retryLine = "SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause."
 	dialFailure := errors.New("dial tcp 10.1.2.3:3306: connect: connection refused")
 	drops, err := engine.NewDroppedTables([]string{"orders_archive"})
 	require.NoError(t, err)
@@ -141,7 +141,7 @@ func TestUserFacingError(t *testing.T) {
 		{
 			name: "invalid config shows no path from the pull request",
 			err:  fmt.Errorf("%w at %s", ghclient.ErrInvalidConfig, "services/orders/schemabot.yaml"),
-			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields; fix the file and push a commit.",
+			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields. Fix the file and push a commit.",
 		},
 		{
 			name: "multiple configs without candidates",
@@ -156,7 +156,7 @@ func TestUserFacingError(t *testing.T) {
 		{
 			name: "config discovery on a truncated tree",
 			err:  fmt.Errorf("discover schemabot configs in repo octocat/hello-world ref abc123: %w", ghclient.ErrConfigDiscoveryTruncated),
-			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask a SchemaBot operator to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
+			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask whoever runs SchemaBot to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
 		},
 		{
 			name: "a peer that cannot be read names the databases and the authored reason",
@@ -216,7 +216,7 @@ func TestPostPlanCommandErrorShowsTheFixedLineForAnUnwrittenError(t *testing.T) 
 	h.postPlanCommandError("octocat/hello-world", 1, 12345, "staging", "alice", "postgres", err)
 
 	body := requireComment(t, bodies, "plan failure comment")
-	assert.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	assert.Contains(t, body, "> SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "10.1.2.3")
 	assert.NotContains(t, body, "load schema files")
 }
@@ -236,7 +236,7 @@ func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
 		{
 			name: "pull request past GitHub's changed-file cap",
 			err:  ghclient.ErrPRFilesIncomplete,
-			want: "SchemaBot could not complete this command. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. Running the command again returns the same list. Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request.",
+			want: "SchemaBot could not complete this command. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. Running the command again returns the same list. Split this pull request so GitHub reports the full changed-file list. If it carries schema changes, move them into their own smaller pull request.",
 		},
 		{
 			name: "truncated listing of a discovered config's schema files",
@@ -246,12 +246,12 @@ func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
 		{
 			name: "config discovery on a truncated tree",
 			err:  ghclient.ErrConfigDiscoveryTruncated,
-			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask a SchemaBot operator to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
+			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask whoever runs SchemaBot to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
 		},
 		{
 			name: "schema directory past GitHub's directory listing cap",
 			err:  ghclient.ErrDirListingCapped,
-			want: "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. Keep `schemabot.yaml`, the `.sql` files, and their subdirectories there, move everything else out, then push a commit. If the schema files alone fill the listing, no commit can fix it; ask a SchemaBot operator.",
+			want: "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. Keep `schemabot.yaml`, the `.sql` files, and their subdirectories there, move everything else out, then push a commit. If the schema files alone fill the listing, no commit can fix it. Ask whoever runs SchemaBot.",
 		},
 		{
 			name: "no config",
@@ -261,7 +261,7 @@ func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
 		{
 			name: "invalid config",
 			err:  ghclient.ErrInvalidConfig,
-			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields; fix the file and push a commit.",
+			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields. Fix the file and push a commit.",
 		},
 		{
 			name: "multiple configs",
@@ -331,11 +331,11 @@ func TestUserFacingErrorHidesNamespaceResolutionCause(t *testing.T) {
 	})
 	t.Run("an engine that cannot resolve namespaces", func(t *testing.T) {
 		message := userFacingError(resolution(fmt.Errorf("resolve namespaces: %w", tern.ErrResolveNamespacesUnsupported)))
-		assert.Equal(t, "SchemaBot could not check which schemas `shop` shares with other databases on target `shop-001` of deployment `east`, because that deployment's data plane cannot resolve namespaces for this database's engine. Running the command again will not help; the SchemaBot server logs have the cause.", message)
+		assert.Equal(t, "SchemaBot could not check which schemas `shop` shares with other databases on target `shop-001` of deployment `east`, because that deployment's data plane cannot resolve namespaces for this database's engine. Running the command again will not help. The SchemaBot server logs have the cause.", message)
 	})
 	t.Run("any other failure", func(t *testing.T) {
 		message := userFacingError(resolution(errors.New("dial tcp db-internal.example:3306: connection refused")))
-		assert.Equal(t, "SchemaBot could not check which schemas `shop` shares with other databases on target `shop-001` of deployment `east`, so the command was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause.", message)
+		assert.Equal(t, "SchemaBot could not check which schemas `shop` shares with other databases on target `shop-001` of deployment `east`, so the command was refused. Run the command again. If it fails again, the SchemaBot server logs have the cause.", message)
 		assert.NotContains(t, message, "db-internal")
 	})
 }

@@ -11,6 +11,7 @@ docs/check-runs.md
 docs/configuration.md
 docs/design/grpc-control-edge-cases.md
 docs/design/partitioned-parent-index-flow.md
+docs/design/pending-drops.md
 docs/design/target-credential-self-heal.md
 docs/direct-execution.md
 docs/engines.md
