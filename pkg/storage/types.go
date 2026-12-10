@@ -2902,6 +2902,32 @@ func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error
 	return supersedesControlCommand(commandID, recorded), nil
 }
 
+// CommandRecordOutcome is what ControlRequestStore.RecordCommandOnObserved did
+// with the command it was asked to record.
+type CommandRecordOutcome string
+
+const (
+	// CommandRecorded means the command is now the one the request carries.
+	CommandRecorded CommandRecordOutcome = "recorded"
+	// CommandKept means the request keeps the command it already carries,
+	// because the given command is the same, an earlier one from the same
+	// origin, one with no order against it, or none at all.
+	CommandKept CommandRecordOutcome = "kept"
+	// CommandRevisionMoved means the request was re-armed after the caller read
+	// it. It is a later request and is left as it is.
+	CommandRevisionMoved CommandRecordOutcome = "revision_moved"
+	// CommandRequestMissing means the apply has no request for the operation.
+	CommandRequestMissing CommandRecordOutcome = "request_missing"
+)
+
+// CommandRecord is the answer of ControlRequestStore.RecordCommandOnObserved.
+// Request is the request as it stands after the call, in whatever status it
+// has reached, and is nil when Outcome is CommandRequestMissing.
+type CommandRecord struct {
+	Outcome CommandRecordOutcome
+	Request *ApplyControlRequest
+}
+
 // supersedesControlCommand reports whether the recorded command was issued
 // after commandID by the same origin. Ids that do not both parse as
 // NewControlCommandID ids, or come from different origins, have no order.
@@ -3603,8 +3629,8 @@ type ApplyComment struct {
 // PlanComment tracks a plan comment posted on a PR so a newer plan comment for
 // the same database can retire it on GitHub. Rows are written only when a
 // comment is actually posted — a plan whose comment was suppressed leaves no
-// row. Retirement takes one of two forms: a comment whose head an apply owns
-// is minimized (collapsed in the PR timeline but still expandable as the
+// row. Retirement takes one of two forms: a comment an apply acted on is
+// minimized (collapsed in the PR timeline but still expandable as the
 // record of what was planned for that apply), while a comment no apply ever
 // acted on is deleted from the timeline entirely. The row itself is never
 // deleted, so the identifiers of a deleted comment remain available for
@@ -3669,7 +3695,9 @@ type PlanComment struct {
 	// fully visible on the PR.
 	DeletedAt *time.Time
 
-	// CreatedAt is when the comment was posted.
+	// CreatedAt is when the comment's row was recorded, just after GitHub
+	// published the comment, so the comment can have been on the PR a little
+	// earlier.
 	CreatedAt time.Time
 
 	// UpdatedAt is when this record last changed.

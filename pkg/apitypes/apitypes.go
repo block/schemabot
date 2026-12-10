@@ -116,7 +116,7 @@ const (
 	ErrCodeLockInUse               = "lock_in_use"               // Lock release pinned to a lock row refused: an apply that can still change records that row as its lock; lock_holder names it
 	ErrCodeLockReplaced            = "lock_replaced"             // Lock release pinned to a lock row refused: a different lock now holds the database; nothing was released
 	ErrCodeRateLimited             = "rate_limited"              // Caller or target exceeded its request budget; retry after the advertised delay
-	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change; retry with allow_unsafe=true to consent to it
+	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change. Retry with allow_unsafe=true to consent to it
 	ErrCodePlanBlocked             = "plan_blocked"              // Plan carries a change the engine refuses; no retry or option can apply it
 	ErrCodeSchemaRefused           = "schema_refused"            // Plan refused for the declared schema as written; follow the remedy the error names, then plan again, since an immediate retry gets the same answer
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
@@ -316,7 +316,7 @@ const (
 	// once: a refused operator has not made the requests being counted, and a
 	// message blaming "this caller" would send them looking for a fault in
 	// their own tooling instead of at the server's auth configuration.
-	PullRateLimitSharedReason = "too many pull requests; this server does not authenticate callers, so every client shares one request budget"
+	PullRateLimitSharedReason = "too many pull requests. This server does not authenticate callers, so every client shares one request budget"
 )
 
 // The reasons a check inspection is refused for exceeding its request budget,
@@ -324,7 +324,7 @@ const (
 // per-caller one on a server that does not authenticate callers.
 const (
 	ChecksInspectRateLimitCallerReason = "too many check inspections from this caller"
-	ChecksInspectRateLimitSharedReason = "too many check inspections; this server does not authenticate callers, so every client shares one request budget"
+	ChecksInspectRateLimitSharedReason = "too many check inspections. This server does not authenticate callers, so every client shares one request budget"
 )
 
 // NewRateLimitedResponse builds the body of a 429 refusal from the budget that
@@ -338,7 +338,7 @@ const (
 func NewRateLimitedResponse(reason string, retryAfter time.Duration) ErrorResponse {
 	seconds := max(int(math.Ceil(retryAfter.Seconds())), 1)
 	return ErrorResponse{
-		Error:             fmt.Sprintf("%s; retry in %ds", reason, seconds),
+		Error:             fmt.Sprintf("%s. Retry in %ds", reason, seconds),
 		ErrorCode:         ErrCodeRateLimited,
 		RetryAfterSeconds: seconds,
 	}
@@ -1360,6 +1360,12 @@ type PlanMemberGroupResponse struct {
 	Primary bool                    `json:"primary,omitempty"`
 	Changes []*SchemaChangeResponse `json:"changes"`
 	Shards  []*ShardPlanResponse    `json:"shards,omitempty"`
+	// MemberNamespaces names, parallel to Members, the schema each member
+	// holds the database under, set when the members run the same DDL under
+	// schemas that are not all the same. Changes and Shards then name the
+	// first member's schema, so a reader names each member's own instead of
+	// that one.
+	MemberNamespaces []string `json:"member_namespaces,omitempty"`
 }
 
 // PlanMemberAttentionResponse is a rollout member an apply cannot run on as

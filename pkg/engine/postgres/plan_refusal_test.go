@@ -154,7 +154,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, fmt.Errorf(`plan PostgreSQL table "invoices": %w`, privilege))
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, privilege)
-		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs; run `GRANT USAGE ON SCHEMA \"billing\" TO \"sb_planner\"`, then plan again", authoredRefusal(t, err))
+		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs. Run `GRANT USAGE ON SCHEMA \"billing\" TO \"sb_planner\"`, then plan again", authoredRefusal(t, err))
 	})
 
 	t.Run("a hint follows the grant", func(t *testing.T) {
@@ -166,7 +166,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 		}
 		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, privilege)
 		assert.True(t, engine.IsPlanRefused(err))
-		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs; run `GRANT USAGE ON SCHEMA \"billing\" TO \"sb_planner\"`, then plan again; the schema's owner can grant it", authoredRefusal(t, err))
+		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs. Run `GRANT USAGE ON SCHEMA \"billing\" TO \"sb_planner\"`, then plan again. The schema's owner can grant it", authoredRefusal(t, err))
 	})
 
 	t.Run("a privilege only the server checked", func(t *testing.T) {
@@ -212,7 +212,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 			Grant: fmt.Sprintf(`GRANT USAGE ON SCHEMA "%s" TO "sb_planner"`, schemaName),
 		}
 		rendered := presentation.InlineError(authoredRefusal(t, plannerRefusal(schemaName, filename, "table \"t\"", privilege)))
-		assert.Contains(t, rendered, "run `"+privilege.Grant+"`", "the remedy leads, so the clamp cannot cut the GRANT")
+		assert.Contains(t, rendered, "Run `"+privilege.Grant+"`", "the remedy leads, so the clamp cannot cut the GRANT")
 	})
 
 	t.Run("another server error is not a refusal", func(t *testing.T) {
@@ -306,7 +306,7 @@ func TestPlannerRefusalNamesAMissingSchema(t *testing.T) {
 	require.True(t, engine.IsPlanRefused(err))
 	refused := &engine.PlanRefusedError{}
 	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, []engine.PlanProblem{{File: "app/ch1.sql", Message: `the schema "app" that would hold table "ch1" does not exist on the target; create the schema first.`}}, refused.Problems)
+	assert.Equal(t, []engine.PlanProblem{{File: "app/ch1.sql", Message: `the schema "app" that would hold table "ch1" does not exist on the target. Create the schema first`}}, refused.Problems)
 	assert.ErrorIs(t, err, preflight.ErrSchemaNotFound)
 }
 
@@ -317,5 +317,5 @@ func TestPlannerRefusalNamesAMissingSchemaOfAnEnumType(t *testing.T) {
 	err := plannerRefusal("app", "status.sql", `enum type "status"`, cause)
 	refused := &engine.PlanRefusedError{}
 	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, []engine.PlanProblem{{File: "app/status.sql", Message: `the schema "app" that would hold enum type "status" does not exist on the target; create the schema first.`}}, refused.Problems)
+	assert.Equal(t, []engine.PlanProblem{{File: "app/status.sql", Message: `the schema "app" that would hold enum type "status" does not exist on the target. Create the schema first`}}, refused.Problems)
 }
