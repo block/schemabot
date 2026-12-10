@@ -3082,6 +3082,8 @@ func (s *Service) createStoredApply(
 	// This is the last point a caller can be refused with a 4xx: the store
 	// either commits the apply or rolls back and stores nothing. Past it the
 	// apply exists, and handleApply's callers treat a 4xx as proof it does not.
+	// This plane admits the apply, so it tracks the tables the apply drops.
+	apply.RecordsPendingDrops = true
 	storedApplyID, err := s.storage.Applies().CreateWithGroupedOperations(ctx, apply, groups)
 	if err != nil {
 		if isRecordedLockGone(err) {

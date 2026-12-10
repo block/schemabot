@@ -1557,6 +1557,17 @@ lock or under another holder's. *Enforced:* `refuseNamedLockNotHeld` in `createS
 `pkg/storage/internal/sqlstore/applies.go`, which lock the recorded row inside the transaction that
 inserts the apply.
 
+### OW-12: A pending drop has one plane and one driver
+
+A table an apply drops is recorded as a pending drop only by the plane that admits the apply, in
+the transaction that creates it, so the drop and the apply exist together or not at all and a
+plane that runs a dispatched operation never holds a copy of the record. A driver changes a pending
+drop's copies only while it holds the drop's lease, proven under the drop's row lock, and a driver
+whose lease another has taken changes nothing. *Enforced:* `createStoredApply`
+(`pkg/api/plan_handlers.go`), which alone sets `RecordsPendingDrops`; `insertPendingDrops` in
+`CreateWithGroupedOperations` (`pkg/storage/internal/sqlstore/applies.go`); and `ClaimNext` and
+`underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
+
 ## Control operations (CO)
 
 Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
