@@ -1250,6 +1250,18 @@ type PlanStore interface {
 	// still leaves a record that it may have posted.
 	MarkPosting(ctx context.Context, planIdentifiers []string) error
 
+	// MarkPostingUnlessNewerPosting is MarkPosting for the comment of plan,
+	// refused when a primary plan of plan's repository, pull request,
+	// database, database type and environment stored after it (a higher ID)
+	// has begun posting its own comment. Such a comment shows a newer plan, so
+	// plan's comment posting after it would retire it and leave an obsolete
+	// plan as the PR's answer. The check and the stamp are one operation: a
+	// newer plan that begins posting while this runs is either seen, or held
+	// off until the stamp commits. It returns the identifier of the newer plan
+	// that refused the claim, and stamps nothing then; an empty identifier
+	// means the plans were stamped.
+	MarkPostingUnlessNewerPosting(ctx context.Context, planIdentifiers []string, plan *Plan) (newerPlanIdentifier string, err error)
+
 	// ClearPosting removes PostingAt from those of the plans not yet shown,
 	// after the comment rendering them failed to post.
 	ClearPosting(ctx context.Context, planIdentifiers []string) error

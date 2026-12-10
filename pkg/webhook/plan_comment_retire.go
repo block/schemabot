@@ -35,9 +35,11 @@ type planCommentSlot struct {
 	PlanIDs []string
 	// UnlessNewerPlanThan, when set, is the stored plan the comment renders,
 	// and the comment posts only while no plan of the same database and
-	// environment stored after it has begun posting its own comment. A plan
-	// that a newer one made obsolete then never posts last and retires the
-	// newer comment (see newerPlanBeganPosting).
+	// environment stored after it has begun posting its own comment. The
+	// check is the same storage operation that records the comment as about
+	// to post (see publishPlans), so a plan that a newer one made obsolete
+	// never posts last and retires the newer comment, and a comment whose
+	// claim cannot be made does not post.
 	UnlessNewerPlanThan *storage.Plan
 }
 
@@ -111,10 +113,6 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 		h.postComment(repo, pr, installationID, body)
 		return
 	}
-	if slot.UnlessNewerPlanThan != nil && h.newerPlanBeganPosting(ctx, slot.UnlessNewerPlanThan) {
-		return
-	}
-
 	verifyMS := time.Since(verifyStart).Milliseconds()
 
 	var nodeID string
@@ -122,7 +120,7 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 	var fitMS, createMS int64
 	var postAttempted bool
 	publishStart := time.Now()
-	commentID, err := h.publishPlans(ctx, slot.PlanIDs, func() (int64, error) {
+	commentID, err := h.publishPlans(ctx, slot.PlanIDs, slot.UnlessNewerPlanThan, func() (int64, error) {
 		postAttempted = true
 		fitStart := time.Now()
 		fitted := h.renderPRComment(repo, pr, slot.soleEnvironment(), body)
@@ -134,6 +132,9 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 		return id, postErr
 	}, "repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType, "head_sha", slot.HeadSHA)
 	publishMS := time.Since(publishStart).Milliseconds()
+	if errors.Is(err, errNewerPlanPosting) {
+		return
+	}
 	if err != nil {
 		attrs := []any{"repo", repo, "pr", pr, "installation_id", installationID,
 			"rendered_bytes", len(body), "post_attempted", postAttempted, "verify_ms", verifyMS}
@@ -841,6 +842,11 @@ func planCommentSupersedes(posted, prior *storage.PlanComment) bool {
 // post already logged why.
 var errCommentNotPosted = errors.New("comment not posted")
 
+// errNewerPlanPosting reports a comment that was not posted because a plan
+// stored after the one it renders has begun posting its own comment; the claim
+// already logged which.
+var errNewerPlanPosting = errors.New("a newer plan has begun posting its comment")
+
 // publishPlans posts a comment rendering the plans and records the
 // publication, so an automatic apply of the same head later compares its plan
 // with the one the PR shows last. It stamps posting_at before the post, so a
@@ -849,14 +855,34 @@ var errCommentNotPosted = errors.New("comment not posted")
 // older plan. If posting_at cannot be recorded, the comment is not posted.
 // After the post it stamps shown_at; when the post fails it clears posting_at.
 // post returns the posted comment's ID.
-func (h *Handler) publishPlans(ctx context.Context, planIDs []string, post func() (int64, error), attrs ...any) (int64, error) {
+//
+// A comment that renders unlessNewerThan, the stored plan it is about, records
+// posting_at only while no primary plan of the same PR, database and
+// environment stored after that plan has begun posting, in one storage
+// operation so a newer plan that begins posting meanwhile is not missed. When
+// one has, nothing is recorded or posted and errNewerPlanPosting is returned,
+// since the comment would retire the newer plan's comment and leave an
+// obsolete plan as the PR's answer.
+func (h *Handler) publishPlans(ctx context.Context, planIDs []string, unlessNewerThan *storage.Plan, post func() (int64, error), attrs ...any) (int64, error) {
 	ids := slices.DeleteFunc(slices.Clone(planIDs), func(id string) bool { return id == "" })
 	if len(ids) == 0 {
 		h.logger.Debug("comment renders no stored plan to record as shown", attrs...)
 		return post()
 	}
 	plans := h.service.Storage().Plans()
-	if err := plans.MarkPosting(ctx, ids); err != nil {
+	var err error
+	if unlessNewerThan != nil {
+		var newerPlanID string
+		newerPlanID, err = plans.MarkPostingUnlessNewerPosting(ctx, ids, unlessNewerThan)
+		if err == nil && newerPlanID != "" {
+			h.logger.Info("not posting the plan comment: a plan of the environment stored after it has begun posting its own comment, which shows the newer plan",
+				append(attrs, "plan_id", unlessNewerThan.PlanIdentifier, "environment", unlessNewerThan.Environment, "newer_plan_id", newerPlanID)...)
+			return 0, errNewerPlanPosting
+		}
+	} else {
+		err = plans.MarkPosting(ctx, ids)
+	}
+	if err != nil {
 		h.logger.Error("comment not posted: could not record that it is about to show these plans, and an automatic apply of this head compares against the plans the PR is recorded showing",
 			append(attrs, "plan_ids", ids, "error", err)...)
 		return 0, fmt.Errorf("record plans %v as posting: %w", ids, err)

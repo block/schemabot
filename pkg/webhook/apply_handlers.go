@@ -828,7 +828,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	var autoComment *autoApplyComment
 	shownAttrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planResp.PlanID}
 	if runsMemberWork {
-		commentID, postErr := h.publishPlans(ctx, []string{planResp.PlanID}, func() (int64, error) {
+		commentID, postErr := h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
 			return h.postCommentReportingID(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		}, shownAttrs...)
 		if postErr != nil {
@@ -839,7 +839,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			return true, fmt.Errorf("apply command disclosure of the other targets' plans %s#%d: %w", repo, pr, postErr)
 		}
 		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
-	} else if commentID, postErr := h.publishPlans(ctx, []string{planResp.PlanID}, func() (int64, error) {
+	} else if commentID, postErr := h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
 		if id := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); id != 0 {
 			return id, nil
 		}
@@ -899,7 +899,7 @@ func (h *Handler) postPendingConfirmation(
 	ctx context.Context, repo string, pr int, installationID int64,
 	database, dbType, environment, planID, body, reason string,
 ) error {
-	if _, err := h.publishPlans(ctx, []string{planID}, func() (int64, error) {
+	if _, err := h.publishPlans(ctx, []string{planID}, nil, func() (int64, error) {
 		return h.postCommentReportingID(repo, pr, installationID, body)
 	}, "repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "reason", reason); err != nil {
 		h.logger.Error("failed to post the comment the pending confirmation is confirmed against, so the confirmation was released rather than left recording consent for a disclosure that was never shown",

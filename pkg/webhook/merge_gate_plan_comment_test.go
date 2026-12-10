@@ -86,6 +86,36 @@ type replanComparisonPlans struct {
 	listErr              error
 	getReturnsNoPlan     bool
 	memberListingsServed []string
+
+	// What publishPlans records: the identifiers of each unconditional record
+	// of posting, each conditional claim and the plan it was made for, each
+	// shown record, and each cleared record. A claim returns newerPosting, the
+	// plan that refuses it, or claimErr.
+	marked, claimed, shown, cleared [][]string
+	claimedFor                      *storage.Plan
+	newerPosting                    string
+	claimErr                        error
+}
+
+func (s *replanComparisonPlans) MarkPosting(_ context.Context, ids []string) error {
+	s.marked = append(s.marked, ids)
+	return nil
+}
+
+func (s *replanComparisonPlans) MarkPostingUnlessNewerPosting(_ context.Context, ids []string, plan *storage.Plan) (string, error) {
+	s.claimed = append(s.claimed, ids)
+	s.claimedFor = plan
+	return s.newerPosting, s.claimErr
+}
+
+func (s *replanComparisonPlans) MarkShown(_ context.Context, ids []string) error {
+	s.shown = append(s.shown, ids)
+	return nil
+}
+
+func (s *replanComparisonPlans) ClearPosting(_ context.Context, ids []string) error {
+	s.cleared = append(s.cleared, ids)
+	return nil
 }
 
 func (s *replanComparisonPlans) Get(_ context.Context, id string) (*storage.Plan, error) {
@@ -361,36 +391,60 @@ func TestReplanChangedShownPlan(t *testing.T) {
 	}
 }
 
-// A plan comment fenced by its stored plan posts only while no later-stored
-// primary plan of the same database and environment has begun posting. A
-// failed read posts, since an extra comment is the safe failure.
-func TestNewerPlanBeganPosting(t *testing.T) {
+// A plan comment fenced by its stored plan is recorded as posting by one
+// conditional claim, never by the unconditional record other comments use, and
+// posts only when the claim is made. A claim refused for a newer plan that
+// began posting, and one that failed, both leave the comment unposted, the
+// failure closed, and nothing recorded as shown or cleared.
+func TestPublishPlansClaimsAFencedCommentConditionally(t *testing.T) {
 	plan := replanTestPlan(30, "plan_replan", "DROP TABLE `legacy_sessions`")
-	newer := func(edit func(*storage.Plan)) *storage.Plan {
-		other := shownAt(replanTestPlan(40, "plan_newer"), 5)
-		other.ShownAt = nil
-		if edit != nil {
-			edit(other)
-		}
-		return other
-	}
 
-	h := replanComparisonHandler(&replanComparisonPlans{plans: []*storage.Plan{plan, newer(nil)}})
-	assert.True(t, h.newerPlanBeganPosting(t.Context(), plan), "a newer plan began posting")
-
-	for name, edit := range map[string]func(*storage.Plan){
-		"stored before the plan":       func(p *storage.Plan) { p.ID = 20 },
-		"not posting":                  func(p *storage.Plan) { p.PostingAt = nil },
-		"a rollout member's":           func(p *storage.Plan) { p.PrimaryPlanIdentifier = "plan_replan" },
-		"of another database":          func(p *storage.Plan) { p.Database = "payments" },
-		"of another database type":     func(p *storage.Plan) { p.DatabaseType = storage.DatabaseTypeVitess },
-		"of another environment":       func(p *storage.Plan) { p.Environment = "production" },
-		"the plan itself, still posts": func(p *storage.Plan) { p.ID = plan.ID },
+	for _, tc := range []struct {
+		name       string
+		fence      *storage.Plan
+		newer      string
+		claimErr   error
+		wantPosted bool
+		wantErr    error
+	}{
+		{name: "claimed", fence: plan, wantPosted: true},
+		{name: "a newer plan began posting", fence: plan, newer: "plan_newer", wantErr: errNewerPlanPosting},
+		{name: "the claim failed", fence: plan, claimErr: errors.New("storage unavailable")},
+		{name: "an unfenced comment records posting unconditionally", wantPosted: true},
 	} {
-		h := replanComparisonHandler(&replanComparisonPlans{plans: []*storage.Plan{plan, newer(edit)}})
-		assert.False(t, h.newerPlanBeganPosting(t.Context(), plan), name)
-	}
+		t.Run(tc.name, func(t *testing.T) {
+			plans := &replanComparisonPlans{newerPosting: tc.newer, claimErr: tc.claimErr}
+			h := replanComparisonHandler(plans)
+			var posted bool
+			_, err := h.publishPlans(t.Context(), []string{"plan_replan"}, tc.fence, func() (int64, error) {
+				posted = true
+				return 1, nil
+			})
 
-	failing := replanComparisonHandler(&replanComparisonPlans{byPRErr: errors.New("storage unavailable")})
-	assert.False(t, failing.newerPlanBeganPosting(t.Context(), plan), "a failed read posts the comment")
+			assert.Equal(t, tc.wantPosted, posted, "whether the comment posts")
+			switch {
+			case tc.wantErr != nil:
+				assert.ErrorIs(t, err, tc.wantErr)
+			case tc.claimErr != nil:
+				require.ErrorIs(t, err, tc.claimErr)
+				assert.NotErrorIs(t, err, errNewerPlanPosting, "a failed claim is an error, not a newer plan")
+			default:
+				require.NoError(t, err)
+			}
+			if tc.fence == nil {
+				assert.Equal(t, [][]string{{"plan_replan"}}, plans.marked, "an unfenced comment records posting unconditionally")
+				assert.Empty(t, plans.claimed)
+			} else {
+				assert.Empty(t, plans.marked, "a fenced comment is never recorded unconditionally")
+				assert.Equal(t, [][]string{{"plan_replan"}}, plans.claimed)
+				assert.Equal(t, "plan_replan", plans.claimedFor.PlanIdentifier, "the claim is made for the plan the comment renders")
+			}
+			if tc.wantPosted {
+				assert.Equal(t, [][]string{{"plan_replan"}}, plans.shown)
+			} else {
+				assert.Empty(t, plans.shown, "a comment that did not post is not recorded as shown")
+				assert.Empty(t, plans.cleared, "a comment that never claimed has no posting record to clear")
+			}
+		})
+	}
 }
