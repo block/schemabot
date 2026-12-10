@@ -290,7 +290,7 @@ func callPlanAPI(ctx context.Context, endpoint, database, dbType, environment, s
 		}
 		return nil, nil, fmt.Errorf("no .sql files found in %s", schemaRoot)
 	}
-	resp, err := postPlanRequestWithContext(ctx, endpoint, database, dbType, environment, schemaFiles, repo, pr, ignored, exclusions.Tables, exclusions.DropTables, groupedExecution, target, rendersRollout)
+	resp, err := postPlanRequestWithContext(ctx, endpoint, database, dbType, environment, schemaFiles, repo, pr, ignored, schema.ResolveIgnoreNamespaces(exclusions.Namespaces, environment), exclusions.Tables, exclusions.DropTables, groupedExecution, target, rendersRollout)
 	if err != nil {
 		return nil, ignored, err
 	}
@@ -301,16 +301,18 @@ func callPlanAPI(ctx context.Context, endpoint, database, dbType, environment, s
 // schema files. It does not say it renders the rollout, so the server refuses
 // it a rollout-wide plan of an environment with more than one member.
 func CallPlanAPIWithFiles(endpoint, database, dbType, environment string, schemaFiles map[string]*apitypes.SchemaFiles, repo string, pr int) (*apitypes.PlanResponse, error) {
-	return postPlanRequestWithContext(context.Background(), endpoint, database, dbType, environment, schemaFiles, repo, pr, nil, nil, nil, false, "", false)
+	return postPlanRequestWithContext(context.Background(), endpoint, database, dbType, environment, schemaFiles, repo, pr, nil, nil, nil, nil, false, "", false)
 }
 
 // postPlanRequestWithContext posts a plan request. ignoredNamespaces names the
 // namespaces removed from schemaFiles before the call — the server needs
 // them to refuse engine shapes that cannot honor the exclusion.
+// ignoreNamespaces is the config's resolved list, which also names an entry
+// whose directory is gone.
 // rendersRollout is the caller's own statement, never a default: a caller
 // that does not read the rollout block would present the primary's plan as
 // every member's.
-func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType, environment string, schemaFiles map[string]*apitypes.SchemaFiles, repo string, pr int, ignoredNamespaces, ignoreTables, dropTables []string, groupedExecution bool, target string, rendersRollout bool) (*apitypes.PlanResponse, error) {
+func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType, environment string, schemaFiles map[string]*apitypes.SchemaFiles, repo string, pr int, ignoredNamespaces, ignoreNamespaces, ignoreTables, dropTables []string, groupedExecution bool, target string, rendersRollout bool) (*apitypes.PlanResponse, error) {
 	req := apitypes.PlanRequest{
 		Database:          database,
 		Type:              dbType,
@@ -318,6 +320,7 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 		SchemaFiles:       schemaFiles,
 		Repository:        repo,
 		IgnoredNamespaces: ignoredNamespaces,
+		IgnoreNamespaces:  ignoreNamespaces,
 		IgnoreTables:      ignoreTables,
 		DropTables:        dropTables,
 		GroupedExecution:  groupedExecution,
@@ -890,6 +893,13 @@ func AcquireLock(endpoint, database, dbType, owner, repo string, pr int) (*LockI
 		return nil, false, ErrLockHeld
 	}
 
+	// A server error does not say whether the lock was taken before it failed,
+	// so it is reported like an answer the client could not read. A refusal
+	// means nothing was taken.
+	if resp.StatusCode >= http.StatusInternalServerError {
+		failure := &ServerFailureError{Method: http.MethodPost, Path: "/api/locks/acquire", Err: parseAPIError(resp, respBody)}
+		return nil, false, fmt.Errorf("acquire lock failed: %w", failure)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("acquire lock failed: %s", FormatAPIError(resp.StatusCode, respBody))
 	}

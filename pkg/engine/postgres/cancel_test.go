@@ -254,7 +254,7 @@ func TestCancelIsRefusedOverAFailedChange(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.True(t, engine.IsSettledOutcome(err), "a failed change is a settled outcome: %v", err)
-	assert.Contains(t, err.Error(), "failed before the cancel took effect")
+	assert.Contains(t, err.Error(), "had already failed")
 }
 
 // A cancel that arrives after the drive published answers from that result
@@ -823,7 +823,7 @@ func TestCancelDeclinesARunningStatementForThatStepOnly(t *testing.T) {
 			_, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
 			require.Error(t, err)
 			assert.True(t, engine.DeclinesRunningStepOnly(err))
-			assert.Equal(t, "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own", err.Error())
+			assert.Equal(t, "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own", err.Error())
 			assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a declined cancel leaves the step running")
 		})
 	}
@@ -847,11 +847,11 @@ func TestPublishCancelDeclineMatchesTheCancelDecision(t *testing.T) {
 		{name: "index build", build: true},
 		{name: "single-transaction step waiting for its lock", single: true, waiting: true},
 		{name: "running statement", single: true,
-			want: "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"},
+			want: "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"},
 		{name: "running constraint validation", bound: 24 * time.Hour,
-			want: "A running constraint validation cannot be cancelled: it ends on its own within 1d, and leaves the constraint NOT VALID if the scan does not finish"},
+			want: "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint NOT VALID if the scan runs out of time"},
 		{name: "multi-transaction step waiting for its lock", waiting: true,
-			want: "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"},
+			want: "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

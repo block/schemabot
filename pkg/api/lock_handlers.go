@@ -365,7 +365,7 @@ func (s *Service) handleLockRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, storage.ErrLockNotOwned) {
 		metrics.RecordLockOperation(ctx, "release", req.Database, "not_owned")
-		s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeLockNotOwned, "lock is not owned by you")
+		s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeLockNotOwned, lockNotOwnedMessage)
 		return
 	}
 	if err != nil {
@@ -378,6 +378,10 @@ func (s *Service) handleLockRelease(w http.ResponseWriter, r *http.Request) {
 
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "released"})
 }
+
+// lockNotOwnedMessage is the answer to a release by someone who does not own
+// the lock.
+const lockNotOwnedMessage = "lock is not owned by you"
 
 // forceReleaseLockRow force releases the lock row req.ID names, whoever owns
 // it, and only while that row still holds the lock. The caller was shown that
@@ -392,7 +396,7 @@ func (s *Service) forceReleaseLockRow(w http.ResponseWriter, r *http.Request, re
 		s.logger.Warn("force lock release pinned to a lock row refused: a different lock is held; the lock held now stays held",
 			append(logAttrs, "held_lock_id", replaced.HeldLockID, "held_owner", replaced.HeldOwner)...)
 		s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockReplaced,
-			fmt.Sprintf("lock on database %q is no longer the lock this release named: lock %d holds it now, not lock %d; nothing was released, so look at the lock held now before releasing it",
+			fmt.Sprintf("lock on database %q is no longer the lock this release named, because lock %d holds it now, not lock %d. Nothing was released, so look at the lock held now before releasing it",
 				req.Database, replaced.HeldLockID, replaced.LockID))
 		return
 	}
@@ -483,7 +487,7 @@ func (s *Service) releaseScopedLock(w http.ResponseWriter, r *http.Request, req 
 		metrics.RecordLockOperation(ctx, "release", req.Database, "not_owned")
 		s.logger.Warn("scoped lock release refused: the lock is held under another owner",
 			append(logAttrs, "requested_owner", req.Owner)...)
-		s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeLockNotOwned, "lock is not owned by you")
+		s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeLockNotOwned, lockNotOwnedMessage)
 		return
 	}
 
@@ -522,7 +526,7 @@ func (s *Service) releaseScopedLock(w http.ResponseWriter, r *http.Request, req 
 	if errors.Is(err, storage.ErrLockNotOwned) {
 		metrics.RecordLockOperation(ctx, "release", req.Database, "not_owned")
 		s.logger.Warn("scoped lock release refused: the checked lock row is held under another owner", logAttrs...)
-		s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeLockNotOwned, "lock is not owned by you")
+		s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeLockNotOwned, lockNotOwnedMessage)
 		return
 	}
 	if err != nil {
@@ -572,7 +576,7 @@ func (s *Service) releaseLockRowIfUnused(w http.ResponseWriter, r *http.Request,
 	if errors.Is(err, storage.ErrLockNotOwned) {
 		metrics.RecordLockOperation(ctx, "release", req.Database, "not_owned")
 		s.logger.Warn("lock release pinned to a lock row refused: the row is held under another owner; the lock stays held", logAttrs...)
-		s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeLockNotOwned, "lock is not owned by you")
+		s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeLockNotOwned, lockNotOwnedMessage)
 		return
 	}
 	if err != nil {
@@ -598,14 +602,14 @@ func (s *Service) writeLockInUse(w http.ResponseWriter, r *http.Request, req Loc
 		s.logger.Warn("lock release pinned to a lock row kept the lock: an apply records the row as its lock, and storage did not name it",
 			append(logAttrs, "error", err)...)
 		s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockInUse,
-			fmt.Sprintf("lock on database %q was kept: an apply that can still change runs under it; nothing was released", req.Database))
+			fmt.Sprintf("lock on database %q was kept because an apply that can still change runs under it, so nothing was released", req.Database))
 		return
 	}
 	apply := inUse.Apply
 	s.logger.Info("lock release pinned to a lock row kept the lock: an apply that can still change records the row as its lock",
 		append(apply.LogAttrs(), "owner", req.Owner, "lock_id", *req.ID)...)
 	s.writeJSON(w, http.StatusConflict, apitypes.ErrorResponse{
-		Error: fmt.Sprintf("lock on database %q was kept: apply %s (%s) runs under it; nothing was released",
+		Error: fmt.Sprintf("lock on database %q was kept because apply %s (%s) runs under it, so nothing was released",
 			req.Database, apply.ApplyIdentifier, apply.State),
 		ErrorCode:  apitypes.ErrCodeLockInUse,
 		LockHolder: &apitypes.LockHolder{ApplyID: apply.ApplyIdentifier, State: apply.State, Environment: apply.Environment},
@@ -629,7 +633,7 @@ func (s *Service) writeLockReplaced(w http.ResponseWriter, r *http.Request, req 
 	s.logger.Warn("lock release pinned to a lock row refused: the lock is no longer the one it named; the lock held now stays held",
 		append(logAttrs, "reason", reason)...)
 	s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockReplaced,
-		fmt.Sprintf("lock on database %q is no longer the lock this release named: %s; nothing was released", req.Database, reason))
+		fmt.Sprintf("lock on database %q is no longer the lock this release named because %s, so nothing was released", req.Database, reason))
 }
 
 // scopedLockRefusal reports why a scoped operator holding callerGroups (their

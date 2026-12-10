@@ -344,7 +344,7 @@ func (m WatchModel) retryingLine() string {
 	if m.consecutiveErrors > 0 || m.followFailed {
 		return ""
 	}
-	reason := presentation.RetryReason(m.applyError, tableNames(m.tables), retryingTables(m.tables))
+	reason := presentation.RetryReason(m.applyError, tableNames(m.engine, m.tables), retryingTables(m.tables))
 	if reason == "" {
 		return ""
 	}
@@ -352,11 +352,12 @@ func (m WatchModel) retryingLine() string {
 	return warn.Render(m.wrapToWindow("Retrying: " + reason))
 }
 
-// tableNames lists the tables' names.
-func tableNames(tables []templates.TableProgress) []string {
-	names := make([]string, len(tables))
-	for i, table := range tables {
-		names[i] = table.TableName
+// tableNames lists the names a failure reason can call the tables.
+func tableNames(engine string, tables []templates.TableProgress) []string {
+	var names []string
+	postgres := presentation.IsPostgresEngine(engine)
+	for _, table := range tables {
+		names = append(names, presentation.TableReasonNames(postgres, table.Namespace, table.TableName)...)
 	}
 	return names
 }
@@ -551,10 +552,9 @@ func (m WatchModel) detachedView() string {
 	return b.String()
 }
 
-// writeLeftConstraints writes each constraint a cancelled schema change
-// added and could not remove, wrapped to the window. A failed apply can leave
-// one too, when a halt cancels a sibling's schema change on the same target. nameDeployment names
-// each constraint's deployment, for an apply that ran on more than one.
+// writeLeftConstraints writes each constraint a cancelled or failed schema
+// change added and could not remove, wrapped to the window. nameDeployment
+// names each constraint's deployment, for an apply that ran on more than one.
 func (m WatchModel) writeLeftConstraints(b *strings.Builder, nameDeployment bool) {
 	for _, notice := range templates.LeftConstraintsText(m.leftConstraints, nameDeployment) {
 		b.WriteString("\n")

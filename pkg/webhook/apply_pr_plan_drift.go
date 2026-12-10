@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -27,20 +28,103 @@ import (
 // the last one somebody did. It returns nil when the PR showed no such plan,
 // which leaves the apply's own comment as the first disclosure. The plan it
 // returns can lack ShownAt (see publicationUnrecorded).
+//
+// A push that changes no schema input keeps the visible plan comment of an
+// earlier head rather than posting a new one, so the PR can show no plan of
+// the current head at all. The plan behind the newest visible comment that
+// covers the apply's environment is then what the operator saw, and it is the
+// one compared. When the PR showed a plan of the change at an earlier head but
+// no tracked comment accounts for it, as when a comment posted and recording
+// it failed, which plan the PR shows is unknown, and it returns
+// errShownPlanCommentUntracked.
 func (h *Handler) planThisPRShowedBefore(ctx context.Context, current *storage.Plan) (*storage.Plan, error) {
 	plans, err := h.service.Storage().Plans().GetByPR(ctx, current.Repository, current.PullRequest)
 	if err != nil {
 		return nil, fmt.Errorf("list plans of %s#%d: %w", current.Repository, current.PullRequest, err)
 	}
-	return lastPostedPlanOfChange(plans, current), nil
+	if shown := lastPostedPlanOfChange(plans, current); shown != nil {
+		return shown, nil
+	}
+	visible, err := h.visiblePlanCommentCovering(ctx, current)
+	if err != nil {
+		return nil, err
+	}
+	if visible != nil && visible.HeadSHA != "" && visible.HeadSHA != current.HeadSHA {
+		if shown := lastPostedPlanOfChangeAtHead(plans, current, visible.HeadSHA); shown != nil {
+			h.logger.Info("comparing the apply's plan with the plan behind the visible comment of an earlier head",
+				"repo", current.Repository, "pr", current.PullRequest, "database", current.Database,
+				"database_type", current.DatabaseType, "environment", current.Environment,
+				"head_sha", current.HeadSHA, "shown_head_sha", visible.HeadSHA, "shown_plan_id", shown.PlanIdentifier)
+			return shown, nil
+		}
+	}
+	if earlier := lastPostedPlanOfChangeAtEarlierHead(plans, current); earlier != nil {
+		return nil, fmt.Errorf("plan %s of %s#%d for database %s environment %s posted at head %s, but no tracked plan comment covers it: %w",
+			earlier.PlanIdentifier, current.Repository, current.PullRequest, current.Database, current.Environment, earlier.HeadSHA, errShownPlanCommentUntracked)
+	}
+	h.logger.Debug("the PR showed no plan of this change at any head; the apply's own comment discloses its plan",
+		"repo", current.Repository, "pr", current.PullRequest, "database", current.Database,
+		"database_type", current.DatabaseType, "environment", current.Environment, "head_sha", current.HeadSHA)
+	return nil, nil
+}
+
+// errShownPlanCommentUntracked is planThisPRShowedBefore finding a plan the PR
+// showed at an earlier head with no tracked plan comment to say whether it is
+// still the one the PR shows.
+var errShownPlanCommentUntracked = errors.New("a plan this PR showed has no tracked plan comment")
+
+// visiblePlanCommentCovering returns the newest unretired plan comment of
+// current's database whose environments include current's environment, or
+// nil. Unlike visiblePlanComment, which the auto-plan uses to decide whether
+// its own full-scope comment still answers, it also counts a comment scoped to
+// fewer environments, such as one a plan of a single environment posted.
+func (h *Handler) visiblePlanCommentCovering(ctx context.Context, current *storage.Plan) (*storage.PlanComment, error) {
+	comments, err := h.service.Storage().PlanComments().ListUnretiredForSlot(ctx, current.Repository, current.PullRequest, current.Database, string(current.DatabaseType))
+	if err != nil {
+		return nil, fmt.Errorf("read the plan comments %s#%d shows for database %s: %w", current.Repository, current.PullRequest, current.Database, err)
+	}
+	for _, comment := range slices.Backward(comments) {
+		if planCommentScopeCovers(comment.EnvironmentScope, current.Environment) {
+			return comment, nil
+		}
+	}
+	return nil, nil
 }
 
 // lastPostedPlanOfChange returns, of the plans, the one whose comment began
 // posting last among those showing the same change as current, or nil.
 func lastPostedPlanOfChange(plans []*storage.Plan, current *storage.Plan) *storage.Plan {
+	return lastPostedPlanOfChangeAtHead(plans, current, current.HeadSHA)
+}
+
+// planCommentScopeCovers reports whether a plan comment's environment scope,
+// the sorted comma-joined environments it covers, includes environment.
+func planCommentScopeCovers(scope, environment string) bool {
+	return slices.Contains(strings.Split(scope, ","), environment)
+}
+
+// lastPostedPlanOfChangeAtEarlierHead returns, of the plans made for heads
+// other than current's, the one whose comment began posting last among those
+// showing the same change as current at their own head, or nil.
+func lastPostedPlanOfChangeAtEarlierHead(plans []*storage.Plan, current *storage.Plan) *storage.Plan {
 	var shown *storage.Plan
 	for _, plan := range plans {
-		if !showsTheSameChangeAs(plan, current) {
+		if plan.HeadSHA == current.HeadSHA || !showsTheSameChangeAtHead(plan, current, plan.HeadSHA) {
+			continue
+		}
+		if shown == nil || postedAfter(plan, shown) {
+			shown = plan
+		}
+	}
+	return shown
+}
+
+// lastPostedPlanOfChangeAtHead is lastPostedPlanOfChange for plans made for
+// headSHA, which may be an earlier head of the PR than current's.
+func lastPostedPlanOfChangeAtHead(plans []*storage.Plan, current *storage.Plan, headSHA string) *storage.Plan {
+	var shown *storage.Plan
+	for _, plan := range plans {
+		if !showsTheSameChangeAtHead(plan, current, headSHA) {
 			continue
 		}
 		if shown == nil || postedAfter(plan, shown) {
@@ -71,10 +155,16 @@ func publicationUnrecorded(plan *storage.Plan) bool {
 // same PR, against the same database, environment and rollout member, and
 // narrowed the same way.
 func showsTheSameChangeAs(plan, current *storage.Plan) bool {
+	return showsTheSameChangeAtHead(plan, current, current.HeadSHA)
+}
+
+// showsTheSameChangeAtHead is showsTheSameChangeAs for a plan made for
+// headSHA rather than current's own head.
+func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
 		plan.PostingAt != nil &&
 		plan.ID < current.ID &&
-		plan.HeadSHA != "" && plan.HeadSHA == current.HeadSHA &&
+		plan.HeadSHA != "" && plan.HeadSHA == headSHA &&
 		plan.PrimaryPlanIdentifier == "" &&
 		plan.Database == current.Database &&
 		plan.DatabaseType == current.DatabaseType &&
@@ -105,8 +195,15 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 	if len(entries) == 0 {
 		entries = targetPlanDriftEntries(shown, current, "")
 	}
+	// A plan of an earlier head can differ because the push changed the
+	// schema files as well as because the database changed, so its heading
+	// names neither.
+	heading := fmt.Sprintf("The database changed since this PR's plan at %s, so the apply plans different changes", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"))
+	if shown.HeadSHA != current.HeadSHA {
+		heading = fmt.Sprintf("This apply plans different changes from the PR's plan at %s, made for an earlier commit", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"))
+	}
 	return &templates.PausedApplyCauseData{
-		Heading: fmt.Sprintf("The database changed since this PR's plan at %s, so the apply plans different changes", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC")),
+		Heading: heading,
 		Entries: capPlanDriftEntries(entries),
 	}
 }

@@ -157,7 +157,7 @@ func (s *Service) handlePlanGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if plan == nil {
-		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, "plan not found: "+planIdentifier)
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, storedPlanNotFoundMessage(planIdentifier))
 		return
 	}
 	s.writeJSON(w, http.StatusOK, storedPlanResponseFromStorage(plan))
