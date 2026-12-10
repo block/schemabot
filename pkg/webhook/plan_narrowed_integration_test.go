@@ -53,6 +53,6 @@ func TestE2ENarrowedPlanOnSharedStorageIsHeldToItsMember(t *testing.T) {
 	var mismatch *api.PlanMemberMismatchError
 	require.ErrorAs(t, err, &mismatch)
 	assert.True(t, mismatch.PlanNarrowed)
-	assert.Contains(t, err.Error(), "apply it with target "+member)
+	assert.Contains(t, err.Error(), "Apply it with target "+member)
 	requireNoApplies(t, svc, dbName)
 }

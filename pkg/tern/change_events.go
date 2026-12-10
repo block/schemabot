@@ -24,6 +24,11 @@ func (c *LocalClient) observeOperationDispatch(ctx context.Context) {
 
 const changeEventAppOption = "change_event_app"
 
+// originApplyIdentifierOption carries the control plane's apply identifier to
+// the data plane that drives it, which stores it on its own apply
+// (storage.ApplyOptions.OriginApplyIdentifier).
+const originApplyIdentifierOption = "origin_apply_identifier"
+
 func (c *GRPCClient) setChangeEventApp(options map[string]string, database string) {
 	if c.changeEventApp == nil {
 		return

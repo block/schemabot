@@ -237,39 +237,130 @@ func (s *controlRequestStore) recordJoiningCommand(ctx context.Context, tx *rebi
 			"pending_for_operations", pendingFor, "requested_for_operations", requestedFor)
 		return pending, nil
 	}
-	record, err := pending.JoinedByControlCommand(commandID)
+	// The row is locked and was read in this transaction, so its revision is
+	// the one observed and recording cannot find it moved.
+	outcome, err := recordCommandOnRequest(ctx, tx, pending, pending.Revision, commandID)
 	if err != nil {
-		return nil, fmt.Errorf("read the command of pending control request for apply %d operation %s: %w", pending.ApplyID, pending.Operation, err)
+		return nil, err
 	}
-	if !record {
+	switch outcome {
+	case storage.CommandRecorded:
+		slog.DebugContext(ctx, "recorded the latest command to join a pending control request",
+			"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID)
+		return s.getByIDForUpdate(ctx, tx, pending.ID)
+	case storage.CommandKept:
 		recorded, err := pending.ControlCommandID()
 		if err != nil {
 			return nil, fmt.Errorf("read the command of pending control request for apply %d operation %s: %w", pending.ApplyID, pending.Operation, err)
 		}
 		// The recorded command is this one, a later one from the same
-		// origin, or one with no order against it (JoinedByControlCommand).
+		// origin, or one with no order against it (TakesControlCommand).
 		// Only the first two answer this command once the request settles.
 		slog.DebugContext(ctx, "pending control request keeps its recorded command; the joining command is the same, earlier, or has no order against it",
 			"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID, "recorded_command_id", recorded)
 		return pending, nil
+	default:
+		return nil, fmt.Errorf("record command %s on pending control request for apply %d operation %s: unexpected outcome %q under the row lock", commandID, pending.ApplyID, pending.Operation, outcome)
 	}
-	metadata, err := storage.WithControlCommandID(pending.Metadata, commandID)
+}
+
+// RecordCommandOnObserved records a command on the request the caller observed
+// at a revision. See storage.ControlRequestStore.
+func (s *controlRequestStore) RecordCommandOnObserved(ctx context.Context, applyID int64, operation storage.ControlOperation, observed int64, commandID string) (storage.CommandRecord, error) {
+	var record storage.CommandRecord
+	err := withLockRetry(ctx, s.classifier, fmt.Sprintf("record command %s on %s control request for apply %d", commandID, operation, applyID), func() error {
+		var attemptErr error
+		record, attemptErr = s.recordCommandOnObserved(ctx, applyID, operation, observed, commandID)
+		return attemptErr
+	})
 	if err != nil {
-		return nil, fmt.Errorf("record command %s on pending control request for apply %d operation %s: %w", commandID, pending.ApplyID, pending.Operation, err)
+		return storage.CommandRecord{}, err
 	}
-	// The request keeps its revision: the driver that settles it settles the
-	// same request, which now answers one more command. updated_at = updated_at
-	// keeps the column's ON UPDATE default from stamping this as a new request.
-	if _, err := tx.ExecContext(ctx, `
+	return record, nil
+}
+
+func (s *controlRequestStore) recordCommandOnObserved(ctx context.Context, applyID int64, operation storage.ControlOperation, observed int64, commandID string) (storage.CommandRecord, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return storage.CommandRecord{}, fmt.Errorf("begin record of command %s on %s control request for apply %d: %w", commandID, operation, applyID, err)
+	}
+	defer rollbackTx(ctx, tx, "record command on observed control request")
+
+	req, err := s.getByApplyOperationForUpdate(ctx, tx, applyID, operation)
+	if err != nil {
+		return storage.CommandRecord{}, err
+	}
+	if req == nil {
+		return storage.CommandRecord{Outcome: storage.CommandRequestMissing}, nil
+	}
+	outcome, err := recordCommandOnRequest(ctx, tx, req, observed, commandID)
+	if err != nil {
+		return storage.CommandRecord{}, err
+	}
+	if outcome == storage.CommandRecorded {
+		req, err = s.getByIDForUpdate(ctx, tx, req.ID)
+		if err != nil {
+			return storage.CommandRecord{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return storage.CommandRecord{}, fmt.Errorf("commit record of command %s on %s control request for apply %d: %w", commandID, operation, applyID, err)
+	}
+	return storage.CommandRecord{Outcome: outcome, Request: req}, nil
+}
+
+// recordCommandOnRequest is the one write that records commandID on the control
+// request req, which the caller holds under its row lock after observing it at
+// revision observed. A request at another revision was re-armed by a later
+// command and is left as it is. Otherwise the command is recorded when it is
+// the latest to reach the request (ApplyControlRequest.TakesControlCommand),
+// whatever the request's status, so a command that reaches a request that
+// settled since it was read still finds it settled on a re-send.
+//
+// The request keeps its status and revision: the driver that settles it settles
+// the same request, which now answers one more command. updated_at = updated_at
+// keeps the column's ON UPDATE default from stamping this as a new request. The
+// write repeats the revision condition, so a row that moved despite the lock
+// is reported as an error and never overwritten.
+func recordCommandOnRequest(ctx context.Context, tx *rebindTx, req *storage.ApplyControlRequest, observed int64, commandID string) (storage.CommandRecordOutcome, error) {
+	if req.Revision != observed {
+		slog.DebugContext(ctx, "control request was re-armed since the command read it; not recording the command on it",
+			"apply_id", req.ApplyID, "operation", req.Operation, "command_id", commandID,
+			"observed_revision", observed, "revision", req.Revision)
+		return storage.CommandRevisionMoved, nil
+	}
+	take, err := req.TakesControlCommand(commandID)
+	if err != nil {
+		return "", fmt.Errorf("read the command of %s control request for apply %d: %w", req.Operation, req.ApplyID, err)
+	}
+	if !take {
+		return storage.CommandKept, nil
+	}
+	metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
+	if err != nil {
+		return "", fmt.Errorf("record command %s on %s control request for apply %d: %w", commandID, req.Operation, req.ApplyID, err)
+	}
+	result, err := tx.ExecContext(ctx, `
 		UPDATE apply_control_requests
 		SET metadata = ?, updated_at = updated_at
-		WHERE id = ?
-	`, nullJSON(metadata), pending.ID); err != nil {
-		return nil, fmt.Errorf("record command %s on pending control request for apply %d operation %s: %w", commandID, pending.ApplyID, pending.Operation, err)
+		WHERE id = ? AND revision = ?
+	`, nullJSON(metadata), req.ID, observed)
+	if err != nil {
+		return "", fmt.Errorf("record command %s on %s control request for apply %d: %w", commandID, req.Operation, req.ApplyID, err)
 	}
-	slog.DebugContext(ctx, "recorded the latest command to join a pending control request",
-		"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID)
-	return s.getByIDForUpdate(ctx, tx, pending.ID)
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return "", fmt.Errorf("read rows recording command %s on %s control request for apply %d: %w", commandID, req.Operation, req.ApplyID, err)
+	}
+	// MySQL counts changed rows, not matched ones, unless the connection sets
+	// clientFoundRows, so a write that leaves the row as it was reports 0.
+	// That never happens here: TakesControlCommand is true only for a command
+	// other than the one recorded, so the metadata always changes, and 0 means
+	// the row moved.
+	if rows != 1 {
+		return "", fmt.Errorf("record command %s on %s control request for apply %d: the request changed under its row lock", commandID, req.Operation, req.ApplyID)
+	}
+	return storage.CommandRecorded, nil
 }
 
 // rearmMetadata is the metadata a settled request is re-armed with. A re-arm

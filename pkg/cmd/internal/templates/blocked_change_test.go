@@ -13,7 +13,7 @@ import (
 // own steps under its own line.
 func TestBlockedChangeLinesNumberTheSteps(t *testing.T) {
 	reason := engine.JoinBlockedCauses([]string{
-		engine.BlockedCauseWithSteps(`statement for table "orders" is refused: a view reads the column; outside SchemaBot, in one transaction:`, []string{
+		engine.BlockedCauseWithSteps(`statement for table "orders" is refused: a view reads the column. Outside SchemaBot, in one transaction:`, []string{
 			"Drop the view.", "Change the column.", "Recreate the view.", "Commit, then plan again.",
 		}),
 		engine.BlockedCauseWithSteps("a trigger reads the column; outside SchemaBot:", []string{"Change the trigger."}),
@@ -23,7 +23,7 @@ func TestBlockedChangeLinesNumberTheSteps(t *testing.T) {
 	}}}}
 
 	assert.Equal(t, []string{
-		`- orders: the statement is refused: a view reads the column; outside SchemaBot, in one transaction:`,
+		`- orders: the statement is refused: a view reads the column. Outside SchemaBot, in one transaction:`,
 		"    1. Drop the view.",
 		"    2. Change the column.",
 		"    3. Recreate the view.",
