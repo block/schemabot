@@ -123,6 +123,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		previewPullRateLimitedResponseOutput()
 	case PreviewRateLimitAll:
 		previewRateLimitAllOutput()
+	case PreviewPendingDropsAll:
+		previewPendingDropsAllOutput()
 	case PreviewLintViolations:
 		previewLintViolationsOutput()
 	case PreviewUnsafeBlocked:
