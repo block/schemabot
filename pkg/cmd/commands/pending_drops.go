@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -23,7 +24,7 @@ type PendingDropsListCmd struct {
 }
 
 // Run executes the pending-drops list command.
-func (cmd *PendingDropsListCmd) Run(g *Globals) error {
+func (cmd *PendingDropsListCmd) Run(ctx context.Context, g *Globals) error {
 	ep, err := resolveEndpoint(g.Endpoint, g.Profile)
 	if err != nil {
 		return err
@@ -31,7 +32,7 @@ func (cmd *PendingDropsListCmd) Run(g *Globals) error {
 	var resp *apitypes.PendingDropsResponse
 	err = withLoading("Loading pending drops...", !cmd.JSON, func() error {
 		var loadErr error
-		resp, loadErr = client.ListPendingDrops(ep, cmd.Database, cmd.Environment)
+		resp, loadErr = client.ListPendingDrops(ctx, ep, cmd.Database, cmd.Environment)
 		return loadErr
 	})
 	if err != nil {

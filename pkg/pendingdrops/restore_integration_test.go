@@ -64,7 +64,7 @@ func createRestoreSchema(t *testing.T, db *sql.DB, schema string) {
 		return
 	}
 	t.Cleanup(func() {
-		_, err := db.ExecContext(t.Context(), fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", schema))
+		_, err := db.ExecContext(context.WithoutCancel(t.Context()), fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", schema))
 		assert.NoError(t, err)
 	})
 }
