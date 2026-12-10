@@ -1032,3 +1032,31 @@ func TestPlanResponse_KeepNarrowedShards(t *testing.T) {
 	assert.Len(t, whole.Shards, 2)
 	assert.Len(t, whole.Changes[0].TableChanges, 2)
 }
+
+// A narrowed plan keeps every statement a named shard runs on one table, in
+// the shard's order, and drops the finalizer and VSchema work its apply holds
+// back for the apply that finishes every shard.
+func TestPlanResponse_KeepNarrowedShardsKeepsEveryStatementOfATable(t *testing.T) {
+	index := &TableChangeResponse{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)", ChangeType: "alter"}
+	column := &TableChangeResponse{TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `note` text", ChangeType: "alter"}
+	plan := &PlanResponse{
+		NarrowedToShards: []string{"-80"},
+		Changes: []*SchemaChangeResponse{{
+			Namespace:    "shop",
+			TableChanges: []*TableChangeResponse{index, column},
+			Metadata:     map[string]string{NeedsFinalizerMetadataKey: "true", VSchemaChangedMetadataKey: "true"},
+		}},
+		Shards: []*ShardPlanResponse{
+			{Namespace: "shop", Shard: "-80", Changes: []*TableChangeResponse{index, column}},
+			{Namespace: "shop", Shard: "80-", Changes: []*TableChangeResponse{index, column}},
+		},
+	}
+
+	plan.KeepNarrowedShards()
+
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 2)
+	assert.Equal(t, index.DDL, plan.Changes[0].TableChanges[0].DDL)
+	assert.Equal(t, column.DDL, plan.Changes[0].TableChanges[1].DDL)
+	assert.Empty(t, plan.Changes[0].Metadata)
+}

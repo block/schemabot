@@ -1586,15 +1586,16 @@ type ExistingCopyResponse struct {
 	Running bool `json:"running,omitempty"`
 }
 
-// ShardPlanResponse is one changing shard's plan: the keyspace it belongs to and
-// the table changes that shard needs.
 // KeepNarrowedShards holds a plan narrowed to some of its shards to the work
 // its apply runs, so every surface that renders or gates on the plan sees only
 // that work: Shards keeps the named shards alone, and a sharded namespace's
-// Changes keep only the tables a named shard changes, each carrying that
-// shard's statement. A plan of every shard is left as it is. The stored plan
-// keeps every shard, so the checks that judge a narrowing still see the shards
-// it leaves for later.
+// Changes keep only the tables a named shard changes, each carrying every
+// statement that shard runs on it. A narrowed apply holds back each
+// namespace's finalizer, its VSchema change included, for the apply that
+// finishes every shard, so the narrowed plan carries no finalizer or VSchema
+// work either. A plan of every shard is left as it is. The stored plan keeps
+// every shard, so the checks that judge a narrowing still see the shards it
+// leaves for later.
 func (r *PlanResponse) KeepNarrowedShards() {
 	if r == nil || len(r.NarrowedToShards) == 0 {
 		return
@@ -1604,7 +1605,7 @@ func (r *PlanResponse) KeepNarrowedShards() {
 		named[shard] = true
 	}
 	sharded := make(map[string]bool)
-	runs := make(map[string]map[string]*TableChangeResponse)
+	runs := make(map[string]map[string][]*TableChangeResponse)
 	var kept []*ShardPlanResponse
 	for _, sp := range r.Shards {
 		if sp == nil {
@@ -1615,54 +1616,100 @@ func (r *PlanResponse) KeepNarrowedShards() {
 			continue
 		}
 		kept = append(kept, sp)
-		for _, tc := range sp.Changes {
-			if tc == nil {
-				continue
-			}
-			if runs[sp.Namespace] == nil {
-				runs[sp.Namespace] = make(map[string]*TableChangeResponse)
-			}
-			if _, seen := runs[sp.Namespace][tc.TableName]; !seen {
-				runs[sp.Namespace][tc.TableName] = tc
+		if runs[sp.Namespace] == nil {
+			runs[sp.Namespace] = make(map[string][]*TableChangeResponse)
+		}
+		for table, statements := range tableStatements(sp.Changes) {
+			if _, seen := runs[sp.Namespace][table]; !seen {
+				runs[sp.Namespace][table] = statements
 			}
 		}
 	}
 	r.Shards = kept
+	changes := r.Changes[:0]
 	for _, sc := range r.Changes {
-		if sc == nil || !sharded[sc.Namespace] {
+		if sc == nil {
 			continue
 		}
-		var tables []*TableChangeResponse
-		for _, tc := range sc.TableChanges {
-			if tc == nil {
-				continue
-			}
-			run, ok := runs[sc.Namespace][tc.TableName]
-			if !ok {
-				continue
-			}
-			tables = append(tables, narrowedTableChange(tc, run))
+		dropHeldBackNamespaceWork(sc)
+		if sharded[sc.Namespace] {
+			sc.TableChanges = narrowedTableChanges(sc.TableChanges, runs[sc.Namespace])
 		}
-		sc.TableChanges = tables
+		if len(sc.TableChanges) == 0 && len(sc.Metadata) == 0 && len(sc.RollbackBlockers) == 0 {
+			continue
+		}
+		changes = append(changes, sc)
+	}
+	r.Changes = changes
+}
+
+// tableStatements groups a shard's changes by table, each table's statements
+// in the order the shard runs them.
+func tableStatements(changes []*TableChangeResponse) map[string][]*TableChangeResponse {
+	byTable := make(map[string][]*TableChangeResponse)
+	for _, tc := range changes {
+		if tc == nil {
+			continue
+		}
+		byTable[tc.TableName] = append(byTable[tc.TableName], tc)
+	}
+	return byTable
+}
+
+// dropHeldBackNamespaceWork removes the finalizer and VSchema work from a
+// namespace of a narrowed plan, since its apply holds that work back.
+func dropHeldBackNamespaceWork(sc *SchemaChangeResponse) {
+	for _, key := range []string{NeedsFinalizerMetadataKey, VSchemaChangedMetadataKey, VSchemaDiffMetadataKey, VSchemaGeneratedOnlyMetadataKey} {
+		delete(sc.Metadata, key)
+	}
+	if len(sc.Metadata) == 0 {
+		sc.Metadata = nil
 	}
 }
 
-// narrowedTableChange is a namespace's entry for a table as a narrowed plan
-// shows it: the entry itself when a named shard runs its statement, and
-// otherwise the named shard's own change, keeping the entry's table sizes.
-func narrowedTableChange(entry, run *TableChangeResponse) *TableChangeResponse {
-	if entry.DDL == run.DDL {
-		return entry
+// narrowedTableChanges is a sharded namespace's table list as a narrowed plan
+// shows it: each table a named shard changes, in the namespace's order, with
+// every statement that shard runs on it.
+func narrowedTableChanges(entries []*TableChangeResponse, runs map[string][]*TableChangeResponse) []*TableChangeResponse {
+	var tables []*TableChangeResponse
+	listed := make(map[string]bool)
+	for _, tc := range entries {
+		if tc == nil || listed[tc.TableName] {
+			continue
+		}
+		statements, ok := runs[tc.TableName]
+		if !ok {
+			continue
+		}
+		listed[tc.TableName] = true
+		for _, run := range statements {
+			tables = append(tables, narrowedTableChange(entries, tc, run))
+		}
+	}
+	return tables
+}
+
+// narrowedTableChange is a namespace's entry for one statement a named shard
+// runs: the namespace's own entry for that statement when it has one, and
+// otherwise the shard's change, carrying the table's sizes from first, the
+// namespace's first entry for the table.
+func narrowedTableChange(entries []*TableChangeResponse, first, run *TableChangeResponse) *TableChangeResponse {
+	for _, entry := range entries {
+		if entry != nil && entry.TableName == run.TableName && entry.DDL == run.DDL {
+			return entry
+		}
 	}
 	change := *run
-	change.Namespace = entry.Namespace
-	change.EstimatedRows = entry.EstimatedRows
-	change.ShardCount = entry.ShardCount
-	change.LargestShardRows = entry.LargestShardRows
-	change.EstimatedBytes = entry.EstimatedBytes
+	change.Namespace = first.Namespace
+	change.EstimatedRows = first.EstimatedRows
+	change.ShardCount = first.ShardCount
+	change.LargestShardRows = first.LargestShardRows
+	change.EstimatedBytes = first.EstimatedBytes
 	return &change
 }
 
+// ShardPlanResponse is one changing shard's plan: the keyspace it belongs to and
+// the table changes that shard needs.
 type ShardPlanResponse struct {
 	Namespace string                 `json:"namespace,omitempty"`
 	Shard     string                 `json:"shard"`
