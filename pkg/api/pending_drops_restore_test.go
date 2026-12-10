@@ -70,6 +70,9 @@ func (s *restoreOperationStore) ApplyIdentifierForRemoteApply(_ context.Context,
 // restoreTarget is one target's quarantine as the fake data plane serves it.
 type restoreTarget struct {
 	copies []*ternv1.PendingDropCopy
+	// landed are the copies a rename took back, which the target reports as
+	// already restored once it holds no other copy of the drop.
+	landed []*ternv1.PendingDropCopy
 	// server is the identity of the server the target reaches.
 	server string
 	// checkRefusal and renameRefusal refuse the check or the rename.
@@ -85,7 +88,7 @@ type restoreTarget struct {
 
 // restoreTernClient is a data plane holding one quarantine per target. It
 // answers checks with the target's copies and renames by taking the copies
-// out, recording every restore request.
+// out into the target's landed copies, recording every restore request.
 type restoreTernClient struct {
 	mockTernClient
 	mu       sync.Mutex
@@ -126,6 +129,9 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 		}
 	}
 	if len(copies) == 0 {
+		if len(target.landed) > 0 {
+			return &ternv1.RestorePendingDropResponse{AlreadyRestored: target.landed, ServerIdentity: target.server}, nil
+		}
 		return &ternv1.RestorePendingDropResponse{Refusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND}, nil
 	}
 	if req.GetCheckOnly() {
@@ -140,9 +146,11 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 	if target.incomplete {
 		last := copies[len(copies)-1]
 		target.copies = []*ternv1.PendingDropCopy{last}
+		target.landed = append(target.landed, copies[:len(copies)-1]...)
 		return &ternv1.RestorePendingDropResponse{Copies: copies[:len(copies)-1], Incomplete: true, FailedTable: last.GetTable(), ServerIdentity: target.server}, nil
 	}
 	target.copies = nil
+	target.landed = append(target.landed, copies...)
 	return &ternv1.RestorePendingDropResponse{Copies: copies, ServerIdentity: target.server}, nil
 }
 
@@ -301,6 +309,34 @@ func TestRestorePendingDropReportsATargetLeftHoldingItsCopy(t *testing.T) {
 	assert.Equal(t, "20261208143022123_refunds", resp.Targets[0].NotRestored)
 	assert.Equal(t, "a rename failed; see the server logs", resp.Targets[0].Reason)
 	assert.Equal(t, apitypes.PendingDropRestoreRestored, resp.Targets[1].Outcome)
+}
+
+// A restore that left one target holding its copy is run again. The target
+// the first run restored now holds no copy, and reports the one an earlier
+// restore renamed back, so the retry renames only on the target still holding
+// its copy and reports the other as already restored.
+func TestRestorePendingDropRetryRenamesOnlyWhatIsLeft(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"shop-001": {server: "uuid-1", incomplete: true, copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-drop")}},
+		"shop-002": {server: "uuid-2", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022456_refunds", "shop", "apply-drop")}},
+	}}
+	svc := newRestoreService(t, applies, nil, client)
+	require.False(t, decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID))).Complete)
+	client.targets["shop-001"].incomplete = false
+	client.requests = nil
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.True(t, resp.Complete)
+	require.Len(t, resp.Targets, 2)
+	assert.Equal(t, apitypes.PendingDropRestoreRestored, resp.Targets[0].Outcome)
+	require.Len(t, resp.Targets[0].Restored, 1)
+	assert.Equal(t, "20261208143022123_refunds", resp.Targets[0].Restored[0].Table)
+	assert.Equal(t, apitypes.PendingDropRestoreAlreadyRestored, resp.Targets[1].Outcome)
+	require.Len(t, resp.Targets[1].Restored, 1)
+	assert.Equal(t, "20261208143022456_refunds", resp.Targets[1].Restored[0].Table)
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, client.renames())
 }
 
 // Anything the check can know refuses the whole restore before a single table

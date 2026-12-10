@@ -190,9 +190,10 @@ is unrecoverable (outside of database backups).
 ## Cleanup coordination
 
 Every SchemaBot instance with `pending_drops.cleanup_enabled: true` runs the
-cleaner, but passes are serialized per target with a MySQL advisory lock
-(`GET_LOCK`), so concurrent instances never clean the same database at the same
-time. The cleaner only inspects local-mode MySQL databases — environments
+cleaner, but passes are serialized per server with a MySQL advisory lock
+(`GET_LOCK`). The pending drops database belongs to the server, so concurrent
+instances never clean it at the same time, even for different databases on that
+server. The cleaner only inspects local-mode MySQL databases — environments
 configured with a `dsn`. For databases routed to a remote deployment over gRPC,
 the control-plane process does not have the target DSN and cannot clean that
 target. Cleanup runs only if the remote deployment is also a SchemaBot server
@@ -231,7 +232,7 @@ See [Configuration](configuration.md#pending-drops) for field semantics.
 | `schemabot.pending_drops.tables_moved_total` | Tables quarantined instead of dropped, by database and environment. |
 | `schemabot.pending_drops.cleanup_dropped_total` | Expired quarantined tables permanently dropped by the cleaner. |
 | `schemabot.pending_drops.cleanup_skipped_total` | Quarantined tables skipped because their names carry no valid timestamp prefix. A sustained nonzero rate means tables are accumulating that an operator must inspect and remove manually. |
-| `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the per-target advisory lock. |
+| `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the server's advisory lock. |
 | `schemabot.pending_drops.cleanup_errors_total` | Cleanup failures by reason (`dsn_resolution_error`, `locker_missing`, `target_error`, `drop_error`, or `log_error`, a quarantine log read or prune that failed). Failed work retries on the next pass, but `locker_missing` is a producer wiring bug that fails every pass until fixed. |
 
 The apply log for a schema change that drops a table records the quarantine

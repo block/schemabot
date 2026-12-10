@@ -98,15 +98,15 @@ type PendingDropRestoreTarget struct {
 	// Outcome is one of the PendingDropRestore values below.
 	Outcome string `json:"outcome"`
 	// Restored are the copies the target renamed back, as they were before
-	// the rename.
+	// the rename, including any an earlier restore renamed back.
 	Restored []PendingDropCopy `json:"restored,omitempty"`
 	// NotRestored names the copy the target still holds, and Reason says why,
 	// when Outcome is PendingDropRestoreNotRestored.
 	NotRestored string `json:"not_restored,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 	// LogRecordsKept names restored copies whose quarantine log records could
-	// not be deleted. The tables are restored, and the cleaner deletes the
-	// records after retention.
+	// not be marked restored. The tables are restored, a later restore reads
+	// the records the same, and the cleaner deletes them after retention.
 	LogRecordsKept []string `json:"log_records_kept,omitempty"`
 }
 
@@ -122,4 +122,8 @@ const (
 	PendingDropRestoreSameServer = "same_server"
 	// PendingDropRestoreNotRestored means the target still holds a copy.
 	PendingDropRestoreNotRestored = "not_restored"
+	// PendingDropRestoreAlreadyRestored means an earlier restore renamed the
+	// target's copies back, as a retry finds after a restore that stopped
+	// part-way. Restored lists them.
+	PendingDropRestoreAlreadyRestored = "already_restored"
 )
