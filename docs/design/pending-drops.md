@@ -392,8 +392,8 @@ stopped it:
 $ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
 Restored app.orders on 98 of 100 targets.
 Not restored:
-  app-shard-017   the target could not be reached
-  app-shard-063   the target could not be reached
+  app-shard-017   20261208143022456_orders   the target could not be reached
+  app-shard-063   20261208143022789_orders   the target could not be reached
 Run the same command again to restore the rest.
 Now restore orders.sql in the schema repository. Without it, the next plan drops the table again.
 

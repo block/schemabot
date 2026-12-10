@@ -25,8 +25,11 @@ func ListPendingDrops(ctx context.Context, endpoint, database, environment strin
 }
 
 // RestorePendingDrop renames every copy of a drop back to the table it was
-// dropped from, on every target of the database whose apply made it.
-func RestorePendingDrop(endpoint string, req apitypes.PendingDropRestoreRequest) (*apitypes.PendingDropRestoreResponse, error) {
+// dropped from, on every target of the database whose apply made it. The
+// server searches every server in the environment and then checks and renames
+// on every target before it answers, so the request takes the operator budget
+// rather than the default request timeout, and stops when ctx is cancelled.
+func RestorePendingDrop(ctx context.Context, endpoint string, req apitypes.PendingDropRestoreRequest) (*apitypes.PendingDropRestoreResponse, error) {
 	if req.Environment == "" {
 		return nil, fmt.Errorf("environment is required")
 	}
@@ -34,7 +37,7 @@ func RestorePendingDrop(endpoint string, req apitypes.PendingDropRestoreRequest)
 		return nil, fmt.Errorf("a drop ID is required")
 	}
 	var result apitypes.PendingDropRestoreResponse
-	if err := doPostInto(endpoint, "/api/pending-drops/restore", req, &result); err != nil {
+	if err := doSlowPostIntoCtx(ctx, endpoint, "/api/pending-drops/restore", req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil

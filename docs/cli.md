@@ -361,6 +361,26 @@ server, so the list shows every database's copies there, and targets that
 share a server list the same copies under each target's own count. Pass `--json` for the same
 list in a script. The list covers MySQL databases only.
 
+### Restore a quarantined table
+
+Restore a dropped table by its ID. The command renames every copy of the drop
+back, on every target of the database whose apply dropped it:
+
+```console
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
+Restored orders.refunds.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+```
+
+You name only the ID and the environment. SchemaBot finds the database from the
+apply that dropped the table and checks that you may change it. It checks every
+target before it renames on any, so a problem it can see in advance, such as a
+new `orders.refunds` already in place, restores nothing and says what to fix. A
+rename that fails after the checks leaves that target holding its copy. The
+output names it, the command exits non-zero, and running it again restores the
+rest. While an apply of the database can still run, the restore is refused,
+because the apply could drop the table again.
+
 ## Plan and apply a change
 
 This walkthrough adds an index to an existing `orders` table. You edit the

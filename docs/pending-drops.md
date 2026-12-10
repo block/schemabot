@@ -17,9 +17,9 @@
 Dropping a table destroys data instantly and irreversibly. SchemaBot's pending
 drops quarantine makes `DROP TABLE` recoverable: instead of dropping the table,
 the Spirit engine renames it into a `_pending_drops` database on the same MySQL
-server. The table keeps all of its data and can be restored with a single
-`RENAME TABLE` until a background cleaner permanently drops it after the
-retention period (7 days by default).
+server. The table keeps all of its data and can be restored with
+`schemabot pending-drops restore` until a background cleaner permanently drops
+it after the retention period (7 days by default).
 
 **Pending drops is opt-in and off by default.** With no `pending_drops` block,
 `DROP TABLE` executes as written and the table is gone, recoverable only from
@@ -116,9 +116,10 @@ to reclaim space from a quarantined `DROP TABLE`.
 
 ## Recovering a dropped table
 
-Within the retention period, restore a quarantined table by renaming it back.
-`schemabot pending-drops` lists each quarantined copy with its source table,
-the apply that moved it, and when the cleaner drops it, so start there:
+Within the retention period, restore a quarantined table with
+`schemabot pending-drops restore`. `schemabot pending-drops` lists each
+quarantined copy with its ID, its source table, the apply that moved it, and
+when the cleaner drops it, so start there:
 
 ```console
 $ schemabot pending-drops -d app -e staging
@@ -134,55 +135,89 @@ The quarantine belongs to the server, so it can hold other databases' tables.
     Size:        ~48.2k rows, ~9.4 MB
 ```
 
-Without the CLI, find the copy and rename it back directly:
+Then restore it by its ID:
+
+```console
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
+Restored app.users.
+Now restore users.sql in the schema repository. Without it, the next plan drops the table again.
+```
+
+Every target of one apply records the same drop ID for a table, so one command
+restores the table on all of them. SchemaBot takes the database from the apply
+that dropped the table, and authorizes you against that database. It holds the
+environment's apply target while it works, and refuses while an apply of the
+database can still run, since that apply could drop the table again. It checks
+every target before it renames on any. A refusal changes nothing and says what
+to fix:
+
+| Refusal | What to do |
+|---|---|
+| No copy has the ID | Check the ID and the environment with `schemabot pending-drops -d <database> -e <environment>`. |
+| The source table name is taken | Check whether the new table holds rows you need. Then remove its `.sql` file from the schema repository, apply that change, and retry. |
+| The source schema is gone | Create the schema again, then retry. |
+| A target cannot be reached | Retry once it answers. |
+| The cleaner is running | Retry in a minute. |
+
+A rename can still fail after the checks pass, for example when a target stops
+answering. The copies already renamed stay restored, because renaming back is
+the safe direction. The command names each target that still holds its copy and
+exits non-zero, and running it again restores the rest. Pressing Ctrl+C stops
+the command waiting, but the server still finishes the restore it started, so
+run the command again to see what it did.
+
+### Renaming a copy back by hand
+
+A few refusals name no step SchemaBot can take: two copies of the drop in one
+schema, copies quarantined by two applies, an apply SchemaBot has no record of,
+and a copy with no log row. A data plane too old to restore is the same until it
+is upgraded. Within retention, someone with write access to the server can still
+rename the copy back by hand. This is the last resort, because it skips the
+checks a restore makes: nothing holds the apply target, and nothing confirms the
+copy belongs to the drop.
+
+First confirm that no apply of the database is running in that environment
+(`schemabot status` lists none), since a running apply could drop the table
+again, and that no cleaner is in a pass on the server (`IS_USED_LOCK` returns
+`NULL`). Then confirm the copy is still in the quarantine and that its source
+name is free, and rename it:
 
 ```sql
--- Find the quarantined table (newest timestamp prefix wins). The filter leaves
--- out the quarantine log, which is the one table in `_pending_drops` whose
--- name carries no timestamp prefix.
-SELECT table_name FROM information_schema.tables
-WHERE table_schema = '_pending_drops' AND table_name REGEXP '^[0-9]{17}_'
-ORDER BY table_name DESC;
-
--- Restore it.
+SELECT IS_USED_LOCK('schemabot_pending_drops');
+SHOW TABLES FROM `_pending_drops` LIKE '%\_users';
+SHOW TABLES FROM `app` LIKE 'users';
 RENAME TABLE `_pending_drops`.`20260610143022123_users` TO `app`.`users`;
 ```
 
-A quarantined name does not record which schema the table came from, and a
-name that was shortened to fit the 64-character limit (one ending in `_<hash>`)
-does not carry the full table name either, so neither can be mapped back to
-its source from `information_schema` alone. Two records pair each copy with its
-source. The apply log writes a line of the form
+Then restore `users.sql` in the schema repository, as after a restore. The
+copy's log row stays behind, and the cleaner deletes it after retention.
+
+When the drop left two copies in one schema, the apply dropped the table more
+than once, so each copy is the table as it stood at one drop. The timestamp at
+the front of each name says when it moved. Compare the two before you choose,
+for example by their row counts and newest rows. Rename back the one you
+choose, usually the later one, and leave the other in the quarantine until you
+are sure.
+
+Two records pair each copy with its source, since a quarantined name does not
+record which schema the table came from. The apply log writes a line of the
+form
 ``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users` (drop-3e9b0c7d21a4f586); recoverable until the pending drops retention period expires``
 for every table it quarantines. The quarantine log,
 `_pending_drops`.`schemabot_quarantine_log`, records the same pairing on the
 target itself, one row per copy with the apply that moved it and the copy's
-drop ID. Every target of one apply records the same drop ID for a table, so one
-ID names that drop on all of them:
-
-```sql
-SELECT quarantine_table, drop_identifier, source_schema, source_table, apply_identifier, quarantined_at
-FROM `_pending_drops`.`schemabot_quarantine_log`
-WHERE source_schema = 'app' AND source_table = 'users'
-ORDER BY quarantined_at DESC;
-```
-
-The quarantine log is written before the `RENAME`, so a row can name a copy
-that does not exist when the rename never landed; check that the copy is there
-before restoring it. A resumed DROP phase reads this log, so an attempt of the
-same apply on another server, or after a restart, recognizes a table it already
-quarantined instead of reporting the drop as lost. Leave the log in place: it is
-SchemaBot's durable record of which apply made each copy, the cleaner never
-drops it, and the cleaner deletes a row on its own once that row's copy is gone
-and past retention.
-
-Also restore the table's `.sql` file in the schema repository, otherwise the
-next plan will produce another `DROP TABLE` for it.
+drop ID. The restore reads it, and so does a resumed DROP phase, so an attempt
+of the same apply on another server, or after a restart, recognizes a table it
+already quarantined instead of reporting the drop as lost. Leave the log in
+place: it is SchemaBot's durable record of which apply made each copy, the
+cleaner never drops it, and the cleaner deletes a row on its own once that
+row's copy is gone and past retention. A copy with no log row has no ID, so no
+restore can name it.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty
-> table**. Always `RENAME TABLE` the quarantined table back first, then make the
-> schema files match.
+> table**. Always restore the quarantined table first, then make the schema
+> files match.
 
 After the retention period the cleaner drops the table permanently and the data
 is unrecoverable (outside of database backups).

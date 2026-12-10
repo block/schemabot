@@ -256,6 +256,7 @@ func TestRestorePendingDropRenamesTheDropOnEveryTarget(t *testing.T) {
 
 	assert.Equal(t, "shop", resp.Database)
 	assert.Equal(t, "apply-drop", resp.ApplyID)
+	assert.Equal(t, "refunds", resp.SourceTable)
 	assert.True(t, resp.Complete)
 	require.Len(t, resp.Targets, 2)
 	for i, want := range []string{"20261208143022123_refunds", "20261208143022456_refunds"} {
