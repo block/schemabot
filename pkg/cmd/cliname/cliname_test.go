@@ -132,3 +132,30 @@ func TestRenderFlag_ShellRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// A message that names the environment a run was routed to reads it from the
+// recorded route, under whichever spelling the route recorded.
+func TestRouteValue(t *testing.T) {
+	t.Cleanup(func() { route.Store(nil) })
+
+	route.Store(nil)
+	_, ok := RouteValue("-e")
+	assert.False(t, ok, "no route records nothing")
+
+	SetRoute(Flag{"--profile", "prod"})
+	_, ok = RouteValue("-e")
+	assert.False(t, ok, "a route without the flag records nothing")
+
+	SetRoute(Flag{"--profile", "prod"}, Flag{"-e", "development"})
+	value, ok := RouteValue("-e")
+	assert.True(t, ok)
+	assert.Equal(t, "development", value)
+	value, ok = RouteValue("--environment")
+	assert.True(t, ok, "either spelling asks for the same flag")
+	assert.Equal(t, "development", value)
+
+	SetRoute(Flag{"--environment", "staging"})
+	value, ok = RouteValue("-e")
+	assert.True(t, ok, "a recorded long spelling answers the short one")
+	assert.Equal(t, "staging", value)
+}

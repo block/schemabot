@@ -13,6 +13,7 @@ import (
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -216,7 +217,7 @@ func (w memberWork) namedPending() string {
 	if len(shown) > maxNamedPendingTargets {
 		shown = shown[:maxNamedPendingTargets]
 	}
-	named := "`" + strings.Join(shown, "`, `") + "`"
+	named := codeSpanList(shown)
 	if rest := len(w.names) - len(shown); rest > 0 {
 		named += fmt.Sprintf(" and %d more", rest)
 	}
@@ -227,11 +228,20 @@ func (w memberWork) namedPending() string {
 // that tells the operator which targets it held back. Targets already at the
 // schema are left out, as the plan comment leaves them out.
 func (w memberWork) pendingTargets() string {
-	names := "`" + strings.Join(w.names, "`, `") + "`"
+	names := codeSpanList(w.names)
 	if len(w.names) == 1 {
 		return "target " + names + " needs this change"
 	}
 	return "targets " + names + " need this change"
+}
+
+// codeSpanList writes each name as its own code span, separated by commas.
+func codeSpanList(names []string) string {
+	spans := make([]string, len(names))
+	for i, name := range names {
+		spans[i] = ui.CodeSpan(name)
+	}
+	return strings.Join(spans, ", ")
 }
 
 // unstoredSummary is the failing aggregate's summary when the check record for

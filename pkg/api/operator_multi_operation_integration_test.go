@@ -390,10 +390,12 @@ func TestOperatorMultiOperationMatrix(t *testing.T) {
 		assert.Equal(t, 0, svc.matrixSummary.count(), "a rollout that has not settled owes no terminal summary")
 
 		clients["region-b/staging"].(*matrixTernClient).outcome.taskState = state.Task.Completed
-		resp, _, err := svc.executeStartForApply(ctx, clients["region-b/staging"], apply, "cli:alice", "", "")
+		resp, _, err := svc.executeStartForApply(ctx, clients["region-b/staging"], apply, "cli:alice", "", "", time.Time{})
 		require.NoError(t, err, "the stopped member never started, so its work is what the start resumes")
 		require.NotNil(t, resp)
 		assert.True(t, resp.Accepted)
+		assert.Equal(t, int64(1), resp.StartedCount, "widgets on region-b is the one table the start resumes")
+		assert.Equal(t, int64(1), resp.SkippedCount, "widgets on region-a already finished: the same table on another member is a table of its own")
 
 		driveNextOperation(t, ctx, svc, 2)
 
@@ -472,10 +474,12 @@ func TestOperatorMultiOperationMatrix(t *testing.T) {
 			"the stop caught the finalizer before it began")
 		require.True(t, stopRequestCompleted(t, ctx, stor, seed.applyID))
 		apply := getApply(t, ctx, stor, seed.applyID)
-		resp, _, err := svc.executeStartForApply(ctx, clients["region-a/staging"], apply, "cli:alice", "", "")
+		resp, _, err := svc.executeStartForApply(ctx, clients["region-a/staging"], apply, "cli:alice", "", "", time.Time{})
 		require.NoError(t, err, "the stopped finalizer is work the start resumes")
 		require.NotNil(t, resp)
 		assert.True(t, resp.Accepted)
+		assert.Equal(t, int64(0), resp.StartedCount, "the finalizer holds no table, so the start resumes none")
+		assert.Equal(t, int64(1), resp.SkippedCount, "users finished on both shards of one target: one table")
 
 		driveNextOperation(t, ctx, svc, 4)
 

@@ -727,13 +727,15 @@ similar in the logs and are not:
 An index declared after a database was bootstrapped converges on the next
 startup, inside the boot's five-minute budget: on MySQL as a startup `ALTER`
 that copies the table, on PostgreSQL as a plain `CREATE INDEX` that holds a
-`SHARE` lock and blocks writes for the whole build. Where the storage tables
-carry a long history, create the index by hand before rolling out, and the
-startup diff finds it present and skips the build. Use `CREATE INDEX
-CONCURRENTLY` on PostgreSQL, and finish the build before rolling, since a pod
-that starts while it is still running fails closed until it completes.
+`SHARE` lock and blocks writes for the whole build. On `applies` those writes
+include the heartbeat each running apply's driver writes to keep its claim, so
+every apply in flight goes without a heartbeat until the build ends. Where the
+storage tables carry a long history, create the index by hand before rolling
+out, and the startup diff finds it present and skips the build. Use `CREATE
+INDEX CONCURRENTLY` on PostgreSQL, and finish the build before rolling, since a
+pod that starts while it is still running fails closed until it completes.
 
-`storage plan` names whichever indexes this database actually needs; the four
+`storage plan` names whichever indexes this database actually needs; the five
 below are the ones a long-lived database is most likely to be missing. Each is
 declared in both dialect directories under a different name, because PostgreSQL
 index names are schema-wide while MySQL's are scoped to the table, so run the
@@ -745,21 +747,25 @@ CREATE INDEX CONCURRENTLY idx_plans_created_at ON plans (created_at);
 CREATE INDEX CONCURRENTLY idx_apply_operations_created_id ON apply_operations (created_at, id);
 CREATE INDEX CONCURRENTLY idx_apply_operations_external_id ON apply_operations (external_id);
 CREATE INDEX CONCURRENTLY idx_webhook_events_created_id ON webhook_events (created_at, id);
+CREATE INDEX CONCURRENTLY idx_applies_database_environment_created_id ON applies (database_name, environment, created_at, id);
 
 -- MySQL
 ALTER TABLE `plans` ADD INDEX `idx_created_at` (`created_at`);
 ALTER TABLE `apply_operations` ADD INDEX `idx_created_id` (`created_at`, `id`);
 ALTER TABLE `apply_operations` ADD INDEX `idx_external_id` (`external_id`);
 ALTER TABLE `webhook_events` ADD INDEX `idx_created_id` (`created_at`, `id`);
+ALTER TABLE `applies` ADD INDEX `idx_database_environment_created_id` (`database_name`, `environment`, `created_at`, `id`);
 ```
 
 Being without them costs: listing recent plans becomes a full scan plus a top-N
 sort, and every driver claim or webhook claim sorts the full claimable set
 before taking one row. Without the `external_id` index, naming the schema change
 that holds a database, behind a refused apply, scans the whole operation history
-for one remote identifier. On MySQL, `apply_operations` and `webhook_events`
-both grow without bound, and `webhook_events` has no retention sweep, so that is
-where to start.
+for one remote identifier. Without the `applies` index, asking for a database's
+logs without naming an apply either sorts every apply of that database or reads
+every newer apply of other databases before reaching its newest one. On MySQL,
+`apply_operations` and `webhook_events` both grow without bound, and
+`webhook_events` has no retention sweep, so that is where to start.
 
 PostgreSQL has one more index to build on a long-lived database:
 `idx_webhook_events_provider_repo_pr_id`, which replaces

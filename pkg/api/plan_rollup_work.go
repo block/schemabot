@@ -1,6 +1,8 @@
 package api
 
 import (
+	"slices"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
@@ -39,6 +41,20 @@ func (r PlanRollup) UnmatchedDropTables() []string {
 		lists[i] = entry.UnmatchedDropTables
 	}
 	return presentation.UnmatchedDropTablesInEveryPlan(lists)
+}
+
+// IgnoredManagedNamespaces returns, in name order, the namespaces
+// ignore_namespaces kept out of the plan that SchemaBot managed on any rollout
+// member, primary included, and that still hold a table there. An entry naming
+// one excludes something on that member, so it is not reported as excluding
+// nothing.
+func (r PlanRollup) IgnoredManagedNamespaces() []string {
+	var namespaces []string
+	for _, entry := range r.Entries {
+		namespaces = append(namespaces, entry.IgnoredManagedNamespaces...)
+	}
+	slices.Sort(namespaces)
+	return slices.Compact(namespaces)
 }
 
 // MemberCopiesUnreported finds the first rollout member after the primary

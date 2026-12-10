@@ -19,7 +19,7 @@ func TestWritePlanBody_LintWarningsShownOnNoChanges(t *testing.T) {
 	}}}
 	for name, isApply := range map[string]bool{"plan": false, "apply": true} {
 		t.Run(name, func(t *testing.T) {
-			out := stripAnsi(captureStdout(func() { writePlanBody(noChanges, isApply) }))
+			out := stripAnsi(captureStdout(func() { writePlanBody(noChanges, "", isApply) }))
 			noChangesAt := strings.Index(out, "No schema changes detected")
 			warningAt := strings.Index(out, "label 'paid' stays on enum type")
 			assert.GreaterOrEqual(t, noChangesAt, 0, "no-changes message missing:\n%s", out)

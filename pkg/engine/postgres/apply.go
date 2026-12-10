@@ -821,6 +821,7 @@ type applyFailure struct {
 // detail as published.
 func classifyApplyFailure(err error, step failedStep) applyFailure {
 	table := step.table
+	relation := step.relation()
 	lead := recoveryLead(err)
 	led := func(detail string) string { return withLead(lead, detail) }
 	if detail, committed := committedCreatePrefixDetail(err, table); committed {
@@ -843,7 +844,7 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 		}
 	}
 	if standbyErr, ok := errors.AsType[*executor.SynchronousStandbyMissingError](err); ok {
-		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, table)), retryable: true, standbyMissing: true}
+		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, relation)), retryable: true, standbyMissing: true}
 	}
 	// A session that held its lock for the whole wait ends the step before
 	// it requests its own lock. It reports the lock budget's code, and like
@@ -859,20 +860,20 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 	// dropped, so the re-apply after the data fix plans it again; one the
 	// table already had stays, and the re-apply resumes at its validation.
 	if rows, ok := findViolatingRows(err, step); ok {
-		return applyFailure{detail: rowFaultDetail(rows, table, lead)}
+		return applyFailure{detail: rowFaultDetail(rows, step, lead)}
 	}
 	// A table at the column limit stays there until someone rebuilds it, so
 	// every retry of a column add meets the same limit.
-	if detail, ok := tooManyColumnsDetail(err, table); ok {
+	if detail, ok := tooManyColumnsDetail(err, relation); ok {
 		return applyFailure{detail: led(detail)}
 	}
 	// An object that depends on what the statement drops keeps depending on
 	// it until someone changes that object, so a retry meets the same
 	// refusal.
-	if detail, ok := dependentObjectsDetail(err, table); ok {
+	if detail, ok := dependentObjectsDetail(err, relation); ok {
 		return applyFailure{detail: led(detail)}
 	}
-	if detail, ok := missingGrantDetail(err, table); ok {
+	if detail, ok := missingGrantDetail(err, relation); ok {
 		return applyFailure{detail: led(detail), retryable: true}
 	}
 	// The target's extension schemas stay changed until someone changes the
@@ -883,7 +884,7 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 	// A trigger or function in the database that raises on the statement,
 	// such as an event trigger a DBA installed to guard DDL, raises again on
 	// every retry until someone changes it.
-	if detail, ok := raisedByDatabaseCodeDetail(err, table); ok {
+	if detail, ok := raisedByDatabaseCodeDetail(err, relation); ok {
 		return applyFailure{detail: led(detail)}
 	}
 	return applyFailure{detail: led(unclassifiedFailureDetail(err)), retryable: true}
@@ -902,14 +903,14 @@ const (
 // the database refused. The server's message is the one its author wrote for
 // whoever meets the refusal, but it is untrusted text, so the detail names
 // the SQLSTATE and points at the server log, where the message is.
-func raisedByDatabaseCodeDetail(err error, table string) (string, bool) {
+func raisedByDatabaseCodeDetail(err error, relation string) (string, bool) {
 	code, ok := raisedByDatabaseCode(err)
 	if !ok {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
 		"a trigger or function in the database refused the statement on %s (SQLSTATE %s); its message is in the server log; change or disable it, then apply again",
-		quoteName(table), code)), true
+		relation, code)), true
 }
 
 // raisedByDatabaseCode returns the SQLSTATE of a failure that a trigger or
@@ -1008,15 +1009,15 @@ const pgStateIdleInTransaction = "idle in transaction"
 // waits for the standbys to return. The detail uses fixed text and the
 // counts only: synchronous_standby_names names the target's standbys, so it
 // stays in the server log.
-func synchronousStandbyDetail(standbyErr *executor.SynchronousStandbyMissingError, table string) string {
+func synchronousStandbyDetail(standbyErr *executor.SynchronousStandbyMissingError, relation string) string {
 	if standbyErr.Hidden > 0 {
 		return sanitizeReasonText(fmt.Sprintf(
 			"the step on %s was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous; grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again",
-			quoteName(table)))
+			relation))
 	}
 	return sanitizeReasonText(fmt.Sprintf(
 		"the step on %s was not run: every commit on this server waits for %d synchronous %s and %d %s connected, so its commit would hold its lock and block the table's reads; SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return",
-		quoteName(table), standbyErr.Required, pluralStandby(standbyErr.Required), standbyErr.Connected, isOrAre(standbyErr.Connected)))
+		relation, standbyErr.Required, pluralStandby(standbyErr.Required), standbyErr.Connected, isOrAre(standbyErr.Connected)))
 }
 
 func pluralStandby(n int) string {
@@ -1039,13 +1040,13 @@ func isOrAre(n int) string {
 // references, which only the server checks. The detail leaves out the
 // server's message, which names objects the plan did not, and the server log
 // keeps it.
-func missingGrantDetail(err error, table string) (string, bool) {
+func missingGrantDetail(err error, relation string) (string, bool) {
 	if !isInsufficientPrivilege(err) {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
 		"the engine role lacks a privilege the statement on %s needs, such as REFERENCES on the table a foreign key references; the server log names it; grant it, then retry",
-		quoteName(table))), true
+		relation)), true
 }
 
 // catalogErrorLogAttrs returns the server's DETAIL and HINT for a refusal
@@ -1094,7 +1095,7 @@ const maxDependentObjectsDetailLen = 300
 // no row values, so the detail carries it: the owner of a hosted deployment
 // cannot read the server log, and the dependents are what they have to
 // change.
-func dependentObjectsDetail(err error, table string) (string, bool) {
+func dependentObjectsDetail(err error, relation string) (string, bool) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateDependentObjectsStillExist {
 		return "", false
@@ -1105,14 +1106,14 @@ func dependentObjectsDetail(err error, table string) (string, bool) {
 	if dependents == "" {
 		return sanitizeReasonText(fmt.Sprintf(
 			"other objects depend on what the statement on %s drops, such as a publication that names the column; the server log names them; remove the dependency, then apply again",
-			quoteName(table))), true
+			relation)), true
 	}
 	if runes := []rune(dependents); len(runes) > maxDependentObjectsDetailLen {
 		dependents = string(runes[:maxDependentObjectsDetailLen-1]) + "…"
 	}
 	return sanitizeReasonText(fmt.Sprintf(
 		"other objects depend on what the statement on %s drops: %s; remove the dependency, then apply again",
-		quoteName(table), dependents)), true
+		relation, dependents)), true
 }
 
 // sqlstateForeignKeyViolation is the SQLSTATE the server raises when a row
@@ -1139,17 +1140,18 @@ const sqlstateUniqueViolation = "23505"
 // and the reviewed statement, never the server's message or DETAIL, because
 // those quote the offending rows' values. lead, when not empty, opens the
 // cause, so the finder is kept only when it fits beside it.
-func rowFaultDetail(rows violatingRows, table, lead string) string {
+func rowFaultDetail(rows violatingRows, step failedStep, lead string) string {
+	relation := step.relation()
 	var cause, fix string
 	switch rows.fault {
 	case rowFaultDuplicateKey:
-		cause = fmt.Sprintf("existing rows in %s hold duplicate values that unique key %s does not allow", quoteName(table), quoteName(rows.constraint))
+		cause = fmt.Sprintf("existing rows in %s hold duplicate values that unique key %s does not allow", relation, quoteName(rows.constraint))
 		fix = "remove or merge the duplicates, then apply again"
 	case rowFaultMissingParent:
 		if rows.parent != "" {
-			cause = fmt.Sprintf("existing rows in %s reference rows missing from %s, so they break foreign key %s", quoteName(table), rows.parent, quoteName(rows.constraint))
+			cause = fmt.Sprintf("existing rows in %s reference rows missing from %s, so they break foreign key %s", relation, rows.parent, quoteName(rows.constraint))
 		} else {
-			cause = fmt.Sprintf("existing rows in %s break foreign key %s: they reference rows that do not exist", quoteName(table), quoteName(rows.constraint))
+			cause = fmt.Sprintf("existing rows in %s break foreign key %s: they reference rows that do not exist", relation, quoteName(rows.constraint))
 		}
 		fix = "add the missing rows or change the references, then apply again"
 	case rowFaultMatchFullKey:
@@ -1159,13 +1161,13 @@ func rowFaultDetail(rows violatingRows, table, lead string) string {
 		if rows.parent != "" {
 			addParents = "add the missing rows to " + rows.parent
 		}
-		cause = fmt.Sprintf("existing rows in %s break MATCH FULL foreign key %s", quoteName(table), quoteName(rows.constraint))
+		cause = fmt.Sprintf("existing rows in %s break MATCH FULL foreign key %s", relation, quoteName(rows.constraint))
 		fix = addParents + ", or set every key column or none, then apply again"
 	case rowFaultFailedCheck:
-		cause = fmt.Sprintf("existing rows in %s break check constraint %s", quoteName(table), quoteName(rows.constraint))
+		cause = fmt.Sprintf("existing rows in %s break check constraint %s", relation, quoteName(rows.constraint))
 		fix = "fix those rows, then apply again"
 	case rowFaultNullColumn:
-		cause = fmt.Sprintf("existing rows in %s hold NULL in column %s, which NOT NULL does not allow", quoteName(table), quoteName(rows.column))
+		cause = fmt.Sprintf("existing rows in %s hold NULL in column %s, which NOT NULL does not allow", relation, quoteName(rows.column))
 		fix = "give each of them a value, then apply again"
 	}
 	return detailWithFinder(lead+cause, rows.query, "", "; "+fix, presentation.MaxErrorLen)
@@ -1184,7 +1186,7 @@ const sqlstateTooManyColumns = "54011"
 // added to a partitioned or inherited table is added to every partition and
 // child as well, and each one counts its own dropped columns, so the table at
 // the limit can be a child rather than the one the statement names.
-func tooManyColumnsDetail(err error, table string) (string, bool) {
+func tooManyColumnsDetail(err error, relation string) (string, bool) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateTooManyColumns {
 		return "", false
@@ -1192,7 +1194,7 @@ func tooManyColumnsDetail(err error, table string) (string, bool) {
 	return sanitizeReasonText(fmt.Sprintf(
 		"%s, or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE %s); "+
 			"copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again",
-		quoteName(table), sqlstateTooManyColumns)), true
+		relation, sqlstateTooManyColumns)), true
 }
 
 // invalidIndexAdvice renders the operator-facing cause and next step for an
