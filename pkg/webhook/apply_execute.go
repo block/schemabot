@@ -88,22 +88,11 @@ func (h *Handler) executeApply(
 		return true
 	}
 
-	// apply-confirm names no target: it confirms the plan its apply posted, so
-	// a plan narrowed to one rollout member narrows the re-plan and the apply
-	// to that same member.
-	if result.Target == "" && disclosedPlan != nil && disclosedPlan.NarrowedTo != "" {
-		result.Target = disclosedPlan.NarrowedTo
-		h.logger.Info("apply narrowed to the rollout member its confirmed plan was made for",
+	if narrowed := narrowedLikeConfirmedPlan(result, disclosedPlan); narrowed.Target != result.Target || !slices.Equal(narrowed.Shards, result.Shards) {
+		h.logger.Info("apply narrowed to the rollout member and shards its confirmed plan was made for",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", disclosedPlan.NarrowedTo)
-	}
-	// The same holds for a plan narrowed to some shards: the confirm applies
-	// those shards and no others.
-	if len(result.Shards) == 0 && disclosedPlan != nil && len(disclosedPlan.NarrowedToShards) > 0 {
-		result.Shards = disclosedPlan.NarrowedToShards
-		h.logger.Info("apply narrowed to the shards its confirmed plan was made for",
-			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to_shards", disclosedPlan.NarrowedToShards)
+			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", narrowed.Target, "narrowed_to_shards", narrowed.Shards)
+		result = narrowed
 	}
 	// Re-plan for drift detection
 	prNumber := int32(pr)
@@ -1786,4 +1775,22 @@ func (h *Handler) markAutoApplyCommentRefused(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "comment_id", comment.ID, "error", err)
 	}
+}
+
+// narrowedLikeConfirmedPlan returns result narrowed the way disclosedPlan, the
+// plan an apply-confirm confirms, was narrowed. apply-confirm names no target
+// or shard: it confirms the plan its apply posted, so a plan narrowed to one
+// rollout member narrows the re-plan and the apply to that same member, and a
+// plan narrowed to some shards applies those shards and no others.
+func narrowedLikeConfirmedPlan(result CommandResult, disclosedPlan *storage.Plan) CommandResult {
+	if disclosedPlan == nil {
+		return result
+	}
+	if result.Target == "" && disclosedPlan.NarrowedTo != "" {
+		result.Target = disclosedPlan.NarrowedTo
+	}
+	if len(result.Shards) == 0 && len(disclosedPlan.NarrowedToShards) > 0 {
+		result.Shards = slices.Clone(disclosedPlan.NarrowedToShards)
+	}
+	return result
 }

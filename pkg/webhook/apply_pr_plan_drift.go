@@ -203,7 +203,35 @@ func showsTheShardsOf(plan, current *storage.Plan) bool {
 // table changes and each shard's own changes, the objects each statement acts
 // on, how each runs, its unsafe verdict, and the finalizers and VSchema.
 func prPlanChanged(shown, current *storage.Plan) bool {
+	shown, current = narrowedApplyWork(shown, current)
 	return memberWorkDifference(shown, current) != workUnchanged
+}
+
+// narrowedApplyWork returns shown and current as the work an apply of current
+// runs. An apply narrowed to some shards runs only those shards' own changes,
+// which are what it builds its operations from, and holds back the namespace
+// finalizers, so a plan of it is compared by those shards alone: a change on a
+// shard it leaves for later neither pauses it nor asks again for
+// --allow-unsafe. A plan of every shard is returned as it is.
+func narrowedApplyWork(shown, current *storage.Plan) (*storage.Plan, *storage.Plan) {
+	if len(current.NarrowedToShards) == 0 {
+		return shown, current
+	}
+	return shardWorkOf(shown, current.NarrowedToShards), shardWorkOf(current, current.NarrowedToShards)
+}
+
+// shardWorkOf is plan reduced to the named shards' own changes, with no
+// namespace-level entries or finalizers.
+func shardWorkOf(plan *storage.Plan, shards []string) *storage.Plan {
+	work := *plan
+	work.Namespaces = nil
+	work.Shards = nil
+	for _, sp := range plan.Shards {
+		if slices.Contains(shards, sp.Shard) {
+			work.Shards = append(work.Shards, sp)
+		}
+	}
+	return &work
 }
 
 // planChangedSincePRPlanCause names how the plan the apply would run differs
@@ -213,6 +241,7 @@ func prPlanChanged(shown, current *storage.Plan) bool {
 // another object. A difference outside those, such as how a statement runs,
 // is named once for the whole plan.
 func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.PausedApplyCauseData {
+	shown, current = narrowedApplyWork(shown, current)
 	entries := planDriftEntries(planDriftStatements(storedPlanIdentities(current)), planDriftStatements(storedPlanIdentities(shown)), "")
 	entries = append(entries, shardStatementEntries(shown, current)...)
 	entries = append(entries, changedObjectEntries(objectsChangedSinceReview(shown, current), "")...)
@@ -243,6 +272,7 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 // per-shard change, whose namespace-level entries only represent those
 // shards, and from the namespace-level entries everywhere else.
 func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChangeData {
+	shown, current = narrowedApplyWork(shown, current)
 	type statementKey struct{ namespace, shard, table, operation, ddl string }
 	eachUnsafeStatement := func(plan *storage.Plan, fn func(key statementKey, tc storage.TableChange)) {
 		type shardChange struct {

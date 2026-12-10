@@ -955,3 +955,18 @@ func TestObjectsDifferenceReason(t *testing.T) {
 	assert.NotContains(t, reason, fmt.Sprintf("`t%02d`", planDriftEntryCap))
 	assert.True(t, strings.HasSuffix(reason, ", 2 more)"), reason)
 }
+
+// apply-confirm names no target or shard, so it applies what its confirmed
+// plan covered: a plan narrowed to shard -80 confirms an apply of -80 alone,
+// never one that widens to every shard. A plan of every shard leaves the
+// confirm as it is.
+func TestNarrowedLikeConfirmedPlan(t *testing.T) {
+	confirm := CommandResult{Action: "apply-confirm", Environment: "production"}
+
+	narrowed := narrowedLikeConfirmedPlan(confirm, &storage.Plan{NarrowedToShards: []string{"-80"}, NarrowedTo: "default/shop-primary"})
+	assert.Equal(t, []string{"-80"}, narrowed.Shards)
+	assert.Equal(t, "default/shop-primary", narrowed.Target)
+
+	assert.Equal(t, confirm, narrowedLikeConfirmedPlan(confirm, &storage.Plan{}), "a plan of every shard leaves the confirm as it is")
+	assert.Equal(t, confirm, narrowedLikeConfirmedPlan(confirm, nil), "no confirmed plan leaves the confirm as it is")
+}
