@@ -22,6 +22,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/testutil"
 
@@ -202,6 +203,48 @@ func TestCleaner_DryRunDropsNothing(t *testing.T) {
 	assert.Contains(t, remaining, expired, "dry run must not drop tables")
 }
 
+// A server quarantined tables before drop identifiers existed and no apply
+// has written to its log since. One record's copy is gone, and another was
+// written with no apply identifier. The next cleanup pass prunes the record
+// whose copy is gone and past retention, then gives each remaining record the identifier its
+// own columns derive, so the copy can be restored by the ID of the drop that
+// moved it. A dry run leaves the log as it is.
+func TestCleaner_GivesRecordsWrittenBeforeDropIdentifiersTheIDTheirColumnsDerive(t *testing.T) {
+	db := setupCleanerTest(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	earlier := recordBeforeDropIdentifiers(t, db, "orders", now.Add(-time.Hour))
+	goneAt := now.Add(-8 * 24 * time.Hour)
+	gone := TableName("testdb", "customers", goneAt)
+	unattributedAt := now.Add(-3 * time.Hour)
+	unattributed := TableName("testdb", "invoices", unattributedAt)
+	for _, record := range []struct {
+		name, table, apply string
+		at                 time.Time
+	}{
+		{gone, "customers", "apply-old", goneAt},
+		{unattributed, "invoices", "", unattributedAt},
+	} {
+		_, err := db.ExecContext(t.Context(), "INSERT INTO `"+Database+"`.`"+LogTable+"` VALUES (?, 'testdb', ?, ?, ?)",
+			record.name, record.table, record.apply, record.at)
+		require.NoError(t, err, "record %s before drop identifiers", record.name)
+	}
+	createRecordedCopy(t, db, unattributed)
+
+	require.NoError(t, testCleaner(t, DefaultRetention, true).Run(t.Context()))
+	hasDropID, err := logHasDropIdentifier(t.Context(), db)
+	require.NoError(t, err)
+	assert.False(t, hasDropID, "a dry run does not change the log")
+
+	require.NoError(t, testCleaner(t, DefaultRetention, false).Run(t.Context()))
+	assert.Equal(t, engine.PendingDropID("apply-old", "testdb", "orders"), recordedDropID(t, db, earlier),
+		"the record gets the identifier its apply derives on every target")
+	assert.Equal(t, engine.PendingDropID(unattributed, "testdb", "invoices"), recordedDropID(t, db, unattributed),
+		"a record with no apply derives its identifier from its own copy")
+	assert.ElementsMatch(t, []string{earlier, unattributed}, quarantineLogRecords(t, db),
+		"the record whose copy is gone is pruned")
+	assert.Contains(t, quarantinedTables(t, db), earlier, "the copy is kept until it expires")
+}
+
 // A target without a quarantine database is a no-op, so the cleaner is safe to
 // run against databases that never had a schema change drop a table.
 func TestCleaner_NoQuarantineDatabase(t *testing.T) {
@@ -241,9 +284,9 @@ func TestCleaner_DropFailureReturnsError(t *testing.T) {
 
 	quarantinedAt := time.Now().Add(-8 * 24 * time.Hour)
 	expired := createUndroppableQuarantinedTable(t, db, "parent_table", quarantinedAt)
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", []QuarantinedTable{
+	recordQuarantines(t, db, "apply-a", []QuarantinedTable{
 		{SchemaName: "testdb", TableName: "parent_table", QuarantineSchema: Database, QuarantineTable: expired},
-	}, quarantinedAt))
+	}, quarantinedAt)
 
 	cleaner := testCleaner(t, DefaultRetention, false)
 	require.Error(t, cleaner.Run(t.Context()))

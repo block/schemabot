@@ -339,6 +339,7 @@ Pending drops on the server for orders (staging): 2 quarantined tables
 The quarantine belongs to the server, so it can hold other databases' tables.
 
   20261208143022123_refunds
+    ID:          drop-3e9b0c7d21a4f586
     Source:      orders.refunds
     Apply:       apply_7f3c9a21
     Quarantined: 1 hour ago

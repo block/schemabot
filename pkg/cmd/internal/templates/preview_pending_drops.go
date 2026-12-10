@@ -25,6 +25,7 @@ func previewPendingDropCopies() []apitypes.PendingDropCopy {
 	return []apitypes.PendingDropCopy{
 		{
 			Table:         pendingDropPreviewName(recent, "refunds"),
+			DropID:        "drop-3e9b0c7d21a4f586",
 			QuarantinedAt: recent.UTC().Format(time.RFC3339),
 			ExpiresAt:     recent.Add(retention).UTC().Format(time.RFC3339),
 			SourceSchema:  "orders",

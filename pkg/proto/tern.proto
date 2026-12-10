@@ -530,6 +530,10 @@ message PendingDropCopy {
   int64 rows = 6;
   // bytes is the space the copy's data and indexes take on disk.
   int64 bytes = 7;
+  // drop_id is the copy's drop identifier, as the quarantine log records it.
+  // It is empty when the log has no record of the copy, or recorded it before
+  // drop identifiers existed.
+  string drop_id = 8;
 }
 
 // PullSchemaRequest requests a live schema export for a database route.

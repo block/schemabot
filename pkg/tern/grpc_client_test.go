@@ -1511,6 +1511,8 @@ func TestGRPCClient_ResumeApplyDispatchesQueuedRemoteApply(t *testing.T) {
 	assert.Equal(t, "testdb-target", req.Target)
 	assert.Equal(t, "true", req.Options["defer_cutover"])
 	assert.Equal(t, "managed-app", req.Options[changeEventAppOption])
+	assert.Equal(t, apply.ApplyIdentifier, req.Options[originApplyIdentifierOption],
+		"the dispatch names the control plane's apply, so every target derives the same drop IDs")
 	require.Len(t, req.DdlChanges, 1)
 	assert.Equal(t, "users", req.DdlChanges[0].TableName)
 	assert.Equal(t, ternv1.ChangeType_CHANGE_TYPE_ALTER, req.DdlChanges[0].ChangeType)

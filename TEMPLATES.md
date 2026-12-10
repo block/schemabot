@@ -15256,6 +15256,7 @@ Pending drops on the server for orders (staging): 2 quarantined tables
 The quarantine belongs to the server, so it can hold other databases' tables.
 
   20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
     Source:      orders.refunds
     Apply:       apply_7f3c9a21
     Quarantined: 1 hour ago
@@ -15283,6 +15284,7 @@ The quarantine belongs to the server, so it can hold other databases' tables. Ta
 Target default/orders-eu: 1 quarantined table
 
   20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
     Source:      orders.refunds
     Apply:       apply_7f3c9a21
     Quarantined: 1 hour ago
@@ -15292,6 +15294,7 @@ Target default/orders-eu: 1 quarantined table
 Target default/orders-us: 1 quarantined table
 
   20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
     Source:      orders.refunds
     Apply:       apply_7f3c9a21
     Quarantined: 1 hour ago

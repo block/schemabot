@@ -126,6 +126,7 @@ Pending drops on the server for app (staging): 1 quarantined table
 The quarantine belongs to the server, so it can hold other databases' tables.
 
   20260610143022123_users
+    ID:          drop-3e9b0c7d21a4f586
     Source:      app.users
     Apply:       apply_7f3c9a21
     Quarantined: 1 hour ago
@@ -152,13 +153,15 @@ name that was shortened to fit the 64-character limit (one ending in `_<hash>`)
 does not carry the full table name either, so neither can be mapped back to
 its source from `information_schema` alone. Two records pair each copy with its
 source. The apply log writes a line of the form
-``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users`; recoverable until the pending drops retention period expires``
+``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users` (drop-3e9b0c7d21a4f586); recoverable until the pending drops retention period expires``
 for every table it quarantines. The quarantine log,
 `_pending_drops`.`schemabot_quarantine_log`, records the same pairing on the
-target itself, one row per copy with the apply that moved it:
+target itself, one row per copy with the apply that moved it and the copy's
+drop ID. Every target of one apply records the same drop ID for a table, so one
+ID names that drop on all of them:
 
 ```sql
-SELECT quarantine_table, source_schema, source_table, apply_identifier, quarantined_at
+SELECT quarantine_table, drop_identifier, source_schema, source_table, apply_identifier, quarantined_at
 FROM `_pending_drops`.`schemabot_quarantine_log`
 WHERE source_schema = 'app' AND source_table = 'users'
 ORDER BY quarantined_at DESC;

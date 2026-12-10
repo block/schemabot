@@ -141,8 +141,9 @@ func TestLocalClientPendingDropsCleanup(t *testing.T) {
 // without it, so the control plane never invents an expiry.
 func TestPendingDropCopyProto(t *testing.T) {
 	at := time.Date(2026, 12, 8, 14, 30, 22, 123_000_000, time.FixedZone("PHT", 8*3600))
-	got := pendingDropCopyProto(pendingdrops.Copy{Table: "20261208063022123_users", QuarantinedAt: at, SourceSchema: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", Rows: 3, Bytes: 4096})
+	got := pendingDropCopyProto(pendingdrops.Copy{Table: "20261208063022123_users", QuarantinedAt: at, SourceSchema: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", DropID: "drop-3e9b0c7d21a4f586", Rows: 3, Bytes: 4096})
 	assert.Equal(t, "2026-12-08T06:30:22.123Z", got.GetQuarantinedAt())
+	assert.Equal(t, "drop-3e9b0c7d21a4f586", got.GetDropId())
 	assert.Equal(t, int64(4096), got.GetBytes())
 	assert.Empty(t, pendingDropCopyProto(pendingdrops.Copy{Table: "hand_made"}).GetQuarantinedAt())
 }

@@ -45,6 +45,10 @@ const (
 type PendingDropCopy struct {
 	// Table is the copy's name in the _pending_drops database.
 	Table string `json:"table"`
+	// DropID is the copy's drop identifier. It is empty for a copy the
+	// quarantine log has no record of, and for one recorded before drop
+	// identifiers existed.
+	DropID string `json:"drop_id,omitempty"`
 	// QuarantinedAt is when the copy was made, in RFC 3339 UTC. ExpiresAt is
 	// when the cleaner drops it. Both are empty for a copy whose name carries
 	// no timestamp, which the cleaner never drops, and ExpiresAt is empty

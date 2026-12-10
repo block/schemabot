@@ -165,13 +165,14 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	if target.Postgres {
 		return c.cleanPostgresTarget(ctx, target, conn)
 	}
-	return c.cleanMySQLTarget(ctx, target, conn)
+	return c.cleanMySQLTarget(ctx, target, db, conn)
 }
 
 // cleanMySQLTarget drops the expired quarantined tables in a MySQL target's
 // _pending_drops database and prunes its quarantine log, on a connection
-// that holds the cleanup lock.
-func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, conn *sql.Conn) error {
+// that holds the cleanup lock. The log's upgrade runs on db, the pool, since a
+// statement it kills on cancel needs a second connection to kill it from.
+func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, db *sql.DB, conn *sql.Conn) error {
 	exists, err := pendingDropsDatabaseExists(ctx, conn)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
@@ -261,6 +262,16 @@ func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, conn *sql
 
 	prunedRecords, logErr := c.pruneQuarantineLog(ctx, conn, target, hasLog, remaining, cutoff)
 
+	// A log no apply has written since drop identifiers existed still names
+	// its copies by table only, so the pass gives each record an identifier,
+	// which is what a restore takes. It runs after the prune, so a record
+	// whose copy is gone is not identified first. A dry run changes nothing
+	// on the target.
+	var upgradeErr error
+	if hasLog && !c.dryRun {
+		upgradeErr = upgradeLog(ctx, db, c.logger)
+	}
+
 	attrs := []any{
 		"database", target.Database,
 		"environment", target.Environment,
@@ -280,6 +291,9 @@ func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, conn *sql
 	var errs []error
 	if dropErr != nil {
 		errs = append(errs, fmt.Errorf("drop expired pending drops tables on %s/%s: %w", target.Database, target.Environment, dropErr))
+	}
+	if upgradeErr != nil {
+		errs = append(errs, fmt.Errorf("give the %s.%s records on %s/%s drop identifiers: %w", Database, LogTable, target.Database, target.Environment, upgradeErr))
 	}
 	if logErr != nil {
 		errs = append(errs, fmt.Errorf("prune %s.%s on %s/%s: %w", Database, LogTable, target.Database, target.Environment, logErr))
