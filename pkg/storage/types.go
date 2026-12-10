@@ -1977,6 +1977,15 @@ type Apply struct {
 	// on this apply's own row.
 	TakesOverApplyIDs []int64
 
+	// RecordsPendingDrops says this apply is being admitted on the plane that
+	// tracks its pending drops. CreateWithGroupedOperations then writes a
+	// pending drop for each table the apply drops in the transaction that
+	// creates it, and every other create path refuses an apply that sets it.
+	// A data plane's own apply for a dispatched
+	// operation leaves it unset, so only one plane ever drives a drop. It is
+	// never stored on the apply's row.
+	RecordsPendingDrops bool
+
 	// Engine is the schema change engine: "spirit", "planetscale", etc.
 	Engine string
 
