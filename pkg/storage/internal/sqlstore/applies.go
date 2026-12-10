@@ -901,6 +901,9 @@ func applyTargetForUpdate(ctx context.Context, db queryRower, apply *storage.App
 
 // Create stores a new apply and returns its ID.
 func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, error) {
+	if err := refusePendingDropRecording(apply, "create apply"); err != nil {
+		return 0, err
+	}
 	if len(apply.TakesOverApplyIDs) > 0 {
 		return 0, fmt.Errorf("create apply %s: taking over stopped applies is recorded only by the create paths that write rows in one transaction", apply.ApplyIdentifier)
 	}
@@ -1004,6 +1007,9 @@ type applyCreateWriter func(ctx context.Context, tx *rebindTx, apply *storage.Ap
 // reader observes a partially-populated apply.
 func (s *applyStore) CreateWithTasksAndOperations(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, operations []*storage.ApplyOperation) (int64, error) {
 	const opName = "create apply with tasks"
+	if err := refusePendingDropRecording(apply, opName); err != nil {
+		return 0, err
+	}
 	deployments := []string{apply.Deployment}
 	for _, op := range operations {
 		deployments = append(deployments, op.Deployment)
@@ -1011,6 +1017,16 @@ func (s *applyStore) CreateWithTasksAndOperations(ctx context.Context, apply *st
 	return s.createWithRows(ctx, apply, opName, deployments, func(ctx context.Context, tx *rebindTx, apply *storage.Apply, applyID int64) error {
 		return insertApplyTasksAndOperations(ctx, tx, s.identity, s.classifier, apply, applyID, tasks, operations)
 	})
+}
+
+// refusePendingDropRecording fails a create path that writes no pending drops
+// when the caller asked for them, so an admission built on the wrong path
+// errors instead of admitting an apply whose drops nothing tracks.
+func refusePendingDropRecording(apply *storage.Apply, opName string) error {
+	if apply.RecordsPendingDrops {
+		return fmt.Errorf("%s %s: pending drops are recorded only by CreateWithGroupedOperations", opName, apply.ApplyIdentifier)
+	}
+	return nil
 }
 
 // CreateWithGroupedOperations stores an apply with per-operation task groups in one transaction.

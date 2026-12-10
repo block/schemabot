@@ -19,5 +19,3 @@ CREATE TABLE pending_drops (
 );
 CREATE UNIQUE INDEX idx_pending_drops_drop_identifier ON pending_drops (drop_identifier);
 CREATE INDEX idx_pending_drops_apply ON pending_drops (apply_id);
-CREATE INDEX idx_pending_drops_database_env ON pending_drops (database_name, environment);
-CREATE INDEX idx_pending_drops_request ON pending_drops (request);

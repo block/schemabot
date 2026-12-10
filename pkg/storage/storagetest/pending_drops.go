@@ -186,6 +186,37 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		assert.Equal(t, second.LeaseToken, held.LeaseToken)
 	})
 
+	// Only the grouped create path records pending drops. Every other create
+	// path refuses an apply that asks for them, and a dispatched plane's own
+	// apply, which creates through CreateWithTasksAndOperations without the
+	// flag, records none.
+	t.Run("OnlyTheGroupedCreatePathRecordsPendingDrops", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		refusal := "pending drops are recorded only by CreateWithGroupedOperations"
+
+		apply := pendingDropApply(t, store, "apply-pd-create", state.Apply.Pending)
+		_, err := store.Applies().Create(ctx, apply)
+		require.ErrorContains(t, err, refusal)
+
+		apply = pendingDropApply(t, store, "apply-pd-create-tasks", state.Apply.Pending)
+		_, err = store.Applies().CreateWithTasks(ctx, apply, []*storage.Task{dropTask(apply, "t-ct", "shop", "orders", state.Task.Pending)})
+		require.ErrorContains(t, err, refusal)
+
+		apply = pendingDropApply(t, store, "apply-pd-create-ops", state.Apply.Pending)
+		tasks := []*storage.Task{dropTask(apply, "t-co", "shop", "orders", state.Task.Pending)}
+		operations := []*storage.ApplyOperation{{Deployment: "primary", Target: "db-a", State: state.ApplyOperation.Pending}}
+		_, err = store.Applies().CreateWithTasksAndOperations(ctx, apply, tasks, operations)
+		require.ErrorContains(t, err, refusal)
+
+		apply.RecordsPendingDrops = false
+		applyID, err := store.Applies().CreateWithTasksAndOperations(ctx, apply, tasks, operations)
+		require.NoError(t, err)
+		drops, err := store.PendingDrops().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		assert.Empty(t, drops, "a dispatched plane's apply records no drops")
+	})
+
 	// The lease holder records a confirmed copy, and a write that changes
 	// nothing is not mistaken for a lost lease.
 	t.Run("UpdateTargetRecordsTheConfirmedCopy", func(t *testing.T) {
@@ -250,6 +281,38 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		_, err = drops.ClaimNext(ctx, "driver-1", storage.PendingDropArmConfirm)
 		require.Error(t, err)
 	})
+}
+
+// TestStalePendingDropLeaseIsTakenOver proves that a driver that stopped
+// heartbeating gives its drop up: once backdate ages the drop's lease
+// heartbeat past ApplyLeaseStaleAfter, a second driver claims it with a new
+// token and the first driver's writes are refused. Aging the heartbeat takes
+// raw SQL, which the storage interface cannot express, so each dialect suite
+// runs this with its own backdate.
+func TestStalePendingDropLeaseIsTakenOver(t *testing.T, store storage.Storage, backdate func(t *testing.T, pendingDropID int64)) {
+	ctx := t.Context()
+	drop, _ := claimedSettledDrop(t, store, "apply-pd-stale")
+
+	second, err := store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmConfirm)
+	require.NoError(t, err)
+	require.Nil(t, second, "a fresh lease is not claimable")
+
+	backdate(t, drop.ID)
+	second, err = store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmConfirm)
+	require.NoError(t, err)
+	require.NotNil(t, second, "a stale lease is claimable")
+	assert.Equal(t, drop.ID, second.ID)
+	assert.Equal(t, "driver-2", second.LeaseOwner)
+	assert.NotEqual(t, drop.LeaseToken, second.LeaseToken)
+
+	require.ErrorIs(t, store.PendingDrops().Heartbeat(ctx, drop), storage.ErrPendingDropLeaseLost)
+	held, err := store.PendingDrops().Get(ctx, drop.DropIdentifier)
+	require.NoError(t, err)
+	assert.Equal(t, second.LeaseToken, held.LeaseToken)
+
+	third, err := store.PendingDrops().ClaimNext(ctx, "driver-3", storage.PendingDropArmConfirm)
+	require.NoError(t, err)
+	assert.Nil(t, third, "the takeover stamps a fresh heartbeat")
 }
 
 // pendingDropApply returns an apply on a fresh lock, flagged as admitted on
