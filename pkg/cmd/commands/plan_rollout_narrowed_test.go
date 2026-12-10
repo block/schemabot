@@ -33,7 +33,7 @@ func narrowedPlanWithRollout() *apitypes.PlanResponse {
 				{Members: paymentsTargets(2, 2), Changes: addColumnTo("tier")},
 			},
 			Attention: []*apitypes.PlanMemberAttentionResponse{
-				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned; see server logs for the cause, then plan again"},
+				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned. See server logs for the cause, then plan again"},
 			},
 		},
 	}

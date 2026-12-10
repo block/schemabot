@@ -45,12 +45,13 @@ type CLI struct {
 	Local       commands.LocalCmd     `cmd:"" help:"Inspect or stop the local runtime for the active profile" group:"setup"`
 	ShowVersion VersionCmd            `cmd:"" name:"version" help:"Show version information" group:"setup"`
 
-	Databases commands.DatabasesCmd `cmd:"" help:"List configured databases" group:"explore"`
-	Pull      commands.PullCmd      `cmd:"" help:"Return live schema from a source environment" group:"explore"`
-	Onboard   commands.OnboardCmd   `cmd:"" help:"Pull live schema into a new declarative schema directory" group:"explore"`
-	Status    commands.StatusCmd    `cmd:"" help:"Show schema change status" group:"explore"`
-	Plans     commands.PlansCmd     `cmd:"" name:"list-plans" help:"List recently generated schema change plans" group:"explore"`
-	Logs      commands.LogsCmd      `cmd:"" help:"View apply logs" group:"explore"`
+	Databases    commands.DatabasesCmd    `cmd:"" help:"List configured databases" group:"explore"`
+	Pull         commands.PullCmd         `cmd:"" help:"Return live schema from a source environment" group:"explore"`
+	Onboard      commands.OnboardCmd      `cmd:"" help:"Pull live schema into a new declarative schema directory" group:"explore"`
+	Status       commands.StatusCmd       `cmd:"" help:"Show schema change status" group:"explore"`
+	Plans        commands.PlansCmd        `cmd:"" name:"list-plans" help:"List recently generated schema change plans" group:"explore"`
+	Logs         commands.LogsCmd         `cmd:"" help:"View apply logs" group:"explore"`
+	PendingDrops commands.PendingDropsCmd `cmd:"" name:"pending-drops" help:"List tables held in the pending drops quarantine" group:"explore"`
 
 	Plan  commands.PlanCmd  `cmd:"" help:"Create a schema change plan" group:"change"`
 	Apply commands.ApplyCmd `cmd:"" help:"Apply schema changes" group:"change"`
@@ -451,7 +452,7 @@ func usesLocalRuntime(command string, cli *CLI) bool {
 		return false
 	}
 	switch parts[0] {
-	case "plan", "onboard", "pull", "apply", "progress", "cutover", "stop", "cancel", "start", "release", "revert", "skip-revert", "rollback", "databases", "unlock", "locks", "freeze", "unfreeze", "logs", "status", "list-plans":
+	case "plan", "onboard", "pull", "apply", "progress", "cutover", "stop", "cancel", "start", "release", "revert", "skip-revert", "rollback", "databases", "unlock", "locks", "freeze", "unfreeze", "logs", "status", "list-plans", "pending-drops":
 		return true
 	case "storage":
 		// A storage subcommand reaches its database either through the API or

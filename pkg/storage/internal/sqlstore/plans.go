@@ -17,7 +17,7 @@ import (
 
 // planColumns lists all columns for SELECT queries.
 const planColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, posting_at, shown_at, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, narrowed_to_shards, posting_at, shown_at, created_at`
 
 // planListColumns matches planColumns except schema_files, which is replaced
 // by a NULL placeholder so the scan shape stays identical. schema_files holds
@@ -25,7 +25,7 @@ const planColumns = `id, plan_identifier, database_name, database_type,
 // listings never need it, so List leaves SchemaFiles unhydrated rather than
 // transferring megabytes per page.
 const planListColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, posting_at, shown_at, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, narrowed_to_shards, posting_at, shown_at, created_at`
 
 // planStore implements storage.PlanStore using MySQL.
 type planStore struct {
@@ -54,10 +54,15 @@ func (s *planStore) Create(ctx context.Context, plan *storage.Plan) (int64, erro
 		return 0, fmt.Errorf("marshal plan direct execution policy: %w", err)
 	}
 
+	narrowedToShardsJSON, err := marshalPlanNarrowedToShards(plan.NarrowedToShards)
+	if err != nil {
+		return 0, fmt.Errorf("marshal plan shard narrowing: %w", err)
+	}
+
 	id, err := s.identity.InsertID(ctx, s.db, `
-		INSERT INTO plans (plan_identifier, database_name, database_type, deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, plan.PlanIdentifier, plan.Database, plan.DatabaseType, plan.Deployment, plan.Target, plan.Repository, plan.PullRequest, plan.SchemaPath, plan.Environment, string(schemaFilesJSON), string(planDataJSON), plan.HeadSHA, plan.PrimaryPlanIdentifier, directExecutionJSON, plan.NarrowedTo, plan.CreatedAt)
+		INSERT INTO plans (plan_identifier, database_name, database_type, deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, narrowed_to_shards, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, plan.PlanIdentifier, plan.Database, plan.DatabaseType, plan.Deployment, plan.Target, plan.Repository, plan.PullRequest, plan.SchemaPath, plan.Environment, string(schemaFilesJSON), string(planDataJSON), plan.HeadSHA, plan.PrimaryPlanIdentifier, directExecutionJSON, plan.NarrowedTo, narrowedToShardsJSON, plan.CreatedAt)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
 			return 0, storage.ErrPlanIDExists
@@ -369,6 +374,7 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 	var schemaFilesJSON []byte
 	var planDataJSON []byte
 	var directExecutionJSON []byte
+	var narrowedToShardsJSON []byte
 	var postingAt, shownAt sql.NullTime
 
 	err := s.Scan(
@@ -388,6 +394,7 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		&plan.PrimaryPlanIdentifier,
 		&directExecutionJSON,
 		&plan.NarrowedTo,
+		&narrowedToShardsJSON,
 		&postingAt,
 		&shownAt,
 		&plan.CreatedAt,
@@ -420,6 +427,14 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		}
 	}
 
+	// NULL is a plan of every shard it changes, including every plan stored
+	// before the column existed.
+	if len(narrowedToShardsJSON) > 0 {
+		if err := json.Unmarshal(narrowedToShardsJSON, &plan.NarrowedToShards); err != nil {
+			return nil, fmt.Errorf("unmarshal plan shard narrowing: %w", err)
+		}
+	}
+
 	if postingAt.Valid {
 		plan.PostingAt = &postingAt.Time
 	}
@@ -428,6 +443,20 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 	}
 
 	return &plan, nil
+}
+
+// marshalPlanNarrowedToShards renders a plan's shard narrowing for storage. A
+// plan of every shard it changes is stored as NULL, the same value every plan
+// stored before the column existed reads back as.
+func marshalPlanNarrowedToShards(shards []string) (any, error) {
+	if len(shards) == 0 {
+		return nil, nil
+	}
+	data, err := json.Marshal(shards)
+	if err != nil {
+		return nil, err
+	}
+	return string(data), nil
 }
 
 // marshalPlanDirectExecution renders a plan's recorded policy for storage. No

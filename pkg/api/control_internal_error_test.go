@@ -99,8 +99,8 @@ func TestAuthoredControlFailureMessage(t *testing.T) {
 		},
 		{
 			name:     "a wrapped engine-unavailable answer shows its own text",
-			err:      fmt.Errorf("execute cutover: %w", controlHTTPCodeErrorf(http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, "the engine for apply %s is not available; retry in a moment", "apply-123")),
-			want:     "the engine for apply apply-123 is not available; retry in a moment",
+			err:      fmt.Errorf("execute cutover: %w", controlHTTPCodeErrorf(http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, "the engine for apply %s is not available. Retry in a moment", "apply-123")),
+			want:     "the engine for apply apply-123 is not available. Retry in a moment",
 			authored: true,
 		},
 		{
@@ -334,7 +334,7 @@ func TestStopOfPostgresApplyIsRefusedBeforeItIsRecorded(t *testing.T) {
 			operations: &staticApplyOperationStore{err: errors.New(sensitiveControlFailure)},
 			code:       apitypes.ErrCodeStopUnsupported,
 			want: "PostgreSQL can't pause a schema change. If it is a single index build, end it with " + cancel +
-				"; anything else finishes on its own. To follow it: " + progress + ".",
+				". Anything else finishes on its own. To follow it: " + progress + ".",
 		},
 	}
 	for _, tt := range tests {
@@ -403,7 +403,7 @@ func TestControlRoutesKeepRefusalTextOn4xx(t *testing.T) {
 	w, resp := postControlRoute(t, svc, "/api/stop")
 
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-	assert.Equal(t, "stop rejected: stop is not supported for this schema change; use cancel to permanently cancel it", resp.Error)
+	assert.Equal(t, "stop rejected: stop is not supported for this schema change. Use cancel to permanently cancel it", resp.Error)
 
 	// A coded refusal keeps its code, which the CLI acts on.
 	coded := httptest.NewRecorder()
@@ -545,7 +545,7 @@ func TestRollbackPlanAnswerCarriesOnlyRefusals(t *testing.T) {
 func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 	apply := activeTestApply("apply-internal-error")
 	wrappedCause := terminalControlf("rollback plan for database %q: %w", "testdb", errors.New(sensitiveControlFailure))
-	authored := terminalControlf("plan %s is missing server-side routing metadata field %q; create a new plan and retry rollback", "plan-1", "target")
+	authored := terminalControlf("plan %s is missing server-side routing metadata field %q. Create a new plan and retry rollback", "plan-1", "target")
 	tests := []struct {
 		name            string
 		opName          string
@@ -559,7 +559,7 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           apply,
 			err:             wrappedCause,
-			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. A SchemaBot operator can find the cause in the server log.",
+			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. Whoever runs SchemaBot can find the cause in the server log.",
 			wantLogContains: "user:pass",
 		},
 		{
@@ -567,7 +567,7 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           nil,
 			err:             wrappedCause,
-			wantMsg:         "rollback plan failed: SchemaBot hit an internal error. No rollback was started. A SchemaBot operator can find the cause in the server log.",
+			wantMsg:         "rollback plan failed: SchemaBot hit an internal error. No rollback was started. Whoever runs SchemaBot can find the cause in the server log.",
 			wantLogContains: "user:pass",
 		},
 		{
@@ -575,15 +575,15 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           apply,
 			err:             authored,
-			wantMsg:         `rollback plan failed: plan plan-1 is missing server-side routing metadata field "target"; create a new plan and retry rollback`,
-			wantLogContains: "create a new plan and retry rollback",
+			wantMsg:         `rollback plan failed: plan plan-1 is missing server-side routing metadata field "target". Create a new plan and retry rollback`,
+			wantLogContains: "Create a new plan and retry rollback",
 		},
 		{
 			name:            "an error formatted without %w is still a cause",
 			opName:          "rollback plan",
 			apply:           apply,
 			err:             terminalControlf("rollback plan for database %q: %v", "testdb", errors.New(sensitiveControlFailure)),
-			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. A SchemaBot operator can find the cause in the server log.",
+			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. Whoever runs SchemaBot can find the cause in the server log.",
 			wantLogContains: "user:pass",
 		},
 		{
@@ -591,7 +591,7 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           apply,
 			err:             terminalControlf("rollback plan for database %q: %w and %w", "testdb", errors.New("first"), errors.New(sensitiveControlFailure)),
-			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. A SchemaBot operator can find the cause in the server log.",
+			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. Whoever runs SchemaBot can find the cause in the server log.",
 			wantLogContains: "user:pass",
 		},
 		{
@@ -607,7 +607,7 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           apply,
 			err:             fmt.Errorf("load rollback source: %w: %s", authored, sensitiveControlFailure),
-			wantMsg:         `rollback plan failed: plan plan-1 is missing server-side routing metadata field "target"; create a new plan and retry rollback`,
+			wantMsg:         `rollback plan failed: plan plan-1 is missing server-side routing metadata field "target". Create a new plan and retry rollback`,
 			wantLogContains: "user:pass",
 		},
 	}

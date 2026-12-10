@@ -55,7 +55,7 @@ func TestTableChangesRecordsTheReviewedAdoption(t *testing.T) {
 	unrecorded := plan(nil)
 	assert.Empty(t, unrecorded.Metadata)
 	assert.Equal(t, engine.ExecutionModeBlocked, unrecorded.ExecutionMode)
-	assert.Equal(t, `statement for table "orders" makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed; make the change outside SchemaBot`, unrecorded.ModeReason)
+	assert.Equal(t, `statement for table "orders" makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed. Make the change outside SchemaBot`, unrecorded.ModeReason)
 
 	other := schemadiff.IndexAdoption{Index: "orders_other_idx", Def: index.Def}
 	mismatched := plan(&other)
@@ -78,7 +78,7 @@ func TestValidateOptimisticApplyReadsTheReviewedAdoption(t *testing.T) {
 
 	_, err := validateOptimisticApply(request(reviewedAdoptionSQL, nil))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan has no record of the index this statement's constraint takes over; re-plan and apply again`)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan has no record of the index this statement's constraint takes over. Re-plan and apply again`)
 
 	_, err = validateOptimisticApply(request(reviewedAdoptionSQL, map[string]string{reviewedAdoptionMetadataKey: `{"Index":"orders_other_idx","Def":"x"}`}))
 	require.Error(t, err)
@@ -112,11 +112,11 @@ func TestIndexReplacementForApplyReadsOnlyAnIndexDrop(t *testing.T) {
 
 	_, err = indexReplacementForApply("app", change(`{"index":"orders_email_key_new","def":"x"}`), nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan records a replacement index on a statement that drops no index; re-plan and apply again`)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan records a replacement index on a statement that drops no index. Re-plan and apply again`)
 
 	_, err = indexReplacementForApply("app", change(`{"index":"orders_email_key_new"}`), droppedIndex)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan's record of the index that replaces "orders_email_key" is unreadable; re-plan and apply again`)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan's record of the index that replaces "orders_email_key" is unreadable. Re-plan and apply again`)
 
 	got, err := indexReplacementForApply("app", change(`{"index":"orders_email_key_new","def":"CREATE UNIQUE INDEX orders_email_key_new ON public.orders USING btree (lower(email))"}`), droppedIndex)
 	require.NoError(t, err)
@@ -150,9 +150,9 @@ func TestIndexRenameRecordTravelsFromPlanToApply(t *testing.T) {
 
 	_, err = indexRenameForApply("app", tc, "DROP INDEX public.orders_email_key")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan records an index rename on a statement that renames no index; re-plan and apply again`)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan records an index rename on a statement that renames no index. Re-plan and apply again`)
 
 	_, err = indexRenameForApply("app", engine.TableChange{Table: "orders", Metadata: map[string]string{indexRenameMetadataKey: `{"Index":"orders_email_key_new"}`}}, renameSQL)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan's record of the index this statement renames is unreadable; re-plan and apply again`)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan's record of the index this statement renames is unreadable. Re-plan and apply again`)
 }
