@@ -157,7 +157,7 @@ func TestServerEngineMetadataAppliesServerDirectExecutionPolicy(t *testing.T) {
 		DirectExecution: &api.DirectExecutionConfig{Enabled: true, MaxTableRows: 10000, LockAcquisitionTimeout: "10s"},
 	}
 
-	metadata, err := serverEngineMetadata(config, map[string]string{"organization": "acme"}, storage.DatabaseTypeMySQL)
+	metadata, err := serverEngineMetadata(config, map[string]string{"organization": "acme"}, storage.DatabaseTypeMySQL, tern.PendingDropsCleanupOff)
 
 	require.NoError(t, err)
 	assert.Equal(t, "true", metadata[engine.MetadataDirectExecution])
@@ -179,7 +179,7 @@ func TestServerEngineMetadataLeavesATargetsOwnDirectExecutionPolicyWhole(t *test
 			config := &api.ServerConfig{DirectExecution: serverPolicy}
 
 			resolved := map[string]string{engine.MetadataDirectExecution: "true"}
-			metadata, err := serverEngineMetadata(config, resolved, storage.DatabaseTypeMySQL)
+			metadata, err := serverEngineMetadata(config, resolved, storage.DatabaseTypeMySQL, tern.PendingDropsCleanupOff)
 			require.NoError(t, err)
 			assert.Equal(t, "true", metadata[engine.MetadataDirectExecution])
 			assert.NotContains(t, metadata, engine.MetadataDirectExecutionMaxTableRows,
@@ -191,7 +191,7 @@ func TestServerEngineMetadataLeavesATargetsOwnDirectExecutionPolicyWhole(t *test
 			// A target stating only a byte bound has stated its policy too, so
 			// the server-wide grant is not merged in to enable it.
 			bytesOnly := map[string]string{engine.MetadataDirectExecutionMaxTableBytes: "1048576"}
-			metadata, err = serverEngineMetadata(config, bytesOnly, storage.DatabaseTypeMySQL)
+			metadata, err = serverEngineMetadata(config, bytesOnly, storage.DatabaseTypeMySQL, tern.PendingDropsCleanupOff)
 			require.NoError(t, err)
 			assert.Equal(t, "1048576", metadata[engine.MetadataDirectExecutionMaxTableBytes])
 			assert.NotContains(t, metadata, engine.MetadataDirectExecution, "the server-wide grant does not enable a target that stated its own policy")
@@ -216,7 +216,7 @@ func TestServerEngineMetadataKeepsAnEnvironmentsOptOutOverTheServerPolicy(t *tes
 	)
 	require.NoError(t, err)
 
-	metadata, err := serverEngineMetadata(config, optedOut, storage.DatabaseTypeMySQL)
+	metadata, err := serverEngineMetadata(config, optedOut, storage.DatabaseTypeMySQL, tern.PendingDropsCleanupOff)
 
 	require.NoError(t, err)
 	assert.Equal(t, "false", metadata[engine.MetadataDirectExecution],
@@ -227,7 +227,7 @@ func TestServerEngineMetadataKeepsAnEnvironmentsOptOutOverTheServerPolicy(t *tes
 // With no policy configured, the engine receives the default: enabled,
 // bounded by table size.
 func TestServerEngineMetadataCarriesTheDefaultDirectExecutionPolicy(t *testing.T) {
-	metadata, err := serverEngineMetadata(&api.ServerConfig{}, nil, storage.DatabaseTypeMySQL)
+	metadata, err := serverEngineMetadata(&api.ServerConfig{}, nil, storage.DatabaseTypeMySQL, tern.PendingDropsCleanupOff)
 
 	require.NoError(t, err)
 	assert.Equal(t, "true", metadata[engine.MetadataDirectExecution])
@@ -240,7 +240,7 @@ func TestServerEngineMetadataCarriesTheDefaultDirectExecutionPolicy(t *testing.T
 func TestServerEngineMetadataCarriesAServerOptOut(t *testing.T) {
 	config := &api.ServerConfig{DirectExecution: &api.DirectExecutionConfig{Enabled: false}}
 
-	metadata, err := serverEngineMetadata(config, nil, storage.DatabaseTypeMySQL)
+	metadata, err := serverEngineMetadata(config, nil, storage.DatabaseTypeMySQL, tern.PendingDropsCleanupOff)
 
 	require.NoError(t, err)
 	assert.Equal(t, "false", metadata[engine.MetadataDirectExecution])
@@ -255,7 +255,7 @@ func TestServerEngineMetadataSkipsDirectExecutionForOtherEngines(t *testing.T) {
 		DirectExecution: &api.DirectExecutionConfig{Enabled: true, MaxTableRows: 10000},
 	}
 
-	metadata, err := serverEngineMetadata(config, nil, storage.DatabaseTypeVitess)
+	metadata, err := serverEngineMetadata(config, nil, storage.DatabaseTypeVitess, tern.PendingDropsCleanupOff)
 
 	require.NoError(t, err)
 	assert.NotContains(t, metadata, engine.MetadataDirectExecution)
@@ -269,7 +269,7 @@ func TestServerEngineMetadataDoesNotMutateResolvedMetadata(t *testing.T) {
 	}
 	resolved := map[string]string{"organization": "acme"}
 
-	_, err := serverEngineMetadata(config, resolved, storage.DatabaseTypeMySQL)
+	_, err := serverEngineMetadata(config, resolved, storage.DatabaseTypeMySQL, tern.PendingDropsCleanupOff)
 
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"organization": "acme"}, resolved)
@@ -428,13 +428,28 @@ func TestBuildGRPCTernClientCarriesTheEnvironmentsTableOwner(t *testing.T) {
 	assert.Equal(t, "app_owner", local.TableOwner())
 }
 
-// A resolved target reports that no cleaner reaps it, because the cleaner
-// reaps only configured targets, so the list never promises a drop that will
-// not happen.
-func TestServerEngineMetadataReportsNoCleanupForResolvedTargets(t *testing.T) {
+// A resolved target reports that this deployment does not reap it, because
+// the cleaner reaps only configured targets, so the list never promises a
+// drop that will not happen. A single-database data plane serves the target
+// its own cleaner reaps, and reports the cleaner's mode for it.
+func TestLocalClientsReportWhetherThisDeploymentReapsTheTarget(t *testing.T) {
 	enabled := true
 	config := &api.ServerConfig{PendingDrops: api.PendingDropsConfig{Enabled: &enabled}}
-	metadata, err := serverEngineMetadata(config, nil, storage.DatabaseTypeMySQL)
-	require.NoError(t, err)
-	assert.Equal(t, tern.PendingDropsCleanupOff, metadata[tern.PendingDropsCleanupMetadataKey])
+	cleanup := func(t *testing.T, factory tern.LocalClientFactory) string {
+		t.Helper()
+		client, err := factory(tern.LocalConfig{Database: "orders", Type: storage.DatabaseTypeMySQL, TargetDSN: "root@tcp(127.0.0.1:3306)/orders"}, nil, slog.Default())
+		require.NoError(t, err)
+		local, ok := client.(*tern.LocalClient)
+		require.True(t, ok)
+		return local.Metadata()[tern.PendingDropsCleanupMetadataKey]
+	}
+
+	assert.Equal(t, tern.PendingDropsCleanupOff, cleanup(t, grpcLocalClientFactory(config, nil, nil)), "a resolved target")
+
+	configured := &api.EnvironmentConfig{DSN: "root@tcp(127.0.0.1:3306)/orders"}
+	assert.Equal(t, tern.PendingDropsCleanupDrops, cleanup(t, localClientFactory(config, nil, nil, config.PendingDropsCleanupFor(configured))), "the single database's own target")
+
+	config.PendingDrops.DryRun = true
+	assert.Equal(t, tern.PendingDropsCleanupDryRun, config.PendingDropsCleanupFor(configured))
+	assert.Equal(t, tern.PendingDropsCleanupOff, config.PendingDropsCleanupFor(nil))
 }

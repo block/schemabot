@@ -259,8 +259,8 @@ func TestPendingDropsCleanupFor(t *testing.T) {
 		"target the cleaner skips": {config: PendingDropsConfig{Enabled: &enabled}, env: routed, want: tern.PendingDropsCleanupOff},
 	} {
 		t.Run(name, func(t *testing.T) {
-			svc := New(nil, &ServerConfig{PendingDrops: tc.config}, nil, slog.New(slog.DiscardHandler))
-			assert.Equal(t, tc.want, svc.pendingDropsCleanupFor(tc.env))
+			config := &ServerConfig{PendingDrops: tc.config}
+			assert.Equal(t, tc.want, config.PendingDropsCleanupFor(&tc.env))
 		})
 	}
 }

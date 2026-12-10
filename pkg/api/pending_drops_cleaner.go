@@ -180,17 +180,19 @@ func (s *Service) pendingDropsTargetCounts() (local, routed int) {
 	return local, routed
 }
 
-// pendingDropsCleanupFor reports what this process's cleaner does with the
+// PendingDropsCleanupFor reports whether this process's cleaner reaps the
 // expired copies on envConfig's target, using the same conditions that decide
-// whether the cleaner starts and which targets it reaps.
-func (s *Service) pendingDropsCleanupFor(envConfig EnvironmentConfig) string {
+// whether the cleaner starts and which targets it reaps. A nil envConfig is a
+// target this process does not configure, such as one a target resolver
+// returns, which the cleaner never reaps.
+func (c *ServerConfig) PendingDropsCleanupFor(envConfig *EnvironmentConfig) string {
 	switch {
-	case !s.config.PendingDropsCleanupEnabled():
+	case !c.PendingDropsCleanupEnabled():
 		return tern.PendingDropsCleanupOff
-	case !envConfig.HasLocalDSN():
-		// The cleaner reaps only targets with a local DSN.
+	case envConfig == nil, !envConfig.HasLocalDSN():
+		// The cleaner reaps only targets configured with a local DSN.
 		return tern.PendingDropsCleanupOff
-	case s.config.PendingDrops.DryRun:
+	case c.PendingDrops.DryRun:
 		return tern.PendingDropsCleanupDryRun
 	default:
 		return tern.PendingDropsCleanupDrops
