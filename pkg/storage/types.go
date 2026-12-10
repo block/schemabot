@@ -2895,6 +2895,32 @@ func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error
 	return supersedesControlCommand(commandID, recorded), nil
 }
 
+// CommandRecordOutcome is what ControlRequestStore.RecordCommandOnObserved did
+// with the command it was asked to record.
+type CommandRecordOutcome string
+
+const (
+	// CommandRecorded means the command is now the one the request carries.
+	CommandRecorded CommandRecordOutcome = "recorded"
+	// CommandKept means the request keeps the command it already carries,
+	// because the given command is the same, an earlier one from the same
+	// origin, one with no order against it, or none at all.
+	CommandKept CommandRecordOutcome = "kept"
+	// CommandRevisionMoved means the request was re-armed after the caller read
+	// it. It is a later request and is left as it is.
+	CommandRevisionMoved CommandRecordOutcome = "revision_moved"
+	// CommandRequestMissing means the apply has no request for the operation.
+	CommandRequestMissing CommandRecordOutcome = "request_missing"
+)
+
+// CommandRecord is the answer of ControlRequestStore.RecordCommandOnObserved.
+// Request is the request as it stands after the call, in whatever status it
+// has reached, and is nil when Outcome is CommandRequestMissing.
+type CommandRecord struct {
+	Outcome CommandRecordOutcome
+	Request *ApplyControlRequest
+}
+
 // supersedesControlCommand reports whether the recorded command was issued
 // after commandID by the same origin. Ids that do not both parse as
 // NewControlCommandID ids, or come from different origins, have no order.

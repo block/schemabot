@@ -627,7 +627,10 @@ targets are now each planned against their own schema.
 ### Understand a refusal
 
 Changes classified as unsafe require an explicit `--allow-unsafe` opt-in.
-Review the exact DDL and its consequences before providing it. Some changes
+Review the exact DDL and its consequences before providing it. On Vitess, a
+column drop approved this way runs as instant DDL, so it takes effect at once
+and has no revert window. Apply with `--defer-cutover` to keep one; see
+[The revert window](vitess.md#the-revert-window). Some changes
 are unsupported or blocked by the engine; the flag does not make them valid.
 `apply` and `rollback` refuse a blocked plan before they check or take a lock
 or ask for confirmation, for a single target, the whole rollout, or `--target`

@@ -742,14 +742,14 @@ ALTER TABLE app.orders
     ADD COLUMN note text;
 ```
 
-ℹ️ Changes the catalog only; no table rewrite.
+ℹ️ Changes the catalog only. The table is not rewritten.
 
 ```sql
 CREATE INDEX CONCURRENTLY events_note_idx
     ON app.events USING btree (note);
 ```
 
-ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
 
 📋 **Plan**: **1** table to alter, **1** index to create
 
@@ -785,7 +785,7 @@ ALTER TABLE app.orders
     DROP CONSTRAINT orders_coupon_code_not_null_check;
 ```
 
-ℹ️ Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.
+ℹ️ Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten.
 
 📋 **Plan**: **1** table to alter
 
@@ -1249,7 +1249,7 @@ ALTER TABLE orders
   2. Change the column.
   3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
   4. Commit, then plan again.
-  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 📋 **Plan**: **1** table to alter, **1** change refused
 
@@ -1772,7 +1772,7 @@ ALTER TABLE orders
 
 **⛔ Apply rejected**: 1 planned change the engine refuses to execute
 - `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change
-  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 </details>
 
@@ -2753,7 +2753,7 @@ schemabot apply -e production
 
 - `eu` ✅ matches this plan
 - `au` ⚠️ diverged — 1 unexpected, 2 missing change(s) vs this plan
-- `us` ❌ could not verify — diff failed; see server logs
+- `us` ❌ could not verify — diff failed (see the server logs)
 
 ```sql
 CREATE TABLE `users` (
@@ -2785,7 +2785,7 @@ ALTER TABLE `products`
     ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
-📊 **Table sizes** (`eu` only; other targets not shown):
+📊 **Table sizes** (`eu` only):
 - `products`: ~1.1 GB
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -2842,7 +2842,7 @@ ALTER TABLE `products`
     ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
-📊 **Table sizes** (one target only; targets could not be listed):
+📊 **Table sizes** (one target only, because the targets could not be listed):
 - `products`: ~1.1 GB
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -2915,6 +2915,69 @@ ALTER TABLE `products`
 ▶️ **To apply**, comment:
 ```
 schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="plan-posted-again-after-another-apply-changed-it"></a><strong>Plan Posted Again After Another Apply Changed It</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Started at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+⚠️ **The database changed since this PR's plan at 2026-03-14 10:30 UTC, so this plan differs from it**
+- `products` (alter) is new
+
+```sql
+CREATE TABLE `users` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `email` varchar(255) NOT NULL,
+    `created_at` timestamp DEFAULT current_timestamp(),
+    PRIMARY KEY(`id`),
+    INDEX `idx_email`(`email`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint NOT NULL,
+    `total_cents` bigint NOT NULL,
+    `status` varchar(50) NOT NULL DEFAULT 'pending',
+    PRIMARY KEY(`id`),
+    INDEX `idx_user_id`(`user_id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
+```
+
+📊 **Table sizes**:
+- `products`: ~1.1 GB
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
+2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
+
+📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging -d testapp
 ```
 
 </details>
@@ -3632,6 +3695,81 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="rollout-plans-40-targets-each-under-its-own-schema"></a><strong>Rollout Plans (40 Targets, Each Under Its Own Schema)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `shop` | **Type**: `MySQL` | **Schema Name**: `shop`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+<details>
+<summary>Schema Name of each target</summary>
+
+| Target | Schema Name |
+|---|---|
+| `us/shop-001` | `shop_1_production` |
+| `us/shop-002` | `shop_2_production` |
+| `us/shop-003` | `shop_3_production` |
+| `us/shop-004` | `shop_4_production` |
+| `us/shop-005` | `shop_5_production` |
+| `us/shop-006` | `shop_6_production` |
+| `us/shop-007` | `shop_7_production` |
+| `us/shop-008` | `shop_8_production` |
+| `us/shop-009` | `shop_9_production` |
+| `us/shop-010` | `shop_10_production` |
+| `us/shop-011` | `shop_11_production` |
+| `us/shop-012` | `shop_12_production` |
+| `us/shop-013` | `shop_13_production` |
+| `us/shop-014` | `shop_14_production` |
+| `us/shop-015` | `shop_15_production` |
+| `us/shop-016` | `shop_16_production` |
+| `us/shop-017` | `shop_17_production` |
+| `us/shop-018` | `shop_18_production` |
+| `us/shop-019` | `shop_19_production` |
+| `us/shop-020` | `shop_20_production` |
+| `us/shop-021` | `shop_21_production` |
+| `us/shop-022` | `shop_22_production` |
+| `us/shop-023` | `shop_23_production` |
+| `us/shop-024` | `shop_24_production` |
+| `us/shop-025` | `shop_25_production` |
+| `us/shop-026` | `shop_26_production` |
+| `us/shop-027` | `shop_27_production` |
+| `us/shop-028` | `shop_28_production` |
+| `us/shop-029` | `shop_29_production` |
+| `us/shop-030` | `shop_30_production` |
+| `us/shop-031` | `shop_31_production` |
+| `us/shop-032` | `shop_32_production` |
+| `us/shop-033` | `shop_33_production` |
+| `us/shop-034` | `shop_34_production` |
+| `us/shop-035` | `shop_35_production` |
+| `us/shop-036` | `shop_36_production` |
+| `us/shop-037` | `shop_37_production` |
+| `us/shop-038` | `shop_38_production` |
+| `us/shop-039` | `shop_39_production` |
+| `us/shop-040` | `shop_40_production` |
+
+</details>
+
+```sql
+ALTER TABLE `orders`
+    ADD COLUMN `gift_note` varchar(255) NULL;
+```
+
+📋 **Plan**: **1** table to alter · rolling out to all 40 targets
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production
+```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-copy-discarded-on-another-target-paused"></a><strong>Rollout Plans (Copy Discarded On Another Target, Paused)</strong></summary>
 
 
@@ -3783,7 +3921,7 @@ schemabot apply -e production
 
 - `us/testapp_1` ✅ planned against its own schema
 - `us/testapp_2` ✅ planned against its own schema
-- `us/testapp_3` ❌ could not plan — diff failed; see server logs
+- `us/testapp_3` ❌ could not plan — diff failed (see the server logs)
 
 ```sql
 ALTER TABLE `orders`
@@ -3795,7 +3933,7 @@ ALTER TABLE `users`
     ADD INDEX `idx_email`(`email`);
 ```
 
-📊 **Table sizes** (`us/testapp_1` only; other targets not shown):
+📊 **Table sizes** (`us/testapp_1` only):
 - `orders`: ~610 MB
 - `users`: ~95.0 MB
 
@@ -4035,7 +4173,7 @@ schemabot apply -e staging
 
 ## Schema Change Apply — Staging
 
-⚠️ **This comment was too large to post.** SchemaBot rendered it at 84,801 bytes and GitHub accepts at most 65,536 in one comment, so this notice took its place. The schema change itself is unaffected; only this view of it is missing.
+⚠️ **This comment was too large to post.** SchemaBot rendered it at 84,801 bytes and GitHub accepts at most 65,536 in one comment, so this notice took its place. The schema change itself is unaffected. Only this view of it is missing.
 
 **What to do next:** the desired schema is in this PR's schema files, and an apply's progress is available from the CLI with `schemabot status -e staging`. The server logs record the rendering with this PR's identifiers.
 <!-- schemabot:offer-support-channel -->
@@ -4218,7 +4356,7 @@ This repository is too large for GitHub to return its full tree, so SchemaBot se
 
 This SchemaBot instance has no `payments` entry under `databases` in its server configuration, so it cannot plan or apply schema changes for it. A `schemabot.yaml` declaring `database: payments` is not enough on its own: the database also has to be configured on the SchemaBot server.
 
-Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or ask a SchemaBot operator to configure the database.
+Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or ask whoever runs SchemaBot to configure the database.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4235,7 +4373,7 @@ Check that the database name, from `-d` or from `schemabot.yaml`, matches one th
 
 The staging SchemaBot deployment has no `ledger` entry under `databases`, and this schema directory is not under any path it expects another deployment to report on.
 
-If `ledger` is new to SchemaBot, ask a SchemaBot operator to register it with this schema directory. If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.
+If `ledger` is new to SchemaBot, ask whoever runs SchemaBot to register it with this schema directory. If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4255,7 +4393,7 @@ The staging SchemaBot deployment has none of these databases under `databases`, 
 - `services/ledger/schema` declares database `ledger`
 - `services/payments/schema` declares database `payments`
 
-For each database that is new to SchemaBot, ask a SchemaBot operator to register it with its schema directory. For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it.
+For each database that is new to SchemaBot, ask whoever runs SchemaBot to register it with its schema directory. For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4272,7 +4410,7 @@ For each database that is new to SchemaBot, ask a SchemaBot operator to register
 
 The SchemaBot server configures `payments` to accept schema changes from other repositories only: this repository is not in the database's `allowed_repos`, so no `schemabot.yaml` in it can manage the database and none was searched.
 
-Ask a SchemaBot operator to add this repository to the database's `allowed_repos` if it should manage the database, or check that the database name, from `-d` or from `schemabot.yaml`, names the right database.
+Ask whoever runs SchemaBot to add this repository to the database's `allowed_repos` if it should manage the database, or check that the database name, from `-d` or from `schemabot.yaml`, names the right database.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4289,7 +4427,7 @@ Ask a SchemaBot operator to add this repository to the database's `allowed_repos
 
 GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server, and it has none it can search exhaustively for `payments`: the database is not configured on this instance, or its `allowed_dirs` leave the location of its config open.
 
-Ask a SchemaBot operator to configure the database with an `allowed_dirs` entry naming its schema directory, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
+Ask whoever runs SchemaBot to configure the database with an `allowed_dirs` entry naming its schema directory, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4333,7 +4471,7 @@ This PR changes schema under the following path(s), which SchemaBot is not confi
 
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
-If SchemaBot should manage them, ask a SchemaBot operator to add the directory to the database's `allowed_dirs` in the server config; otherwise remove these schema changes from this PR.
+If SchemaBot should manage them, ask whoever runs SchemaBot to add the directory to the database's `allowed_dirs` in the server config. Otherwise, remove these schema changes from this PR.
 <!-- schemabot:offer-support-channel -->
 
 > 💬 Support: [#schema-help](https://chat.example.com/schema-help).
@@ -4422,7 +4560,7 @@ A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume
 
 *Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
 
-A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.
+A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.
 </details>
 
 <details>
@@ -4756,7 +4894,7 @@ Options: ⏸️ Defer Cutover
 📋 Plan: 4 changes refused
 
 ⛔ Cannot apply: 4 changes the engine refuses to execute
-  - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+  - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 
 ```
@@ -5024,7 +5162,7 @@ Apply in progress
 
 Plan failed
 
-SchemaBot cannot determine whether this PR contains managed schema changes. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. SchemaBot fails this check closed rather than planning from a partial diff, and retrying the check returns the same incomplete list. Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request.
+SchemaBot cannot determine whether this PR contains managed schema changes. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. SchemaBot fails this check closed rather than planning from a partial diff, and retrying the check returns the same incomplete list. Split this pull request so GitHub reports the full changed-file list. If it carries schema changes, move them into their own smaller pull request.
 </details>
 
 
@@ -5097,7 +5235,7 @@ The plan comment names each blocked change and why. Rewrite the change into a fo
 
 | Database | Type | Change | Status |
 |----------|------|--------|--------|
-| `orders` | mysql | `shop-002` applied; apply the rest of the environment to finish | Pending |
+| `orders` | mysql | `shop-002` applied. Apply the rest of the environment to finish | Pending |
 
 
 **After `schemabot plan -e production`**
@@ -6248,7 +6386,7 @@ _Requested by @jackjackbits_
 
 **Database**: `testapp`
 
-The pending confirmation is for `staging`, not `production`; nothing was applied.
+The pending confirmation is for `staging`, not `production`. Nothing was applied.
 
 To apply the `staging` plan:
 
@@ -6275,7 +6413,7 @@ _Requested by @jackjackbits_
 
 **Database**: `testapp`
 
-The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed; nothing was applied.
+The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed. Nothing was applied.
 
 To replace that confirmation with a fresh plan and apply it in one step, subject to the environment ordering gate and pausing for `apply-confirm` only if its plan needs it:
 
@@ -6672,7 +6810,7 @@ ALTER TABLE `orders`
 
 ### Error
 
-> Review gate check failed; see server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.
+> Review gate check failed. See the server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -8613,7 +8751,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **Environment**: `staging`
 **Requested by**: @alice
 
-Start request accepted. SchemaBot will resume this schema change; status remains available from the PR progress comment or CLI.
+Start request accepted. SchemaBot will resume this schema change. The PR progress comment and the CLI show its status.
 
 **Tables selected for start**: 1 started, 0 skipped.
 
@@ -8645,7 +8783,7 @@ Start was already requested. SchemaBot will keep the existing start request pend
 **Environment**: `staging`
 **Requested by**: @alice
 
-Cutover request accepted. SchemaBot will complete this schema change; status remains available from the PR progress comment or CLI.
+Cutover request accepted. SchemaBot will complete this schema change. The PR progress comment and the CLI show its status.
 
 </details>
 
@@ -9187,7 +9325,7 @@ schemabot apply -e staging
 
 *Applied by @jackjackbits at 2026-03-15 14:29:00 UTC*
 
-> ❌ **Error:** existing rows in &#34;orders&#34; hold NULL in column &#34;coupon_code&#34;, which NOT NULL does not allow; list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again
+> ❌ **Error:** existing rows in `orders` hold `NULL` in column `coupon_code`, which `NOT NULL` does not allow. List them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`. Give each of them a value, then apply again
 
 1 of 5 statements completed before failure.
 
@@ -9724,7 +9862,7 @@ ALTER TABLE `users`
 **⛔ Rollback rejected**: 1 planned change the engine refuses to execute
 - `users`: Spirit cannot change a primary key, and the table has \~48,200 rows, over the 10,000 row bound for direct execution
 
-SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.
 
 </details>
 
@@ -9755,7 +9893,7 @@ ALTER TABLE app.metrics
 **⛔ Rollback rejected**: 1 planned change the engine refuses to execute
 - `metrics`: retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online
 
-SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.
 
 ⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.
 
@@ -13184,7 +13322,7 @@ schemabot apply -e production
 
 > ❌ **Failed on 6 of 16 shards:**
 > - shards `-10`, `10-20`, `30-40`, `40-50`, `50-60`: Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again.
-> - shard `20-30`: The schema change ran out of time before it finished; see the server logs for the step that timed out.
+> - shard `20-30`: The schema change ran out of time before it finished. See the server logs for the step that timed out.
 
 #### Keyspace `cdb_resolute_sharded`
 
@@ -13202,7 +13340,7 @@ ALTER TABLE `mutes`
 | --- | --- |
 | `-10` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
 | `10-20` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
-| `20-30` | ❌ failed — The schema change ran out of time before it finished; see the server logs for the step that timed out. |
+| `20-30` | ❌ failed — The schema change ran out of time before it finished. See the server logs for the step that timed out. |
 | `30-40` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
 | `40-50` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
 | `50-60` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
@@ -13290,7 +13428,7 @@ To stop this schema change:
 schemabot stop apply-a1b2c3d4e5f6 -e production
 ```
 
-A new apply can retry the failure once this one finishes or is stopped; it plans again from the live schema and runs only what is not applied yet.
+A new apply can retry the failure once this one finishes or is stopped. It plans again from the live schema and runs only what is not applied yet.
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
 
@@ -13564,9 +13702,9 @@ ALTER TABLE `mutes`
 | Shard | Status |
 | --- | --- |
 | `-40` | ❌ failed — resolve shard primary for `-40`: context deadline exceeded |
-| `40-80` | ⏹️ stopped at cutover — -40 failed; copy saved |
-| `80-c0` | ⏹️ stopped at cutover — -40 failed; copy saved |
-| `c0-` | ⏹️ stopped at cutover — -40 failed; copy saved |
+| `40-80` | ⏹️ stopped at cutover — copy saved after -40 failed |
+| `80-c0` | ⏹️ stopped at cutover — copy saved after -40 failed |
+| `c0-` | ⏹️ stopped at cutover — copy saved after -40 failed |
 
 ---
 
@@ -13789,7 +13927,7 @@ To retry once the failure above is resolved — a new apply plans again from the
 
 To stop this schema change:
   schemabot stop apply-multi-a1b2c3d4 -e production
-A new apply can retry the failure once this one finishes or is stopped; it plans again from the live schema and runs only what is not applied yet.
+A new apply can retry the failure once this one finishes or is stopped. It plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -14710,7 +14848,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests from this caller; retry in 1s
+  Error: too many pull requests from this caller. Retry in 1s
 
 ```
 </details>
@@ -14725,7 +14863,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests; this server does not authenticate callers, so every client shares one request budget; retry in 1s
+  Error: too many pull requests. This server does not authenticate callers, so every client shares one request budget. Retry in 1s
 
 ```
 </details>
@@ -14740,7 +14878,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests for this database and environment; retry in 1s
+  Error: too many pull requests for this database and environment. Retry in 1s
 
 ```
 </details>
@@ -14755,7 +14893,7 @@ Content-Type: application/json
 Retry-After: 1
 
 {
-  "error": "too many pull requests for this database and environment; retry in 1s",
+  "error": "too many pull requests for this database and environment. Retry in 1s",
   "error_code": "rate_limited",
   "retry_after_seconds": 1
 }

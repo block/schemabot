@@ -150,7 +150,7 @@ func (h *Handler) executeApply(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "action", actionName, "error", err)
 		h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-			"SchemaBot could not verify the current PR state. The apply was rejected; retry the command.")
+			"SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final PR freshness fetch failure")
 		return
 	}
@@ -776,47 +776,10 @@ func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, pl
 	if err != nil {
 		return nil, fmt.Errorf("load the round the apply re-planned: %w", err)
 	}
-	started := roundWithPrimary(postedPrimary, posted)
-	now := roundWithPrimary(currentPrimary, current)
-	members := make(map[string]struct{}, len(started)+len(now))
-	for member := range started {
-		members[member] = struct{}{}
-	}
-	for member := range now {
-		members[member] = struct{}{}
-	}
-
-	type changedTarget struct {
-		name    string
-		was, is *storage.Plan
-	}
-	var changed []changedTarget
-	for _, member := range slices.Sorted(maps.Keys(members)) {
-		was, is := started[member], now[member]
-		named, round := is, now
-		if named == nil {
-			named, round = was, started
-		}
-		target := changedTarget{name: roundMemberName(named, round), was: was, is: is}
-		if len(targetPlanDriftEntries(target.was, target.is, "")) > 0 {
-			changed = append(changed, target)
-		}
-	}
+	changed := changedRoundTargets(roundWithPrimary(postedPrimary, posted), roundWithPrimary(currentPrimary, current))
 	// One changed target is named in the heading, so its entries need not
 	// repeat it; with several, each entry says which target it is on.
-	var entries []string
-	for _, target := range changed {
-		name := ""
-		if len(changed) > 1 {
-			name = target.name
-		}
-		entries = append(entries, targetPlanDriftEntries(target.was, target.is, name)...)
-	}
-	if len(entries) > planDriftEntryCap {
-		remaining := len(entries) - planDriftEntryCap
-		entries = append(entries[:planDriftEntryCap:planDriftEntryCap],
-			fmt.Sprintf("and %d more %s", remaining, ui.PluralizeLabel("change", "changes", remaining)))
-	}
+	entries := changedRoundTargetEntries(changed, len(changed) > 1)
 
 	heading := "The targets' plans changed before this apply could start"
 	switch {
@@ -829,6 +792,60 @@ func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, pl
 		Heading: heading,
 		Entries: entries,
 	}, nil
+}
+
+// changedRoundTarget is a target whose plan differs between two review rounds.
+// Either plan is nil when the target is in one round only.
+type changedRoundTarget struct {
+	name    string
+	was, is *storage.Plan
+}
+
+// changedRoundTargets returns, in member order, the targets whose plans differ
+// between the rounds started and now, each keyed by member with the primary
+// target's own plan included (see roundWithPrimary). A target only one round
+// has counts when its plan there has work.
+func changedRoundTargets(started, now map[string]*storage.Plan) []changedRoundTarget {
+	members := make(map[string]struct{}, len(started)+len(now))
+	for member := range started {
+		members[member] = struct{}{}
+	}
+	for member := range now {
+		members[member] = struct{}{}
+	}
+	var changed []changedRoundTarget
+	for _, member := range slices.Sorted(maps.Keys(members)) {
+		was, is := started[member], now[member]
+		named, round := is, now
+		if named == nil {
+			named, round = was, started
+		}
+		target := changedRoundTarget{name: roundMemberName(named, round), was: was, is: is}
+		if len(targetPlanDriftEntries(target.was, target.is, "")) > 0 {
+			changed = append(changed, target)
+		}
+	}
+	return changed
+}
+
+// changedRoundTargetEntries says, per table, how each changed target's plan
+// differs, starting each entry with the target's name when named is set, and
+// keeps the list to planDriftEntryCap entries.
+func changedRoundTargetEntries(changed []changedRoundTarget, named bool) []string {
+	var entries []string
+	for _, target := range changed {
+		name := ""
+		if named {
+			name = target.name
+		}
+		entries = append(entries, targetPlanDriftEntries(target.was, target.is, name)...)
+	}
+	if len(entries) > planDriftEntryCap {
+		remaining := len(entries) - planDriftEntryCap
+		entries = append(entries[:planDriftEntryCap:planDriftEntryCap],
+			fmt.Sprintf("and %d more %s", remaining, ui.PluralizeLabel("change", "changes", remaining)))
+	}
+	return entries
 }
 
 // roundWithPrimary is a round's plans keyed by member, the primary target's

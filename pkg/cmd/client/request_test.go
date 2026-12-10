@@ -183,7 +183,7 @@ func TestHTMLResponseErrorDropsTerminalEscapes(t *testing.T) {
 // needs: that the refusal is transient, and the wait the server expects it to
 // observe before trying again.
 func TestDoPostIntoCarriesTheServersRetryDelay(t *testing.T) {
-	srv := controlStatusServer(t, http.StatusTooManyRequests, `{"error": "too many pull requests for this database and environment; retry in 4s", "error_code": "rate_limited", "retry_after_seconds": 4}`)
+	srv := controlStatusServer(t, http.StatusTooManyRequests, `{"error": "too many pull requests for this database and environment. Retry in 4s", "error_code": "rate_limited", "retry_after_seconds": 4}`)
 
 	var result struct{}
 	err := doPostInto(srv.URL, "/api/pull", map[string]string{"database": "orders"}, &result)

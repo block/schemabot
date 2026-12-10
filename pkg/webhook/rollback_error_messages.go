@@ -12,7 +12,7 @@ import (
 // rollbackTerminalAdvice ends a failure line whose cause is the same on every
 // attempt, such as an engine rejection or a deployment the server
 // configuration gets wrong, so running the command again cannot help.
-const rollbackTerminalAdvice = "Running the command again fails the same way until the cause is fixed; the SchemaBot server logs have the cause."
+const rollbackTerminalAdvice = "Running the command again fails the same way until the cause is fixed. The SchemaBot server logs have the cause."
 
 // msgRollbackConfirmPredatesPlan answers a rollback-confirm written before the
 // rollback plan now pending was created. The first verb is the environment as
@@ -110,5 +110,5 @@ func rollbackCheckUpdateFailedMessage(err error, database, environment string) s
 			"The rollback itself is not affected. Fix the namespace placement, then run plan again."
 	}
 	return rollback + ", but SchemaBot could not update the required status check, so the check does not show it yet. The rollback itself is not affected. " +
-		"Once the rollback finishes, run plan again to refresh the check; if it still does not match, the SchemaBot server logs have the cause."
+		"Once the rollback finishes, run plan again to refresh the check. If it still does not match, the SchemaBot server logs have the cause."
 }

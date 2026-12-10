@@ -78,7 +78,7 @@ func (s *Service) handlePlansList(w http.ResponseWriter, r *http.Request) {
 			"pull_request", opts.PullRequest,
 			"starting_after", startingAfter,
 			"error", err)
-		s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, "failed to list plans; see server logs")
+		s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, "failed to list plans. See server logs")
 		return
 	}
 	hasMore := len(plans) > limit
@@ -121,22 +121,22 @@ func (s *Service) plansListAnchor(ctx context.Context, planIdentifier string, op
 		return nil, http.StatusInternalServerError, fmt.Errorf("failed to look up starting_after plan %s", planIdentifier)
 	}
 	if anchor == nil {
-		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s does not exist; pass the last plan ID from the previous page", planIdentifier)
+		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s does not exist. Pass the last plan ID from the previous page", planIdentifier)
 	}
 	if opts.Database != "" && storage.CanonicalKey(anchor.Database) != opts.Database {
-		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s is for database %s, not %s; repeat the previous page's filters",
+		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s is for database %s, not %s. Repeat the previous page's filters",
 			planIdentifier, anchor.Database, opts.Database)
 	}
 	if opts.Environment != "" && storage.CanonicalKey(anchor.Environment) != opts.Environment {
-		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s is in environment %s, not %s; repeat the previous page's filters",
+		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s is in environment %s, not %s. Repeat the previous page's filters",
 			planIdentifier, anchor.Environment, opts.Environment)
 	}
 	if opts.Repository != "" && storage.CanonicalKey(anchor.Repository) != opts.Repository {
-		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s is from repository %s, not %s; repeat the previous page's filters",
+		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s is from repository %s, not %s. Repeat the previous page's filters",
 			planIdentifier, anchor.Repository, opts.Repository)
 	}
 	if opts.PullRequest > 0 && anchor.PullRequest != opts.PullRequest {
-		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s is from pull request %d, not %d; repeat the previous page's filters",
+		return nil, http.StatusBadRequest, fmt.Errorf("starting_after plan %s is from pull request %d, not %d. Repeat the previous page's filters",
 			planIdentifier, anchor.PullRequest, opts.PullRequest)
 	}
 	return &anchor.Position, http.StatusOK, nil

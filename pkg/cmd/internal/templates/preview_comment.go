@@ -120,6 +120,7 @@ func previewCommentAllOutput() {
 		{"DEPLOYMENT DRIFT (DETECTED)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDriftDetected()) }},
 		{"DEPLOYMENT DRIFT (COULD NOT VERIFY)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDriftUnverified()) }},
 		{"PLAN OF A BRANCH MISSING NEWER BASE SCHEMA CHANGES", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBaseSchemaChanged()) }},
+		{"PLAN POSTED AGAIN AFTER ANOTHER APPLY CHANGED IT", func() { fmt.Print(webhooktemplates.PreviewCommentPlanReplanChanged()) }},
 		{"PLAN WHOSE BASE SCHEMA COULD NOT BE CHECKED", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBaseSchemaUnverified()) }},
 		{"PLAN OF A FROZEN CHANGE", func() { fmt.Print(webhooktemplates.PreviewCommentPlanFrozen()) }},
 		{"PLAN OF A CHANGE A SCHEDULED FREEZE COVERS", func() { fmt.Print(webhooktemplates.PreviewCommentPlanFreezeScheduled()) }},
@@ -131,6 +132,7 @@ func previewCommentAllOutput() {
 		{"ROLLOUT PLANS (DISTINCT PLANS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutDistinctPlans()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWide()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
+		{"ROLLOUT PLANS (40 TARGETS, EACH UNDER ITS OWN SCHEMA)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutOwnSchemas()) }},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
 		}},
@@ -304,6 +306,7 @@ func previewCommentPlanAllOutput() {
 		{"DEPLOYMENT DRIFT (DETECTED)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDriftDetected()) }},
 		{"DEPLOYMENT DRIFT (COULD NOT VERIFY)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDriftUnverified()) }},
 		{"PLAN OF A BRANCH MISSING NEWER BASE SCHEMA CHANGES", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBaseSchemaChanged()) }},
+		{"PLAN POSTED AGAIN AFTER ANOTHER APPLY CHANGED IT", func() { fmt.Print(webhooktemplates.PreviewCommentPlanReplanChanged()) }},
 		{"PLAN WHOSE BASE SCHEMA COULD NOT BE CHECKED", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBaseSchemaUnverified()) }},
 		{"PLAN OF A FROZEN CHANGE", func() { fmt.Print(webhooktemplates.PreviewCommentPlanFrozen()) }},
 		{"PLAN OF A CHANGE A SCHEDULED FREEZE COVERS", func() { fmt.Print(webhooktemplates.PreviewCommentPlanFreezeScheduled()) }},
@@ -315,6 +318,7 @@ func previewCommentPlanAllOutput() {
 		{"ROLLOUT PLANS (DISTINCT PLANS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutDistinctPlans()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWide()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
+		{"ROLLOUT PLANS (40 TARGETS, EACH UNDER ITS OWN SCHEMA)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutOwnSchemas()) }},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
 		}},

@@ -2292,7 +2292,7 @@ func TestRenderApplySummaryComment_Cancelled(t *testing.T) {
 		RequestedBy:  "aparajon",
 		State:        state.Apply.Cancelled,
 		Engine:       "PlanetScale",
-		ErrorMessage: "Concurrent index build cancelled; invalid index \"public\".\"orders_ref_idx\" was removed",
+		ErrorMessage: "Concurrent index build cancelled. Invalid index \"public\".\"orders_ref_idx\" was removed",
 		Tables: []TableProgressData{
 			{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_user_id` (`user_id`)", Status: "cancelled"},
 		},
@@ -2303,7 +2303,7 @@ func TestRenderApplySummaryComment_Cancelled(t *testing.T) {
 	assert.Contains(t, result, "## 🚫 Schema Change Cancelled")
 	assert.Contains(t, result, "cannot be resumed")
 	assert.Contains(t, result, "Open a new schema change")
-	assert.Contains(t, result, "Concurrent index build cancelled; invalid index &#34;public&#34;.&#34;orders_ref_idx&#34; was removed")
+	assert.Contains(t, result, "Concurrent index build cancelled. Invalid index `public`.`orders_ref_idx` was removed")
 	assert.NotContains(t, result, "schemabot start", "a cancelled change is permanent — no resume affordance")
 }
 
@@ -2520,7 +2520,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.NotContains(t, result, "500 Internal Server Error",
 			"raw error text must never render in PR markdown")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
@@ -2569,7 +2569,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
 			"retry command must be inside a fenced code block immediately after the retry copy")
 	})

@@ -207,7 +207,7 @@ func TestHandlePlan_RefusesARolloutWidePlanFromACallerThatDoesNotRenderTheRollou
 				assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 				return
 			}
-			requireInvalidRequest(t, w, "payments/production has 3 rollout members, and this client does not show the plan of each one; upgrade the schemabot CLI to plan or apply a multi-target environment")
+			requireInvalidRequest(t, w, "payments/production has 3 rollout members, and this client does not show the plan of each one. Upgrade the schemabot CLI to plan or apply a multi-target environment")
 			assert.Nil(t, client.planReq, "nothing is planned for a refused request")
 			assert.Empty(t, client.diffed, "no member is planned for a refused request")
 		})
@@ -271,7 +271,7 @@ func TestHandleApply_RefusesARolloutWideApplyFromACallerThatDoesNotRenderTheRoll
 				assert.NotNil(t, applies.apply, "the apply is stored")
 				return
 			}
-			requireInvalidRequest(t, rec, "testapp/production has 2 rollout members, and this client does not show the plan of each one; upgrade the schemabot CLI to plan or apply a multi-target environment")
+			requireInvalidRequest(t, rec, "testapp/production has 2 rollout members, and this client does not show the plan of each one. Upgrade the schemabot CLI to plan or apply a multi-target environment")
 			assert.Nil(t, applies.apply, "nothing is stored for a refused apply")
 		})
 	}
