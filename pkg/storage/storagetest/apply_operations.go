@@ -70,6 +70,83 @@ func TestApplyOperations(t *testing.T, h Harness) {
 		require.ErrorContains(t, err, "an already converged operation must be completed and never started")
 	})
 
+	// Insert_PlacementRoundTrips verifies that a row inserted with a placement
+	// reads it back, on the row and in an apply's operation list, and that a
+	// row inserted without one reads the empty placement that limits nothing.
+	t.Run("Insert_PlacementRoundTrips", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "operation_placement_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_operation_placement", 933)
+
+		placedID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "primary", OperationKey: "commerce/-80/orders", Placement: "host-a:3306",
+		})
+		require.NoError(t, err)
+		unplacedID := createOperation(t, store, apply.ID, "region-b", "")
+
+		placed, err := store.ApplyOperations().Get(ctx, placedID)
+		require.NoError(t, err)
+		require.NotNil(t, placed)
+		assert.Equal(t, "host-a:3306", placed.Placement)
+
+		unplaced, err := store.ApplyOperations().Get(ctx, unplacedID)
+		require.NoError(t, err)
+		require.NotNil(t, unplaced)
+		assert.Empty(t, unplaced.Placement)
+
+		listed, err := store.ApplyOperations().ListByApply(ctx, apply.ID)
+		require.NoError(t, err)
+		placements := map[int64]string{}
+		for _, op := range listed {
+			placements[op.ID] = op.Placement
+		}
+		assert.Equal(t, map[int64]string{placedID: "host-a:3306", unplacedID: ""}, placements)
+	})
+
+	// FindNextApplyOperation_OneCopyPerPlacement verifies, on every dialect,
+	// that an apply copies one operation per placement at a time: of two
+	// shards on one host and one on another, the driver cap's two claims go to
+	// the two hosts, and the second shard on the first host waits.
+	t.Run("FindNextApplyOperation_OneCopyPerPlacement", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "operation_placement_claim_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_operation_placement_claim", 934)
+
+		hostA := map[int64]bool{}
+		for _, key := range []string{"commerce/-40/orders", "commerce/40-80/orders"} {
+			id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "region-a", OperationKey: key,
+				OperationKind: storage.ApplyOperationKindWork, Placement: "host-a",
+			})
+			require.NoError(t, err)
+			hostA[id] = true
+		}
+		hostB, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "region-a", OperationKey: "commerce/80-/orders",
+			OperationKind: storage.ApplyOperationKindWork, Placement: "host-b",
+		})
+		require.NoError(t, err)
+
+		placements := map[string]int{}
+		claimedB := false
+		for range 3 {
+			claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
+			require.NoError(t, err)
+			if claimed == nil {
+				break
+			}
+			placements[claimed.Placement]++
+			claimedB = claimedB || claimed.ID == hostB
+			if claimed.Placement == "host-a" {
+				assert.True(t, hostA[claimed.ID])
+			}
+		}
+		assert.Equal(t, map[string]int{"host-a": 1, "host-b": 1}, placements)
+		assert.True(t, claimedB, "the shard on the idle host starts rather than waiting behind host-a")
+	})
+
 	// Insert_RolloutStepRoundTrips verifies that a row inserted with a table
 	// step reads that step back, that a row of a member's whole change reads
 	// step 0, and that a negative step is refused rather than stored as a
