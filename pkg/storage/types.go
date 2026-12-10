@@ -1918,6 +1918,10 @@ type Apply struct {
 	ExpectedLockOwner     string
 	ExpectedPendingPlanID string
 
+	// CheckClaimHeadSHA asks creation to claim the PR check in the same
+	// transaction that queues the apply. It is only used during creation.
+	CheckClaimHeadSHA string
+
 	// PlanID points to plans.id.
 	PlanID int64
 
@@ -2462,6 +2466,10 @@ type ApplyOptions struct {
 	// HiddenTableCleanup identifies applies whose checks must be computed from
 	// a declarative re-plan.
 	HiddenTableCleanup bool `json:"hidden_table_cleanup,omitempty"`
+
+	// HiddenTableCleanupOwnsCheck records a PR cleanup that also ran schema
+	// work. Its check is held until a declarative plan verifies completion.
+	HiddenTableCleanupOwnsCheck bool `json:"hidden_table_cleanup_owns_check,omitempty"`
 
 	// ChangeEventApp is the managed app label forwarded to a remote worker for
 	// change events. It is stored on the worker's apply and kept out of engine

@@ -717,6 +717,9 @@ type ApplyRequest struct {
 	// change the primary plan does not carry: no other caller confirms them.
 	// Direct API callers cannot assert it through JSON.
 	ConfirmedMemberWork bool `json:"-"`
+	// RepositoryDropTables is the trusted PR configuration before adding the
+	// command's one-time drops. A drop listed in both still gates the PR.
+	RepositoryDropTables []string `json:"-"`
 }
 
 // handlePlan handles POST /api/plan requests.
@@ -3015,7 +3018,6 @@ func (s *Service) createStoredApply(
 		InstallationID:        req.InstallationID,
 		Engine:                storage.EngineForType(plan.DatabaseType),
 		State:                 state.Apply.Pending,
-		Options:               storage.MarshalApplyOptions(applyOpts),
 		CreatedAt:             now,
 		UpdatedAt:             now,
 	}
@@ -3098,6 +3100,10 @@ func (s *Service) createStoredApply(
 			"operation_group_count", len(groups))
 	}
 	logRolloutShape(s.logger, plan, req.Environment, members, groups, shardedFanout)
+	if err := req.prepareHiddenDropCheckClaim(apply, plan, groups, &applyOpts); err != nil {
+		return nil, 0, err
+	}
+	apply.Options = storage.MarshalApplyOptions(applyOpts)
 	if applyOpts.DeferCutover {
 		refused, err := s.deferredCutoverCapacityRefusal(ctx, plan, req.Environment, applyIdentifier, caller, groups)
 		if err != nil {

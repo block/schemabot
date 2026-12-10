@@ -670,6 +670,7 @@ func (h *Handler) executeApply(
 		ExpectedLockOwner:     fmt.Sprintf("%s#%d", repo, pr),
 		ExpectedPendingPlanID: expectedPendingPlanID,
 		ConfirmedMemberWork:   confirmedMemberWork,
+		RepositoryDropTables:  schemaResult.DropTables,
 		Target:                result.Target,
 	}
 	// The commenter is who the gate admits on an approved override, so it
@@ -744,6 +745,10 @@ func (h *Handler) executeApply(
 			"database_type", schemaResult.Type, "environment", environment,
 			"apply_id", applyResp.ApplyID)
 		return
+	}
+
+	if apply.GetOptions().HiddenTableCleanupOwnsCheck {
+		h.republishAggregateForHeldCheck(ctx, apply, "hidden-table apply accepted")
 	}
 
 	// Post the progress comment immediately so the observer always has a

@@ -762,6 +762,12 @@ copying has not yet changed the target and its plan would still report changes. 
 of the plan rather than a guard, and it is the reason this path is reached only from an operator's
 explicit plan command and is skipped outright when review-time deployment drift blocks the check.
 
+A PR apply that combines one-time hidden-table drops with regular schema work
+claims its check in the transaction that queues the apply. Only its successful
+completion can settle that claim from a fresh declarative plan. A same-head
+no-op plan may already see the regular schema changes while the apply is still
+working, so it cannot release this claim.
+
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
 single transaction with the row held, because a row count cannot answer the question: the writes
 carry no ownership guard, so a write's row count says only that the row exists, not whether the

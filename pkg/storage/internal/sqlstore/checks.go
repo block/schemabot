@@ -79,6 +79,36 @@ const rolloutTargetsKeptWithSummarySet = `
 		    rollout_targets_with_work = COALESCE(?, rollout_targets_with_work),
 		    plan_refused = COALESCE(?, plan_refused),`
 
+// claimCheckForNewApply runs inside the apply creation transaction. Existing
+// blocks and check metadata stay in place until the completed apply is verified.
+func (s *applyStore) claimCheckForNewApply(ctx context.Context, tx *rebindTx, apply *storage.Apply, id int64) error {
+	if apply.CheckClaimHeadSHA == "" {
+		return nil
+	}
+	upsert := s.dialect.UpsertClause(
+		[]string{"repository", "pull_request", "environment", "database_type", "database_name"},
+		[]UpsertAssignment{
+			{Column: "apply_id"},
+			{Column: "has_changes"},
+			{Column: "status"},
+			{Column: "conclusion"},
+			{Column: "outcome_publish_token", Expr: "NULL"},
+			{Column: "write_revision", Expr: "checks.write_revision + 1"},
+			{Column: "updated_at", Expr: s.dialect.CurrentTimestamp(TimestampPrecisionDefault)},
+		},
+	)
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO checks (repository, pull_request, head_sha, environment, database_type, database_name,
+			apply_id, has_changes, status, conclusion)
+		VALUES (?, ?, ?, ?, ?, ?, ?, TRUE, ?, NULL)
+	`+upsert, apply.Repository, apply.PullRequest, apply.CheckClaimHeadSHA, apply.Environment,
+		apply.DatabaseType, apply.Database, id, checkStatusInProgress)
+	if err != nil {
+		return fmt.Errorf("claim PR check for apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	return nil
+}
+
 // Upsert creates or updates stored check state.
 func (s *checkStore) Upsert(ctx context.Context, check *storage.Check) error {
 	canonicalizeCheck(check)
@@ -405,6 +435,10 @@ func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, che
 		  AND environment = ? AND database_type = ? AND database_name = ?
 		  AND status = ? AND head_sha = ? AND apply_id IS NOT NULL
 		  AND (? OR planned_through_request_id <= ?)
+		  AND NOT EXISTS (
+		    SELECT 1 FROM applies owner WHERE owner.id = checks.apply_id
+		      AND `+s.dialect.JSONBooleanIsTrue("owner.options", []string{"hidden_table_cleanup_owns_check"})+`
+		  )
 	`, check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
 		order.ThroughRequestID,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
@@ -735,7 +769,7 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 		check.Status,
 		removed, removedConclusion, check.Conclusion,
 		removed, check.ErrorMessage,
-		check.ChangeSummary, targets, withWork, refused,
+		check.ChangeSummary, targets, withWork, refused, check.PlannedThroughRequestID,
 		removed, check.BlockingReason,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		checkStatusInProgress, apply.ID, apply.ID,
@@ -765,6 +799,7 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 		    conclusion      = CASE WHEN COALESCE(blocking_reason, '') = ? THEN ? ELSE ? END,
 		    error_message   = CASE WHEN COALESCE(blocking_reason, '') = ? THEN error_message ELSE ? END,
 		    change_summary = COALESCE(NULLIF(?, ''), change_summary),`+rolloutTargetsKeptWithSummarySet+`
+		    planned_through_request_id = GREATEST(planned_through_request_id, ?),
 		    blocking_reason = CASE WHEN COALESCE(blocking_reason, '') = ? THEN blocking_reason ELSE ? END,
 		    `+bumpWriteRevision+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
