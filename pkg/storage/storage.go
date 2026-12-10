@@ -2831,6 +2831,24 @@ type ControlRequestStore interface {
 	// status and timestamps are left as they are.
 	UpdateMetadata(ctx context.Context, applyID int64, operation ControlOperation, update func(*ApplyControlRequest) ([]byte, error)) (found bool, err error)
 
+	// RecordCommandOnObserved records the operator command commandID on the
+	// apply's request for operation, the one the caller read at revision
+	// observed, when it is the latest command to reach that request
+	// (ApplyControlRequest.TakesControlCommand). The check and the write are
+	// made under the request's row lock and change only its metadata: the
+	// request keeps its status and revision, so recording a command never
+	// re-arms a request, and the driver that settles the request settles the
+	// same one that now answers one more command.
+	//
+	// A request that settled after the caller read it still records the
+	// command, so a re-send of the command finds the request settled
+	// (ApplyControlRequest.SettledByControlCommand); CommandRecord.Request
+	// carries its status for the caller to answer with. A request whose
+	// revision is no longer observed was re-armed by a later command and is
+	// never written: the outcome is CommandRevisionMoved. A commandID that
+	// names no command records nothing and is CommandKept.
+	RecordCommandOnObserved(ctx context.Context, applyID int64, operation ControlOperation, observed int64, commandID string) (CommandRecord, error)
+
 	// GetPending returns the pending request for an apply operation.
 	GetPending(ctx context.Context, applyID int64, operation ControlOperation) (*ApplyControlRequest, error)
 
