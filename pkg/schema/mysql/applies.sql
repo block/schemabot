@@ -42,5 +42,6 @@ CREATE TABLE `applies` (
   KEY `idx_state_created_id` (`state`,`created_at`,`id`),
   KEY `idx_state_updated` (`state`,`updated_at`),
   KEY `idx_environment_state_created_id` (`environment`,`state`,`created_at`,`id`),
-  KEY `idx_completed_at_state` (`completed_at`,`state`)
+  KEY `idx_completed_at_state` (`completed_at`,`state`),
+  KEY `idx_database_environment_created_id` (`database_name`,`environment`,`created_at`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci

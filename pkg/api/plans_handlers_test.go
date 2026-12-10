@@ -367,7 +367,7 @@ func TestPlanGetHandlerDistinguishesMissingFromStorageError(t *testing.T) {
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusNotFound, w.Code)
-		assert.Contains(t, w.Body.String(), "plan not found: plan-missing")
+		assert.Contains(t, w.Body.String(), `no plan found with ID \"plan-missing\" on this server`)
 	})
 
 	t.Run("storage error", func(t *testing.T) {

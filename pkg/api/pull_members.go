@@ -21,6 +21,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
@@ -89,6 +90,7 @@ func (s *Service) pullTargetSchema(
 
 	// Routing comes first: a member the pull reads nothing from never resolves
 	// its deployment's client, so that deployment cannot fail or stall the pull.
+	selectedByConfig := pullsTargetSelection(target, namespaces)
 	namespaces = s.memberPullNamespaces(req, target, namespaces)
 	connectionsPerCall := pullConnectionsPerNamespace(len(namespaces))
 
@@ -151,7 +153,7 @@ func (s *Service) pullTargetSchema(
 					"target", target.MemberID(), "namespace", namespace, "context_error", err)
 				return fmt.Errorf("pull namespace %q of target %s not started: %w", namespace, target.MemberID(), err)
 			}
-			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, importNamespaces, catalogDetail, connectionsPerCall)
+			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, selectedByConfig, importNamespaces, catalogDetail, connectionsPerCall)
 			if err != nil {
 				span.RecordError(err, trace.WithAttributes(attribute.String("namespace", namespace)))
 				span.SetStatus(otelcodes.Error, "pull schema failed")
@@ -203,6 +205,7 @@ func (s *Service) pullTargetNamespace(
 	target routing.ExecutionTarget,
 	client tern.Client,
 	namespace string,
+	selectedByConfig bool,
 	importNamespaces []string,
 	catalogDetail ternv1.PullCatalogDetail,
 	maxConnections uint32,
@@ -259,7 +262,37 @@ func (s *Service) pullTargetNamespace(
 	if errors.Is(pullErr, tern.ErrPullSchemaUnsupportedType) {
 		return nil, &unsupportedPullSchemaError{DatabaseType: target.DatabaseType}
 	}
+	if missing, ok := engine.CallerMissingNamespace(pullErr); ok && selectedByConfig {
+		return nil, s.selectedNamespaceMissingRefusal(req, target, missing, pullErr)
+	}
 	return nil, pullErr
+}
+
+// pullsTargetSelection reports whether a pull of target reads the namespaces
+// its entry selects because the caller named none, so every namespace the
+// member is asked for was chosen by the server's configuration.
+func pullsTargetSelection(target routing.ExecutionTarget, namespaces []string) bool {
+	return len(target.Namespaces) > 0 && len(namespaces) == 1 && namespaces[0] == ""
+}
+
+// selectedNamespaceMissingRefusal answers a pull that finds a namespace the
+// target's entry selects missing on the target. The caller named no namespace,
+// so asking for another one changes nothing: the selection is server
+// configuration, and the refusal sends the operator there. It is marked a
+// configuration refusal, so it is never answered as the caller's 404.
+func (s *Service) selectedNamespaceMissingRefusal(req apitypes.PullSchemaRequest, target routing.ExecutionTarget, missing *engine.MissingNamespaceError, cause error) error {
+	s.logger.Warn("pull schema refused: a namespace the target's entry selects does not exist on the target",
+		"database", req.Database,
+		"environment", req.Environment,
+		"deployment", target.Deployment,
+		"target", target.Target,
+		"namespace", missing.Namespace,
+		"selected_namespaces", target.Namespaces,
+		"error", cause)
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(&engine.ConfigurationRefusalError{Err: cause},
+		"namespace %s is selected for %s in the server config but doesn't exist on the target. "+
+			"Create it on the target, or remove it from the target's namespaces in the server config. The server log names the target",
+		pullIdentifier(missing.Namespace), pullIdentifier(req.Database))}
 }
 
 // memberPullNamespaces narrows the namespaces a pull asks one target for to the

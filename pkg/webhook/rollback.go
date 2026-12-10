@@ -13,6 +13,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -211,7 +212,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		h.logger.Error("failed to check lock; the rollback did not start",
 			append(apply.LogAttrs(), "command", action.Rollback, "error", err)...)
 		h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-			rollbackNotStartedMessage("check the lock for `"+database+"`"))
+			rollbackNotStartedMessage("check the lock for "+ui.CodeSpan(database)))
 		return true, fmt.Errorf("rollback command lock lookup %s#%d database %s: %w", repo, pr, database, err)
 	}
 
@@ -236,7 +237,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		}
 		if err := lockStore.Acquire(ctx, lock); err != nil {
 			h.logRollbackLockWriteFailure("acquire lock", apply, err)
-			message := rollbackLockFailureMessage(err, database, "take the lock for `"+database+"`")
+			message := rollbackLockFailureMessage(err, database, "take the lock for "+ui.CodeSpan(database))
 			if errors.Is(err, storage.ErrLockHeld) {
 				// Another command holds the lock now. The refusal is the
 				// command's answer, so a durable driver must not re-drive it.
@@ -361,7 +362,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	if err := lockStore.Acquire(ctx, lock); err != nil {
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
 		h.logRollbackLockWriteFailure("pin rollback plan on lock", apply, err, "plan_id", planResp.PlanID)
-		message := rollbackLockFailureMessage(err, database, "save the rollback plan on the lock for `"+database+"`")
+		message := rollbackLockFailureMessage(err, database, "save the rollback plan on the lock for "+ui.CodeSpan(database))
 		if errors.Is(err, storage.ErrLockHeld) {
 			// Another command holds the lock now. The refusal is the
 			// command's answer, so a durable driver must not re-drive it.
@@ -739,7 +740,23 @@ type rollbackConfirmRejectionError struct{ err error }
 func (e *rollbackConfirmRejectionError) Error() string { return e.err.Error() }
 func (e *rollbackConfirmRejectionError) Unwrap() error { return e.err }
 
+// rollbackConfirmRejection marks err as the command's answer. Every rejection
+// SchemaBot raises today is a rollbackConfirmRefusal; a cause that is not an
+// authored refusal still renders as the generic line, never as its own text.
 func rollbackConfirmRejection(err error) error { return &rollbackConfirmRejectionError{err: err} }
+
+// rollbackConfirmRefusalError is a rollback-confirm rejection whose words
+// SchemaBot wrote for the person who ran the command, from the lock and plan
+// identifiers, so a PR comment shows them as they stand.
+type rollbackConfirmRefusalError struct{ message string }
+
+func (e *rollbackConfirmRefusalError) Error() string { return e.message }
+
+// rollbackConfirmRefusal is rollbackConfirmRejection for a refusal SchemaBot
+// words itself.
+func rollbackConfirmRefusal(format string, args ...any) error {
+	return rollbackConfirmRejection(&rollbackConfirmRefusalError{message: fmt.Sprintf(format, args...)})
+}
 
 func isRollbackConfirmRejection(err error) bool {
 	var rejection *rollbackConfirmRejectionError
@@ -898,8 +915,8 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 			"plan_created_at", rollbackPlan.CreatedAt, "command_requested_at", result.RequestedAt,
 			"delivery_id", result.DeliveryID)
 		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-			fmt.Sprintf(msgRollbackConfirmPredatesPlan, environment,
-				templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())))
+			fmt.Sprintf(msgRollbackConfirmPredatesPlan, ui.CodeSpan(environment),
+				ui.CodeSpan(templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant()))))
 		return false, nil
 	}
 
@@ -1189,7 +1206,7 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 			"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 			"environment", environment, "plan_id", plan.PlanIdentifier, "command", action.RollbackConfirm, "error", err)
 		h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-			fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in `%s`, so nothing ran. %s", environment, rollbackRetryAdvice))
+			fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in %s, so nothing ran. %s", ui.CodeSpan(environment), rollbackRetryAdvice))
 		return true, true, fmt.Errorf("rollback-confirm command look up apply for rollback plan %s %s#%d: %w", plan.PlanIdentifier, repo, pr, err)
 	}
 	if existing == nil {
@@ -1217,7 +1234,7 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 			h.logger.Error("rollback-confirm could not read whether the running rollback apply's check and progress comment are in place; nothing was posted",
 				append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", err)...)
 			h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-				fmt.Sprintf("The rollback for `%s` in `%s` is already running, but SchemaBot could not check whether its required status check and progress comment are in place. %s", plan.Database, environment, rollbackRetryAdvice))
+				fmt.Sprintf("The rollback for %s in %s is already running, but SchemaBot could not check whether its required status check and progress comment are in place. %s", ui.CodeSpan(plan.Database), ui.CodeSpan(environment), rollbackRetryAdvice))
 			return true, true, fmt.Errorf("rollback-confirm command read start state of running rollback apply %s %s#%d: %w",
 				existing.ApplyIdentifier, repo, pr, err)
 		}
@@ -1444,9 +1461,9 @@ func rollbackExecutionErrorMessage(environment, tenant string, err error) string
 		tenant:            tenant,
 		lockIntentChanged: msgRollbackLockIntentChanged,
 		afterRefusal:      "The pending rollback stays pinned for it.",
-		replan: fmt.Sprintf("Run `%s` followed by the apply ID from the rollback plan comment to create a new rollback plan, then confirm it with `%s`.",
-			templates.TenantCommand("schemabot "+action.Rollback, environment, tenant),
-			templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, tenant)),
+		replan: fmt.Sprintf("Run %s followed by the apply ID from the rollback plan comment to create a new rollback plan, then confirm it with %s.",
+			ui.CodeSpan(templates.TenantCommand("schemabot "+action.Rollback, environment, tenant)),
+			ui.CodeSpan(templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, tenant))),
 		internal: "Failed to execute rollback. See SchemaBot server logs for details.",
 	})
 }
@@ -1471,8 +1488,8 @@ func (h *Handler) rollbackConfirmPlanForPR(ctx context.Context, repo string, pr 
 			continue
 		}
 		if lock.Owner != lockOwner {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("rollback lock for %s/%s belongs to %s, not %s",
-				lock.DatabaseName, lock.DatabaseType, lock.Owner, lockOwner))
+			return nil, nil, rollbackConfirmRefusal("rollback lock for %s/%s belongs to %s, not %s",
+				lock.DatabaseName, lock.DatabaseType, lock.Owner, lockOwner)
 		}
 
 		plan, err := h.rollbackPlanForLock(ctx, lock)
@@ -1493,10 +1510,10 @@ func (h *Handler) rollbackConfirmPlanForPR(ctx context.Context, repo string, pr 
 			continue
 		}
 		if mismatch := rollbackPlanCommandMismatch(plan, repo, pr, lock.DatabaseName, lock.DatabaseType, environment); mismatch != "" {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("rollback lock %s/%s has mismatched pinned plan: %s", lock.DatabaseName, lock.DatabaseType, mismatch))
+			return nil, nil, rollbackConfirmRefusal("rollback lock %s/%s has mismatched pinned plan: %s", lock.DatabaseName, lock.DatabaseType, mismatch)
 		}
 		if matchedPlan != nil {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment))
+			return nil, nil, rollbackConfirmRefusal("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment)
 		}
 		matchedLock = lock
 		matchedPlan = plan
@@ -1533,7 +1550,7 @@ func (h *Handler) rollbackPlanForLock(ctx context.Context, lock *storage.Lock) (
 		return nil, fmt.Errorf("load rollback plan %s: %w", planID, err)
 	}
 	if plan == nil {
-		return nil, rollbackConfirmRejection(fmt.Errorf("rollback plan not found: %s", planID))
+		return nil, rollbackConfirmRefusal("rollback plan not found: %s", planID)
 	}
 	return plan, nil
 }

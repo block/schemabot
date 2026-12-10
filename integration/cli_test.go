@@ -1189,7 +1189,7 @@ func TestCLI_Rollback_ApplyNotFound(t *testing.T) {
 			"-y",
 		)
 		require.Error(t, err, "expected error for nonexistent apply ID")
-		assert.Contains(t, out, "apply not found: apply_nonexistent0000")
+		assert.Contains(t, out, `no schema change found for apply "apply_nonexistent0000" on this server`)
 	})
 }
 

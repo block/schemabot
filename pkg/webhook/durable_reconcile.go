@@ -3,8 +3,9 @@
 // own. Each pass does three things:
 //
 //   - Repairs terminal apply outcomes a failed publisher left undelivered: a
-//     missing summary comment, and stored check state (with its Check Run)
-//     still in progress for an apply that already finished.
+//     missing summary comment, stored check state (with its Check Run) still
+//     in progress for an apply that already finished, and a completed stored
+//     check whose outcome its aggregate Check Run never showed.
 //   - Actively terminates inbox rows wedged in processing (driver hard-killed on
 //     its final attempt, lease expired, attempts at the cap) that FindNext never
 //     reclaims, emitting each as a durable failure so it surfaces in
@@ -868,17 +869,34 @@ func (h *Handler) synthesizeMissingHeadDelivery(ctx context.Context, repo string
 			return false, false, fmt.Errorf("check for prior synthesized delivery %s for %s#%d@%s: %w", guid, repo, pr, headSHA, err)
 		}
 		resynthesized = prior != nil
+		if prior != nil && recoveryEndedWithoutDeadLetter(prior) && h.headShowsFailingCheck(ctx, prior, "source", "recovery_synthesis") {
+			// The driver applies the recovery budget when a recovery runs out
+			// of attempts. A recovery whose driver died on its final attempt,
+			// such as one whose plan keeps killing the process, is marked
+			// failed by the stuck-row sweep instead and never reaches that
+			// check, so it is applied here, before the row would be reopened.
+			h.logger.Warn("not reopening a recovery delivery whose head failed to plan on every recovery its budget allows; the head's blocking check keeps the merge blocked until the SchemaBot check is re-run or a commit is pushed",
+				"repo", repo, "pr", pr, "head_sha", headSHA, "delivery_id", guid, "reopens", prior.Reopens, "last_error", prior.LastError)
+			return false, true, nil
+		}
 	}
-	inserted, err = h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, pr, headSHA, installationID)
+	inserted, err = h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, pr, headSHA, installationID, nil)
 	return inserted, resynthesized, err
+}
+
+// recoveryEndedWithoutDeadLetter reports whether a recovery row ended failed
+// with its recovery budget spent, so reopening it would start a recovery the
+// budget does not allow.
+func recoveryEndedWithoutDeadLetter(prior *storage.WebhookEvent) bool {
+	return prior.State == storage.WebhookEventFailed && recoveryBudgetSpent(prior)
 }
 
 // enqueueSynthesizedHeadDelivery enqueues a pull_request-equivalent inbox row
 // under guid for a PR head, so the durable dispatcher plans that head through
 // the ordinary auto-plan flow. The resolved installation is persisted as the
 // tenant because a synthesized delivery has no payload installation to
-// resolve from.
-func (h *Handler) enqueueSynthesizedHeadDelivery(ctx context.Context, guid, repo string, pr int, headSHA string, installationID int64) (bool, error) {
+// resolve from. A non-nil notBefore keeps a new row unclaimed until then.
+func (h *Handler) enqueueSynthesizedHeadDelivery(ctx context.Context, guid, repo string, pr int, headSHA string, installationID int64, notBefore *time.Time) (bool, error) {
 	repo = storage.CanonicalKey(repo)
 	var payload pullRequestPayload
 	payload.Action = webhookReconcileSynthesizedAction
@@ -899,5 +917,6 @@ func (h *Handler) enqueueSynthesizedHeadDelivery(ctx context.Context, guid, repo
 		HeadSHA:     headSHA,
 		TenantID:    strconv.FormatInt(installationID, 10),
 		Payload:     body,
+		RetryAfter:  notBefore,
 	})
 }
