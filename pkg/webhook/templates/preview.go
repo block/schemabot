@@ -1487,6 +1487,86 @@ func previewPlanRolloutWide(total int) string {
 	})
 }
 
+// PreviewCommentPlanRolloutTargetRows renders a plan comment for a rollout of
+// 200 targets that each carry a leftover index of their own to drop, so no two
+// targets share a plan. A section per target would not fit in
+// one comment, so each target is a row naming its schema, what its plan
+// changes, and the stored plan to print, and the copy applying discards on one
+// target is still disclosed under that target's heading.
+func PreviewCommentPlanRolloutTargetRows() string {
+	return previewPlanRolloutTargetRows(200)
+}
+
+// previewPlanRolloutTargetRows renders a rollout of total targets where
+// target n holds the database as schema shop_n and runs its own plan: a new
+// table and a drop of its leftover index idx_legacy_n, which is unsafe.
+func previewPlanRolloutTargetRows(total int) string {
+	return RenderPlanComment(planRolloutTargetRowsData(total))
+}
+
+// planRolloutTargetRowsData is the plan previewPlanRolloutTargetRows renders.
+func planRolloutTargetRowsData(total int) PlanCommentData {
+	changes := func(n int) []KeyspaceChangeData {
+		return []KeyspaceChangeData{{
+			Keyspace: fmt.Sprintf("shop_%03d", n),
+			Statements: []string{
+				"CREATE TABLE `refunds` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `order_id` bigint unsigned NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+				fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`;", n),
+			},
+		}}
+	}
+	unsafe := func(n int) []UnsafeChangeData {
+		return []UnsafeChangeData{{
+			Table:      "orders",
+			Reason:     fmt.Sprintf("Index `idx_legacy_%03d` should be made invisible before dropping", n),
+			DDL:        fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`", n),
+			ChangeType: "drop",
+		}}
+	}
+	var deployments []DeploymentDriftEntry
+	var plans []DeploymentPlanGroup
+	for n := 1; n <= total; n++ {
+		target := fmt.Sprintf("shop_%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		plans = append(plans, DeploymentPlanGroup{
+			Members:       []string{"us/" + target},
+			Primary:       n == 1,
+			Changes:       changes(n),
+			PlanID:        fmt.Sprintf("plan_%03d", n),
+			UnsafeChanges: unsafe(n),
+		})
+	}
+	return PlanCommentData{
+		Database:         "shop",
+		SchemaName:       "shop_001",
+		Environment:      "production",
+		HeadSHA:          previewHeadSHA,
+		Repository:       previewRepository,
+		RequestedBy:      previewRequestedBy,
+		IsMySQL:          true,
+		DatabaseType:     "mysql",
+		Changes:          changes(1),
+		PlanID:           "plan_001",
+		HasUnsafeChanges: true,
+		UnsafeChanges:    unsafe(1),
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans:       plans,
+			DiscardedCopies: []TargetExistingCopy{{
+				Target: "us/shop_007",
+				Copy: ExistingCopyData{
+					Namespace: "shop_007",
+					Tables:    []string{"orders"},
+					Reason:    "statement_differs",
+					Age:       "3h 12m",
+					Statement: "ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`)",
+				},
+			}},
+		},
+	}
+}
+
 // PreviewCommentPlanRolloutOwnSchemas renders a plan comment for a rollout of
 // 40 targets that each hold the database under a schema of their own and run
 // the same DDL. The DDL renders once, and a collapsed table names the schema
