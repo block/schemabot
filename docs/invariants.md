@@ -1489,7 +1489,9 @@ default, not a substitute for the direct endpoint.
 *Breaks if violated:* two pods converge the same storage schema, and later drive the same apply,
 each believing it holds the lock. *Enforced:* the session affinity probe
 (`Postgres.VerifySessionAffinity`, `pkg/namedlock/postgres_affinity.go`), refused at bootstrap
-(`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`); the release-answer
+(`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`) and, for the pending drops
+cleanup lock, on every pass, which then skips that target (`cleanTarget`,
+`pkg/pendingdrops/cleaner.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
 lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,

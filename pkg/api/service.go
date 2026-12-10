@@ -1104,6 +1104,15 @@ func (s *Service) newLocalTernClient(key, database, dbType string, envConfig Env
 	// leaving it out during a rolling deploy would quarantine on a deployment
 	// that has turned the quarantine off.
 	metadata["pending_drops"] = strconv.FormatBool(s.config.PendingDropsEnabled())
+	// The retention lets the data plane report when each copy it lists
+	// expires. An invalid retention is left out, and Validate() rejects it
+	// before startup.
+	if retention, err := s.config.PendingDropsRetention(); err != nil {
+		s.logger.Warn("pending drops retention is invalid; quarantined tables are listed without an expiry", "error", err)
+	} else {
+		metadata[tern.PendingDropsRetentionMetadataKey] = retention.String()
+	}
+	metadata[tern.PendingDropsCleanupMetadataKey] = s.config.PendingDropsCleanupFor(&envConfig)
 	spiritMetadata, err := s.config.SpiritMetadata()
 	if err != nil {
 		return nil, fmt.Errorf("resolve spirit config for %s: %w", key, err)

@@ -33,5 +33,5 @@ func TestPrunableLogRecordsMatchesCopiesCaseInsensitively(t *testing.T) {
 	remaining := []string{TableName("app", "orders", old)}
 
 	assert.Equal(t, []string{goneExpired},
-		prunableLogRecords([]string{liveMixedCase, goneExpired, goneFresh}, remaining, cutoff))
+		prunableLogRecords([]string{liveMixedCase, goneExpired, goneFresh}, remaining, cutoff, ParseTimestamp))
 }
