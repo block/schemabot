@@ -9,9 +9,9 @@ import (
 )
 
 // ListPendingDrops lists the tables in the pending drops quarantine of every
-// server database's environment executes against. The server reads each
-// target's server in turn, so the read takes the operator budget rather than
-// the default request timeout.
+// server database's environment executes against. The server connects to
+// every target's server before it answers, so the read takes the operator
+// budget rather than the default request timeout.
 func ListPendingDrops(ctx context.Context, endpoint, database, environment string) (*apitypes.PendingDropsResponse, error) {
 	if database == "" || environment == "" {
 		return nil, fmt.Errorf("database and environment are required")

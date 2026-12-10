@@ -154,10 +154,11 @@ or lets it expire:
 
 **On the target.** The quarantined tables and a log, both in the server's
 `_pending_drops` database. The log row says which schema, table, apply, and
-drop ID a copy came from. Every path that moves a table writes it before the
-rename, so a copy never exists without its record: a `DROP TABLE`, and a
-cancelled schema change's shadow table and the original it swapped out. A move
-that names no apply still writes a row, which names no apply. The quarantine
+drop ID a copy came from. A `DROP TABLE` writes it before the rename today.
+The other paths will too, so that a copy never exists without its record: a
+cancelled schema change's shadow table and the original it swapped out, which
+move without a record today, and a move that names no apply, which will write
+a row that names no apply instead of skipping it. The quarantine
 belongs to the server, not to a database: every database on a server shares
 one `_pending_drops`. A copy's name starts with the time it was moved, which is
 how its age is told.
@@ -216,8 +217,11 @@ such as `drop-3e9b0c7d21a4f586`.
   the change. Each copy gets a drop ID derived from the apply, the schema, and
   the table it was moved from, so the shadow table and the swapped-out original
   are two drops. No `DROP TABLE` task names them, so the admission transaction
-  has no row for them: when the cancelled apply settles, the confirm arm
-  records a row for each copy the target's log names under the apply.
+  has no row for them. The transaction that cancels the apply writes them
+  instead: a drop for each artifact the engine can leave, with an expected row
+  for each of the table's operations. The confirm arm then claims them like any
+  other drop, and a target it cannot read stays expected until a restore
+  confirms the copy or reports it skipped.
 
 ## Decision: drive each pending drop like an apply
 
@@ -495,8 +499,8 @@ one storage query and call only the targets whose copies are due.
    │ drop the copy                      the target, under its server lock:
    ├───────────────────────────────────►is the copy there, does its log
    │                                    row name this drop (or, for an
-   │                                    unattributed copy, still name no
-   │                                    apply SchemaBot knows), and is it
+   │                                    unattributed copy, read as the
+   │                                    daily pass saw it), and is it
    │                                    past retention by its own clock?
    │◄───────────────────────────────────then DROP TABLE, else refuse
    │ record dropped, or the refusal
@@ -531,11 +535,14 @@ each of them, and the drivers take it from there:
 - **A copy SchemaBot cannot attribute** is recorded as unattributed. That
   covers a copy with no log record, a log row that names no apply, and a log row
   whose apply matches no apply SchemaBot knows, or more than one. It is listed,
-  and it expires by
-  the time in its name once that is past the deployment's retention, by the
-  target's own check, which is the rule the cleaner applies today. With no apply
-  to authorize a restore against, the API refuses to restore it, and an
-  operator restores it by hand, as the operator guide describes.
+  and it expires by the time in its name. Nobody knows whose copy it is, so it
+  takes the most conservative policy among the deployments that reach its
+  server. It waits for the longest retention among them, and it is never
+  dropped while any of them keeps expired copies or cannot be read. Its drop
+  carries the log as the pass saw it, and the target refuses it if the log has
+  changed since. With no apply to authorize a restore against, the API refuses
+  to restore it, and an operator restores it by hand, as the operator guide
+  describes.
 
 This pass is the only thing that reads every server, and it never changes a
 target.
