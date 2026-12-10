@@ -65,7 +65,7 @@ func TestBaselinePolicyTableMembership(t *testing.T) {
 		})
 	}
 	assert.Equal(t, engine.ExemptReasonIgnoreTables, rollbackBaseline(declared, nil, mustIgnoredTables(t, []string{"audit_log_archive_2019"}), nil).exclusionReason("audit_log_archive_2019"),
-		"the exact ignore policy withholds a named table before introspection; the plan separately refuses declared contradictions")
+		"the exact ignore policy withholds a named table before introspection. The plan separately refuses declared contradictions")
 }
 
 func TestExecutionVerdict(t *testing.T) {
@@ -205,7 +205,7 @@ var createShapeRefusalSentences = map[executor.CreateShapeCause]string{
 	executor.CreateShapeInherits:            `statement for table "users" declares INHERITS against a live parent, which SchemaBot's PostgreSQL create path does not support. Create the inheritance relationship outside SchemaBot or model a standalone table`,
 	executor.CreateShapeLike:                `statement for table "users" declares LIKE against a live source table, which SchemaBot's PostgreSQL create path does not support. Declare the new table's columns and constraints explicitly`,
 	executor.CreateShapeOfType:              `statement for table "users" declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support. Declare the new table's columns explicitly`,
-	executor.CreateShapeIfNotExists:         `statement for table "users" declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape; remove the clause and ensure the relation name is available`,
+	executor.CreateShapeIfNotExists:         `statement for table "users" declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape. Remove the clause and make sure the relation name is available`,
 	executor.CreateShapeConcurrently:        `statement for table "users" declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support. Remove CONCURRENTLY so the index can be built before the table receives traffic`,
 	executor.CreateShapeDuplicateName:       `statement for table "users" declares the same relation name more than once. Give every table, index, constraint, and sequence a unique name`,
 	executor.CreateShapeMultipleOperations:  `statement for table "users" contains multiple create operations in one statement. Split them into separate CREATE TABLE or CREATE INDEX statements`,
@@ -308,7 +308,7 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	}
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: `statement for table "events": the index on "events" names a TABLESPACE, which the partitions' indexes would not use; remove the TABLESPACE clause from the schema file, then re-plan against the current schema`,
+		reason: `statement for table "events": the index on "events" names a TABLESPACE, which the partitions' indexes would not use. Remove the TABLESPACE clause from the schema file, then re-plan against the current schema`,
 	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events", nil))
 
 	statement.ExecSQL = []string{"CREATE INDEX a_idx ON public.events (a)", "CREATE INDEX b_idx ON public.events (b)"}
@@ -381,9 +381,9 @@ func TestExecutionContractVerdictCoversEveryExecution(t *testing.T) {
 var rewriteRequiredSentences = map[suggest.Guidance]string{
 	suggest.GuidanceSplitStatement:              `statement for table "users" combines several changes that each need their own safer form. Make one of the changes in the schema file and apply it, then make the next`,
 	suggest.GuidanceAddColumnThenConstraint:     `statement for table "users" adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change`,
-	suggest.GuidancePrevalidatedCheck:           `statement for table "users" attaches a partition, which scans it while the parent table is locked. Outside SchemaBot, add a CHECK constraint to the partition that matches its bound as NOT VALID and commit it. Then validate it in its own transaction and plan again. Drop that CHECK once the partition is attached`,
-	suggest.GuidanceNotNullScaffold:             `statement for table "users" sets NOT NULL, which scans the table while it is locked. Outside SchemaBot, add a CHECK (column IS NOT NULL) constraint as NOT VALID and commit it. Then validate it in its own transaction and plan again`,
-	suggest.GuidanceNameConstraintThenValidate:  `statement for table "users" adds a constraint, which checks every row while the table is locked. Outside SchemaBot, add the constraint with a name as NOT VALID and commit it. Then validate it in its own transaction and plan again`,
+	suggest.GuidancePrevalidatedCheck:           "statement for table \"users\" attaches a partition, which scans it while the parent table is locked. Outside SchemaBot, add a `CHECK` constraint to the partition that matches its bound as `NOT VALID` and commit it. Then validate it in its own transaction and plan again. Drop that `CHECK` once the partition is attached",
+	suggest.GuidanceNotNullScaffold:             "statement for table \"users\" sets `NOT NULL`, which scans the table while it is locked. Outside SchemaBot, add a `CHECK (column IS NOT NULL)` constraint as `NOT VALID` and commit it. Then validate it in its own transaction and plan again",
+	suggest.GuidanceNameConstraintThenValidate:  "statement for table \"users\" adds a constraint, which checks every row while the table is locked. Outside SchemaBot, add the constraint with a name as `NOT VALID` and commit it. Then validate it in its own transaction and plan again",
 	suggest.GuidanceUniqueIndexThenConstraint:   `statement for table "users" adds a primary key or unique constraint, which builds its index while the table is locked. Outside SchemaBot, build a unique index on the same columns with CREATE UNIQUE INDEX CONCURRENTLY, keeping the statement's INCLUDE, NULLS NOT DISTINCT, WITH (...) and TABLESPACE. Attach it with ADD CONSTRAINT ... USING INDEX, keeping any DEFERRABLE and INITIALLY DEFERRED, then plan again`,
 	suggest.GuidanceExpandContractColumn:        `statement for table "users" renames a column, which breaks running application code that still uses the old name. Add the new column, have the application write to both and backfill it, and switch reads to the new column. Then drop the old column as its own change`,
 	suggest.GuidanceCoordinatedTableRename:      `statement for table "users" renames a table, which breaks running application code that still uses the old name. Run the rename outside SchemaBot together with the application deploy that uses the new name, or keep the old name readable through a view until every instance has moved. Then plan again`,
@@ -532,7 +532,7 @@ func TestReferencedTableRemedy(t *testing.T) {
 		want string
 	}{
 		{"not found", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotFound),
-			"; a foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table"},
+			". A foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table"},
 		{"not readable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReadable), ""},
 		{"not referenceable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReferenceable), ""},
 		{"other failure", errors.New("connection reset"), ""},
@@ -1759,7 +1759,7 @@ func TestBlockOversizedTableBlocksExecutableRewrite(t *testing.T) {
 	changes, err := blockOversizedTableWithCheck(t.Context(), nil, "orders_db", report, changes, 1024, checkTable)
 	require.NoError(t, err)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-	assert.Equal(t, `statement for table "users": the table is 2.0 KiB with its indexes, over the 1.0 KiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`, changes[0].ModeReason)
+	assert.Equal(t, `statement for table "users": the table is 2.0 KiB with its indexes, over the 1.0 KiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`, changes[0].ModeReason)
 }
 
 // A step whose every planner decision is proven catalog-only stays executable
@@ -2088,7 +2088,7 @@ func TestOptionalCapabilitySet(t *testing.T) {
 		assert.Equal(t, implements, engineType.Implements(typ), "PostgreSQL engine verdict for %s", typ.Name())
 	}
 	assert.Empty(t, inventory,
-		"optional engine capabilities without a PostgreSQL verdict; add the verdict here and its row to the capability mapping in docs/postgresql.md")
+		"optional engine capabilities without a PostgreSQL verdict. Add the verdict here and its row to the capability mapping in docs/postgresql.md")
 }
 
 // TestCapabilityMappingMatchesEngine reads the engine capability mapping table
@@ -2956,6 +2956,28 @@ func TestExecutionVerdictSendsAPolicyOnADroppedTableToThatDrop(t *testing.T) {
 			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
 			assert.Equal(t, tc.want, readableReason(got.reason))
 			assert.Nil(t, got.unrecognized)
+		})
+	}
+}
+
+// An undeclared table whose name marks it as an archive by year, month or day is
+// kept, while a near miss is dropped like any other table no schema file
+// declares. SchemaBot takes the convention from Spirit, so a Spirit release that
+// widens or narrows it fails here rather than silently changing which tables a
+// plan drops.
+func TestUndeclaredTableKeptByArchiveNaming(t *testing.T) {
+	for name, want := range map[string]undeclaredTableKeep{
+		"orders_archive_2024":         undeclaredTableArchived,
+		"orders_archive_2024_06":      undeclaredTableArchived,
+		"orders_archive_2024_06_30":   undeclaredTableArchived,
+		"orders_archive":              undeclaredTableDropped,
+		"orders_archive_24":           undeclaredTableDropped,
+		"orders_ARCHIVE_2024":         undeclaredTableDropped,
+		"orders_archive_2024_6":       undeclaredTableDropped,
+		"orders_archive_2024_06_30_1": undeclaredTableDropped,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, want, undeclaredTableKept(name, engine.IgnoredTables{}))
 		})
 	}
 }

@@ -23,13 +23,14 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // rawInfrastructureError is the kind of failure text that must never reach a
 // PR comment: a dial failure naming an internal address.
 const rawInfrastructureError = "dial tcp 10.1.2.3:3306: connect: connection refused"
 
-const planControlRetryLine = "Run the command again; if it fails again, the SchemaBot server logs have the cause."
+const planControlRetryLine = "Run the command again. If it fails again, the SchemaBot server logs have the cause."
 
 // requireNoInfrastructureDetail fails when a PR comment carries any part of
 // rawInfrastructureError.
@@ -236,7 +237,7 @@ func TestPlanReconciliationClosedPullRequestKeepsItsText(t *testing.T) {
 	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", "", 12345, "", "alice", 0)
 
 	body := requireComment(t, comments, "closed pull request comment")
-	assert.Contains(t, body, "PR #1 in octocat/hello-world is closed; SchemaBot refreshes check state only for open PRs")
+	assert.Contains(t, body, "PR #1 in octocat/hello-world is closed. SchemaBot refreshes check state only for open PRs")
 	assert.NotContains(t, body, "SchemaBot could not check the schema files")
 }
 
@@ -416,4 +417,31 @@ func TestPlanReconciliationFailureMessageForFailuresARetryCannotClear(t *testing
 	refusal := &ghclient.QuotaReservedError{Operation: "fetch_file_content", Remaining: 120, Reserve: 1500, ResetAt: time.Date(2026, 11, 26, 14, 7, 30, 0, time.UTC)}
 	got = planReconciliationFailureMessage(fmt.Errorf("fetch PR files before plan: %w", refusal), "orders")
 	assert.Equal(t, "SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. Comment the command again after the quota resets at 14:08 UTC.", got)
+}
+
+// A plan, apply, or apply-confirm on a server with no storage cannot check the
+// pull request's stored check state. Running the command again cannot fix a
+// missing setup, so the plan and apply lines ask for the setup instead of a
+// retry, and the internal error text stays out of both.
+func TestSchemaFileCheckOnAServerWithNoStorageAsksForSetup(t *testing.T) {
+	client, mux := setupGitHubServer(t)
+	serveConfiglessRepo(t, mux)
+	h := &Handler{logger: testLogger()}
+
+	_, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), ghclient.NewInstallationClient(client, testLogger()),
+		"octocat/hello-world", 1, 12345, action.Plan, "staging", "orders", "alice")
+	require.ErrorIs(t, err, errStorageNotConfigured)
+
+	for name, got := range map[string]string{
+		"plan":  planReconciliationFailureMessage(err, "orders"),
+		"apply": applyPRChangesCheckFailedMessage(err, "staging"),
+		// Any other path to a comment maps the same error to the same line.
+		"any command": userFacingError(err),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, "This SchemaBot server has no storage configured, so it cannot run this command. Ask a SchemaBot operator to configure its storage.", got)
+			assert.NotContains(t, got, planControlRetryLine)
+			assert.NotContains(t, got, err.Error())
+		})
+	}
 }

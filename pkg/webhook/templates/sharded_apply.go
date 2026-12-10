@@ -504,11 +504,16 @@ func writeShardKeyspaceSections(sb *strings.Builder, data ShardedApplyData, form
 	}
 	vschemaBudget := vschemaDiffBudgetFor(data.VSchemaChanges)
 	placed := make(map[string]bool, len(keyspaces))
-	for _, ks := range keyspaces {
+	applyFailed := state.IsState(data.State, state.Apply.Failed)
+	statementsOmitted := shardedStatementsOmitted(keyspaces)
+	for k, ks := range keyspaces {
 		placed[ks.Keyspace] = true
-		fmt.Fprintf(sb, "\n#### Keyspace %s\n\n", inlineCode(ks.Keyspace))
-		for _, t := range ks.Tables {
-			writeShardedTableLine(sb, t, budget, func() {
+		fmt.Fprintf(sb, "\n#### Keyspace %s\n\n", ui.CodeSpan(ks.Keyspace))
+		for j, t := range ks.Tables {
+			writeShardedTableLine(sb, t, applyFailed, budget, func() {
+				if statementsOmitted[k][j] {
+					return
+				}
 				writeShardedTableDDL(sb, shardedTableDDLGroups(ks, t.Table), len(ks.Shards), formatter, budget)
 			})
 		}
@@ -524,6 +529,26 @@ func writeShardKeyspaceSections(sb *strings.Builder, data ShardedApplyData, form
 		}
 	}
 	writeVSchemaStatusWithin(sb, unplaced, vschemaBudget)
+}
+
+// shardedStatementsOmitted reports, per keyspace and table, whether the table
+// leaves its statement out (presentation.OmittedStatements). The comment is one
+// section, as the CLI reads a sharded apply, so a table waiting for the
+// cutover in one keyspace leaves its statement out while a table in another
+// keyspace still copies.
+func shardedStatementsOmitted(keyspaces []ShardedKeyspace) [][]bool {
+	var statuses []string
+	for _, ks := range keyspaces {
+		for _, t := range ks.Tables {
+			statuses = append(statuses, t.Status)
+		}
+	}
+	flat := presentation.OmittedStatements(statuses, func(int) string { return "" })
+	omitted := make([][]bool, len(keyspaces))
+	for k, ks := range keyspaces {
+		omitted[k], flat = flat[:len(ks.Tables)], flat[len(ks.Tables):]
+	}
+	return omitted
 }
 
 // writeShardDetail writes a keyspace's per-shard status tables when the
@@ -694,9 +719,11 @@ func keyspaceHasDivergentOutcome(shards []ShardStatus) bool {
 // shards — a partially-landed table between dispatch waves, or one cancelled
 // after part of the fleet applied — the line states the landed coverage so the
 // aggregate phrase alone never hides or contradicts work that happened.
+// A cancelled table reads as the CLI reads it (presentation.ReadCancelledTask),
+// with applyFailed marking a table the apply's failure stopped before it began.
 // writeDDL writes the table's DDL directly under the headline, before the rows
 // and shard lines, where the single-deployment comment puts it.
-func writeShardedTableLine(sb *strings.Builder, t ShardedTableStatus, budget *ddlBlockBudget, writeDDL func()) {
+func writeShardedTableLine(sb *strings.Builder, t ShardedTableStatus, applyFailed bool, budget *ddlBlockBudget, writeDDL func()) {
 	status := state.NormalizeTaskStatus(t.Status)
 	switch {
 	case status == state.Task.Running && t.RowsTotal > 0:
@@ -708,6 +735,11 @@ func writeShardedTableLine(sb *strings.Builder, t ShardedTableStatus, budget *dd
 		if status == state.Task.Running && t.CopiesNoRows {
 			phrase = "🔄 Applying"
 		}
+		if status == state.Task.Cancelled {
+			// The sharded table carries no start signal; a shard that landed
+			// is named by the coverage below instead.
+			phrase = presentation.ReadCancelledTask(shardedTableFacts(t), false, applyFailed).Headline()
+		}
 		if status == state.Task.Failed {
 			// A failure leads the table's rollup however many shards are
 			// still copying, so the line says how far the failure reaches,
@@ -718,11 +750,11 @@ func writeShardedTableLine(sb *strings.Builder, t ShardedTableStatus, budget *dd
 			if status == state.Task.Cancelled {
 				// The pure-cancelled parenthetical ("not started") would be false
 				// here: the change is live on the landed shards.
-				phrase = "⊘ Cancelled"
+				phrase = presentation.CancelledLabel
 			}
 			phrase += fmt.Sprintf(" — applied on %d of %d shards", landed, total)
 		}
-		line := fmt.Sprintf("**%s**: %s", inlineCode(t.Table), phrase)
+		line := fmt.Sprintf("**%s**: %s", ui.CodeSpan(t.Table), phrase)
 		if status == state.Task.Completed && len(t.Shards) > 1 {
 			line += fmt.Sprintf(" (%d shards)", len(t.Shards))
 		}
@@ -761,7 +793,7 @@ func writeShardedTablePhaseProgress(sb *strings.Builder, t ShardedTableStatus, w
 		parts[i] = s.part()
 	}
 	pct := presentation.ShardedPhasePercent(parts, t.shardTotal()-len(t.Shards), t.RowsCopied, t.RowsTotal, t.RowsTotalPlanned)
-	fmt.Fprintf(sb, "**%s**: %s %d%%\n", inlineCode(t.Table), ui.ProgressBarRowCopy(pct), pct)
+	fmt.Fprintf(sb, "**%s**: %s %d%%\n", ui.CodeSpan(t.Table), ui.ProgressBarRowCopy(pct), pct)
 	writeDDL()
 	writeShardedRowsAndETA(sb, t)
 }
@@ -774,7 +806,7 @@ func writeShardedTablePhaseProgress(sb *strings.Builder, t ShardedTableStatus, w
 // renders as a floor; nothing claims to describe shards that have not started.
 func writeShardedTableCopyProgress(sb *strings.Builder, t ShardedTableStatus, writeDDL func()) {
 	r := presentation.ReadInFlightTable(shardedTableFacts(t))
-	fmt.Fprintf(sb, "**%s**: %s\n", inlineCode(t.Table), r.Headline())
+	fmt.Fprintf(sb, "**%s**: %s\n", ui.CodeSpan(t.Table), r.Headline())
 	writeDDL()
 	writeTableDetails(sb, r.Details)
 }
@@ -852,7 +884,7 @@ func shardedTableStatusPhrase(status string) string {
 	case state.Task.Stopped:
 		return "⏹️ Stopped"
 	case state.Task.Cancelled:
-		return "⊘ Cancelled (not started)"
+		return presentation.HaltedAcrossTargetsLabel(status, false)
 	case state.Task.RevertWindow:
 		// Deliberately no checkmark: the change is applied but not final while
 		// the revert window is open, and a checkmark reads as "done, walk away".

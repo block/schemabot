@@ -687,6 +687,13 @@ type PlanRequest struct {
 	// the list; every other engine refuses a plan that carries one (see
 	// DroppedTables).
 	DropTables []string
+
+	// Target names the execution target the plan reads, for the engine's
+	// logs: an environment with several targets plans each one separately,
+	// and a slow plan is only actionable once the log says which target it
+	// read. Empty when the caller addresses the database without naming a
+	// target.
+	Target string
 }
 
 // PlanResult contains the computed schema change plan.

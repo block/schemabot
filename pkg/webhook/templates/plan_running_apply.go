@@ -6,6 +6,7 @@ import (
 
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // RunningApplyNotice is the apply that holds a plan's database when the plan
@@ -45,7 +46,7 @@ func writeWaitingOnRunningApply(sb *strings.Builder, data PlanCommentData, names
 	if namesEnvironment {
 		environment = escapeProse(data.Environment)
 	}
-	clause := presentation.RunningApplyClause(inlineCode(notice.ApplyID), notice.origin(data.Repository),
+	clause := presentation.RunningApplyClause(ui.CodeSpan(notice.ApplyID), notice.origin(data.Repository),
 		escapeProse(presentation.RunningApplyStateText(notice.State)), environment)
 	fmt.Fprintf(sb, "%s **Waiting on** %s.\nOnce it finishes, comment:\n```\n%s\n```\n", glyph.Waiting, clause, replan)
 }

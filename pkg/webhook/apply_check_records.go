@@ -91,14 +91,14 @@ func (s applyChangeSummary) applyTo(check *storage.Check) {
 // not it goes on to run. Rolling out one target at a time is an ordinary
 // rollout, so it names the next step rather than a problem.
 func narrowedApplyCheckSummary(target string) string {
-	return sanitizeSummaryCell(fmt.Sprintf("rolling out `%s` alone; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("rolling out `%s` alone. Apply the rest of the environment to finish", target))
 }
 
 // narrowedApplyCompletedSummary is the stored Change column once an apply
 // narrowed to one target completes, so a reviewer reading the check sees which
 // target the rollout last reached.
 func narrowedApplyCompletedSummary(target string) string {
-	return sanitizeSummaryCell(fmt.Sprintf("`%s` applied; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("`%s` applied. Apply the rest of the environment to finish", target))
 }
 
 // narrowedTargetName names the rollout member a narrowed plan or apply was
@@ -177,7 +177,7 @@ func isNarrowedApply(apply *storage.Apply) bool {
 // failure.
 var (
 	errApplyStartDriftBlocked     = errors.New("review-time deployment drift block present")
-	errApplyStartPlacementBlocked = errors.New("namespace placement refused this environment's plan; fix the namespace placement in the server config or the schema files, or upgrade the deployment the plan comment names, and re-run plan")
+	errApplyStartPlacementBlocked = errors.New("namespace placement refused this environment's plan. Fix the namespace placement in the server config or the schema files, or upgrade the deployment the plan comment names, and re-run plan")
 )
 
 // updateCheckRecordForApplyStart updates the stored check state to "in_progress"

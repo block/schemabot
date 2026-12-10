@@ -476,7 +476,7 @@ func FormatProgressState(s string) string {
 	case state.Apply.Stopped:
 		return ANSIOrange() + "⏹️  Stopped" + ANSIReset()
 	case state.Apply.Cancelled:
-		return ANSIOrange() + "🚫 Cancelled" + ANSIReset()
+		return ANSIOrange() + presentation.CancelledLabel + ANSIReset()
 	case state.Apply.RevertWindow:
 		return ANSIYellow() + "🟨 Revert window open" + ANSIReset()
 	case state.Apply.SkippingRevert:
@@ -647,6 +647,12 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Task.WaitingForCutover:
 		bar := ui.ProgressBarWaitingCutover()
 		writeTableLine(&b, t, "%s Waiting for cutover", bar)
+		if t.StatementOmitted {
+			// The shard count follows the table's line directly: the blank
+			// line below sets a statement apart, and there is none.
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
 		}
@@ -771,15 +777,12 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 		return b.String()
 	case state.Apply.Cancelled:
 		cancelled := presentation.ReadCancelledTask(tableFacts(t), t.Started, t.ApplyFailed)
-		switch {
-		case t.PercentComplete > 0 || t.RowsCopied > 0:
+		if t.PercentComplete > 0 || t.RowsCopied > 0 {
 			cancelledPercent := ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied)
 			bar := ui.ProgressBar(cancelledPercent, ui.ColorOrange)
-			writeTableLine(&b, t, "%s 🚫 %s", bar, cancelled.Label)
-		case cancelled.NotRun:
-			writeTableLine(&b, t, "⏭️ %s", cancelled.Label)
-		default:
-			writeTableLine(&b, t, "🚫 %s", cancelled.Label)
+			writeTableLine(&b, t, "%s %s", bar, cancelled.Headline())
+		} else {
+			writeTableLine(&b, t, "%s", cancelled.Headline())
 		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
