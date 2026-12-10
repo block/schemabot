@@ -36,7 +36,7 @@ func quoteName(parts ...string) string {
 			b.WriteByte('.')
 		}
 		if hasUnprintable(part) {
-			writeUnicodeEscapedName(&b, part)
+			writeUnicodeEscapedName(&b, part, false)
 			continue
 		}
 		b.WriteByte('"')
@@ -46,8 +46,10 @@ func quoteName(parts ...string) string {
 	return b.String()
 }
 
-// writeUnicodeEscapedName writes part as a U&"..." quoted identifier.
-func writeUnicodeEscapedName(b *strings.Builder, part string) {
+// writeUnicodeEscapedName writes part as a U&"..." quoted identifier. With
+// escapeSpaces, each space is written as \0020 too, for a surface that
+// collapses a run of spaces and would otherwise name a different object.
+func writeUnicodeEscapedName(b *strings.Builder, part string, escapeSpaces bool) {
 	b.WriteString(`U&"`)
 	for len(part) > 0 {
 		r, size := utf8.DecodeRuneInString(part)
@@ -58,6 +60,8 @@ func writeUnicodeEscapedName(b *strings.Builder, part string) {
 			b.WriteString(`""`)
 		case r == '\\':
 			b.WriteString(`\\`)
+		case escapeSpaces && r == ' ':
+			b.WriteString(`\0020`)
 		case !strconv.IsPrint(r) && r <= 0xFFFF:
 			fmt.Fprintf(b, `\%04x`, r)
 		case !strconv.IsPrint(r):

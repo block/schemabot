@@ -44,7 +44,7 @@ func TestRecoveryUnaryInterceptorContainsHandlerPanic(t *testing.T) {
 	st, ok := status.FromError(err)
 	require.True(t, ok)
 	assert.Equal(t, codes.Internal, st.Code())
-	assert.Equal(t, "internal error; see server logs", st.Message())
+	assert.Equal(t, "internal error. See server logs", st.Message())
 
 	logged := logs.String()
 	assert.Contains(t, logged, "/tern.v1.Tern/Cutover")
@@ -145,7 +145,7 @@ func TestRecoveryStreamInterceptorContainsHandlerPanic(t *testing.T) {
 	st, ok := status.FromError(err)
 	require.True(t, ok)
 	assert.Equal(t, codes.Internal, st.Code())
-	assert.Equal(t, "internal error; see server logs", st.Message())
+	assert.Equal(t, "internal error. See server logs", st.Message())
 	assert.Contains(t, logs.String(), "/tern.v1.Tern/Logs")
 	assert.Contains(t, logs.String(), "poisoned row")
 }
@@ -213,7 +213,7 @@ func TestNewTernGRPCServerContainsHandlerPanicOverWire(t *testing.T) {
 	st, ok := status.FromError(err)
 	require.True(t, ok)
 	assert.Equal(t, codes.Internal, st.Code())
-	assert.Equal(t, "internal error; see server logs", st.Message())
+	assert.Equal(t, "internal error. See server logs", st.Message())
 	assert.Contains(t, logs.String(), "connection refused")
 	assert.Contains(t, logs.String(), "/test.Panicker/Boom")
 }

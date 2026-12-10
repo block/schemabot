@@ -22,16 +22,18 @@ import (
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // PlanCmd creates a schema change plan from schema files.
 type PlanCmd struct {
-	SchemaDir   string `short:"s" help:"Schema directory with schemabot.yaml and .sql files" default:"." name:"schema_dir"`
-	Environment string `short:"e" help:"Target environment (omit to show all environments)"`
-	Target      string `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous; requires -e" name:"target"`
-	Repository  string `help:"Repository name (optional, for tracking)"`
-	PullRequest int    `help:"Pull request number (optional, for tracking)" name:"pull-request"`
-	JSON        bool   `help:"Output as JSON"`
+	SchemaDir   string   `short:"s" help:"Schema directory with schemabot.yaml and .sql files" default:"." name:"schema_dir"`
+	Environment string   `short:"e" help:"Target environment (omit to show all environments)"`
+	Target      string   `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous; requires -e" name:"target"`
+	Shards      []string `help:"Plan the schema change for these shards of a sharded target first, so an apply of the plan runs on them alone; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -; requires -e" name:"shard"`
+	Repository  string   `help:"Repository name (optional, for tracking)"`
+	PullRequest int      `help:"Pull request number (optional, for tracking)" name:"pull-request"`
+	JSON        bool     `help:"Output as JSON"`
 }
 
 // Run executes the plan command.
@@ -42,6 +44,27 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 			return client.ExitWithJSON("invalid_request", errMsg)
 		}
 		return fmt.Errorf("%s", errMsg)
+	}
+	if len(cmd.Shards) > 0 && cmd.Environment == "" {
+		errMsg := "--shard names shards of one environment's target; pass -e with it"
+		if cmd.JSON {
+			return client.ExitWithJSON("invalid_request", errMsg)
+		}
+		return fmt.Errorf("%s", errMsg)
+	}
+	shards, err := normalizeShardNames(cmd.Shards)
+	if err != nil {
+		if cmd.JSON {
+			return client.ExitWithJSON("invalid_request", err.Error())
+		}
+		return err
+	}
+	cmd.Shards = shards
+	if err := refuseShardsOfPullRequest("plan", cmd.Environment, cmd.Shards, cmd.Repository, cmd.PullRequest); err != nil {
+		if cmd.JSON {
+			return client.ExitWithJSON("invalid_request", err.Error())
+		}
+		return err
 	}
 
 	// Load config from schema directory
@@ -109,7 +132,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		var result *apitypes.PlanResponse
 		err := withLoading("Generating schema change plan...", !cmd.JSON, func() error {
 			var planErr error
-			result, ignoredByEnv[env], planErr = client.CallPlanAPIForTarget(ep, cfg.Database, cfg.Type, env, cfg.SchemaDir, cmd.Repository, cmd.PullRequest, cfg.PlanExclusions(), false, cmd.Target, true)
+			result, ignoredByEnv[env], planErr = client.CallPlanAPIForTarget(ep, cfg.Database, cfg.Type, env, cfg.SchemaDir, cmd.Repository, cmd.PullRequest, cfg.PlanExclusions(), false, client.PlanNarrowing{Target: cmd.Target, Shards: cmd.Shards}, true)
 			return planErr
 		})
 		if err != nil {
@@ -147,7 +170,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 
 	// Human-readable output for all environments
 	outputMultiEnvPlanResult(allResults, cfg.Database, cfg.SchemaDir)
-	if cmd.Target != "" {
+	if cmd.Target != "" || len(cmd.Shards) > 0 {
 		writeNarrowedTo(allResults[cmd.Environment])
 	}
 	return planRefusalExit(allResults)
@@ -222,7 +245,7 @@ func outputPlanRequestError(database, environment string, err error) bool {
 	fmt.Printf("%sPlan failed%s\n", templates.ANSIRed(), templates.ANSIReset())
 	fmt.Printf("  Database: %s\n", database)
 	if environment != "" {
-		fmt.Printf("  Environment: %s\n", environment)
+		fmt.Printf("  Environment: %s\n", ui.TerminalSafeLine(environment))
 	}
 	if apiErr != nil {
 		// A refusal of the schema files is answered by the remedy its text
@@ -232,7 +255,7 @@ func outputPlanRequestError(database, environment string, err error) bool {
 			fmt.Printf("  API status: HTTP %d\n", apiErr.Status)
 		}
 		if apiErr.ErrorCode != "" {
-			fmt.Printf("  Error code: %s\n", apiErr.ErrorCode)
+			fmt.Printf("  Error code: %s\n", ui.TerminalSafeLine(apiErr.ErrorCode))
 		}
 	}
 	fmt.Printf("  Error: %s\n", err.Error())
@@ -307,7 +330,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		// environment, so each one's are written under the combined plan.
 		var titled []string
 		for _, env := range envOrder {
-			titled = append(titled, cases.Title(language.English).String(env))
+			titled = append(titled, cases.Title(language.English).String(ui.TerminalSafeLine(env)))
 		}
 		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold(), strings.Join(titled, " & "), templates.ANSIReset())
 		// The combined plan belongs to no one environment, so it names none,
@@ -461,8 +484,14 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 	settled := len(work) > 0 && !slices.ContainsFunc(work, func(w planWork) bool { return !w.empty() }) && len(rollout.Attention) == 0
 	var rolloutWork []planWork
 	for _, i := range order {
+		group := rollout.Groups[i]
+		members := group.Members
+		if len(group.MemberNamespaces) > 0 {
+			plans[i] = planUnderEachMembersSchema(plans[i])
+			members = membersWithSchemas(group.Members, group.MemberNamespaces)
+		}
 		opensOnHeader := !work[i].empty() && opensOnNamespaceHeader(plans[i], work[i])
-		fmt.Print(templates.FormatRolloutGroupHeading(noun, rollout.Groups[i].Members, rollout.Members, opensOnHeader))
+		fmt.Print(templates.FormatRolloutGroupHeading(noun, members, rollout.Members, opensOnHeader))
 		if work[i].empty() {
 			if !settled {
 				templates.WriteRolloutGroupNoChanges()
@@ -495,6 +524,30 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 	// A rollout reports no rollback blockers: rollback is refused for an
 	// environment with more than one target whatever each member saved, so
 	// naming tables as the reason would point the reader at the wrong cause.
+}
+
+// planUnderEachMembersSchema is a group's plan as it reads when its members
+// each run it under a schema of their own. The plan names its first member's
+// schema, which is not every member's, so it renders without a schema header,
+// as a plan of the one schema named for its database does: the heading names
+// each member's own, which is the database that member holds.
+func planUnderEachMembersSchema(plan *apitypes.PlanResponse) *apitypes.PlanResponse {
+	if len(plan.Changes) != 1 {
+		return plan
+	}
+	under := *plan
+	under.Database = plan.Changes[0].Namespace
+	return &under
+}
+
+// membersWithSchemas names each member beside the schema it runs its group's
+// plan under.
+func membersWithSchemas(members, namespaces []string) []string {
+	named := make([]string, len(members))
+	for i, member := range members {
+		named[i] = fmt.Sprintf("%s (%s)", member, namespaces[i])
+	}
+	return named
 }
 
 // rolloutLint is the advisory lint a rollout's plan lists. Members planned
