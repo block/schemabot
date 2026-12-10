@@ -17,7 +17,5 @@ CREATE TABLE `pending_drops` (
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `idx_pending_drop_identifier` (`drop_identifier`),
-  KEY `idx_pending_drop_apply` (`apply_id`),
-  KEY `idx_pending_drop_database_env` (`database_name`,`environment`),
-  KEY `idx_pending_drop_request` (`request`)
+  KEY `idx_pending_drop_apply` (`apply_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci

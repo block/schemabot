@@ -193,7 +193,7 @@ func (s *pendingDropStore) ClaimNext(ctx context.Context, owner string, arm stor
 	if owner == "" {
 		return nil, fmt.Errorf("claim pending drop for the %s arm: owner is required", arm)
 	}
-	armPredicate, armArgs, err := pendingDropArmPredicate(arm)
+	query, args, err := claimablePendingDropQuery(s.dialect, arm)
 	if err != nil {
 		return nil, err
 	}
@@ -206,19 +206,7 @@ func (s *pendingDropStore) ClaimNext(ctx context.Context, owner string, arm stor
 	}
 	defer rollbackTx(ctx, tx, "claim pending drop")
 
-	staleCutoff := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime,
-		LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
-	// The arm's subqueries read applies, tasks, and pending_drop_targets
-	// without locking them: only the pending_drops row is locked, so a claim
-	// never blocks an apply driver.
-	row := tx.QueryRowContext(ctx, `
-		SELECT `+pendingDropColumns+`
-		FROM pending_drops d
-		WHERE (d.lease_token = '' OR d.lease_heartbeat IS NULL OR d.lease_heartbeat < `+staleCutoff+`)
-			AND `+armPredicate+`
-		ORDER BY d.id
-		LIMIT 1
-		FOR UPDATE SKIP LOCKED`, armArgs...)
+	row := tx.QueryRowContext(ctx, query, args...)
 	drop, err := scanPendingDrop(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -243,11 +231,36 @@ func (s *pendingDropStore) ClaimNext(ctx context.Context, owner string, arm stor
 	return drop, nil
 }
 
+// claimablePendingDropQuery is the claim's locking read of one pending drop
+// that arm has work for and no live lease holds. The arm's subqueries read
+// applies, tasks, and pending_drop_targets without locking them: only the
+// pending_drops row is locked, so a claim never blocks an apply driver.
+func claimablePendingDropQuery(dialect Dialect, arm storage.PendingDropArm) (string, []any, error) {
+	armPredicate, armArgs, err := pendingDropArmPredicate(arm)
+	if err != nil {
+		return "", nil, err
+	}
+	staleCutoff := dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime,
+		LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
+	return `
+		SELECT ` + pendingDropColumns + `
+		FROM pending_drops d
+		WHERE (d.lease_token = '' OR d.lease_heartbeat IS NULL OR d.lease_heartbeat < ` + staleCutoff + `)
+			AND ` + armPredicate + `
+		ORDER BY d.id
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED`, armArgs, nil
+}
+
 // pendingDropArmPredicate returns the condition, over pending_drops d, that
 // makes a drop claimable for arm.
 func pendingDropArmPredicate(arm storage.PendingDropArm) (string, []any, error) {
 	switch arm {
 	case storage.PendingDropArmConfirm:
+		// The claim starts from the copies still expected, which the
+		// (state, pending_drop_id) index on pending_drop_targets finds, so
+		// settled drops cost a claim nothing as history grows.
+		//
 		// A stopped apply is terminal but can start again and replay its DROP
 		// phase, so only a settled apply confirms. One failed task settles its
 		// apply while sibling tasks still run, so the drop's own DROP TABLE
@@ -259,7 +272,7 @@ func pendingDropArmPredicate(arm storage.PendingDropArm) (string, []any, error) 
 		args = append(args, storage.PendingDropTargetExpected, ddl.StatementTypeToOp(ddl.StatementDropTable))
 		args = append(args, stringArgs(terminal)...)
 		return `EXISTS (SELECT 1 FROM applies a WHERE a.id = d.apply_id AND a.state IN (` + placeholders(len(settled)) + `))
-			AND EXISTS (SELECT 1 FROM pending_drop_targets pt WHERE pt.pending_drop_id = d.id AND pt.state = ?)
+			AND d.id IN (SELECT pt.pending_drop_id FROM pending_drop_targets pt WHERE pt.state = ?)
 			AND NOT EXISTS (
 				SELECT 1 FROM tasks t
 				WHERE t.apply_id = d.apply_id AND t.ddl_action = ? AND t.namespace = d.schema_name AND t.table_name = d.table_name

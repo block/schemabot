@@ -48,9 +48,11 @@ func NewFreezeOverrideID() string {
 // table: the same on every target the apply ran on, so one ID names the copy
 // each target keeps. It is derived rather than minted, from the apply as the
 // control plane that admitted it names it and the table's schema and name, so
-// every pod, retry, and resumed drive arrives at the same ID without storing
-// it, and it is as unguessable as the apply identifier it comes from. It is
-// stored in each target's quarantine log, not in SchemaBot's own storage.
+// every pod, retry, and resumed drive arrives at the same ID, and it is as
+// unguessable as the apply identifier it comes from. It is stored in two
+// places: each target's quarantine log, and the pending drop the admitting
+// plane records, which is looked up by it. Changing the derivation orphans
+// both.
 func PendingDropID(applyIdentifier, schemaName, tableName string) string {
 	sum := sha256.Sum256([]byte(applyIdentifier + "\x00" + schemaName + "\x00" + tableName))
 	return "drop-" + hex.EncodeToString(sum[:])[:16]
