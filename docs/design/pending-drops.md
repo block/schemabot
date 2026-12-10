@@ -154,10 +154,11 @@ or lets it expire:
 
 **On the target.** The quarantined tables and a log, both in the server's
 `_pending_drops` database. The log row says which schema, table, apply, and
-drop ID a copy came from. Every path that moves a table writes it before the
-rename, so a copy never exists without its record: a `DROP TABLE`, and a
-cancelled schema change's shadow table and the original it swapped out. A move
-that names no apply still writes a row, which names no apply. The quarantine
+drop ID a copy came from. A `DROP TABLE` writes it before the rename today.
+The other paths will too, so that a copy never exists without its record: a
+cancelled schema change's shadow table and the original it swapped out, which
+move without a record today, and a move that names no apply, which will write
+a row that names no apply instead of skipping it. The quarantine
 belongs to the server, not to a database: every database on a server shares
 one `_pending_drops`. A copy's name starts with the time it was moved, which is
 how its age is told.
