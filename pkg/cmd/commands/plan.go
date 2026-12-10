@@ -22,6 +22,7 @@ import (
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // PlanCmd creates a schema change plan from schema files.
@@ -222,7 +223,7 @@ func outputPlanRequestError(database, environment string, err error) bool {
 	fmt.Printf("%sPlan failed%s\n", templates.ANSIRed(), templates.ANSIReset())
 	fmt.Printf("  Database: %s\n", database)
 	if environment != "" {
-		fmt.Printf("  Environment: %s\n", environment)
+		fmt.Printf("  Environment: %s\n", ui.TerminalSafeLine(environment))
 	}
 	if apiErr != nil {
 		// A refusal of the schema files is answered by the remedy its text
@@ -232,7 +233,7 @@ func outputPlanRequestError(database, environment string, err error) bool {
 			fmt.Printf("  API status: HTTP %d\n", apiErr.Status)
 		}
 		if apiErr.ErrorCode != "" {
-			fmt.Printf("  Error code: %s\n", apiErr.ErrorCode)
+			fmt.Printf("  Error code: %s\n", ui.TerminalSafeLine(apiErr.ErrorCode))
 		}
 	}
 	fmt.Printf("  Error: %s\n", err.Error())
@@ -307,7 +308,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		// environment, so each one's are written under the combined plan.
 		var titled []string
 		for _, env := range envOrder {
-			titled = append(titled, cases.Title(language.English).String(env))
+			titled = append(titled, cases.Title(language.English).String(ui.TerminalSafeLine(env)))
 		}
 		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold(), strings.Join(titled, " & "), templates.ANSIReset())
 		// The combined plan belongs to no one environment, so it names none,
