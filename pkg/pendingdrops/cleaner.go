@@ -229,15 +229,17 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 		dropped++
 	}
 
+	prunedRecords, logErr := c.pruneQuarantineLog(ctx, conn, target, hasLog, remaining, cutoff)
+
 	// A log no apply has written since drop identifiers existed still names
 	// its copies by table only, so the pass gives each record an identifier,
-	// which is what a restore takes. A dry run changes nothing on the target.
+	// which is what a restore takes. It runs after the prune, so a record
+	// whose copy is gone is not identified first. A dry run changes nothing
+	// on the target.
 	var upgradeErr error
 	if hasLog && !c.dryRun {
 		upgradeErr = upgradeLog(ctx, db, c.logger)
 	}
-
-	prunedRecords, logErr := c.pruneQuarantineLog(ctx, conn, target, hasLog, remaining, cutoff)
 
 	attrs := []any{
 		"database", target.Database,
