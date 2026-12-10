@@ -563,7 +563,8 @@ cannot drop them.
 Use `--drop-hidden-tables` to preview and apply a one-time cleanup. On a PR,
 select the database with `-d` and the environment with `-e`. The preview
 includes the declarative diff, the requested drops, and the targets where each
-table is already absent.
+table is already absent. The planner requires the same 24-hour write quiet
+period as a drop listed in repository configuration.
 
 ```text
 schemabot plan -d commerce -e staging --drop-hidden-tables _events_old,_persons_old

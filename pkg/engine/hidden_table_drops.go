@@ -8,10 +8,6 @@ import (
 	"unicode/utf8"
 )
 
-// HiddenTableCleanupOption is a server-owned apply option that rechecks
-// the write quiet period when a one-time hidden table drop executes.
-const HiddenTableCleanupOption = "hidden_table_cleanup"
-
 // NormalizeHiddenTableDrops validates exact hidden MySQL identifiers and returns
 // the sorted set used when comparing a request with its reviewed plan.
 func NormalizeHiddenTableDrops(names []string) ([]string, error) {
