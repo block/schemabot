@@ -688,8 +688,8 @@ The server refuses `--shard` when the engine applies every shard together, when
 the environment has more than one target, together with `--target`, for a
 shard the plan does not change, and when the shards named are every shard the
 plan changes, since then nothing is left for a second apply. The CLI refuses
-`apply --shard` together with `--repository` and `--pull-request` before it
-plans, since nothing would keep the pull request's check blocked until every
+`plan --shard` and `apply --shard` together with `--repository` and
+`--pull-request` before anything is sent, since nothing would keep the pull request's check blocked until every
 shard has the change. A space after a comma in the list is not part of a
 shard name.
 

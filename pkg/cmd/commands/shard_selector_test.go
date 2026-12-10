@@ -78,7 +78,15 @@ func TestApplyCmdRefusesShardsOfAPullRequest(t *testing.T) {
 	cmd := shardNarrowedApplyCmd(t)
 	cmd.Repository, cmd.PullRequest = "octo/shop", 42
 	err := cmd.Run(t.Context(), &Globals{Endpoint: "http://unreachable.invalid"})
-	assert.EqualError(t, err, "--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Apply without --shard, or without --repository and --pull-request")
+	assert.EqualError(t, err, "--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Run apply without --shard, or without --repository and --pull-request")
+}
+
+// A plan narrowed to shards for a pull request could never be applied from
+// the CLI, so plan refuses it before anything is sent, as apply does.
+func TestPlanCmdRefusesShardsOfAPullRequest(t *testing.T) {
+	cmd := PlanCmd{SchemaDir: writeTestSchemaDir(t), Environment: "production", Shards: []string{"-80"}, Repository: "octo/shop", PullRequest: 42}
+	err := cmd.Run(&Globals{Endpoint: "http://unreachable.invalid"})
+	assert.EqualError(t, err, "--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Run plan without --shard, or without --repository and --pull-request")
 }
 
 // The unsafe-change retry names every shard of the plan in one list, so the

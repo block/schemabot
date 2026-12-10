@@ -814,16 +814,17 @@ func normalizeShardNames(shards []string) ([]string, error) {
 	return out, nil
 }
 
-// refuseShardsOfPullRequest refuses --shard on an apply tracked to a pull
-// request. The server refuses an HTTP apply of a pull request's plan narrowed
-// to shards, since nothing would keep the pull request's check blocked until
-// every shard has the change, and refusing here does so before the plan and
-// the confirmation prompt rather than after them.
-func refuseShardsOfPullRequest(shards []string, repository string, pullRequest int) error {
+// refuseShardsOfPullRequest refuses --shard on a plan or apply tracked to a
+// pull request. The server refuses an HTTP apply of a pull request's plan
+// narrowed to shards, since nothing would keep the pull request's check
+// blocked until every shard has the change. Refusing here stops the operator
+// at the first step, before a plan that could never be applied, a
+// confirmation prompt, or an apply. command names the CLI command refused.
+func refuseShardsOfPullRequest(command string, shards []string, repository string, pullRequest int) error {
 	if len(shards) == 0 || repository == "" || pullRequest <= 0 {
 		return nil
 	}
-	return fmt.Errorf("--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Apply without --shard, or without --repository and --pull-request")
+	return fmt.Errorf("--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Run %s without --shard, or without --repository and --pull-request", command)
 }
 
 // writeNarrowedTo tells the operator a plan covers one rollout member, so a

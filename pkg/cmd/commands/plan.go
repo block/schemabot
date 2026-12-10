@@ -60,6 +60,12 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		return err
 	}
 	cmd.Shards = shards
+	if err := refuseShardsOfPullRequest("plan", cmd.Shards, cmd.Repository, cmd.PullRequest); err != nil {
+		if cmd.JSON {
+			return client.ExitWithJSON("invalid_request", err.Error())
+		}
+		return err
+	}
 
 	// Load config from schema directory
 	cfg, err := LoadCLIConfig(cmd.SchemaDir)

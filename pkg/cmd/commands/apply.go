@@ -62,7 +62,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 	cmd.Shards = shards
-	if err := refuseShardsOfPullRequest(cmd.Shards, cmd.Repository, cmd.PullRequest); err != nil {
+	if err := refuseShardsOfPullRequest("apply", cmd.Shards, cmd.Repository, cmd.PullRequest); err != nil {
 		return err
 	}
 
