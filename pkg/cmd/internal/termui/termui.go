@@ -123,8 +123,7 @@ func Profile(out io.Writer, color bool) colorprofile.Profile {
 // takes it (see ui.SupportsColors). Anything that is not a file, such as a
 // test's buffer, gets plain text.
 func ForOutput(out io.Writer) Styles {
-	f, ok := out.(*os.File)
-	return New(out, ok && ui.SupportsColors(f))
+	return New(out, ui.WriterSupportsColors(out))
 }
 
 // Writer wraps w so that what is written through it is reduced to the

@@ -1770,7 +1770,7 @@ func TestResumeExistingDeployRequest_NotFoundWhileWaitingIsPermanent(t *testing.
 	require.Error(t, err)
 	assert.False(t, engine.IsRetryable(err), "a deploy request that vanished while pending fails the apply, as at the first read")
 	assert.NotErrorIs(t, err, engine.ErrReattachFailed)
-	assert.Contains(t, err.Error(), "deploy request #13 not found on resume")
+	assert.Contains(t, err.Error(), "Deploy request #13 was not found on resume.")
 	assert.False(t, *freshApplyCalled)
 	assert.Equal(t, 0, client.deployCalls)
 }
@@ -1821,7 +1821,7 @@ func TestResumeExistingDeployRequest_NotFoundFailsWithoutStartingFresh(t *testin
 	assert.Nil(t, result)
 	assert.ErrorIs(t, err, notFound)
 	assert.False(t, engine.IsRetryable(err), "a retry of this drive cannot learn where the change stands")
-	assert.Contains(t, err.Error(), "deploy request #13 not found on resume; check that the credentials can read it, then plan and apply again")
+	assert.Contains(t, err.Error(), "Deploy request #13 was not found on resume. Check that the credentials can read it, then plan and apply again")
 	assert.False(t, *freshApplyCalled, "no second branch or deploy request is created")
 	assert.Equal(t, 0, client.deployCalls)
 	assert.Equal(t, 1, client.getCalls)
@@ -2278,13 +2278,13 @@ func TestResumeApply_RefusesToDeployAnAdoptedDeployRequestHoldingAutoCutover(t *
 	}{
 		{name: "auto-cutover on, on an operator-supplied branch",
 			branch: "feature-add-phone", options: map[string]string{"branch": "feature-add-phone"}, autoCutover: true,
-			wantErr: "adopted deploy request #58 was not deployed: SchemaBot did not create it, and it holds auto-cutover on"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 		{name: "auto-cutover on, on a branch SchemaBot generated",
 			branch: "schemabot-testdb-crash", autoCutover: true,
-			wantErr: "adopted deploy request #58 was not deployed: SchemaBot did not create it, and it holds auto-cutover on"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 		{name: "the auto-cutover setting cannot be read",
 			branch: "schemabot-testdb-crash", autoCutoverErr: errors.New("planetscale unavailable"),
-			wantErr: "adopted deploy request #58 was not deployed because SchemaBot did not create it and could not confirm it holds auto-cutover off"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off."},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2325,7 +2325,7 @@ func TestResumeExistingDeployRequest_RefusesToDeployAnAdoptedDeployRequestHoldin
 		wantErr     string
 	}{
 		{name: "an adopted deploy request holding auto-cutover on is refused", adopted: true, autoCutover: true,
-			wantErr: "adopted deploy request #58 was not deployed: SchemaBot did not create it, and it holds auto-cutover on"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 		{name: "an adopted deploy request holding auto-cutover off is deployed", adopted: true, wantDeploys: 1},
 		{name: "a deploy request this engine created is deployed without reading the setting", autoCutover: true, wantDeploys: 1},
 	}
@@ -2370,7 +2370,7 @@ func TestResumeApply_AdoptedDeployRequestWithDeferredCutoverIsHeldAtTheCutover(t
 	}{
 		{name: "a held cutover deploys with a row copy and parks at the cutover"},
 		{name: "a cutover the deploy request would take itself is refused", autoCutover: true,
-			wantErr: "adopted deploy request #58 was not deployed: SchemaBot did not create it, and it holds auto-cutover on"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

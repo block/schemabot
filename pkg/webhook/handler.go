@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -100,6 +101,12 @@ type Handler struct {
 	// terminalCheckRefreshTimeoutOverride overrides how long one terminal-apply
 	// check refresh may take. Zero means terminalCheckRefreshTimeout.
 	terminalCheckRefreshTimeoutOverride time.Duration
+
+	// unpublishedOutcomeCursor is the apply row the next unpublished terminal
+	// check reconciliation pass reads after, so applies whose outcome keeps
+	// failing to publish cannot hold every pass while older ones leave the
+	// lookback window. Zero starts from the first.
+	unpublishedOutcomeCursor atomic.Int64
 
 	// participantNudgeRefoldDelay overrides the pause before the second
 	// aggregate re-fold after a participant-comment nudge. Zero means the
@@ -598,7 +605,7 @@ var errTerminalCheckRefreshTimedOut = errors.New("terminal check refresh reached
 // by how far it got.
 const (
 	terminalCheckRefreshCutBeforeStoredCheck = "terminal check refresh reached its deadline before the stored check write was confirmed; stored check state still in progress blocks merge and is retried by terminal check reconciliation"
-	terminalCheckRefreshCutAfterStoredCheck  = "terminal check refresh reached its deadline after stored check state was completed; terminal check reconciliation does not retry it, so a Check Run still showing the apply as running blocks merge until the aggregate is folded again"
+	terminalCheckRefreshCutAfterStoredCheck  = "terminal check refresh reached its deadline after stored check state was completed; a Check Run still showing the apply as running blocks merge until terminal check reconciliation publishes the stored outcome or the aggregate is folded again"
 	terminalCheckRefreshCutOnStoppedApply    = "terminal check refresh reached its deadline while republishing a stopped apply's Check Run; the stored check stays in progress and blocks merge, and a Check Run still showing the apply as running is corrected when the aggregate is folded again"
 )
 
@@ -654,6 +661,25 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 			fields()...)
 		return
 	}
+	h.publishTerminalApplyOutcome(ctx, a, logCtx, fields)
+}
+
+// republishTerminalApplyOutcome publishes the outcome a terminal apply already
+// stored, for a check whose GitHub Check Run was never shown it. The stored
+// check state is not written: the publish is the same aggregate fold every
+// terminal refresh runs, so it shows only what stored check state says. It runs
+// under the terminal refresh's deadline, and a publish that fails again leaves
+// the row's outcome publish token set for the next reconciliation pass.
+func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) {
+	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
+	defer cancel()
+	h.publishTerminalApplyOutcome(ctx, a, logCtx, applyCheckLogFields(a, logCtx))
+}
+
+// publishTerminalApplyOutcome publishes a terminal apply's stored outcome on
+// the PR's aggregate Check Run, then re-plans the PR when its head moved while
+// the apply held the check.
+func (h *Handler) publishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string, fields func() []any) {
 	checkRecord, prInfo, published := h.publishApplyAggregate(ctx, a, fields, false)
 	h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutAfterStoredCheck, true)
 	if !published || prInfo == nil {
@@ -730,13 +756,58 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 		// there only while that commit is still the head; if it has moved, the
 		// fold skips and this update is not recorded on any commit the PR is
 		// gated on. Name the target so an operator can tell the two apart.
+		// The row's outcome publish token stays set either way: without the
+		// head, neither the commit the outcome landed on nor the re-plan is
+		// settled, so terminal check reconciliation publishes it again.
 		h.logger.Warn("apply's aggregate refresh targets the apply's commit and no re-plan is considered: could not read the PR head",
 			append(fields(), "check_head_sha", checkRecord.HeadSHA, "error", err)...)
 		h.updateAggregateCheck(ctx, ghInstClient, a.Repository, a.PullRequest, checkRecord.HeadSHA)
 		return checkRecord, nil, true
 	}
-	h.updateAggregateCheck(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo))
+	shown := h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo), checkRecord.Environment)
+	switch {
+	case checkRecord.OutcomePublishToken == "":
+		h.logger.Debug("observer: stored check state owes no outcome publish; nothing to clear", fields()...)
+	case !shown:
+		h.logger.Info("observer: aggregate fold left the Check Run without the stored outcome; terminal check reconciliation will publish it again",
+			append(fields(), "check_id", checkRecord.ID)...)
+	default:
+		h.clearOutcomePublishToken(ctx, checkRecord, fields)
+	}
 	return checkRecord, prInfo, true
+}
+
+// foldAggregateForApplyOutcome folds the PR's aggregate as updateAggregateCheck
+// does, and reports whether the aggregate Check Run that gates environment now
+// shows the stored check state the fold read: the fold wrote that Check Run,
+// or SchemaBot deliberately gates nothing on the PR, so no fold ever will. A
+// fold that failed, that stopped because it could not confirm the head is
+// current, or that left the aggregate alone because a stored guard block holds
+// it, reports false.
+func (h *Handler) foldAggregateForApplyOutcome(ctx context.Context, client *github.InstallationClient, repo string, pr int, headSHA, environment string) bool {
+	foldCtx, publication := withAggregatePublication(ctx)
+	followUp, err := h.updateAggregateCheckOnce(foldCtx, client, repo, pr, headSHA)
+	// The follow-up can arm a re-fold that outlives this call, so it runs on
+	// the context without the report.
+	h.applyAggregateFoldFollowUp(ctx, client, repo, pr, headSHA, followUp)
+	return err == nil && publication.shows(environment)
+}
+
+// clearOutcomePublishToken records that the aggregate Check Run now shows the
+// outcome the stored check carried when it was read, so terminal check
+// reconciliation does not publish it again. The token read with the row is the
+// one cleared, so an outcome written since stays owed.
+func (h *Handler) clearOutcomePublishToken(ctx context.Context, checkRecord *storage.Check, fields func() []any) {
+	cleared, err := h.service.Storage().Checks().ClearOutcomePublishToken(ctx, checkRecord, checkRecord.OutcomePublishToken)
+	if err != nil {
+		h.logger.Warn("observer: aggregate Check Run published but the stored outcome is still marked unpublished; terminal check reconciliation will publish it again",
+			append(fields(), "check_id", checkRecord.ID, "error", err)...)
+		return
+	}
+	if !cleared {
+		h.logger.Debug("observer: stored check outcome was rewritten after it was read; the newer outcome stays owed a publish",
+			append(fields(), "check_id", checkRecord.ID)...)
+	}
 }
 
 // publishHeadCtx seeds the fold's initial currency check from the head the
@@ -1094,11 +1165,9 @@ const summaryReconcileBatch = 25
 // publish can fail without the other.
 //
 // Each repair is driven by stored state, so it retries exactly what storage
-// still records as undelivered: a summary with no recorded comment, and stored
-// check state still in progress. A GitHub Check Run write that fails after
-// stored check state completed is not visible to this scan; its retry is the
-// aggregate fold's bounded re-fold and, for a completed apply, the merge gate
-// request, which publishes the outcome on the PR that ran it.
+// still records as undelivered: a summary with no recorded comment, stored
+// check state still in progress, and a completed stored check whose outcome
+// no aggregate fold is known to have published on the GitHub Check Run.
 func (h *Handler) ReconcileTerminalApplyOutcomes(ctx context.Context) {
 	h.ReconcileMissingSummaryComments(ctx)
 	h.ReconcileTerminalApplyChecks(ctx)
@@ -1108,12 +1177,55 @@ func (h *Handler) ReconcileTerminalApplyOutcomes(ctx context.Context) {
 // Check Run built from it, for terminal applies whose terminal check refresh
 // never landed. Such an apply's check stays "in progress" on the PR, and
 // blocks it, until this runs. The refresh is the same one every terminal
-// publisher runs, so a check another writer completed first is a no-op.
+// publisher runs, so a check another writer completed first is a no-op. It
+// then publishes the outcomes whose stored check write landed but whose Check
+// Run publish did not.
 func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
 	if h.service == nil {
 		h.logger.Debug("skipping terminal check reconciliation without service")
 		return
 	}
+	h.reconcileTerminalApplyChecksInProgress(ctx)
+	h.reconcileUnpublishedTerminalApplyChecks(ctx)
+}
+
+// reconcileUnpublishedTerminalApplyChecks publishes the stored outcome of
+// terminal applies whose stored check write landed and whose aggregate Check
+// Run publish then failed or was cut short, so the PR stops showing a finished
+// apply as running. A row qualifies only once the refresh that wrote it has
+// passed its deadline, so a publisher still delivering the outcome is not
+// raced, and each publish is the same aggregate fold the refresh runs. Each
+// pass takes the page after the one the previous pass took, and starts from
+// the first again after a page that comes back short.
+func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
+	// The extra second covers a stored timestamp kept in whole seconds, which
+	// can read up to a second earlier than the write it stamped.
+	settledFor := h.terminalCheckRefreshDeadline() + time.Second
+	applies, err := h.service.Storage().Applies().FindTerminalWithUnpublishedCheck(ctx, settledFor, h.unpublishedOutcomeCursor.Load(), terminalCheckReconcileBatch)
+	if err != nil {
+		h.logger.Error("unpublished terminal check reconciliation skipped this pass; a Check Run that never showed its apply's stored outcome keeps showing the apply as running, and blocking merge, until the next pass",
+			"error", err)
+		return
+	}
+	if len(applies) < terminalCheckReconcileBatch {
+		h.unpublishedOutcomeCursor.Store(0)
+	} else {
+		h.unpublishedOutcomeCursor.Store(applies[len(applies)-1].ID)
+	}
+	if len(applies) == 0 {
+		h.logger.Debug("no terminal applies with an unpublished stored check outcome found")
+		return
+	}
+	h.logger.Info("found terminal applies whose stored check outcome no Check Run shows", "count", len(applies))
+	for _, apply := range applies {
+		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
+		h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation")
+	}
+}
+
+// reconcileTerminalApplyChecksInProgress refreshes the checks of terminal
+// applies whose stored check state is still in progress.
+func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 	applies, err := h.service.Storage().Applies().FindTerminalWithInProgressCheck(ctx, terminalCheckReconcileBatch)
 	if err != nil {
 		h.logger.Error("terminal check reconciliation skipped this pass; terminal applies whose stored check state is still in progress stay unrepaired until the next pass",

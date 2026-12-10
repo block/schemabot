@@ -88,6 +88,7 @@ var parityFamilies = []parityFamily{
 	{storageMethod: "MergeGateRequests", test: TestMergeGateRequests},
 	{storageMethod: "DriverPools", test: TestDriverPools},
 	{storageMethod: "ArtifactReleases", test: TestArtifactReleases},
+	{storageMethod: "WriteCutoff", test: TestWriteCutoff},
 }
 
 // Run executes every parity family against the harness. Implementations call

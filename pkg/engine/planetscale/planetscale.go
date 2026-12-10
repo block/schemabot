@@ -914,7 +914,7 @@ type approvalRequiredError struct {
 }
 
 func (e *approvalRequiredError) Error() string {
-	return fmt.Sprintf("deploy request #%d could not be deployed: PlanetScale deploy request approvals are not supported. Turn off 'Require administrator approval for deploy requests' in the PlanetScale database settings, then re-plan and apply", e.number)
+	return fmt.Sprintf("Deploy request #%d couldn't deploy, because SchemaBot doesn't support deploy request approvals. Turn off \"Require administrator approval for deploy requests\" in the PlanetScale database settings, then plan and apply again", e.number)
 }
 
 func (e *approvalRequiredError) Unwrap() error { return e.cause }

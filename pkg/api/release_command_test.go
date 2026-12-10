@@ -158,6 +158,233 @@ func TestExecuteReleaseForApply_RecordsEachCommandOnce(t *testing.T) {
 	})
 }
 
+// A release command that finds another release pending, with or without a
+// command of its own, joins it: the pending release records the command
+// without re-arming, and once that release fails, a redelivery of the joining
+// command is answered with the failure instead of retrying the release the
+// operator did not ask to retry.
+func TestExecuteReleaseForApply_JoiningCommandIsRecorded(t *testing.T) {
+	joining := storage.NewControlCommandID(3, 1002)
+
+	tests := []struct {
+		name  string
+		first string
+	}{
+		{name: "another command's release", first: storage.NewControlCommandID(3, 1001)},
+		{name: "a release with no command", first: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			control := &memoryControlRequestStore{}
+			svc := newReleaseTestService(pauseRolloutOps(), control)
+			_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", tc.first)
+			require.NoError(t, err)
+			pending := storedReleaseCommand(t, control, 3)
+
+			resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+			require.NoError(t, err)
+			assert.True(t, resp.Accepted)
+			assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+			assert.Equal(t, http.StatusAccepted, httpStatus)
+			joined := storedReleaseCommand(t, control, 3)
+			assert.Equal(t, storage.ControlRequestPending, joined.Status)
+			assert.Equal(t, pending.Revision, joined.Revision, "joining does not re-arm the release")
+			commandID, err := joined.ControlCommandID()
+			require.NoError(t, err)
+			assert.Equal(t, joining, commandID, "the pending release records the command that joined it")
+
+			require.NoError(t, control.FailPending(t.Context(), 3, storage.ControlOperationRelease, "deployment eu-west is still failing"))
+			failed := storedReleaseCommand(t, control, 3)
+
+			resp, _, err = svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+			require.NoError(t, err)
+			assert.False(t, resp.Accepted, "a redelivery of the joining command reads as the failure")
+			assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+			assert.Equal(t, "deployment eu-west is still failing", resp.ErrorMessage)
+			stored := storedReleaseCommand(t, control, 3)
+			assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the failed release is not re-armed")
+			assert.Equal(t, failed.Revision, stored.Revision)
+		})
+	}
+
+	// The release can settle on another pod between the latch read and the
+	// join. The join never re-arms it: the command is recorded on the settled
+	// release and answered with its outcome.
+	t.Run("a release that completes before the join", func(t *testing.T) {
+		memory := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), memory)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", storage.NewControlCommandID(3, 1001))
+		require.NoError(t, err)
+		pending := storedReleaseCommand(t, memory, 3)
+		svc.storage.(*releaseTestStorage).control = &settlingControlStore{memoryControlRequestStore: memory}
+
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Equal(t, http.StatusAccepted, httpStatus)
+		stored := storedReleaseCommand(t, memory, 3)
+		assert.Equal(t, storage.ControlRequestCompleted, stored.Status, "the completed latch is not rewound to pending")
+		assert.Equal(t, pending.Revision, stored.Revision)
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, joining, commandID)
+	})
+}
+
+// beforeJoinControlStore runs beforeJoin once, just before the first metadata
+// write locks the apply's request, the way a driver or intake on another pod
+// changes the request between this intake's read of it and its join.
+type beforeJoinControlStore struct {
+	*memoryControlRequestStore
+	beforeJoin func(ctx context.Context) error
+}
+
+func (s *beforeJoinControlStore) UpdateMetadata(ctx context.Context, applyID int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	if s.beforeJoin != nil {
+		beforeJoin := s.beforeJoin
+		s.beforeJoin = nil
+		if err := beforeJoin(ctx); err != nil {
+			return false, err
+		}
+	}
+	return s.memoryControlRequestStore.UpdateMetadata(ctx, applyID, op, update)
+}
+
+// failAfterReleaseReadsControlStore fails the apply's pending release right
+// after the intake's readsBeforeFail-th read of it, the way a driver on
+// another pod does between two of the intake's reads.
+type failAfterReleaseReadsControlStore struct {
+	*memoryControlRequestStore
+	readsBeforeFail int
+}
+
+func (s *failAfterReleaseReadsControlStore) GetByOperation(ctx context.Context, applyID int64, op storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	req, err := s.memoryControlRequestStore.GetByOperation(ctx, applyID, op)
+	if err != nil || op != storage.ControlOperationRelease || s.readsBeforeFail == 0 {
+		return req, err
+	}
+	s.readsBeforeFail--
+	if s.readsBeforeFail == 0 {
+		if err := s.FailPending(ctx, applyID, op, "deployment eu-west is still failing"); err != nil {
+			return nil, err
+		}
+	}
+	return req, nil
+}
+
+// A release command that read another command's release as pending is
+// answered with that release's outcome when it fails before the command is
+// recorded on it, whether it fails before the intake's second read of the
+// latch or just before the join. The failed release is never re-armed for a
+// command that arrived while it was pending, so it is not retried without the
+// operator asking again.
+func TestExecuteReleaseForApply_JoinAnswersAReleaseThatFailedBeforeTheJoin(t *testing.T) {
+	joining := storage.NewControlCommandID(3, 1002)
+
+	tests := []struct {
+		name    string
+		control func(memory *memoryControlRequestStore) storage.ControlRequestStore
+	}{
+		{
+			name: "fails between the two latch reads",
+			control: func(memory *memoryControlRequestStore) storage.ControlRequestStore {
+				// The settled-command read and the first latch read.
+				return &failAfterReleaseReadsControlStore{memoryControlRequestStore: memory, readsBeforeFail: 2}
+			},
+		},
+		{
+			name: "fails just before the join",
+			control: func(memory *memoryControlRequestStore) storage.ControlRequestStore {
+				return &beforeJoinControlStore{memoryControlRequestStore: memory, beforeJoin: func(ctx context.Context) error {
+					return memory.FailPending(ctx, 3, storage.ControlOperationRelease, "deployment eu-west is still failing")
+				}}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := &memoryControlRequestStore{}
+			svc := newReleaseTestService(pauseRolloutOps(), memory)
+			_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", storage.NewControlCommandID(3, 1001))
+			require.NoError(t, err)
+			pending := storedReleaseCommand(t, memory, 3)
+			svc.storage.(*releaseTestStorage).control = tc.control(memory)
+
+			resp, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+			require.NoError(t, err)
+			assert.False(t, resp.Accepted, "the command reads as the failure, not as a release that will proceed")
+			assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+			assert.Equal(t, "deployment eu-west is still failing", resp.ErrorMessage)
+			stored := storedReleaseCommand(t, memory, 3)
+			assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the failed release is not re-armed")
+			assert.Equal(t, pending.Revision, stored.Revision)
+			commandID, err := stored.ControlCommandID()
+			require.NoError(t, err)
+			assert.Equal(t, joining, commandID, "the failed release records the command that reached it")
+		})
+	}
+}
+
+// A release command's join leaves alone a release that was re-armed or
+// removed after the command read it. A re-armed release is a later request,
+// which the command joins at its new revision; a removed one is gone, so the
+// command records a release of its own.
+func TestExecuteReleaseForApply_JoinFollowsAReleaseThatChangedSinceTheRead(t *testing.T) {
+	joining := storage.NewControlCommandID(3, 1002)
+
+	t.Run("a release re-armed since the read", func(t *testing.T) {
+		memory := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), memory)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", storage.NewControlCommandID(3, 1001))
+		require.NoError(t, err)
+		pending := storedReleaseCommand(t, memory, 3)
+		svc.storage.(*releaseTestStorage).control = &beforeJoinControlStore{memoryControlRequestStore: memory, beforeJoin: func(ctx context.Context) error {
+			if err := memory.FailPending(ctx, 3, storage.ControlOperationRelease, "deployment eu-west is still failing"); err != nil {
+				return err
+			}
+			_, _, err := memory.RequestPending(ctx, &storage.ApplyControlRequest{ApplyID: 3, Operation: storage.ControlOperationRelease, RequestedBy: "carol"})
+			return err
+		}}
+
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		assert.Equal(t, http.StatusAccepted, httpStatus)
+		stored := storedReleaseCommand(t, memory, 3)
+		assert.Equal(t, storage.ControlRequestPending, stored.Status)
+		assert.Equal(t, pending.Revision+1, stored.Revision, "the command does not re-arm the release again")
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, joining, commandID, "the command joins the re-armed release")
+	})
+
+	t.Run("a release removed since the read", func(t *testing.T) {
+		memory := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), memory)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", storage.NewControlCommandID(3, 1001))
+		require.NoError(t, err)
+		svc.storage.(*releaseTestStorage).control = &beforeJoinControlStore{memoryControlRequestStore: memory, beforeJoin: func(context.Context) error {
+			memory.mu.Lock()
+			defer memory.mu.Unlock()
+			memory.requests = nil
+			return nil
+		}}
+
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Empty(t, resp.Status, "the command records a release of its own")
+		assert.Equal(t, http.StatusOK, httpStatus)
+		stored := storedReleaseCommand(t, memory, 3)
+		assert.Equal(t, storage.ControlRequestPending, stored.Status)
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, joining, commandID)
+	})
+}
+
 // staleReleaseReadControlStore answers the first staleReads reads of an
 // apply's release request as if none existed, the way a read taken before
 // another pod's write does. Writes, and reads of other operations, see the

@@ -50,6 +50,9 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 
 	for _, name := range sortedKeys(resp.Namespaces) {
 		ns := resp.Namespaces[name]
+		if isEmptyLintedNamespace(ns) {
+			continue
+		}
 		fmt.Println()
 		fmt.Println(annotation(fmt.Sprintf("-- Namespace %s — %d %s",
 			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))))
@@ -78,6 +81,20 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 			fmt.Println(body)
 		}
 	}
+}
+
+// isEmptyLintedNamespace reports whether a namespace of a lint pull holds
+// nothing to read: no tables, and none of the other objects a namespace section
+// reports. Its section would only say that zero tables have no violations, so
+// a lint pull leaves it out; a pull that did not ask for lint still lists it.
+func isEmptyLintedNamespace(ns *apitypes.PulledNamespace) bool {
+	return ns.Lint != nil &&
+		len(ns.Tables) == 0 &&
+		len(ns.Artifacts) == 0 &&
+		len(ns.EnumTypes) == 0 &&
+		len(ns.SkippedTables) == 0 &&
+		len(ns.LeftOutIndexes) == 0 &&
+		len(ns.UnmanagedObjects) == 0
 }
 
 // writePulledEnumTypes prints each namespace's enum types under a heading of
@@ -325,27 +342,20 @@ func writeTableEstimates(table string, catalog *apitypes.TableCatalog) {
 // annotation renders a "--" comment line dimmed on interactive terminals, so
 // the schema content stands out from its scaffolding. Plain everywhere else.
 func annotation(s string) string {
-	return styled(ANSIDim, s)
+	return styled(ANSIDim(), s)
 }
 
-// styled wraps s in an ANSI code when stdout is an interactive terminal, and
-// returns it untouched otherwise. colorWrap owns the escape shape; this adds
-// the color gate the pull rendering needs, because redirecting a pull to a
-// .sql file must produce the plain text byte for byte.
+// styled wraps s in an ANSI code. Every ANSI code is empty when stdout is not
+// an interactive terminal, so redirecting a pull to a .sql file produces the
+// plain text byte for byte.
 func styled(code, s string) string {
-	if !ui.Colors {
-		return s
-	}
 	return colorWrap(code)(s)
 }
 
 // emphasis bolds a name inside an annotation line, resuming the dim style
 // afterwards. Only meaningful within annotation(); plain when colors are off.
 func emphasis(s string) string {
-	if !ui.Colors {
-		return s
-	}
-	return ANSIReset + ANSIBold + s + ANSIReset + ANSIDim
+	return ANSIReset() + ANSIBold() + s + ANSIReset() + ANSIDim()
 }
 
 // writePulledLint renders a namespace's lint audit as SQL comments. A nil
@@ -398,7 +408,7 @@ func writePulledSkippedTables(skipped []apitypes.SkippedTable) {
 	if len(skipped) == 0 {
 		return
 	}
-	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Skipped %d %s, not in the output:", glyph.Attention, len(skipped), ui.Pluralize("table", len(skipped)))))
+	fmt.Println(styled(ANSIYellow(), fmt.Sprintf("-- %s Skipped %d %s, not in the output:", glyph.Attention, len(skipped), ui.Pluralize("table", len(skipped)))))
 	for _, table := range skipped {
 		writeCommented(table.Table + ": " + table.Reason)
 	}
@@ -411,7 +421,7 @@ func writePulledLeftOutIndexes(leftOut []apitypes.LeftOutIndex) {
 	if len(leftOut) == 0 {
 		return
 	}
-	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Left out %d invalid %s, not in the output:", glyph.Attention, len(leftOut), ui.PluralizeLabel("index", "indexes", len(leftOut)))))
+	fmt.Println(styled(ANSIYellow(), fmt.Sprintf("-- %s Left out %d invalid %s, not in the output:", glyph.Attention, len(leftOut), ui.PluralizeLabel("index", "indexes", len(leftOut)))))
 	for _, ix := range leftOut {
 		writeCommented(ix.Table + "." + ix.Index + ": " + ix.Reason)
 	}
@@ -438,9 +448,9 @@ func severityTag(severity string) string {
 	tag := "[" + severity + "]"
 	switch strings.ToLower(severity) {
 	case "warning":
-		return styled(ANSIYellow, tag)
+		return styled(ANSIYellow(), tag)
 	case "error":
-		return styled(ANSIRed, tag)
+		return styled(ANSIRed(), tag)
 	default:
 		return tag
 	}
@@ -473,18 +483,18 @@ func colorizeJSON(doc string) string {
 		switch {
 		case c == '"':
 			end := jsonStringEnd(doc, i)
-			color := ANSIGreen
+			color := ANSIGreen()
 			if jsonKeyFollows(doc, end) {
-				color = ANSICyan
+				color = ANSICyan()
 			}
 			b.WriteString(color)
 			b.WriteString(doc[i:end])
-			b.WriteString(ANSIReset)
+			b.WriteString(ANSIReset())
 			i = end
 		case strings.ContainsRune("{}[],:", rune(c)):
-			b.WriteString(ANSIDim)
+			b.WriteString(ANSIDim())
 			b.WriteByte(c)
-			b.WriteString(ANSIReset)
+			b.WriteString(ANSIReset())
 			i++
 		default:
 			b.WriteByte(c)

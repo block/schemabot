@@ -970,3 +970,19 @@ func TestPlanResponse_BlockedChangesNameEveryRefusedStatement(t *testing.T) {
 	assert.Empty(t, got[0].Statements)
 	assert.Zero(t, got[0].Unrefused)
 }
+
+// A namespace ignore_namespaces kept out is excluded whether the primary target
+// or another rollout member reported it, each once. A plan narrowed to one
+// member says nothing about the others, so its rollout block is not read.
+func TestExcludedManagedNamespaces(t *testing.T) {
+	assert.Nil(t, (*PlanResponse)(nil).ExcludedManagedNamespaces())
+	assert.Equal(t, []string{"ns58", "ns85"}, (&PlanResponse{
+		IgnoredManagedNamespaces: []string{"ns85"},
+		Rollout:                  &PlanRolloutResponse{IgnoredManagedNamespaces: []string{"ns58", "ns85"}},
+	}).ExcludedManagedNamespaces())
+	assert.Equal(t, []string{"ns85"}, (&PlanResponse{
+		NarrowedTo:               "eu/testapp-002",
+		IgnoredManagedNamespaces: []string{"ns85"},
+		Rollout:                  &PlanRolloutResponse{IgnoredManagedNamespaces: []string{"ns58"}},
+	}).ExcludedManagedNamespaces())
+}

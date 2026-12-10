@@ -103,6 +103,9 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 			summary: "drift check failed; see logs",
 		}, &templates.DeploymentDriftData{Computed: false}
 	}
+	if planResp.RunningApply != nil {
+		rollup = rollup.WithoutInvalidIndexRebuildNotes()
+	}
 	preview := reviewDriftPreview(rollup,
 		"repo", repo, "pr", pr, "database", planReq.Database, "environment", planReq.Environment)
 	if rollup.Clean {
@@ -192,11 +195,12 @@ func deploymentDriftPreview(rollup api.PlanRollup) *templates.DeploymentDriftDat
 	}
 	independent := rollup.Planning == api.PlanIndependent
 	data := &templates.DeploymentDriftData{
-		Deployments:         entries,
-		Clean:               rollup.Clean,
-		Computed:            true,
-		Independent:         independent,
-		UnmatchedDropTables: rollup.UnmatchedDropTables(),
+		Deployments:              entries,
+		Clean:                    rollup.Clean,
+		Computed:                 true,
+		Independent:              independent,
+		UnmatchedDropTables:      rollup.UnmatchedDropTables(),
+		IgnoredManagedNamespaces: rollup.IgnoredManagedNamespaces(),
 	}
 	// Grouping describes the targets that were planned, so it is only meaningful
 	// once every one of them was. A blocked rollup lists each member on its own

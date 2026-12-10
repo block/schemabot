@@ -22,10 +22,10 @@ import (
 func TestFailureReason(t *testing.T) {
 	t.Run("a message SchemaBot wrote is shown as written", func(t *testing.T) {
 		err := engine.OperatorErrorf(errors.New("Error 1205: Lock wait timeout exceeded"),
-			"Table %q is busy: the change could not acquire the metadata lock within %ds.", "orders", 30)
+			"%s is busy, so the change couldn't get its metadata lock in %d tries.", "`orders`", 3)
 
 		got := failureReason(err)
-		assert.Equal(t, `Table "orders" is busy: the change could not acquire the metadata lock within 30s.`, got)
+		assert.Equal(t, "`orders` is busy, so the change couldn't get its metadata lock in 3 tries.", got)
 		assert.NotContains(t, got, "Lock wait timeout", "the cause is for the log, not the pull request")
 	})
 
@@ -102,7 +102,7 @@ func TestFailureReason(t *testing.T) {
 			}))
 
 		got := failureReason(err)
-		assert.Equal(t, `SchemaBot could not read the foreign keys and triggers of table "orders" on the target to choose how to run its statement, so no statement ran; see the server logs for the reason.`, got)
+		assert.Equal(t, "SchemaBot could not read the foreign keys and triggers of table `orders` on the target, so nothing ran. See the server logs for the cause.", got)
 		assert.NotContains(t, got, "10.4.2.19")
 		assert.Contains(t, err.Error(), "10.4.2.19", "the cause stays on the error for the server log")
 	})
