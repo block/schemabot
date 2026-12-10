@@ -137,15 +137,14 @@ func refuseShardNarrowingOutsideShape(plan *storage.Plan, shards []string, shape
 // refuseHTTPApplyOfPullRequestShardNarrowing refuses an apply over HTTP of a
 // pull request's plan narrowed to shards. An apply of some shards must block
 // the pull request's check before it runs, since its success leaves the other
-// shards without the change (MG-12), and only an apply from a pull request
-// comment could store that block, which no comment offers yet. A plan with no
-// pull request has no check to block.
+// shards without the change (MG-12), and the pull request comment is the path
+// that stores that block. A plan with no pull request has no check to block.
 func refuseHTTPApplyOfPullRequestShardNarrowing(plan *storage.Plan, req ApplyRequest) error {
 	if !req.viaHTTP || len(plan.NarrowedToShards) == 0 || plan.Repository == "" || plan.PullRequest <= 0 {
 		return nil
 	}
 	return &ShardNarrowingError{Reason: fmt.Sprintf(
-		"Plan %s is narrowed to %s and belongs to pull request #%d in %s. A pull request's plan cannot be applied to some of its shards yet, because nothing would keep the pull request's check blocked until every shard has the change. Plan it again for every shard.",
+		"Plan %s is narrowed to %s and belongs to pull request #%d in %s. Apply it with a comment on the pull request, which keeps the pull request's check blocked until every shard has the change.",
 		ui.CodeSpan(plan.PlanIdentifier), ui.ShardList(plan.NarrowedToShards), plan.PullRequest, ui.CodeSpan(plan.Repository))}
 }
 

@@ -279,7 +279,7 @@ func TestRefuseHTTPApplyOfPullRequestShardNarrowing(t *testing.T) {
 	err := refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{viaHTTP: true})
 	var refusal *ShardNarrowingError
 	require.ErrorAs(t, err, &refusal)
-	assert.Equal(t, "Plan `plan-1` is narrowed to shard `-40` and belongs to pull request #42 in `octo/app`. A pull request's plan cannot be applied to some of its shards yet, because nothing would keep the pull request's check blocked until every shard has the change. Plan it again for every shard.", refusal.Reason)
+	assert.Equal(t, "Plan `plan-1` is narrowed to shard `-40` and belongs to pull request #42 in `octo/app`. Apply it with a comment on the pull request, which keeps the pull request's check blocked until every shard has the change.", refusal.Reason)
 
 	assert.NoError(t, refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{}), "the pull request comment applies in process")
 
