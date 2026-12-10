@@ -182,7 +182,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 	hasVtgateDSN := req.Credentials.DSN != ""
 	hasMigrationContext := req.ResumeState != nil && req.ResumeState.MigrationContext != ""
 	if hasVtgateDSN && hasMigrationContext {
-		tables, overallProgress, failed, shardFailed := e.queryVitessMigrations(ctx, client, req.Database, req.Credentials, req.ResumeState.MigrationContext)
+		tables, overallProgress, failure, shardFailed := e.queryVitessMigrations(ctx, client, req.Database, req.Credentials, req.ResumeState.MigrationContext)
 		e.logger.Debug("vitess migrations queried",
 			"database", req.Database,
 			"table_count", len(tables),
@@ -192,7 +192,8 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 		// The shard rows carry the reason, so attach it to the failure the drive
 		// is about to record; without it the pull request and the CLI show a
 		// state and nothing an operator can act on.
-		if reason := adoptedFailureReason(engineState, failed, shardFailed, meta.IsInstant); reason != "" {
+		if reason := adoptedFailureReason(engineState, failure, shardFailed, meta.IsInstant); reason != "" {
+			failed := failure.row
 			result.ErrorMessage = reason
 			// The target's own words are the triage detail and stay server-side.
 			// The rendered reason names this log, so it carries them at the
@@ -205,6 +206,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 				"shard", failed.Shard,
 				"table", failed.Table,
 				"reason", reason,
+				"completed_shards", failure.completedShards,
 				"target_message", clampTargetMessage(failed.Message),
 			)
 		}
@@ -632,9 +634,9 @@ type vitessMigrationRow struct {
 
 // queryVitessMigrations queries SHOW VITESS_MIGRATIONS across all keyspaces via vtgate
 // and aggregates per-shard results into per-table TableProgress entries. The
-// last two returns are the shard whose failure the apply should report and
-// whether there was one.
-func (e *Engine) queryVitessMigrations(ctx context.Context, client psclient.PSClient, database string, creds *engine.Credentials, migrationContext string) ([]engine.TableProgress, int, vitessMigrationRow, bool) {
+// last two returns are the shard failure the apply should report and whether
+// there was one.
+func (e *Engine) queryVitessMigrations(ctx context.Context, client psclient.PSClient, database string, creds *engine.Credentials, migrationContext string) ([]engine.TableProgress, int, shardFailure, bool) {
 	branch := mainBranch(creds)
 	keyspaces, err := client.ListKeyspaces(ctx, &ps.ListKeyspacesRequest{
 		Organization: credOrg(creds),
@@ -643,7 +645,7 @@ func (e *Engine) queryVitessMigrations(ctx context.Context, client psclient.PSCl
 	})
 	if err != nil {
 		e.logger.Warn("queryVitessMigrations: failed to list keyspaces", "error", err)
-		return nil, 0, vitessMigrationRow{}, false
+		return nil, 0, shardFailure{}, false
 	}
 
 	var allRows []vitessMigrationRow
@@ -657,7 +659,7 @@ func (e *Engine) queryVitessMigrations(ctx context.Context, client psclient.PSCl
 	}
 
 	if len(allRows) == 0 {
-		return nil, 0, vitessMigrationRow{}, false
+		return nil, 0, shardFailure{}, false
 	}
 
 	for _, r := range allRows {
@@ -669,7 +671,32 @@ func (e *Engine) queryVitessMigrations(ctx context.Context, client psclient.PSCl
 
 	tables, overallProgress := aggregateShardProgress(allRows)
 	failed, shardFailed := failedShard(allRows)
-	return tables, overallProgress, failed, shardFailed
+	if !shardFailed {
+		return tables, overallProgress, shardFailure{}, false
+	}
+	return tables, overallProgress, shardFailure{row: failed, completedShards: completedShards(allRows, failed)}, true
+}
+
+// shardFailure is the shard whose failure the apply reports, together with the
+// shards of the same keyspace that already finished changing the same table. A
+// change that failed on some shards and finished on others has left them with
+// different schemas, which the reason has to say.
+type shardFailure struct {
+	row             vitessMigrationRow
+	completedShards []string
+}
+
+// completedShards returns, in shard order, the shards that finished changing
+// the failed shard's table in its keyspace.
+func completedShards(rows []vitessMigrationRow, failed vitessMigrationRow) []string {
+	var shards []string
+	for _, r := range rows {
+		if r.Keyspace == failed.Keyspace && r.Table == failed.Table && state.IsState(r.Status, state.Vitess.Complete) {
+			shards = append(shards, r.Shard)
+		}
+	}
+	sort.Slice(shards, func(i, j int) bool { return shardLess(shards[i], shards[j]) })
+	return shards
 }
 
 // failedShard returns the shard whose failure the apply should report, or false

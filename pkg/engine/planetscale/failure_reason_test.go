@@ -169,12 +169,44 @@ func TestAdoptedFailureReason(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := adoptedFailureReason(tt.engineState, tt.row, tt.shardFailed, tt.instant)
+			got := adoptedFailureReason(tt.engineState, shardFailure{row: tt.row}, tt.shardFailed, tt.instant)
 			assert.Equal(t, tt.want, got)
 			assert.NotContains(t, got, "cst_xyz789", "a customer value reached the pull request")
 			assert.NotContains(t, got, "lending_product")
 		})
 	}
+}
+
+// MySQL counts instant changes per physical table, so a keyspace whose shards
+// were rebuilt at different times can refuse an instant column drop on one
+// shard after another has already dropped the column for good. The reason
+// names the shards that ran it, since applying the change again starts from
+// shards that no longer agree. A keyspace with many shards names a few and
+// counts the rest.
+func TestAdoptedFailureReasonNamesShardsThatAlreadyRanTheChange(t *testing.T) {
+	refused := vitessMigrationRow{
+		Keyspace: "commerce", Shard: "80-", Table: "orders",
+		Status: state.Vitess.Failed, Message: instantRefusedFailure,
+	}
+	rows := []vitessMigrationRow{
+		refused,
+		{Keyspace: "commerce", Shard: "-80", Table: "orders", Status: state.Vitess.Complete},
+		{Keyspace: "commerce", Shard: "-80", Table: "customers", Status: state.Vitess.Complete},
+		{Keyspace: "billing", Shard: "-80", Table: "orders", Status: state.Vitess.Complete},
+	}
+	failure := shardFailure{row: refused, completedShards: completedShards(rows, refused)}
+	require.Equal(t, []string{"-80"}, failure.completedShards, "only the failed table's shards in its keyspace count")
+
+	assert.Equal(t,
+		"The target would not run this change as instant DDL on shard `80-`. It already ran on shard `-80`, so that shard keeps the change and the shards of `commerce` now differ. "+
+			"Check their schema before applying the change again with `--defer-cutover`. (error 4092)",
+		adoptedFailureReason(engine.StateFailed, failure, true, true))
+
+	many := shardFailure{row: refused, completedShards: []string{"-20", "20-40", "40-60", "60-80", "80-a0", "a0-c0"}}
+	assert.Contains(t, adoptedFailureReason(engine.StateFailed, many, true, true),
+		"It already ran on shards `-20`, `20-40`, `40-60`, `60-80` and 2 more, so those shards keep the change")
+
+	assert.Equal(t, "`-40` and `40-80`", shardList([]string{"-40", "40-80"}))
 }
 
 // The reason points an operator at this log, so the log has to carry the

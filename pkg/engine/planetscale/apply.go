@@ -1904,9 +1904,11 @@ func (e *Engine) decideInstantDDL(req *engine.ApplyRequest, dr *ps.DeployRequest
 }
 
 // tablesDroppingColumns returns, in order and without repeats, the tables whose
-// statements drop columns. It runs only after the instant decision, which
-// already sent a statement that cannot be parsed down the row-copy path, so a
-// parse failure here is logged and that statement left out of the list.
+// statements drop columns, each qualified by its keyspace so that tables of the
+// same name in two keyspaces stay apart. It runs only after the instant
+// decision, which already sent a statement that cannot be parsed down the
+// row-copy path, so a parse failure here is logged and that statement left out
+// of the list.
 func (e *Engine) tablesDroppingColumns(changes []engine.SchemaChange, database string) []string {
 	var tables []string
 	seen := map[string]bool{}
@@ -1919,15 +1921,25 @@ func (e *Engine) tablesDroppingColumns(changes []engine.SchemaChange, database s
 				continue
 			}
 			for _, table := range dropping {
-				if seen[table] {
+				qualified := qualifiedTable(sc.Namespace, table)
+				if seen[qualified] {
 					continue
 				}
-				seen[table] = true
-				tables = append(tables, table)
+				seen[qualified] = true
+				tables = append(tables, qualified)
 			}
 		}
 	}
 	return tables
+}
+
+// qualifiedTable names a table as keyspace.table, or by its bare name when the
+// change carries no keyspace.
+func qualifiedTable(namespace, table string) string {
+	if namespace == "" {
+		return table
+	}
+	return namespace + "." + table
 }
 
 // instantColumnDropEvent tells the operator that the deploy drops columns as

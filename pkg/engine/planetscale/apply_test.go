@@ -2115,7 +2115,7 @@ func TestResumeApply_BranchResumeDecidesInstantDDLAndAnnouncesIt(t *testing.T) {
 			name:            "a column drop keeps instant DDL and announces it has no revert window",
 			ddl:             "ALTER TABLE `users` DROP COLUMN `email`",
 			wantInstant:     true,
-			wantColumnDrops: "Dropping columns from `users` as instant DDL. The drop takes effect at once and has no revert window.",
+			wantColumnDrops: "Dropping columns from `orders.users` as instant DDL. The drop takes effect at once and has no revert window.",
 		},
 		{
 			name:        "an additive change keeps instant DDL",
@@ -2640,4 +2640,23 @@ func TestResumeExistingDeployRequest_NarrowedDecisionIsPersistedAndAnnounced(t *
 	stored, err := decodePSMetadata(result.ResumeState.Metadata)
 	require.NoError(t, err)
 	assert.False(t, stored.IsInstant)
+}
+
+// The instant column drop announcement is the only notice that a drop has no
+// revert window, so it has to name every table it covers. Two keyspaces can
+// each have a `users` table, and a drop on both is two tables, not one.
+func TestTablesDroppingColumnsKeepsKeyspacesApart(t *testing.T) {
+	e := &Engine{logger: slog.New(slog.DiscardHandler)}
+	changes := []engine.SchemaChange{
+		{Namespace: "commerce", TableChanges: []engine.TableChange{
+			{DDL: "ALTER TABLE `users` DROP COLUMN `fax`"},
+			{DDL: "ALTER TABLE `users` DROP COLUMN `pager`"},
+		}},
+		{Namespace: "billing", TableChanges: []engine.TableChange{{DDL: "ALTER TABLE `users` DROP COLUMN `fax`"}}},
+	}
+	tables := e.tablesDroppingColumns(changes, "app")
+	assert.Equal(t, []string{"commerce.users", "billing.users"}, tables)
+	assert.Equal(t,
+		"Dropping columns from `commerce.users`, `billing.users` as instant DDL. The drop takes effect at once and has no revert window.",
+		instantColumnDropEvent(tables).Message)
 }

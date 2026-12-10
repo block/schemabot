@@ -93,20 +93,25 @@ const Timeout = "The schema change ran out of time before it finished; see the s
 // instant DDL, so the sentence names only what happened.
 const InstantDDLRefused = "The target would not run this change as instant DDL."
 
-// The codes MySQL returns when it refuses ALGORITHM=INSTANT: the operation is
-// not supported, it is not supported for a stated reason (such as a column an
-// index covers), or the table has used up its instant row versions.
+// MySQL refuses an ALTER's requested ALGORITHM or LOCK with
+// ErAlterOperationNotSupported, or with ErAlterOperationNotSupportedReason when
+// it can say why (such as a column an index covers). Either one answers
+// whatever algorithm was requested, so it means instant DDL was refused only
+// when the statement asked for ALGORITHM=INSTANT. ErMaxRowVersions is specific
+// to instant DDL: the table has used up the row versions instant changes add.
 const (
-	ErInstantNotSupported       = 1845
-	ErInstantNotSupportedReason = 1846
-	ErInstantMaxRowVersions     = 4092
+	ErAlterOperationNotSupported       = 1845
+	ErAlterOperationNotSupportedReason = 1846
+	ErMaxRowVersions                   = 4092
 )
 
-// RefusesInstantDDL reports whether a MySQL error code is MySQL refusing to run
-// an ALTER as ALGORITHM=INSTANT.
+// RefusesInstantDDL reports whether a MySQL error code, returned for an ALTER
+// that asked for ALGORITHM=INSTANT, is MySQL refusing to run it instantly. Only
+// a caller that knows the statement asked for instant DDL can use it: the two
+// operation codes refuse any requested algorithm, not only INSTANT.
 func RefusesInstantDDL(code int) bool {
 	switch code {
-	case ErInstantNotSupported, ErInstantNotSupportedReason, ErInstantMaxRowVersions:
+	case ErAlterOperationNotSupported, ErAlterOperationNotSupportedReason, ErMaxRowVersions:
 		return true
 	default:
 		return false
@@ -121,28 +126,26 @@ func RefusesInstantDDL(code int) bool {
 // claim about what an operator should do, and a confidently wrong claim during
 // an incident costs more than the generic sentence does.
 var reasons = map[int]string{
-	1048:                        "A row held NULL in a column that cannot be null. When a change adds NOT NULL, backfill the existing NULLs before applying it.",
-	1062:                        "Existing rows hold duplicate values for a unique key. Resolve the duplicates before applying a change that adds or narrows that key.",
-	1264:                        "An existing value is out of range for the column's target type. Widen the type or correct the data before applying the change.",
-	1265:                        "An existing value would be truncated by the column's target type or length. Correct the data or choose a compatible type before applying the change.",
-	1292:                        "An existing value would be truncated by the column's target type. Correct the data or choose a compatible type before applying the change.",
-	1364:                        "A row had no value for a column that has no default. Give the column a default, or backfill the rows, before applying the change.",
-	1366:                        "An existing value cannot be stored in the column's target type. Correct the data or choose a compatible type before applying the change.",
-	1406:                        "Existing data is too long for the column's target type. Widen the type or shorten the data before applying the change.",
-	3819:                        "Existing rows violate a check constraint. Correct the data before applying a change that adds the constraint.",
-	1451:                        "A foreign key constraint blocked the change: child rows still reference a row it would remove.",
-	1452:                        "A foreign key constraint blocked the change: a row references a parent row that does not exist.",
-	1824:                        "A foreign key in this change references a table the target could not open. Create the referenced table before applying the change that points at it.",
-	1050:                        "The table already exists on the target.",
-	1146:                        "The table does not exist on the target.",
-	1091:                        "The column, index, or constraint does not exist on the target.",
-	1142:                        "The target's user lacks a privilege this change needs. Grant it, then apply the change again.",
-	1235:                        "The target's MySQL version does not support this change. Rewrite the statement, then apply it again.",
-	ErInstantNotSupported:       InstantDDLRefused,
-	ErInstantNotSupportedReason: InstantDDLRefused,
-	ErInstantMaxRowVersions:     InstantDDLRefused,
-	1205:                        "The change timed out waiting for a lock on the target. Retrying when the table is quieter usually clears it.",
-	1213:                        "The target rolled the change back after a deadlock. Retrying usually clears it.",
+	1048:             "A row held NULL in a column that cannot be null. When a change adds NOT NULL, backfill the existing NULLs before applying it.",
+	1062:             "Existing rows hold duplicate values for a unique key. Resolve the duplicates before applying a change that adds or narrows that key.",
+	1264:             "An existing value is out of range for the column's target type. Widen the type or correct the data before applying the change.",
+	1265:             "An existing value would be truncated by the column's target type or length. Correct the data or choose a compatible type before applying the change.",
+	1292:             "An existing value would be truncated by the column's target type. Correct the data or choose a compatible type before applying the change.",
+	1364:             "A row had no value for a column that has no default. Give the column a default, or backfill the rows, before applying the change.",
+	1366:             "An existing value cannot be stored in the column's target type. Correct the data or choose a compatible type before applying the change.",
+	1406:             "Existing data is too long for the column's target type. Widen the type or shorten the data before applying the change.",
+	3819:             "Existing rows violate a check constraint. Correct the data before applying a change that adds the constraint.",
+	1451:             "A foreign key constraint blocked the change: child rows still reference a row it would remove.",
+	1452:             "A foreign key constraint blocked the change: a row references a parent row that does not exist.",
+	1824:             "A foreign key in this change references a table the target could not open. Create the referenced table before applying the change that points at it.",
+	1050:             "The table already exists on the target.",
+	1146:             "The table does not exist on the target.",
+	1091:             "The column, index, or constraint does not exist on the target.",
+	1142:             "The target's user lacks a privilege this change needs. Grant it, then apply the change again.",
+	1235:             "The target's MySQL version does not support this change. Rewrite the statement, then apply it again.",
+	ErMaxRowVersions: InstantDDLRefused,
+	1205:             "The change timed out waiting for a lock on the target. Retrying when the table is quieter usually clears it.",
+	1213:             "The target rolled the change back after a deadlock. Retrying usually clears it.",
 
 	// Connection-family codes. Their messages are the ones that name hosts and
 	// users, so they are mapped rather than rendered even though nothing about
