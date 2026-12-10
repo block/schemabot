@@ -56,13 +56,6 @@ func PendingDropID(applyIdentifier, schemaName, tableName string) string {
 	return "drop-" + hex.EncodeToString(sum[:])[:16]
 }
 
-// NewPendingDropID mints a drop identifier for a quarantine log record
-// written before drop identifiers existed. No apply derived one for it, so it
-// gets one of its own, and its copy is restorable by ID like any other.
-func NewPendingDropID() string {
-	return "drop-" + randomIdentifierSuffix()
-}
-
 func randomIdentifierSuffix() string {
 	return strings.ReplaceAll(uuid.New().String(), "-", "")[:16]
 }

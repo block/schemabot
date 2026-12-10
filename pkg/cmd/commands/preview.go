@@ -275,7 +275,7 @@ Rate Limits:
   rate_limit_all              Show all rate limit previews
 
 Pending Drops:
-  pending_drops_all  The tables a database's servers hold in quarantine
+  pending_drops_all  The tables a database's servers hold in quarantine, and restores from it
 
 Lint and Unsafe:
   lint_violations         Lint violations output

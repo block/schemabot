@@ -99,7 +99,7 @@ const (
 	PreviewRateLimitAll            PreviewType = "rate_limit_all"             // Show all rate limit previews
 
 	// Pending drops previews
-	PreviewPendingDropsAll PreviewType = "pending_drops_all" // CLI: the tables a database's servers hold in quarantine
+	PreviewPendingDropsAll PreviewType = "pending_drops_all" // CLI: the tables a database's servers hold in quarantine, and restores from it
 
 	// Lint and unsafe previews
 	PreviewLintViolations PreviewType = "lint_violations" // Lint violations output

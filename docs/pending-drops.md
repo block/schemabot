@@ -143,7 +143,7 @@ to fix:
 
 | Refusal | What to do |
 |---|---|
-| No copy has the ID | Check the ID and the environment with `schemabot pending-drops`. |
+| No copy has the ID | Check the ID and the environment with `schemabot pending-drops -d <database> -e <environment>`. |
 | The source table name is taken | Check whether the new table holds rows you need. Then remove its `.sql` file from the schema repository, apply that change, and retry. |
 | The source schema is gone | Create the schema again, then retry. |
 | A target cannot be reached | Retry once it answers. |
@@ -152,7 +152,31 @@ to fix:
 A rename can still fail after the checks pass, for example when a target stops
 answering. The copies already renamed stay restored, because renaming back is
 the safe direction. The command names each target that still holds its copy and
-exits non-zero, and running it again restores the rest.
+exits non-zero, and running it again restores the rest. Pressing Ctrl+C stops
+the command waiting, but the server still finishes the restore it started, so
+run the command again to see what it did.
+
+### Renaming a copy back by hand
+
+A few refusals name no step SchemaBot can take: two copies of the drop in one
+schema, copies quarantined by two applies, an apply SchemaBot has no record of,
+and a copy with no log row. A data plane too old to restore is the same until it
+is upgraded. Within retention, someone with write access to the server can still
+rename the copy back by hand. This is the last resort, because it skips the
+checks a restore makes: nothing holds the apply target, and nothing confirms the
+copy belongs to the drop.
+
+First confirm the copy is still in the quarantine and that its source name is
+free, then rename it:
+
+```sql
+SHOW TABLES FROM `_pending_drops` LIKE '%\_users';
+SHOW TABLES FROM `app` LIKE 'users';
+RENAME TABLE `_pending_drops`.`20260610143022123_users` TO `app`.`users`;
+```
+
+Then restore `users.sql` in the schema repository, as after a restore. The
+copy's log row stays behind, and the cleaner deletes it after retention.
 
 Two records pair each copy with its source, since a quarantined name does not
 record which schema the table came from. The apply log writes a line of the
@@ -180,9 +204,10 @@ is unrecoverable (outside of database backups).
 ## Cleanup coordination
 
 Every SchemaBot instance with `pending_drops.cleanup_enabled: true` runs the
-cleaner, but passes are serialized per target with a MySQL advisory lock
-(`GET_LOCK`), so concurrent instances never clean the same database at the same
-time. The cleaner only inspects local-mode MySQL databases — environments
+cleaner, but passes are serialized per server with a MySQL advisory lock
+(`GET_LOCK`). The pending drops database belongs to the server, so concurrent
+instances never clean it at the same time, even for different databases on that
+server. The cleaner only inspects local-mode MySQL databases — environments
 configured with a `dsn`. For databases routed to a remote deployment over gRPC,
 the control-plane process does not have the target DSN and cannot clean that
 target. Cleanup runs only if the remote deployment is also a SchemaBot server
@@ -221,7 +246,7 @@ See [Configuration](configuration.md#pending-drops) for field semantics.
 | `schemabot.pending_drops.tables_moved_total` | Tables quarantined instead of dropped, by database and environment. |
 | `schemabot.pending_drops.cleanup_dropped_total` | Expired quarantined tables permanently dropped by the cleaner. |
 | `schemabot.pending_drops.cleanup_skipped_total` | Quarantined tables skipped because their names carry no valid timestamp prefix. A sustained nonzero rate means tables are accumulating that an operator must inspect and remove manually. |
-| `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the per-target advisory lock. |
+| `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the server's advisory lock. |
 | `schemabot.pending_drops.cleanup_errors_total` | Cleanup failures by reason (`dsn_resolution_error`, `locker_missing`, `target_error`, `drop_error`, or `log_error`, a quarantine log read or prune that failed). Failed work retries on the next pass, but `locker_missing` is a producer wiring bug that fails every pass until fixed. |
 
 The apply log for a schema change that drops a table records the quarantine

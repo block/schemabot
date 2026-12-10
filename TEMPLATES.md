@@ -6591,6 +6591,22 @@ _Requested by @jackjackbits_
 </details>
 
 <details>
+<summary><a name="apply-blocked-symlink-target-changed-since-pr-diverged"></a><strong>Apply Blocked: Symlink Target Changed Since PR Diverged</strong></summary>
+
+
+## ⚠️ Apply rejected — base schema is newer — Staging
+
+**Database**: `testapp`
+
+The base branch contains newer changes to `schema/shared/orders` that are not included in this PR. The schema directory `schema/staging` reads those files through a symlink, so applying this branch could revert those changes.
+
+Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.
+
+_Requested by @jackjackbits_
+
+</details>
+
+<details>
 <summary><a name="apply-blocked-shared-schema-changed-since-pr-diverged"></a><strong>Apply Blocked: Shared Schema Changed Since PR Diverged</strong></summary>
 
 
@@ -15296,6 +15312,57 @@ Target default/orders-us: 1 quarantined table
 
 No quarantined tables on the server for orders (staging).
 Pending drops is off, so DROP TABLE runs as written.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-on-one-target"></a><strong>Restore On One Target</strong></summary>
+
+```
+
+Restored orders.refunds.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-that-left-targets-holding-a-copy"></a><strong>Restore That Left Targets Holding A Copy</strong></summary>
+
+```
+
+Restored orders.refunds on 2 of 3 targets.
+Not restored:
+  default/orders-002   20261208143022456_refunds   the target could not be reached
+No copy left on default/orders-004, so nothing was restored there.
+Run the same command again to restore the rest.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-run-again"></a><strong>Restore Run Again</strong></summary>
+
+```
+
+Restored orders.refunds on the last target. All 3 targets are restored.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-that-renamed-nothing"></a><strong>Restore That Renamed Nothing</strong></summary>
+
+```
+
+Did not restore refunds in orders on any of the 2 targets that hold a copy.
+Not restored:
+  default/orders-001   20261208143022123_refunds   the target could not be reached
+  default/orders-002                               its copy left the quarantine after the check
+Run the same command again to restore the rest.
 ```
 </details>
 

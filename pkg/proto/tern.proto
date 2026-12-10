@@ -605,12 +605,17 @@ message RestorePendingDropResponse {
   bool incomplete = 4;
   string failed_table = 5;
   // log_records_kept names the restored copies whose quarantine log records
-  // could not be deleted. The cleaner deletes them after retention.
+  // could not be marked restored. A later restore reads them as restored,
+  // and the cleaner deletes them after retention.
   repeated string log_records_kept = 6;
   // server_identity names the server the target runs on, the same through
   // every target that reaches it, so a caller restoring on several targets
   // can tell when two of them share a server.
   string server_identity = 7;
+  // already_restored are the drop's copies an earlier restore already renamed
+  // back, so a retry after a lost response or a crash reports them instead
+  // of finding no copy.
+  repeated PendingDropCopy already_restored = 8;
 }
 
 // PullSchemaRequest requests a live schema export for a database route.
