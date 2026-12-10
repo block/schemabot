@@ -35,6 +35,7 @@ const createLogTableSQL = "CREATE TABLE IF NOT EXISTS `" + Database + "`.`" + Lo
 	"`apply_identifier` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, " +
 	"`quarantined_at` datetime(3) NOT NULL, " +
 	"`" + dropIdentifierColumn + "` " + dropIdentifierColumnType + ", " +
+	"`" + statusColumn + "` " + statusColumnType + ", " +
 	"PRIMARY KEY (`quarantine_table`), " +
 	"KEY `" + dropIdentifierIndex + "` (`" + dropIdentifierColumn + "`), " +
 	"KEY `idx_apply_source` (`apply_identifier`, `source_schema`, `source_table`)" +
@@ -44,21 +45,45 @@ const createLogTableSQL = "CREATE TABLE IF NOT EXISTS `" + Database + "`.`" + Lo
 // same on every target the apply ran on (engine.PendingDropID). It names the
 // drop, not the record, so it is indexed rather than unique: every attempt of
 // the apply records its own destination under it, and two targets that share
-// a server under physical schemas of their own each record theirs. A log
-// created before it existed gains it on its next write (see ensureLogTable),
-// which also gives each record already in it the identifier its own columns
-// derive.
+// a server under physical schemas of their own each record theirs. The
+// status is quarantined until a restore marks it restoring before it renames
+// the copy back and restored after (see Restore), so a record whose copy is
+// gone says whether a restore moved it. A log created before either existed
+// gains each one it lacks on its next write (see ensureLogTable), which also
+// gives each record already in it the identifier its own columns derive.
 const (
 	dropIdentifierColumn     = "drop_identifier"
 	dropIdentifierIndex      = "idx_drop_identifier"
 	dropIdentifierColumnType = "varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL"
+	statusColumn             = "status"
+	statusColumnType         = "varchar(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '" + statusQuarantined + "'"
 )
 
-// upgradeLogSQL brings a log created before drop identifiers up to the current
-// shape in one statement, so a log never has the identifier without its index.
-const upgradeLogSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
+// The statuses a record moves through.
+const (
+	// statusQuarantined is a copy no restore has marked.
+	statusQuarantined = "quarantined"
+	// statusRestoring is set before the rename. A record that still
+	// says it once its copy is gone and the source table is back is a rename
+	// that landed and was not marked after.
+	statusRestoring = "restoring"
+	// statusRestored is set after the rename.
+	statusRestored = "restored"
+)
+
+// addDropIdentifierSQL adds the drop identifier to a log created before it
+// existed, with its index in the same statement, so a log never has the
+// identifier without the index.
+const addDropIdentifierSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
 	"ADD COLUMN `" + dropIdentifierColumn + "` " + dropIdentifierColumnType + ", " +
 	"ADD KEY `" + dropIdentifierIndex + "` (`" + dropIdentifierColumn + "`)"
+
+// addStatusSQL adds the status to a log created before it existed. A log can
+// have the drop identifier without the status, when a release that wrote drop
+// identifiers but no statuses created or upgraded it, so the status is added
+// on its own.
+const addStatusSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
+	"ADD COLUMN `" + statusColumn + "` " + statusColumnType
 
 // erDupFieldName is ER_DUP_FIELDNAME, what the server returns when another
 // writer upgraded the log first.
@@ -126,8 +151,8 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 }
 
 // ensureLogTable creates the pending drops database and the quarantine log
-// when they are missing, adds drop identifiers to a log created before they
-// existed, and gives every record that has no identifier the one its columns
+// when they are missing, adds drop identifiers and statuses to a log
+// created before they existed, and gives every record that has no identifier the one its columns
 // derive. Each statement runs through ExecKillOnCancel, so a stopped schema
 // change leaves none of them queued on the server to take effect after it
 // exits.
@@ -141,27 +166,42 @@ func ensureLogTable(ctx context.Context, db *sql.DB, logger *slog.Logger) error 
 	return upgradeLog(ctx, db, logger)
 }
 
-// upgradeLog adds drop identifiers to a quarantine log created before they
-// existed, and gives every record that has no identifier the one its columns
-// derive. The log must exist.
+// upgradeLog adds the drop identifier and the status to a quarantine log
+// that lacks either, and gives every record that has no identifier the one
+// its columns derive. The log must exist.
 func upgradeLog(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
-	hasDropID, err := logHasDropIdentifier(ctx, db)
+	if err := addMissingLogColumn(ctx, db, logger, dropIdentifierColumn, addDropIdentifierSQL); err != nil {
+		return err
+	}
+	if err := addMissingLogColumn(ctx, db, logger, statusColumn, addStatusSQL); err != nil {
+		return err
+	}
+	return identifyUnidentifiedRecords(ctx, db, logger)
+}
+
+// addMissingLogColumn runs alter when the quarantine log has no column named
+// column. Another writer that adds it first makes the alter fail with a
+// duplicate column, which leaves the log as this writer wanted it.
+func addMissingLogColumn(ctx context.Context, db *sql.DB, logger *slog.Logger, column, alter string) error {
+	has, err := logHasColumn(ctx, db, column)
 	if err != nil {
 		return err
 	}
-	if !hasDropID {
-		logger.Info("pending drops: adding drop identifiers to a quarantine log created before they existed",
-			"quarantine_log", Database+"."+LogTable)
-		err = dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(upgradeLogSQL))
-		if mysqlerr.Is(err, erDupFieldName) {
-			// Another writer upgraded the log first, in the same one statement.
-			logger.Info("pending drops: another writer upgraded the quarantine log first",
-				"quarantine_log", Database+"."+LogTable)
-		} else if err != nil {
-			return fmt.Errorf("add %s to %s.%s: %w", dropIdentifierColumn, Database, LogTable, err)
-		}
+	if has {
+		return nil
 	}
-	return identifyUnidentifiedRecords(ctx, db, logger)
+	logger.Info("pending drops: adding a column to a quarantine log created before it existed",
+		"quarantine_log", Database+"."+LogTable, "column", column)
+	err = dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(alter))
+	if mysqlerr.Is(err, erDupFieldName) {
+		logger.Info("pending drops: another writer added the column to the quarantine log first",
+			"quarantine_log", Database+"."+LogTable, "column", column)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("add %s to %s.%s: %w", column, Database, LogTable, err)
+	}
+	return nil
 }
 
 // identifyUnidentifiedRecords gives each record written before drop
@@ -248,16 +288,16 @@ func (r unidentifiedRecord) dropID() string {
 	return engine.PendingDropID(r.applyIdentifier, r.sourceSchema, r.sourceTable)
 }
 
-// logHasDropIdentifier reports whether the quarantine log has the drop
-// identifier column. A log created before it existed lacks it until its next
-// write adds it, so a reader that selects it checks first.
-func logHasDropIdentifier(ctx context.Context, q rowQuerier) (bool, error) {
+// logHasColumn reports whether the quarantine log has the named column. A log
+// created before the drop identifier or the status existed lacks it until its
+// next write adds it, so a reader that selects one checks first.
+func logHasColumn(ctx context.Context, q rowQuerier, column string) (bool, error) {
 	var found int
 	err := q.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = ?",
-		Database, LogTable, dropIdentifierColumn).Scan(&found)
+		Database, LogTable, column).Scan(&found)
 	if err != nil {
-		return false, fmt.Errorf("look up the %s column of %s.%s: %w", dropIdentifierColumn, Database, LogTable, err)
+		return false, fmt.Errorf("look up the %s column of %s.%s: %w", column, Database, LogTable, err)
 	}
 	return found > 0, nil
 }
