@@ -94,8 +94,12 @@ type TableProgress struct {
 	// step that runs several statements as one transaction. It shares that
 	// row's state and shows no progress of its own.
 	ContinuesStep bool
-	TableName     string
-	Deployment    string
+	// StatementOmitted marks a table waiting for the cutover while another
+	// table is still in flight, which leaves its statement out
+	// (presentation.OmittedStatements).
+	StatementOmitted bool
+	TableName        string
+	Deployment       string
 	// Target is the address within Deployment this table's copy ran against. One
 	// deployment can address several targets, each copying the same table
 	// separately, so a section scoped to a deployment alone would merge them.
@@ -307,6 +311,15 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 		shardedRows[i] = presentation.ProgressTableRow(tbl, state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)))
 	}
 	shownStatuses := presentation.ShardedTableStatuses(shardedRows)
+	// Each rollout member's section is read on its own, as the PR comment
+	// renders each member from its own tasks; a single layout is one section.
+	sections := RendersOperationSections(data.Operations, data.Sharded)
+	statementsOmitted := presentation.OmittedStatements(shownStatuses, func(i int) string {
+		if !sections {
+			return ""
+		}
+		return result.Tables[i].Deployment + "\x00" + result.Tables[i].Target
+	})
 	for i, tbl := range result.Tables {
 		tp := TableProgress{
 			TableName:  ui.TerminalSafeLine(tbl.TableName),
@@ -319,6 +332,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			// formatter, which decodes escapes in literals.
 			DDL:                 tbl.DDL,
 			Status:              shownStatuses[i],
+			StatementOmitted:    statementsOmitted[i],
 			RowsCopied:          tbl.RowsCopied,
 			RowsTotal:           tbl.RowsTotal,
 			RowsTotalPlanned:    tbl.RowsTotalPlanned,

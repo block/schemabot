@@ -505,11 +505,15 @@ func writeShardKeyspaceSections(sb *strings.Builder, data ShardedApplyData, form
 	vschemaBudget := vschemaDiffBudgetFor(data.VSchemaChanges)
 	placed := make(map[string]bool, len(keyspaces))
 	applyFailed := state.IsState(data.State, state.Apply.Failed)
-	for _, ks := range keyspaces {
+	statementsOmitted := shardedStatementsOmitted(keyspaces)
+	for k, ks := range keyspaces {
 		placed[ks.Keyspace] = true
 		fmt.Fprintf(sb, "\n#### Keyspace %s\n\n", ui.CodeSpan(ks.Keyspace))
-		for _, t := range ks.Tables {
+		for j, t := range ks.Tables {
 			writeShardedTableLine(sb, t, applyFailed, budget, func() {
+				if statementsOmitted[k][j] {
+					return
+				}
 				writeShardedTableDDL(sb, shardedTableDDLGroups(ks, t.Table), len(ks.Shards), formatter, budget)
 			})
 		}
@@ -525,6 +529,26 @@ func writeShardKeyspaceSections(sb *strings.Builder, data ShardedApplyData, form
 		}
 	}
 	writeVSchemaStatusWithin(sb, unplaced, vschemaBudget)
+}
+
+// shardedStatementsOmitted reports, per keyspace and table, whether the table
+// leaves its statement out (presentation.OmittedStatements). The comment is one
+// section, as the CLI reads a sharded apply, so a table waiting for the
+// cutover in one keyspace leaves its statement out while a table in another
+// keyspace still copies.
+func shardedStatementsOmitted(keyspaces []ShardedKeyspace) [][]bool {
+	var statuses []string
+	for _, ks := range keyspaces {
+		for _, t := range ks.Tables {
+			statuses = append(statuses, t.Status)
+		}
+	}
+	flat := presentation.OmittedStatements(statuses, func(int) string { return "" })
+	omitted := make([][]bool, len(keyspaces))
+	for k, ks := range keyspaces {
+		omitted[k], flat = flat[:len(ks.Tables)], flat[len(ks.Tables):]
+	}
+	return omitted
 }
 
 // writeShardDetail writes a keyspace's per-shard status tables when the
