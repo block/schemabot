@@ -30,7 +30,7 @@ import (
 // PR comment: a dial failure naming an internal address.
 const rawInfrastructureError = "dial tcp 10.1.2.3:3306: connect: connection refused"
 
-const planControlRetryLine = "Run the command again; if it fails again, the SchemaBot server logs have the cause."
+const planControlRetryLine = "Run the command again. If it fails again, the SchemaBot server logs have the cause."
 
 // requireNoInfrastructureDetail fails when a PR comment carries any part of
 // rawInfrastructureError.
@@ -237,7 +237,7 @@ func TestPlanReconciliationClosedPullRequestKeepsItsText(t *testing.T) {
 	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", "", 12345, "", "alice", 0)
 
 	body := requireComment(t, comments, "closed pull request comment")
-	assert.Contains(t, body, "PR #1 in octocat/hello-world is closed; SchemaBot refreshes check state only for open PRs")
+	assert.Contains(t, body, "PR #1 in octocat/hello-world is closed. SchemaBot refreshes check state only for open PRs")
 	assert.NotContains(t, body, "SchemaBot could not check the schema files")
 }
 

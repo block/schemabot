@@ -12,7 +12,7 @@ const RollbackBlockedChangesHeading = "Cannot roll back"
 // RollbackBlockedChangesRemedy closes a rollback's list of refused changes.
 // A rollback plans its own reversal each time it runs, so the next step is to
 // run the rollback again rather than to plan.
-const RollbackBlockedChangesRemedy = "A rollback will fail on these statements. Each reason names its fix: make it and run the rollback again, or contact your SchemaBot operators for help."
+const RollbackBlockedChangesRemedy = "A rollback will fail on these statements. Each reason names its fix: make it and run the rollback again, or contact whoever runs SchemaBot for help."
 
 // BlockedChangeOthersUnrefused follows the refused statements of table whose
 // other n planned statements no engine refuses, so the reader does not take

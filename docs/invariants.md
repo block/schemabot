@@ -352,7 +352,7 @@ reason's mentions as code (`codeMentionTags`, `pkg/webhook/templates/fence.go`);
 fences sized past any backtick run in their content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
 table, namespace, keyspace, shard, schema path, database, check name — flattened to one line and
-delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exercised across
+delimited past any backtick run inside it (`ui.CodeSpan` in `pkg/ui/format.go`, exercised across
 its rendering surfaces by `pkg/webhook/templates/hostile_identifier_test.go`), and the prose
 escaper that writes a mention as code and a character reference as text (`escapeProse` in
 `pkg/webhook/templates/fence.go`), applied to a lint or unsafe change reason that quotes such
@@ -1605,7 +1605,8 @@ in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or ski
 arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
 a start, release or cutover command that finds an earlier request of its kind pending, a release
 only while the rollout is still paused, is recorded on it without re-arming it, even when that
-request has settled since (`joinPendingControlCommand`, `joinPendingCutoverCommand`)),
+request has settled since (`joinPendingControlCommand`, `joinPendingCutoverCommand`, which record it
+through `RecordCommandOnObserved` in `pkg/storage/internal/sqlstore/control_requests.go`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1999,7 +2000,12 @@ the CLI and the apply status comment, while
 `TestSharedCutoverTableReadsTheSameFromStoredTasksAndFromProgress` in `pkg/webhook` holds the comment
 built from stored tasks to the same reading. A table on one shard or one target lists none under it
 on either surface (`ListsEachPart` in `pkg/presentation/part_listing.go`, pinned by
-`TestATableOnOneShardListsNoShardsOnEverySurface`). These tests prove the surfaces read the same
+`TestATableOnOneShardListsNoShardsOnEverySurface`). Whether a table waiting for the cutover shows its
+statement is read once as well, for each rollout member on its own (`OmittedStatements`, pinned by
+`TestWaitingTablesShowTheirStatementOnlyWhenNothingElseIsInFlight`,
+`TestAWaitingDeploymentShowsItsStatementWhileAnotherStillCopies` with its PR comment counterpart
+`TestFormatApplyStatusComment_AWaitingDeploymentShowsItsStatementWhileAnotherStillCopies` in
+`pkg/webhook`, and `TestTheShardedApplyCommentShowsWaitingStatementsOnlyWhenNothingElseIsInFlight`). These tests prove the surfaces read the same
 facts alike; which facts an engine reports is pinned by that engine's own progress tests.
 
 ### UX-9: A sharded apply's failed shards read the same on every surface
@@ -2046,6 +2052,15 @@ it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned
 from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through
 (`pkg/webhook/plan_comment_retire.go`), and the scenarios in
 `pkg/webhook/plan_comment_retire_integration_test.go`.
+
+### UX-12: A previewed message says one thing per sentence
+
+Every PR comment, check summary, and CLI message that SchemaBot previews states each fact and each
+next step as its own sentence, never as clauses joined by a semicolon. A semicolon separates the
+items of a list only. Text another program wrote, such as a database server's error, is shown as
+that program wrote it. *Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolonChains` in
+`pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
+current with the renderers.
 
 ## Recovery (RC)
 

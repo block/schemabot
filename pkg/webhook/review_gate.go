@@ -141,7 +141,7 @@ func (h *Handler) enforceReviewGate(ctx context.Context, client *ghclient.Instal
 // text is never rendered, because raw GitHub errors can carry internal detail
 // that must not land in PR markdown; operators triage from the server logs.
 func reviewGateErrorDetail(err error) string {
-	detail := "Review gate check failed; see server logs for details"
+	detail := "Review gate check failed. See the server logs for details"
 	if errors.Is(err, ghclient.ErrTeamMembershipUnreadable) {
 		detail += ". If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership."
 	}

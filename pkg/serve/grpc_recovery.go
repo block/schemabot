@@ -97,5 +97,5 @@ func containedPanicError(ctx context.Context, logger *slog.Logger, fullMethod st
 		"panic", fmt.Sprint(handlerPanic.Value),
 		"stack", string(handlerPanic.Stack))
 	metrics.RecordRecoveredPanic(ctx, "grpc_handler")
-	return status.Error(codes.Internal, "internal error; see server logs")
+	return status.Error(codes.Internal, "internal error. See server logs")
 }

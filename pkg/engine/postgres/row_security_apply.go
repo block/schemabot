@@ -64,10 +64,7 @@ func planRowSecurityOperation(ctx context.Context, pool *pgxpool.Pool, namespace
 	if len(preview.Statements) == 0 {
 		return nil, advisories, nil
 	}
-	reason := "Row security changes alter who can access rows, so review the complete policy and settings replacement"
-	if denied := newlyDeniedCommands(live.RowSecurity, wanted.RowSecurity); len(denied) > 0 {
-		reason += "; " + denyReason(denied)
-	}
+	reason := rowSecurityUnsafeReason(live.RowSecurity, wanted.RowSecurity)
 	return []engine.TableChange{{
 		Table: desired.Table(), Operation: ddl.StatementAlterTable,
 		DDL:      strings.Join(preview.Statements, ";\n"),
@@ -135,6 +132,18 @@ func grantsCommand(policies []schemadiff.Policy, command schemadiff.PolicyComman
 		}
 	}
 	return false
+}
+
+// rowSecurityUnsafeReason is the unsafe reason a row security change carries:
+// review the replacement, plus, when the change takes access away, what it
+// takes. Each is its own finding, so they are joined with "; ", the separator
+// that gives each finding its own line in the plan.
+func rowSecurityUnsafeReason(live, wanted schemadiff.RowSecurity) string {
+	reason := "Row security changes alter who can access rows, so review the complete policy and settings replacement"
+	if denied := newlyDeniedCommands(live, wanted); len(denied) > 0 {
+		reason += "; " + denyReason(denied)
+	}
+	return reason
 }
 
 // denyReason names what row security that denies the given commands does to
@@ -211,7 +220,7 @@ type rowSecurityShapeError struct {
 }
 
 func (e *rowSecurityShapeError) Error() string {
-	return fmt.Sprintf("SchemaBot does not manage row security on table %s yet, because %s; %s", quoteName(e.table), e.why, e.next)
+	return fmt.Sprintf("SchemaBot does not manage row security on table %s yet, because %s%s", quoteName(e.table), e.why, nextSentence(e.next))
 }
 
 // rowSecurityShapePhrases says, in the operator's terms, what about a table
@@ -282,7 +291,7 @@ func planCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, namespac
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 	})
 	if errors.Is(err, preflight.ErrRelationExists) {
-		return nil, fmt.Errorf("table %q.%q was created while it was planned; plan again: %w", namespace, desired.Table(), err)
+		return nil, fmt.Errorf("table %q.%q was created while it was planned, so plan again: %w", namespace, desired.Table(), err)
 	}
 	if r := classifyRefusal(err, desired.Table()); r != nil && r.provisionable {
 		// The target lacks something the create needs, such as the schema
@@ -464,7 +473,7 @@ type mixedRowSecurityChangeError struct {
 }
 
 func (e *mixedRowSecurityChangeError) Error() string {
-	return fmt.Sprintf("table %s changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change; change the row security in one pull request and the table in another", quoteName(e.table))
+	return fmt.Sprintf("table %s changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change. Change the row security in one pull request and the table in another", quoteName(e.table))
 }
 
 func (e *mixedRowSecurityChangeError) Is(target error) bool {

@@ -2561,9 +2561,11 @@ type ApplyOperationStore interface {
 	// re-leased without changing its state — recovering an in-flight cutover whose
 	// driver died, which carries no ordering gate.
 	//
-	// owner identifies the claiming driver and is required. Returns the claimed
-	// row, or nil if nothing is ready to cut over.
-	FindNextApplyOperationCutover(ctx context.Context, owner string) (*ApplyOperation, error)
+	// owner identifies the claiming driver and is required. opts carry the
+	// deployment caps (CapDeploymentDrivers) that also bound how many of a
+	// deployment's operations cut over at once. Returns the claimed row, or nil
+	// if nothing is ready to cut over.
+	FindNextApplyOperationCutover(ctx context.Context, owner string, opts ...OperationClaimOption) (*ApplyOperation, error)
 
 	// CutoverBlocker returns the earliest earlier operation of another rollout
 	// member (deployment, target) that holds the operation's cutover, or nil
@@ -2836,6 +2838,24 @@ type ControlRequestStore interface {
 	// write, so it must decide from the request it is given. The request's
 	// status and timestamps are left as they are.
 	UpdateMetadata(ctx context.Context, applyID int64, operation ControlOperation, update func(*ApplyControlRequest) ([]byte, error)) (found bool, err error)
+
+	// RecordCommandOnObserved records the operator command commandID on the
+	// apply's request for operation, the one the caller read at revision
+	// observed, when it is the latest command to reach that request
+	// (ApplyControlRequest.TakesControlCommand). The check and the write are
+	// made under the request's row lock and change only its metadata: the
+	// request keeps its status and revision, so recording a command never
+	// re-arms a request, and the driver that settles the request settles the
+	// same one that now answers one more command.
+	//
+	// A request that settled after the caller read it still records the
+	// command, so a re-send of the command finds the request settled
+	// (ApplyControlRequest.SettledByControlCommand); CommandRecord.Request
+	// carries its status for the caller to answer with. A request whose
+	// revision is no longer observed was re-armed by a later command and is
+	// never written: the outcome is CommandRevisionMoved. A commandID that
+	// names no command records nothing and is CommandKept.
+	RecordCommandOnObserved(ctx context.Context, applyID int64, operation ControlOperation, observed int64, commandID string) (CommandRecord, error)
 
 	// GetPending returns the pending request for an apply operation.
 	GetPending(ctx context.Context, applyID int64, operation ControlOperation) (*ApplyControlRequest, error)

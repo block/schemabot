@@ -157,10 +157,10 @@ func WriteRolloutApplyRefused(noun presentation.Noun, refused []*apitypes.PlanMe
 	blocked := countBlockedRefusals(refused)
 	switch {
 	case blocked == len(refused):
-		fmt.Println("No apply can run these changes; change the schema files so each target's engine accepts them.")
+		fmt.Println("No apply can run these changes. Change the schema files so each target's engine accepts them.")
 		fmt.Println()
 	case blocked > 0:
-		fmt.Printf("No apply can run the changes of the %d %s whose engine refuses them; change the schema files so each target's engine accepts them.\n", blocked, noun.Label(blocked))
+		fmt.Printf("No apply can run the changes of the %d %s whose engine refuses them. Change the schema files so each target's engine accepts them.\n", blocked, noun.Label(blocked))
 		fmt.Println()
 	}
 	if len(reruns) == 0 {
