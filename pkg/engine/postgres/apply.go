@@ -2349,7 +2349,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// never ends on it; this arm keeps the switch total. Nothing was
 		// moved, and a new attempt chooses a new name.
 		return &refusal{reason: "quarantine-schema-exists",
-			cause:  fmt.Sprintf("the schema table %s was to be quarantined in already exists", quotedTable(table)),
+			cause:  fmt.Sprintf("the quarantine schema for table %s already exists", quotedTable(table)),
 			remedy: "apply again, so the quarantine chooses a new schema name"}, true
 	case executor.CodeAdoptedIndexDrift, executor.CodeValidatedConstraintDrift,
 		executor.CodeRenamedIndexDrift, executor.CodeDroppedIndexDrift:
