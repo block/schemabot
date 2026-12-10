@@ -342,7 +342,7 @@ func TestHandlersEnforceScopedWriteDenials(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-		assert.Contains(t, resp.Error, "plan not found: plan-missing",
+		assert.Contains(t, resp.Error, `no plan found with ID "plan-missing" on this server`,
 			"the authorization decision is bound to a plan that exists when it is made")
 	})
 

@@ -130,7 +130,7 @@ func previewPostgresBlockedPlanOutput() {
 			TableName: "events", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason,
 		})
 	}
-	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, "")
 }
 
 // previewPostgresBlockedByViewPlanOutput is a PostgreSQL plan the engine
@@ -158,7 +158,7 @@ func previewPostgresBlockedByViewPlanOutput() {
 	plan := &apitypes.PlanResponse{Database: "testapp", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
 		{TableName: "orders", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason},
 	}}}}
-	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, "")
 }
 
 func previewPlanNoChangesOutput() {

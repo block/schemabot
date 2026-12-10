@@ -14,6 +14,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/mysql"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
@@ -41,7 +43,7 @@ func (e *Engine) Stop(ctx context.Context, req *engine.ControlRequest) (*engine.
 			// completion.
 			database := d.database
 			e.mu.Unlock()
-			return nil, engine.NewAlreadyCompletedError("stop rejected: the schema change on database %s completed before the stop arrived", database)
+			return nil, engine.NewAlreadyCompletedError("Stop rejected: the schema change on database %s had already completed.", ui.CodeSpan(database))
 		}
 		// Spirit tracks the change in-process, so with nothing tracked there is
 		// no change this instance could ever stop — retrying cannot make one
@@ -265,7 +267,7 @@ func settledStopOutcome(logger *slog.Logger, state engine.State, database string
 			"database", database,
 			"tables", tables,
 		)
-		return nil, engine.NewAlreadyCompletedError("stop rejected: the schema change on database %s completed before the stop arrived", database)
+		return nil, engine.NewAlreadyCompletedError("Stop rejected: the schema change on database %s had already completed.", ui.CodeSpan(database))
 	case engine.StateFailed:
 		// Start resumes a stopped change from its checkpoint, so recording a
 		// failure as stopped would offer the operator a resume of a change that
@@ -275,14 +277,14 @@ func settledStopOutcome(logger *slog.Logger, state engine.State, database string
 			"database", database,
 			"tables", tables,
 		)
-		return nil, engine.NewSettledOutcomeError("stop rejected: the schema change on database %s failed before the stop arrived; the failure stands, plan and apply again to retry", database)
+		return nil, engine.NewSettledOutcomeError("Stop rejected: the schema change on database %s had already failed. Plan and apply again to retry.", ui.CodeSpan(database))
 	default:
 		logger.Warn("stop rejected: the schema change already settled before the stop arrived; its state stays in place",
 			"database", database,
 			"tables", tables,
 			"state", state,
 		)
-		return nil, engine.NewSettledOutcomeError("stop rejected: the schema change on database %s was already %s before the stop arrived; that outcome stands, plan and apply again to retry", database, state)
+		return nil, engine.NewSettledOutcomeError("Stop rejected: the schema change on database %s was already %s. Plan and apply again to retry.", ui.CodeSpan(database), state)
 	}
 }
 
@@ -300,7 +302,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 			// completion.
 			database := d.database
 			e.mu.Unlock()
-			return nil, engine.NewAlreadyCompletedError("cancel rejected: the schema change on database %s completed before the cancel arrived", database)
+			return nil, engine.NewAlreadyCompletedError("Cancel rejected: the schema change on database %s had already completed.", ui.CodeSpan(database))
 		}
 		// Spirit tracks the change in-process, so with nothing tracked there is
 		// no change this instance could ever cancel — retrying cannot make one
@@ -314,7 +316,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 		// rejection has the caller reconcile to the completed outcome instead.
 		database := rm.database
 		e.mu.Unlock()
-		return nil, engine.NewAlreadyCompletedError("cancel rejected: the schema change on database %s completed before the cancel arrived", database)
+		return nil, engine.NewAlreadyCompletedError("Cancel rejected: the schema change on database %s had already completed.", ui.CodeSpan(database))
 	}
 	if rm.state == engine.StateFailed {
 		// The change failed before the cancel arrived. Recording it as cancelled
@@ -328,7 +330,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 			"database", database,
 			"tables", tables,
 		)
-		return nil, engine.NewSettledOutcomeError("cancel rejected: the schema change on database %s failed before the cancel arrived; the failure stands, plan and apply again to retry", database)
+		return nil, engine.NewSettledOutcomeError("Cancel rejected: the schema change on database %s had already failed. Plan and apply again to retry.", ui.CodeSpan(database))
 	}
 	if len(rm.runners) > 0 && rm.runners[0] != nil {
 		if runnerState := rm.runners[0].Progress().CurrentState; cutoverHasBegun(runnerState) {
@@ -344,7 +346,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 				"tables", tables,
 				"spirit_state", runnerState.String(),
 			)
-			return nil, engine.NewSettledOutcomeError("cancel rejected: the cutover of the schema change on database %s has begun; it finishes on its own", database)
+			return nil, engine.NewSettledOutcomeError("Cancel rejected: the cutover of the schema change on database %s has begun. It finishes on its own.", ui.CodeSpan(database))
 		}
 	}
 	database := rm.database
