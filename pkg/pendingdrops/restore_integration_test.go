@@ -178,6 +178,35 @@ func TestRestoreChecksThenRenamesEveryCopyOfTheDrop(t *testing.T) {
 	assert.ElementsMatch(t, req.Tables, copyTables(retried.AlreadyRestored))
 }
 
+// A server's quarantine log was created by a release that wrote drop
+// identifiers but no statuses, so it has the identifier and no status. A check
+// still lists the drop's copy and changes nothing. The restore adds the status
+// before it marks the record, renames the copy back, and marks it restored.
+func TestRestoreAddsTheStatusToALogThatHasOnlyDropIdentifiers(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, copies := quarantineDrop(t, db, "restore_status", "restore_eu")
+	_, err := db.ExecContext(t.Context(), "ALTER TABLE `"+Database+"`.`"+LogTable+"` DROP COLUMN "+statusColumn)
+	require.NoError(t, err, "put the log in the shape that has drop identifiers and no status")
+
+	req := restoreRequest(dropID)
+	req.CheckOnly = true
+	checked, err := Restore(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.Equal(t, []string{copies["restore_eu"]}, copyTables(checked.Copies))
+	hasStatus, err := logHasColumn(t.Context(), db, statusColumn)
+	require.NoError(t, err)
+	assert.False(t, hasStatus, "a check writes nothing")
+
+	req.CheckOnly = false
+	req.Tables = copyTables(checked.Copies)
+	result, err := Restore(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.False(t, result.Incomplete)
+	assert.Equal(t, []string{copies["restore_eu"]}, copyTables(result.Copies))
+	assert.Equal(t, "kept in restore_eu", restoredNote(t, db, "restore_eu", "restore_status"))
+	assert.Equal(t, statusRestored, recordedStatus(t, db, copies["restore_eu"]))
+}
+
 // A target renamed a copy back and then stopped before it marked the record,
 // so the record still says restoring, the copy is gone, and the source table
 // is back. A check reports the copy as already restored and changes nothing,
