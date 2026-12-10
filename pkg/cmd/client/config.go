@@ -175,9 +175,9 @@ func requireSecureConfigMode(path string, mode os.FileMode) error {
 }
 
 // ErrConfigChanged means another command saved configuration after it was read.
-var ErrConfigChanged = errors.New("CLI configuration changed; retry the command")
+var ErrConfigChanged = errors.New("CLI configuration changed. Retry the command")
 
-var ErrConfigBusy = errors.New("CLI configuration is busy; retry the command")
+var ErrConfigBusy = errors.New("CLI configuration is busy. Retry the command")
 
 // UpdateConfig reapplies a small edit to the latest configuration after a concurrent
 // writer wins. The edit must not prompt or perform external work: credentials and

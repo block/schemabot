@@ -830,7 +830,7 @@ func verifyOnboardPlan(endpoint, database, environment string, plan *onboardWrit
 		// that the written files mirror the target, so it plans without the
 		// preserved drop_tables: a listed table still on the target is a drop
 		// the repository has asked for, not a file the pull got wrong.
-		planResult, _, planErr = client.CallPlanAPIForTarget(endpoint, database, plan.databaseType, environment, plan.root, "", 0, plan.exclusions.WithoutDropTables(), false, "", true)
+		planResult, _, planErr = client.CallPlanAPIForTarget(endpoint, database, plan.databaseType, environment, plan.root, "", 0, plan.exclusions.WithoutDropTables(), false, client.PlanNarrowing{}, true)
 		return planErr
 	})
 	if err != nil {

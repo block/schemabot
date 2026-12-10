@@ -6,7 +6,6 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -170,7 +169,7 @@ func writeExistingCopyEntries(sb *strings.Builder, copies []ExistingCopyData) {
 	for _, c := range copies {
 		line := existingCopyTableList(c.Tables)
 		if c.Namespace != "" {
-			line += " in " + inlineCode(c.Namespace)
+			line += " in " + ui.CodeSpan(c.Namespace)
 		}
 		switch {
 		case c.Running && c.Age != "" && c.Reason == engine.DiscardCheckpointExpired:
@@ -199,7 +198,7 @@ func existingCopyTableList(tables []string) string {
 	}
 	quoted := make([]string, len(tables))
 	for i, t := range tables {
-		quoted[i] = inlineCode(t)
+		quoted[i] = ui.CodeSpan(t)
 	}
 	return strings.Join(quoted, ", ")
 }
@@ -231,7 +230,7 @@ func existingCopyReason(c ExistingCopyData) string {
 	case engine.DiscardCopyIncomplete:
 		return "it covers only some of the tables this schema change alters"
 	default:
-		return inlineCode(c.Reason)
+		return ui.CodeSpan(c.Reason)
 	}
 }
 
@@ -250,12 +249,12 @@ const maxExistingCopyStatementLen = 200
 // so the code span's delimiter grows around whatever identifier quoting the
 // clamped text still carries.
 func existingCopyStatement(statement string) string {
-	s := strings.Join(strings.Fields(presentation.StripControlText(statement)), " ")
+	s := strings.Join(strings.Fields(ui.StripControlText(statement)), " ")
 	if s == "" {
 		return ""
 	}
 	if runes := []rune(s); len(runes) > maxExistingCopyStatementLen {
 		s = string(runes[:maxExistingCopyStatementLen-1]) + "…"
 	}
-	return "which was " + inlineCode(s)
+	return "which was " + ui.CodeSpan(s)
 }

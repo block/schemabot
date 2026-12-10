@@ -145,7 +145,7 @@ func TestEtreResolverWriterProbeRefusesWithoutOneProvenWriter(t *testing.T) {
 				"orders.example:3306": {Writable: true, ServerID: "uuid-blue"},
 			},
 			errs:    map[string]error{"orders-green.example:3306": fmt.Errorf("dial tcp orders-green.example:3306: i/o timeout")},
-			wantErr: []string{"writer candidate id-green could not be probed; see server logs"},
+			wantErr: []string{"writer candidate id-green could not be probed. See server logs"},
 		},
 		{
 			name: "one side is too old to probe",
