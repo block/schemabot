@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -105,4 +106,56 @@ func TestHiddenDropIncludesSchemaWorkAcrossOperations(t *testing.T) {
 	assert.False(t, hiddenDropIncludesSchemaWork([]*storage.ApplyOperationWithTasks{cleanup}, []string{"_old"}, nil))
 	assert.True(t, hiddenDropIncludesSchemaWork([]*storage.ApplyOperationWithTasks{cleanup, member}, []string{"_old"}, nil))
 	assert.True(t, hiddenDropIncludesSchemaWork([]*storage.ApplyOperationWithTasks{cleanup}, []string{"_old"}, []string{"_old"}))
+}
+
+func TestExecuteHiddenDropApplyRefusesCopyOfStoppedApply(t *testing.T) {
+	svc, created, _ := applyServiceWithAStoppedApplyOnUsers()
+	plan := hiddenDropApplyTestPlan()
+	svc.storage.(*mockStorageWithApplyStores).plans.(*staticPlanStore).plan = plan
+
+	_, applyID, err := svc.ExecuteApply(t.Context(), ApplyRequest{
+		PlanID:      plan.PlanIdentifier,
+		Environment: plan.Environment,
+		Options:     map[string]string{"allow_unsafe": "true"},
+	})
+
+	var refusal *DropTablesInUseError
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, &DropTablesInUseError{
+		Entry: "_users_new", ApplyID: "apply-7f3a", ApplyState: state.Apply.Stopped, Table: "users",
+	}, refusal)
+	assert.Zero(t, applyID)
+	assert.Nil(t, created.apply)
+}
+
+func TestExecuteHiddenDropApplyRefusesNarrowingWholeRolloutPlan(t *testing.T) {
+	plan := hiddenDropApplyTestPlan()
+	created := &capturingApplyStore{}
+	svc, _ := newQueueApplyTestService(plan, &mockTernClient{}, &unsettledApplyStore{ApplyStore: created})
+	svc.config.Databases[plan.Database].Environments[plan.Environment] = EnvironmentConfig{
+		Deployment: plan.Deployment,
+		Targets:    targetNames(plan.Target, "second-target"),
+	}
+
+	_, applyID, err := svc.ExecuteApply(t.Context(), ApplyRequest{
+		PlanID:      plan.PlanIdentifier,
+		Environment: plan.Environment,
+		Target:      plan.Target,
+		Options:     map[string]string{"allow_unsafe": "true"},
+	})
+
+	require.ErrorContains(t, err, "requires a plan covering exactly the selected targets")
+	assert.Zero(t, applyID)
+	assert.Nil(t, created.apply)
+}
+
+func hiddenDropApplyTestPlan() *storage.Plan {
+	plan := executeApplyTestPlan()
+	plan.Namespaces[plan.Database].Tables = []storage.TableChange{{
+		Table: "_users_new", Namespace: plan.Database, Operation: "drop",
+		DDL: "DROP TABLE `_users_new`", IsUnsafe: true,
+	}}
+	plan.RecordDropTables([]string{"_users_new"})
+	plan.RecordHiddenTableDrops([]string{"_users_new"})
+	return plan
 }
