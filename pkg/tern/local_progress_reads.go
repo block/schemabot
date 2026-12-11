@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -32,6 +33,8 @@ var _ BatchProgressClient = (*LocalClient)(nil)
 type progressReads struct {
 	apply *storage.Apply
 	tasks []*storage.Task
+	// tasksReread reports that tasks were read again after a terminal verdict.
+	tasksReread bool
 
 	// operations holds the apply's operations read so far, by id.
 	operations map[int64]*storage.ApplyOperation
@@ -142,6 +145,50 @@ func (r *progressReads) recordedApply(ctx context.Context, c *LocalClient) (*sto
 		r.recordedLoaded = true
 	}
 	return r.recorded, r.recordedErr
+}
+
+// tasksNoOlderThanVerdict re-reads the apply's tasks, once, when the
+// recorded state an answer overlays on them is terminal. The verdict is read
+// after the tasks, and the drive writes a task's final row, the copies its
+// DROP moved included, before it records the verdict. Without the second
+// read, a task that finished between the two reads would be served as it was
+// before it finished under a terminal state, and a caller that stops polling
+// on that state would never see the task's final row.
+func (r *progressReads) tasksNoOlderThanVerdict(ctx context.Context, c *LocalClient, scopedOp *storage.ApplyOperation) error {
+	if r.tasksReread {
+		return nil
+	}
+	if !r.verdictIsTerminal(ctx, c, scopedOp) {
+		return nil
+	}
+	tasks, err := c.storage.Tasks().GetByApplyID(ctx, r.apply.ID)
+	if err != nil {
+		return fmt.Errorf("re-read tasks for apply %s after its terminal verdict: %w", r.apply.ApplyIdentifier, err)
+	}
+	r.tasks = tasks
+	r.tasksReread = true
+	return nil
+}
+
+// verdictIsTerminal reports whether the recorded state an answer overlays on
+// its tasks is terminal: the scoped operation's state, or the apply's
+// re-read record for an answer about the whole apply.
+func (r *progressReads) verdictIsTerminal(ctx context.Context, c *LocalClient, scopedOp *storage.ApplyOperation) bool {
+	if scopedOp != nil {
+		return state.IsTerminalApplyState(scopedOp.State)
+	}
+	recorded, err := r.recordedApply(ctx, c)
+	if err != nil {
+		c.logger.Warn("progress: serving tasks as first read because the apply record could not be re-read",
+			append(r.apply.LogAttrs(), "error", err)...)
+		return false
+	}
+	if recorded == nil {
+		c.logger.Warn("progress: serving tasks as first read because the apply record is gone",
+			r.apply.LogAttrs()...)
+		return false
+	}
+	return state.IsTerminalApplyState(recorded.State)
 }
 
 // settledControlRequests returns the apply's settled control requests, read

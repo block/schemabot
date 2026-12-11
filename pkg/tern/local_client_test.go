@@ -6927,3 +6927,94 @@ func TestLocalClient_ProgressCarriesPerTableErrorMessage(t *testing.T) {
 func TestPlanetScaleDefaultAPIURLsAgree(t *testing.T) {
 	assert.Equal(t, inventory.DefaultPlanetScaleAPIURL, psclient.DefaultBaseURL)
 }
+
+// finishingTaskStore serves the tasks as they were before the drive finished
+// them on the first read, and as the drive left them on every read after,
+// standing in for a DROP that records its copy and finishes between a
+// progress read of the tasks and its read of the verdict.
+type finishingTaskStore struct {
+	storage.TaskStore
+	before []*storage.Task
+	after  []*storage.Task
+	reads  int
+}
+
+func (s *finishingTaskStore) GetByApplyID(context.Context, int64) ([]*storage.Task, error) {
+	s.reads++
+	if s.reads == 1 {
+		return s.before, nil
+	}
+	return s.after, nil
+}
+
+// A DROP can record the copy it moved and finish after Progress reads the
+// tasks but before it reads the verdict. The answer overlays a terminal
+// verdict, and a caller stops polling on it, so it must carry each task as
+// the drive left it, copy included, not as the first read found it. The same
+// holds for an answer scoped to one operation, in Progress and BatchProgress.
+func TestLocalClient_ProgressServesFinalTasksUnderATerminalVerdict(t *testing.T) {
+	ordersCopy := engine.MovedCopy{
+		SourceSchema: "testdb", SourceTable: "orders",
+		QuarantineSchema: "_pending_drops", QuarantineTable: "_orders_20261212", DropID: "drop-orders",
+	}
+	operationID := int64(3)
+	newTask := func(taskState string, copies []engine.MovedCopy) *storage.Task {
+		return &storage.Task{
+			ID: 15, ApplyID: 47, ApplyOperationID: &operationID, TaskIdentifier: "task-drop-orders",
+			Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+			Namespace: "testdb", TableName: "orders", DDLAction: "drop", State: taskState,
+			MovedCopies: copies,
+		}
+	}
+	operation := &storage.ApplyOperation{ID: 3, ApplyID: 47, State: state.Apply.Completed}
+	newClient := func() (*LocalClient, *finishingTaskStore) {
+		apply := &storage.Apply{
+			ID: 47, ApplyIdentifier: "apply-drop-finishes", DatabaseType: storage.DatabaseTypeMySQL,
+			Engine: storage.EngineSpirit, State: state.Apply.Completed,
+		}
+		tasks := &finishingTaskStore{
+			before: []*storage.Task{newTask(state.Task.Running, nil)},
+			after:  []*storage.Task{newTask(state.Task.Completed, []engine.MovedCopy{ordersCopy})},
+		}
+		return &LocalClient{
+			config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+			storage: &exactProgressStorage{
+				applies:         &exactProgressApplyStore{apply: apply},
+				tasks:           tasks,
+				applyOperations: &exactProgressApplyOperationStore{ops: []*storage.ApplyOperation{operation}},
+			},
+			logger: slog.Default(),
+		}, tasks
+	}
+	requireFinalTask := func(t *testing.T, progress *ternv1.ProgressResponse) {
+		t.Helper()
+		require.Len(t, progress.Tables, 1)
+		assert.Equal(t, ternv1.State_STATE_COMPLETED, progress.State)
+		assert.Equal(t, state.Task.Completed, progress.Tables[0].Status, "the task reads as the drive left it")
+		require.Len(t, progress.Tables[0].MovedCopies, 1, "the copy the DROP recorded before the verdict travels with it")
+		served := progress.Tables[0].MovedCopies[0]
+		assert.Equal(t, ordersCopy.QuarantineTable, served.GetQuarantineTable())
+		assert.Equal(t, ordersCopy.DropID, served.GetDropId())
+	}
+
+	t.Run("whole apply", func(t *testing.T) {
+		client, tasks := newClient()
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+		assert.Equal(t, 2, tasks.reads, "the tasks are read again once, after the verdict")
+	})
+	t.Run("one operation", func(t *testing.T) {
+		client, _ := newClient()
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationId: "3"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+	})
+	t.Run("batch", func(t *testing.T) {
+		client, _ := newClient()
+		batch, err := client.BatchProgress(t.Context(), &ternv1.BatchProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationIds: []string{"3"}})
+		require.NoError(t, err)
+		require.Len(t, batch.Operations, 1)
+		requireFinalTask(t, batch.Operations[0].Progress)
+	})
+}
