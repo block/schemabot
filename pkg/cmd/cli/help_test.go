@@ -138,7 +138,7 @@ func TestTopLevelHelpSections(t *testing.T) {
 		{"Plan and apply a change:", []string{"plan", "apply"}},
 		{"Follow and control a change:", []string{"progress", "stop", "start", "cutover", "cancel", "release", "revert", "skip-revert", "rollback"}},
 		{"Manage an environment:", []string{"freeze", "unfreeze", "locks", "unlock", "settings"}},
-		{"Run SchemaBot:", []string{"github", "serve", "checks", "storage"}},
+		{"Run SchemaBot:", []string{"aws", "github", "serve", "checks", "storage"}},
 	}
 	assert.Equal(t, want, sections)
 }
@@ -147,7 +147,7 @@ func TestTopLevelHelpSections(t *testing.T) {
 // heading the subcommands of one of them. Each command's own help page heads
 // what it lists with "Commands:", whichever section its parent sits in.
 func TestSubcommandHelpHeadsItsOwnCommands(t *testing.T) {
-	for _, command := range []string{"configure", "local", "freeze", "checks", "storage", "github"} {
+	for _, command := range []string{"configure", "local", "freeze", "checks", "storage", "aws", "github"} {
 		t.Run(command, func(t *testing.T) {
 			sections := helpSections(t, helpCommandListing(t, renderHelp(t, command)))
 
