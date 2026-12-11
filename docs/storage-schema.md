@@ -818,12 +818,12 @@ documented in that release's notes.
 
 | | |
 |---|---|
-| Step | 1. Never written or read. Earlier releases wrote it when a command recorded its plan, and nothing ever read it, so no code refers to it and only the schema files still declare it. |
-| Replaced by | Nothing. A command whose undisclosed pin is withdrawn clears it, and the operator plans again; the pin the command found before it is not restored. |
-| Why it is still read | It is not. It stays in the schema files only so a pod on an earlier release, which still writes it, keeps working during the upgrade. |
-| Check before step 2 | None. A value an earlier release left in it is never read. |
+| Step | 2. Removed from the code and from both schema files. Only v0.1.93 names the column: it writes it and selects it on every read of a delivery. |
+| Replaced by | Nothing. A command whose undisclosed pin is withdrawn clears it, and the operator plans again. The pin the command found before it is not restored. |
+| Why it is still read | It is not. |
+| Check before step 2 | None. Nothing ever read a value left in it. |
 | Cost if rows remain | None. |
-| Step 2 removes | The column from both schema files. |
+| Drop it | Once no pod runs v0.1.93. A v0.1.93 pod fails every delivery read after the drop. Until the drop, each MySQL boot refuses it and logs the refusal at warn level. On MySQL, run `storage plan`, then `storage apply --allow-unsafe`. On PostgreSQL, run `ALTER TABLE webhook_events DROP COLUMN command_prior_pending_plan_id;`. A MySQL deployment that sets `allow_destructive_schema_changes` and upgrades straight from v0.1.93 turns the setting off first, as [above](#retiring-a-column) describes. |
 
 ## Retired indexes
 
