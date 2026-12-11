@@ -1,11 +1,18 @@
 package webhook
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/apitypes"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -68,4 +75,29 @@ func TestParseHiddenTableDropWithQuotedName(t *testing.T) {
 		assert.True(t, result.Found)
 		assert.Equal(t, []string{"_first name", `_with "quotes"`}, result.DropHiddenTables)
 	}
+}
+
+func TestHiddenDropRollupFailureIsLogged(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError}))
+	h := &Handler{service: api.New(&emptyStorage{}, &api.ServerConfig{}, nil, logger), logger: logger}
+	req := api.PlanRequest{
+		Database:         "orders",
+		Environment:      "production",
+		Type:             storage.DatabaseTypeMySQL,
+		DropHiddenTables: []string{"_orders_old"},
+	}
+
+	outcome, _ := h.reviewTimeDrift(t.Context(), req, &ternv1.PlanResponse{}, &apitypes.PlanResponse{PlanID: "p"}, "octocat/orders", 7)
+	require.ErrorContains(t, outcome.hiddenDropErr, "resolve deployment targets")
+
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(logs.Bytes(), &record), "expected an error log for the failed rollup")
+	assert.Subset(t, record, map[string]any{
+		"repo":        "octocat/orders",
+		"pr":          float64(7),
+		"database":    "orders",
+		"environment": "production",
+		"error":       outcome.hiddenDropErr.Error(),
+	})
 }
