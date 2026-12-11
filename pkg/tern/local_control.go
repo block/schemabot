@@ -881,18 +881,20 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	// this is permanent (not resumable). Use "cancelled" instead of "stopped".
 	terminalState := state.Task.Stopped
 	var engineTableProgress StatementIndex[engine.TableProgress]
+	var movedCopies []engine.MovedCopy
 	if StopTerminatesChange(c.config.Type) {
 		terminalState = state.Task.Cancelled
 	} else {
-		// Snapshot progress AFTER Spirit has fully stopped to preserve row copy progress.
-		engineTableProgress = c.snapshotEngineProgress(ctx, eng, stopCreds)
+		// Snapshot progress AFTER Spirit has fully stopped to preserve row copy
+		// progress, and the copies its DROPs moved before the stop.
+		engineTableProgress, movedCopies = c.snapshotEngineProgress(ctx, eng, stopCreds)
 	}
 
 	// The log and the response count tables, as the PR comment and the CLI
 	// do, read before the tasks move: a table can carry several tasks, such as
 	// the steps of a staged change or one task per shard.
 	stoppedTables, skippedTables := c.controlTableCounts(ctx, tasksOfApply(tasks, targetApplyID), "stop")
-	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, terminalState)
+	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, movedCopies, terminalState)
 	if err != nil {
 		// Fail the stop rather than settling the apply on top of task rows that
 		// never moved. An operator re-issuing a stop is a recoverable outcome;
@@ -1063,7 +1065,7 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 	}
 
 	cancelledTables, skippedTables := c.controlTableCounts(ctx, tasksOfApply(tasks, targetApplyID), "cancel")
-	cancelledCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled)
+	cancelledCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, StatementIndex[engine.TableProgress]{}, nil, state.Task.Cancelled)
 	if err != nil {
 		// Same reasoning as the stop: an apply recorded as cancelled over task
 		// rows that never moved detaches the apply from its own tasks.
@@ -2232,7 +2234,7 @@ func (c *LocalClient) settleTargetsBeforeSweepFailure(ctx context.Context, settl
 	}
 	c.logger.Warn("a target ended the sweep with an error after earlier targets took effect on the engine; those targets are recorded first",
 		append(failed.LogAttrs(), "operation", operation, "settled_targets", len(settled), "target_state", newState, "error", sweepErr)...)
-	if _, _, _, err := c.markTasksWithState(ctx, settled, targetApplyID, StatementIndex[engine.TableProgress]{}, newState); err != nil {
+	if _, _, _, err := c.markTasksWithState(ctx, settled, targetApplyID, StatementIndex[engine.TableProgress]{}, nil, newState); err != nil {
 		// The later target's error is carried as text, not wrapped, so its
 		// typed refusal cannot resolve the request over the unrecorded rows.
 		return fmt.Errorf("record the %d targets the %s already reached as %s: %w; the %s then failed on task %s: %s",
@@ -2583,16 +2585,18 @@ func providerSettledChangeAsFailed(eng engine.Engine, progress *engine.ProgressR
 	return failureIsSettled(progress.State, progress.Retryable)
 }
 
-// snapshotEngineProgress captures per-table progress from the engine after stopping.
-func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Engine, creds *engine.Credentials) StatementIndex[engine.TableProgress] {
+// snapshotEngineProgress captures per-table progress from the engine after
+// stopping, and the copies the stopped schema change moved into its target's
+// quarantine.
+func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Engine, creds *engine.Credentials) (StatementIndex[engine.TableProgress], []engine.MovedCopy) {
 	var none StatementIndex[engine.TableProgress]
 	if eng == nil {
 		c.logger.Error("snapshotEngineProgress: engine is nil")
-		return none
+		return none, nil
 	}
 	if creds == nil {
 		c.logger.Debug("skipping apply-wide engine progress snapshot: no live engine work was stopped, or each stopped target recorded its own progress", "database", c.config.Database, "type", c.config.Type)
-		return none
+		return none, nil
 	}
 	progress, err := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
 		Database:    c.config.Database,
@@ -2601,12 +2605,14 @@ func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Eng
 	if err != nil {
 		c.logger.Warn("failed to snapshot engine progress after stop",
 			"database", c.config.Database, "type", c.config.Type, "error", err)
-		return none
+		return none, nil
 	}
 	if progress != nil {
-		return indexEngineTableProgress(progress.Tables)
+		return indexEngineTableProgress(progress.Tables), progress.MovedCopies
 	}
-	return none
+	c.logger.Warn("engine returned no progress after stop; the stopped tasks keep their stored progress",
+		"database", c.config.Database, "type", c.config.Type)
+	return none, nil
 }
 
 // tasksOfApply returns the tasks markTasksWithState moves for targetApplyID:
@@ -2669,7 +2675,7 @@ func (c *LocalClient) controlTableCounts(ctx context.Context, tasks []*storage.T
 // apply settled on top of task rows that never moved detaches the apply from
 // its own tasks. Every task is still attempted, so an operator retrying the
 // command has only the refused ones left to write.
-func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.Task, targetApplyID int64, engineProgress StatementIndex[engine.TableProgress], newState string) (int64, int64, int64, error) {
+func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.Task, targetApplyID int64, engineProgress StatementIndex[engine.TableProgress], movedCopies []engine.MovedCopy, newState string) (int64, int64, int64, error) {
 	var stoppedCount, skippedCount int64
 	var applyID int64
 	var refused []error
@@ -2692,6 +2698,9 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 		if et, ok := engineProgress.ForTask(task); ok {
 			applyTableProgress(task, et)
 		}
+		// A stop can cover several tasks, so each takes the copies of its own
+		// table, as a grouped poll's tasks do.
+		recordTaskMovedCopies(c.logger, task, movedCopies, true)
 
 		if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, newState,
 			fmt.Sprintf("Task %s %s", task.TaskIdentifier, newState)); err != nil {

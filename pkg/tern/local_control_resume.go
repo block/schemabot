@@ -1039,6 +1039,11 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 				activeTasks = append(activeTasks, task)
 				continue
 			}
+			// A DROP that settles here is not replayed, so the copy its earlier
+			// attempt moved is read from the quarantine before the task closes.
+			if err := c.recoverTaskMovedCopies(ctx, apply, task); err != nil {
+				return nil, err
+			}
 			// The re-plan diffs the reviewed target (plan.SchemaFiles) against
 			// this shard's live schema. A table dropping out of that diff means
 			// live already matches the reviewed target, so there is no remaining

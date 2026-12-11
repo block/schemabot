@@ -34,8 +34,10 @@ type PendingDropQuarantine interface {
 
 // PendingDrop is one table held in a target's quarantine.
 type PendingDrop struct {
-	// Table is the table's name in the quarantine.
-	Table string
+	// QuarantineSchema is the schema that holds the table, and Table its
+	// name there.
+	QuarantineSchema string
+	Table            string
 	// DropID is the drop the table belongs to, from NewPendingDropID, or
 	// empty for a table the quarantine has no record of.
 	DropID string
