@@ -553,3 +553,115 @@ func TestE2EApplyAttemptThatLostItsDeliveryLeavesThePlansPostingMark(t *testing.
 	assert.NotNil(t, plan.PostingAt, "the holder's posting mark is left as it is")
 	assert.Zero(t, f.pendingConfirmations(), "the displaced attempt posts nothing")
 }
+
+// GitHub refuses the pending confirmation's comment after another driver
+// claimed the delivery. That driver resumes from the same recorded plan, so
+// the displaced attempt leaves the pin and the record, and the holder posts
+// the pending confirmation once.
+func TestE2EApplyFailedPostAfterLosingTheDeliveryLeavesThePin(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_post_failed_displaced")
+	f.pause(t)
+	footer := pendingConfirmationFooter
+	f.result.FailCommentPostContaining.Store(&footer)
+	first := f.claim(t)
+	var second *storage.WebhookEvent
+	f.events.afterPostingMark = func(context.Context) { second = f.redrive(t, first) }
+
+	retry, err := f.apply(t, first)
+	require.Error(t, err)
+	assert.True(t, retry)
+	require.NotNil(t, second)
+	require.NotNil(t, second.CommandProgress)
+	lock := f.lock(t)
+	require.NotNil(t, lock, "the displaced attempt leaves the recorded pin")
+	assert.Equal(t, second.CommandProgress.PlanID, lock.PendingPlanID)
+
+	f.result.FailCommentPostContaining.Store(nil)
+	retry, err = f.apply(t, second)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	awaitCommentContaining(t, f.result, pendingConfirmationFooter)
+	assert.Equal(t, 1, f.pendingConfirmations())
+}
+
+// Another command on the PR pins a newer plan after this attempt pinned its
+// own and before it posted the pending confirmation. The attempt posts no
+// confirmation for a plan the lock no longer offers: it answers that its plan
+// is out of date and leaves the newer pin.
+func TestE2EApplyWhosePinIsReplacedBeforeThePostAnswersOutOfDate(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_repinned_before_post")
+	f.pause(t)
+	f.events.afterPostingMark = func(ctx context.Context) {
+		require.NoError(t, f.svc.Storage().Locks().Acquire(ctx, &storage.Lock{
+			DatabaseName: f.dbName, DatabaseType: "mysql", Owner: "octocat/hello-world#1",
+			Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: "plan-newer-apply",
+		}))
+	}
+
+	retry, err := f.apply(t, f.claim(t))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	body := awaitCommentContaining(t, f.result, "no longer the pending confirmation")
+	assert.Contains(t, body, f.outOfDateMessage())
+	assert.Zero(t, f.pendingConfirmations(), "no confirmation is posted for a plan the lock no longer offers")
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, "plan-newer-apply", lock.PendingPlanID, "the newer pin is left as it is")
+}
+
+// The pending confirmation's comment may have reached the PR without its post
+// being recorded, and an operator who saw it confirmed: an apply now runs
+// from the recorded plan under the pinned lock. The re-drive does not ask for
+// that confirmation again and keeps the lock the apply runs under.
+func TestE2EApplyRedriveAfterAnApplyStartedFromThePlanCompletesSilently(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_apply_started")
+	f.pause(t)
+	f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
+	first := f.claim(t)
+	_, err := f.apply(t, first)
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	require.Nil(t, progress.CommentPostedAt)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	plan, err := f.svc.Storage().Plans().Get(t.Context(), progress.PlanID)
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	_, err = f.svc.Storage().Applies().Create(t.Context(), &storage.Apply{
+		ApplyIdentifier: "apply_" + f.dbName, LockID: lock.ID, PlanID: plan.ID,
+		Database: f.dbName, DatabaseType: "mysql", Repository: "octocat/hello-world", PullRequest: 1,
+		Environment: "staging", InstallationID: 12345, Engine: "spirit", State: state.Apply.Running,
+	})
+	require.NoError(t, err)
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Zero(t, f.pendingConfirmations(), "the re-drive does not ask to confirm a plan that already runs")
+	kept := f.lock(t)
+	require.NotNil(t, kept, "the lock the apply runs under is kept")
+	assert.Equal(t, progress.PlanID, kept.PendingPlanID)
+}
+
+// The operator unlocked after the pending confirmation posted, and GitHub
+// refuses the re-drive's out-of-date answer. The answer is the command's only
+// outcome, so the delivery stays retryable and the next attempt posts it.
+func TestE2EApplyRedriveWhoseOutOfDateAnswerFailsStaysRetryable(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_answer_fails")
+	first := f.firstAttemptPauses(t)
+	require.NoError(t, f.svc.Storage().Locks().Release(t.Context(), f.dbName, "mysql", "octocat/hello-world#1"))
+	answer := "no longer the pending confirmation"
+	f.result.FailCommentPostContaining.Store(&answer)
+
+	second := f.redrive(t, first)
+	retry, err := f.apply(t, second)
+	require.Error(t, err)
+	assert.True(t, retry, "an answer GitHub may accept later keeps the delivery retryable")
+
+	f.result.FailCommentPostContaining.Store(nil)
+	retry, err = f.apply(t, f.redrive(t, second))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Contains(t, awaitCommentContaining(t, f.result, answer), f.outOfDateMessage())
+}

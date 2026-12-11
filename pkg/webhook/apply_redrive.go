@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/block/schemabot/pkg/api"
@@ -31,10 +32,10 @@ import (
 // again. Without the record a later attempt cannot find this pin, so it is
 // released when the record cannot be written.
 func (h *Handler) postPendingConfirmation(
-	ctx context.Context, repo string, pr int, installationID int64, delivery *storage.WebhookEvent,
+	ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult,
 	database, dbType, environment, planID, body, reason string,
-) error {
-	if delivery != nil {
+) (bool, error) {
+	if delivery := result.Delivery; delivery != nil {
 		if err := h.webhookEventStore().RecordCommandPlan(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandPlan{
 			PlanID:    planID,
 			LockOwner: fmt.Sprintf("%s#%d", repo, pr),
@@ -43,10 +44,10 @@ func (h *Handler) postPendingConfirmation(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planID, "delivery_id", delivery.DeliveryID, "reason", reason, "error", err)
 			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, reason)
-			return fmt.Errorf("record pending confirmation plan %s on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
+			return true, fmt.Errorf("record pending confirmation plan %s on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
 		}
 	}
-	return h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, delivery, database, dbType, environment, planID, body, reason)
+	return h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, planID, body, reason)
 }
 
 // postRecordedPendingConfirmation posts the pending confirmation's comment for
@@ -55,27 +56,39 @@ func (h *Handler) postPendingConfirmation(
 // delivery's lease, so an attempt another driver displaced writes nothing to
 // the plan and posts nothing, and leaves the pin for the attempt that holds
 // the delivery, which resumes from the record. A post that fails for any other
-// reason releases the pin and clears the record, so the retry plans from the
-// top.
+// reason releases the pin, unless an apply already runs under it, and clears
+// the record, so the retry plans from the top.
+//
+// The pin is read again just before the post: an operator who unlocked, or a
+// command that pinned another plan, since this attempt pinned or checked it
+// gets the out-of-date answer instead of a confirmation for a plan the lock no
+// longer offers.
 func (h *Handler) postRecordedPendingConfirmation(
-	ctx context.Context, repo string, pr int, installationID int64, delivery *storage.WebhookEvent,
+	ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult,
 	database, dbType, environment, planID, body, reason string,
-) error {
+) (bool, error) {
+	delivery := result.Delivery
+	lockOwner := fmt.Sprintf("%s#%d", repo, pr)
 	attrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID, "reason", reason}
 	if delivery != nil {
 		attrs = append(attrs, "delivery_id", delivery.DeliveryID)
 	}
-	notPosted := func(err error) error {
-		if isWebhookEventLeaseGone(err) {
+	notPosted := func(err error) (bool, error) {
+		// A displaced attempt shares the recorded plan with the attempt that
+		// now holds the delivery, so a release keyed on the plan alone would
+		// take that attempt's pin. Its own failure proves nothing about the
+		// lease, so the lease is checked before anything is released.
+		if isWebhookEventLeaseGone(err) || (delivery != nil && h.deliveryDisplaced(ctx, delivery)) {
 			h.logger.Warn("pending confirmation comment not posted: another driver owns the delivery and resumes it from the recorded plan, so the pin stays",
 				append(attrs, "error", err)...)
-			return err
+			return true, err
 		}
-		h.logger.Error("failed to post the comment the pending confirmation is confirmed against, so the confirmation was released rather than left recording consent for a disclosure that was never shown",
+		h.logger.Error("failed to post the comment the pending confirmation is confirmed against, so the confirmation is released rather than left recording consent for a disclosure that was never shown",
 			append(attrs, "error", err)...)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, reason)
-		h.clearDeliveryCommandPlan(ctx, delivery, attrs)
-		return err
+		if h.releaseUnusedApplyPin(ctx, database, dbType, lockOwner, planID, attrs) {
+			h.clearDeliveryCommandPlan(ctx, delivery, attrs)
+		}
+		return true, err
 	}
 	if delivery != nil {
 		// Marked before the plan's own posting record: a displaced attempt
@@ -84,6 +97,17 @@ func (h *Handler) postRecordedPendingConfirmation(
 		if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken); err != nil {
 			return notPosted(fmt.Errorf("mark pending confirmation comment posting on delivery %s: %w", delivery.DeliveryID, err))
 		}
+	}
+	lock, err := h.service.Storage().Locks().Get(ctx, database, dbType)
+	if err != nil {
+		h.logger.Error("failed to read the lock again before posting the pending confirmation; the pin stays and the delivery stays retryable",
+			append(attrs, "error", err)...)
+		return true, fmt.Errorf("read lock before posting pending confirmation plan %s %s#%d: %w", planID, repo, pr, err)
+	}
+	if lock == nil || lock.Owner != lockOwner || lock.PendingPlanID != planID {
+		h.logger.Info("the pending confirmation's plan stopped being pinned before its comment was posted; answering that the plan is out of date and leaving the lock as it is",
+			append(attrs, "lock_present", lock != nil)...)
+		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
 	}
 	commentID, err := h.publishPlans(ctx, []string{planID}, func() (int64, error) {
 		return h.postCommentReportingID(repo, pr, installationID, body)
@@ -101,7 +125,7 @@ func (h *Handler) postRecordedPendingConfirmation(
 				append(attrs, "comment_id", commentID, "error", err)...)
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // clearDeliveryCommandPlan clears the plan a durable delivery recorded after
@@ -187,13 +211,25 @@ func (h *Handler) resumeApplyCommand(ctx context.Context, client *ghclient.Insta
 	if !applyPinIntact(lock, progress) {
 		h.logger.Info("apply delivery re-driven after its pinned plan stopped being the pending confirmation; answering that the plan is out of date and leaving the lock as it is",
 			append(attrs, "lock_owner", progress.LockOwner, "lock_present", lock != nil)...)
-		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-			applyCommandOutOfDateMessage(database, environment, templates.ApplyCommand(environment, result.Database, applyCommandOptionsOf(result))))
-		return false, nil
+		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
 	}
 	if progress.CommentPostedAt != nil {
 		h.logger.Info("apply delivery re-driven after its pending confirmation comment was posted; completing without posting again",
 			append(attrs, "comment_id", progress.CommentID)...)
+		return false, nil
+	}
+	// The comment can land without its post being recorded, and an operator
+	// who saw it may already have confirmed. The pin stays on the lock while
+	// that apply runs, so asking again would offer a plan that is already
+	// running.
+	started, err := h.applyStartedFromPlan(ctx, lock.ID, progress.PlanID)
+	if err != nil {
+		h.logger.Error("failed to check whether an apply already started from the recorded plan; the delivery stays retryable", append(attrs, "error", err)...)
+		return true, fmt.Errorf("apply command check applies of recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+	}
+	if started {
+		h.logger.Info("apply delivery re-driven after an apply already started from its recorded plan; completing without posting the confirmation again",
+			attrs...)
 		return false, nil
 	}
 	// A post that was started but never recorded as landed may or may not be
@@ -212,17 +248,83 @@ func (h *Handler) resumeApplyCommand(ctx context.Context, client *ghclient.Insta
 		// from the top.
 		h.logger.Warn("apply delivery re-driven before its pending confirmation comment was recorded as posted, and that comment cannot be rebuilt from storage; releasing the pin so the retry plans again",
 			attrs...)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, progress.PlanID, "pending confirmation comment cannot be rebuilt from storage")
+		if !h.releaseUnusedApplyPin(ctx, database, dbType, progress.LockOwner, progress.PlanID, attrs) {
+			return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, and its pin could not be released", progress.PlanID, repo, pr)
+		}
 		h.clearDeliveryCommandPlan(ctx, result.Delivery, attrs)
 		return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, so the pin was released to plan again", progress.PlanID, repo, pr)
 	}
 	h.logger.Info("apply delivery re-driven before its pending confirmation comment was recorded as posted; posting it again from the stored plan",
 		append(attrs, "comment_posting_started", progress.CommentPostingAt != nil)...)
-	if err := h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, result.Delivery, database, dbType, environment, progress.PlanID, body,
-		"re-driven pending confirmation post failure"); err != nil {
-		return true, fmt.Errorf("apply command post recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+	retry, err := h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, progress.PlanID, body,
+		"re-driven pending confirmation post failure")
+	if err != nil {
+		return retry, fmt.Errorf("apply command post recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+	}
+	return retry, nil
+}
+
+// answerApplyOutOfDate answers an apply whose plan is no longer the pending
+// confirmation on the lock. The answer is the command's only outcome, so a
+// post GitHub may accept on a later attempt keeps the delivery retryable.
+func (h *Handler) answerApplyOutOfDate(repo string, pr int, installationID int64, requestedBy, environment, database string, result CommandResult) (bool, error) {
+	command := templates.ApplyCommand(environment, result.Database, applyCommandOptionsOf(result))
+	return h.postTerminalAnswer(repo, pr, installationID, result,
+		h.commandErrorBody(action.Apply, environment, requestedBy, applyCommandOutOfDateMessage(database, environment, command)))
+}
+
+// applyStartedFromPlan reports whether an apply recorded under the lock row
+// was created from the pinned plan, which means apply-confirm already ran it.
+func (h *Handler) applyStartedFromPlan(ctx context.Context, lockID int64, planID string) (bool, error) {
+	stor := h.service.Storage()
+	plan, err := stor.Plans().Get(ctx, planID)
+	if err != nil {
+		return false, fmt.Errorf("load plan %s: %w", planID, err)
+	}
+	if plan == nil {
+		return false, nil
+	}
+	applies, err := stor.Applies().GetByLock(ctx, lockID)
+	if err != nil {
+		return false, fmt.Errorf("load applies of lock %d: %w", lockID, err)
+	}
+	for _, apply := range applies {
+		if apply.PlanID == plan.ID {
+			return true, nil
+		}
 	}
 	return false, nil
+}
+
+// releaseUnusedApplyPin releases the lock pinning planID for owner, unless an
+// apply already runs under it: the pin stays on the lock while an apply from
+// it runs, and releasing it would let another command take the database out
+// from under that apply. It reports whether the lock was released. A lock
+// that no longer pins this plan, or that an apply uses, is left as it is.
+func (h *Handler) releaseUnusedApplyPin(ctx context.Context, database, dbType, owner, planID string, attrs []any) bool {
+	locks := h.service.Storage().Locks()
+	lock, err := locks.Get(ctx, database, dbType)
+	if err != nil {
+		h.logger.Error("failed to read the lock to release the pending confirmation's pin; the pin stays", append(attrs, "error", err)...)
+		return false
+	}
+	if lock == nil || lock.Owner != owner || lock.PendingPlanID != planID {
+		h.logger.Info("pending confirmation's pin not released: the lock no longer pins this plan", append(attrs, "lock_present", lock != nil)...)
+		return false
+	}
+	err = locks.ReleaseByIDIfUnused(ctx, lock.ID, database, dbType, owner, planID)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, storage.ErrLockInUse):
+		h.logger.Info("pending confirmation's pin not released: an apply already runs under the lock", append(attrs, "error", err)...)
+	case errors.Is(err, storage.ErrLockIntentChanged), errors.Is(err, storage.ErrLockNotFound),
+		errors.Is(err, storage.ErrLockReplaced), errors.Is(err, storage.ErrLockNotOwned):
+		h.logger.Info("pending confirmation's pin not released: the lock changed since it was read", append(attrs, "error", err)...)
+	default:
+		h.logger.Error("failed to release the pending confirmation's pin; the pin stays", append(attrs, "error", err)...)
+	}
+	return false
 }
 
 // storedPendingConfirmationComment renders the pending confirmation comment

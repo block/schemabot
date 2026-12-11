@@ -385,9 +385,10 @@ func (h *Handler) pauseAutomaticApply(
 	if headSHA != "" {
 		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
 	}
-	if postErr := h.postPendingConfirmation(ctx, repo, pr, installationID, result.Delivery, database, dbType, environment, planResp.PlanID,
-		templates.RenderPlanComment(commentData), reason+" disclosure post failure"); postErr != nil {
-		return true, fmt.Errorf("apply command %s disclosure %s#%d: %w", reason, repo, pr, postErr)
+	retry, postErr := h.postPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, planResp.PlanID,
+		templates.RenderPlanComment(commentData), reason+" disclosure post failure")
+	if postErr != nil {
+		return retry, fmt.Errorf("apply command %s disclosure %s#%d: %w", reason, repo, pr, postErr)
 	}
-	return false, nil
+	return retry, nil
 }
