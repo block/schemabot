@@ -101,7 +101,9 @@ func lastPostedPlanOfChange(plans []*storage.Plan, current *storage.Plan) *stora
 // the sorted comma-joined environments it covers, includes environment. Plans
 // and applies store their environment folded to lower case while the comment
 // keeps the configured casing, so both sides are folded before they are
-// compared.
+// compared. Comparisons of one comment's scope with another's, such as
+// whether a newer comment supersedes an older one, stay exact on purpose:
+// both sides come from config, so they agree while its casing does.
 func planCommentScopeCovers(scope, environment string) bool {
 	return slices.Contains(strings.Split(storage.CanonicalKey(scope), ","), storage.CanonicalKey(environment))
 }

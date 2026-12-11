@@ -226,6 +226,46 @@ func TestPlanThisPRShowedBeforeFindsCommentWhateverItsCasing(t *testing.T) {
 	}
 }
 
+// Several unretired plan comments can cover the apply's environment, such as
+// one posted before a config re-cased the environment and one after. The
+// apply compares with the newest of them, and never with a comment whose
+// environment only starts with the apply's.
+func TestVisiblePlanCommentCoveringPicksTheNewestCoveringComment(t *testing.T) {
+	current := &storage.Plan{
+		Repository: "octocat/hello-world", PullRequest: 1, Database: "orders",
+		DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+	}
+	for _, tt := range []struct {
+		name     string
+		comments []*storage.PlanComment
+		wantID   int64
+	}{
+		{"the newest of two covering comments", []*storage.PlanComment{
+			{ID: 1, HeadSHA: "aaa", EnvironmentScope: "staging"},
+			{ID: 2, HeadSHA: "bbb", EnvironmentScope: "Production,Staging"},
+		}, 2},
+		{"a newer comment for a longer-named environment is skipped", []*storage.PlanComment{
+			{ID: 1, HeadSHA: "aaa", EnvironmentScope: "Staging"},
+			{ID: 2, HeadSHA: "bbb", EnvironmentScope: "Staging-EU"},
+		}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &Handler{
+				service: api.New(&planCommentStorage{
+					planComments: &slotPlanCommentStore{comments: tt.comments},
+				}, &api.ServerConfig{}, nil, testLogger()),
+				logger: testLogger(),
+			}
+
+			got, err := h.visiblePlanCommentCovering(t.Context(), current)
+
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tt.wantID, got.ID)
+		})
+	}
+}
+
 // A plan whose tables read the same still differs from the PR's when a shard
 // runs other statements of its own, or when a statement now acts on an object
 // the PR's plan did not record, such as a column dropped and added again
