@@ -88,6 +88,9 @@ type restoreTarget struct {
 	stopsAnswering bool
 	// outdated answers the search as a data plane that predates listing.
 	outdated bool
+	// noQuarantine answers the search as a target whose engine has no
+	// quarantine.
+	noQuarantine bool
 	// expires drops the target's copies between the check and the rename.
 	expires bool
 	// incomplete fails the rename of the last table.
@@ -118,6 +121,9 @@ func (c *restoreTernClient) ListPendingDrops(_ context.Context, req *ternv1.List
 	}
 	if target.outdated {
 		return nil, fmt.Errorf("list pending drops on %s: %w", req.GetTarget(), tern.ErrPendingDropsUnimplemented)
+	}
+	if target.noQuarantine {
+		return nil, fmt.Errorf("list pending drops on %s: %w", req.GetTarget(), tern.ErrPendingDropsUnsupported)
 	}
 	return &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: target.copies}, nil
 }
@@ -267,6 +273,112 @@ func TestRestorePendingDropRenamesTheDropOnEveryTarget(t *testing.T) {
 	}
 	assert.Equal(t, []string{"shop-001:20261208143022123_refunds", "shop-002:20261208143022456_refunds"}, client.renames())
 	assert.Equal(t, []string{"shop/mysql/staging"}, applies.held)
+}
+
+// The environment also runs ledger, whose engine has no quarantine. Its
+// server cannot hold the drop, so the search leaves it out instead of failing,
+// and shop's drop is restored.
+func TestRestorePendingDropLeavesOutServersWithoutAQuarantine(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"shop-001":   {server: "uuid-1", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-drop")}},
+		"shop-002":   {server: "uuid-2", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022456_refunds", "shop", "apply-drop")}},
+		"ledger-001": {noQuarantine: true},
+	}}
+	svc := newRestoreService(t, applies, nil, client)
+	svc.config.Databases["ledger"] = DatabaseConfig{
+		Type: storage.DatabaseTypePostgres,
+		Environments: map[string]EnvironmentConfig{
+			"staging": {Deployment: "dataplane", Targets: []TargetEntry{{Target: "ledger-001"}}},
+		},
+	}
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.Equal(t, "shop", resp.Database)
+	assert.True(t, resp.Complete)
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds", "shop-002:20261208143022456_refunds"}, client.renames())
+}
+
+// shop's drop sits on shop-001 and shop-002, and ledger's server cannot be
+// read: its data plane does not answer, or predates listing the quarantine.
+// The drop's apply names shop, which does not execute against ledger's
+// server, so that server cannot hold a copy and the restore goes on without
+// it. When no copy is found, the unread server may hold the drop, so the
+// search fails instead of answering that the drop does not exist.
+func TestRestorePendingDropGoesOnWithoutAnotherDatabasesUnreadServer(t *testing.T) {
+	ledgerServers := map[string]*restoreTarget{
+		"the data plane does not answer":  {unreachable: true},
+		"the data plane predates listing": {outdated: true},
+	}
+	for name, ledger := range ledgerServers {
+		t.Run(name, func(t *testing.T) {
+			applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+			client := &restoreTernClient{targets: map[string]*restoreTarget{
+				"shop-001":   {server: "uuid-1", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-drop")}},
+				"shop-002":   {server: "uuid-2", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022456_refunds", "shop", "apply-drop")}},
+				"ledger-001": ledger,
+			}}
+			svc := newRestoreService(t, applies, nil, client)
+			addLedgerDatabase(svc)
+
+			resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+			assert.Equal(t, "shop", resp.Database)
+			assert.True(t, resp.Complete)
+			assert.Equal(t, []string{"shop-001:20261208143022123_refunds", "shop-002:20261208143022456_refunds"}, client.renames())
+		})
+	}
+
+	t.Run("no copy is found", func(t *testing.T) {
+		applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+		client := &restoreTernClient{targets: map[string]*restoreTarget{"ledger-001": {unreachable: true}}}
+		svc := newRestoreService(t, applies, nil, client)
+		addLedgerDatabase(svc)
+
+		rec := postRestore(t, svc, restoreBody(restoreDropID))
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		assert.Contains(t, errorMessage(t, rec), "SchemaBot could not read the quarantine of ledger-001, so it cannot tell where drop-3e9b0c7d21a4f586 is. Nothing was restored.")
+		assert.Empty(t, client.renames())
+	})
+}
+
+// addLedgerDatabase adds ledger, a MySQL database on its own server,
+// ledger-001, behind the same data plane as shop.
+func addLedgerDatabase(svc *Service) {
+	svc.config.Databases["ledger"] = DatabaseConfig{
+		Type: storage.DatabaseTypeMySQL,
+		Environments: map[string]EnvironmentConfig{
+			"staging": {Deployment: "dataplane", Targets: []TargetEntry{{Target: "ledger-001"}}},
+		},
+	}
+}
+
+// Whether a server can hold the drop is its engine's to say, not the
+// database's type: ledger runs on an engine of another type that implements
+// the quarantine, so the search reads its server and restores its drop.
+func TestRestorePendingDropFindsADropOnAnyEngineWithAQuarantine(t *testing.T) {
+	ledgerApply := &storage.Apply{ApplyIdentifier: "apply-ledger", Database: "ledger", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", State: state.Apply.Completed}
+	applies := &restoreApplyStore{applies: []*storage.Apply{ledgerApply}}
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"ledger-001": {server: "uuid-9", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "ledger", "apply-ledger")}},
+	}}
+	svc := newRestoreService(t, applies, nil, client)
+	svc.config.Databases["ledger"] = DatabaseConfig{
+		Type: storage.DatabaseTypePostgres,
+		Environments: map[string]EnvironmentConfig{
+			"staging": {Deployment: "dataplane", Targets: []TargetEntry{{Target: "ledger-001"}}},
+		},
+	}
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.Equal(t, "ledger", resp.Database)
+	assert.Equal(t, "apply-ledger", resp.ApplyID)
+	assert.True(t, resp.Complete)
+	assert.Equal(t, []string{"ledger-001:20261208143022123_refunds"}, client.renames())
+	assert.Equal(t, []string{"ledger/postgres/staging"}, applies.held)
 }
 
 // A data plane records the apply it executed, not the control plane's. The

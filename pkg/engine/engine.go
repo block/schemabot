@@ -946,6 +946,12 @@ func (sc SchemaChange) Sharded() bool {
 // namespace.
 type Shard struct {
 	Name string // Shard name (e.g., "-80", "80-")
+	// Placement names where this shard's copy runs, in the engine's own terms,
+	// such as the host that serves it. An apply copies at most one shard per
+	// placement at a time, so shards that share a host take turns instead of
+	// contending for its resources. Empty places no limit. It is read at plan
+	// time and only schedules work; it never changes what the plan applies.
+	Placement string
 }
 
 // LintViolation represents a lint finding from schema analysis.

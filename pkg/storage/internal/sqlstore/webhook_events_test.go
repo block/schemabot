@@ -205,7 +205,7 @@ func assertCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T, store stor
 		"the earlier plan does not let the reopened delivery mark a comment")
 	require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, reopened.ID, reopened.LeaseToken, 5151), storage.ErrWebhookCommandPlanNotRecorded)
 
-	freshPlan := storage.WebhookCommandPlan{PlanID: "plan-p2", PriorPendingPlanID: "plan-p1", LockOwner: "block/example#123"}
+	freshPlan := storage.WebhookCommandPlan{PlanID: "plan-p2", LockOwner: "block/example#123"}
 	require.NoError(t, events.RecordCommandPlan(ctx, reopened.ID, reopened.LeaseToken, freshPlan))
 	loaded, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
 	require.NoError(t, err)

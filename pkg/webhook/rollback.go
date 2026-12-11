@@ -411,9 +411,8 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	// withdrawn when the record cannot be written.
 	if result.Delivery != nil {
 		if err := h.webhookEventStore().RecordCommandPlan(ctx, result.Delivery.ID, result.Delivery.LeaseToken, storage.WebhookCommandPlan{
-			PlanID:             planResp.PlanID,
-			PriorPendingPlanID: observedPin,
-			LockOwner:          lockOwner,
+			PlanID:    planResp.PlanID,
+			LockOwner: lockOwner,
 		}); err != nil {
 			h.logger.Error("failed to record the pinned rollback plan on the delivery; withdrawing the pin, which no later attempt could find",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID, "error", err)...)

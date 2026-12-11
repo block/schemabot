@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/block/schemabot/pkg/pendingdrops"
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -114,16 +114,16 @@ func TestGRPCClientRestorePendingDrop(t *testing.T) {
 // about, so the operator is told what to fix instead of reading an internal
 // error.
 func TestRestoreRefusalOfCoversEveryRefusal(t *testing.T) {
-	about := pendingdrops.Copy{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
+	about := engine.PendingDrop{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
 	for _, mapped := range restoreRefusals {
-		refusal, copied, ok := restoreRefusalOf(fmt.Errorf("restore: %w", &pendingdrops.RefusedError{Copy: about, Reason: mapped.err}))
+		refusal, copied, ok := restoreRefusalOf(fmt.Errorf("restore: %w", &engine.PendingDropRefusedError{Copy: about, Reason: mapped.err}))
 		assert.True(t, ok, "%v", mapped.err)
 		assert.Equal(t, mapped.refusal, refusal)
 		assert.Equal(t, "shop_eu", copied.GetSourceSchema(), "%v", mapped.err)
 	}
 	assert.Len(t, restoreRefusals, len(ternv1.RestorePendingDropRefusal_name)-1, "every refusal value but UNSPECIFIED has an error")
 
-	_, copied, ok := restoreRefusalOf(&pendingdrops.RefusedError{Reason: pendingdrops.ErrCopyNotFound})
+	_, copied, ok := restoreRefusalOf(&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropNotFound})
 	assert.True(t, ok)
 	assert.Nil(t, copied, "a refusal about the whole drop names no copy")
 	_, _, ok = restoreRefusalOf(errors.New("connection reset"))
@@ -132,9 +132,9 @@ func TestRestoreRefusalOfCoversEveryRefusal(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// The quarantine is built for MySQL, so a local client of any other type
-// refuses to restore rather than open its target.
-func TestLocalClientRestorePendingDropRefusesOtherTypes(t *testing.T) {
+// A local client whose engine has no quarantine refuses to restore rather
+// than open its target.
+func TestLocalClientRestorePendingDropRefusesEnginesWithoutAQuarantine(t *testing.T) {
 	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
@@ -146,16 +146,18 @@ func TestLocalClientRestorePendingDropRefusesOtherTypes(t *testing.T) {
 
 // A restore covers only the schemas the target serves, since the quarantine
 // log proves where a copy came from, not that this target may write there.
-// With schema overrides those are the physical schemas the overrides map to,
-// and a target whose DSN names its database serves that database alone.
+// With schema overrides those are the physical schemas the overrides map to.
+// Without them the client names none, and the engine works them out from the
+// target, so a client never reads its target the way one engine would.
 func TestLocalClientRestoreSchemas(t *testing.T) {
 	client := newResolveTestClient(storage.DatabaseTypeMySQL, "unused", map[string]string{"shop_archive": "shop_eu_archive", "shop": "shop_eu"})
-	schemas, err := client.restoreSchemas(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, schemas)
+	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, client.overriddenSchemas())
 
-	bound := newResolveTestClient(storage.DatabaseTypeMySQL, "tern:secret@tcp(127.0.0.1:3306)/shop_eu", nil)
-	schemas, err = bound.restoreSchemas(t.Context())
+	eng := &quarantineEngine{}
+	unmapped := newResolveTestClient("examplesql", "examplesql://shop", nil)
+	unmapped.customEngine = eng
+	_, err := unmapped.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586", CheckOnly: true})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"shop_eu"}, schemas)
+	require.NotNil(t, eng.restored)
+	assert.Empty(t, eng.restored.Schemas)
 }
