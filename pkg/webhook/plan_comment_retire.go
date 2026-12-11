@@ -788,29 +788,87 @@ func (h *Handler) minimizeSupersededPlanComment(ctx context.Context, client *ghc
 	h.logger.Info("minimized superseded plan comment", priorAttrs...)
 }
 
-// deleteUnactionedPlanComment removes a superseded plan comment no apply ever
+// planCommentRestoreTimeout bounds the storage write that clears a deleted
+// mark. It runs even after the sweep's own context has ended, so a run that
+// was cut short does not leave a comment marked deleted that is still on the
+// timeline.
+const planCommentRestoreTimeout = 10 * time.Second
+
+// deleteUnactionedPlanComment removes a superseded plan comment no apply
 // acted on. The storage row survives with deleted_at stamped, so the
 // comment's identifiers stay available for triage even though the timeline
 // entry is gone.
+//
+// A GitHub delete cannot be undone and cannot join a storage transaction, so
+// the row is marked deleted first. Every reader that lists unretired comments,
+// including the apply path's lookup of the plan the PR showed, then stops
+// seeing the comment. The applies are read again after the mark, because the
+// sweep read them once for the whole batch and an apply can have been stored
+// since. An apply stored before the mark is found by the second read, and an
+// apply stored after it was made when the comment was no longer shown, so it
+// does not act on the comment (planCommentIsActioned). A comment the second
+// read cannot settle stays on the timeline: it is minimized, which keeps it
+// recoverable, or its mark is cleared so the next sweep retries it.
 func (h *Handler) deleteUnactionedPlanComment(ctx context.Context, client *ghclient.InstallationClient, prior *storage.PlanComment) {
 	priorAttrs := planCommentAttrs(prior)
-	if err := client.DeleteIssueComment(ctx, prior.Repository, prior.GitHubCommentID); err != nil {
-		h.logger.Error("failed to delete unactioned superseded plan comment; it stays visible and is retried on the next supersede sweep",
-			append(priorAttrs, "error", err)...)
-		metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "delete_error")
-		return
-	}
 	if err := h.service.Storage().PlanComments().MarkDeleted(ctx, prior.ID); err != nil {
-		// GitHub already deleted the comment; leaving the row unretired only
-		// means the next supersede re-deletes it, and the delete treats an
-		// already-gone comment as deleted, so the retry converges.
-		h.logger.Error("deleted plan comment on GitHub but failed to record it; the next supersede retries the mark",
+		h.logger.Error("failed to record the deletion of unactioned superseded plan comment before deleting it; it stays visible and is retried on the next supersede sweep",
 			append(priorAttrs, "error", err)...)
 		metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "delete_mark_error")
 		return
 	}
+
+	actioned, reliedOn, err := h.planCommentIsActioned(ctx, newPlanCommentApplyEvidence(), prior)
+	if err != nil {
+		h.logger.Error("failed to re-check whether an apply acted on superseded plan comment after marking it deleted; not deleting it",
+			append(priorAttrs, "error", err)...)
+		metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "guard_error")
+		h.restoreUndeletedPlanComment(ctx, client, prior, true)
+		return
+	}
+	if actioned {
+		var actionAttrs []any
+		if reliedOn != nil {
+			actionAttrs = []any{"relied_on_by_apply_id", reliedOn.ApplyIdentifier, "relied_on_by_apply_environment", reliedOn.Environment}
+		}
+		h.logger.Info("an apply acted on superseded plan comment after the sweep first read the PR's applies; minimizing it instead of deleting it",
+			append(priorAttrs, actionAttrs...)...)
+		h.restoreUndeletedPlanComment(ctx, client, prior, false)
+		h.minimizeSupersededPlanComment(ctx, client, prior, actionAttrs...)
+		return
+	}
+
+	if err := client.DeleteIssueComment(ctx, prior.Repository, prior.GitHubCommentID); err != nil {
+		h.logger.Error("failed to delete unactioned superseded plan comment; it stays visible and is retried on the next supersede sweep",
+			append(priorAttrs, "error", err)...)
+		metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "delete_error")
+		h.restoreUndeletedPlanComment(ctx, client, prior, true)
+		return
+	}
 	metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "deleted")
 	h.logger.Info("deleted unactioned superseded plan comment", priorAttrs...)
+}
+
+// restoreUndeletedPlanComment clears the deleted mark of a comment that is
+// still on the timeline, so the next sweep lists it again. When the mark
+// cannot be cleared and minimizeOnFailure is set, nothing would ever list the
+// comment again, so it is minimized to keep the timeline collapsed.
+func (h *Handler) restoreUndeletedPlanComment(ctx context.Context, client *ghclient.InstallationClient, prior *storage.PlanComment, minimizeOnFailure bool) {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planCommentRestoreTimeout)
+	defer cancel()
+	err := h.service.Storage().PlanComments().UnmarkDeleted(restoreCtx, prior.ID)
+	if err == nil {
+		return
+	}
+	metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "delete_unmark_error")
+	if !minimizeOnFailure {
+		h.logger.Error("failed to clear the deleted mark of a plan comment that stays on the timeline as a minimized comment; its row keeps both marks",
+			append(planCommentAttrs(prior), "error", err)...)
+		return
+	}
+	h.logger.Error("failed to clear the deleted mark of a plan comment that stays on the timeline; no later sweep lists it, so it is minimized instead",
+		append(planCommentAttrs(prior), "error", err)...)
+	h.minimizeSupersededPlanComment(restoreCtx, client, prior)
 }
 
 // planCommentAttrs builds the triage log attributes identifying one tracked

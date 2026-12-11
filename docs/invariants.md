@@ -2074,7 +2074,9 @@ on is collapsed at most, so the PR keeps the plan its author saw before the appl
 resolves toward keeping the comment: when a record SchemaBot needs cannot be read, it leaves the
 comment as it is, and when recorded times cannot order the comment, the apply and a newer comment,
 it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned`, called
-from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through
+from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through, and called
+again by `deleteUnactionedPlanComment` after it marks the comment deleted and before it deletes
+it, so an apply stored since the sweep first read the PR's applies is found
 (`pkg/webhook/plan_comment_retire.go`), and the scenarios in
 `pkg/webhook/plan_comment_retire_integration_test.go`.
 
