@@ -187,6 +187,7 @@ func TestMySQLDialectCurrentTimestamp(t *testing.T) {
 	d := MySQLDialect{}
 	assert.Equal(t, "NOW()", d.CurrentTimestamp(TimestampPrecisionDefault))
 	assert.Equal(t, "NOW(6)", d.CurrentTimestamp(TimestampPrecisionMicrosecond))
+	assert.Equal(t, "NOW(6)", d.StatementTimestamp(TimestampPrecisionMicrosecond), "NOW is already the statement's time")
 }
 
 // RelativeTime must render the exact MySQL expressions the store used before the
@@ -300,6 +301,7 @@ func TestPostgresDialect(t *testing.T) {
 		d.UpsertClause([]string{"setting_key"}, []UpsertAssignment{{Column: "setting_value"}}))
 	assert.Equal(t, "now()", d.CurrentTimestamp(TimestampPrecisionDefault))
 	assert.Equal(t, "now()", d.CurrentTimestamp(TimestampPrecisionMicrosecond))
+	assert.Equal(t, "clock_timestamp()", d.StatementTimestamp(TimestampPrecisionMicrosecond), "now() is the transaction's start")
 	assert.Equal(t, "now() - ? * interval '1 second'",
 		d.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, ParameterIntervalAmount(), IntervalSecond))
 	assert.Equal(t, "now() + 2 * interval '1 day'",
