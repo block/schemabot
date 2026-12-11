@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/auth"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -119,24 +120,25 @@ func runMutatingRouteSweep(t *testing.T, cfg *ServerConfig, caller *auth.User, a
 	controlBody := `{"apply_id":"apply-1","environment":"staging"}`
 	lockBody := `{"database":"orders","database_type":"mysql","owner":"sweep"}`
 	fixtures := map[string]string{
-		"POST /api/plan":              `{"database":"orders","environment":"staging","type":"mysql","schema_files":{"default":{"files":{"t.sql":"CREATE TABLE t (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)"}}}}`,
-		"POST /api/apply":             `{"plan_id":"plan-1","environment":"staging"}`,
-		"POST /api/cutover":           controlBody,
-		"POST /api/stop":              controlBody,
-		"POST /api/cancel":            controlBody,
-		"POST /api/start":             controlBody,
-		"POST /api/release":           controlBody,
-		"POST /api/revert":            controlBody,
-		"POST /api/skip-revert":       controlBody,
-		"POST /api/rollback/plan":     controlBody,
-		"POST /api/locks/acquire":     lockBody,
-		"DELETE /api/locks":           lockBody,
-		"POST /api/settings":          `{"key":"pause_applies","value":"true"}`,
-		"POST /api/freezes":           `{"environment":"staging","reason":"incident"}`,
-		"POST /api/freezes/{id}/lift": `{}`,
-		"POST /api/checks/scan":       `{}`,
-		"POST /api/checks/synthesize": `{}`,
-		"POST /api/checks/repos":      `{}`,
+		"POST /api/plan":                  `{"database":"orders","environment":"staging","type":"mysql","schema_files":{"default":{"files":{"t.sql":"CREATE TABLE t (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)"}}}}`,
+		"POST /api/apply":                 `{"plan_id":"plan-1","environment":"staging"}`,
+		"POST /api/cutover":               controlBody,
+		"POST /api/stop":                  controlBody,
+		"POST /api/cancel":                controlBody,
+		"POST /api/start":                 controlBody,
+		"POST /api/release":               controlBody,
+		"POST /api/revert":                controlBody,
+		"POST /api/skip-revert":           controlBody,
+		"POST /api/rollback/plan":         controlBody,
+		"POST /api/locks/acquire":         lockBody,
+		"DELETE /api/locks":               lockBody,
+		"POST /api/settings":              `{"key":"pause_applies","value":"true"}`,
+		"POST /api/freezes":               `{"environment":"staging","reason":"incident"}`,
+		"POST /api/freezes/{id}/lift":     `{}`,
+		"POST /api/pending-drops/restore": `{"environment":"staging","drop_id":"drop-3e9b0c7d21a4f586"}`,
+		"POST /api/checks/scan":           `{}`,
+		"POST /api/checks/synthesize":     `{}`,
+		"POST /api/checks/repos":          `{}`,
 		// The storage schema routes take no database — they are about
 		// SchemaBot's own bookkeeping database — so a scoped operator is denied
 		// on the admin requirement itself rather than on a target outside their
@@ -148,6 +150,12 @@ func runMutatingRouteSweep(t *testing.T, cfg *ServerConfig, caller *auth.User, a
 	}
 
 	svc := New(st, cfg, nil, slog.New(slog.DiscardHandler))
+	// A restore finds its database from the apply that quarantined the copy,
+	// so each staging database's quarantine answers with a copy apply-1 made.
+	// A database configured by DSN executes through a deployment of its own
+	// name.
+	svc.RegisterTernClient("orders", "staging", sweepQuarantine())
+	svc.RegisterTernClient("payments", "staging", sweepQuarantine())
 	mux := http.NewServeMux()
 	svc.ConfigureRoutes(mux)
 
@@ -187,4 +195,16 @@ func runMutatingRouteSweep(t *testing.T, cfg *ServerConfig, caller *auth.User, a
 	for pattern := range allowed {
 		assert.Truef(t, used[pattern], "allowed route %q matches no registered mutating route", pattern)
 	}
+}
+
+// sweepQuarantine is a quarantine holding one copy of drop-3e9b0c7d21a4f586,
+// quarantined by apply-1, so a restore of that drop reaches its authorization
+// check against the database apply-1 belongs to.
+func sweepQuarantine() *pendingDropsTernClient {
+	return &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{
+		QuarantineEnabled: true,
+		Copies: []*ternv1.PendingDropCopy{{
+			Table: "20261208143022123_refunds", DropId: "drop-3e9b0c7d21a4f586", SourceTable: "refunds", ApplyIdentifier: "apply-1",
+		}},
+	}}
 }

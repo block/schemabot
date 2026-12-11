@@ -191,8 +191,8 @@ func TestWatchAfterCutover_ExitsOnEveryTerminalState(t *testing.T) {
 		{state: state.Apply.Completed},
 		{state: state.Apply.Failed, wantErr: "cutover failed"},
 		{state: state.Apply.Stopped, wantErr: "schema change was stopped during cutover"},
-		{state: state.Apply.Cancelled, wantErr: "schema change was cancelled during cutover; start a new apply to retry"},
-		{state: state.Apply.Reverted, wantErr: "schema change was reverted after cutover; start a new apply to make it again"},
+		{state: state.Apply.Cancelled, wantErr: "schema change was cancelled during cutover. Start a new apply to retry"},
+		{state: state.Apply.Reverted, wantErr: "schema change was reverted after cutover. Start a new apply to make it again"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.state, func(t *testing.T) {

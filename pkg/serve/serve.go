@@ -1528,7 +1528,8 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	if err != nil {
 		return nil, fmt.Errorf("resolve direct_execution metadata for %s/%s: %w", dbName, env, err)
 	}
-	client, err := grpcLocalClientFactory(config, wake, engineFactories)(tern.LocalConfig{
+	cleanup := config.PendingDropsCleanupFor(&envConfig)
+	client, err := localClientFactory(config, wake, engineFactories, cleanup)(tern.LocalConfig{
 		Database:   dbName,
 		Type:       dbConfig.Type,
 		TargetDSN:  targetDSN,
@@ -1547,9 +1548,19 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 // factories to every LocalClient the data plane builds, so the router and
 // single-database paths share identical execution semantics and can resolve
 // custom database types.
+//
+// The targets a router builds clients for come from the target resolver, and
+// this process's cleaner reaps none of them.
 func grpcLocalClientFactory(config *api.ServerConfig, wakeOperator func(applyIdentifier, database, environment string), engineFactories map[string]tern.EngineFactory) tern.LocalClientFactory {
+	return localClientFactory(config, wakeOperator, engineFactories, config.PendingDropsCleanupFor(nil))
+}
+
+// localClientFactory is grpcLocalClientFactory for targets whose cleanup, as
+// one of the tern.PendingDropsCleanup values, the caller has decided: a
+// single-database data plane serves the target its own cleaner reaps.
+func localClientFactory(config *api.ServerConfig, wakeOperator func(applyIdentifier, database, environment string), engineFactories map[string]tern.EngineFactory, cleanup string) tern.LocalClientFactory {
 	return func(cfg tern.LocalConfig, st storage.Storage, logger *slog.Logger) (tern.Client, error) {
-		metadata, err := serverEngineMetadata(config, cfg.Metadata, cfg.Type)
+		metadata, err := serverEngineMetadata(config, cfg.Metadata, cfg.Type, cleanup)
 		if err != nil {
 			return nil, fmt.Errorf("resolve server policy for database %q: %w", cfg.Database, err)
 		}
@@ -1578,7 +1589,7 @@ func grpcLocalClientFactory(config *api.ServerConfig, wakeOperator func(applyIde
 // runs under: the resolved target's own metadata, overlaid with this server's
 // pending drops, Spirit, and direct execution policy. It returns a new map so
 // the caller's is never mutated.
-func serverEngineMetadata(config *api.ServerConfig, resolved map[string]string, databaseType string) (map[string]string, error) {
+func serverEngineMetadata(config *api.ServerConfig, resolved map[string]string, databaseType, cleanup string) (map[string]string, error) {
 	spiritMetadata, err := config.SpiritMetadata()
 	if err != nil {
 		return nil, fmt.Errorf("resolve spirit config: %w", err)
@@ -1596,6 +1607,18 @@ func serverEngineMetadata(config *api.ServerConfig, resolved map[string]string, 
 	// leaving it out during a rolling deploy would quarantine on a deployment
 	// that has turned the quarantine off.
 	metadata["pending_drops"] = strconv.FormatBool(config.PendingDropsEnabled())
+	// The retention lets the data plane report when each copy it lists
+	// expires. An invalid retention is left out, and Validate() rejects it
+	// before startup.
+	if retention, err := config.PendingDropsRetention(); err != nil {
+		slog.Warn("pending drops retention is invalid; quarantined tables are listed without an expiry", "error", err)
+	} else {
+		metadata[tern.PendingDropsRetentionMetadataKey] = retention.String()
+	}
+	// Whether this deployment's cleaner reaps the target, as the caller
+	// decided from where the target came from. A resolved target's own
+	// metadata never states it.
+	metadata[tern.PendingDropsCleanupMetadataKey] = cleanup
 	// Server-level spirit overrides are defaults; a database's own metadata
 	// entry for the same key wins.
 	for key, value := range spiritMetadata {

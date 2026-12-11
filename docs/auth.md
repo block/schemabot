@@ -244,7 +244,7 @@ You can configure two separate checks:
 
 An approval does not let anyone run a command they are not authorized for.
 So when a plan comment offers an apply its reader cannot run, the comment
-says so under its heading, before the DDL, and lists who can. If GitHub cannot
+says so directly under the apply command and lists who can. If GitHub cannot
 answer whether the reader is authorized, the comment lists who can without
 saying the reader cannot. The reader is whoever commented
 the plan command, or the PR author on an automatic plan. Anyone listed can run

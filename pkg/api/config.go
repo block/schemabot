@@ -291,16 +291,18 @@ type ServerConfig struct {
 	// for every repository this server manages. Unset or true uses the
 	// delete-based policy: a superseded plan comment no apply ever acted on is
 	// deleted from the PR timeline (its storage row survives for triage), and
-	// a superseded comment whose head an apply owns is minimized so the record
-	// stays expandable. False keeps the minimize-based policy: superseded
-	// unactioned comments are minimized and apply-owned comments stay fully
+	// a superseded comment an apply acted on is minimized so the record stays
+	// expandable. False keeps the minimize-based policy: superseded unactioned
+	// comments are minimized and comments an apply acted on stay fully
 	// expanded.
 	//
-	// "Unactioned" means no apply ran from the comment's head — it says
-	// nothing about human engagement. Deletion is irreversible where
-	// minimizing is not: the comment's reactions are lost and any permalink
-	// to it (in chat, tickets, or other PRs) breaks, and the surviving
-	// storage row keeps the comment's identifiers, not its rendered body.
+	// "Unactioned" means no apply ran from the comment's head, and none ran
+	// at a later head while the comment was still the plan the PR showed for
+	// the apply's environment — it says nothing about human engagement.
+	// Deletion is irreversible where minimizing is not: the comment's
+	// reactions are lost and any permalink to it (in chat, tickets, or other
+	// PRs) breaks, and the surviving storage row keeps the comment's
+	// identifiers, not its rendered body.
 	DeleteUnactionedPlanComments *bool `yaml:"delete_unactioned_plan_comments,omitempty"`
 }
 

@@ -650,7 +650,7 @@ func TestApplyStorageSchemaPostgres_ConvergesASuppliedSchema(t *testing.T) {
 	postgres := WithDialect(schema.DialectPostgres)
 
 	desired, err := StorageSchemaFromFiles("the schema files of release v1.4.0", map[string]string{
-		"locks.sql": `CREATE TABLE IF NOT EXISTS "locks" (
+		"locks.sql": `CREATE TABLE "locks" (
 	"name" TEXT PRIMARY KEY,
 	"owner" TEXT NOT NULL
 )`,
@@ -863,6 +863,66 @@ func TestApplyStorageSchemaPostgres_StopsWhenItsCallerStops(t *testing.T) {
 	assert.False(t, columns["caller"])
 }
 
+// A stop that arrives while the PostgreSQL engine is building an index stops
+// the build, not only the operator's wait for it, as on MySQL (AV-13). An open
+// write transaction parks the concurrent build in its wait for writers, so the
+// stop lands inside the DDL rather than racing it. Once the convergence
+// returns, no build is left running against the storage database, and the
+// next convergence builds the index the stopped one did not finish.
+func TestApplyStorageSchemaPostgres_StopsTheSchemaChangeItStarted(t *testing.T) {
+	dsn, db := startPostgresStorage(t)
+	logger := storageSchemaTestLogger()
+	postgres := WithDialect(schema.DialectPostgres)
+	require.NoError(t, EnsureSchema(dsn, logger, postgres))
+
+	_, err := db.ExecContext(t.Context(), "DROP INDEX idx_settings_setting_key")
+	require.NoError(t, err)
+	writer, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Rollback() })
+	_, err = writer.ExecContext(t.Context(), "INSERT INTO settings (setting_key, setting_value) VALUES ('held', 'open')")
+	require.NoError(t, err)
+
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := ApplyStorageSchema(ctx, dsn, nil, logger, postgres)
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		indexes, err := postgresTableIndexes(t.Context(), db, "settings")
+		if err != nil {
+			t.Logf("poll live indexes: %v", err)
+			return false
+		}
+		return indexes["idx_settings_setting_key"].building
+	}, storageConvergenceStopDeadline, 50*time.Millisecond, "expected the convergence to start building the index")
+	stop()
+
+	select {
+	case err := <-done:
+		require.Error(t, err, "a stopped convergence is not a successful one")
+		assert.Contains(t, err.Error(), "storage schema convergence stopped")
+		assert.NotContains(t, err.Error(), "did not complete within",
+			"an operator stopping a run must not be told a budget expired")
+	case <-time.After(storageConvergenceStopDeadline):
+		t.Fatal("a stopped convergence must return rather than wait for its build")
+	}
+
+	var builds int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT count(*) FROM pg_stat_progress_create_index WHERE relid = 'settings'::regclass").Scan(&builds))
+	assert.Zero(t, builds, "stopping the convergence must cancel the index build, not just stop waiting for it")
+
+	require.NoError(t, writer.Rollback())
+	require.NoError(t, EnsureSchema(dsn, logger, postgres))
+	indexes, err := postgresTableIndexes(t.Context(), db, "settings")
+	require.NoError(t, err)
+	assert.Equal(t, postgresLiveIndex{unique: true, valid: true}, indexes["idx_settings_setting_key"],
+		"the next convergence builds the index the stopped one did not finish")
+}
+
 // storageConvergenceStopDeadline bounds how long a stopped convergence may
 // take to return. It is generous against the stop itself and tiny against the
 // budget the run would otherwise sit on the lock for, which is the difference
@@ -1003,11 +1063,10 @@ func TestApplyStorageSchemaMySQL_ReportsTheEnginesOwnPerTableVocabulary(t *testi
 		"a table copy of this size is observed mid-copy, under the engine's name for that phase")
 }
 
-// The PostgreSQL convergence has no engine polling behind it, so it reports
-// what it does know: which table it is about to converge, and how much of the
-// drift set is behind it. That is the answer an operator waiting on a long
-// CREATE INDEX is after, and it is the honest one — each table runs in one
-// transaction, so there is no partial state to report.
+// The PostgreSQL convergence reports the engine's own progress for the
+// statement in flight, restated over the whole convergence: which table it is
+// converging, and how much of the plan is behind it. That is the answer an
+// operator waiting on a long index build is after.
 func TestApplyStorageSchemaPostgres_ReportsProgressToAWatchingCaller(t *testing.T) {
 	dsn, _ := startPostgresStorage(t)
 	logger := storageSchemaTestLogger()
@@ -1022,9 +1081,11 @@ func TestApplyStorageSchemaPostgres_ReportsProgressToAWatchingCaller(t *testing.
 	require.NotEmpty(t, observed)
 	named := make(map[string]bool)
 	for _, p := range observed {
-		require.Len(t, p.Tables, 1, "a PostgreSQL observation is about the one table in flight")
-		named[p.Tables[0].Table] = true
-		assert.Contains(t, []string{postgresConvergenceRunning, postgresConvergenceComplete}, p.State)
+		require.NotEmpty(t, p.Tables, "a PostgreSQL observation names the table in flight")
+		for _, table := range p.Tables {
+			named[table.Table] = true
+		}
+		assert.NotEmpty(t, p.State)
 	}
 	tables, _, err := readEmbeddedPostgresSchemaFiles()
 	require.NoError(t, err)

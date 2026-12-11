@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bradleyfalzon/ghinstallation/v2"
 	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -464,4 +465,60 @@ func TestInstallationIDForRepoDoesNotInheritASiblingsFailedLookup(t *testing.T) 
 	}
 	assert.Equal(t, 1, server.count("octo/outside"))
 	assert.Equal(t, 1, server.count("octo/inside"))
+}
+
+// A read through the installation token transport whose token GitHub refuses
+// to mint reports the status GitHub answered the token request with, so a
+// caller can tell an installation that no longer exists (404) from GitHub
+// failing to mint it (5xx). An answer about the read itself, after the token
+// was minted, is not a token failure.
+func TestInstallationTokenStatusThroughTheTokenTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		tokenStatus int
+		prStatus    int
+		wantStatus  int
+		wantToken   bool
+	}{
+		{name: "installation not found", tokenStatus: http.StatusNotFound, wantStatus: http.StatusNotFound, wantToken: true},
+		{name: "GitHub failed to mint the token", tokenStatus: http.StatusBadGateway, wantStatus: http.StatusBadGateway, wantToken: true},
+		{name: "the pull request is not found", tokenStatus: http.StatusCreated, prStatus: http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/app/installations/42/access_tokens" {
+					w.WriteHeader(tc.tokenStatus)
+					if tc.tokenStatus == http.StatusCreated {
+						_, err := fmt.Fprintf(w, `{"token":"ghs_test","expires_at":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+						assert.NoError(t, err)
+					}
+					return
+				}
+				http.Error(w, `{"message":"Not Found"}`, tc.prStatus)
+			}))
+			t.Cleanup(server.Close)
+
+			transport, err := newInstallationTransport(1, 42, testInstallationPrivateKey(t), nil, listenOnlyRepoSet{}, 0)
+			require.NoError(t, err)
+			tokenTransport, ok := transport.(*ghinstallation.Transport)
+			require.True(t, ok, "the token transport is outermost without listen-only repositories or a quota reserve, got %T", transport)
+			tokenTransport.BaseURL = server.URL
+			client := gh.NewClient(&http.Client{Transport: transport})
+			client.DisableRateLimitCheck = true
+			baseURL, err := url.Parse(server.URL + "/")
+			require.NoError(t, err)
+			client.BaseURL = baseURL
+			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+			_, err = ic.FetchPullRequest(t.Context(), "octocat/hello-world", 1)
+
+			require.Error(t, err)
+			status, isToken := InstallationTokenStatus(err)
+			assert.Equal(t, tc.wantToken, isToken)
+			assert.Equal(t, tc.wantStatus, status)
+			if !tc.wantToken {
+				assert.True(t, IsNotFoundError(err), "the read's own 404 is an answer about the pull request: %v", err)
+			}
+		})
+	}
 }

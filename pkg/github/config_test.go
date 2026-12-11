@@ -1369,6 +1369,35 @@ func TestFindAllConfigsTruncatedTreeFallsBackToConfigDirHints(t *testing.T) {
 	assert.Empty(t, result.InvalidConfigs)
 }
 
+// The repository tree is truncated and the configured schema directory is
+// itself too large for GitHub to list. Discovery cannot bound where a config
+// may live, so it fails as config discovery, whose remedy is an operator
+// narrowing allowed_dirs, rather than as a schema-file listing the author
+// could fix by moving files.
+func TestFindAllConfigsTruncatedTreeFailsAsDiscoveryWhenHintDirIsTruncated(t *testing.T) {
+	client, mux := setupConfigTestGitHubServer(t)
+	// Every recursive listing, of the repository and of apps, is truncated.
+	for _, tree := range []string{"abc123", "tree-apps"} {
+		mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/"+tree, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("recursive") == "1" {
+				require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"truncated": true, "tree": []any{}}))
+				return
+			}
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": []any{
+				map[string]any{"path": "apps", "type": "tree", "sha": "tree-apps"},
+			}}))
+		})
+	}
+
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ic.SetConfigDirHints(widgetsConfigDirHints(t, "apps"))
+
+	_, err := ic.FindAllConfigs(t.Context(), "octocat/hello-world", "abc123")
+
+	require.ErrorIs(t, err, ErrConfigDiscoveryTruncated)
+	assert.ErrorIs(t, err, ErrGitTreeTruncated)
+}
+
 func TestFindAllConfigsTruncatedTreeFindsConfigNestedBelowHintDir(t *testing.T) {
 	client, mux := setupConfigTestGitHubServer(t)
 	registerTruncatedRepoWithSchemaSubtree(t, mux, []map[string]any{

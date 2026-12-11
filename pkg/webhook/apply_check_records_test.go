@@ -100,7 +100,7 @@ func TestUpdateCheckRecordForApplyStartRefusesNamespacePlacementBlock(t *testing
 	err := h.updateCheckRecordForApplyStart(t.Context(), nil, "octocat/hello-world", 1, schema, "production", apply, applyChangeSummary{})
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "namespace placement refused this environment's plan; fix the namespace placement")
+	assert.Contains(t, err.Error(), "namespace placement refused this environment's plan. Fix the namespace placement")
 	assert.NotContains(t, err.Error(), "drift")
 	assert.ErrorIs(t, err, errApplyStartPlacementBlocked)
 	assert.NotErrorIs(t, err, errApplyStartDriftBlocked)

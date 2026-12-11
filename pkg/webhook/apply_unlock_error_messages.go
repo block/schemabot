@@ -3,22 +3,20 @@ package webhook
 import (
 	"errors"
 
-	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/ui"
 )
-
-// rerunAdvice ends every fixed apply and unlock error line. The cause of an
-// internal failure goes to the server log with its identifiers and is never
-// rendered on the PR.
-const rerunAdvice = "Run the command again; if it fails again, the SchemaBot server logs have the cause."
 
 // applyPRChangesCheckFailedMessage is the PR comment line for an apply or
 // apply-confirm that could not read the PR's changed files or its stored check
 // state. Failures running the command again cannot clear get the line from
-// prFilesRetryCannotClearMessage instead of the rerun advice.
+// prFilesRetryCannotClearMessage, and a server with no storage gets its setup
+// line, instead of the rerun advice.
 func applyPRChangesCheckFailedMessage(err error, environment string) string {
-	if message, ok := prFilesRetryCannotClearMessage(err, "apply"); ok {
+	if message, ok := prFilesRetryCannotClearMessage(err); ok {
 		return message
+	}
+	if errors.Is(err, errStorageNotConfigured) {
+		return storageNotConfiguredMessage
 	}
 	return "SchemaBot could not check the schema changes in this PR" + forEnvironment(environment) + ", so the apply did not start. " + rerunAdvice
 }
@@ -28,7 +26,7 @@ func applyPRChangesCheckFailedMessage(err error, environment string) string {
 // check reads the PR's changed files, so a failure running the command again
 // cannot clear gets the line from prFilesRetryCannotClearMessage.
 func applyAdmissionFailedMessage(err error) string {
-	if message, ok := prFilesRetryCannotClearMessage(err, "apply"); ok {
+	if message, ok := prFilesRetryCannotClearMessage(err); ok {
 		return message
 	}
 	return "Could not verify the PR database limit. Retry the command."
@@ -78,23 +76,6 @@ func applyCheckUpdateFailedMessage(database, environment string, err error) stri
 // lock stays in place.
 func applyConfirmPlanLoadFailedMessage(database string) string {
 	return "SchemaBot could not load the pending plan for " + ui.CodeSpan(database) + ", so the apply did not start. " + rerunAdvice
-}
-
-// applyRemoteUnavailableMessage is the PR comment line for an apply whose plan
-// could not reach a remote deployment. The deployment and target come from the
-// typed error when it carries them; the transport error text stays in the
-// server log.
-func applyRemoteUnavailableMessage(err error) string {
-	service, healthy := "remote schema change service", "the service"
-	if remoteErr, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](err); ok {
-		switch {
-		case remoteErr.Deployment != "" && remoteErr.Target != "":
-			service, healthy = "remote deployment "+ui.CodeSpan(remoteErr.Deployment)+" for target "+ui.CodeSpan(remoteErr.Target), "that deployment"
-		case remoteErr.Deployment != "":
-			service, healthy = "remote deployment "+ui.CodeSpan(remoteErr.Deployment), "that deployment"
-		}
-	}
-	return "SchemaBot could not reach the " + service + ", so the apply did not start. Run the command again once " + healthy + " is healthy; if it fails again, the SchemaBot server logs have the cause."
 }
 
 // unlockInferenceFailedMessage is the PR comment line for a force unlock whose

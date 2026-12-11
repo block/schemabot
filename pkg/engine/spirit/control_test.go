@@ -65,7 +65,7 @@ func assertSettledOutcomeRefusal(t *testing.T, err error, wantReason string) {
 	assert.False(t, engine.IsUnsupportedOperation(err), "a settled outcome is not a control operation the engine lacks")
 	assert.False(t, engine.IsAlreadyCompleted(err), "a change that did not complete must never reconcile as completed")
 	assert.Contains(t, err.Error(), wantReason)
-	assert.Contains(t, err.Error(), "plan and apply again to retry")
+	assert.Contains(t, err.Error(), "Plan and apply again to retry.")
 }
 
 // A stop that reaches a schema change which has already failed leaves the
@@ -82,7 +82,7 @@ func TestStopLeavesFailedSchemaChangeFailed(t *testing.T) {
 
 	result, err := eng.Stop(t.Context(), &engine.ControlRequest{})
 	assert.Nil(t, result)
-	assertSettledOutcomeRefusal(t, err, "failed before the stop arrived; the failure stands")
+	assertSettledOutcomeRefusal(t, err, "Stop rejected: the schema change on database `testdb` had already failed.")
 	assert.False(t, cancelCalled)
 	assert.Equal(t, engine.StateFailed, rm.state)
 	assert.Equal(t, "copy of users hit a duplicate key", rm.errorMessage)
@@ -95,7 +95,7 @@ func TestStopLeavesCancelledSchemaChangeCancelled(t *testing.T) {
 
 	result, err := eng.Stop(t.Context(), &engine.ControlRequest{})
 	assert.Nil(t, result)
-	assertSettledOutcomeRefusal(t, err, "was already cancelled before the stop arrived")
+	assertSettledOutcomeRefusal(t, err, "Stop rejected: the schema change on database `testdb` was already cancelled.")
 	assert.Equal(t, engine.StateCancelled, rm.state)
 }
 
@@ -112,7 +112,7 @@ func TestCancelLeavesFailedSchemaChangeFailed(t *testing.T) {
 
 	result, err := eng.Cancel(t.Context(), &engine.ControlRequest{})
 	assert.Nil(t, result)
-	assertSettledOutcomeRefusal(t, err, "failed before the cancel arrived; the failure stands")
+	assertSettledOutcomeRefusal(t, err, "Cancel rejected: the schema change on database `testdb` had already failed.")
 	assert.False(t, cancelCalled)
 	assert.Equal(t, engine.StateFailed, rm.state)
 	assert.Equal(t, "copy of users hit a duplicate key", rm.errorMessage)
@@ -139,7 +139,7 @@ func TestStopKeepsOutcomeThatLandsDuringCheckpoint(t *testing.T) {
 			},
 			wantState: engine.StateFailed,
 			checkErr: func(t *testing.T, err error) {
-				assertSettledOutcomeRefusal(t, err, "failed before the stop arrived; the failure stands")
+				assertSettledOutcomeRefusal(t, err, "Stop rejected: the schema change on database `testdb` had already failed.")
 			},
 		},
 		{

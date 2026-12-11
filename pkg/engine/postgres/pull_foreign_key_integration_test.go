@@ -101,7 +101,7 @@ func TestEnginePullSchemaRefusesForeignKeysOutsideThePull(t *testing.T) {
 		require.ErrorIs(t, err, errUnwrittenReferencingTable)
 		assert.Nil(t, response)
 		assert.Contains(t, err.Error(), `schema "app" table "users"`)
-		assert.Contains(t, err.Error(), "events_2026.events_2026_user_id_fkey (on a partition; declare the key on the partitioned parent)")
+		assert.Contains(t, err.Error(), "events_2026.events_2026_user_id_fkey (on a partition, so declare the key on the partitioned parent)")
 	})
 
 	t.Run("extension-owned table", func(t *testing.T) {
@@ -117,7 +117,7 @@ func TestEnginePullSchemaRefusesForeignKeysOutsideThePull(t *testing.T) {
 		require.ErrorIs(t, err, errUnwrittenReferencingTable)
 		assert.Nil(t, response)
 		assert.Contains(t, err.Error(), `schema "app" table "users"`)
-		assert.Contains(t, err.Error(), "ext_settings.ext_settings_user_id_fkey (on a table the pull cannot write, such as one an extension owns; remove the key)")
+		assert.Contains(t, err.Error(), "ext_settings.ext_settings_user_id_fkey (on a table the pull cannot write, such as one an extension owns. Remove the key)")
 	})
 
 	t.Run("another schema", func(t *testing.T) {
@@ -132,7 +132,7 @@ func TestEnginePullSchemaRefusesForeignKeysOutsideThePull(t *testing.T) {
 		require.ErrorIs(t, err, errUnwrittenReferencingTable)
 		assert.Nil(t, response)
 		assert.Contains(t, err.Error(), `schema "billing" table "accounts"`)
-		assert.Contains(t, err.Error(), "app.invoices.invoices_account_id_fkey (in another schema; a schema file cannot reference it)")
+		assert.Contains(t, err.Error(), "app.invoices.invoices_account_id_fkey (in another schema, which a schema file cannot reference)")
 	})
 }
 
@@ -237,7 +237,7 @@ func TestCaptureOriginalFilesCarriesForeignKeys(t *testing.T) {
 			ignored: []string{"audit_events"},
 			wantBlockers: []engine.RollbackBlocker{{
 				Table:  "users",
-				Reason: "referenced by a foreign key on a table without a schema file: audit_events.audit_events_user_id_fkey (on a table without a schema file, such as one an extension owns or one the repository ignores; declare that table in a schema file or remove the key)",
+				Reason: "referenced by a foreign key on a table without a schema file: audit_events.audit_events_user_id_fkey (on a table without a schema file, such as one an extension owns or one the repository ignores. Declare that table in a schema file or remove the key)",
 			}},
 		},
 	}

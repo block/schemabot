@@ -2,9 +2,7 @@ package pendingdrops
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,12 +13,16 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/mysqlconn"
 	"github.com/block/schemabot/pkg/namedlock"
+	"github.com/block/schemabot/pkg/postgresconn"
 )
 
-const (
-	lockNamePrefix = "schemabot_pending_drops_"
-	lockHashLen    = 16
-)
+// serverLockName is the cleanup lock, one name for the whole server. The
+// pending drops database belongs to the server, not to any one SchemaBot
+// database, and a cleaner for one database drops every expired copy in it, so
+// every cleaner and every restore on the server takes this one lock. A MySQL
+// named lock is held across the whole server, so the name needs no server in
+// it.
+const serverLockName = "schemabot_pending_drops"
 
 // Target is one database the cleaner inspects. The DSN must be resolved
 // (no secret references) and reachable from this process.
@@ -31,8 +33,13 @@ type Target struct {
 	// Environment is the SchemaBot environment name, used for logs and metrics.
 	Environment string
 
-	// DSN is the resolved MySQL connection string for the target.
+	// DSN is the resolved connection string for the target.
 	DSN string
+
+	// Postgres marks a PostgreSQL target, whose quarantined tables each sit
+	// in a schema of their own (QuarantineSchemaName). Otherwise the target
+	// is MySQL, with its quarantined tables in the _pending_drops database.
+	Postgres bool
 
 	// Locker is the advisory-lock implementation for this target's engine,
 	// used to serialize cleanup across SchemaBot instances with a
@@ -104,7 +111,11 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 		return fmt.Errorf("target %s/%s has no advisory locker; cleanup cannot serialize across instances without one", target.Database, target.Environment)
 	}
 
-	db, err := mysqlconn.Open(target.DSN)
+	open := func(dsn string) (*sql.DB, error) { return mysqlconn.Open(dsn) }
+	if target.Postgres {
+		open = func(dsn string) (*sql.DB, error) { return postgresconn.Open(dsn) }
+	}
+	db, err := open(target.DSN)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
 		return fmt.Errorf("open target %s/%s: %w", target.Database, target.Environment, err)
@@ -114,6 +125,16 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	if err := db.PingContext(ctx); err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
 		return fmt.Errorf("ping target %s/%s: %w", target.Database, target.Environment, err)
+	}
+	if target.Postgres {
+		// A PostgreSQL advisory lock holds only while the connection keeps
+		// one server session, which a transaction-mode pooler breaks; the
+		// pass refuses to run without the exclusion rather than race another
+		// instance's pass.
+		if err := (namedlock.Postgres{}).VerifySessionAffinity(ctx, db); err != nil {
+			metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
+			return fmt.Errorf("verify target %s/%s keeps one session per connection for the cleanup lock: %w", target.Database, target.Environment, err)
+		}
 	}
 
 	// The advisory lock is session-scoped, so hold one connection for the
@@ -125,7 +146,7 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	}
 	defer utils.CloseAndLog(conn)
 
-	lockName := targetLockName(target)
+	lockName := serverLockName
 	acquired, err := target.Locker.Acquire(ctx, conn, lockName, 0)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
@@ -142,6 +163,17 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	}
 	defer c.releaseCleanupLock(ctx, target, conn, lockName)
 
+	if target.Postgres {
+		return c.cleanPostgresTarget(ctx, target, conn)
+	}
+	return c.cleanMySQLTarget(ctx, target, db, conn)
+}
+
+// cleanMySQLTarget drops the expired quarantined tables in a MySQL target's
+// _pending_drops database and prunes its quarantine log, on a connection
+// that holds the cleanup lock. The log's upgrade runs on db, the pool, since a
+// statement it kills on cancel needs a second connection to kill it from.
+func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, db *sql.DB, conn *sql.Conn) error {
 	exists, err := pendingDropsDatabaseExists(ctx, conn)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
@@ -231,6 +263,16 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 
 	prunedRecords, logErr := c.pruneQuarantineLog(ctx, conn, target, hasLog, remaining, cutoff)
 
+	// A log no apply has written since drop identifiers existed still names
+	// its copies by table only, so the pass gives each record an identifier,
+	// which is what a restore takes. It runs after the prune, so a record
+	// whose copy is gone is not identified first. A dry run changes nothing
+	// on the target.
+	var upgradeErr error
+	if hasLog && !c.dryRun {
+		upgradeErr = upgradeLog(ctx, db, c.logger)
+	}
+
 	attrs := []any{
 		"database", target.Database,
 		"environment", target.Environment,
@@ -250,6 +292,9 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	var errs []error
 	if dropErr != nil {
 		errs = append(errs, fmt.Errorf("drop expired pending drops tables on %s/%s: %w", target.Database, target.Environment, dropErr))
+	}
+	if upgradeErr != nil {
+		errs = append(errs, fmt.Errorf("give the %s.%s records on %s/%s drop identifiers: %w", Database, LogTable, target.Database, target.Environment, upgradeErr))
 	}
 	if logErr != nil {
 		errs = append(errs, fmt.Errorf("prune %s.%s on %s/%s: %w", Database, LogTable, target.Database, target.Environment, logErr))
@@ -337,11 +382,6 @@ func (c *Cleaner) pruneQuarantineLog(ctx context.Context, conn *sql.Conn, target
 		pruned++
 	}
 	return pruned, nil
-}
-
-func targetLockName(target Target) string {
-	sum := sha256.Sum256([]byte(target.Database + "\x00" + target.Environment))
-	return lockNamePrefix + hex.EncodeToString(sum[:])[:lockHashLen]
 }
 
 func pendingDropsDatabaseExists(ctx context.Context, conn *sql.Conn) (bool, error) {

@@ -489,7 +489,9 @@ func testRetryableExpiryOperationFence(t *testing.T, newStore func(*testing.T) *
 					return store.ApplyOperations().FindNextApplyOperation(ctx, owner)
 				}
 				if scenario == "expiry blocks cutover" {
-					claim = store.ApplyOperations().FindNextApplyOperationCutover
+					claim = func(ctx context.Context, owner string) (*storage.ApplyOperation, error) {
+						return store.ApplyOperations().FindNextApplyOperationCutover(ctx, owner)
+					}
 				}
 				claimed, err := claim(ctx, "new-driver")
 				require.NoError(t, err)

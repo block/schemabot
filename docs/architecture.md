@@ -222,6 +222,7 @@ When applying, users can pass options that control execution:
 | `--skip-revert` | Skip the revert window that normally opens after cutover (Vitess only), finalizing the change immediately. |
 | `--allow-unsafe` | Permit destructive changes (see [Unsafe Changes](#unsafe-changes) below). |
 | `--target <target>` | Plan and apply one target of the environment's rollout only (see [Apply to one target of a rollout](cli.md#apply-to-one-target-of-a-rollout)). `plan` takes it too. |
+| `--shard=<shards>` | Plan and apply some shards of the environment's one target first, as a comma-separated list such as `--shard=-80,80-c0`, on an engine that can (see [Apply to some shards first](cli.md#apply-to-some-shards-first)). `plan` takes it too. |
 
 ### Unsafe Changes
 
@@ -1185,7 +1186,7 @@ Operations that support instant DDL include:
 - Modifying ENUM/SET column definitions
 - Adding or dropping a virtual generated column
 
-Note: instant DDL completes immediately and leaves no revert window, so eligibility alone does not decide the path. An instant-eligible change deploys with a row copy instead when the change is unsafe in Spirit's vocabulary (e.g., dropping a column or partition — the row copy keeps a revert window open to undo the change) or when `--defer-cutover` is set (an instant deploy swaps the schema as soon as it runs, leaving the deferred cutover with nothing to hold).
+Note: instant DDL completes immediately and leaves no revert window, so eligibility alone does not decide the path. An instant-eligible change deploys with a row copy instead when the change is unsafe in Spirit's vocabulary for any reason other than a dropped column (e.g., dropping a table, partition, or primary key — the row copy keeps a revert window open to undo the change) or when `--defer-cutover` is set (an instant deploy swaps the schema as soon as it runs, leaving the deferred cutover with nothing to hold). A column drop runs as instant DDL when eligible, as it does on MySQL, and so has no revert window; `--defer-cutover` is how an operator keeps one.
 
 **Spirit (MySQL) — Sequential** (default):
 - Each task runs independently: instant DDL or copy rows → cutover → next task

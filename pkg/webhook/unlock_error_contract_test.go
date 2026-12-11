@@ -160,7 +160,7 @@ func TestUnlockCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "a transient lock lookup failure must stay retryable for a durable driver")
 		body := requireComment(t, comments, "lock lookup failure comment")
-		assert.Contains(t, body, "SchemaBot could not look up the locks for this PR, so no lock was released. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+		assert.Contains(t, body, "SchemaBot could not look up the locks for this PR, so no lock was released. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 		assert.NotContains(t, body, "dial tcp")
 		assert.NotContains(t, body, "connection refused")
 	})
@@ -640,7 +640,7 @@ func TestUnlockCommandCoreInferenceRejectionsAreTerminal(t *testing.T) {
 				serveConfigFile(t, mux, "db/orders/schemabot.yaml", "database: orders\ntype: mysql\n")
 				serveConfigFile(t, mux, "db/payments/schemabot.yaml", "database: payments\ntype: mysql\n")
 			},
-			wantComment: "multiple SchemaBot configs match this PR: `orders` (db/orders), `payments` (db/payments); retry with `schemabot unlock -d",
+			wantComment: "multiple SchemaBot configs match this PR: `orders` (db/orders), `payments` (db/payments). Retry with `schemabot unlock -d",
 		},
 		{
 			// A config outside this deployment's allowed_dirs is another
@@ -710,7 +710,7 @@ func TestUnlockRejectionShowsOnlyAuthoredText(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, retry, "a lock held by another PR is the command's answer; re-driving reproduces it")
 		body := requireComment(t, comments, "lock held by another PR comment")
-		assert.Contains(t, body, "Failed to look up locks: lock for orders is held by octocat/other-repo#2; run `schemabot unlock` on that PR to release it")
+		assert.Contains(t, body, "Failed to look up locks: lock for orders is held by octocat/other-repo#2. Run `schemabot unlock` on that PR to release it")
 		assert.Zero(t, lockStore.releaseCalls)
 	})
 

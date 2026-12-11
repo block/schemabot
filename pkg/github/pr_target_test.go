@@ -761,6 +761,54 @@ func writeStatus(status int, body string) func(t *testing.T, w http.ResponseWrit
 	}
 }
 
+// A read of the pull request whose connection GitHub drops, before the answer
+// or partway through it, is retried as GitHub being unavailable, and a drop on
+// every attempt ends as an unavailable error rather than an answer about the
+// pull request.
+func TestFetchPullRequestRetriesADroppedConnection(t *testing.T) {
+	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
+	for _, tc := range []struct {
+		name    string
+		partial string
+	}{
+		{name: "before the answer"},
+		{name: "partway through the answer", partial: `{"number":1,"state":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupRateLimitedTestGitHubServer(t)
+			var reads atomic.Int32
+			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+				if reads.Add(1) == 1 {
+					dropConnection(tc.partial)(t, w)
+					return
+				}
+				_, err := io.WriteString(w, `{"number":1,"state":"closed","head":{"sha":"abc123","ref":"topic"},"base":{"ref":"main","repo":{"default_branch":"main"}}}`)
+				assert.NoError(t, err)
+			})
+			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+			info, err := ic.FetchPullRequest(t.Context(), "octocat/hello-world", 1)
+
+			require.NoError(t, err)
+			assert.Equal(t, "abc123", info.HeadSHA)
+			assert.Equal(t, int32(2), reads.Load())
+		})
+	}
+
+	t.Run("on every attempt", func(t *testing.T) {
+		client, mux := setupRateLimitedTestGitHubServer(t)
+		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+			dropConnection("")(t, w)
+		})
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		_, err := ic.FetchPullRequest(t.Context(), "octocat/hello-world", 1)
+
+		require.ErrorIs(t, err, ErrGitHubUnavailable)
+		assert.False(t, IsNotFoundError(err))
+	})
+}
+
 // dropConnection closes the connection mid-request. With an empty partial it
 // closes before any response; otherwise it promises a longer 200 body than it
 // sends, so the client reads a body cut off partway.

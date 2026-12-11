@@ -90,6 +90,7 @@ func TestPostgresStorageParity(t *testing.T) {
 	t.Run("ApplyCommentMutationsStampUpdatedAt", func(t *testing.T) { testPostgresApplyCommentMutationsStampUpdatedAt(t, h) })
 	t.Run("ApplyCommentClaimConversionRestartsStaleWindow", func(t *testing.T) { testPostgresApplyCommentClaimConversionRestartsStaleWindow(t, h) })
 	t.Run("ApplyCommentProgressAuthorityStaleTakeover", func(t *testing.T) { testPostgresApplyCommentProgressAuthorityStaleTakeover(t, h) })
+	t.Run("PendingDropStaleLeaseIsTakenOver", func(t *testing.T) { testPostgresPendingDropStaleLeaseIsTakenOver(t, h) })
 	t.Run("ApplyUpdateRefusesReopenAcrossSnapshotRace", func(t *testing.T) { testPostgresApplyUpdateRefusesReopenAcrossSnapshotRace(t, h) })
 	t.Run("AttachSeesSuccessorAdmittedWhileWaiting", func(t *testing.T) { testPostgresAttachSeesSuccessorAdmittedWhileWaiting(t, h) })
 	t.Run("LeaseFencedWritesFailClosedAgainstConcurrentSteal", func(t *testing.T) {
@@ -465,6 +466,19 @@ func backdatePostgresProgressObserverHeartbeat(t *testing.T, db *sql.DB, applyID
 		WHERE apply_id = $2 AND comment_state = $3
 	`, int64(storage.ProgressCommentAuthorityStaleAfter.Seconds())+1, applyID, state.Comment.Progress)
 	require.NoError(t, err)
+}
+
+// testPostgresPendingDropStaleLeaseIsTakenOver verifies on PostgreSQL that a
+// driver that stopped heartbeating gives its pending drop up to the next claim.
+func testPostgresPendingDropStaleLeaseIsTakenOver(t *testing.T, h postgresHarness) {
+	storagetest.TestStalePendingDropLeaseIsTakenOver(t, h.NewStorage(t), func(t *testing.T, pendingDropID int64) {
+		t.Helper()
+		_, err := h.db.ExecContext(t.Context(), `
+			UPDATE pending_drops SET lease_heartbeat = now() - make_interval(secs => $1)
+			WHERE id = $2
+		`, int64(storage.ApplyLeaseStaleAfter.Seconds())+1, pendingDropID)
+		require.NoError(t, err)
+	})
 }
 
 // testPostgresApplyCommentProgressAuthorityStaleTakeover verifies the
@@ -1285,6 +1299,16 @@ func TestPostgresDeleteTerminalOlderThan(t *testing.T) {
 	clearPostgresTables(t, db)
 
 	assertDeleteTerminalOlderThan(t, NewPostgres(db), db, PostgresDialect{}, PostgresDialect{}.Rebind)
+}
+
+// A reopen that leaves the command columns set hides the earlier plan on
+// PostgreSQL too.
+func TestPostgresCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T) {
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_webhook_command_reopen")
+	applyPostgresTestSchema(t, fixtureDB)
+	clearPostgresTables(t, db)
+
+	assertCommandProgressIgnoresAPlanFromBeforeAReopen(t, NewPostgres(db), db, PostgresDialect{}.Rebind)
 }
 
 // Retention keeps the newest covering row of each pull request on PostgreSQL

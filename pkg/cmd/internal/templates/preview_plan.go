@@ -122,7 +122,7 @@ func previewPostgresBlockedPlanOutput() {
 		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" DROP CONSTRAINT "events_kind_not_null_check"`, Refused: true},
 	}
 	WriteSQLChanges(changes, schema.DialectPostgres)
-	reason := `statement for table "events": the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`
+	reason := `statement for table "events": the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`
 	WritePlanSummary(changes)
 	plan := &apitypes.PlanResponse{Database: "testapp", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public"}}}
 	for range changes {
@@ -148,7 +148,7 @@ func previewPostgresBlockedByViewPlanOutput() {
 		{ChangeType: "ALTER", TableName: "orders", DDL: `ALTER TABLE "public"."orders" ALTER COLUMN "total" TYPE numeric(12,2)`, Refused: true},
 	}
 	WriteSQLChanges(changes, schema.DialectPostgres)
-	reason := engine.BlockedCauseWithSteps(`statement for table "orders" is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:`, []string{
+	reason := engine.BlockedCauseWithSteps(`statement for table "orders" is refused: it changes the type of a column that view "public"."order_totals" reads. Outside SchemaBot, in one transaction:`, []string{
 		"Drop the view.",
 		"Change the column.",
 		"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",

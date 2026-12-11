@@ -32,14 +32,14 @@ const sensitivePlanFailure = "dial tcp 10.0.0.5:3306: user:pass@tcp(db.internal:
 
 const (
 	wantPlanFailedMessage = `plan failed for database "payments" in environment "staging": SchemaBot hit an internal error. ` +
-		`Plan again in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`
+		`Plan again in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`
 	wantPlanRolloutFailedMessage = `plan failed for database "testapp" in environment "production": SchemaBot could not finish planning every rollout member. ` +
-		`Plan again in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`
+		`Plan again in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`
 	wantPullFailedMessage = `pull schema failed for database "orders" in environment "production": SchemaBot hit an internal error while reading the live schema. ` +
-		`Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`
+		`Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`
 	wantApplyFailedMessage = `apply failed for plan plan-1: SchemaBot hit an internal error. ` +
 		`The apply may already be recorded, so check the schema change's status before applying again. ` +
-		`A SchemaBot operator can find the cause in the server log.`
+		`Whoever runs SchemaBot can find the cause in the server log.`
 )
 
 // captureServiceLogs sends the service's logs to a buffer as JSON lines.
@@ -354,7 +354,7 @@ func TestHandlePullSchemaAnswersFixedMessageWhenDeploymentIsUnavailable(t *testi
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 	resp := decodeErrorResponse(t, rec)
 	assert.Equal(t, `pull schema failed for database "orders" in environment "production": SchemaBot could not reach the deployment that serves it. `+
-		`Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`, resp.Error)
+		`Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`, resp.Error)
 	assert.Equal(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
 
 	line := requireLogLine(t, decodeLogLines(t, logs.Bytes()), "pull schema failed because remote deployment is unavailable")
@@ -486,7 +486,7 @@ func TestPlanFailureMessageForUnselectedDropCheck(t *testing.T) {
 	for name, cause := range map[string]error{"parser unavailable": parserCause, "storage": storageCause} {
 		got := planFailureMessage("orders", "production", checkFailure(cause))
 		assert.Equal(t, `plan failed for database "orders" in environment "production": SchemaBot hit an internal error. `+
-			`Plan again in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.`, got, name)
+			`Plan again in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`, got, name)
 	}
 }
 

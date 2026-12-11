@@ -221,6 +221,31 @@ func TestUnreadableAcquireAnswerWarnsUntilChecked(t *testing.T) {
 	assert.Equal(t, "parse response: unexpected end of JSON input", WithoutCheckAdvice(err).Error())
 }
 
+// A lock acquire the server answers with a server error may still have taken
+// the lock, so the message keeps the server's own text and warns. The answer
+// stays reachable as an APIError. Once a lookup has settled what happened, the
+// warning is dropped and the server's text is all that remains.
+func TestServerErrorAcquireAnswerWarnsUntilChecked(t *testing.T) {
+	err := acquireAgainst(t, http.StatusServiceUnavailable, `{"error":"storage unavailable"}`)
+
+	var failureErr *ServerFailureError
+	require.ErrorAs(t, err, &failureErr)
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.Status)
+	assert.Equal(t, "acquire lock failed: storage unavailable\n"+mayHaveActed+" "+checkHint("locks"), err.Error())
+	assert.Equal(t, "acquire lock failed: storage unavailable", WithoutCheckAdvice(err).Error())
+}
+
+// A lock acquire the server refuses with a 4xx took nothing, so its message is
+// the refusal alone, with no warning.
+func TestRefusedAcquireAnswerCarriesNoWarning(t *testing.T) {
+	err := acquireAgainst(t, http.StatusForbidden, `{"error":"not allowed"}`)
+
+	assert.Equal(t, "acquire lock failed: not allowed", err.Error())
+	assert.NotErrorAs(t, err, new(*ServerFailureError))
+}
+
 // The warning sends the operator to the command that shows the thing they
 // tried to change: the settings after a settings update, the locks after a
 // lock change. It does so whether no answer arrived or the answer was cut off.
@@ -311,28 +336,29 @@ func TestFailedReadOnlyPostCarriesNoWarning(t *testing.T) {
 // fails here, as does an entry for a path the client no longer sends.
 func TestEveryNonGetRequestPathIsClassified(t *testing.T) {
 	want := map[string]requestEffect{
-		"/api/plan":                 {},
-		"/api/pull":                 {},
-		"/api/rollback/plan":        {},
-		"/api/storage/schema/plan":  {},
-		"/api/checks/scan":          {},
-		"/api/checks/repos":         {},
-		"/api/apply":                {changes: true, check: "status"},
-		"/api/cutover":              {changes: true, check: "status"},
-		"/api/stop":                 {changes: true, check: "status"},
-		"/api/cancel":               {changes: true, check: "status"},
-		"/api/start":                {changes: true, check: "status"},
-		"/api/release":              {changes: true, check: "status"},
-		"/api/revert":               {changes: true, check: "status"},
-		"/api/skip-revert":          {changes: true, check: "status"},
-		"/api/settings":             {changes: true, check: "settings"},
-		"/api/locks":                {changes: true, check: "locks"},
-		"/api/locks/acquire":        {changes: true, check: "locks"},
-		"/api/freezes":              {changes: true, check: "freeze list"},
-		"/api/freezes/":             {changes: true, check: "freeze list"},
-		"/api/freezes/overrides/":   {changes: true, check: "freeze override <ovr-id>"},
-		"/api/checks/synthesize":    {changes: true},
-		"/api/storage/schema/apply": {changes: true},
+		"/api/plan":                  {},
+		"/api/pull":                  {},
+		"/api/rollback/plan":         {},
+		"/api/storage/schema/plan":   {},
+		"/api/checks/scan":           {},
+		"/api/checks/repos":          {},
+		"/api/apply":                 {changes: true, check: "status"},
+		"/api/cutover":               {changes: true, check: "status"},
+		"/api/stop":                  {changes: true, check: "status"},
+		"/api/cancel":                {changes: true, check: "status"},
+		"/api/start":                 {changes: true, check: "status"},
+		"/api/release":               {changes: true, check: "status"},
+		"/api/revert":                {changes: true, check: "status"},
+		"/api/skip-revert":           {changes: true, check: "status"},
+		"/api/settings":              {changes: true, check: "settings"},
+		"/api/locks":                 {changes: true, check: "locks"},
+		"/api/locks/acquire":         {changes: true, check: "locks"},
+		"/api/pending-drops/restore": {changes: true, check: "pending-drops"},
+		"/api/freezes":               {changes: true, check: "freeze list"},
+		"/api/freezes/":              {changes: true, check: "freeze list"},
+		"/api/freezes/overrides/":    {changes: true, check: "freeze override <ovr-id>"},
+		"/api/checks/synthesize":     {changes: true},
+		"/api/storage/schema/apply":  {changes: true},
 	}
 
 	assert.Equal(t, want, requestEffects)
@@ -511,6 +537,31 @@ func TestServerMayHaveActedMatchesWhatTheFailureMessageSays(t *testing.T) {
 			name: "a lock acquire answered with success that names no lock",
 			err:  acquireAgainst(t, http.StatusOK, `{"lock":null}`),
 			want: true,
+		},
+		{
+			name: "a lock acquire a gateway answered with 502",
+			err:  acquireAgainst(t, http.StatusBadGateway, "<html>Bad Gateway</html>"),
+			want: true,
+		},
+		{
+			name: "a lock acquire the server answered with 500",
+			err:  acquireAgainst(t, http.StatusInternalServerError, `{"error":"storage unavailable"}`),
+			want: true,
+		},
+		{
+			name: "a lock acquire the server refused with 403",
+			err:  acquireAgainst(t, http.StatusForbidden, `{"error":"not allowed"}`),
+			want: false,
+		},
+		{
+			name: "a lock acquire the server refused with 400",
+			err:  acquireAgainst(t, http.StatusBadRequest, `{"error":"database is required"}`),
+			want: false,
+		},
+		{
+			name: "a lock acquire that found the lock held",
+			err:  acquireAgainst(t, http.StatusConflict, `{"error":"lock held"}`),
+			want: false,
 		},
 		{
 			name: "a read answered with success in a body that does not decode",

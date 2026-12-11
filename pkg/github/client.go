@@ -88,7 +88,7 @@ type Client struct {
 
 	// appTransportBase is the transport requests signed with the App JWT go
 	// out on (the slug fetch, installation lookups, the installation list).
-	// Nil means http.DefaultTransport; WithAppTransport sets it, and tests set
+	// Nil means githubTransport; WithAppTransport sets it, and tests set
 	// it to answer without GitHub.
 	appTransportBase http.RoundTripper
 
@@ -156,7 +156,7 @@ func WithTrustedCheckAppSlugs(slugs []string) ClientOption {
 
 // WithAppTransport sets the transport that requests signed with the App
 // JWT go out on, such as the delivery log reads. Nil keeps
-// http.DefaultTransport.
+// githubTransport.
 func WithAppTransport(transport http.RoundTripper) ClientOption {
 	return func(c *Client) {
 		c.appTransportBase = transport
@@ -263,7 +263,7 @@ func NewClient(appID int64, privateKey []byte, logger *slog.Logger, opts ...Clie
 func (c *Client) appBaseTransport() http.RoundTripper {
 	base := c.appTransportBase
 	if base == nil {
-		base = http.DefaultTransport
+		base = githubTransport
 	}
 	return newGitHubRateLimitTransport(newGitHubMetricsTransport(base, 0, c.loadAppSlug))
 }
@@ -316,7 +316,7 @@ func (c *Client) fetchAppSlug(ctx context.Context) {
 // the metrics transport directly, because it reads the App and installation
 // identity for its cooldown telemetry from that transport.
 func newInstallationBaseTransport(installationID int64, appSlug func() string) http.RoundTripper {
-	return newGitHubRateLimitTransport(newGitHubMetricsTransport(http.DefaultTransport, installationID, appSlug))
+	return newGitHubRateLimitTransport(newGitHubMetricsTransport(githubTransport, installationID, appSlug))
 }
 
 // newInstallationTransport builds the transport an installation client sends
@@ -652,6 +652,13 @@ func (ic *InstallationClient) InstallationID() int64 {
 	return ic.installationID
 }
 
+// SetInstallationIDForTest scopes a client built by NewInstallationClient to
+// an installation, as ForInstallation does, so tests of work scheduled for
+// the same installation can see which one it is.
+func (ic *InstallationClient) SetInstallationIDForTest(installationID int64) {
+	ic.installationID = installationID
+}
+
 // SetConfigDirHints provides the configured schema directories that may serve
 // a repo, used by config discovery when GitHub truncates the repository tree.
 // Production clients receive this from the parent Client (WithConfigDirHints);
@@ -777,6 +784,19 @@ func IsNotFoundError(err error) bool {
 	return false
 }
 
+// InstallationTokenStatus returns the HTTP status GitHub answered with when
+// the client could not mint the installation token a request needed, and
+// whether the error is such a failure. A 404 means the installation no
+// longer exists. A failure to reach GitHub at all carries no status and is
+// classified by IsUnavailableError instead.
+func InstallationTokenStatus(err error) (int, bool) {
+	var tokenErr *ghinstallation.HTTPError
+	if !errors.As(err, &tokenErr) || tokenErr.Response == nil {
+		return 0, false
+	}
+	return tokenErr.Response.StatusCode, true
+}
+
 // IsRejectedRequestError reports whether GitHub answered the request with a
 // client error that repeating the same request will not change: a 4xx other
 // than 404, which callers handle as "gone", and other than the statuses
@@ -870,26 +890,16 @@ func (ic *InstallationClient) readGraphQL(ctx context.Context, payload []byte, o
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := ic.client.Client().Do(req)
 	if err != nil {
-		return classifyGraphQLTransportError(err)
+		return classifyGitHubAPIError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return graphQLEndpointStatusError(resp)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decode response: %w", classifyGraphQLTransportError(err))
+		return fmt.Errorf("decode response: %w", classifyGitHubAPIError(err))
 	}
 	return nil
-}
-
-// classifyGraphQLTransportError marks a dropped connection, which surfaces as
-// an end-of-file error from the request or the body, as GitHub being
-// unavailable, and otherwise classifies the error as a REST read would.
-func classifyGraphQLTransportError(err error) error {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return &githubUnavailableError{err: err}
-	}
-	return classifyGitHubAPIError(err)
 }
 
 // IsUnavailableError returns true when the error chain contains a GitHub API
@@ -913,6 +923,11 @@ func isGitHubUnavailable(err error) bool {
 		return true
 	}
 	if isGitHubSecondaryRateLimited(err) {
+		return true
+	}
+	// A connection dropped before or during the answer surfaces as an
+	// end-of-file error from the request or the body.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 
@@ -973,14 +988,16 @@ func splitRepo(repo string) (owner, repoName string) {
 
 // CreateIssueComment posts a comment on a PR/issue. It returns the REST
 // comment ID (used for edits) and the GraphQL node ID (used to minimize the
-// comment when a newer one supersedes it).
+// comment when a newer one supersedes it). A failure that GitHub may clear on
+// a later request (a 5xx, a timeout, a dropped connection) satisfies
+// IsUnavailableError, so a caller that can retry the post knows to.
 func (ic *InstallationClient) CreateIssueComment(ctx context.Context, repo string, pr int, body string) (int64, string, error) {
 	owner, repoName := splitRepo(repo)
 	comment, _, err := ic.client.Issues.CreateComment(ctx, owner, repoName, pr, &gh.IssueComment{
 		Body: new(body),
 	})
 	if err != nil {
-		return 0, "", fmt.Errorf("create issue comment: %w", err)
+		return 0, "", fmt.Errorf("create issue comment: %w", classifyGitHubAPIError(err))
 	}
 	return comment.GetID(), comment.GetNodeID(), nil
 }
@@ -1711,7 +1728,7 @@ func (ic *InstallationClient) fetchPRFiles(ctx context.Context, repo string, pr 
 		opts.Page = readResult.resp.NextPage
 	}
 
-	scope := ic.schemaSymlinkScope(repo)
+	scope := ic.managedConfigScope(repo)
 	if !slices.ContainsFunc(allFiles, func(file PRFile) bool { return mayBeSchemaSymlink(file, scope) }) {
 		// Every path is named like a schema input, changed by more than one
 		// line, or outside every configured schema directory, so none can be
@@ -1772,7 +1789,7 @@ func (ic *InstallationClient) FetchChangedFilesBetween(ctx context.Context, repo
 	}
 	// The comparison is linear, so base is the commit the change was made
 	// from.
-	if err := ic.markSymlinks(ctx, repo, ChangeRange{Base: base, Head: head}, files, ic.schemaSymlinkScope(repo)); err != nil {
+	if err := ic.markSymlinks(ctx, repo, ChangeRange{Base: base, Head: head}, files, ic.managedConfigScope(repo)); err != nil {
 		return nil, fmt.Errorf("find which files changed between %s and %s in %s are symlinks: %w", base, head, repo, err)
 	}
 	return files, nil
@@ -1807,21 +1824,31 @@ func (s pathScope) contains(p string) bool {
 	return !s.bounded || pathInsideAny(p, s.dirs)
 }
 
-// schemaSymlinkScope returns where a changed path can be a schema symlink in
-// repo. A schema symlink sits in a config directory or under its schema root,
-// which stays inside the config directory, and every config directory a
-// database accepts from the repo lies in one of the database's configured
-// schema directories. So when the server's directory configuration provably
-// covers every config location for the repo, a path outside those
-// directories is not a schema symlink, and its mode is never read. Without
-// such configuration every path is admitted.
-func (ic *InstallationClient) schemaSymlinkScope(repo string) pathScope {
+// rulesOutConfigsAbove reports whether no config this server manages can sit
+// at or above p: the server's directories bound every config location for the
+// repository, and p lies outside all of them. A scope with no directories rules
+// out nothing, because then no database the repository may manage names a
+// directory, and the source policy keeps every config the repository holds.
+func (s pathScope) rulesOutConfigsAbove(p string) bool {
+	return s.bounded && len(s.dirs) > 0 && !pathInsideAny(p, s.dirs)
+}
+
+// managedConfigScope returns the directories a config this server manages can
+// live in for repo. Every config directory a database accepts from the repo
+// lies in one of the database's configured schema directories, and a schema
+// symlink sits in a config directory or under its schema root, which stays
+// inside the config directory. So when the server's directory configuration
+// provably covers every config location for the repo, a path outside those
+// directories is not a schema symlink, its mode is never read, and a walk up
+// from a removed schema file there finds no config this server manages (see
+// FindConfigsForPRFiles). Without such configuration every path is admitted.
+func (ic *InstallationClient) managedConfigScope(repo string) pathScope {
 	if ic.configDirHints == nil {
 		return pathScope{}
 	}
 	dirs, exhaustive := ic.configDirHints.SchemaDirHintsForRepo(repo)
 	if !exhaustive {
-		ic.logger.Debug("a database accepts configs from the repository outside any configured schema directory, so every changed path that could be a symlink is read",
+		ic.logger.Debug("a database accepts configs from the repository outside any configured schema directory, so every changed path that could be a symlink is read and every directory above a changed schema file is probed",
 			"repo", repo, "schema_dirs", len(dirs))
 		return pathScope{}
 	}
@@ -2059,7 +2086,11 @@ func (ic *InstallationClient) nearestConfigDir(ctx context.Context, repo, ref, d
 // directory, or "" when the target could not be resolved.
 func (ic *InstallationClient) symlinkTargetIsDirectory(ctx context.Context, repo, ref, linkPath string, entry TreeEntry, levelCache map[string][]TreeEntry) (isDirectory bool, targetDir string, err error) {
 	for range maxSymlinkHops {
-		target, err := ic.FetchBlobContent(ctx, repo, entry.SHA)
+		// Links that name the same target share one blob, so a read is kept
+		// by SHA for every link in the change and for later passes.
+		target, err := ic.cachedBlobContent(ctx, repo, entry.SHA, func(ctx context.Context) (string, error) {
+			return ic.FetchBlobContent(ctx, repo, entry.SHA)
+		})
 		if err != nil {
 			return false, "", fmt.Errorf("read the target of symlink %s: %w", linkPath, err)
 		}
@@ -2138,6 +2169,22 @@ func (ic *InstallationClient) directoryLinkDeclaresNamespace(ctx context.Context
 // object IDs keeps the guard scoped to schema inputs: commits elsewhere in a
 // busy repository do not make the PR stale.
 //
+// A path's object does not cover the content it names through a symlink, so
+// the symlinks discovery reads through are followed as well: the path itself
+// when it is a symlink, and each symlink directly inside the schema root it
+// names, which discovery reads as a namespace. Those links are taken from the
+// base tip and from headSHA, because discovery reads the head and a pull
+// request can add or repoint a link, and each link's target is compared
+// between the merge base and the base tip by the same rule. A path is
+// reported changed when its own object or any of its links' targets changed,
+// even when another path shares that target. Discovery skips the symlinks
+// inside a namespace directory, so they are not followed.
+//
+// changedLinkTargets names, for each path reported changed only because a link's
+// target changed, the repository-relative target that changed. A path whose
+// own object changed has no entry, since the path is where the change is. The
+// map is nil when no path has one.
+//
 // The base branch is identified by ref, never by the PR object's base SHA:
 // GitHub snapshots pull.base.sha when the PR is created and does not advance
 // it as the base branch moves, so the snapshot typically equals the merge base
@@ -2148,33 +2195,211 @@ func (ic *InstallationClient) directoryLinkDeclaresNamespace(ctx context.Context
 //
 // A read that fails on one path still returns the paths already found
 // changed, beside the error: a path proven changed makes the branch stale
-// whatever the paths after it would have shown.
-func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Context, repo, baseRef, headSHA string, schemaPaths []string) (changed []string, baseTipSHA string, err error) {
+// whatever the paths after it would have shown. A path that runs through a
+// symlink, a link discovery reads that points outside the repository, and
+// more distinct links than maxSchemaSymlinkReads are errors too.
+func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Context, repo, baseRef, headSHA string, schemaPaths []string) (changed []string, changedLinkTargets map[string]string, baseTipSHA string, err error) {
 	baseTipSHA, err = ic.branchTipSHA(ctx, repo, baseRef)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	mergeBaseSHA, err := ic.MergeBaseSHA(ctx, repo, baseTipSHA, headSHA)
 	if err != nil {
-		return nil, baseTipSHA, err
+		return nil, nil, baseTipSHA, err
 	}
 
-	levelCache := make(map[string][]TreeEntry)
+	follow := &schemaSymlinkFollower{
+		ic: ic, repo: repo, mergeBaseSHA: mergeBaseSHA, baseTipSHA: baseTipSHA, headSHA: headSHA,
+		levelCache: make(map[string][]TreeEntry), symlinkText: make(map[string]string),
+	}
 	for _, schemaPath := range schemaPaths {
-		mergeBaseObjectSHA, mergeBaseObjectType, mergeBaseFound, err := ic.resolveGitObjectSHA(ctx, repo, mergeBaseSHA, schemaPath, levelCache)
+		mergeBase, err := follow.sideAt(ctx, mergeBaseSHA, schemaPath)
 		if err != nil {
-			return changed, baseTipSHA, fmt.Errorf("resolve schema path %s at merge base %s: %w", schemaPath, mergeBaseSHA, err)
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("resolve schema path %s at merge base %s: %w", schemaPath, mergeBaseSHA, err)
 		}
-		baseObjectSHA, baseObjectType, baseFound, err := ic.resolveGitObjectSHA(ctx, repo, baseTipSHA, schemaPath, levelCache)
+		baseTip, err := follow.sideAt(ctx, baseTipSHA, schemaPath)
 		if err != nil {
-			return changed, baseTipSHA, fmt.Errorf("resolve schema path %s at base tip %s: %w", schemaPath, baseTipSHA, err)
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("resolve schema path %s at base tip %s: %w", schemaPath, baseTipSHA, err)
 		}
-
-		if mergeBaseFound != baseFound || (mergeBaseFound && (mergeBaseObjectSHA != baseObjectSHA || mergeBaseObjectType != baseObjectType)) {
+		if !sameGitObject(mergeBase, baseTip) {
 			changed = append(changed, schemaPath)
+			continue
+		}
+		changedTarget, targetChanged, err := follow.linkTargetsChanged(ctx, schemaPath, baseTip)
+		if err != nil {
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("follow symlinks of schema path %s: %w", schemaPath, err)
+		}
+		if targetChanged {
+			changed = append(changed, schemaPath)
+			if changedLinkTargets == nil {
+				changedLinkTargets = make(map[string]string)
+			}
+			changedLinkTargets[schemaPath] = changedTarget
 		}
 	}
-	return changed, baseTipSHA, nil
+	return changed, changedLinkTargets, baseTipSHA, nil
+}
+
+// schemaSymlinkFollower compares the targets of the symlinks discovery reads
+// for a schema path between the merge base and the base tip, for
+// SchemaPathsChangedSinceMergeBase. Its caches are shared by every schema
+// path of one comparison, so a tree level or link read for one path is not
+// read again for another.
+type schemaSymlinkFollower struct {
+	ic                                *InstallationClient
+	repo                              string
+	mergeBaseSHA, baseTipSHA, headSHA string
+	levelCache                        map[string][]TreeEntry
+	// symlinkText caches each symlink's target text by blob SHA; its size is
+	// the number of distinct symlinks read, bounded by maxSchemaSymlinkReads.
+	symlinkText map[string]string
+}
+
+// sideAt resolves p at ref. A path that runs through a file or symlink is an
+// error, as in the review gate's comparer: the content it names lies beyond
+// that link, so it can be proved neither absent nor unchanged.
+func (f *schemaSymlinkFollower) sideAt(ctx context.Context, ref, p string) (gitSide, error) {
+	entry, found, err := f.ic.resolveGitTreeEntry(ctx, f.repo, ref, p, f.levelCache)
+	if err != nil {
+		return gitSide{}, err
+	}
+	return gitSide{entry: entry, found: found}, nil
+}
+
+// linkTargetsChanged reports whether a target of a link discovery reads for
+// schemaPath, at the base tip or at the head, differs between the merge base
+// and the base tip, and returns the first such target. The decision is the
+// boolean, never the target text. baseTip is schemaPath at the base tip,
+// which the caller has found identical at the merge base.
+func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPath string, baseTip gitSide) (string, bool, error) {
+	head, err := f.sideAt(ctx, f.headSHA, schemaPath)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve at head %s: %w", f.headSHA, err)
+	}
+	// Targets are compared once per schema path, so a path whose links share
+	// a target with another path's is still reported changed itself.
+	compared := make(map[string]bool)
+	for _, side := range []struct {
+		ref   string
+		entry gitSide
+	}{{f.baseTipSHA, baseTip}, {f.headSHA, head}} {
+		if !side.entry.found {
+			f.ic.logger.Debug("base schema freshness: schema path is absent at this commit, so it has no symlinks to follow there",
+				"repo", f.repo, "schema_path", schemaPath, "commit", side.ref)
+			continue
+		}
+		links, err := f.discoveredLinks(ctx, side.ref, schemaPath, side.entry.entry)
+		if err != nil {
+			return "", false, fmt.Errorf("list symlinks at %s: %w", side.ref, err)
+		}
+		for _, link := range links {
+			target, err := f.symlinkTarget(ctx, link)
+			if err != nil {
+				return "", false, err
+			}
+			if compared[target] {
+				continue
+			}
+			compared[target] = true
+			targetChanged, err := f.targetChanged(ctx, link.Path, target)
+			if err != nil {
+				return "", false, err
+			}
+			if targetChanged {
+				f.ic.logger.Info("base schema freshness: symlink target changed on base branch",
+					"repo", f.repo, "schema_path", schemaPath, "symlink", link.Path, "symlink_commit", side.ref,
+					"target", target, "merge_base_sha", f.mergeBaseSHA, "base_tip_sha", f.baseTipSHA, "head_sha", f.headSHA)
+				return target, true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
+// discoveredLinks returns the symlinks schema discovery reads through for
+// schemaPath at ref, whose entry there is entry: the path itself when it is a
+// symlink to the schema root, and the symlinks directly inside the schema
+// root, which discovery reads as namespaces.
+func (f *schemaSymlinkFollower) discoveredLinks(ctx context.Context, ref, schemaPath string, entry TreeEntry) ([]TreeEntry, error) {
+	switch {
+	case entry.Type == "tree":
+		return f.directSymlinks(ctx, schemaPath, entry.SHA)
+	case entry.Mode == gitSymlinkMode:
+		link := TreeEntry{Path: schemaPath, Mode: entry.Mode, Type: entry.Type, SHA: entry.SHA}
+		root, err := f.symlinkTarget(ctx, link)
+		if err != nil {
+			return nil, err
+		}
+		rootSide, err := f.sideAt(ctx, ref, root)
+		if err != nil {
+			return nil, fmt.Errorf("resolve symlink %s target %s: %w", schemaPath, root, err)
+		}
+		if !rootSide.found || rootSide.entry.Type != "tree" {
+			f.ic.logger.Debug("base schema freshness: schema path symlink does not name a directory at this commit, so only its own target is compared",
+				"repo", f.repo, "schema_path", schemaPath, "target", root, "commit", ref, "target_found", rootSide.found)
+			return []TreeEntry{link}, nil
+		}
+		namespaces, err := f.directSymlinks(ctx, root, rootSide.entry.SHA)
+		if err != nil {
+			return nil, err
+		}
+		return append([]TreeEntry{link}, namespaces...), nil
+	default:
+		return nil, nil
+	}
+}
+
+// directSymlinks lists the symlinks directly inside the tree treeSHA at dir
+// with one shallow, cached tree read.
+func (f *schemaSymlinkFollower) directSymlinks(ctx context.Context, dir, treeSHA string) ([]TreeEntry, error) {
+	entries, err := f.ic.treeLevel(ctx, f.repo, treeSHA, f.levelCache)
+	if err != nil {
+		return nil, fmt.Errorf("list %s in repo %s: %w", dir, f.repo, err)
+	}
+	var links []TreeEntry
+	for _, entry := range entries {
+		if entry.Mode == gitSymlinkMode {
+			entry.Path = path.Join(dir, entry.Path)
+			links = append(links, entry)
+		}
+	}
+	return links, nil
+}
+
+// targetChanged reports whether target, the target of the symlink at
+// linkPath, has a different Git object at the base tip than at the merge
+// base.
+func (f *schemaSymlinkFollower) targetChanged(ctx context.Context, linkPath, target string) (bool, error) {
+	mergeBase, err := f.sideAt(ctx, f.mergeBaseSHA, target)
+	if err != nil {
+		return false, fmt.Errorf("resolve symlink %s target %s at merge base %s: %w", linkPath, target, f.mergeBaseSHA, err)
+	}
+	baseTip, err := f.sideAt(ctx, f.baseTipSHA, target)
+	if err != nil {
+		return false, fmt.Errorf("resolve symlink %s target %s at base tip %s: %w", linkPath, target, f.baseTipSHA, err)
+	}
+	return !sameGitObject(mergeBase, baseTip), nil
+}
+
+// symlinkTarget returns link's repo-relative target, reading its text once
+// per distinct blob within maxSchemaSymlinkReads, through the installation's
+// blob cache.
+func (f *schemaSymlinkFollower) symlinkTarget(ctx context.Context, link TreeEntry) (string, error) {
+	text, ok := f.symlinkText[link.SHA]
+	if !ok {
+		if len(f.symlinkText) >= maxSchemaSymlinkReads {
+			return "", fmt.Errorf("schema paths in repo %s hold more than the %d distinct symlinks a comparison reads", f.repo, maxSchemaSymlinkReads)
+		}
+		var err error
+		text, err = f.ic.cachedBlobContent(ctx, f.repo, link.SHA, func(ctx context.Context) (string, error) {
+			return f.ic.FetchBlobContent(ctx, f.repo, link.SHA)
+		})
+		if err != nil {
+			return "", fmt.Errorf("read symlink %s in repo %s: %w", link.Path, f.repo, err)
+		}
+		f.symlinkText[link.SHA] = text
+	}
+	return symlinkTargetPath(f.repo, link.Path, text)
 }
 
 // maxSchemaSymlinkReads bounds how many distinct symlinks a schema change

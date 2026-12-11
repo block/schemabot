@@ -643,22 +643,45 @@ func attributeValueString(value attribute.Value) string {
 	}
 }
 
-// Paging snapshots require complete, valid quota headers and an installation
-// identity. Diagnostic samples remain available when reset metadata is absent.
+// Paging snapshots require complete, valid quota headers, an installation
+// identity, and an HTTP status that can be trusted to describe the caller's
+// authenticated quota. Diagnostic samples remain available when reset metadata
+// is absent, while 5xx and 401 responses record only the request error.
 func TestGitHubTransportQuotaSnapshots(t *testing.T) {
 	tests := []struct {
-		name         string
-		change       func(http.Header)
-		installation int64
-		app          string
-		wantSnapshot bool
+		name              string
+		statusCode        int
+		change            func(http.Header)
+		installation      int64
+		app               string
+		wantSnapshot      bool
+		wantRemaining     int64
+		wantNoDiagnostics bool
 	}{
-		{name: "valid", installation: 42, app: "example-app", wantSnapshot: true},
-		{name: "zero remaining", installation: 42, app: "example-app", wantSnapshot: true, change: func(h http.Header) { h.Set(headerRateLimitRemaining, "0") }},
+		{name: "valid", installation: 42, app: "example-app", wantSnapshot: true, wantRemaining: 1999},
+		{name: "zero remaining", installation: 42, app: "example-app", wantSnapshot: true, wantRemaining: 0, change: func(h http.Header) { h.Set(headerRateLimitRemaining, "0") }},
+		{name: "403 primary limit exhausted", statusCode: http.StatusForbidden, installation: 42, app: "example-app", wantSnapshot: true, wantRemaining: 0, change: func(h http.Header) { h.Set(headerRateLimitRemaining, "0") }},
+		{name: "429 primary limit exhausted", statusCode: http.StatusTooManyRequests, installation: 42, app: "example-app", wantSnapshot: true, wantRemaining: 0, change: func(h http.Header) { h.Set(headerRateLimitRemaining, "0") }},
+		{name: "401 unauthorized fallback headers", statusCode: http.StatusUnauthorized, installation: 42, app: "example-app", wantNoDiagnostics: true, change: func(h http.Header) {
+			h.Set(headerRateLimitLimit, "60")
+			h.Set(headerRateLimitRemaining, "60")
+		}},
+		{name: "500 internal server error fallback headers", statusCode: http.StatusInternalServerError, installation: 42, app: "example-app", wantNoDiagnostics: true, change: func(h http.Header) {
+			h.Set(headerRateLimitLimit, "60")
+			h.Set(headerRateLimitRemaining, "60")
+		}},
+		{name: "502 bad gateway fallback headers", statusCode: http.StatusBadGateway, installation: 42, app: "example-app", wantNoDiagnostics: true, change: func(h http.Header) {
+			h.Set(headerRateLimitLimit, "60")
+			h.Set(headerRateLimitRemaining, "60")
+		}},
+		{name: "503 service unavailable fallback headers", statusCode: http.StatusServiceUnavailable, installation: 42, app: "example-app", wantNoDiagnostics: true, change: func(h http.Header) {
+			h.Set(headerRateLimitLimit, "60")
+			h.Set(headerRateLimitRemaining, "60")
+		}},
 		{name: "missing reset", installation: 42, app: "example-app", change: func(h http.Header) { h.Del(headerRateLimitReset) }},
 		{name: "malformed reset", installation: 42, app: "example-app", change: func(h http.Header) { h.Set(headerRateLimitReset, "tomorrow") }},
 		{name: "expired reset", installation: 42, app: "example-app", change: func(h http.Header) { h.Set(headerRateLimitReset, "1") }},
-		{name: "malformed remaining", installation: 42, app: "example-app", change: func(h http.Header) { h.Set(headerRateLimitRemaining, "unknown") }},
+		{name: "malformed remaining", installation: 42, app: "example-app", wantNoDiagnostics: true, change: func(h http.Header) { h.Set(headerRateLimitRemaining, "unknown") }},
 		{name: "negative remaining", installation: 42, app: "example-app", change: func(h http.Header) { h.Set(headerRateLimitRemaining, "-1") }},
 		{name: "over limit", installation: 42, app: "example-app", change: func(h http.Header) { h.Set(headerRateLimitRemaining, "15001") }},
 		{name: "zero limit", installation: 42, app: "example-app", change: func(h http.Header) { h.Set(headerRateLimitLimit, "0") }},
@@ -672,6 +695,10 @@ func TestGitHubTransportQuotaSnapshots(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reader := newGitHubMetricsTestReader(t)
+			statusCode := tt.statusCode
+			if statusCode == 0 {
+				statusCode = http.StatusOK
+			}
 			rt := NewMetricsTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				header := http.Header{}
 				header.Set(headerRateLimitLimit, "15000")
@@ -682,7 +709,7 @@ func TestGitHubTransportQuotaSnapshots(t *testing.T) {
 				if tt.change != nil {
 					tt.change(header)
 				}
-				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader("{}")), Request: req}, nil
+				return &http.Response{StatusCode: statusCode, Header: header, Body: io.NopCloser(strings.NewReader("{}")), Request: req}, nil
 			}), tt.installation, func() string { return tt.app })
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.github.com/repos/octocat/hello-world/pulls/1", nil)
 			require.NoError(t, err)
@@ -693,7 +720,7 @@ func TestGitHubTransportQuotaSnapshots(t *testing.T) {
 			var data metricdata.ResourceMetrics
 			require.NoError(t, reader.Collect(t.Context(), &data))
 			maxAge := time.Since(beforeResponse).Seconds()
-			var snapshots, ages int
+			var snapshots, ages, diagnostics int
 			for _, scope := range data.ScopeMetrics {
 				for _, m := range scope.Metrics {
 					if m.Name == "schemabot.github.rate_limit.observation_age_seconds" {
@@ -715,6 +742,11 @@ func TestGitHubTransportQuotaSnapshots(t *testing.T) {
 							assert.LessOrEqual(t, point.Value, maxAge)
 						}
 					}
+					if m.Name == "schemabot.github.rate_limit.limit" || m.Name == "schemabot.github.rate_limit.used" {
+						gauge, ok := m.Data.(metricdata.Gauge[int64])
+						require.True(t, ok)
+						diagnostics += len(gauge.DataPoints)
+					}
 					if m.Name != "schemabot.github.rate_limit.remaining" {
 						continue
 					}
@@ -723,16 +755,13 @@ func TestGitHubTransportQuotaSnapshots(t *testing.T) {
 					for _, point := range gauge.DataPoints {
 						op, _ := point.Attributes.Value("operation")
 						if op.AsString() != metrics.GitHubOperationRateLimitSnapshot {
+							diagnostics++
 							continue
 						}
 						snapshots++
 						_, hasRepository := point.Attributes.Value("repository")
 						assert.False(t, hasRepository)
-						if tt.name == "zero remaining" {
-							assert.Zero(t, point.Value)
-						} else {
-							assert.Equal(t, int64(1999), point.Value)
-						}
+						assert.Equal(t, tt.wantRemaining, point.Value)
 					}
 				}
 			}
@@ -743,8 +772,150 @@ func TestGitHubTransportQuotaSnapshots(t *testing.T) {
 				assert.Zero(t, snapshots)
 				assert.Zero(t, ages)
 			}
+			if tt.wantNoDiagnostics {
+				assert.Zero(t, diagnostics)
+			} else {
+				assert.Equal(t, 3, diagnostics)
+			}
 		})
 	}
+}
+
+// A 5xx server error or 401 response carrying unauthenticated fallback headers
+// (limit 60, remaining 60, unrelated reset window) still increments the request
+// error counter, but leaves both the installation quota snapshot and diagnostic
+// rate-limit gauges untouched. A later 403 quota exhaustion response still
+// updates the snapshot to 0.
+func TestGitHubRateLimitTransportIgnoresUntrustworthyStatusQuotaHeaders(t *testing.T) {
+	reader := newGitHubMetricsTestReader(t)
+	installReset := time.Now().Add(30 * time.Minute).Unix()
+	fallbackReset := time.Now().Add(time.Hour).Unix()
+
+	type stubResponse struct {
+		statusCode int
+		limit      string
+		remaining  string
+		used       string
+		reset      int64
+	}
+	responses := []stubResponse{
+		{statusCode: http.StatusOK, limit: "50000", remaining: "49620", used: "380", reset: installReset},
+		{statusCode: http.StatusInternalServerError, limit: "60", remaining: "60", used: "0", reset: fallbackReset},
+		{statusCode: http.StatusUnauthorized, limit: "60", remaining: "60", used: "0", reset: fallbackReset},
+		{statusCode: http.StatusForbidden, limit: "50000", remaining: "0", used: "50000", reset: installReset},
+	}
+	var call int
+	rt := NewMetricsTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		r := responses[call]
+		call++
+		header := http.Header{}
+		header.Set(headerRateLimitResource, "core")
+		header.Set(headerRateLimitLimit, r.limit)
+		header.Set(headerRateLimitRemaining, r.remaining)
+		header.Set(headerRateLimitUsed, r.used)
+		header.Set(headerRateLimitReset, strconv.FormatInt(r.reset, 10))
+		return &http.Response{
+			StatusCode: r.statusCode,
+			Header:     header,
+			Body:       io.NopCloser(strings.NewReader("{}")),
+			Request:    req,
+		}, nil
+	}), 42, func() string { return "example-app" })
+
+	send := func() {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.github.com/rate_limit", nil)
+		require.NoError(t, err)
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	}
+
+	collectGauges := func() (snapshotRemaining int64, diagLimit, diagRemaining, diagUsed int64, requestCounts map[string]int64) {
+		t.Helper()
+		var data metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(t.Context(), &data))
+		requestCounts = make(map[string]int64)
+		var sawSnapshot, sawDiagLimit, sawDiagRemaining, sawDiagUsed bool
+		for _, scope := range data.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				switch m.Name {
+				case "schemabot.github.requests_total":
+					sum, ok := m.Data.(metricdata.Sum[int64])
+					require.True(t, ok)
+					for _, dp := range sum.DataPoints {
+						st, _ := dp.Attributes.Value("status")
+						requestCounts[st.AsString()] += dp.Value
+					}
+				case "schemabot.github.rate_limit.limit":
+					gauge, ok := m.Data.(metricdata.Gauge[int64])
+					require.True(t, ok)
+					for _, dp := range gauge.DataPoints {
+						if op, _ := dp.Attributes.Value("operation"); op.AsString() == metrics.GitHubOperationFetchRateLimit {
+							diagLimit = dp.Value
+							sawDiagLimit = true
+						}
+					}
+				case "schemabot.github.rate_limit.remaining":
+					gauge, ok := m.Data.(metricdata.Gauge[int64])
+					require.True(t, ok)
+					for _, dp := range gauge.DataPoints {
+						op, _ := dp.Attributes.Value("operation")
+						switch op.AsString() {
+						case metrics.GitHubOperationRateLimitSnapshot:
+							snapshotRemaining = dp.Value
+							sawSnapshot = true
+						case metrics.GitHubOperationFetchRateLimit:
+							diagRemaining = dp.Value
+							sawDiagRemaining = true
+						}
+					}
+				case "schemabot.github.rate_limit.used":
+					gauge, ok := m.Data.(metricdata.Gauge[int64])
+					require.True(t, ok)
+					for _, dp := range gauge.DataPoints {
+						if op, _ := dp.Attributes.Value("operation"); op.AsString() == metrics.GitHubOperationFetchRateLimit {
+							diagUsed = dp.Value
+							sawDiagUsed = true
+						}
+					}
+				}
+			}
+		}
+		require.True(t, sawSnapshot, "expected installation quota snapshot")
+		require.True(t, sawDiagLimit, "expected diagnostic limit gauge")
+		require.True(t, sawDiagRemaining, "expected diagnostic remaining gauge")
+		require.True(t, sawDiagUsed, "expected diagnostic used gauge")
+		return snapshotRemaining, diagLimit, diagRemaining, diagUsed, requestCounts
+	}
+
+	// Baseline 200 OK establishes the installation's real quota.
+	send()
+	// 500 and 401 with unauthenticated 60/60 headers must not overwrite it.
+	send()
+	send()
+
+	snapshotRemaining, diagLimit, diagRemaining, diagUsed, requestCounts := collectGauges()
+	assert.Equal(t, int64(49620), snapshotRemaining)
+	assert.Equal(t, int64(50000), diagLimit)
+	assert.Equal(t, int64(49620), diagRemaining)
+	assert.Equal(t, int64(380), diagUsed)
+	assert.Equal(t, map[string]int64{
+		metrics.GitHubRequestStatusSuccess: 1,
+		metrics.GitHubRequestStatusError:   2,
+	}, requestCounts)
+
+	// Genuine 403 primary quota exhaustion must still update the snapshot and gauges.
+	send()
+	snapshotRemaining, diagLimit, diagRemaining, diagUsed, requestCounts = collectGauges()
+	assert.Zero(t, snapshotRemaining)
+	assert.Equal(t, int64(50000), diagLimit)
+	assert.Zero(t, diagRemaining)
+	assert.Equal(t, int64(50000), diagUsed)
+	assert.Equal(t, map[string]int64{
+		metrics.GitHubRequestStatusSuccess: 1,
+		metrics.GitHubRequestStatusError:   3,
+	}, requestCounts)
 }
 
 // Every route the transport names is counted as a read, a write, or an auth

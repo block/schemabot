@@ -127,6 +127,9 @@ type retentionApplyLogStore struct {
 	failAfter int
 	counted   int64
 	countErr  error
+	// blockCount makes a count wait until its context ends, as a count over a
+	// large backlog would.
+	blockCount bool
 
 	deleteCalls []deleteCall
 	countCalls  []time.Duration
@@ -156,8 +159,12 @@ func retentionCursorFromCall(call int) storage.ApplyLogPurgeCursor {
 	return storage.ApplyLogPurgeCursor{ApplyID: int64(100 + call)}
 }
 
-func (s *retentionApplyLogStore) CountForSettledAppliesOlderThan(_ context.Context, age time.Duration) (int64, error) {
+func (s *retentionApplyLogStore) CountForSettledAppliesOlderThan(ctx context.Context, age time.Duration) (int64, error) {
 	s.countCalls = append(s.countCalls, age)
+	if s.blockCount {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
 	return s.counted, s.countErr
 }
 
@@ -329,7 +336,8 @@ func TestStorageRetentionPassKeepsTheWebhookEventsCursorOnAFailure(t *testing.T)
 	}, events.cursors)
 }
 
-// A dry run reports how many rows a real pass would delete and deletes none.
+// A dry run reports how many rows a real pass would delete, as an estimate as
+// of that pass, and deletes none.
 func TestStorageRetentionPassDryRunCountsAndDeletesNothing(t *testing.T) {
 	events := &retentionWebhookStore{counted: 1234, batches: []int64{3}}
 	svc, logs := newRetentionService(t, StorageRetentionConfig{}, &retentionApplyStore{}, events)
@@ -340,8 +348,10 @@ func TestStorageRetentionPassDryRunCountsAndDeletesNothing(t *testing.T) {
 
 	assert.Empty(t, events.deleteCalls, "a dry run never deletes")
 	assert.Equal(t, []time.Duration{168 * time.Hour}, events.countCalls)
-	complete := logEntries(t, logs, "storage retention pass complete")
+	assert.Empty(t, logEntries(t, logs, "storage retention pass complete"), "a dry run does not read as a pass that deleted")
+	complete := logEntries(t, logs, "storage retention dry run complete")
 	require.Len(t, complete, 1, logs.String())
+	assert.Equal(t, "storage retention dry run complete; rows_would_delete is an estimate as of this pass, and nothing was deleted", complete[0]["msg"])
 	assert.Equal(t, "webhook_events", complete[0]["table"])
 	assert.InDelta(t, 1234, complete[0]["rows_would_delete"], 0)
 	assert.NotContains(t, complete[0], "rows_deleted")
@@ -405,10 +415,38 @@ func TestStorageRetentionDryRunCountGivesUpAtItsDeadline(t *testing.T) {
 	assert.Equal(t, "webhook_events", timedOut[0]["table"])
 	assert.Equal(t, "WARN", timedOut[0]["level"])
 	assert.Equal(t, "10ms", timedOut[0]["count_timeout"])
-	complete := logEntries(t, logs, "storage retention pass complete")
+	assert.NotContains(t, timedOut[0], "rows_would_delete", "an unavailable count is not reported as a figure")
+	complete := logEntries(t, logs, "storage retention dry run complete")
 	require.Len(t, complete, 1, logs.String())
 	assert.Equal(t, "apply_logs", complete[0]["table"])
 	assert.InDelta(t, 4, complete[0]["rows_would_delete"], 0)
+}
+
+// The apply log count, which reads every entry of a first backlog, gives up at
+// the same deadline. The pass reports that count as unavailable, with no
+// figure for apply_logs at all, after reporting the webhook inbox's figure.
+func TestStorageRetentionDryRunApplyLogCountGivesUpAtItsDeadline(t *testing.T) {
+	events := &retentionWebhookStore{counted: 6}
+	applyLogs := &retentionApplyLogStore{blockCount: true}
+	svc, logs := newRetentionServiceWithApplyLogs(t, StorageRetentionConfig{}, &retentionApplyStore{}, events, applyLogs)
+	settings := deletingSettingsWithApplyLogs()
+	settings.dryRun = true
+	settings.countTimeout = 10 * time.Millisecond
+
+	err := svc.purgeTables(t.Context(), settings)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	timedOut := logEntries(t, logs, "storage retention dry run could not count")
+	require.Len(t, timedOut, 1, logs.String())
+	assert.Equal(t, "apply_logs", timedOut[0]["table"])
+	assert.Equal(t, "WARN", timedOut[0]["level"])
+	assert.Contains(t, timedOut[0]["msg"], "the count is unavailable for this pass")
+	assert.NotContains(t, timedOut[0], "rows_would_delete", "an unavailable count is not reported as a figure")
+	complete := logEntries(t, logs, "storage retention dry run complete")
+	require.Len(t, complete, 1, logs.String())
+	assert.Equal(t, "webhook_events", complete[0]["table"])
+	assert.InDelta(t, 6, complete[0]["rows_would_delete"], 0)
+	assert.Empty(t, logEntries(t, logs, "storage retention pass failed"), "a count that runs out of time is a warning, not a failure")
 }
 
 // Losing the election is the expected outcome on every instance but one, so
@@ -587,7 +625,10 @@ func TestStorageRetentionPassNeverPurgesApplyLogsWhenTheWindowIsUnset(t *testing
 			require.Len(t, skipped, 1, logs.String())
 			assert.Equal(t, "DEBUG", skipped[0]["level"])
 			assert.Equal(t, "apply_logs", skipped[0]["table"])
-			for _, entry := range logEntries(t, logs, "storage retention pass complete") {
+			complete := append(logEntries(t, logs, "storage retention pass complete"),
+				logEntries(t, logs, "storage retention dry run complete")...)
+			require.Len(t, complete, 1, logs.String())
+			for _, entry := range complete {
 				assert.Equal(t, "webhook_events", entry["table"])
 			}
 		})
@@ -636,7 +677,7 @@ func TestStorageRetentionPassDryRunCountsApplyLogs(t *testing.T) {
 
 	assert.Empty(t, applyLogs.deleteCalls, "a dry run never deletes")
 	assert.Equal(t, []time.Duration{2160 * time.Hour}, applyLogs.countCalls)
-	complete := logEntries(t, logs, "storage retention pass complete")
+	complete := logEntries(t, logs, "storage retention dry run complete")
 	require.Len(t, complete, 2, logs.String())
 	assert.Equal(t, "apply_logs", complete[1]["table"])
 	assert.InDelta(t, 77, complete[1]["rows_would_delete"], 0)

@@ -107,6 +107,38 @@ service Tern {
     };
   }
 
+  // ListPendingDrops lists the tables held in the pending drops quarantine of
+  // the server a database's target runs on, with the source table and apply
+  // the quarantine log records for each copy.
+  //
+  // It is read-only. A target whose engine has no pending drops quarantine
+  // returns FAILED_PRECONDITION, and a data plane that predates this RPC
+  // returns UNIMPLEMENTED.
+  rpc ListPendingDrops(ListPendingDropsRequest) returns (ListPendingDropsResponse) {
+    option (google.api.http) = {
+      get: "/v1/pending-drops"
+    };
+  }
+
+  // RestorePendingDrop renames the copies of a drop in the pending drops
+  // quarantine of the target's server back to the tables their quarantine log
+  // records name, and deletes the records. It covers only the copies from
+  // schemas the target serves. With check_only it checks every copy and
+  // renames none; a restore then names the copies the check returned, and is
+  // refused unless they are still exactly the drop's copies.
+  //
+  // The caller makes sure no apply can run on the database while it restores.
+  // A refusal changes nothing and is reported in the response, not as an
+  // error. A target whose engine has no pending drops quarantine returns
+  // FAILED_PRECONDITION, and a data plane that predates this RPC returns
+  // UNIMPLEMENTED.
+  rpc RestorePendingDrop(RestorePendingDropRequest) returns (RestorePendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/restore"
+      body: "*"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -455,6 +487,137 @@ message ResolveNamespacesResponse {
   string scope = 2;
 }
 
+// ListPendingDropsRequest selects the target whose server's pending drops
+// quarantine to list.
+message ListPendingDropsRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to read.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+}
+
+// ListPendingDropsResponse is the tables in a server's pending drops
+// quarantine and the policy that governs them.
+message ListPendingDropsResponse {
+  // copies lists the quarantined tables, newest first.
+  repeated PendingDropCopy copies = 1;
+  // quarantine_enabled reports whether the deployment that executes against
+  // this target quarantines DROP TABLE. When it is false, a DROP TABLE runs as
+  // written and the copies listed predate the change.
+  bool quarantine_enabled = 2;
+  // retention_seconds is how long the deployment keeps a copy before its
+  // cleaner drops it. It is zero when the deployment does not report it.
+  int64 retention_seconds = 3;
+  // cleanup says what the deployment's cleaner does with a copy once its
+  // retention expires.
+  PendingDropsCleanup cleanup = 4;
+}
+
+// PendingDropsCleanup is what a deployment's cleaner does with an expired copy.
+enum PendingDropsCleanup {
+  // The deployment does not report its cleanup.
+  PENDING_DROPS_CLEANUP_UNSPECIFIED = 0;
+  // The cleaner drops expired copies.
+  PENDING_DROPS_CLEANUP_DROPS = 1;
+  // The cleaner runs in dry-run mode: it logs expired copies and keeps them.
+  PENDING_DROPS_CLEANUP_DRY_RUN = 2;
+  // This deployment does not reap the target. The quarantine belongs to the
+  // server, so another deployment's cleaner, or this one's for another target
+  // on the server, can still drop its copies.
+  PENDING_DROPS_CLEANUP_OFF = 3;
+}
+
+// PendingDropCopy is one table in a server's pending drops quarantine.
+message PendingDropCopy {
+  // table is the copy's name in the pending drops database.
+  string table = 1;
+  // quarantined_at is when the copy was made, read from its name, in RFC 3339
+  // UTC. It is empty for a name without a timestamp, which the cleaner never
+  // drops.
+  string quarantined_at = 2;
+  // source_schema and source_table name the table the copy was made from, and
+  // apply_identifier the apply that made it, as the quarantine log records
+  // them. They are empty when the log has no record of the copy.
+  string source_schema = 3;
+  string source_table = 4;
+  string apply_identifier = 5;
+  // rows is the server's estimate of the copy's row count.
+  int64 rows = 6;
+  // bytes is the space the copy's data and indexes take on disk.
+  int64 bytes = 7;
+  // drop_id is the copy's drop identifier, as the quarantine log records it.
+  // It is empty when the log has no record of the copy, or recorded it before
+  // drop identifiers existed.
+  string drop_id = 8;
+}
+
+// RestorePendingDropRequest names the copy to restore and the quarantine log
+// record the caller expects it to have.
+message RestorePendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to restore on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // drop_id names the drop, as the quarantine log records it.
+  string drop_id = 5;
+  // check_only checks every copy the restore would rename, and renames none.
+  bool check_only = 6;
+  // tables are the copies a check returned, which the restore renames. The
+  // restore is refused unless they are exactly the drop's copies on the
+  // target. Ignored with check_only.
+  repeated string tables = 7;
+}
+enum RestorePendingDropRefusal {
+  // The restore was not refused.
+  RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // The target holds no copy of the drop.
+  RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND = 1;
+  // The drop's copies are not the ones the check returned.
+  RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED = 2;
+  // One schema holds two copies of the drop.
+  RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES = 3;
+  // The schema a copy came from no longer exists.
+  RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING = 4;
+  // A table already holds a copy's source name.
+  RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS = 5;
+  // A cleanup pass held the cleanup lock for the whole wait.
+  RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 6;
+}
+message RestorePendingDropResponse {
+  // refusal is set when nothing changed.
+  RestorePendingDropRefusal refusal = 1;
+  // refused_copy is the copy the refusal is about, when it is about one.
+  PendingDropCopy refused_copy = 2;
+  // copies are the drop's copies on the target as they were before any
+  // rename: the ones a check would rename, or the ones a restore renamed.
+  repeated PendingDropCopy copies = 3;
+  // incomplete is true when a rename failed after the checks passed. The
+  // copies listed stay restored, and failed_table and the copies after it
+  // stay quarantined for a retry.
+  bool incomplete = 4;
+  string failed_table = 5;
+  // log_records_kept names the restored copies whose quarantine log records
+  // could not be marked restored. A later restore reads them as restored,
+  // and the cleaner deletes them after retention.
+  repeated string log_records_kept = 6;
+  // server_identity names the server the target runs on, the same through
+  // every target that reaches it, so a caller restoring on several targets
+  // can tell when two of them share a server.
+  string server_identity = 7;
+  // already_restored are the drop's copies an earlier restore already renamed
+  // back, so a retry after a lost response or a crash reports them instead
+  // of finding no copy.
+  repeated PendingDropCopy already_restored = 8;
+}
+
 // PullSchemaRequest requests a live schema export for a database route.
 message PullSchemaRequest {
   // Database name from server-side config.
@@ -730,6 +893,12 @@ message PlanRequest {
   // a dispatch or a resume) leaves it off: it plans only the namespaces its
   // source changed, so every other namespace would read as unmanaged.
   bool report_unmanaged_namespaces = 19;
+  // The shards the caller asks this plan to be applied to ahead of the rest,
+  // as a canary rollout's first step. A shard named here is that shard of
+  // every namespace the plan changes it in. Empty plans every shard together.
+  // The data plane records the narrowing on the plan it stores, and refuses
+  // it when its engine cannot apply a plan to some shards first.
+  repeated string narrow_to_shards = 20;
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses
@@ -935,6 +1104,11 @@ message ShardPlan {
   string shard = 1;
   string namespace = 2;
   repeated TableChange changes = 3;
+  // placement names where this shard's copy runs, in the engine's own terms.
+  // Operations of one apply that share a placement copy one at a time. Empty
+  // places no limit. It is a scheduling hint read at plan time, never part of
+  // what the plan changes.
+  string placement = 4;
 }
 
 // PlanResponse contains the generated schema change plan.
@@ -964,6 +1138,11 @@ message PlanResponse {
   // excludes something even when no schema directory matches it. A data
   // plane that predates the field leaves it empty.
   repeated string ignored_managed_namespaces = 10;
+  // Whether the engine that produced this plan can apply it to some of a
+  // namespace's shards before the rest, as a canary rollout does. A data plane
+  // that predates the field leaves it false, so a request to narrow the plan
+  // to some of its shards is refused rather than run on every shard.
+  bool applies_shard_subsets = 11;
 }
 
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
@@ -999,6 +1178,11 @@ message PlanDiffResponse {
   // other than the primary is not reported as excluding nothing. A data
   // plane that predates the field leaves it empty.
   repeated string ignored_managed_namespaces = 10;
+  // Whether the engine that produced this diff can apply it to some of a
+  // namespace's shards before the rest, the same capability PlanResponse
+  // reports, so a plan built from the diff states it as Plan would. A data
+  // plane that predates the field leaves it false.
+  bool applies_shard_subsets = 11;
 }
 
 // ApplyRequest requests execution of a previously generated plan.

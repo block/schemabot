@@ -166,7 +166,7 @@ func TestEnginePlanEnumTypeFileBlockedWithoutOwnership(t *testing.T) {
 	for _, change := range changes {
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 		assert.Contains(t, change.ModeReason, `the engine role lacks access to alter enum type "order_status"`)
-		assert.Contains(t, change.ModeReason, `provision with: GRANT "app_owner" TO "planner"`)
+		assert.Contains(t, change.ModeReason, `Provision with: GRANT "app_owner" TO "planner"`)
 	}
 }
 
@@ -236,7 +236,7 @@ func awaitPostgresProgressFor(t *testing.T, eng *Engine, key string) *engine.Pro
 		require.NoError(t, err)
 		return result.State.IsTerminal()
 	}, postgresApplyDeadline, 10*time.Millisecond)
-	require.True(t, finished, "PostgreSQL apply %s did not finish; last progress: %+v", key, result)
+	require.True(t, finished, "PostgreSQL apply %s did not finish. Last progress: %+v", key, result)
 	return result
 }
 
@@ -572,7 +572,7 @@ func TestEngineApplyEnumLabelAddedAfterPlanning(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, refused.State)
 	assert.Equal(t, "refused", refused.Metadata["phase"])
 	assert.False(t, refused.Retryable, "running the same statement again meets the same label")
-	assert.Equal(t, `enum type "order_status" already has label 'paid', which another change added after planning; re-plan against the current schema`, refused.ErrorMessage)
+	assert.Equal(t, `enum type "order_status" already has label 'paid', which another change added after planning. Re-plan against the current schema`, refused.ErrorMessage)
 	assert.Equal(t, []string{"new", "paid", "shipped"}, liveLabels(t, db), "the refused step changed nothing")
 
 	fresh, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
@@ -615,7 +615,7 @@ func TestEngineApplyEnumPlacementLabelRenamedAfterPlanning(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, refused.State)
 	assert.Equal(t, "refused", refused.Metadata["phase"])
 	assert.False(t, refused.Retryable, "running the same statement again meets the same missing label")
-	assert.Equal(t, `'packed' is placed next to label 'shipped', which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`, refused.ErrorMessage)
+	assert.Equal(t, `'packed' is placed next to label 'shipped', which another change renamed or removed from enum type "order_status" after planning. Re-plan against the current schema`, refused.ErrorMessage)
 	assert.Equal(t, []string{"new", "sent"}, liveLabels(t, db), "the refused step changed nothing")
 }
 
@@ -651,7 +651,7 @@ func TestEngineApplyEnumLabelRefusedWithoutOwnership(t *testing.T) {
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable)
 	assert.Contains(t, progress.ErrorMessage, `the engine role lacks access to alter enum type "order_status"`)
-	assert.Contains(t, progress.ErrorMessage, `provision with: GRANT "app_owner" TO "applier"`)
+	assert.Contains(t, progress.ErrorMessage, `Provision with: GRANT "app_owner" TO "applier"`)
 	assert.Equal(t, []string{"new", "shipped"}, liveLabels(t, db))
 }
 
@@ -839,7 +839,7 @@ func TestEngineApplyEnumTypeCreateRefusedWhenTheNameIsTaken(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, refused.State)
 	assert.Equal(t, "refused", refused.Metadata["phase"])
 	assert.False(t, refused.Retryable, "running the same create again meets the same occupied name")
-	assert.Contains(t, refused.ErrorMessage, `another type or a table took the name of enum type "order_status" after planning; re-plan`)
+	assert.Contains(t, refused.ErrorMessage, `another type or a table took the name of enum type "order_status" after planning. Re-plan`)
 	assert.Equal(t, []string{"draft"}, liveLabels(t, db))
 }
 
@@ -961,7 +961,7 @@ func TestEngineApplyLeavesNoTypeWhenTheExistingTableRefusesItsColumn(t *testing.
 	outcomes := applyPlannedSteps(t, eng, dsn, plan)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
-	assert.Equal(t, "PostgreSQL schema change failed (SQLSTATE 42701); see server logs", outcomes[0].ErrorMessage)
+	assert.Equal(t, "PostgreSQL schema change failed (SQLSTATE 42701). See the server logs", outcomes[0].ErrorMessage)
 	var types int
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_type WHERE typname = 'order_status'`).Scan(&types))
 	assert.Zero(t, types, "the type's create rolled back with the column add")

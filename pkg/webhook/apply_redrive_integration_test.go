@@ -8,6 +8,7 @@ package webhook
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -45,12 +46,51 @@ func (s *applyRedriveEvents) ClearCommandPlan(ctx context.Context, id int64, lea
 	return s.rollbackRedriveEvents.ClearCommandPlan(ctx, id, leaseToken)
 }
 
+// applyRedrivePlans delegates to the real plan store. getErr, when set, is
+// returned once by the next Get in place of the read.
+type applyRedrivePlans struct {
+	storage.PlanStore
+	getErr error
+}
+
+func (s *applyRedrivePlans) Get(ctx context.Context, planID string) (*storage.Plan, error) {
+	if err := s.getErr; err != nil {
+		s.getErr = nil
+		return nil, err
+	}
+	return s.PlanStore.Get(ctx, planID)
+}
+
+// applyRedriveLocks delegates to the real lock store. afterPin, when set, runs
+// once after a lock is acquired with its pending plan.
+type applyRedriveLocks struct {
+	storage.LockStore
+	afterPin func()
+}
+
+func (s *applyRedriveLocks) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observed string) error {
+	if err := s.LockStore.AcquireIfPendingPlanID(ctx, lock, observed); err != nil {
+		return err
+	}
+	if hook := s.afterPin; hook != nil {
+		s.afterPin = nil
+		hook()
+	}
+	return nil
+}
+
 type applyRedriveStorage struct {
 	storage.Storage
 	events *applyRedriveEvents
+	plans  *applyRedrivePlans
+	locks  *applyRedriveLocks
 }
 
 func (s *applyRedriveStorage) WebhookEvents() storage.WebhookEventStore { return s.events }
+
+func (s *applyRedriveStorage) Plans() storage.PlanStore { return s.plans }
+
+func (s *applyRedriveStorage) Locks() storage.LockStore { return s.locks }
 
 // applyRedriveFixture is a PR whose schema files add an index on `events`,
 // with the durable apply delivery that applies it and the handler that drives
@@ -61,6 +101,8 @@ type applyRedriveFixture struct {
 	h          *Handler
 	result     *planFlowResult
 	events     *applyRedriveEvents
+	plans      *applyRedrivePlans
+	locks      *applyRedriveLocks
 	schemabot  *sql.DB
 	target     *sql.DB
 	dbName     string
@@ -73,7 +115,9 @@ func newApplyRedriveFixture(t *testing.T, dbName string) *applyRedriveFixture {
 		events: &applyRedriveEvents{rollbackRedriveEvents: &rollbackRedriveEvents{}}}
 	f.svc = setupE2EServiceWithStorage(t, dbName, func(st storage.Storage) storage.Storage {
 		f.events.WebhookEventStore = st.WebhookEvents()
-		return &applyRedriveStorage{Storage: st, events: f.events}
+		f.plans = &applyRedrivePlans{PlanStore: st.Plans()}
+		f.locks = &applyRedriveLocks{LockStore: st.Locks()}
+		return &applyRedriveStorage{Storage: st, events: f.events, plans: f.plans, locks: f.locks}
 	})
 	seedPreChangeEvents(t, dbName)
 	t.Cleanup(func() {
@@ -295,7 +339,7 @@ func TestE2EApplyRedriveAfterANewerPinAnswersOutOfDate(t *testing.T) {
 func TestE2EApplyRedriveAfterAnUnfinishedPostPostsThePendingConfirmationOnce(t *testing.T) {
 	f := newApplyRedriveFixture(t, "webhook_apply_redrive_unposted")
 	f.pause(t)
-	f.events.stopAfterPostingMark = true
+	f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
 	first := f.claim(t)
 	retry, err := f.apply(t, first)
 	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
@@ -400,4 +444,226 @@ func TestE2EAutomaticApplyRedrivePlansAgain(t *testing.T) {
 	awaitApplyState(t, f.svc, started.ID, state.Apply.Completed)
 	assert.Nil(t, f.progress(t), "the hand-over leaves no record for a later attempt to resume")
 	assert.Zero(t, f.pendingConfirmations(), "the automatic apply never asked for confirmation")
+}
+
+// An attempt stops after it marked the post of a pending confirmation whose
+// comment disclosed an unfinished copy the apply discards. Storage does not
+// keep that disclosure, so the re-drive posts no comment that would omit it:
+// it releases the pin, clears the record, and stays retryable so the next
+// attempt plans from the top.
+func TestE2EApplyRedriveWithADisclosedCopyReleasesThePin(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_copies")
+	f.pause(t)
+	f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
+	first := f.claim(t)
+	retry, err := f.apply(t, first)
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	assert.True(t, retry)
+	_, err = f.schemabot.ExecContext(t.Context(),
+		"UPDATE locks SET disclosed_copies = ? WHERE database_name = ?", `[{"namespace":"`+f.dbName+`","tables":["events"]}]`, f.dbName)
+	require.NoError(t, err)
+
+	retry, err = f.apply(t, f.redrive(t, first))
+	require.Error(t, err, "a comment that disclosed a discarded copy cannot be rebuilt from storage")
+	assert.True(t, retry, "the delivery stays retryable so the next attempt plans from the top")
+	assert.Zero(t, f.pendingConfirmations(), "no comment is posted that omits the discarded copy")
+	assert.Nil(t, f.lock(t), "the pin is released rather than left for a confirmation nobody was shown")
+	assert.Nil(t, f.progress(t), "the recorded plan is cleared")
+}
+
+// An attempt pins a plan for apply-confirm and then fails to record that plan
+// on its delivery. No later attempt could find the pin, so the attempt
+// releases it and posts nothing, and the delivery stays retryable.
+func TestE2EApplyWhoseRecordFailsReleasesThePin(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_record_fails")
+	f.pause(t)
+	f.events.recordPlanErr = errors.New("storage unavailable")
+
+	retry, err := f.apply(t, f.claim(t))
+	require.Error(t, err)
+	assert.True(t, retry)
+	assert.Nil(t, f.lock(t), "a pin no later attempt could find is released")
+	assert.Nil(t, f.progress(t), "nothing is recorded")
+	assert.Zero(t, f.pendingConfirmations(), "nothing is posted")
+}
+
+// GitHub refuses the pending confirmation's comment. The pin outlives no
+// comment, so the attempt releases it and clears its record, and the retry
+// plans from the top rather than answering that the plan is out of date.
+func TestE2EApplyWhosePendingConfirmationFailsToPostReleasesThePinAndClearsTheRecord(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_post_fails")
+	f.pause(t)
+	footer := pendingConfirmationFooter
+	f.result.FailCommentPostContaining.Store(&footer)
+
+	retry, err := f.apply(t, f.claim(t))
+	require.Error(t, err)
+	assert.True(t, retry)
+	assert.Nil(t, f.lock(t), "the pin is released")
+	assert.Nil(t, f.progress(t), "the record is cleared, so the retry plans from the top")
+	assert.Zero(t, f.pendingConfirmations())
+}
+
+// The automatic apply cannot read back the plan it just made, so it cannot
+// compare it with the plan the PR showed. It waits for apply-confirm instead:
+// the check record is stored, the plan is pinned and recorded on the
+// delivery, and the pending confirmation names why it stopped.
+func TestE2EAutomaticApplyWithAnUnreadablePlanWaitsForConfirmation(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_plan_unreadable")
+	f.locks.afterPin = func() { f.plans.getErr = errors.New("storage unavailable") }
+
+	retry, err := f.apply(t, f.claim(t))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	body := awaitCommentContaining(t, f.result, pendingConfirmationFooter)
+	assert.Contains(t, body, "The plan this apply would be checked against could not be read")
+	requireNoApplies(t, f.svc, f.dbName)
+	pinned := f.lock(t)
+	require.NotNil(t, pinned)
+	progress := f.progress(t)
+	require.NotNil(t, progress, "the pause is recorded so a re-drive resumes it")
+	assert.Equal(t, pinned.PendingPlanID, progress.PlanID)
+	var checks int
+	require.NoError(t, f.schemabot.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM checks WHERE database_name = ?", f.dbName).Scan(&checks))
+	assert.Equal(t, 1, checks, "the check record is stored before the pause is acknowledged")
+}
+
+// An attempt loses its delivery at the posting mark while the attempt that
+// now holds the delivery has already marked the same plan as posting. The
+// displaced attempt writes nothing to the plan, so the holder's mark stays
+// and the plan still reads as one whose comment may be on the PR.
+func TestE2EApplyAttemptThatLostItsDeliveryLeavesThePlansPostingMark(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_posting_mark")
+	f.pause(t)
+	var planID string
+	f.events.afterRecordPlan = func(ctx context.Context) {
+		lock, err := f.svc.Storage().Locks().Get(ctx, f.dbName, "mysql")
+		require.NoError(t, err)
+		require.NotNil(t, lock)
+		planID = lock.PendingPlanID
+		require.NoError(t, f.svc.Storage().Plans().MarkPosting(ctx, []string{planID}), "the holder marks the plan as posting")
+	}
+	f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
+
+	retry, err := f.apply(t, f.claim(t))
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	assert.True(t, retry)
+	require.NotEmpty(t, planID)
+	plan, err := f.svc.Storage().Plans().Get(t.Context(), planID)
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	assert.NotNil(t, plan.PostingAt, "the holder's posting mark is left as it is")
+	assert.Zero(t, f.pendingConfirmations(), "the displaced attempt posts nothing")
+}
+
+// GitHub refuses the pending confirmation's comment after another driver
+// claimed the delivery. That driver resumes from the same recorded plan, so
+// the displaced attempt leaves the pin and the record, and the holder posts
+// the pending confirmation once.
+func TestE2EApplyFailedPostAfterLosingTheDeliveryLeavesThePin(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_post_failed_displaced")
+	f.pause(t)
+	footer := pendingConfirmationFooter
+	f.result.FailCommentPostContaining.Store(&footer)
+	first := f.claim(t)
+	var second *storage.WebhookEvent
+	f.events.afterPostingMark = func(context.Context) { second = f.redrive(t, first) }
+
+	retry, err := f.apply(t, first)
+	require.Error(t, err)
+	assert.True(t, retry)
+	require.NotNil(t, second)
+	require.NotNil(t, second.CommandProgress)
+	lock := f.lock(t)
+	require.NotNil(t, lock, "the displaced attempt leaves the recorded pin")
+	assert.Equal(t, second.CommandProgress.PlanID, lock.PendingPlanID)
+
+	f.result.FailCommentPostContaining.Store(nil)
+	retry, err = f.apply(t, second)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	awaitCommentContaining(t, f.result, pendingConfirmationFooter)
+	assert.Equal(t, 1, f.pendingConfirmations())
+}
+
+// Another command on the PR pins a newer plan after this attempt pinned its
+// own and before it posted the pending confirmation. The attempt posts no
+// confirmation for a plan the lock no longer offers: it answers that its plan
+// is out of date and leaves the newer pin.
+func TestE2EApplyWhosePinIsReplacedBeforeThePostAnswersOutOfDate(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_repinned_before_post")
+	f.pause(t)
+	f.events.afterPostingMark = func(ctx context.Context) {
+		require.NoError(t, f.svc.Storage().Locks().Acquire(ctx, &storage.Lock{
+			DatabaseName: f.dbName, DatabaseType: "mysql", Owner: "octocat/hello-world#1",
+			Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: "plan-newer-apply",
+		}))
+	}
+
+	retry, err := f.apply(t, f.claim(t))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	body := awaitCommentContaining(t, f.result, "no longer the pending confirmation")
+	assert.Contains(t, body, f.outOfDateMessage())
+	assert.Zero(t, f.pendingConfirmations(), "no confirmation is posted for a plan the lock no longer offers")
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, "plan-newer-apply", lock.PendingPlanID, "the newer pin is left as it is")
+}
+
+// The pending confirmation's comment may have reached the PR without its post
+// being recorded, and an operator who saw it confirmed: an apply now runs
+// from the recorded plan under the pinned lock. The re-drive does not ask for
+// that confirmation again and keeps the lock the apply runs under.
+func TestE2EApplyRedriveAfterAnApplyStartedFromThePlanCompletesSilently(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_apply_started")
+	f.pause(t)
+	f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
+	first := f.claim(t)
+	_, err := f.apply(t, first)
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	require.Nil(t, progress.CommentPostedAt)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	plan, err := f.svc.Storage().Plans().Get(t.Context(), progress.PlanID)
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	_, err = f.svc.Storage().Applies().Create(t.Context(), &storage.Apply{
+		ApplyIdentifier: "apply_" + f.dbName, LockID: lock.ID, PlanID: plan.ID,
+		Database: f.dbName, DatabaseType: "mysql", Repository: "octocat/hello-world", PullRequest: 1,
+		Environment: "staging", InstallationID: 12345, Engine: "spirit", State: state.Apply.Running,
+	})
+	require.NoError(t, err)
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Zero(t, f.pendingConfirmations(), "the re-drive does not ask to confirm a plan that already runs")
+	kept := f.lock(t)
+	require.NotNil(t, kept, "the lock the apply runs under is kept")
+	assert.Equal(t, progress.PlanID, kept.PendingPlanID)
+}
+
+// The operator unlocked after the pending confirmation posted, and GitHub
+// refuses the re-drive's out-of-date answer. The answer is the command's only
+// outcome, so the delivery stays retryable and the next attempt posts it.
+func TestE2EApplyRedriveWhoseOutOfDateAnswerFailsStaysRetryable(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_answer_fails")
+	first := f.firstAttemptPauses(t)
+	require.NoError(t, f.svc.Storage().Locks().Release(t.Context(), f.dbName, "mysql", "octocat/hello-world#1"))
+	answer := "no longer the pending confirmation"
+	f.result.FailCommentPostContaining.Store(&answer)
+
+	second := f.redrive(t, first)
+	retry, err := f.apply(t, second)
+	require.Error(t, err)
+	assert.True(t, retry, "an answer GitHub may accept later keeps the delivery retryable")
+
+	f.result.FailCommentPostContaining.Store(nil)
+	retry, err = f.apply(t, f.redrive(t, second))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Contains(t, awaitCommentContaining(t, f.result, answer), f.outOfDateMessage())
 }

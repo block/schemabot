@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/spirit/pkg/utils"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -172,6 +173,6 @@ func disclosableTables(ctx context.Context, catalog namespaceCatalog, namespace 
 		return nil, fmt.Errorf("list the live tables of namespace %q that no schema file declares: %w", namespace, err)
 	}
 	return slices.DeleteFunc(live, func(table string) bool {
-		return ignored.Withholds(table) || engine.IsArchiveTable(table)
+		return ignored.Withholds(table) || utils.IsArchiveTable(table)
 	}), nil
 }

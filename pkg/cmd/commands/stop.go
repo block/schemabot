@@ -134,7 +134,7 @@ func stopUnsupportedRefusal(err error, applyID, environment string) (string, boo
 		return "This schema change can't be paused, and it finishes on its own. To follow it: " + progress, true
 	case apitypes.ErrCodeStopUnsupported:
 		return "This schema change can't be paused. If it is a single index build, end it with " + command("cancel") +
-			"; anything else finishes on its own. To follow it: " + progress, true
+			". Anything else finishes on its own. To follow it: " + progress, true
 	default:
 		return "", false
 	}

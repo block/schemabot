@@ -288,6 +288,8 @@ func TestEveryKnownReasonRendersWithItsCode(t *testing.T) {
 func TestPointToRenderedLogsRedirectsTheGenericReason(t *testing.T) {
 	assert.Equal(t, GenericRenderedLogs+" (error 1105)", PointToRenderedLogs(ReasonFromText("Error 1105 (HY000): something went wrong")))
 	assert.Equal(t, GenericRenderedLogs, PointToRenderedLogs(Generic))
+	assert.Equal(t, GenericRenderedLogs+" (error 1105)", PointToRenderedLogs(storedGeneric+" (error 1105)"),
+		"a reason stored under the earlier wording is still the generic one")
 }
 
 // Only the generic sentence is rewritten. A reason chosen by code already says
@@ -314,6 +316,8 @@ func TestPointToRenderedLogsLeavesEveryOtherReasonAlone(t *testing.T) {
 func TestOnShardNamesTheShardInTheGenericReason(t *testing.T) {
 	assert.Equal(t, GenericOnShard, OnShard(Generic))
 	assert.Equal(t, GenericOnShard+" (error 1105)", OnShard(ReasonFromText("Error 1105 (HY000): something went wrong")))
+	assert.Equal(t, GenericOnShard+" (error 1105)", OnShard(storedGeneric+" (error 1105)"),
+		"a reason stored under the earlier wording is still the generic one")
 }
 
 // Every other reason already says what failed and what to do, so it reads the
@@ -330,4 +334,37 @@ func TestOnShardLeavesEveryOtherReasonAlone(t *testing.T) {
 		assert.Equal(t, rendered, OnShard(rendered))
 	}
 	assert.Equal(t, "", OnShard(""))
+}
+
+// MySQL has three ways to refuse an ALTER that asked for instant DDL: the
+// operation cannot run with the requested algorithm, it cannot for a stated
+// reason, or the table has used up its instant row versions. Each is named as a
+// refusal; nothing else is.
+func TestRefusesInstantDDL(t *testing.T) {
+	for _, code := range []int{ErAlterOperationNotSupported, ErAlterOperationNotSupportedReason, ErMaxRowVersions} {
+		assert.True(t, RefusesInstantDDL(code), "code %d", code)
+	}
+	for _, code := range []int{1048, 1062, 1105, 1205, 0} {
+		assert.False(t, RefusesInstantDDL(code), "code %d", code)
+	}
+}
+
+// Only the row version limit belongs to instant DDL. MySQL returns the two
+// operation codes for any ALGORITHM or LOCK clause it refuses, such as a row
+// copy's ALGORITHM=INPLACE, LOCK=NONE probe, so a reason that does not know the
+// statement asked for instant DDL must not say it did.
+func TestReasonFromTextNamesInstantDDLOnlyForRowVersions(t *testing.T) {
+	assert.Equal(t, InstantDDLRefused+" (error 4092)", ReasonFromText("Maximum row versions reached (errno 4092)"))
+	for _, code := range []int{ErAlterOperationNotSupported, ErAlterOperationNotSupportedReason} {
+		assert.NotContains(t, ReasonFromText(fmt.Sprintf("LOCK=NONE is not supported (errno %d)", code)), "instant", "code %d", code)
+	}
+}
+
+func TestCodeFromText(t *testing.T) {
+	code, ok := CodeFromText("Maximum row versions reached (errno 4092) (sqlstate HY000)")
+	require.True(t, ok)
+	assert.Equal(t, 4092, code)
+
+	_, ok = CodeFromText("something went wrong")
+	assert.False(t, ok)
 }
