@@ -392,7 +392,7 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 		return nil, fmt.Errorf("import live schema: %w", err)
 	}
 	if !cmd.ReuseSchema {
-		plan, err := buildOnboardWritePlan(stage, pulled, client.PlanExclusions{})
+		plan, err := buildOnboardWritePlan(stage, pulled, client.PlanExclusions{}, nil)
 		if err != nil {
 			return nil, err
 		}
