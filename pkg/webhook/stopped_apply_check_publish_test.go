@@ -212,6 +212,11 @@ func newStoppedApplyCheckFixture(t *testing.T, repo string, pr int, applySHA, he
 			Merged: &merged,
 		})
 	})
+	// A fold about to pass first lists the PR's files to confirm no expected
+	// result is missing; the PR changes none.
+	mux.HandleFunc(fmt.Sprintf("GET /repos/%s/pulls/%d/files", repo, pr), func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]any{})
+	})
 	var (
 		mu        sync.Mutex
 		newest    checkRunCapture

@@ -695,7 +695,10 @@ owns keeps blocking (MG-6), and an environment listed again reads as missing, ne
 *Enforced:* aggregate creation on head-commit events
 (`pkg/webhook/check_suite.go`, `pkg/webhook/pull_request.go`); verified per-environment
 scope and pending contributions for missing local results (`pkg/webhook/aggregate_scope.go`,
-`pkg/webhook/check_publisher.go`); config discovery, the command
+`pkg/webhook/check_publisher.go`), which a deployment serving every environment verifies before
+its aggregate passes, on a re-fold too, or when it has no stored result (`aggregateWouldPass`
+and `withProvenUnscopedScope` in `pkg/webhook/check_publisher.go`, `verifiedAggregateScope` in
+`pkg/webhook/aggregate_scope.go`); config discovery, the command
 path's choice of discovery over a passing refresh, and the aggregate leader's expected-participant
 match, which all read the schema paths a PR vacates as well as those it changes
 (`FindConfigsForPRFiles` in `pkg/github/config.go`, `prHasCurrentSchemaBotFiles` in

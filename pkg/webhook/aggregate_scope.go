@@ -28,7 +28,17 @@ type aggregatePRScope struct {
 	environments        []string
 }
 
-func (h *Handler) discoverAggregatePRScope(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string) (*aggregatePRScope, error) {
+// aggregatePRFiles is a PR's changed files read on the fold's head: the raw
+// listing, and what the PR proposes against the default branch.
+type aggregatePRFiles struct {
+	listed   []ghclient.PRFile
+	proposed []ghclient.PRFile
+}
+
+// discoverAggregatePRScope verifies which local databases the PR's head
+// expects a result from. read is the PR's files when the fold already read
+// them on headSHA, so discovery does not read them again; nil reads them here.
+func (h *Handler) discoverAggregatePRScope(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, read *aggregatePRFiles) (*aggregatePRScope, error) {
 	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
 	if err != nil {
 		return nil, fmt.Errorf("read PR before aggregate scope %s#%d: %w", repo, pr, err)
@@ -40,15 +50,18 @@ func (h *Handler) discoverAggregatePRScope(ctx context.Context, client *ghclient
 	if !decision.Eligible {
 		return nil, errPRTargetExcluded
 	}
-	files, err := client.FetchPRFiles(ctx, repo, pr)
-	if err != nil {
-		return nil, fmt.Errorf("list files for aggregate scope %s#%d: %w", repo, pr, err)
+	if read == nil {
+		listed, err := client.FetchPRFiles(ctx, repo, pr)
+		if err != nil {
+			return nil, fmt.Errorf("list files for aggregate scope %s#%d: %w", repo, pr, err)
+		}
+		proposed, _, err := client.PRFilesProposedAgainstDefaultBranch(ctx, repo, headSHA, listed)
+		if err != nil {
+			return nil, fmt.Errorf("scope aggregate files to proposed changes %s#%d: %w", repo, pr, err)
+		}
+		read = &aggregatePRFiles{listed: listed, proposed: proposed}
 	}
-	listed := files
-	files, _, err = client.PRFilesProposedAgainstDefaultBranch(ctx, repo, headSHA, files)
-	if err != nil {
-		return nil, fmt.Errorf("scope aggregate files to proposed changes %s#%d: %w", repo, pr, err)
-	}
+	listed, files := read.listed, read.proposed
 	configs, err := client.FindConfigsForPRFiles(ctx, repo, headSHA, files)
 	if err != nil {
 		return nil, fmt.Errorf("discover aggregate configs %s#%d: %w", repo, pr, err)
@@ -118,6 +131,34 @@ func (h *Handler) discoverAggregatePRScope(ctx context.Context, client *ghclient
 		return nil, fmt.Errorf("PR %s#%d aggregate discovery got unknown input move %d", repo, pr, moved)
 	}
 	return scope, nil
+}
+
+// verifiedAggregateScope discovers the PR's aggregate scope on headSHA. When
+// discovery cannot verify it, the scope is nil and the fold returns the
+// follow-up and error given: a head that moved re-folds the new head, and any
+// other failure fails every aggregate closed and re-folds.
+func (h *Handler) verifiedAggregateScope(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, read *aggregatePRFiles) (*aggregatePRScope, aggregateFoldFollowUp, error) {
+	scope, err := h.discoverAggregatePRScope(ctx, client, repo, pr, headSHA, read)
+	if errors.Is(err, errAggregateHeadMoved) {
+		// The same disposition as a head that was already superseded when
+		// the fold began: a failing aggregate on the old head would gate
+		// nothing, and a leader's bounded re-fold reads the new head.
+		h.logger.Info("aggregate fold stopped because the PR head moved during discovery; the new head's own fold publishes its aggregate",
+			"repo", repo, "pr", pr, "head_sha", headSHA)
+		return nil, aggregateFoldScheduleRefold, nil
+	}
+	if errors.Is(err, errPRTargetExcluded) {
+		// The same disposition as a target that was already excluded when the
+		// fold began: SchemaBot does not gate this PR, so it publishes nothing.
+		h.logger.Info("aggregate fold stopped because the PR's target is excluded from SchemaBot",
+			"repo", repo, "pr", pr, "head_sha", headSHA)
+		return nil, aggregateFoldNoFollowUp, nil
+	}
+	if err != nil {
+		followUp, err := h.failAggregatesForUnverifiedScope(ctx, client, repo, pr, headSHA, err)
+		return nil, followUp, err
+	}
+	return scope, aggregateFoldNoFollowUp, nil
 }
 
 // expectedParticipantsByEnvironment returns, for every allowed environment, the
