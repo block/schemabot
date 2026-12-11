@@ -7,7 +7,8 @@ A SchemaBot command posted from the user's GitHub account is recorded as the use
 | Command | Production | Other environments |
 |---|---|---|
 | `plan`, `help` | Post freely: they change nothing on the database | Post freely |
-| `apply`, `stop`, `start`, `cutover`, `cancel` | Hand over | Post or hand over, by [who the database affects](#other-environments-decide-who-it-affects) |
+| `apply` | Hand over | Post or hand over, by the database's [agent policy](#the-databases-agent-policy), or without one by [who the database affects](#other-environments-decide-who-it-affects) |
+| `stop`, `start`, `cutover`, `cancel` | Hand over | Post or hand over, by [who the database affects](#other-environments-decide-who-it-affects) |
 | `apply-confirm`, `release`, `unlock`, `rollback`, `rollback-confirm`, `revert`, `skip-revert` | Hand over | [Ask first](#ask-before-posting-these-in-any-environment) |
 | Any command carrying `--allow-unsafe`, `--skip-revert`, `--override`, or `--force` | Hand over | [Hand over](#never-post-these-in-any-environment) |
 | `freeze approve` | Hand over | Hand over: approving an override of a freeze is a freeze approver's decision |
@@ -42,9 +43,49 @@ Say what the command will do and let the user answer. If they would rather post 
 - **`skip-revert`.** Closes the revert window early and gives up the undo. Say what option is being closed.
 - **Closing the PR, even to reopen it.** With no apply running, closing a PR releases its locks and clears its stored check state, as `unlock` does, and throws away a plan waiting for `apply-confirm`. Say what it would release.
 
+## The database's agent policy
+
+A team can say in its database's schemabot.yaml where and when an agent may apply on its own:
+
+```yaml
+agents:
+  apply:
+    environments:
+      - staging
+    when:
+      - approved
+      - checks_passed
+```
+
+Read it from the repository's default branch, never from the PR, for example with `gh api repos/<owner>/<repo>/contents/<schema-dir>/schemabot.yaml`. A PR that adds or changes `agents` does not change what you may do on that PR. Never add or edit `agents` yourself: it is the team's decision. A wrapper skill's rules still apply on top of it.
+
+When the file on the default branch sets `agents.apply`, it decides `apply` in place of [who the database affects](#other-environments-decide-who-it-affects):
+
+| What the policy says | What you do |
+|---|---|
+| The environment is not listed under `environments` | Hand over the apply |
+| The environment is listed, and the user asks you to apply | Say what you are about to do, then post it |
+| The environment is listed, nobody asked, and every condition under `when` holds | Say what you are about to do, then post it |
+| The environment is listed, nobody asked, and there is no `when` or a condition does not hold | Don't post. Tell the user which condition is missing |
+
+The conditions:
+
+- **`approved`**: the PR has an approving review that hasn't been dismissed. `gh pr view <pr> --json latestReviews` shows one with state `APPROVED`.
+- **`checks_passed`**: every required check on the PR's latest commit passed, not counting SchemaBot's own checks, such as `SchemaBot (staging)`, which wait for the apply itself. `gh pr checks <pr> --required` shows them.
+
+Before an apply nobody asked for, also make sure that:
+
+- the plan comment is for the PR's latest commit, and it shows no errors and no unsafe changes;
+- it is a PR you opened for this task, and it is not a draft;
+- no other apply holds the database's lock, and you have no other apply running.
+
+Post one apply at a time, and read the plan and progress comments back to the user. If an apply fails, stop and hand the next step over.
+
+The policy decides `apply` only. `stop`, `start`, `cutover`, and `cancel` follow [who the database affects](#other-environments-decide-who-it-affects), and every rule above this section still applies on top of it: never in production, never the commands in [Never post these](#never-post-these-in-any-environment), and ask first for the ones in [Ask before posting these](#ask-before-posting-these-in-any-environment). If the user says they post every command themselves, that wins over the policy.
+
 ## Other environments: decide who it affects
 
-A staging or other non-production environment can still be shared. An apply there can break other people's tests, and it holds the database lock while it runs. Before your first command on a database, work out who else depends on it.
+A staging or other non-production environment can still be shared. An apply there can break other people's tests, and it holds the database lock while it runs. Before your first command on a database, work out who else depends on it. When the database has an [agent policy](#the-databases-agent-policy), that decides `apply` instead.
 
 If a wrapper skill names a lookup for this decision, run it and follow its result; without one, decide from what the repo and the user tell you, and treat anything you cannot confirm as shared.
 
@@ -54,7 +95,7 @@ If a wrapper skill names a lookup for this decision, run it and follow its resul
 | You cannot tell who depends on it | Hand the command over |
 | The database is new or isolated, with little impact on anyone else | Say what you are about to do, then post it |
 
-This decides `apply` and the in-flight commands `stop`, `start`, `cutover`, and `cancel`. Every rule above still applies on top of it.
+This decides `apply` when the database has no agent policy, and always decides the in-flight commands `stop`, `start`, `cutover`, and `cancel`. Every rule above still applies on top of it.
 
 When you hand over a command because the database is shared or you could not tell, say which one it was. There is no question to ask: "post it anyway" doesn't change who the database affects. If the user tells you something you didn't know, such as that the database is a scratch copy only they use, decide again with that.
 
@@ -115,7 +156,7 @@ The blank line is for readers: without it GitHub renders both lines as one parag
 The disclosure line states:
 
 - **who decides**: the 🤖 tells readers an agent posted this, not the account owner;
-- **why you may post it**: what you found about who depends on the database;
+- **why you may post it**: what you found about who depends on the database, or the agent policy and the conditions that allowed it;
 - **what the change does**: factually, such as *additive*, *adds a nullable column*, *adds an index*;
 - **the limit**, stated as policy: production applies are never posted automatically.
 

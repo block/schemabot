@@ -1728,6 +1728,39 @@ func TestFetchConfigRejectsUnusableExclusionEntries(t *testing.T) {
 	}
 }
 
+// A schemabot.yaml can carry the database's agent policy. The server reads it
+// like any other key and does not act on it, and refuses one an agent could
+// misread at the commit that carries it, so the team sees the mistake on its
+// pull request instead of an agent guessing.
+func TestFetchConfigReadsAndValidatesTheAgentPolicy(t *testing.T) {
+	t.Run("accepts a policy", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml",
+			"database: orders\ntype: mysql\nagents:\n  apply:\n    environments:\n      - staging\n    when:\n      - approved\n      - checks_passed\n")
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		config, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
+
+		require.NoError(t, err)
+		require.NotNil(t, config.Agents)
+		require.NotNil(t, config.Agents.Apply)
+		assert.Equal(t, []string{"staging"}, config.Agents.Apply.Environments)
+		assert.Equal(t, []string{"approved", "checks_passed"}, config.Agents.Apply.When)
+	})
+
+	t.Run("refuses production", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml",
+			"database: orders\ntype: mysql\nagents:\n  apply:\n    environments:\n      - production\n")
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		_, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
+
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		assert.Contains(t, err.Error(), `invalid schemabot.yaml at schema/schemabot.yaml: agents.apply.environments lists "production"`)
+	})
+}
+
 // A schemabot.yaml that was read and is not a valid config is the answer for
 // that commit, since its content never changes, so every such failure matches
 // ErrInvalidConfig and keeps its own message. A file GitHub could not return
