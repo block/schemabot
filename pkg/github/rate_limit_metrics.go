@@ -58,7 +58,7 @@ func NewMetricsTransport(base http.RoundTripper, installationID int64, appSlug f
 
 func newGitHubMetricsTransport(base http.RoundTripper, installationID int64, appSlug func() string) http.RoundTripper {
 	if base == nil {
-		base = http.DefaultTransport
+		base = githubTransport
 	}
 	return &githubMetricsTransport{
 		base:           base,

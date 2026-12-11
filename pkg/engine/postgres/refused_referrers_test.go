@@ -26,7 +26,7 @@ func TestRefusedReferrersBlockTransitivelyThroughNewTables(t *testing.T) {
 	blocked := r.block("public", []string{"posts", "users"})
 
 	assert.Equal(t, map[string]bool{"comments": true, "accounts": true}, blocked,
-		"replies keeps its own refusal; accounts is not new, so sessions keeps its key to it; users is not new, so profiles keeps its key")
+		"replies keeps its own refusal. Accounts is not new, so sessions keeps its key to it. Users is not new, so profiles keeps its key")
 	var refused []string
 	for _, err := range r.refusals {
 		refusal, ok := errors.AsType[*refusedReferenceError](err)

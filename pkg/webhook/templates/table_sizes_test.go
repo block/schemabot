@@ -473,7 +473,7 @@ func TestRenderPlanComment_MultiTargetWithoutTargetSizesNamesTheSizedTarget(t *t
 	data.DeploymentDrift = &DeploymentDriftData{Computed: true, Clean: false, Deployments: previewRolloutMembers()}
 	out := RenderPlanComment(data)
 
-	assert.Contains(t, out, "📊 **Table sizes** (`us/testapp_1` only; other targets not shown):\n- `orders`: ~100 KB\n\n")
+	assert.Contains(t, out, "📊 **Table sizes** (`us/testapp_1` only):\n- `orders`: ~100 KB\n\n")
 }
 
 // A rollup that could not be computed names no members, so the heading scopes
@@ -484,7 +484,7 @@ func TestRenderPlanComment_UncomputedRollupScopesSizesToOneTarget(t *testing.T) 
 	data.DeploymentDrift = &DeploymentDriftData{Computed: false}
 	out := RenderPlanComment(data)
 
-	assert.Contains(t, out, "📊 **Table sizes** (one target only; targets could not be listed):\n")
+	assert.Contains(t, out, "📊 **Table sizes** (one target only, because the targets could not be listed):\n")
 	assert.NotContains(t, out, "other targets")
 }
 
@@ -506,7 +506,7 @@ func TestRenderPlanComment_TableSizeNamesStayInCodeSpans(t *testing.T) {
 	members[0].Deployment = "prim`ary"
 	data := multiTargetSizePlanData(nil)
 	data.DeploymentDrift = &DeploymentDriftData{Computed: true, Clean: false, Deployments: members}
-	assert.Contains(t, RenderPlanComment(data), "(`` prim`ary `` only; other targets not shown)")
+	assert.Contains(t, RenderPlanComment(data), "(`` prim`ary `` only)")
 
 	out := RenderPlanComment(multiTargetSizePlanData([]TargetTableSize{
 		targetSize("primary/a`b", "ord`ers", 23_400_000_000),
@@ -527,7 +527,7 @@ func TestRenderPlanComment_CollapsedOneTargetSizesKeepScope(t *testing.T) {
 	data.DeploymentDrift = &DeploymentDriftData{Computed: true, Clean: false, Deployments: previewRolloutMembers()}
 	out := RenderPlanComment(data)
 
-	assert.Equal(t, "<details>\n<summary>📊 <b>Table sizes</b> (<code>us/testapp_1</code> only; other targets not shown)</summary>\n\n"+
+	assert.Equal(t, "<details>\n<summary>📊 <b>Table sizes</b> (<code>us/testapp_1</code> only)</summary>\n\n"+
 		sizeLines(bytes, largestFirst(order))+
 		"\n</details>\n\n", tableSizesSection(t, out))
 
@@ -535,5 +535,5 @@ func TestRenderPlanComment_CollapsedOneTargetSizesKeepScope(t *testing.T) {
 	members[0].Deployment = "<b>prim`ary</b>"
 	data.DeploymentDrift = &DeploymentDriftData{Computed: true, Clean: false, Deployments: members}
 	assert.Contains(t, RenderPlanComment(data),
-		"<summary>📊 <b>Table sizes</b> (<code>&lt;b&gt;prim`ary&lt;/b&gt;</code> only; other targets not shown)</summary>")
+		"<summary>📊 <b>Table sizes</b> (<code>&lt;b&gt;prim`ary&lt;/b&gt;</code> only)</summary>")
 }

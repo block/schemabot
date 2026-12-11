@@ -208,7 +208,7 @@ func TestDeploymentDriftPreview_RefusedMemberShowsTheRefusal(t *testing.T) {
 			name:       "internal",
 			err:        fmt.Errorf("plan member eu: dial tcp 10.0.0.5:9090: %w", status.Error(codes.Internal, "storage unavailable")),
 			wantDetail: erroredDriftDetail,
-			wantLine:   "- `eu` ❌ could not plan — diff failed; see server logs\n",
+			wantLine:   "- `eu` ❌ could not plan — diff failed (see the server logs)\n",
 		},
 	}
 	for _, tt := range tests {
@@ -286,6 +286,7 @@ func plannedMember(deployment, target string, ddl ...string) api.DeploymentRollu
 		Class:           api.DeploymentPlanned,
 		ChangeSet:       cs,
 		PlanFingerprint: fp,
+		WorkFingerprint: fp,
 	}
 }
 

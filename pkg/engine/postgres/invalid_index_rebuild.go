@@ -92,12 +92,17 @@ func uniqueKeyColumns(key pgstatement.UniqueKey) string {
 // pasted into SQL: each part bare unless PostgreSQL needs it quoted
 // (pgstatement.QuoteIdent), joined by a dot. A part holding a character that
 // does not print takes quoteName's Unicode escape form instead, so the name
-// stays on one visible line and still names that exact object.
+// stays on one visible line and still names that exact object. So does a part
+// holding a run of spaces, with its spaces escaped as well, because the code
+// span collapses a run of spaces to one and would name a different object.
 func codeName(parts ...string) string {
 	rendered := make([]string, 0, len(parts))
 	for _, part := range parts {
-		if hasUnprintable(part) {
-			rendered = append(rendered, quoteName(part))
+		spaceRun := strings.Contains(part, "  ")
+		if hasUnprintable(part) || spaceRun {
+			var b strings.Builder
+			writeUnicodeEscapedName(&b, part, spaceRun)
+			rendered = append(rendered, b.String())
 			continue
 		}
 		rendered = append(rendered, pgstatement.QuoteIdent(part))

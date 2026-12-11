@@ -83,7 +83,7 @@ func TestRenderPlanComment_DriftNotCleanListsDeployments(t *testing.T) {
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "eu", Primary: true, Class: "match"},
 				{Deployment: "au", Class: "diverged", Detail: "1 unexpected change(s) vs this plan"},
-				{Deployment: "us", Class: "errored", Detail: "diff failed; see server logs"},
+				{Deployment: "us", Class: "errored", Detail: "diff failed (see the server logs)"},
 			},
 		},
 	}
@@ -96,7 +96,7 @@ func TestRenderPlanComment_DriftNotCleanListsDeployments(t *testing.T) {
 	assert.Contains(t, out, "1 unexpected change(s) vs this plan")
 	assert.Contains(t, out, "`us`")
 	assert.Contains(t, out, "could not verify")
-	assert.Contains(t, out, "diff failed; see server logs")
+	assert.Contains(t, out, "diff failed (see the server logs)")
 }
 
 // A deployment that both diverged and will refuse changes shows both facts, with
@@ -115,14 +115,14 @@ func TestRenderPlanComment_DriftNotCleanShowsBlockedCounts(t *testing.T) {
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "eu", Primary: true, Class: "match"},
 				{Deployment: "au", Class: "diverged", Blocked: 2, Detail: "1 unexpected change(s) vs this plan"},
-				{Deployment: "us", Class: "errored", Blocked: 3, Detail: "diff failed; see server logs"},
+				{Deployment: "us", Class: "errored", Blocked: 3, Detail: "diff failed (see the server logs)"},
 			},
 		},
 	}
 
 	out := RenderPlanComment(data)
 	assert.Contains(t, out, "`au` ⚠️ diverged · blocked: 2 — 1 unexpected change(s) vs this plan\n")
-	assert.Contains(t, out, "`us` ❌ could not verify · blocked: 3 — diff failed; see server logs\n")
+	assert.Contains(t, out, "`us` ❌ could not verify · blocked: 3 — diff failed (see the server logs)\n")
 }
 
 // Drift on a non-primary deployment must surface even when the primary target
@@ -405,7 +405,7 @@ func TestRenderPlanComment_DriftNamesMultiTargetMembers(t *testing.T) {
 			Independent: true,
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "primary", Target: "testapp-001", Primary: true, Class: "planned"},
-				{Deployment: "primary", Target: "testapp-002", Class: "errored", Detail: "diff failed; see server logs"},
+				{Deployment: "primary", Target: "testapp-002", Class: "errored", Detail: "diff failed (see the server logs)"},
 				{Deployment: "eu-west", Target: "orders-eu", Class: "planned"},
 			},
 		},
@@ -661,6 +661,7 @@ func TestRenderPlanComment_RolloutApplyListsAnotherTargetsNewUnsafeChange(t *tes
 	data.LockOwner = "pr:octocat/testapp#7"
 	data.AllowUnsafe = true
 	data.PendingManualConfirmation = true
+	data.UnsafeConsentComparedWith = UnsafeConsentGivenOnPRPlan
 	data.DeploymentDrift.Plans[1].Changes = []KeyspaceChangeData{{Keyspace: "testapp", Statements: []string{"ALTER TABLE `users` DROP COLUMN `legacy_ref`"}}}
 	data.DeploymentDrift.Plans[1].UnsafeChanges = []UnsafeChangeData{{Table: "users", Reason: "DROP COLUMN discards the column's data", ChangeType: "drop"}}
 

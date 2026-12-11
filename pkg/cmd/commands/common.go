@@ -797,13 +797,54 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 	return ep, nil
 }
 
+// normalizeShardNames trims the spaces around each --shard name, so
+// --shard="-80, 80-c0" names 80-c0, and refuses a list with an empty name in
+// it, such as --shard=-80,,80-c0 or a trailing comma, which names no shard.
+func normalizeShardNames(shards []string) ([]string, error) {
+	if len(shards) == 0 {
+		return shards, nil
+	}
+	out := make([]string, len(shards))
+	for i, shard := range shards {
+		out[i] = strings.TrimSpace(shard)
+		if out[i] == "" {
+			return nil, fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+		}
+	}
+	return out, nil
+}
+
+// refuseShardsOfPullRequest refuses --shard on a plan or apply tracked to a
+// pull request. The server refuses an HTTP apply of a pull request's plan
+// narrowed to shards, since only an apply from a pull request comment keeps the
+// pull request's check blocked until every shard has the change. Refusing here
+// stops the operator at the first step, before a plan that could never be
+// applied, a confirmation prompt, or an apply, and names the comment that runs
+// the same command on the pull request. command names the CLI command refused.
+func refuseShardsOfPullRequest(command, environment string, shards []string, repository string, pullRequest int) error {
+	if len(shards) == 0 || repository == "" || pullRequest <= 0 {
+		return nil
+	}
+	comment := fmt.Sprintf("schemabot %s -e %s --shard=%s", command, environment, strings.Join(shards, ","))
+	return fmt.Errorf("--shard cannot be used with --repository and --pull-request: only an apply from a comment on the pull request keeps its check blocked until every shard has the change. Comment %s on the pull request instead", comment)
+}
+
 // writeNarrowedTo tells the operator a plan covers one rollout member, so a
 // plan with no changes is not read as the whole environment being up to date.
 func writeNarrowedTo(planResult *apitypes.PlanResponse) {
-	if planResult == nil || planResult.NarrowedTo == "" {
+	if planResult == nil {
 		return
 	}
-	fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	if planResult.NarrowedTo != "" {
+		fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	}
+	if len(planResult.NarrowedToShards) > 0 {
+		shards := make([]string, len(planResult.NarrowedToShards))
+		for i, shard := range planResult.NarrowedToShards {
+			shards[i] = ui.TerminalSafeLine(shard)
+		}
+		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(shards, ", "))
+	}
 }
 
 // applyAndWatch extracts a plan ID, calls the apply API, prints status, and

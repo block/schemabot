@@ -536,6 +536,120 @@ func TestControlRequests(t *testing.T, h Harness) {
 		assert.Equal(t, operationID, bound)
 	})
 
+	// RecordCommandOnObserved_RecordsOnTheObservedRequest verifies a command is
+	// recorded on the request the caller read, keeping the request's status,
+	// revision and the rest of its metadata, that only the latest command from
+	// an origin is recorded, that a request which settled since the read still
+	// takes the command so its re-send finds the request settled, and that an
+	// apply with no such request is reported as missing.
+	t.Run("RecordCommandOnObserved_RecordsOnTheObservedRequest", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		controls := store.ControlRequests()
+
+		applyID := createControlRequestApply(t, store, "control_record_observed_db", "apply_control_record_observed")
+		start, _, err := controls.RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending,
+			RequestedBy: "operator", Metadata: []byte(`{"started_count":1}`),
+		})
+		require.NoError(t, err)
+
+		recordedCommand := func(req *storage.ApplyControlRequest) string {
+			t.Helper()
+			commandID, err := req.ControlCommandID()
+			require.NoError(t, err)
+			return commandID
+		}
+
+		record, err := controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "7.1001")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRecorded, record.Outcome)
+		require.NotNil(t, record.Request)
+		assert.Equal(t, "7.1001", recordedCommand(record.Request))
+		assert.Equal(t, storage.ControlRequestPending, record.Request.Status)
+		assert.Equal(t, start.Revision, record.Request.Revision, "recording a command does not re-arm the request")
+		assert.JSONEq(t, `{"started_count":1,"command_id":"7.1001"}`, string(record.Request.Metadata), "recording keeps the rest of the metadata")
+
+		stored, err := controls.GetByOperation(ctx, applyID, storage.ControlOperationStart)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "7.1001", recordedCommand(stored))
+		assert.Equal(t, start.Revision, stored.Revision)
+
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "7.1002")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRecorded, record.Outcome, "a later command from the same origin replaces the recorded one")
+		assert.Equal(t, "7.1002", recordedCommand(record.Request))
+
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "7.1001")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandKept, record.Outcome, "an earlier command does not replace a later one")
+		assert.Equal(t, "7.1002", recordedCommand(record.Request))
+
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandKept, record.Outcome, "a send that names no command records nothing")
+		assert.Equal(t, "7.1002", recordedCommand(record.Request))
+
+		require.NoError(t, controls.FailPending(ctx, applyID, storage.ControlOperationStart, "no stopped tasks to resume"))
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "7.1003")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRecorded, record.Outcome, "a request that settled since the read still takes the command")
+		assert.Equal(t, storage.ControlRequestFailed, record.Request.Status, "the caller answers with the outcome the request reached")
+		assert.Equal(t, "no stopped tasks to resume", record.Request.ErrorMessage)
+		assert.Equal(t, start.Revision, record.Request.Revision, "a settled request is not re-armed by recording")
+		assert.Equal(t, "7.1003", recordedCommand(record.Request))
+
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStop, 1, "7.1001")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRequestMissing, record.Outcome)
+		assert.Nil(t, record.Request)
+	})
+
+	// RecordCommandOnObserved_LeavesARequestReArmedSinceTheRead verifies a
+	// request whose revision moved after the caller read it was re-armed by a
+	// later command: the call reports that and never overwrites the later
+	// request's command.
+	t.Run("RecordCommandOnObserved_LeavesARequestReArmedSinceTheRead", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		controls := store.ControlRequests()
+
+		applyID := createControlRequestApply(t, store, "control_record_moved_db", "apply_control_record_moved")
+		metadata, err := storage.WithControlCommandID([]byte(`{"started_count":1}`), "7.1001")
+		require.NoError(t, err)
+		first, _, err := controls.RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending,
+			RequestedBy: "operator", Metadata: metadata,
+		})
+		require.NoError(t, err)
+		require.NoError(t, controls.CompletePending(ctx, applyID, storage.ControlOperationStart))
+
+		rearmedMetadata, err := storage.WithControlCommandID([]byte(`{"started_count":1}`), "7.1002")
+		require.NoError(t, err)
+		rearmed, _, err := controls.RequestPendingCommand(ctx, &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending,
+			RequestedBy: "operator", Metadata: rearmedMetadata,
+		})
+		require.NoError(t, err)
+		require.Equal(t, first.Revision+1, rearmed.Revision)
+
+		record, err := controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, first.Revision, "7.1003")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRevisionMoved, record.Outcome)
+		require.NotNil(t, record.Request)
+		assert.Equal(t, rearmed.Revision, record.Request.Revision)
+
+		stored, err := controls.GetByOperation(ctx, applyID, storage.ControlOperationStart)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, "7.1002", commandID, "the re-armed request keeps the command that re-armed it")
+		assert.Equal(t, storage.ControlRequestPending, stored.Status)
+		assert.Equal(t, rearmed.Revision, stored.Revision)
+	})
+
 	t.Run("RequestPending_ConcurrentFirstRequests", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

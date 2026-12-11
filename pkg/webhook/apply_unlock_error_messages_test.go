@@ -18,7 +18,7 @@ import (
 // An apply whose plan cannot reach a remote deployment names the deployment and
 // target the operator configured and never the transport error, which carries
 // hosts and gRPC text.
-func TestApplyRemoteUnavailableMessageHidesTheTransportError(t *testing.T) {
+func TestApplyRemoteUnavailableNotStartedMessageHidesTheTransportError(t *testing.T) {
 	transport := status.Error(codes.Unavailable, "connection error: dial tcp 10.1.2.3:9090: connect: connection refused")
 
 	tests := []struct {
@@ -29,27 +29,27 @@ func TestApplyRemoteUnavailableMessageHidesTheTransportError(t *testing.T) {
 		{
 			name: "deployment and target",
 			err:  &api.RemoteDeploymentUnavailableError{Deployment: "pie", Target: "orders-staging", Err: transport},
-			want: "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`, so the apply did not start. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.",
+			want: "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`, so the apply did not start. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.",
 		},
 		{
 			name: "deployment only",
 			err:  &api.RemoteDeploymentUnavailableError{Deployment: "pie", Err: transport},
-			want: "SchemaBot could not reach the remote deployment `pie`, so the apply did not start. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.",
+			want: "SchemaBot could not reach the remote deployment `pie`, so the apply did not start. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.",
 		},
 		{
 			name: "wrapped typed error",
 			err:  fmt.Errorf("plan orders/staging: %w", &api.RemoteDeploymentUnavailableError{Deployment: "pie", Target: "orders-staging", Err: transport}),
-			want: "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`, so the apply did not start. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.",
+			want: "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`, so the apply did not start. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.",
 		},
 		{
 			name: "gRPC unavailable without a deployment",
 			err:  transport,
-			want: "SchemaBot could not reach the remote schema change service, so the apply did not start. Run the command again once the service is healthy; if it fails again, the SchemaBot server logs have the cause.",
+			want: "SchemaBot could not reach the remote schema change service, so the apply did not start. Run the command again once the service is healthy. If it fails again, the SchemaBot server logs have the cause.",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := applyRemoteUnavailableMessage(tc.err)
+			got := remoteUnavailableNotStartedMessage(tc.err, "apply")
 
 			assert.Equal(t, tc.want, got)
 			assert.NotContains(t, got, "dial tcp")
@@ -65,7 +65,7 @@ func TestApplyLockAcquireMessagesNameTheDatabase(t *testing.T) {
 		"The lock for `orders` changed while this command ran, so the apply did not start. Run the command again to see who holds it now.",
 		applyLockHeldAtAcquireMessage("orders"))
 	assert.Equal(t,
-		"SchemaBot could not take the lock for `orders`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.",
+		"SchemaBot could not take the lock for `orders`, so the apply did not start. Run the command again. If it fails again, the SchemaBot server logs have the cause.",
 		applyLockAcquireFailedMessage("orders"))
 }
 

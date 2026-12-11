@@ -1449,6 +1449,14 @@ type Plan struct {
 	// about the other members, so an apply of it runs on that member alone.
 	NarrowedTo string
 
+	// NarrowedToShards names, in sorted order, the shards a plan narrowed to
+	// some of its shards was made for, as a canary rollout plans its first
+	// step. Empty for a plan of every shard it changes. A shard named here is
+	// that shard of every namespace the plan changes it in. An apply of the
+	// plan changes those shards alone and holds each namespace's finalizer,
+	// which waits for the apply that brings every shard the change.
+	NarrowedToShards []string
+
 	// PostingAt is when a PR comment rendering this plan was first about to be
 	// posted, recorded before the post and cleared when the post fails. With
 	// ShownAt nil it means the comment is still posting, or posted without
@@ -1969,6 +1977,15 @@ type Apply struct {
 	// on this apply's own row.
 	TakesOverApplyIDs []int64
 
+	// RecordsPendingDrops says this apply is being admitted on the plane that
+	// tracks its pending drops. CreateWithGroupedOperations then writes a
+	// pending drop for each table the apply drops in the transaction that
+	// creates it, and every other create path refuses an apply that sets it.
+	// A data plane's own apply for a dispatched
+	// operation leaves it unset, so only one plane ever drives a drop. It is
+	// never stored on the apply's row.
+	RecordsPendingDrops bool
+
 	// Engine is the schema change engine: "spirit", "planetscale", etc.
 	Engine string
 
@@ -2443,6 +2460,13 @@ type ApplyOptions struct {
 	// options.
 	ChangeEventApp string `json:"change_event_app,omitempty"`
 
+	// OriginApplyIdentifier names the apply as the control plane that
+	// dispatched it names it, so a resumed drive passes the engine the same
+	// origin as the first (engine.ApplyRequest.OriginApplyIdentifier). It is
+	// stored on the data plane's apply and kept out of engine options, and is
+	// empty when this server admitted the apply itself.
+	OriginApplyIdentifier string `json:"origin_apply_identifier,omitempty"`
+
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
 	AllowUnsafe bool `json:"allow_unsafe,omitempty"`
 
@@ -2502,6 +2526,13 @@ type ApplyOptions struct {
 	// recorded at creation and never read from caller options, so a rollback
 	// can tell an apply that changed one member from one that changed them all.
 	NarrowedTo string `json:"narrowed_to,omitempty"`
+
+	// NarrowedToShards names, in sorted order, the shards an apply narrowed to
+	// some of its plan's shards ran on. Empty for an apply of every shard the
+	// plan changes. It is recorded at creation from the plan and never read
+	// from caller options, so the apply's success is never read as the whole
+	// environment having the change.
+	NarrowedToShards []string `json:"narrowed_to_shards,omitempty"`
 
 	// OperationKeysLeadWithTarget marks an apply whose operations are each
 	// keyed behind their own target (storage.TargetOperationKey): a data-plane
@@ -2893,6 +2924,32 @@ func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error
 		return true, nil
 	}
 	return supersedesControlCommand(commandID, recorded), nil
+}
+
+// CommandRecordOutcome is what ControlRequestStore.RecordCommandOnObserved did
+// with the command it was asked to record.
+type CommandRecordOutcome string
+
+const (
+	// CommandRecorded means the command is now the one the request carries.
+	CommandRecorded CommandRecordOutcome = "recorded"
+	// CommandKept means the request keeps the command it already carries,
+	// because the given command is the same, an earlier one from the same
+	// origin, one with no order against it, or none at all.
+	CommandKept CommandRecordOutcome = "kept"
+	// CommandRevisionMoved means the request was re-armed after the caller read
+	// it. It is a later request and is left as it is.
+	CommandRevisionMoved CommandRecordOutcome = "revision_moved"
+	// CommandRequestMissing means the apply has no request for the operation.
+	CommandRequestMissing CommandRecordOutcome = "request_missing"
+)
+
+// CommandRecord is the answer of ControlRequestStore.RecordCommandOnObserved.
+// Request is the request as it stands after the call, in whatever status it
+// has reached, and is nil when Outcome is CommandRequestMissing.
+type CommandRecord struct {
+	Outcome CommandRecordOutcome
+	Request *ApplyControlRequest
 }
 
 // supersedesControlCommand reports whether the recorded command was issued
@@ -3297,6 +3354,45 @@ func (op *ApplyOperation) ParseProgressMetadata() (map[string]string, error) {
 	return metadata, nil
 }
 
+// Narrowed reports whether the apply ran on part of its environment: one
+// rollout member of several, or some shards of its one target. Either way its
+// success says nothing about the rest, so it never passes a check.
+func (o ApplyOptions) Narrowed() bool {
+	return o.NarrowedTo != "" || len(o.NarrowedToShards) > 0
+}
+
+// NormalizeShardNarrowing returns the shard names a plan or apply is narrowed
+// to in the form both record them: sorted, without repeats, and nil for a
+// narrowing to no shards, which is no narrowing at all.
+func NormalizeShardNarrowing(shards []string) []string {
+	if len(shards) == 0 {
+		return nil
+	}
+	normalized := slices.Clone(shards)
+	sort.Strings(normalized)
+	return slices.Compact(normalized)
+}
+
+// ShardsOutsideChanges reports how a shard narrowing falls outside the shards
+// a plan changes: the named shards the plan does not change, and whether the
+// narrowing names every shard the plan does change, which leaves none for
+// later. A shard changes when it carries changes of its own.
+func ShardsOutsideChanges(shards []ShardPlan, narrowing []string) (unchanged []string, namesEvery bool) {
+	changing := make(map[string]bool)
+	for _, shard := range shards {
+		if len(shard.Changes) > 0 {
+			changing[shard.Shard] = true
+		}
+	}
+	named := NormalizeShardNarrowing(narrowing)
+	for _, name := range named {
+		if !changing[name] {
+			unchanged = append(unchanged, name)
+		}
+	}
+	return unchanged, len(named) > 0 && len(named)-len(unchanged) == len(changing)
+}
+
 // ParseApplyOptions parses the JSON options into ApplyOptions.
 // Returns empty options if parsing fails or options is nil/empty.
 func ParseApplyOptions(data []byte) ApplyOptions {
@@ -3596,8 +3692,8 @@ type ApplyComment struct {
 // PlanComment tracks a plan comment posted on a PR so a newer plan comment for
 // the same database can retire it on GitHub. Rows are written only when a
 // comment is actually posted — a plan whose comment was suppressed leaves no
-// row. Retirement takes one of two forms: a comment whose head an apply owns
-// is minimized (collapsed in the PR timeline but still expandable as the
+// row. Retirement takes one of two forms: a comment an apply acted on is
+// minimized (collapsed in the PR timeline but still expandable as the
 // record of what was planned for that apply), while a comment no apply ever
 // acted on is deleted from the timeline entirely. The row itself is never
 // deleted, so the identifiers of a deleted comment remain available for
@@ -3662,7 +3758,9 @@ type PlanComment struct {
 	// fully visible on the PR.
 	DeletedAt *time.Time
 
-	// CreatedAt is when the comment was posted.
+	// CreatedAt is when the comment's row was recorded, just after GitHub
+	// published the comment, so the comment can have been on the PR a little
+	// earlier.
 	CreatedAt time.Time
 
 	// UpdatedAt is when this record last changed.

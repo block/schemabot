@@ -77,7 +77,7 @@ func writeTargetRollup(sb *strings.Builder, data MultiDeploymentApplyData, g pre
 			// copy continues from its checkpoint is not known until a target
 			// reports it, so the line says the start is under way, as the
 			// single-deployment comment does (renderResumingTable).
-			fmt.Fprintf(sb, "**%s**: \U0001f504 Resuming…%s\n", inlineCode(line.table.TableName), coverage)
+			fmt.Fprintf(sb, "**%s**: \U0001f504 Resuming…%s\n", ui.CodeSpan(line.table.TableName), coverage)
 			writeDDL()
 		} else {
 			strip := targetStrip(line.listed, line.listedTargets)
@@ -384,7 +384,7 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	}
 	parts := targetParts(cells)
 	rows := presentation.SumTargetRows(parts)
-	name := inlineCode(table)
+	name := ui.CodeSpan(table)
 	pending := queued
 	pendingWord := presentation.PendingWord(settled)
 	coverage := presentation.TargetCoverage(done, running, pending, failed, retrying, presentation.RunningCopying, pendingWord)

@@ -485,6 +485,7 @@ func shardStatusesByKeyspace(applyState string, groups []shardWorkGroup, release
 			EndedBy:          s.EndedBy,
 			Landed:           s.Landed,
 			CompetesForSlot:  s.Presentation.CompetesForSlot(),
+			Presentation:     s.Presentation,
 		})
 	}
 	return out

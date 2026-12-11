@@ -60,6 +60,38 @@ func closeCleanupGitHubUnavailable(err error) bool {
 	return false
 }
 
+// errCloseCleanupPRNotFound marks a close cleanup whose live read of the PR
+// got a 404 for the PR or its repository. Cleanup released nothing (see
+// closedPRLiveReadError). The durable driver retries such a delivery without
+// spending an attempt while it is young (see closeCleanupWaitsForNotFound),
+// so a passing 404 cannot use up the attempts of a delivery whose lock it
+// holds.
+var errCloseCleanupPRNotFound = errors.New("close cleanup got a 404 for the live PR, so it cannot tell whether the PR reopened")
+
+// closeCleanupPRNotFound reports whether close cleanup failed only because
+// GitHub answered its live read of the PR with a 404 for the PR or its
+// repository, which can pass, such as during a permission fault on a private
+// repository. A 404 when minting the installation token is not one: it means
+// the installation the delivery names is gone, which no retry of the
+// delivery can change, so it is charged like any other rejected read.
+func closeCleanupPRNotFound(err error) bool {
+	var readErr *closedPRLiveReadError
+	if !errors.As(err, &readErr) {
+		return false
+	}
+	return ghclient.IsNotFoundError(readErr.err)
+}
+
+// closeCleanupWaitsForNotFound reports whether a close delivery whose live
+// read got a 404 goes back to the inbox without spending an attempt: it does
+// while the delivery is within unchargedRefusalWindow of being received, as
+// for a GitHub outage. After the window each 404 is charged like any other
+// failure, so a PR that is really gone still ends the delivery, and its lock
+// stays held for the operator.
+func closeCleanupWaitsForNotFound(retry bool, processErr error, event *storage.WebhookEvent, now time.Time) bool {
+	return retry && errors.Is(processErr, errCloseCleanupPRNotFound) && refusalIsUncharged(event, now)
+}
+
 // closeCleanupWaitsForGitHub reports whether a close delivery that could not
 // read the live PR because GitHub is unavailable goes back to the inbox
 // without spending an attempt: it does while the delivery is within

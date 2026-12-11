@@ -145,7 +145,7 @@ func TestPullRateLimitNamesTheSharedBudgetWhenCallersAreNotAuthenticated(t *test
 
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Contains(t, resp.Error, "this server does not authenticate callers")
+	assert.Contains(t, resp.Error, "This server does not authenticate callers")
 	assert.NotContains(t, resp.Error, "from this caller")
 }
 

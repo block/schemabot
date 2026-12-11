@@ -264,7 +264,7 @@ func (r *EtreResolver) connect(ctx context.Context, req inventory.Request, entit
 // resolution to the next whatever order the query returned.
 func (r *EtreResolver) resolveWriter(ctx context.Context, req inventory.Request, entities []etre.Entity) (connection, error) {
 	if len(entities) > maxWriterCandidates {
-		return connection{}, fmt.Errorf("resolve target %q: %d etre entities matched, more than the %d a writer probe will check; narrow the selector", req.Target, len(entities), maxWriterCandidates)
+		return connection{}, fmt.Errorf("resolve target %q: %d etre entities matched, more than the %d a writer probe will check. Narrow the selector", req.Target, len(entities), maxWriterCandidates)
 	}
 
 	ordered := slices.Clone(entities)
@@ -337,7 +337,7 @@ func probeFailure(req inventory.Request, conn connection, err error) error {
 	if errors.As(err, &unsupported) {
 		return fmt.Errorf("resolve target %q: writer candidate %s could not be probed: %s", req.Target, conn.entityID, unsupported.Reason)
 	}
-	return fmt.Errorf("resolve target %q: writer candidate %s could not be probed; see server logs", req.Target, conn.entityID)
+	return fmt.Errorf("resolve target %q: writer candidate %s could not be probed. See server logs", req.Target, conn.entityID)
 }
 
 // candidateID names a matched entity in errors and logs by its Etre id, which

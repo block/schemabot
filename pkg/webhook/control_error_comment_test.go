@@ -102,7 +102,7 @@ func TestControlCommandAuthoredRefusalShowsItsText(t *testing.T) {
 	h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "control operation refusal comment")
-	assert.Contains(t, body, "stop is not supported for this schema change; use cancel to permanently cancel it")
+	assert.Contains(t, body, "stop is not supported for this schema change. Use cancel to permanently cancel it")
 	assert.NotContains(t, body, "SchemaBot could not complete the stop command")
 }
 
@@ -139,8 +139,8 @@ func TestControlOperationFailureMessage(t *testing.T) {
 // operation failed inside SchemaBot on apply-123.
 func controlFailureLine(command string) string {
 	return "SchemaBot could not complete the " + command + " command for apply `apply-123`. " +
-		"It may already be recorded, so check the progress comment for this apply before running the command again; " +
-		"the SchemaBot server logs have the cause."
+		"It may already be recorded, so check the progress comment for this apply before running the command again. " +
+		"The SchemaBot server logs have the cause."
 }
 
 // Each control command whose operation fails inside SchemaBot names itself in
@@ -234,7 +234,7 @@ func TestStopCommandOnPostgresNamesTheRemedyInCommentTerms(t *testing.T) {
 	}{
 		{
 			name: "a schema change that finishes on its own points at its progress comment",
-			want: "This schema change can't be paused, and it finishes on its own; the progress comment for apply `apply-123` follows it to the end.",
+			want: "This schema change can't be paused, and it finishes on its own. The progress comment for apply `apply-123` follows it to the end.",
 		},
 		{
 			name:    "an unreadable statement kind names both remedies",
@@ -313,15 +313,15 @@ func TestStoppedAfterStartReplyReadsTheApplyNow(t *testing.T) {
 		},
 		"resumed by a later start": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Running},
-			want:  refused + " Apply `apply-123` is now `running`; the PR progress comment shows where it is.",
+			want:  refused + " Apply `apply-123` is now `running`. The PR progress comment shows where it is.",
 		},
 		"finished": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Completed},
-			want:  refused + " Apply `apply-123` is now `completed`; the PR progress comment shows how it ended.",
+			want:  refused + " Apply `apply-123` is now `completed`. The PR progress comment shows how it ended.",
 		},
 		"superseded while stopped": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Stopped, SupersededBy: "apply-456"},
-			want:  refused + " Apply `apply-123` is now `stopped`; the PR progress comment shows where it is.",
+			want:  refused + " Apply `apply-123` is now `stopped`. The PR progress comment shows where it is.",
 		},
 		"unreadable": {
 			err:  errors.New(rawInfrastructureError),
@@ -358,7 +358,7 @@ func TestStopUnsupportedMessage(t *testing.T) {
 		},
 		{
 			code: apitypes.ErrCodeStopUnsupportedFinishes,
-			want: "This schema change can't be paused, and it finishes on its own; the progress comment for apply `apply-123` follows it to the end.",
+			want: "This schema change can't be paused, and it finishes on its own. The progress comment for apply `apply-123` follows it to the end.",
 		},
 		{
 			code: apitypes.ErrCodeStopUnsupported,

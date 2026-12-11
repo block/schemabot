@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	spiritlint "github.com/block/spirit/pkg/lint"
+	"github.com/block/spirit/pkg/parser/ast"
 	"github.com/block/spirit/pkg/statement"
 )
 
@@ -37,4 +38,86 @@ func UnsafeStatement(stmt string) (bool, string, error) {
 		return false, "", nil
 	}
 	return true, violations[0].Message, nil
+}
+
+// UnsafeStatementBesidesColumnDrops is UnsafeStatement with dropped columns
+// left out: it reports whether the statement destroys data in any way other
+// than ALTER TABLE ... DROP COLUMN, and names that operation. A statement whose
+// only unsafe clauses drop columns is reported safe. Every other operation is
+// judged by Spirit's UnsafeLinter exactly as UnsafeStatement judges it, so the
+// two functions can only disagree about column drops.
+//
+// It exists for callers that treat a column drop differently from the rest of
+// the unsafe set. It must never stand in for UnsafeStatement at the
+// --allow-unsafe plan gate: a column drop destroys its data and always needs
+// that consent.
+func UnsafeStatementBesidesColumnDrops(stmt string) (bool, string, error) {
+	parsed, err := statement.New(stmt)
+	if err != nil {
+		return false, "", fmt.Errorf("parse statement: %w", err)
+	}
+	judged := make([]*statement.AbstractStatement, 0, len(parsed))
+	for _, change := range parsed {
+		judged = append(judged, withoutColumnDrops(change))
+	}
+	violations := (&spiritlint.UnsafeLinter{}).Lint(nil, judged)
+	if len(violations) == 0 {
+		return false, "", nil
+	}
+	return true, violations[0].Message, nil
+}
+
+// withoutColumnDrops returns change with its DROP COLUMN clauses removed when
+// it is an ALTER TABLE, and change unchanged otherwise. The parsed statement
+// is copied, not modified.
+func withoutColumnDrops(change *statement.AbstractStatement) *statement.AbstractStatement {
+	alter, ok := (*change.StmtNode).(*ast.AlterTableStmt)
+	if !ok {
+		return change
+	}
+	kept := make([]*ast.AlterTableSpec, 0, len(alter.Specs))
+	for _, spec := range alter.Specs {
+		if spec.Tp != ast.AlterTableDropColumn {
+			kept = append(kept, spec)
+		}
+	}
+	trimmed := *alter
+	trimmed.Specs = kept
+	var node ast.StmtNode = &trimmed
+	copied := *change
+	copied.StmtNode = &node
+	return &copied
+}
+
+// TablesDroppingColumns returns the tables that a statement drops columns
+// from, in the order the statement names them. A statement with no
+// ALTER TABLE ... DROP COLUMN clause returns none.
+//
+// The input must be parseable by the MySQL-family parser; multi-statement
+// content must be split with SplitStatements first.
+func TablesDroppingColumns(stmt string) ([]string, error) {
+	parsed, err := statement.New(stmt)
+	if err != nil {
+		return nil, fmt.Errorf("parse statement: %w", err)
+	}
+	var tables []string
+	for _, change := range parsed {
+		if dropsColumns(change) {
+			tables = append(tables, change.Table)
+		}
+	}
+	return tables, nil
+}
+
+func dropsColumns(change *statement.AbstractStatement) bool {
+	alter, ok := (*change.StmtNode).(*ast.AlterTableStmt)
+	if !ok {
+		return false
+	}
+	for _, spec := range alter.Specs {
+		if spec.Tp == ast.AlterTableDropColumn {
+			return true
+		}
+	}
+	return false
 }

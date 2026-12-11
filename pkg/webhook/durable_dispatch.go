@@ -79,8 +79,9 @@ const (
 	// drive is rescheduled without spending an attempt for the same window,
 	// so a rolling deploy has time to bring up a pod that drives it, and a
 	// release that never arrives still ends the delivery. A PR close cleanup
-	// that cannot read the live PR because GitHub is unavailable waits for
-	// GitHub without spending an attempt for the same window.
+	// that cannot read the live PR because GitHub is unavailable, or because
+	// GitHub answered 404 for the PR, waits without spending an attempt for
+	// the same window.
 	unchargedRefusalWindow = 3 * time.Hour
 
 	// primaryRateLimitRetryJitter is the most a delivery that waited out a
@@ -538,6 +539,14 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			retryAt = githubOutageRetryAt(event, now, jitter)
 			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
 			outcome = "github_unavailable_deferred"
+		case closeCleanupWaitsForNotFound(retry, processErr, event, now):
+			// GitHub answered 404 for the PR, so close cleanup released
+			// nothing. A 404 can pass, such as a permission fault on a
+			// private repository, so the wait costs no attempt and backs off
+			// with the delivery's age, as for an outage.
+			retryAt = githubOutageRetryAt(event, now, jitter)
+			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
+			outcome = "pr_not_found_deferred"
 		case event.Attempts < maxDurableWebhookAttempts:
 			// event.Attempts already counts this claim, so the first failure
 			// waits the base delay and each later one waits twice as long,
@@ -657,7 +666,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		// An uncharged deferral gave back the attempt its claim consumed, so
 		// log the count the row now holds, as logQuotaReserveRetry does.
 		attempts := event.Attempts
-		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" || outcome == "command_not_driven_deferred" || outcome == "github_unavailable_deferred" {
+		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" || outcome == "command_not_driven_deferred" || outcome == "github_unavailable_deferred" || outcome == "pr_not_found_deferred" {
 			attempts--
 		}
 		recordedAttrs := []any{
@@ -871,6 +880,15 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 		h.logger.Error("durable issue_comment delivery ended because no running release drove its command before its attempts ran out; the PR got no answer, so redeliver it from GitHub once a release that drives the command is running",
 			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
 			"repo", event.Repository, "pr", event.PullRequest, "received_at", event.ReceivedAt)
+		return
+	}
+	if errors.Is(processErr, errAnswerNotPosted) {
+		// The command already reached its answer; GitHub is what refused it on
+		// every attempt. A generic failure comment would claim the command
+		// failed and would be refused the same way.
+		h.logger.Error("durable issue_comment delivery ended because GitHub refused the command's answer on every attempt; the PR got no answer, so redeliver it from GitHub once GitHub is reachable",
+			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
+			"repo", event.Repository, "pr", event.PullRequest, "attempts", event.Attempts, "error", processErr)
 		return
 	}
 	result, repo, pr, installationID, requestedBy, err := durableIssueCommentCommand(event)
@@ -1183,6 +1201,13 @@ func (h *Handler) processDurablePullRequestClosed(ctx context.Context, event *st
 			h.logger.Warn("durable pull_request close cleanup is waiting for GitHub: the live PR cannot be read, so its locks and check state stay until GitHub answers",
 				"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "received_at", event.ReceivedAt, "error", err)
 			return true, fmt.Errorf("pr close cleanup for durable delivery %s (%s#%d): %w: %w", event.DeliveryID, repo, pr, errCloseCleanupGitHubUnavailable, err)
+		}
+		if closeCleanupPRNotFound(err) {
+			// Nothing was released or deleted: a 404 cannot tell a deleted PR
+			// from one the App can no longer read, which may have reopened.
+			h.logger.Warn("durable pull_request close cleanup got a 404 for the live PR, so its locks and check state stay until GitHub shows the PR or an operator releases them",
+				"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "received_at", event.ReceivedAt, "error", err)
+			return true, fmt.Errorf("pr close cleanup for durable delivery %s (%s#%d): %w: %w", event.DeliveryID, repo, pr, errCloseCleanupPRNotFound, err)
 		}
 		return true, fmt.Errorf("pr close cleanup for durable delivery %s (%s#%d): %w", event.DeliveryID, repo, pr, err)
 	}

@@ -57,7 +57,7 @@ func TestPlanRefusalsAreTyped(t *testing.T) {
 				_, err := namespaceForTable("dropped_table", nil, sf, "shop")
 				return err
 			},
-			wantErr: `DROP TABLE "dropped_table" cannot be placed: namespaces [billing users] all diff against database "shop". Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN`,
+			wantErr: `DROP TABLE "dropped_table" cannot be placed: namespaces [billing users] all diff against database "shop". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`,
 		},
 		{
 			name: "a dropped table in a request with no schema files",

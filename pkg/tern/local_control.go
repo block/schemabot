@@ -284,7 +284,7 @@ func (c *LocalClient) sendCutover(ctx context.Context, req *ternv1.CutoverReques
 			"apply_state", apply.State)
 		return &ternv1.CutoverResponse{
 			Accepted:     false,
-			ErrorMessage: "Schema change is recovering after restart; cutover will be available once recovery completes.",
+			ErrorMessage: "Schema change is recovering after restart. Cutover will be available once recovery completes.",
 		}, nil
 	}
 	if controlReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
@@ -729,7 +729,7 @@ func (c *LocalClient) requestStop(ctx context.Context, req *ternv1.StopRequest, 
 	c.logger.Info("Stop requested", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
 	if c.config.Type == storage.DatabaseTypeVitess {
 		c.logger.Warn("stop rejected because this engine supports cancel instead", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
-		return nil, fmt.Errorf("stop not supported for this schema change; use cancel to permanently cancel it")
+		return nil, fmt.Errorf("stop not supported for this schema change. Use cancel to permanently cancel it")
 	}
 	apply, err := c.resolveControlApply(ctx, req.ApplyId, "stop")
 	if err != nil {
@@ -802,7 +802,7 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	c.logger.Info("Stop requested", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
 	if c.config.Type == storage.DatabaseTypeVitess {
 		c.logger.Warn("stop rejected because this engine supports cancel instead", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
-		return nil, fmt.Errorf("stop not supported for this schema change; use cancel to permanently cancel it")
+		return nil, fmt.Errorf("stop not supported for this schema change. Use cancel to permanently cancel it")
 	}
 	tasks, err := c.storage.Tasks().GetByDatabase(ctx, c.config.Database)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
@@ -28,16 +29,26 @@ var ErrQuarantineSchemaHoldsOtherObjects = errors.New("the quarantine schema hol
 // target and prunes its quarantine log, on a connection that holds the
 // cleanup lock. Each quarantine schema holds one table, with its indexes and
 // owned sequences, and is dropped with it as dropQuarantineSchema describes.
+//
+// A schema is dropped only when the quarantine log records it. The prefix
+// sits in the same namespace as the application's own schemas, so a name
+// alone does not prove SchemaBot made the schema; the record, written before
+// every move, does. A log that cannot be read stops the pass before any drop.
 func (c *Cleaner) cleanPostgresTarget(ctx context.Context, target Target, conn *sql.Conn) error {
 	schemas, err := listQuarantineSchemas(ctx, conn)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
 		return fmt.Errorf("list quarantine schemas on %s/%s: %w", target.Database, target.Environment, err)
 	}
+	recorded, err := c.readPostgresQuarantineLog(ctx, conn, target)
+	if err != nil {
+		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
+		return fmt.Errorf("read the quarantine log on %s/%s before dropping anything: %w", target.Database, target.Environment, err)
+	}
 
 	now := c.nowFunc()
 	cutoff := now.Add(-c.retention)
-	var dropped, wouldDrop, kept, skipped int
+	var dropped, wouldDrop, kept, skipped, unrecorded int
 	var dropErrs []error
 	remaining := make([]string, 0, len(schemas))
 
@@ -59,6 +70,17 @@ func (c *Cleaner) cleanPostgresTarget(ctx context.Context, target Target, conn *
 			kept++
 			continue
 		}
+		if !slices.Contains(recorded, schemaName) {
+			c.logger.Warn("pending drops cleanup: expired quarantine schema has no quarantine log record, so SchemaBot did not make it and will never auto-drop it",
+				"database", target.Database,
+				"environment", target.Environment,
+				"schema", schemaName,
+			)
+			metrics.RecordPendingDropsCleanupSkipped(ctx, target.Database, target.Environment)
+			remaining = append(remaining, schemaName)
+			unrecorded++
+			continue
+		}
 
 		age := now.Sub(quarantinedAt).Round(time.Hour)
 		if c.dryRun {
@@ -73,7 +95,7 @@ func (c *Cleaner) cleanPostgresTarget(ctx context.Context, target Target, conn *
 			continue
 		}
 
-		if err := dropQuarantineSchema(ctx, conn, schemaName); err != nil {
+		if err := dropQuarantineSchema(ctx, conn, c.logger, target, schemaName); err != nil {
 			c.logger.Error("pending drops cleanup: drop failed, schema remains quarantined until the next pass",
 				"database", target.Database,
 				"environment", target.Environment,
@@ -95,7 +117,7 @@ func (c *Cleaner) cleanPostgresTarget(ctx context.Context, target Target, conn *
 		dropped++
 	}
 
-	prunedRecords, logErr := c.prunePostgresQuarantineLog(ctx, conn, target, remaining, cutoff)
+	prunedRecords, logErr := c.prunePostgresQuarantineLog(ctx, conn, target, recorded, remaining, cutoff)
 
 	attrs := []any{
 		"database", target.Database,
@@ -103,6 +125,7 @@ func (c *Cleaner) cleanPostgresTarget(ctx context.Context, target Target, conn *
 		"dry_run", c.dryRun,
 		"kept", kept,
 		"skipped_unparseable", skipped,
+		"skipped_unrecorded", unrecorded,
 	}
 	if c.dryRun {
 		attrs = append(attrs, "would_drop", wouldDrop, "would_prune_log_records", prunedRecords)
@@ -128,7 +151,7 @@ func (c *Cleaner) cleanPostgresTarget(ctx context.Context, target Target, conn *
 // another table's foreign key now depends on the table; DROP SCHEMA is then
 // refused when anything else remains in the schema. A schema holding more
 // than one table is left untouched (ErrQuarantineSchemaHoldsOtherObjects).
-func dropQuarantineSchema(ctx context.Context, conn *sql.Conn, schemaName string) error {
+func dropQuarantineSchema(ctx context.Context, conn *sql.Conn, logger *slog.Logger, target Target, schemaName string) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin drop of quarantine schema %s: %w", schemaName, err)
@@ -137,8 +160,8 @@ func dropQuarantineSchema(ctx context.Context, conn *sql.Conn, schemaName string
 	defer func() {
 		if !committed {
 			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-				slog.Warn("pending drops cleanup: rollback of a failed schema drop failed; the session closes with the pass, which ends the transaction",
-					"schema", schemaName, "error", err)
+				logger.Warn("pending drops cleanup: rollback of a failed schema drop failed; the session closes with the pass, which ends the transaction",
+					"database", target.Database, "environment", target.Environment, "schema", schemaName, "error", err)
 			}
 		}
 	}()
@@ -221,29 +244,31 @@ func listQuarantineSchemas(ctx context.Context, conn *sql.Conn) ([]string, error
 	return schemas, nil
 }
 
-// prunePostgresQuarantineLog deletes the log records of quarantine schemas
-// past retention that no longer exist, as pruneQuarantineLog does on MySQL.
-// remaining lists the quarantine schemas still present after this pass. A
-// target with no log has nothing to prune.
-func (c *Cleaner) prunePostgresQuarantineLog(ctx context.Context, conn *sql.Conn, target Target, remaining []string, cutoff time.Time) (int, error) {
+// readPostgresQuarantineLog returns the quarantine schema names a target's
+// quarantine log records. A target with no log records none, so the cleaner
+// drops nothing there.
+func (c *Cleaner) readPostgresQuarantineLog(ctx context.Context, conn *sql.Conn, target Target) ([]string, error) {
 	logTable := pgx.Identifier{Database, LogTable}.Sanitize()
 	var hasLog bool
 	if err := conn.QueryRowContext(ctx, "SELECT pg_catalog.to_regclass($1) IS NOT NULL", logTable).Scan(&hasLog); err != nil {
-		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
-		return 0, fmt.Errorf("check for %s: %w", logTable, err)
+		return nil, fmt.Errorf("check for %s: %w", logTable, err)
 	}
 	if !hasLog {
-		c.logger.Debug("pending drops cleanup: no quarantine log on target, nothing to prune",
+		c.logger.Debug("pending drops cleanup: no quarantine log on target, so no quarantine schema there is SchemaBot's to drop",
 			"database", target.Database,
 			"environment", target.Environment,
 		)
-		return 0, nil
+		return nil, nil
 	}
-	recorded, err := postgresLogRecords(ctx, conn, logTable)
-	if err != nil {
-		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
-		return 0, err
-	}
+	return postgresLogRecords(ctx, conn, logTable)
+}
+
+// prunePostgresQuarantineLog deletes the log records of quarantine schemas
+// past retention that no longer exist, as pruneQuarantineLog does on MySQL.
+// recorded is what the log held at the start of the pass, and remaining
+// lists the quarantine schemas still present after it.
+func (c *Cleaner) prunePostgresQuarantineLog(ctx context.Context, conn *sql.Conn, target Target, recorded, remaining []string, cutoff time.Time) (int, error) {
+	logTable := pgx.Identifier{Database, LogTable}.Sanitize()
 	expired := prunableLogRecords(recorded, remaining, cutoff, ParseQuarantineSchemaTimestamp)
 	if c.dryRun {
 		for _, name := range expired {

@@ -186,6 +186,37 @@ func TestPlanComments(t *testing.T, h Harness) {
 		assert.Empty(t, empty)
 	})
 
+	t.Run("ListForSlot", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		// The full slot listing keeps minimized and deleted comments, with
+		// the time each was retired, and never leaks another slot.
+		visible := InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha1", 100)
+		minimized := InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha2", 200)
+		deleted := InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha3", 300)
+		InsertPlanComment(t, store, "org/repo", 42, "orders", "vitess", "staging", "sha1", 400)
+		InsertPlanComment(t, store, "org/repo", 7, "orders", "mysql", "staging", "sha1", 500)
+
+		require.NoError(t, store.PlanComments().MarkMinimized(ctx, minimized.ID))
+		require.NoError(t, store.PlanComments().MarkDeleted(ctx, deleted.ID))
+
+		comments, err := store.PlanComments().ListForSlot(ctx, "ORG/REPO", 42, "ORDERS", "MYSQL")
+		require.NoError(t, err)
+		require.Len(t, comments, 3, "every comment of the orders slot on PR 42, retired ones included")
+		assert.Equal(t, visible.ID, comments[0].ID, "ordered by id ascending")
+		assert.Nil(t, comments[0].MinimizedAt)
+		assert.Nil(t, comments[0].DeletedAt)
+		assert.Equal(t, minimized.ID, comments[1].ID)
+		assert.NotNil(t, comments[1].MinimizedAt, "a minimized comment carries when it was minimized")
+		assert.Equal(t, deleted.ID, comments[2].ID)
+		assert.NotNil(t, comments[2].DeletedAt, "a deleted comment carries when it was deleted")
+
+		empty, err := store.PlanComments().ListForSlot(ctx, "org/repo", 999, "orders", "mysql")
+		require.NoError(t, err)
+		assert.Empty(t, empty)
+	})
+
 	t.Run("MarkMinimized", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

@@ -1378,3 +1378,12 @@ func TestWatchModel_RetryReasonIsOnlyTheAppliesError(t *testing.T) {
 	updated, _ = updated.(WatchModel).Update(progressMsg{failed: true, errorMsg: "apply not found"})
 	assert.NotContains(t, updated.(WatchModel).View().Content, "Retrying: apply not found", "a permanent poll failure is not a retry reason")
 }
+
+// Watching a retrying sharded apply whose other shards still copy reads as
+// running, counting the shard waiting to retry, as `progress --no-watch` and
+// the PR comment read it.
+func TestWatchModel_PartlyRetryingShardedApplyReadsAsRunning(t *testing.T) {
+	retrying := &apitypes.ProgressOperationResponse{State: state.ApplyOperation.FailedRetryable, ErrorMessage: "lost connection"}
+	view := watchView(t, shardedFailureProgress(state.Apply.FailedRetryable, retrying))
+	assert.Contains(t, view, "Running · 1 shard waiting to retry\n")
+}

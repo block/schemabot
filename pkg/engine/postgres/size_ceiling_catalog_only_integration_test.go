@@ -89,7 +89,7 @@ func assertStepLabel(t *testing.T, labelled map[string]bool, fragment string, wa
 			matches = append(matches, ddl)
 		}
 	}
-	require.Len(t, matches, 1, "one planned step contains %q; planned: %v", fragment, labelled)
+	require.Len(t, matches, 1, "one planned step contains %q. Planned: %v", fragment, labelled)
 	assert.Equal(t, want, labelled[matches[0]], "catalog-only label of %s", matches[0])
 }
 

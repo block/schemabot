@@ -297,7 +297,7 @@ func TestEngineCreateWithRowSecurityInAMissingSchemaIsBlocked(t *testing.T) {
 	assert.Equal(t, "documents", withRowSecurity.Table)
 	assert.Equal(t, ddl.StatementCreateTable, withRowSecurity.Operation)
 	assert.Equal(t, engine.ExecutionModeBlocked, withRowSecurity.ExecutionMode)
-	assert.Equal(t, `the schema that would hold table "documents" does not exist on the target; create the schema first`, withRowSecurity.ModeReason)
+	assert.Equal(t, `the schema that would hold table "documents" does not exist on the target. Create the schema first`, withRowSecurity.ModeReason)
 	assert.Equal(t, without.ModeReason, withRowSecurity.ModeReason, "row security does not change the verdict on a missing schema")
 	assert.Contains(t, withRowSecurity.DDL, "CREATE TABLE documents")
 	assert.Contains(t, withRowSecurity.DDL, "CREATE POLICY readers ON documents")

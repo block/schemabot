@@ -927,7 +927,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 
 	// Roll up every deployment's diff against the refreshed plan so drift on a
 	// non-primary deployment fails the check closed, exactly as at review time.
-	drift, _ := h.reviewTimeDrift(prCtx, planReq, planProto, planResp, repo, pr)
+	drift, driftPreview := h.reviewTimeDrift(prCtx, planReq, planProto, planResp, repo, pr)
 	drift.planOrder = planOrder
 	if drift.admissionErr != nil {
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
@@ -983,6 +983,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		return nil
 	}
 	h.updateAggregateCheck(prCtx, client, repo, pr, sha)
+	h.postPlanCommentWhenReplanChanged(prCtx, client, req, schemaResult, planReq, planResp, drift, driftPreview)
 
 	h.logger.Info("merge gate re-planned sibling PR against the changed schema",
 		"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", sha,

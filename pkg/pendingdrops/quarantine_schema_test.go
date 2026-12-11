@@ -76,10 +76,20 @@ func TestQuarantineSchemaNameAttemptsAreDistinctAndBounded(t *testing.T) {
 		"the hash covers the source schema")
 }
 
-// The cleaner drops only a schema whose name proves it a quarantine and
-// carries its age. The MySQL quarantine database's own name, a MySQL
-// quarantine table's name, and a schema named after the prefix alone carry
-// neither.
+// A negative attempt names the schema as attempt 0 does, rather than
+// failing, so a caller's off-by-one cannot stop a drop's quarantine.
+func TestQuarantineSchemaNameTreatsANegativeAttemptAsTheFirst(t *testing.T) {
+	long := strings.Repeat("orders_by_customer_", 4)
+	first := QuarantineSchemaName("app", long, schemaNameTime, 0)
+	for _, attempt := range []int{-1, -9, -100} {
+		assert.Equal(t, first, QuarantineSchemaName("app", long, schemaNameTime, attempt), "attempt %d", attempt)
+	}
+}
+
+// Only a name in the quarantine form, prefix then a timestamp of 17 digits,
+// carries a quarantine age. The MySQL quarantine database's own name, a MySQL
+// quarantine table's name, a schema named after the prefix alone, and a
+// timestamp whose milliseconds carry a sign carry none.
 func TestParseQuarantineSchemaTimestampRejectsOtherNames(t *testing.T) {
 	for _, name := range []string{
 		"",
@@ -89,6 +99,8 @@ func TestParseQuarantineSchemaTimestampRejectsOtherNames(t *testing.T) {
 		"_pending_drops_users",
 		"20260610143022123_users",
 		"_pending_drops_2026061014302212x_users",
+		"_pending_drops_20260610143022+12_users",
+		"_pending_drops_20260610143022-00_users",
 	} {
 		_, ok := ParseQuarantineSchemaTimestamp(name)
 		assert.False(t, ok, "expected %q to be rejected", name)

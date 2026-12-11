@@ -46,7 +46,7 @@ func TestEnginePlanRefusesNotNullColumnWithoutDefault(t *testing.T) {
 	require.Len(t, changes, 1, "the column add is the only change, got %v", changes)
 	assert.Equal(t, "ALTER TABLE public.accounts ADD COLUMN region text NOT NULL", changes[0].DDL)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-	assert.Equal(t, `statement for table "accounts" is refused: it adds NOT NULL column "region" with no default, but the table has rows that would hold NULL. Give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change, then plan again`, changes[0].ModeReason)
+	assert.Equal(t, "statement for table \"accounts\" is refused: it adds `NOT NULL` column \"region\" with no default, but the table has rows that would hold `NULL`. Give the column a default, or add it nullable, fill every row, and set `NOT NULL` in a later change, then plan again", changes[0].ModeReason)
 }
 
 // A schema file adds a column whose domain makes it NOT NULL, with no
@@ -80,6 +80,6 @@ func TestEnginePlanRefusesNotNullDomainColumnWithoutDefault(t *testing.T) {
 	}
 	require.Len(t, changes, 1, "the column add is the only change, got %v", changes)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-	assert.Equal(t, `statement for table "accounts" is refused: it adds NOT NULL column "region" with no default, but the table has rows that would hold NULL. `+
+	assert.Equal(t, "statement for table \"accounts\" is refused: it adds `NOT NULL` column \"region\" with no default, but the table has rows that would hold `NULL`. "+
 		planner.NotNullFromTypeHelp(`"region_code"`)+", then plan again", changes[0].ModeReason)
 }

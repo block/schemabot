@@ -473,3 +473,28 @@ func TestDeriveApplyPresentation_FailedTargetReasonFromItsTask(t *testing.T) {
 	require.NotNil(t, model.FirstFailure)
 	assert.Equal(t, "lock wait timeout exceeded", model.FirstFailure.Error)
 }
+
+// A rollout of `orders` to two deployments has us-east waiting for its cutover
+// while eu-west still copies. Each deployment's section is read from its own
+// tables, so us-east shows the statement its cutover runs next, and eu-west,
+// still copying, shows its own: the statement appears once per section, as the
+// CLI shows it (UX-8).
+func TestFormatApplyStatusComment_AWaitingDeploymentShowsItsStatementWhileAnotherStillCopies(t *testing.T) {
+	ops := []*storage.ApplyOperation{
+		{ID: 1, Deployment: "us-east", State: state.ApplyOperation.WaitingForCutover, CutoverPolicy: storage.CutoverPolicyBarrier},
+		{ID: 2, Deployment: "eu-west", State: state.ApplyOperation.Running, CutoverPolicy: storage.CutoverPolicyBarrier},
+	}
+	alter := "ALTER TABLE `orders` ADD COLUMN `source` varchar(32) NULL"
+	tasks := []*storage.Task{
+		{ApplyOperationID: new(int64(1)), TableName: "orders", DDL: alter, DDLAction: "alter", State: state.Task.WaitingForCutover, RowsCopied: 1000, RowsTotal: 1000, ProgressPercent: 100},
+		{ApplyOperationID: new(int64(2)), TableName: "orders", DDL: alter, DDLAction: "alter", State: state.Task.Running, RowsCopied: 350, RowsTotal: 1000, ProgressPercent: 35},
+	}
+	out := formatApplyStatusComment(runningApply(), ops, false, tasks, nil, nil, nil, "", "", nil, 0, 0)
+
+	_, usEast, found := strings.Cut(out, "<summary>🟢 us-east")
+	require.True(t, found, "us-east has a section:\n%s", out)
+	usEast, _, _ = strings.Cut(usEast, "</details>")
+	assert.NotContains(t, usEast, "35.00%", "us-east's section holds only its own table:\n%s", usEast)
+	assert.Contains(t, usEast, "Waiting for cutover\n\n```sql\nALTER TABLE `orders`", "us-east shows the statement its cutover runs:\n%s", usEast)
+	assert.Equal(t, 2, strings.Count(out, "ADD COLUMN `source`"), "each deployment's section shows its statement:\n%s", out)
+}

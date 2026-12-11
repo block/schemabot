@@ -84,11 +84,11 @@ func TestBaseFreshnessPathsNameThePeerWhoseFilesChanged(t *testing.T) {
 		"schema/shop_archive":        "shop_archive",
 	}, peerOfPath)
 
-	path, peer := stalePathToShow(schema, []string{"schema/shop/schemabot.yaml", "schema/shop_sharded"}, peerOfPath)
+	path, peer, _ := stalePathToShow(schema, []string{"schema/shop/schemabot.yaml", "schema/shop_sharded"}, peerOfPath, nil)
 	assert.Equal(t, "schema/shop_sharded", path)
 	assert.Empty(t, peer)
 
-	path, peer = stalePathToShow(schema, []string{"schema/shop/schemabot.yaml"}, peerOfPath)
+	path, peer, _ = stalePathToShow(schema, []string{"schema/shop/schemabot.yaml"}, peerOfPath, nil)
 	assert.Equal(t, "schema/shop/schemabot.yaml", path)
 	assert.Equal(t, "shop", peer)
 }

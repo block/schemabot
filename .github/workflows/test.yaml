@@ -246,7 +246,14 @@ jobs:
           # daemon, so it keeps an uncontended runner; fold it back into
           # per-package once its wall clock has settled well below the other
           # shards' for a stretch of main runs.
+          #
+          # Its storage bootstrap tests (EnsureSchema, ApplyStorageSchema,
+          # DiffStorageSchema) each converge a fresh storage database, one at
+          # a time, and take most of the binary's wall clock. They
+          # run on a runner of their own, so neither half nears go test's
+          # per-binary timeout.
           - shard: pkg/api
+          - shard: pkg/api storage schema
           # The engine packages and their subpackages. PostgreSQL (with the
           # Supabase image only it needs), Spirit and PlanetScale are the
           # heaviest binaries after the shards above, so they get their own
@@ -326,8 +333,21 @@ jobs:
             ["./integration"]='^github\.com/block/schemabot/integration(/|$)'
             ["tern-webhook"]='^github\.com/block/schemabot/pkg/(tern|webhook)$'
             ["pkg/api"]='^github\.com/block/schemabot/pkg/api$'
+            ["pkg/api storage schema"]='^github\.com/block/schemabot/pkg/api$'
             ["pkg/engine"]='^github\.com/block/schemabot/pkg/engine(/|$)'
           )
+          # Shards that split one package between them, by test name. A shard
+          # pair uses one pattern, once with -run and once with -skip, so each
+          # of the package's tests runs in exactly one of the two.
+          storage_schema_tests='^Test(EnsureSchema|ApplyStorageSchema|DiffStorageSchema)'
+          declare -A test_filters=(
+            ["pkg/api"]="-skip=$storage_schema_tests"
+            ["pkg/api storage schema"]="-run=$storage_schema_tests"
+          )
+          filter=()
+          if [ -n "${test_filters[$SHARD]:-}" ]; then
+            filter=("${test_filters[$SHARD]}")
+          fi
           if [ "$SHARD" = "per-package" ]; then
             match="-vE"
             selector="($(IFS='|'; echo "${selectors[*]}"))"
@@ -357,13 +377,26 @@ jobs:
             echo "::error::shard '$SHARD' selected no packages"
             exit 1
           fi
+          # A shard that selects tests by name would pass on "no tests to run"
+          # once its tests were renamed, and the split would quietly undo
+          # itself, so it fails when its pattern lists no test.
+          if [ -n "${test_filters[$SHARD]:-}" ] && [ "${filter[0]#-run=}" != "${filter[0]}" ]; then
+            list=$(go test -tags=integration -list "${filter[0]#-run=}" $pkgs)
+            listed=$(printf '%s\n' "$list" | grep -c '^Test' || true)
+            if [ "$listed" -eq 0 ]; then
+              echo "::error::shard '$SHARD' pattern ${filter[0]#-run=} lists no tests; update it to the tests' current names"
+              exit 1
+            fi
+            echo "shard '$SHARD' selects $listed tests by name"
+          fi
           # Print the selection so a reader can confirm which shard owns a given
           # test from the log itself, rather than inferring it from the shard
           # name and this file's grep expressions.
           echo "::group::shard '$SHARD' runs $(echo "$pkgs" | wc -l | tr -d ' ') packages"
           echo "$pkgs" | sed 's|^github.com/block/schemabot|.|'
+          echo "${filter[@]}"
           echo "::endgroup::"
-          go test -tags=integration -timeout=8m -count=1 -p=2 $pkgs
+          go test -tags=integration -timeout=8m -count=1 -p=2 "${filter[@]}" $pkgs
 
   localscale-matrix:
     name: "LocalScale Matrix"

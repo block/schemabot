@@ -957,6 +957,10 @@ func directReshapeTable(t *testing.T, db *sql.DB, name string) {
 	require.NoError(t, err, "insert into %s", name)
 }
 
+// directStatementDeadline bounds one statement these tests run against the
+// test MySQL, a direct apply included.
+const directStatementDeadline = 30 * time.Second
+
 // runDirectReshape drives an apply whose only statement reshapes table's
 // primary key under an enabled direct execution policy with the given lock
 // bound and row limit, and returns the schema change's final state and error message. The
@@ -980,7 +984,7 @@ func runDirectReshape(t *testing.T, dsn, tableName string, lockWaitSeconds, maxT
 	}
 	eng.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), directStatementDeadline)
 	defer cancel()
 	stmt := fmt.Sprintf("ALTER TABLE %s DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", sqlescape.EscapeIdentifier(tableName))
 	eng.executeSchemaChange(ctx, host, username, password, database, []string{stmt}, false,
@@ -1424,12 +1428,15 @@ func TestEngine_ExecuteAlterPhase_SparesTrafficDuringRebuild(t *testing.T) {
 		KEY tenant_pad_idx (tenant_id, pad)
 	)`)
 	require.NoError(t, err, "create the table")
-	_, err = db.ExecContext(t.Context(), "INSERT INTO direct_rebuild (tenant_id, pad) SELECT 1, REPEAT(MD5(RAND()), 7)")
-	require.NoError(t, err, "seed the first row")
-	for range 19 {
-		_, err = db.ExecContext(t.Context(), "INSERT INTO direct_rebuild (tenant_id, pad) SELECT tenant_id + 1, REPEAT(MD5(RAND()), 7) FROM direct_rebuild")
-		require.NoError(t, err, "double the table")
-	}
+	// The bystander holds its transaction across the statement's kill delay.
+	const bystanderHold = 1200 * time.Millisecond
+	// The rebuild must outlast the bystander's transaction and still finish
+	// well inside the wait below. How long a given number of rows takes to
+	// rebuild varies by an order of magnitude between machines, so the table
+	// is grown until rebuilding it takes long enough on this one. Aiming above
+	// the hold leaves room for the rebuild under test to run faster than the
+	// timed one, since the two run at different moments.
+	seedRebuildLastingAtLeast(t, db, tableName, 2*time.Second, bystanderHold)
 
 	type result struct {
 		state        engine.State
@@ -1468,19 +1475,62 @@ func TestEngine_ExecuteAlterPhase_SparesTrafficDuringRebuild(t *testing.T) {
 	require.NoError(t, bystander.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM direct_rebuild WHERE id = 1").Scan(&rows))
 	// Hold the transaction across the kill delay, then commit while the
 	// rebuild is still running.
-	time.Sleep(1200 * time.Millisecond)
+	time.Sleep(bystanderHold)
 	stillRebuilding := alterState() == "altering table"
 	commitErr := bystander.Commit()
 
 	var r result
 	select {
 	case r = <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(directStatementDeadline):
 		require.FailNow(t, "the direct apply did not finish")
 	}
 	require.True(t, stillRebuilding, "the rebuild must outlast the bystander, without waiting on it, for this scenario")
 	require.Equal(t, engine.StateCompleted, r.state, "the apply completes: %s", r.errorMessage)
 	assert.NoError(t, commitErr, "a transaction that never blocked the statement is not killed")
+}
+
+// seedRebuildLastingAtLeast doubles the rows of tableName, whose columns are
+// those of direct_rebuild, until rebuilding the table takes at least
+// minRebuild on this machine, timing a rebuild after each doubling. The timed
+// rebuild is ENGINE=InnoDB rather than the statement under test: both copy
+// every row and rebuild every index, so they take about as long. It stops
+// growing the table at a cap that keeps it, and the copy a rebuild makes of
+// it, inside the test MySQL's in-memory data directory, and fails the test
+// there if the rebuild still takes no longer than mustOutlast, since the
+// scenario cannot hold on such a machine.
+func seedRebuildLastingAtLeast(t *testing.T, db *sql.DB, tableName string, minRebuild, mustOutlast time.Duration) {
+	t.Helper()
+	const firstProbeRows, maxRows = 1 << 12, 1 << 19
+	table := sqlescape.EscapeIdentifier(tableName)
+	exec := func(query, doing string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), directStatementDeadline)
+		defer cancel()
+		_, err := db.ExecContext(ctx, query)
+		require.NoError(t, err, doing)
+	}
+	exec("INSERT INTO "+table+" (tenant_id, pad) SELECT 1, REPEAT(MD5(RAND()), 7)", "seed the first row")
+	for rows := 1; ; {
+		exec("INSERT INTO "+table+" (tenant_id, pad) SELECT tenant_id + 1, REPEAT(MD5(RAND()), 7) FROM "+table, "double the table")
+		rows *= 2
+		if rows < firstProbeRows {
+			continue
+		}
+		started := time.Now()
+		exec("ALTER TABLE "+table+" ENGINE=InnoDB", "time a rebuild of the table")
+		took := time.Since(started)
+		if took >= minRebuild {
+			t.Logf("%d rows take %s to rebuild", rows, took)
+			return
+		}
+		if rows >= maxRows {
+			require.Greater(t, took, mustOutlast,
+				"%d rows, the most the in-memory data directory holds, rebuild in %s, too fast to outlast %s; this machine needs a slower rebuild per row", rows, took, mustOutlast)
+			t.Logf("%d rows, the cap, take %s to rebuild, under the %s sought", rows, took, minRebuild)
+			return
+		}
+	}
 }
 
 // createRDSKill creates mysql.rds_kill, the procedure RDS provides for ending

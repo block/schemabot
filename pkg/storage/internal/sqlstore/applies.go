@@ -901,6 +901,9 @@ func applyTargetForUpdate(ctx context.Context, db queryRower, apply *storage.App
 
 // Create stores a new apply and returns its ID.
 func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, error) {
+	if err := refusePendingDropRecording(apply, "create apply"); err != nil {
+		return 0, err
+	}
 	if len(apply.TakesOverApplyIDs) > 0 {
 		return 0, fmt.Errorf("create apply %s: taking over stopped applies is recorded only by the create paths that write rows in one transaction", apply.ApplyIdentifier)
 	}
@@ -1004,6 +1007,9 @@ type applyCreateWriter func(ctx context.Context, tx *rebindTx, apply *storage.Ap
 // reader observes a partially-populated apply.
 func (s *applyStore) CreateWithTasksAndOperations(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, operations []*storage.ApplyOperation) (int64, error) {
 	const opName = "create apply with tasks"
+	if err := refusePendingDropRecording(apply, opName); err != nil {
+		return 0, err
+	}
 	deployments := []string{apply.Deployment}
 	for _, op := range operations {
 		deployments = append(deployments, op.Deployment)
@@ -1011,6 +1017,16 @@ func (s *applyStore) CreateWithTasksAndOperations(ctx context.Context, apply *st
 	return s.createWithRows(ctx, apply, opName, deployments, func(ctx context.Context, tx *rebindTx, apply *storage.Apply, applyID int64) error {
 		return insertApplyTasksAndOperations(ctx, tx, s.identity, s.classifier, apply, applyID, tasks, operations)
 	})
+}
+
+// refusePendingDropRecording fails a create path that writes no pending drops
+// when the caller asked for them, so an admission built on the wrong path
+// errors instead of admitting an apply whose drops nothing tracks.
+func refusePendingDropRecording(apply *storage.Apply, opName string) error {
+	if apply.RecordsPendingDrops {
+		return fmt.Errorf("%s %s: pending drops are recorded only by CreateWithGroupedOperations", opName, apply.ApplyIdentifier)
+	}
+	return nil
 }
 
 // CreateWithGroupedOperations stores an apply with per-operation task groups in one transaction.
@@ -1023,7 +1039,13 @@ func (s *applyStore) CreateWithGroupedOperations(ctx context.Context, apply *sto
 		}
 	}
 	return s.createWithRows(ctx, apply, opName, deployments, func(ctx context.Context, tx *rebindTx, apply *storage.Apply, applyID int64) error {
-		return insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups)
+		if err := insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups); err != nil {
+			return err
+		}
+		if !apply.RecordsPendingDrops {
+			return nil
+		}
+		return insertPendingDrops(ctx, tx, s.identity, apply, applyID, groups)
 	})
 }
 
@@ -3289,6 +3311,55 @@ func (s *applyStore) WithTargetHeld(ctx context.Context, database, dbType, envir
 	defer releaseApplyTargetLockConn(ctx, s.locker, conn, lockName, "hold apply target")
 
 	return fn(ctx)
+}
+
+// UnsettledWorkOnTarget returns an apply of the target whose work can still
+// change it: one that has not settled, or a settled one with an operation that
+// has not settled.
+func (s *applyStore) UnsettledWorkOnTarget(ctx context.Context, database, dbType, environment string) (*storage.UnsettledWork, error) {
+	database = storage.CanonicalKey(database)
+	dbType = storage.CanonicalKey(dbType)
+	environment = storage.CanonicalKey(environment)
+	if !hasApplyTarget(database, dbType, environment) {
+		return nil, fmt.Errorf("apply target %s/%s/%s is incomplete: database, type, and environment are all required to read its unsettled work", database, dbType, environment)
+	}
+	settled := settledApplyStates()
+
+	var work storage.UnsettledWork
+	err := s.db.QueryRowContext(ctx, `
+		SELECT apply_identifier, state FROM applies
+		WHERE database_name = ? AND database_type = ? AND environment = ?
+		AND state NOT IN (`+placeholders(len(settled))+`)
+		ORDER BY created_at, id
+		LIMIT 1`,
+		append([]any{database, dbType, environment}, stringArgs(settled)...)...).Scan(&work.ApplyIdentifier, &work.ApplyState)
+	switch {
+	case err == nil:
+		return &work, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, fmt.Errorf("read unsettled applies of %s/%s/%s: %w", database, dbType, environment, err)
+	}
+
+	args := []any{database, dbType, environment}
+	args = append(args, stringArgs(settled)...)
+	args = append(args, stringArgs(settled)...)
+	err = s.db.QueryRowContext(ctx, `
+		SELECT a.apply_identifier, a.state, o.deployment, o.state
+		FROM applies a
+		JOIN apply_operations o ON o.apply_id = a.id
+		WHERE a.database_name = ? AND a.database_type = ? AND a.environment = ?
+		AND a.state IN (`+placeholders(len(settled))+`)
+		AND o.state NOT IN (`+placeholders(len(settled))+`)
+		ORDER BY a.created_at, a.id, o.id
+		LIMIT 1`, args...).Scan(&work.ApplyIdentifier, &work.ApplyState, &work.OperationDeployment, &work.OperationState)
+	switch {
+	case err == nil:
+		return &work, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("read unsettled operations of settled applies of %s/%s/%s: %w", database, dbType, environment, err)
+	}
 }
 
 // checkTargetUnclaimed reports whether any active apply other than this one

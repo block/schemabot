@@ -46,7 +46,7 @@ func TestE2EMultiEnvPlanNamespacePlacementFailsAggregate(t *testing.T) {
 		runNamespacePlacementPlan(t, []api.TargetEntry{
 			{Target: "orders-001", Namespaces: []string{"ns_0", "ns_2"}},
 			{Target: "orders-002", Namespaces: []string{"ns_1"}},
-		}, `target "orders-001" selects namespace "ns_2", which the schema files do not declare`)
+		}, "target `orders-001` selects namespace `ns_2`, which the schema files do not declare")
 	})
 }
 
@@ -281,7 +281,7 @@ func TestE2ESingleEnvPlanUnselectedNamespaceDropFailsStoredCheck(t *testing.T) {
 		}))
 	}
 
-	assert.Contains(t, p.comment(t, "schemabot plan -e production"), `proposes dropping "orders", and namespaces [ns_1], which this target's entry does not select, declare tables of the same name`)
+	assert.Contains(t, p.comment(t, "schemabot plan -e production"), "proposes dropping `orders`, and namespaces [ns_1], which this target's entry does not select, declare tables of the same name")
 
 	byEnv := p.checksByEnv(t)
 	require.Contains(t, byEnv, "production")

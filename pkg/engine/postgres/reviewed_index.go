@@ -141,12 +141,12 @@ func reviewedAdoptionForApply(database string, tc engine.TableChange, statement 
 	raw, ok := tc.Metadata[reviewedAdoptionMetadataKey]
 	if !ok {
 		slog.Warn("PostgreSQL apply admission refused an index adoption the plan did not record", "database", database, "table", tc.Table, "index", index)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan has no record of the index this statement's constraint takes over; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan has no record of the index this statement's constraint takes over. Re-plan and apply again", tc.Table)
 	}
 	var adopts schemadiff.IndexAdoption
 	if err := json.Unmarshal([]byte(raw), &adopts); err != nil || adopts.Index != index || adopts.Def == "" {
 		slog.Warn("PostgreSQL apply admission rejected the reviewed index adoption record", "database", database, "table", tc.Table, "index", index, "error", err)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement's constraint takes over is unreadable; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement's constraint takes over is unreadable. Re-plan and apply again", tc.Table)
 	}
 	return &adopts, nil
 }
@@ -162,12 +162,12 @@ func indexReplacementForApply(database string, tc engine.TableChange, dropped *s
 	}
 	if dropped == nil || dropped.Kind != schemadiff.DroppedIndex {
 		slog.Warn("PostgreSQL apply admission refused an index replacement record on a statement that drops no index", "database", database, "table", tc.Table)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan records a replacement index on a statement that drops no index; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan records a replacement index on a statement that drops no index. Re-plan and apply again", tc.Table)
 	}
 	var replacement schemadiff.IndexReplacement
 	if err := json.Unmarshal([]byte(raw), &replacement); err != nil || replacement.Index == "" || replacement.Def == "" {
 		slog.Warn("PostgreSQL apply admission rejected the index replacement record", "database", database, "table", tc.Table, "index", dropped.Name, "error", err)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index that replaces %q is unreadable; re-plan and apply again", tc.Table, dropped.Name)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index that replaces %q is unreadable. Re-plan and apply again", tc.Table, dropped.Name)
 	}
 	return &replacement, nil
 }
@@ -188,12 +188,12 @@ func indexRenameForApply(database string, tc engine.TableChange, statement strin
 	}
 	if !renames {
 		slog.Warn("PostgreSQL apply admission refused an index rename record on a statement that renames no index", "database", database, "table", tc.Table)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan records an index rename on a statement that renames no index; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan records an index rename on a statement that renames no index. Re-plan and apply again", tc.Table)
 	}
 	var rename schemadiff.IndexRename
 	if err := json.Unmarshal([]byte(raw), &rename); err != nil || rename.Index == "" || rename.Def == "" {
 		slog.Warn("PostgreSQL apply admission rejected the index rename record", "database", database, "table", tc.Table, "error", err)
-		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement renames is unreadable; re-plan and apply again", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement renames is unreadable. Re-plan and apply again", tc.Table)
 	}
 	return &rename, nil
 }
