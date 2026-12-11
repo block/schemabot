@@ -1104,6 +1104,11 @@ message ShardPlan {
   string shard = 1;
   string namespace = 2;
   repeated TableChange changes = 3;
+  // placement names where this shard's copy runs, in the engine's own terms.
+  // Operations of one apply that share a placement copy one at a time. Empty
+  // places no limit. It is a scheduling hint read at plan time, never part of
+  // what the plan changes.
+  string placement = 4;
 }
 
 // PlanResponse contains the generated schema change plan.

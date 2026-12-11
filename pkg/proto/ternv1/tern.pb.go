@@ -3360,9 +3360,14 @@ type ShardPlan struct {
 	// needs_change (field 3) was removed pre-release: a shard is changing iff
 	// changes is non-empty. No reserved marker — this proto has no released
 	// consumers, so reusing the field number is a safe, deliberate breaking change.
-	Shard         string         `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
-	Namespace     string         `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	Changes       []*TableChange `protobuf:"bytes,3,rep,name=changes,proto3" json:"changes,omitempty"`
+	Shard     string         `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
+	Namespace string         `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Changes   []*TableChange `protobuf:"bytes,3,rep,name=changes,proto3" json:"changes,omitempty"`
+	// placement names where this shard's copy runs, in the engine's own terms.
+	// Operations of one apply that share a placement copy one at a time. Empty
+	// places no limit. It is a scheduling hint read at plan time, never part of
+	// what the plan changes.
+	Placement     string `protobuf:"bytes,4,opt,name=placement,proto3" json:"placement,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3416,6 +3421,13 @@ func (x *ShardPlan) GetChanges() []*TableChange {
 		return x.Changes
 	}
 	return nil
+}
+
+func (x *ShardPlan) GetPlacement() string {
+	if x != nil {
+		return x.Placement
+	}
+	return ""
 }
 
 // PlanResponse contains the generated schema change plan.
@@ -7233,11 +7245,12 @@ const file_tern_proto_rawDesc = "" +
 	"\fExemptTables\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x16\n" +
 	"\x06tables\x18\x02 \x03(\tR\x06tables\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"o\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\x8d\x01\n" +
 	"\tShardPlan\x12\x14\n" +
 	"\x05shard\x18\x01 \x01(\tR\x05shard\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12.\n" +
-	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xa8\x04\n" +
+	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\x12\x1c\n" +
+	"\tplacement\x18\x04 \x01(\tR\tplacement\"\xa8\x04\n" +
 	"\fPlanResponse\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12'\n" +
 	"\x06engine\x18\x02 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +

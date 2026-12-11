@@ -4067,12 +4067,15 @@ func buildShardedApplyOperationGroups(
 					if len(operationKey) > applyOperationKeyMaxLen {
 						return nil, fmt.Errorf("operation key for namespace %q shard %q table %q exceeds %d characters", namespace, shard.Shard, ddlChange.Table, applyOperationKeyMaxLen)
 					}
+					if len(shard.Placement) > storage.PlacementMaxLen {
+						return nil, fmt.Errorf("placement for namespace %q shard %q exceeds %d characters", namespace, shard.Shard, storage.PlacementMaxLen)
+					}
 					groupKey := member.MemberID() + "\x00" + operationKey
 					group := groupsByMemberAndKey[groupKey]
 					if group == nil {
-						group = &storage.ApplyOperationWithTasks{
-							Operation: newPendingApplyOperation(member, applyPlan, operationKey, cutoverPolicy, onFailure, now),
-						}
+						operation := newPendingApplyOperation(member, applyPlan, operationKey, cutoverPolicy, onFailure, now)
+						operation.Placement = shard.Placement
+						group = &storage.ApplyOperationWithTasks{Operation: operation}
 						groupsByMemberAndKey[groupKey] = group
 						groups = append(groups, group)
 					}
