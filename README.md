@@ -110,7 +110,8 @@ Start here:
 - [Configuration](./docs/configuration.md): Set things up for your environment
 - [Authentication](./docs/auth.md): Choose who can read and change your databases
 
-Every other guide is in [docs/](./docs/). For the bigger picture, read the
+Every other guide is in [docs/](./docs/), and all of them are on the website at
+[block.github.io/schemabot](https://block.github.io/schemabot/). For the bigger picture, read the
 [vision](./docs/vision.md), the [safety invariants](./docs/invariants.md)
 behind each change, and the [architecture](./docs/architecture.md). To help
 build SchemaBot, see [Contributing](./CONTRIBUTING.md).
