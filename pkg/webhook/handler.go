@@ -1158,11 +1158,32 @@ const terminalCheckReconcileBatch = 100
 // passes instead of holding the rest of the pass behind it.
 const summaryReconcileBatch = 25
 
+// ReconcileInterruptedTerminalApplyOutcomes is the terminal outcome repair a
+// replica runs once as it starts. It posts the summaries and completes the
+// stored check state that a process interrupted mid-publish left behind, which
+// is the half-written state a restart exists to repair. It does not publish
+// stored outcomes whose Check Run write was lost: that stage is an aggregate
+// fold against GitHub per row, and a rolling deploy would send every starting
+// replica's folds at the same rows within seconds. The webhook reconcile pass,
+// ReconcileTerminalApplyOutcomes, runs it and reaches those rows within one
+// interval. The outcome stays owed until then, because the row keeps its
+// publish token.
+func (h *Handler) ReconcileInterruptedTerminalApplyOutcomes(ctx context.Context) {
+	if h.service == nil {
+		h.logger.Debug("skipping startup terminal outcome reconciliation without service")
+		return
+	}
+	h.ReconcileMissingSummaryComments(ctx)
+	h.reconcileTerminalApplyChecksInProgress(ctx)
+}
+
 // ReconcileTerminalApplyOutcomes repairs what a terminal apply owes its PR when
 // the publisher that should have delivered it failed or never ran: the summary
-// comment, then the check. It runs at startup and on every webhook reconcile
-// pass. The two repairs are independent, because either half of a terminal
-// publish can fail without the other.
+// comment, then the check. It runs on every webhook reconcile pass; a replica
+// starting up runs ReconcileInterruptedTerminalApplyOutcomes instead, which
+// leaves out the republish of unpublished outcomes. The two repairs are
+// independent, because either half of a terminal publish can fail without the
+// other.
 //
 // Each repair is driven by stored state, so it retries exactly what storage
 // still records as undelivered: a summary with no recorded comment, stored
@@ -1179,7 +1200,9 @@ func (h *Handler) ReconcileTerminalApplyOutcomes(ctx context.Context) {
 // blocks it, until this runs. The refresh is the same one every terminal
 // publisher runs, so a check another writer completed first is a no-op. It
 // then publishes the outcomes whose stored check write landed but whose Check
-// Run publish did not.
+// Run publish did not. That second stage runs only here, on the webhook
+// reconcile pass, and not at startup: see
+// ReconcileInterruptedTerminalApplyOutcomes.
 func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
 	if h.service == nil {
 		h.logger.Debug("skipping terminal check reconciliation without service")

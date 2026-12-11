@@ -2187,11 +2187,14 @@ invariant does rule out. *Enforced:* the atomic summary claim and its stale-clai
 (`pkg/storage/internal/sqlstore/apply_comments.go`), the observer claims in the drive and
 recovery paths (`pkg/webhook/comment_observer.go`, `pkg/webhook/handler.go`), the retryable
 expiry pass, which publishes for each apply it moves to failed (`runRetryableExpiryPass` in
-`pkg/api/reaper.go`), and terminal outcome reconciliation, which at startup and on every webhook
-reconcile pass posts missing summaries, completes stored check state a terminal apply left in
-progress, and publishes a stored outcome whose Check Run write was lost
-(`ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, run from
-`pkg/webhook/durable_reconcile.go`).
+`pkg/api/reaper.go`), and terminal outcome reconciliation, which posts missing summaries and
+completes stored check state a terminal apply left in progress, both at startup and on every
+webhook reconcile pass (`ReconcileInterruptedTerminalApplyOutcomes` and
+`ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, the second run from
+`pkg/webhook/durable_reconcile.go`). Only the webhook reconcile pass publishes a stored outcome
+whose Check Run write was lost: each is an aggregate fold against GitHub, and a rolling deploy
+would send every starting replica's folds at the same rows, so the startup pass leaves them to
+the next interval. The outcome stays owed until then, because its row keeps the publish token.
 
 ## Review integrity and data safety (RV)
 
