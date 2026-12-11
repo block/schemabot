@@ -2487,6 +2487,12 @@ func PreviewCommentApplyBlockedByCheckStatusError() string {
 		})
 }
 
+// PreviewCommentApplyBlockedByPriorEnvNotOnHead renders a sample "production
+// blocked until staging checks the latest commit" comment.
+func PreviewCommentApplyBlockedByPriorEnvNotOnHead() string {
+	return RenderApplyBlockedByPriorEnvNotOnHead("testapp", "production", "SchemaBot (staging)", previewStaleSHA, previewHeadSHA)
+}
+
 // PreviewCommentApplyBlockedByStoppedPriorEnvApply renders a sample "production
 // blocked by a stopped staging apply" comment.
 func PreviewCommentApplyBlockedByStoppedPriorEnvApply() string {

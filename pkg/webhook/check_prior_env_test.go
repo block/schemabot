@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1069,7 +1070,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 
 	// setupCheckRunServer creates a mock GitHub server with PR fetch and optional
 	// comment capture, plus a check-runs endpoint that returns the given check runs.
-	setupCheckRunServer := func(t *testing.T, checkRuns []map[string]any, configs ...*api.ServerConfig) (*Handler, chan string) {
+	setupCheckRunServerWithMux := func(t *testing.T, checkRuns []map[string]any, configs ...*api.ServerConfig) (*Handler, chan string, *http.ServeMux) {
 		t.Helper()
 
 		client, mux := setupGitHubServer(t)
@@ -1128,7 +1129,37 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			priorEnvCheckRetryInterval: time.Nanosecond,
 		}
 
+		return h, comments, mux
+	}
+	setupCheckRunServer := func(t *testing.T, checkRuns []map[string]any, configs ...*api.ServerConfig) (*Handler, chan string) {
+		t.Helper()
+		h, comments, _ := setupCheckRunServerWithMux(t, checkRuns, configs...)
 		return h, comments
+	}
+
+	// servePushedHead serves the PR's commits, oldest first and ending at the
+	// head, and the staging Check Runs on the commits before the head, keyed by
+	// commit SHA. It counts the check-run reads on earlier commits so a test can
+	// pin how far back the gate looks.
+	servePushedHead := func(t *testing.T, mux *http.ServeMux, commits []string, earlierRuns map[string][]map[string]any) *atomic.Int32 {
+		t.Helper()
+		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/commits", func(w http.ResponseWriter, _ *http.Request) {
+			listed := make([]map[string]any, 0, len(commits))
+			for _, sha := range commits {
+				listed = append(listed, map[string]any{"sha": sha})
+			}
+			_ = json.NewEncoder(w).Encode(listed)
+		})
+		var earlierReads atomic.Int32
+		mux.HandleFunc("GET /repos/octocat/hello-world/commits/{sha}/check-runs", func(w http.ResponseWriter, r *http.Request) {
+			earlierReads.Add(1)
+			runs := earlierRuns[r.PathValue("sha")]
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_count": len(runs),
+				"check_runs":  runs,
+			})
+		})
+		return &earlierReads
 	}
 
 	t.Run("staging check success allows proceed", func(t *testing.T) {
@@ -1307,6 +1338,101 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			assert.Contains(t, body, "could not find a completed `staging` check")
 			assert.Contains(t, body, "schemabot plan -e staging")
 			assert.NotContains(t, body, "Retry the apply command")
+		default:
+			require.FailNow(t, "expected a comment explaining the missing prior environment check")
+		}
+	})
+
+	// A push lands moments before an operator applies production. The staging
+	// deployment checked the previous head and is still planning the new one,
+	// so the head has no staging Check Run yet. The apply stays blocked, and
+	// the comment says to wait for the staging check on the new commit rather
+	// than to plan staging by hand.
+	t.Run("staging check on an earlier commit but not yet on the head says to wait", func(t *testing.T) {
+		h, comments, mux := setupCheckRunServerWithMux(t, []map[string]any{})
+		earlierReads := servePushedHead(t, mux, []string{"first111", "prev222", headSHA}, map[string][]map[string]any{
+			"prev222": {{"id": 7, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}}},
+		})
+
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.True(t, blocked, "a staging check on an earlier commit must not satisfy the gate for the head")
+		assert.Equal(t, int32(1), earlierReads.Load(), "the gate stops at the newest earlier commit that has a staging check")
+
+		select {
+		case body := <-comments:
+			assert.Contains(t, body, "⏳ Apply Blocked")
+			assert.Contains(t, body, "The `SchemaBot (staging)` check last ran on commit `prev222`. It has not run on the latest commit `abc123` yet.")
+			assert.Contains(t, body, "Wait for the `SchemaBot (staging)` check on `abc123` to finish.")
+			assert.Contains(t, body, "schemabot apply -e production")
+			assert.NotContains(t, body, "schemabot plan -e staging")
+		default:
+			require.FailNow(t, "expected a comment explaining the blocked apply")
+		}
+	})
+
+	// The gate looks back only a few commits for an earlier staging check, so a
+	// PR that staging has never checked costs a bounded number of reads and
+	// gets the guidance to plan staging.
+	t.Run("no staging check on the commits before the head asks for a staging plan", func(t *testing.T) {
+		h, comments, mux := setupCheckRunServerWithMux(t, []map[string]any{})
+		earlierReads := servePushedHead(t, mux, []string{"c1", "c2", "c3", "c4", "c5", headSHA}, map[string][]map[string]any{
+			"c1": {{"id": 7, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}}},
+		})
+
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.True(t, blocked)
+		assert.Equal(t, int32(maxEarlierCommitsForPriorEnvCheck), earlierReads.Load())
+
+		select {
+		case body := <-comments:
+			assert.Contains(t, body, "could not find a completed `staging` check")
+			assert.Contains(t, body, "schemabot plan -e staging")
+		default:
+			require.FailNow(t, "expected a comment explaining the missing prior environment check")
+		}
+	})
+
+	// Only a trusted SchemaBot App's check on an earlier commit shows that the
+	// staging deployment checks this PR. A same-named run from another App does
+	// not, so the comment keeps the guidance to plan staging.
+	t.Run("untrusted staging check on an earlier commit asks for a staging plan", func(t *testing.T) {
+		h, comments, mux := setupCheckRunServerWithMux(t, []map[string]any{})
+		servePushedHead(t, mux, []string{"prev222", headSHA}, map[string][]map[string]any{
+			"prev222": {{"id": 7, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "github-actions"}}},
+		})
+
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.True(t, blocked)
+
+		select {
+		case body := <-comments:
+			assert.Contains(t, body, "could not find a completed `staging` check")
+			assert.NotContains(t, body, "last ran on commit")
+		default:
+			require.FailNow(t, "expected a comment explaining the missing prior environment check")
+		}
+	})
+
+	// The head can move between the gate's PR read and its commit list. A list
+	// that ends at another commit says nothing about the head the gate read, so
+	// the comment keeps the guidance to plan staging.
+	t.Run("commit list ending at another head asks for a staging plan", func(t *testing.T) {
+		h, comments, mux := setupCheckRunServerWithMux(t, []map[string]any{})
+		earlierReads := servePushedHead(t, mux, []string{"prev222", headSHA, "newer333"}, map[string][]map[string]any{
+			"prev222": {{"id": 7, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}}},
+		})
+
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.True(t, blocked)
+		assert.Zero(t, earlierReads.Load())
+
+		select {
+		case body := <-comments:
+			assert.Contains(t, body, "could not find a completed `staging` check")
 		default:
 			require.FailNow(t, "expected a comment explaining the missing prior environment check")
 		}

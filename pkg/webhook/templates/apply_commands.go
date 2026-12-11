@@ -1220,6 +1220,25 @@ func RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv stri
 	return offerSupportChannel(sb.String())
 }
 
+// RenderApplyBlockedByPriorEnvNotOnHead renders a comment when an apply is
+// blocked because the prior environment's check has not run on the PR's
+// latest commit yet, though it ran on an earlier commit of the PR. The
+// deployment that owns the prior environment checks every push, so a check on
+// the latest commit is on its way: the next step is to wait for it, not to
+// plan the prior environment by hand.
+func RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, headSHA string) string {
+	var sb strings.Builder
+
+	writeEnvironmentTitle(&sb, "⏳ Apply Blocked", environment)
+	writeDBLine(&sb, database)
+	sb.WriteString("\n")
+	fmt.Fprintf(&sb, "The `%s` check last ran on commit `%s`. It has not run on the latest commit `%s` yet. SchemaBot runs it again after every push.\n\n", checkName, shortSHA(lastCheckedSHA), shortSHA(headSHA))
+	fmt.Fprintf(&sb, "Wait for the `%s` check on `%s` to finish. Then retry:\n", checkName, shortSHA(headSHA))
+	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
+
+	return offerSupportChannel(sb.String())
+}
+
 // RenderApplyBlockedByStoppedPriorEnvApply renders a comment when an apply is
 // blocked because a prior environment's apply is stopped: it holds the prior
 // environment until it is started again, so it is the operator's move, not
