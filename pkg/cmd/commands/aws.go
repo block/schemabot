@@ -7,14 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
@@ -44,6 +45,7 @@ type awsSetupFlags struct {
 // AWSCreateCmd creates or updates a setup.
 type AWSCreateCmd struct {
 	awsSetupFlags
+	awsProfileFlags
 	Type string `help:"Database for SchemaBot's state and the shop sample: mysql or postgres" enum:",mysql,postgres" default:""`
 	Yes  bool   `short:"y" help:"Create without asking to confirm"`
 	// NoGitHub skips connecting a GitHub App, which needs a browser.
@@ -64,6 +66,10 @@ const awsProfileName = "aws"
 type awsSetup struct {
 	awsdeploy.Settings
 	Profile string `json:"profile"`
+	// AWSProfile is the AWS profile create signed in with, so status and
+	// destroy sign in to the same account without being told. It is empty
+	// when the credentials came from the environment or the SDK's default.
+	AWSProfile string `json:"aws_profile,omitempty"`
 	// Demo is a demo pull request create has yet to finish. It is recorded
 	// before the steps that can fail, so a later create picks the demo up
 	// where it stopped.
@@ -103,18 +109,37 @@ func (s awsSetup) refuseMove(account, region string) error {
 		return fmt.Errorf("%s is in %s, not %s; pass --region %s, or use another --name", s.Name, s.Region, region, s.Region)
 	}
 	if s.Bucket != awsdeploy.StateBucketName(account, region) {
-		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s; sign in to the account that created it, or use another --name", s.Name, s.Bucket, account)
+		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s; %s, or use another --name", s.Name, s.Bucket, account, s.signInHint())
 	}
 	return nil
+}
+
+// refuseOtherAccount stops status and destroy signed in to another account
+// than the setup's: its state is in a bucket named for its account.
+func (s awsSetup) refuseOtherAccount(account string) error {
+	if s.Bucket == awsdeploy.StateBucketName(account, s.Region) {
+		return nil
+	}
+	return fmt.Errorf("%s is in another AWS account than %s, the one you are signed in to; %s", s.Name, formatAWSAccount(account), s.signInHint())
+}
+
+// signInHint says how to sign in to the setup's account: with the profile
+// create used, when it recorded one.
+func (s awsSetup) signInHint() string {
+	if s.AWSProfile != "" {
+		return "pass --aws-profile " + s.AWSProfile
+	}
+	return "sign in to the account that created it"
 }
 
 func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	out := os.Stdout
 	style := newAWSStyles(out)
-	terraform, err := awsdeploy.FindTerraform(ctx)
-	if err != nil {
-		return err
-	}
+	// Checking Terraform runs it, which takes a moment, so it runs while
+	// the wizard draws and asks; the plan waits for it.
+	findTerraform := sync.OnceValues(func() (string, error) { return awsdeploy.FindTerraform(ctx) })
+	// Its error reaches the operator from the plan, which calls it again.
+	go func() { _, _ = findTerraform() }()
 	dir, err := awsSetupDir(cmd.Name)
 	if err != nil {
 		return err
@@ -143,22 +168,39 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 				return awsCreatePlan{}, nil, err
 			}
 		}
+		if _, err := findTerraform(); err != nil {
+			return awsCreatePlan{}, nil, err
+		}
 		return cmd.plan(ctx, g, dir, previous, identity, engine)
 	}
 
 	var plan awsCreatePlan
 	var checkout *awsCheckout
-	if awsCanAsk(os.Stdin, out) && !cmd.Yes {
+	asks := awsCanAsk(os.Stdin, out) && !cmd.Yes
+	var recordedProfile string
+	if recorded != nil {
+		recordedProfile = recorded.AWSProfile
+	}
+	choose, err := cmd.settleProfile(recordedProfile, asks)
+	if err != nil {
+		return err
+	}
+	if asks {
 		engine, engineSource, err := cmd.fixedEngine(previous)
 		if err != nil {
 			return err
 		}
 		plan, checkout, err = runAWSCreateWizard(ctx, awsWizardInput{
-			whoAmI:       func() (awsIdentity, error) { return awsWhoAmI(ctx, cmd.Region) },
-			prepare:      prepare,
-			engine:       engine,
-			engineSource: engineSource,
+			whoAmI:        func() (awsIdentity, error) { return awsWhoAmI(ctx, cmd.Region) },
+			prepare:       prepare,
+			engine:        engine,
+			engineSource:  engineSource,
+			chooseProfile: choose,
 		})
+		if errors.Is(err, errAWSCreateCancelled) {
+			slog.Debug("create cancelled in the wizard; nothing was created")
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -182,7 +224,8 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 				return err
 			}
 			if !ok {
-				return fmt.Errorf("nothing was created")
+				_, _ = fmt.Fprintln(out, "\nCancelled. Nothing was created.")
+				return nil
 			}
 		}
 	}
@@ -196,6 +239,10 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	defer utils.CloseAndLog(logFile)
 	s3Client := s3.NewFromConfig(cfg)
+	terraform, err := findTerraform()
+	if err != nil {
+		return err
+	}
 	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: logFile, Stderr: logFile}
 	var outputs awsdeploy.Outputs
 	var madeDefault bool
@@ -434,7 +481,7 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 	setup := awsSetup{Settings: awsdeploy.Settings{
 		Name: cmd.Name, Region: cfg.Region, Engine: engine,
 		Bucket: awsdeploy.StateBucketName(identity.Account, cfg.Region), DeletionProtection: true,
-	}, Profile: g.Profile}
+	}, Profile: g.Profile, AWSProfile: awsEnvProfile()}
 	if previous != nil {
 		// A connected App stays connected when create runs again.
 		setup.GitHub = previous.GitHub
@@ -462,6 +509,33 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 		plan.BuildRepository = awsDevRepository()
 	}
 	return plan, checkout, nil
+}
+
+// settleProfile picks the AWS profile create signs in with when nobody
+// needs to be asked: the one named, the one the setup used, or the only one
+// there is. With someone to ask it returns true, and the wizard finds the
+// profiles while its screen is up; with nobody to ask, several profiles
+// leave the AWS SDK's default profile in place.
+func (cmd *AWSCreateCmd) settleProfile(recorded string, asks bool) (bool, error) {
+	if profile, decided := settleAWSProfile(cmd.AWSProfile, recorded); decided {
+		if profile == "" {
+			slog.Debug("AWS access keys in the environment; no AWS profile is used")
+			return false, nil
+		}
+		return false, useAWSProfile(profile)
+	}
+	if asks {
+		return true, nil
+	}
+	profiles, err := listAWSProfiles()
+	if err != nil {
+		return false, err
+	}
+	if len(profiles) == 1 {
+		return false, useAWSProfile(profiles[0].Name)
+	}
+	slog.Debug("no AWS profile named and nobody to ask; the AWS SDK picks its default", "profiles", len(profiles))
+	return false, nil
 }
 
 // fixedEngine is the database when nobody needs to be asked: the one the
@@ -530,6 +604,7 @@ func (cmd *AWSCreateCmd) engine(previous *awsSetup) (string, error) {
 // AWSStatusCmd shows a setup.
 type AWSStatusCmd struct {
 	awsSetupFlags
+	awsProfileFlags
 }
 
 func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
@@ -542,7 +617,14 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := loadAWS(ctx, setup.Region, io.Discard); err != nil {
+	if err := applyAWSProfile(cmd.AWSProfile, setup.AWSProfile); err != nil {
+		return err
+	}
+	identity, err := loadAWS(ctx, setup.Region, io.Discard)
+	if err != nil {
+		return err
+	}
+	if err := setup.refuseOtherAccount(identity.Account); err != nil {
 		return err
 	}
 	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: io.Discard, Stderr: os.Stderr}
@@ -579,6 +661,7 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 // AWSDestroyCmd deletes a setup.
 type AWSDestroyCmd struct {
 	awsSetupFlags
+	awsProfileFlags
 	Yes bool `short:"y" help:"Delete without asking to type the name"`
 }
 
@@ -596,10 +679,17 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := loadAWS(ctx, setup.Region, out)
+	if err := applyAWSProfile(cmd.AWSProfile, setup.AWSProfile); err != nil {
+		return err
+	}
+	identity, err := loadAWS(ctx, setup.Region, out)
 	if err != nil {
 		return err
 	}
+	if err := setup.refuseOtherAccount(identity.Account); err != nil {
+		return err
+	}
+	cfg := identity.Config
 	_, _ = fmt.Fprintf(out, "This deletes %s in %s: the service, its secrets and roles, and the %s server with SchemaBot's state and the shop database.\n", setup.Name, setup.Region, engineTitle(setup.Engine))
 	_, _ = fmt.Fprintf(out, "RDS keeps a final snapshot of the server, named %s-final-<suffix>.\n", setup.Name)
 	if !cmd.Yes {
@@ -706,13 +796,17 @@ func (cmd *AWSExportCmd) Run() error {
 
 // loadAWS loads the AWS credentials and region the AWS CLI would use, and
 // says which account they reach before anything is changed.
-func loadAWS(ctx context.Context, region string, out io.Writer) (aws.Config, error) {
+func loadAWS(ctx context.Context, region string, out io.Writer) (awsIdentity, error) {
 	identity, err := signInAWS(ctx, region, os.Stdin, out)
 	if err != nil {
-		return aws.Config{}, err
+		return awsIdentity{}, err
 	}
-	_, _ = fmt.Fprintf(out, "AWS account %s as %s, region %s\n", identity.Account, identity.ARN, identity.Config.Region)
-	return identity.Config, nil
+	profile := ""
+	if name := awsEnvProfile(); name != "" {
+		profile = ", AWS profile " + name
+	}
+	_, _ = fmt.Fprintf(out, "AWS account %s as %s, region %s%s\n", identity.Account, identity.ARN, identity.Config.Region, profile)
+	return identity, nil
 }
 
 // awsSetupDir is where a setup's Terraform folder lives.

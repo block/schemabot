@@ -11,10 +11,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // awsCreateWizard is the screen `aws create` opens with when someone is at
-// the terminal: it checks the AWS sign-in, asks which database to run on,
+// the terminal: it asks which AWS profile to use when nothing names one,
+// checks the AWS sign-in, asks which database to run on,
 // and shows the costed plan to say yes to. Nothing in AWS changes until the
 // operator presses enter on the plan.
 type awsCreateWizard struct {
@@ -30,10 +32,22 @@ type awsCreateWizard struct {
 	// account and database are known. Both run off the screen's loop.
 	whoAmI  func() (awsIdentity, error)
 	prepare func(awsIdentity, string) (awsCreatePlan, *awsCheckout, error)
-	// signInCommand is the AWS CLI command that signs in again, nil when
-	// the AWS CLI is not installed.
+	// findSignIn finds the AWS CLI command that signs in again, and fails
+	// when the AWS CLI cannot; signInCommand is the one it found.
+	findSignIn    func() ([]string, error)
 	signInCommand []string
 	profile       string
+
+	// listProfiles finds the AWS profiles to choose from when nothing named
+	// one; profiles are the ones it found, filter narrows them to the names
+	// containing what the operator typed, and profileChoice is the selected
+	// row among those. useProfile makes the chosen one the profile the rest
+	// of create reads.
+	listProfiles  func() ([]awsProfileChoice, error)
+	profiles      []awsProfileChoice
+	filter        string
+	profileChoice int
+	useProfile    func(string) error
 
 	// engine is the database, fixed by --type or by the setup that already
 	// exists when engineSource says so; otherwise the operator picks it.
@@ -54,6 +68,8 @@ type awsWizardStage int
 
 const (
 	awsWizardCheckingSignIn awsWizardStage = iota
+	awsWizardFindingProfiles
+	awsWizardChoosingProfile
 	awsWizardSignInNeeded
 	awsWizardChoosingDatabase
 	awsWizardPreparing
@@ -78,6 +94,14 @@ type (
 	awsWizardSignedInMsg struct {
 		identity awsIdentity
 		err      error
+		// signInCommand signs in again when err needs it, and cliErr says
+		// why the AWS CLI cannot.
+		signInCommand []string
+		cliErr        error
+	}
+	awsWizardProfilesMsg struct {
+		profiles []awsProfileChoice
+		err      error
 	}
 	awsWizardPreparedMsg struct {
 		plan     awsCreatePlan
@@ -94,7 +118,111 @@ var awsEngines = []struct{ name, label, hint string }{
 }
 
 func (m *awsCreateWizard) Init() tea.Cmd {
+	switch m.stage {
+	case awsWizardFindingProfiles:
+		return tea.Batch(m.tick(), m.findProfiles())
+	case awsWizardChoosingProfile:
+		return m.tick()
+	}
 	return tea.Batch(m.tick(), m.checkSignIn())
+}
+
+// awsProfileRows is how many profiles the list shows at once before the
+// terminal has said how tall it is; the rest scroll into view, and typing
+// narrows them.
+const awsProfileRows = 8
+
+// awsProfileScreenRows are the rows of the profile screen around the list:
+// the heading and the blank rows about it, the question and its note, the
+// filter line, the count of the rest, and the keys.
+const awsProfileScreenRows = 11
+
+// errAWSCreateCancelled is the operator saying no: create stops with nothing
+// created, which is not an error.
+var errAWSCreateCancelled = errors.New("create cancelled")
+
+// profileRows is how many profiles fit on the screen at once: the rows the
+// terminal has left around the list, or awsProfileRows before it has said.
+func (m *awsCreateWizard) profileRows() int {
+	if m.height == 0 {
+		return awsProfileRows
+	}
+	return max(3, m.height-awsProfileScreenRows)
+}
+
+// findProfiles reads the AWS profiles off the screen's loop, so the screen
+// is up before the files are read.
+func (m *awsCreateWizard) findProfiles() tea.Cmd {
+	listProfiles := m.listProfiles
+	return func() tea.Msg {
+		profiles, err := listProfiles()
+		return awsWizardProfilesMsg{profiles: profiles, err: err}
+	}
+}
+
+// profilesFound asks which profile to use when there is a choice. The only
+// profile there is is used without asking, and with none the AWS SDK's
+// default sign-in stays.
+func (m *awsCreateWizard) profilesFound(msg awsWizardProfilesMsg) tea.Cmd {
+	switch {
+	case msg.err != nil:
+		return m.end(awsWizardFailed, msg.err)
+	case len(msg.profiles) == 0:
+		return m.checkSignIn()
+	case len(msg.profiles) == 1:
+		return m.chooseProfile(msg.profiles[0].Name)
+	}
+	m.profiles = msg.profiles
+	m.profileChoice = awsDefaultProfileChoice(m.profiles)
+	m.stage = awsWizardChoosingProfile
+	return nil
+}
+
+// chooseProfile signs in with profile from here on.
+func (m *awsCreateWizard) chooseProfile(profile string) tea.Cmd {
+	if err := m.useProfile(profile); err != nil {
+		return m.end(awsWizardFailed, err)
+	}
+	m.profile = profile
+	return m.checkSignIn()
+}
+
+// shownProfiles are the profiles whose names contain the filter, in the
+// order they were found.
+func (m *awsCreateWizard) shownProfiles() []awsProfileChoice {
+	if m.filter == "" {
+		return m.profiles
+	}
+	filter := strings.ToLower(m.filter)
+	var shown []awsProfileChoice
+	for _, profile := range m.profiles {
+		if strings.Contains(strings.ToLower(profile.Name), filter) {
+			shown = append(shown, profile)
+		}
+	}
+	return shown
+}
+
+// typeFilter narrows the profile list as the operator types a name, and
+// reports whether the key was part of one.
+func (m *awsCreateWizard) typeFilter(key tea.KeyPressMsg) bool {
+	switch {
+	case key.String() == "backspace":
+		if m.filter == "" {
+			return true
+		}
+		runes := []rune(m.filter)
+		m.filter = string(runes[:len(runes)-1])
+	case key.Text != "" && key.Text != " " && key.Mod&^tea.ModShift == 0:
+		m.filter += key.Text
+	default:
+		return false
+	}
+	m.profileChoice = 0
+	if m.filter == "" {
+		m.profileChoice = awsDefaultProfileChoice(m.profiles)
+	}
+	return true
 }
 
 // tick redraws the spinner and shimmer. Without color nothing moves, so
@@ -106,10 +234,19 @@ func (m *awsCreateWizard) tick() tea.Cmd {
 	return tea.Tick(termui.TickInterval, func(time.Time) tea.Msg { return awsWizardTickMsg{} })
 }
 
+// checkSignIn asks AWS who the credentials are and, when they need a
+// sign-in, finds the AWS CLI command that runs it.
 func (m *awsCreateWizard) checkSignIn() tea.Cmd {
+	m.stage = awsWizardCheckingSignIn
+	whoAmI, findSignIn := m.whoAmI, m.findSignIn
 	return func() tea.Msg {
-		identity, err := m.whoAmI()
-		return awsWizardSignedInMsg{identity: identity, err: err}
+		identity, err := whoAmI()
+		var signIn *awsSignInNeeded
+		if !errors.As(err, &signIn) || findSignIn == nil {
+			return awsWizardSignedInMsg{identity: identity, err: err}
+		}
+		command, cliErr := findSignIn()
+		return awsWizardSignedInMsg{err: err, signInCommand: command, cliErr: cliErr}
 	}
 }
 
@@ -137,6 +274,8 @@ func (m *awsCreateWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case awsWizardTickMsg:
 		m.frame++
 		return m, m.tick()
+	case awsWizardProfilesMsg:
+		return m, m.profilesFound(msg)
 	case awsWizardSignedInMsg:
 		return m, m.signedIn(msg)
 	case awsWizardPreparedMsg:
@@ -147,6 +286,9 @@ func (m *awsCreateWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.stage = awsWizardConfirming
 		return m, nil
 	case tea.KeyPressMsg:
+		if m.stage == awsWizardChoosingProfile && m.typeFilter(msg) {
+			return m, nil
+		}
 		return m, m.key(msg.String())
 	}
 	return m, nil
@@ -158,8 +300,10 @@ func (m *awsCreateWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *awsCreateWizard) signedIn(msg awsWizardSignedInMsg) tea.Cmd {
 	var signIn *awsSignInNeeded
 	switch {
-	case errors.As(msg.err, &signIn) && m.signInCommand != nil:
-		m.signIn = signIn
+	case errors.As(msg.err, &signIn) && msg.cliErr != nil:
+		return m.end(awsWizardFailed, signIn.blockedBy(msg.cliErr))
+	case errors.As(msg.err, &signIn) && msg.signInCommand != nil:
+		m.signIn, m.signInCommand = signIn, msg.signInCommand
 		m.stage = awsWizardSignInNeeded
 		return nil
 	case msg.err != nil:
@@ -185,6 +329,20 @@ func (m *awsCreateWizard) key(key string) tea.Cmd {
 		return nil
 	}
 	switch m.stage {
+	case awsWizardChoosingProfile:
+		// Letters narrow the list, so only the arrows move through it.
+		shown := m.shownProfiles()
+		if len(shown) == 0 {
+			return nil
+		}
+		switch key {
+		case "up":
+			m.profileChoice = (m.profileChoice + len(shown) - 1) % len(shown)
+		case "down":
+			m.profileChoice = (m.profileChoice + 1) % len(shown)
+		case "enter":
+			return m.chooseProfile(shown[m.profileChoice].Name)
+		}
 	case awsWizardSignInNeeded:
 		if key == "enter" {
 			return m.end(awsWizardSignIn, nil)
@@ -271,6 +429,14 @@ func (m *awsCreateWizard) content() string {
 	s := m.styles
 	var b strings.Builder
 	b.WriteString("\n  " + s.AnimatedBrand("create on AWS", m.frame) + "\n\n")
+	switch m.stage {
+	case awsWizardFindingProfiles:
+		b.WriteString(m.running("Finding your AWS profiles"))
+		return b.String()
+	case awsWizardChoosingProfile:
+		b.WriteString(m.profileView())
+		return b.String()
+	}
 	if m.identity.Account == "" {
 		b.WriteString(m.signInView())
 		return b.String()
@@ -309,6 +475,8 @@ func (m *awsCreateWizard) signInView() string {
 		return b.String()
 	case m.stage == awsWizardEnded && m.outcome == awsWizardFailed:
 		return "  " + s.Danger.Render(termui.GlyphFailed) + " Checking your AWS sign-in\n"
+	case m.stage == awsWizardEnded && m.outcome == awsWizardCancelled:
+		return m.cancelledView()
 	case m.stage == awsWizardEnded:
 		return ""
 	}
@@ -335,6 +503,50 @@ func (m *awsCreateWizard) identityView() string {
 
 func (m *awsCreateWizard) row(glyph, label, value string) string {
 	return fmt.Sprintf("  %s %s %s\n", glyph, m.styles.Muted.Render(padRight(label, 9)), value)
+}
+
+// profileView asks which AWS profile create signs in with, showing the
+// account and role each one's config names. A long list shows a window of
+// it around the selected row, and typing narrows it to matching names.
+func (m *awsCreateWizard) profileView() string {
+	s := m.styles
+	var b strings.Builder
+	b.WriteString("  " + s.Bold.Render("Which AWS profile should SchemaBot use?") + "\n")
+	b.WriteString("  " + s.Muted.Render("Everything it creates goes in that profile's account. --aws-profile or AWS_PROFILE skips this.") + "\n\n")
+	shown := m.shownProfiles()
+	rows := m.profileRows()
+	switch {
+	case m.filter != "":
+		b.WriteString("  " + s.Accent.Render("/ ") + m.filter + s.Muted.Render(fmt.Sprintf("  %s of %s", ui.FormatNumber(int64(len(shown))), ui.FormatNumber(int64(len(m.profiles))))) + "\n")
+	case len(m.profiles) > rows:
+		b.WriteString("  " + s.Muted.Render("/ type to filter "+ui.FormatNumber(int64(len(m.profiles)))+" profiles") + "\n")
+	}
+	if len(shown) == 0 {
+		b.WriteString("    " + s.Muted.Render("No profile name contains "+m.filter+".") + "\n")
+	}
+	first := max(0, m.profileChoice-rows+1)
+	last := min(len(shown), first+rows)
+	width := 0
+	for _, profile := range shown[first:last] {
+		width = max(width, len(profile.Name))
+	}
+	for i := first; i < last; i++ {
+		profile := shown[i]
+		name := "  " + padRight(profile.Name, width)
+		if i == m.profileChoice {
+			name = s.Accent.Bold(true).Render("› " + padRight(profile.Name, width))
+		}
+		line := "  " + name
+		if profile.Detail != "" {
+			line += "  " + s.Muted.Render(profile.Detail)
+		}
+		b.WriteString(line + "\n")
+	}
+	if more := len(shown) - last; more > 0 {
+		b.WriteString("    " + s.Muted.Render(ui.FormatNumber(int64(more))+" more") + "\n")
+	}
+	b.WriteString("\n  " + s.Hints(m.stageHints()...) + "\n")
+	return b.String()
 }
 
 func (m *awsCreateWizard) databaseView() string {
@@ -365,6 +577,8 @@ func (m *awsCreateWizard) confirmView() string {
 // stageHints are the keys the current stage takes.
 func (m *awsCreateWizard) stageHints() []string {
 	switch m.stage {
+	case awsWizardChoosingProfile:
+		return []string{"↑/↓ choose", "type to filter", "enter continue", "esc cancel"}
 	case awsWizardSignInNeeded:
 		return []string{"enter sign in", "esc cancel"}
 	case awsWizardChoosingDatabase:
@@ -391,8 +605,15 @@ func (m *awsCreateWizard) endedView() string {
 		return "\n" + renderAWSPlanBox(awsStylesFrom(s), m.plan)
 	case awsWizardFailed:
 		return "  " + s.Danger.Render(termui.GlyphFailed) + " Working out the plan\n"
+	case awsWizardCancelled:
+		return "\n" + m.cancelledView()
 	}
 	return ""
+}
+
+// cancelledView is the wizard's last screen when the operator says no.
+func (m *awsCreateWizard) cancelledView() string {
+	return "  " + m.styles.Muted.Render("Cancelled. Nothing was created.") + "\n"
 }
 
 // running is a step in progress: the spinner, then the label with the
@@ -408,21 +629,30 @@ type awsWizardInput struct {
 	prepare      func(awsIdentity, string) (awsCreatePlan, *awsCheckout, error)
 	engine       string
 	engineSource string
+	// chooseProfile says to find the AWS profiles and ask which one to use;
+	// it is false when the profile is already settled.
+	chooseProfile bool
 }
 
 // runAWSCreateWizard shows the wizard until the operator says yes to the
 // plan. It offers to sign in to AWS when the credentials need it, runs the
-// AWS CLI's sign-in on the terminal, and opens the wizard again.
+// AWS CLI's sign-in on the terminal, and opens the wizard again with the
+// profile already chosen.
 func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePlan, *awsCheckout, error) {
 	for {
 		model := &awsCreateWizard{
-			styles:        termui.ForOutput(os.Stdout),
-			whoAmI:        input.whoAmI,
-			prepare:       input.prepare,
-			signInCommand: awsSignInCommand(ctx),
-			profile:       awsProfile(),
-			engine:        input.engine,
-			engineSource:  input.engineSource,
+			styles:       termui.ForOutput(os.Stdout),
+			whoAmI:       input.whoAmI,
+			prepare:      input.prepare,
+			findSignIn:   func() ([]string, error) { return awsSignInCommand(ctx) },
+			profile:      awsProfile(),
+			listProfiles: listAWSProfiles,
+			useProfile:   useAWSProfile,
+			engine:       input.engine,
+			engineSource: input.engineSource,
+		}
+		if input.chooseProfile {
+			model.stage = awsWizardFindingProfiles
 		}
 		program := tea.NewProgram(model, tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout), tea.WithColorProfile(model.styles.Profile))
 		if _, err := program.Run(); err != nil {
@@ -437,8 +667,21 @@ func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePla
 			if err := runAWSSignIn(ctx, model.signInCommand); err != nil {
 				return awsCreatePlan{}, nil, err
 			}
+			// The profile chosen before the sign-in is in AWS_PROFILE now.
+			input.chooseProfile = false
 		default:
-			return awsCreatePlan{}, nil, errors.New("nothing was created")
+			return awsCreatePlan{}, nil, errAWSCreateCancelled
 		}
 	}
+}
+
+// awsDefaultProfileChoice is where the profile list starts: on the default
+// profile, which the AWS SDK would use, or the first.
+func awsDefaultProfileChoice(profiles []awsProfileChoice) int {
+	for i, profile := range profiles {
+		if profile.Name == "default" {
+			return i
+		}
+	}
+	return 0
 }
