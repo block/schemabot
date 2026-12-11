@@ -81,3 +81,26 @@ func TestFormatShardProgressShowsMostBehindCopyingShardsFirst(t *testing.T) {
 	assert.Contains(t, out, "... 3 more copying shards")
 	assert.NotContains(t, out, "s70")
 }
+
+// Only the shard the throttler holds back names the signal on its line, so an
+// operator can tell which shard's host is under load while the others copy.
+func TestFormatShardProgressNamesEachThrottledShard(t *testing.T) {
+	out := FormatShardProgress([]ShardProgress{
+		{Shard: "-80", Status: state.Task.Running, PercentComplete: 30, RowsCopied: 300, RowsTotal: 1000, Throttled: true, ThrottleReason: "replica lag 12s >= 10s"},
+		{Shard: "80-", Status: state.Task.Running, PercentComplete: 70, RowsCopied: 700, RowsTotal: 1000},
+	})
+
+	lines := strings.Split(out, "\n")
+	var throttled, unthrottled string
+	for _, line := range lines {
+		switch {
+		case strings.Contains(line, " -80"):
+			throttled = line
+		case strings.Contains(line, " 80-"):
+			unthrottled = line
+		}
+	}
+	assert.Contains(t, throttled, "30.00% · 300 / 1,000 rows · throttled: replica lag 12s >= 10s")
+	assert.Contains(t, unthrottled, "70.00% · 700 / 1,000 rows")
+	assert.NotContains(t, unthrottled, "throttled")
+}

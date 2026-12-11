@@ -86,6 +86,25 @@ func TestPartDetail(t *testing.T) {
 	assert.Equal(t, "not started · ~1.2k rows", PartDetail(Part{Status: task.Pending, PlannedRows: new(int64(1_200))}, PendingWord(true)))
 }
 
+// A table's shards can sit on different hosts, so a shard the throttler is
+// holding back says so on its own line, with the signal when the surface names
+// one, while its siblings copy unthrottled. A shard that is not working on its
+// change is not held back by the throttler, whatever its last report said.
+func TestPartDetailNamesAThrottledPart(t *testing.T) {
+	task := state.Task
+	copying := Part{Status: task.Running, PercentComplete: 62, RowsCopied: 620, RowsTotal: 1000, Throttled: true}
+	assert.Equal(t, "62.00% · 620 / 1,000 rows · throttled", PartDetail(copying, PendingQueued))
+
+	copying.ThrottleReason = "replica lag 12s >= 10s"
+	assert.Equal(t, "62.00% · 620 / 1,000 rows · throttled: replica lag 12s >= 10s", PartDetail(copying, PendingQueued))
+
+	verifying := Part{Status: task.Checksumming, Throttled: true, ThrottleReason: "commit-latency 112.4ms >= 100ms"}
+	assert.Equal(t, "checksumming · throttled: commit-latency 112.4ms >= 100ms", PartDetail(verifying, PendingQueued))
+
+	done := Part{Status: task.Completed, RowsTotal: 1000, Throttled: true, ThrottleReason: "replica lag 12s >= 10s"}
+	assert.Equal(t, "1,000 rows", PartDetail(done, PendingQueued))
+}
+
 // Up to the inline limit a listing names every part in the parts' own order,
 // so a target keeps its line as it moves from copying to checksumming to
 // waiting for cutover. Past it, it names only the failures and the slowest

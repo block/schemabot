@@ -472,6 +472,8 @@ func shardProgressForTable(shardsByTable map[string][]*storage.Task, applyOperat
 
 			ChecksumRowsChecked: r.ChecksumRowsChecked,
 			ChecksumRowsTotal:   r.ChecksumRowsTotal,
+			Throttled:           r.Throttled,
+			ThrottleReason:      r.ThrottleReason,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Shard < out[j].Shard })

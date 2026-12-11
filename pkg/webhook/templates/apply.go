@@ -170,6 +170,10 @@ type ShardProgressData struct {
 	// ahead with no total reported, so a queued target says how much it will
 	// copy.
 	PlannedRows *int64
+	// Throttled reports that the engine's throttler is pausing this shard,
+	// and ThrottleReason names the signal, as the CLI's shard line does.
+	Throttled      bool
+	ThrottleReason string
 }
 
 // part is the shard or target as the shared part listing reads it.
@@ -177,7 +181,10 @@ func (m ShardProgressData) part() presentation.Part {
 	return presentation.Part{
 		Name: m.Shard, Status: m.Status, PercentComplete: m.PercentComplete, RowsCopied: m.RowsCopied, RowsTotal: m.RowsTotal,
 		ChecksumRowsChecked: m.ChecksumRowsChecked, ChecksumRowsTotal: m.ChecksumRowsTotal,
-		PlannedRows: m.PlannedRows,
+		PlannedRows: m.PlannedRows, Throttled: m.Throttled,
+		// The reason is the engine's text, so it is escaped for the PR
+		// comment as the table's throttle note escapes it.
+		ThrottleReason: engineReasonMarkdown(strings.Join(strings.Fields(m.ThrottleReason), " ")),
 	}
 }
 
@@ -2283,6 +2290,8 @@ func shardProgressFromResponse(shards []*apitypes.ShardProgressResponse) []Shard
 			RowsTotal:           sh.RowsTotal,
 			ChecksumRowsChecked: sh.ChecksumRowsChecked,
 			ChecksumRowsTotal:   sh.ChecksumRowsTotal,
+			Throttled:           sh.Throttled,
+			ThrottleReason:      sh.ThrottleReason,
 		})
 	}
 	return out
