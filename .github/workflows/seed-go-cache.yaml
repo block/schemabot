@@ -59,14 +59,23 @@ jobs:
           # approvals are not dismissed, so it does not prove that anyone
           # reviewed the head. Require an approval left on the head commit
           # itself by a reviewer with write access, judging each reviewer by
-          # their latest approval or change request.
-          approvals_on_head=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
-            | jq -s --arg head "$head" '
+          # their latest approval or change request. Write access is read from
+          # the reviewer's repository permission, since membership of the
+          # organization or an invitation to the repository does not imply it.
+          approvers_on_head=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+            | jq -rs --arg head "$head" '
                 [.[][] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")]
                 | group_by(.user.login) | map(max_by(.submitted_at))
-                | map(select(.state == "APPROVED" and .commit_id == $head
-                    and (.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")))
-                | length')
+                | map(select(.state == "APPROVED" and .commit_id == $head) | .user.login)
+                | .[]')
+          approvals_on_head=0
+          for login in $approvers_on_head; do
+            permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$login/permission" --jq .permission)
+            echo "$login approved $head with $permission access"
+            if [[ "$permission" == "admin" || "$permission" == "write" ]]; then
+              approvals_on_head=$((approvals_on_head + 1))
+            fi
+          done
           if [[ "$approvals_on_head" -lt 1 ]]; then
             echo "::error::pull request $PR has no approval on its head $head from a reviewer with write access"
             exit 1
