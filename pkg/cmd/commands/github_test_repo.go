@@ -102,6 +102,15 @@ func testRepoOffer(ctx context.Context, schemaDir string, gh ghCLI, lookPath fun
 	if _, ok := files["schemabot.yaml"]; !ok {
 		return unavailable(fmt.Sprintf("Run schemabot init first: %s has no schemabot.yaml.", schemaDir))
 	}
+	return testRepoOfferFor(ctx, files, gh, lookPath, out)
+}
+
+// testRepoOfferFor offers a test repository that starts with files, keyed by
+// their path under schema/, when gh is installed and signed in.
+func testRepoOfferFor(ctx context.Context, files map[string]string, gh ghCLI, lookPath func(string) (string, error), out io.Writer) *githubmanifest.TestRepoOffer {
+	unavailable := func(reason string) *githubmanifest.TestRepoOffer {
+		return &githubmanifest.TestRepoOffer{Unavailable: reason}
+	}
 	if _, err := lookPath("gh"); err != nil {
 		return unavailable("Install the GitHub CLI (gh) to create one from here.")
 	}
