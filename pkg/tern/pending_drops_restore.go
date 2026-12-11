@@ -80,21 +80,12 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 	if err != nil {
 		return nil, err
 	}
-	schemas, err := c.restoreSchemas(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list the schemas database %s serves to restore pending drop %s: %w", c.config.Database, req.GetDropId(), err)
-	}
-	if len(schemas) == 0 {
-		// An empty list would let the restore write into any schema, so a
-		// target that serves none restores nothing.
-		return nil, fmt.Errorf("restore pending drop %s for database %s: the target serves no schema to restore into", req.GetDropId(), c.config.Database)
-	}
 	result, err := quarantine.RestorePendingDrop(ctx, &engine.RestorePendingDropRequest{
 		Credentials: c.credentials(),
 		Database:    c.config.Database,
 		Environment: req.GetEnvironment(),
 		DropID:      req.GetDropId(),
-		Schemas:     schemas,
+		Schemas:     c.overriddenSchemas(),
 		CheckOnly:   req.GetCheckOnly(),
 		Tables:      req.GetTables(),
 	})
@@ -135,24 +126,16 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 	}, nil
 }
 
-// restoreSchemas returns the source schemas a restore on this target may
-// write into, which are the schemas the target serves, since the quarantine
-// log proves where a copy came from, not that this target may write there.
-// With schema overrides they are the physical schemas the overrides map to.
-// Without them they are the ones a pull reads: the database the DSN names, or
-// else every schema the target's session can see.
-func (c *LocalClient) restoreSchemas(ctx context.Context) ([]string, error) {
-	if len(c.config.SchemaOverrides) > 0 {
-		return slices.Sorted(maps.Values(c.config.SchemaOverrides)), nil
+// overriddenSchemas returns the physical schemas this target's schema
+// overrides map to, which are the schemas a restore on it may write into,
+// since the quarantine log proves where a copy came from, not that this
+// target may write there. Without overrides it returns nil, and the engine
+// works out the schemas the target serves.
+func (c *LocalClient) overriddenSchemas() []string {
+	if len(c.config.SchemaOverrides) == 0 {
+		return nil
 	}
-	database, err := mysqlDSNDatabase(c.config.TargetDSN)
-	if err != nil {
-		return nil, fmt.Errorf("inspect the target DSN of database %s: %w", c.config.Database, err)
-	}
-	if database != "" {
-		return []string{database}, nil
-	}
-	return c.listMySQLPullNamespaces(ctx, c.config.TargetDSN)
+	return slices.Sorted(maps.Values(c.config.SchemaOverrides))
 }
 
 func pendingDropCopiesProto(copies []engine.PendingDrop) []*ternv1.PendingDropCopy {

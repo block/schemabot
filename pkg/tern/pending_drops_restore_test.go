@@ -146,16 +146,18 @@ func TestLocalClientRestorePendingDropRefusesEnginesWithoutAQuarantine(t *testin
 
 // A restore covers only the schemas the target serves, since the quarantine
 // log proves where a copy came from, not that this target may write there.
-// With schema overrides those are the physical schemas the overrides map to,
-// and a target whose DSN names its database serves that database alone.
+// With schema overrides those are the physical schemas the overrides map to.
+// Without them the client names none, and the engine works them out from the
+// target, so a client never reads its target the way one engine would.
 func TestLocalClientRestoreSchemas(t *testing.T) {
 	client := newResolveTestClient(storage.DatabaseTypeMySQL, "unused", map[string]string{"shop_archive": "shop_eu_archive", "shop": "shop_eu"})
-	schemas, err := client.restoreSchemas(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, schemas)
+	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, client.overriddenSchemas())
 
-	bound := newResolveTestClient(storage.DatabaseTypeMySQL, "tern:secret@tcp(127.0.0.1:3306)/shop_eu", nil)
-	schemas, err = bound.restoreSchemas(t.Context())
+	eng := &quarantineEngine{}
+	unmapped := newResolveTestClient("examplesql", "examplesql://shop", nil)
+	unmapped.customEngine = eng
+	_, err := unmapped.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586", CheckOnly: true})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"shop_eu"}, schemas)
+	require.NotNil(t, eng.restored)
+	assert.Empty(t, eng.restored.Schemas)
 }

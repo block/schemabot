@@ -63,8 +63,10 @@ type RestorePendingDropRequest struct {
 	Environment string
 	// DropID is the drop to restore.
 	DropID string
-	// Schemas are the source schemas the target serves. Only copies from
-	// these schemas are checked or restored, and an empty list restores
+	// Schemas are the source schemas the target serves, when the caller maps
+	// them itself, as schema overrides do. Only copies from these schemas are
+	// checked or restored. When the list is empty, the engine works out the
+	// schemas the target serves, and a target that serves none restores
 	// nothing.
 	Schemas []string
 	// CheckOnly checks that every copy can be restored and renames nothing.

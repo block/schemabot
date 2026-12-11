@@ -5,6 +5,7 @@ package spirit
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/mysqlconn"
 	"github.com/block/schemabot/pkg/pendingdrops"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/targetauth"
 )
 
@@ -54,11 +56,6 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 	if req.Credentials == nil || req.Credentials.DSN == "" {
 		return nil, fmt.Errorf("DSN credentials required to restore pending drop %s", req.DropID)
 	}
-	if len(req.Schemas) == 0 {
-		// An empty list would let the restore write into any schema, so a
-		// request that names none restores nothing.
-		return nil, fmt.Errorf("restore pending drop %s for database %s: no schema to restore into", req.DropID, req.Database)
-	}
 	// The restore qualifies every table it touches, so it connects without a
 	// default schema: a source schema dropped since the drop was listed is
 	// then reported as a refusal by the restore's own checks, not as a failed
@@ -67,6 +64,7 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 	if err != nil {
 		return nil, fmt.Errorf("parse the DSN of database %s to restore pending drop %s: %w", req.Database, req.DropID, err)
 	}
+	boundSchema := cfg.DBName
 	cfg.DBName = ""
 	db, err := mysqlconn.Open(cfg.FormatDSN())
 	if err != nil {
@@ -80,11 +78,23 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 	if err != nil {
 		return nil, fmt.Errorf("identify the server of database %s to restore pending drop %s: %w", req.Database, req.DropID, err)
 	}
+	schemas := req.Schemas
+	if len(schemas) == 0 {
+		schemas, err = servedSchemas(ctx, db, boundSchema)
+		if err != nil {
+			return nil, fmt.Errorf("list the schemas database %s serves to restore pending drop %s: %w", req.Database, req.DropID, err)
+		}
+	}
+	if len(schemas) == 0 {
+		// An empty list would let the restore write into any schema, so a
+		// target that serves none restores nothing.
+		return nil, fmt.Errorf("restore pending drop %s for database %s: the target serves no schema to restore into", req.DropID, req.Database)
+	}
 	result, err := pendingdrops.Restore(ctx, db, e.logger, pendingdrops.RestoreRequest{
 		Database:    req.Database,
 		Environment: req.Environment,
 		DropID:      req.DropID,
-		Schemas:     req.Schemas,
+		Schemas:     schemas,
 		CheckOnly:   req.CheckOnly,
 		Tables:      req.Tables,
 	})
@@ -100,6 +110,35 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 		return out, restoreRefusal(err)
 	}
 	return out, nil
+}
+
+// servedSchemas returns the schemas a target serves when the caller names
+// none: the schema its DSN is bound to, or else every schema its session can
+// see that a schema pull would read, in name order.
+func servedSchemas(ctx context.Context, db *sql.DB, boundSchema string) ([]string, error) {
+	if boundSchema != "" {
+		return []string{boundSchema}, nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT schema_name FROM information_schema.schemata ORDER BY schema_name`)
+	if err != nil {
+		return nil, fmt.Errorf("list schemas: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+	var schemas []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan schema name: %w", err)
+		}
+		if schema.IsReservedPullNamespaceForDialect(schema.DialectMySQL, name) {
+			continue
+		}
+		schemas = append(schemas, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read schema names: %w", err)
+	}
+	return schemas, nil
 }
 
 // restoreRefusals maps each refusal pendingdrops.Restore returns to the engine

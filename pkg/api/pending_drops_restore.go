@@ -141,18 +141,17 @@ func (s *Service) writeRestoreError(w http.ResponseWriter, req apitypes.PendingD
 // has no quarantine cannot hold the drop, so it is left out of the search. The database comes
 // from the apply the copies' records name, never from the caller or from where
 // a copy was listed, so the caller is authorized against the database that
-// owns the table. Any quarantine that cannot be read fails the search: a
-// partial search could find the copies of one database and miss those of the
-// database the drop belongs to.
+// owns the table. A quarantine that cannot be read fails the search when it
+// could hold copies of the drop: always when no copy was found, since the
+// drop may be there, and otherwise when it is a server of the drop's
+// database, since a restore that skipped it would restore only part of the
+// drop. A server only other databases execute against is left out.
 func (s *Service) findPendingDrop(ctx context.Context, environment, dropID string) (*pendingDrop, error) {
 	routes, err := s.pendingDropSearchRoutes(environment, dropID)
 	if err != nil {
 		return nil, err
 	}
-	listed, err := s.searchQuarantines(ctx, routes, environment, dropID)
-	if err != nil {
-		return nil, err
-	}
+	listed, failures := s.searchQuarantines(ctx, routes, environment, dropID)
 	recordedApplies := map[string]bool{}
 	for _, target := range listed {
 		for _, copied := range target.Copies {
@@ -164,6 +163,9 @@ func (s *Service) findPendingDrop(ctx context.Context, environment, dropID strin
 	s.logger.Info("looked up pending drop by ID",
 		"environment", environment, "drop_id", dropID, "servers_searched", len(routes), "recorded_applies", len(recordedApplies))
 	if len(recordedApplies) == 0 {
+		if err := s.failSearch(routes, failures, environment, dropID); err != nil {
+			return nil, err
+		}
 		return nil, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
 			"No quarantined table has ID %s in %s. Run 'schemabot pending-drops -d <database> -e %s' to list a database's pending drops.", dropID, environment, environment)
 	}
@@ -196,8 +198,66 @@ func (s *Service) findPendingDrop(ctx context.Context, environment, dropID strin
 	if storage.CanonicalKey(made.Environment) != environment {
 		drop.refusal = refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 			"%s was quarantined by apply %s in %s, not %s. Restore it with -e %s.", dropID, made.ApplyIdentifier, made.Environment, environment, made.Environment)
+		s.logUnreadQuarantines(routes, failures, environment, dropID)
+		return drop, nil
+	}
+	if err := s.failOnUnreadDropServers(routes, failures, *drop); err != nil {
+		return nil, err
 	}
 	return drop, nil
+}
+
+// failOnUnreadDropServers returns the search failure of a server drop's
+// database executes against, preferring one retrying will not clear, and logs
+// the failures of servers only other databases execute against, which cannot
+// hold the drop's copies.
+func (s *Service) failOnUnreadDropServers(routes []pendingDropSearchRoute, failures []error, drop pendingDrop) error {
+	if firstSearchFailure(failures) < 0 {
+		s.logger.Debug("every quarantine the pending drop search reached was read",
+			"database", drop.Database, "environment", drop.Environment, "drop_id", drop.DropID)
+		return nil
+	}
+	targets, err := s.config.ResolveDatabaseTargets(drop.Database, drop.Environment)
+	if err != nil {
+		return fmt.Errorf("resolve targets for %s/%s to check the unread quarantines of pending drop %s: %w", drop.Database, drop.Environment, drop.DropID, err)
+	}
+	dropServers := map[string]bool{}
+	for _, target := range targets {
+		dropServers[searchServerKey(target)] = true
+	}
+	ofDrop := make([]error, len(failures))
+	others := make([]error, len(failures))
+	for i, err := range failures {
+		if err == nil {
+			continue
+		}
+		if dropServers[searchServerKey(routes[i].target)] {
+			ofDrop[i] = err
+			continue
+		}
+		others[i] = err
+	}
+	s.logUnreadQuarantines(routes, others, drop.Environment, drop.DropID)
+	return s.failSearch(routes, ofDrop, drop.Environment, drop.DropID)
+}
+
+// logUnreadQuarantines logs each quarantine the search could not read that
+// the restore goes on without.
+func (s *Service) logUnreadQuarantines(routes []pendingDropSearchRoute, failures []error, environment, dropID string) {
+	for i, err := range failures {
+		if err == nil {
+			continue
+		}
+		s.logger.Warn("left a server out of the pending drop restore: its quarantine could not be read, and the drop's database does not execute against it",
+			"database", routes[i].database, "environment", environment, "deployment", routes[i].target.Deployment, "target", routes[i].target.Target,
+			"drop_id", dropID, "error", err)
+	}
+}
+
+// searchServerKey names the server a route reaches: routes with the same
+// deployment and target reach the same one.
+func searchServerKey(target routing.ExecutionTarget) string {
+	return target.Deployment + "/" + target.Target
 }
 
 // pendingDropSearchRoute is a server findPendingDrop reads the quarantine of,
@@ -224,7 +284,7 @@ func (s *Service) pendingDropSearchRoutes(environment, dropID string) ([]pending
 			return nil, fmt.Errorf("resolve targets for %s/%s to find pending drop %s: %w", database, environment, dropID, err)
 		}
 		for _, target := range targets {
-			server := target.Deployment + "/" + target.Target
+			server := searchServerKey(target)
 			if searched[server] {
 				s.logger.Debug("quarantine already searched through another database on the same route",
 					"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target, "drop_id", dropID)
@@ -238,12 +298,10 @@ func (s *Service) pendingDropSearchRoutes(environment, dropID string) ([]pending
 }
 
 // searchQuarantines lists the quarantine of every route, as many at once as a
-// list reads, and returns the listings in route order. Every route is read to
-// the end, so a failure is logged only for a quarantine that could not be
-// read. When some cannot be, the error is the same whichever answers first:
-// the first by route order that retrying will not clear, and otherwise the
-// first by route order.
-func (s *Service) searchQuarantines(ctx context.Context, routes []pendingDropSearchRoute, environment, dropID string) ([]apitypes.PendingDropsTarget, error) {
+// list reads, and returns the listings and the failures in route order. Every
+// route is read to the end, so the caller decides from all of them which
+// failures the drop cannot be found without.
+func (s *Service) searchQuarantines(ctx context.Context, routes []pendingDropSearchRoute, environment, dropID string) ([]apitypes.PendingDropsTarget, []error) {
 	listed := make([]apitypes.PendingDropsTarget, len(routes))
 	failures := make([]error, len(routes))
 	var wg sync.WaitGroup
@@ -267,28 +325,42 @@ func (s *Service) searchQuarantines(ctx context.Context, routes []pendingDropSea
 		})
 	}
 	wg.Wait()
-	failed := -1
-	for i, err := range failures {
-		if err == nil {
-			continue
-		}
-		if !isRemoteDeploymentUnavailable(err) {
-			failed = i
-			break
-		}
-		if failed < 0 {
-			failed = i
-		}
+	return listed, failures
+}
+
+// failSearch returns the error of the failure firstSearchFailure picks, and
+// logs the others, or returns nil when none failed.
+func (s *Service) failSearch(routes []pendingDropSearchRoute, failures []error, environment, dropID string) error {
+	failed := firstSearchFailure(failures)
+	if failed < 0 {
+		return nil
 	}
 	for i, err := range failures {
 		if err != nil && i != failed {
 			s.logSearchFailure(routes[i], environment, dropID, err)
 		}
 	}
-	if failed >= 0 {
-		return nil, s.searchFailure(routes[failed], environment, dropID, failures[failed])
+	return s.searchFailure(routes[failed], environment, dropID, failures[failed])
+}
+
+// firstSearchFailure returns the index of the failure a search reports, or -1
+// when none failed. It is the same whichever route answers first: the first by
+// route order that retrying will not clear, and otherwise the first by route
+// order.
+func firstSearchFailure(failures []error) int {
+	failed := -1
+	for i, err := range failures {
+		if err == nil {
+			continue
+		}
+		if !isRemoteDeploymentUnavailable(err) {
+			return i
+		}
+		if failed < 0 {
+			failed = i
+		}
 	}
-	return listed, nil
+	return failed
 }
 
 // logSearchFailure logs a quarantine the search could not read.
