@@ -230,6 +230,21 @@ can watch how much budget the worst-hit operation has burned.
 The count is never reset: an operation that recovered at its third attempt
 and fails again hours later has seven attempts left.
 
+Each attempt is short when the data plane does not answer at all. A drive
+gives up after 10 failed progress polls in a row, with the wait between polls
+backing off to 8 seconds, so one attempt lasts under a minute and the whole
+budget about 10 minutes. That is too short for a provider outage when the work
+keeps running without SchemaBot, as a VSchema deploy does. So a namespace's
+group finalizer, the step that publishes its VSchema once the shard work has
+landed, gets an **outage allowance** of 1 hour from when the finalizer first
+started. While every failed poll in a row is a connection or rate-limit error
+and the hour has not run out, the finalizer keeps polling at the 8-second wait:
+it stays `running` and spends no attempt. Any other kind of poll error gets no
+allowance. Once the hour has run out, the finalizer pauses and spends its
+budget as above, so a finalizer whose provider stays down fails for good
+about 70 minutes after it started. A re-drive never restarts the hour, and a
+`failed` finalizer is never picked up again.
+
 In a rollout, an operation that is retrying a failure holds every member after
 it in the rollout order until the retry resolves. Members before it are not held, and
 the shards of one target never wait on each other. Under `parallel`, the

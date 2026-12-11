@@ -1137,7 +1137,9 @@ no deploy request to reattach to (`pkg/tern/local_control_resume.go`), the recov
 re-plan an apply outside its revert phase or an absent deferred cutover signal, which pauses it
 for retry so each attempt is charged against the budget instead of leaving it running and claimable
 forever (`pauseForReplanFailure`, same file), the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
-retrying can cure instead of failing it (`driveGroupFinalizer`, same file), the conflict check,
+retrying can cure instead of failing it (`driveGroupFinalizer`, same file) and keeps polling
+through a progress outage without pausing only until a fixed allowance from the operation's
+first start runs out (`finalizerProgressOutageAllowance`, same file), the conflict check,
 which pauses a stale apply for retry when its engine reports a retryable failure so the next
 recovery is charged against the budget (`pauseStaleApplyForRetry` in `pkg/tern/local_apply.go`),
 and the expiry sweep (`pkg/api/reaper.go`, `pkg/storage/internal/sqlstore/applies.go`), with the
