@@ -936,6 +936,55 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, missingID, current.LeaseToken, 2002), storage.ErrWebhookEventNotFound)
 	})
 
+	// A command that moves on from its recorded plan clears it, so a later
+	// claim finds no record and starts the command afresh. Only the current
+	// claimant can clear it: a displaced attempt's stale token changes
+	// nothing, and a row that is gone reports not found.
+	t.Run("ClearCommandPlan_FencedByLease", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		events := store.WebhookEvents()
+
+		createEvent(t, store, newEvent("delivery-command-clear"))
+		displaced, err := events.FindNext(ctx, "driver-a", time.Millisecond)
+		require.NoError(t, err)
+		require.NotNil(t, displaced)
+		var current *storage.WebhookEvent
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			current, err = events.FindNext(ctx, "driver-b", time.Minute)
+			if !assert.NoError(collect, err) {
+				return
+			}
+			assert.NotNil(collect, current)
+		}, pollDeadline, pollInterval)
+		require.Equal(t, displaced.ID, current.ID)
+
+		require.NoError(t, events.RecordCommandPlan(ctx, current.ID, current.LeaseToken, rollbackPlan))
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, current.ID, current.LeaseToken))
+		require.NoError(t, events.MarkCommandCommentPosted(ctx, current.ID, current.LeaseToken, 5005))
+
+		require.ErrorIs(t, events.ClearCommandPlan(ctx, displaced.ID, displaced.LeaseToken), storage.ErrWebhookEventLeaseLost)
+		kept, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-clear")
+		require.NoError(t, err)
+		require.NotNil(t, kept.CommandProgress, "a stale token leaves the record in place")
+		assert.Equal(t, rollbackPlan, kept.CommandProgress.WebhookCommandPlan)
+		assert.Equal(t, int64(5005), kept.CommandProgress.CommentID)
+
+		require.NoError(t, events.ClearCommandPlan(ctx, current.ID, current.LeaseToken))
+		require.NoError(t, events.ClearCommandPlan(ctx, current.ID, current.LeaseToken),
+			"clearing again under the same claim is a no-op, not a lost lease")
+		cleared, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-clear")
+		require.NoError(t, err)
+		assert.Nil(t, cleared.CommandProgress, "the current claimant's clear removes the plan and comment progress")
+
+		past := time.Now().UTC().Add(-time.Hour)
+		require.NoError(t, events.MarkFailed(ctx, current.ID, current.LeaseToken, "re-drive", &past))
+		next := claimExpecting(t, store, "delivery-command-clear")
+		assert.Nil(t, next.CommandProgress, "the next claim finds no record")
+
+		require.ErrorIs(t, events.ClearCommandPlan(ctx, next.ID+1000, next.LeaseToken), storage.ErrWebhookEventNotFound)
+	})
+
 	// The command progress lives on the delivery's row, so the retention
 	// purge that deletes a finished row deletes its progress with it and
 	// leaves nothing behind for a later delivery to read.
@@ -1703,6 +1752,11 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 	t.Run("RecordCommandPlan_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
 		require.Error(t, store.WebhookEvents().RecordCommandPlan(t.Context(), 1, "token", rollbackPlan))
+	})
+
+	t.Run("ClearCommandPlan_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		require.Error(t, store.WebhookEvents().ClearCommandPlan(t.Context(), 1, "token"))
 	})
 
 	t.Run("MarkCommandCommentPosting_DBError", func(t *testing.T) {

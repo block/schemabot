@@ -474,7 +474,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 	}
 	commentID, err := h.postCommentReportingID(repo, pr, installationID, body)
 	if err != nil {
-		if delivery != nil && h.rollbackDeliveryDisplaced(ctx, delivery) {
+		if delivery != nil && h.deliveryDisplaced(ctx, delivery) {
 			// The attempt holding the delivery resumes from the recorded
 			// pin and may already have posted it, so withdrawing here would
 			// take back a pin whose comment is on the PR.
@@ -517,13 +517,13 @@ func rollbackAttemptDisplaced(ctx context.Context, err error) bool {
 	return isWebhookEventLeaseGone(err) || ctx.Err() != nil
 }
 
-// rollbackDeliveryDisplaced reports whether this attempt has proven it no
+// deliveryDisplaced reports whether this attempt has proven it no
 // longer holds the delivery, by its cancelled context or by a heartbeat that
 // finds the lease gone. A heartbeat that fails for another reason proves
 // nothing, so it reports false and the caller withdraws the pin: a pin
-// whose comment may not have posted must not stay where rollback-confirm
+// whose comment may not have posted must not stay where a confirm command
 // could run it.
-func (h *Handler) rollbackDeliveryDisplaced(ctx context.Context, delivery *storage.WebhookEvent) bool {
+func (h *Handler) deliveryDisplaced(ctx context.Context, delivery *storage.WebhookEvent) bool {
 	if ctx.Err() != nil {
 		return true
 	}
@@ -536,7 +536,7 @@ func (h *Handler) rollbackDeliveryDisplaced(ctx context.Context, delivery *stora
 	if isWebhookEventLeaseGone(err) {
 		return true
 	}
-	h.logger.Warn("could not confirm the rollback delivery's lease after a failed plan comment post; withdrawing the pin",
+	h.logger.Warn("could not confirm the delivery's lease after a failed plan comment post; withdrawing the pin",
 		"delivery_id", delivery.DeliveryID, "error", err)
 	return false
 }

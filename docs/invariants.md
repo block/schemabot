@@ -322,7 +322,8 @@ terminated visibly rather than retried forever or dropped in silence. *Enforced:
 webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` and
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
 (`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
-(`resumeRollbackCommand`, `pkg/webhook/rollback.go`).
+(`resumeRollbackCommand`, `pkg/webhook/rollback.go`; `resumeApplyCommand`,
+`pkg/webhook/apply_redrive.go`).
 
 ### AV-8: Untrusted text never reaches operator surfaces raw
 
@@ -2321,7 +2322,10 @@ written, so a delivery that runs late carries neither its confirmation nor its o
 pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
 (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
-`LockStore.ClearPendingPlanID`). On the data plane, apply admission requires the opt-in for the
+`LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
+the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
+posts that comment again from storage only when storage holds every statement and unsafe change
+apply-confirm would run, releasing the pin otherwise (`storedPendingConfirmationComment`). On the data plane, apply admission requires the opt-in for the
 applying deployment's own re-planned unsafe verdicts, stamped onto the materialized plan and the
 dispatch scope, a shard dispatch attaching or creating from a stored plan row re-planned against
 its own shard and stamped with that shard's verdict, and a shard dispatch this deployment cannot
