@@ -5351,6 +5351,13 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 		if remoteTask.ConstraintsRemoved {
 			storedTask.ConstraintsRemoved = true
 		}
+		// The data plane records a task's copies once they land and never
+		// removes one, so its list is the whole record. An empty list keeps
+		// the mirrored copies: a data plane running an older proto omits the
+		// field, and a copy already mirrored must never be forgotten.
+		if remoteCopies := ternconv.MovedCopiesFromProto(remoteTask.MovedCopies); len(remoteCopies) > 0 {
+			storedTask.MovedCopies = remoteCopies
+		}
 		if state.IsState(storedTask.State, state.Task.Completed) && storedTask.ProgressPercent != 100 {
 			storedTask.ProgressPercent = 100
 		}
