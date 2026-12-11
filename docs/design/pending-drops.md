@@ -252,6 +252,18 @@ before its result is recorded is resumed by the driver that takes over the
 apply's lease, which reads that one table's log row and copy on the target and
 records the copy then, as it resumes every other step of an apply.
 
+**A cancel does not lose a copy either.** A cancel can stop an apply while a
+rename is in flight, and the rename can still finish. So the driver that holds
+the apply's lease settles every move the apply started before it records the
+cancel: it reads each started table's log row and copy on the target, and
+records the copy, or that the rename never ran. The apply becomes `cancelled`
+in the transaction that writes those rows. A resumed apply settles its moves
+the same way before it acts on a queued cancel. The cancel request itself still
+resolves at once: it is recorded and acknowledged, and the driver works it
+under its claim. A target that does not answer keeps the apply short of
+`cancelled`, where the operator sees it, until the target answers. A copy is
+never left without a row.
+
 **Only the plane that admits the apply writes them.** That is the control plane
 in split mode, and the one server in bundled mode. A data plane creates an apply
 of its own when the control plane dispatches to it, and that apply writes no
@@ -545,12 +557,21 @@ action on the row corrects it, and nothing has to search the servers to find
 out.
 
 **Copies from before the rows.** A deployment that already quarantines drops
-holds copies moved before these rows existed. The data plane's cleaner keeps
-expiring those, and only those, by the time in their names: once a deployment
-records rows, its cleaner leaves alone every copy moved after the switch, and
-the drivers expire them. When the last copy from before the switch is past
-retention, the cleaner is removed. Until then a copy from before the switch is
-listed as untracked and restored by hand, as the operator guide describes.
+holds copies moved before these rows existed, and two deployments can share a
+server. So the handover is marked on the server, not in a deployment's config:
+the target's log row for a copy says whether a control plane records it. Every
+cleaner leaves a recorded copy alone, so only a driver drops it, under its own
+deployment's retention. The cleaner keeps expiring the rest by the time in
+their names, as it does today. The release that teaches the cleaner to skip
+recorded copies ships to every deployment before any deployment records rows,
+so no cleaner on a shared server can drop a recorded copy early.
+
+**The cleaner is removed only when nothing is left for it.** Passing retention
+makes a copy eligible for its drop, not gone: an unreachable server or a failed
+`DROP TABLE` leaves the copy for the next pass. So the cleaner runs until one of
+its passes reaches every server and finds no copy left to expire. Until then a
+copy from before the switch is listed as untracked and restored by hand, as the
+operator guide describes.
 
 ## Decision: the quarantine is an engine capability
 
@@ -597,8 +618,10 @@ pins it: a target that holds copies never shows a `_pending_drops` table.
   Upheld: list and restore never drop a copy, a restore refuses rather than
   overwrites, and cleanup drops only past retention by the target's clock. The
   enforcement moves from the cleaner to the control-plane drivers and the
-  target's checks. The cleaner stays until every copy it would drop has a row
-  or has expired, so none is dropped early.
+  target's checks. Every cleaner skips a copy the target marks as recorded,
+  so a recorded copy is dropped only under its own deployment's retention. The
+  cleaner stays until a pass that reaches every server finds no copy left for
+  it, so no copy is stranded.
 - **OW-1, OW-2, OW-6, OW-10** (work runs under a claim, writes carry the lease
   token, there is one way to claim, and only drivers write to targets).
   Extended to pending drops.
