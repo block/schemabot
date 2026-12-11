@@ -630,10 +630,13 @@ pins it: a target that holds copies never shows a `_pending_drops` table.
 - **AZ-1, AZ-2** (the server decides where a change runs, and authorization
   fails closed). Upheld: a restore derives the database from the apply, and a
   copy whose apply SchemaBot cannot find is refused.
-- **New:** a pending drop's rows are written in the transaction that records
-  the step that moved its copy done, only by the plane that admitted the apply,
-  and its target rows change only under the drop's lease. SchemaBot drops only
-  a copy it has a row for.
+- **OW-12** (a pending drop has one plane and one driver). Revised: a pending
+  drop's rows are written in the transaction that records the step that moved
+  its copy done, not the one that creates the apply. They are still written
+  only by the plane that admitted the apply, and its target rows still change
+  only under the drop's lease. SchemaBot drops only a copy it has a row for.
+  The entry and its *Enforced:* line change with the layer that moves the
+  write.
 
 ## Non-goals
 
