@@ -17,10 +17,22 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // buildMergeGroupWebhookRequest constructs a merge_group webhook POST request.
 func buildMergeGroupWebhookRequest(t *testing.T, action, headSHA string, secret []byte) *http.Request {
+	t.Helper()
+	if headSHA == "" {
+		headSHA = "mergesha123"
+	}
+	return buildMergeGroupWebhookRequestForRef(t, action, headSHA, "refs/heads/gh-readonly-queue/main/pr-1-"+headSHA, "", secret)
+}
+
+// buildMergeGroupWebhookRequestForRef is buildMergeGroupWebhookRequest with the
+// merge group's branch given, so a test can choose which pull request it names.
+// baseRef is left out of the payload when empty.
+func buildMergeGroupWebhookRequestForRef(t *testing.T, action, headSHA, headRef, baseRef string, secret []byte) *http.Request {
 	t.Helper()
 	if action == "" {
 		action = "checks_requested"
@@ -29,11 +41,16 @@ func buildMergeGroupWebhookRequest(t *testing.T, action, headSHA string, secret 
 		headSHA = "mergesha123"
 	}
 
+	mergeGroup := map[string]any{
+		"head_sha": headSHA,
+		"head_ref": headRef,
+	}
+	if baseRef != "" {
+		mergeGroup["base_ref"] = baseRef
+	}
 	payload := map[string]any{
-		"action": action,
-		"merge_group": map[string]any{
-			"head_sha": headSHA,
-		},
+		"action":      action,
+		"merge_group": mergeGroup,
 		"repository": map[string]any{
 			"full_name": "octocat/hello-world",
 		},
@@ -69,6 +86,14 @@ func mergeGroupTestHandler(t *testing.T, allowedEnvironments []string, repos map
 // check-run lookup can verify which App owns a run.
 func mergeGroupTestHandlerWithMux(t *testing.T, allowedEnvironments []string, repos map[string]api.RepoConfig) (*Handler, chan checkRunCapture, *http.ServeMux) {
 	t.Helper()
+	return mergeGroupTestHandlerWithChecks(t, allowedEnvironments, repos, &foldCheckStore{})
+}
+
+// mergeGroupTestHandlerWithChecks is mergeGroupTestHandlerWithMux backed by
+// the given check store, so a test can choose the queued pull request's stored
+// check state.
+func mergeGroupTestHandlerWithChecks(t *testing.T, allowedEnvironments []string, repos map[string]api.RepoConfig, checks storage.CheckStore) (*Handler, chan checkRunCapture, *http.ServeMux) {
+	t.Helper()
 	client, mux := setupGitHubServer(t)
 	created := make(chan checkRunCapture, 10)
 	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
@@ -80,7 +105,7 @@ func mergeGroupTestHandlerWithMux(t *testing.T, allowedEnvironments []string, re
 	})
 
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
-	service := api.New(nil, &api.ServerConfig{
+	service := api.New(&foldStorage{checks: checks}, &api.ServerConfig{
 		AllowedEnvironments: allowedEnvironments,
 		Repos:               repos,
 	}, nil, testLogger())
@@ -199,7 +224,7 @@ func TestWebhookMergeGroupUpdatesExistingCheck(t *testing.T) {
 	})
 
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
-	service := api.New(nil, &api.ServerConfig{
+	service := api.New(&foldStorage{checks: &foldCheckStore{}}, &api.ServerConfig{
 		AllowedEnvironments: []string{"production"},
 		Repos:               map[string]api.RepoConfig{"octocat/hello-world": {}},
 	}, nil, testLogger())
@@ -317,7 +342,7 @@ func TestBackfillMergeQueueCheckPostsPassingChecks(t *testing.T) {
 	)
 	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
 
-	outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{})
+	outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{PR: 1})
 	require.NoError(t, err)
 	assert.Equal(t, "posted passing merge queue check", outcome)
 
@@ -359,7 +384,7 @@ func TestBackfillMergeQueueCheckSkipsWhereTheWebhookWould(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h, created := mergeGroupTestHandler(t, []string{"production"}, tc.repos)
 
-			outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{})
+			outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{PR: 1})
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, outcome)
 
@@ -388,13 +413,13 @@ func TestBackfillMergeQueueCheckPostsOnlyTheMissingChecksInScope(t *testing.T) {
 	})
 
 	outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412",
-		api.MergeQueueCheckScope{Environment: "production"})
+		api.MergeQueueCheckScope{Environment: "production", PR: 1})
 	require.NoError(t, err)
 	assert.Equal(t, "posted passing merge queue check", outcome)
 	assertCreatedCheckRuns(t, created, "SchemaBot (production)")
 
 	outcome, err = h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412",
-		api.MergeQueueCheckScope{Environment: "staging"})
+		api.MergeQueueCheckScope{Environment: "staging", PR: 1})
 	require.NoError(t, err)
 	assert.Equal(t, mergeQueueChecksAlreadyPresent, outcome)
 	assertCreatedCheckRuns(t, created)
@@ -411,7 +436,7 @@ func TestBackfillMergeQueueCheckRefusesAScopeWithNoCheck(t *testing.T) {
 	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
 
 	_, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412",
-		api.MergeQueueCheckScope{CheckName: "SchemaBot (sandbox)"})
+		api.MergeQueueCheckScope{CheckName: "SchemaBot (sandbox)", PR: 1})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `posts no merge queue check matching environment "" and check name "SchemaBot (sandbox)"`)
 	assertCreatedCheckRuns(t, created)
@@ -429,7 +454,7 @@ func TestBackfillMergeQueueCheckPostsNothingWhenTheLookupFails(t *testing.T) {
 		w.WriteHeader(http.StatusUnprocessableEntity)
 	})
 
-	_, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{})
+	_, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{PR: 1})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `look up merge_group_check check "SchemaBot (production)"`)
 	assertCreatedCheckRuns(t, created)
