@@ -4908,6 +4908,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		tp.Throttled = t.Throttled
 		tp.ThrottleReason = t.ThrottleReason
 		tp.ConstraintsRemoved = t.ConstraintsRemoved
+		tp.MovedCopies = ternconv.MovedCopiesToProto(t.MovedCopies)
 		// For Spirit the stored figure is the runner-wide remaining-copy
 		// estimate stamped on every still-copying table (see
 		// buildSpiritTableProgress), so in a multi-table apply each table
@@ -4994,6 +4995,9 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		Tables:       tables,
 		Summary:      summary,
 		ErrorMessage: errorMessage,
+		// Every task row carries its copies, so an empty list on a table
+		// means its statement moved nothing.
+		ReportsMovedCopies: true,
 	}
 	if scopedOp != nil {
 		resp.ApplyOperationId = applyOperationID
