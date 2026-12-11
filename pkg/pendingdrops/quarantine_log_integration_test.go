@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/mysql"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -257,20 +258,7 @@ func TestRecordedQuarantinesDistinguishesNoLogFromAnUnreadableOne(t *testing.T) 
 	t.Run("a log the account cannot read", func(t *testing.T) {
 		recordQuarantine(t, db, "apply-a", "orders", time.Now())
 
-		const user, password = "pending_drops_blind", "no-pending-drops-pw"
-		_, err := db.ExecContext(t.Context(), "CREATE USER IF NOT EXISTS '"+user+"'@'%' IDENTIFIED BY '"+password+"'")
-		require.NoError(t, err, "create user without pending drops access")
-		t.Cleanup(func() {
-			_, err := db.ExecContext(context.WithoutCancel(t.Context()), "DROP USER IF EXISTS '"+user+"'@'%'")
-			assert.NoError(t, err, "drop user without pending drops access")
-		})
-		_, err = db.ExecContext(t.Context(), "GRANT SELECT ON `testdb`.* TO '"+user+"'@'%'")
-		require.NoError(t, err, "grant select on testdb")
-
-		cfg, err := mysql.ParseDSN(sharedDSN)
-		require.NoError(t, err)
-		cfg.User, cfg.Passwd = user, password
-		limited, err := sql.Open("block-mysql", cfg.FormatDSN())
+		limited, err := sql.Open("block-mysql", mysqlUserDSN(t, db, "pending_drops_blind", "GRANT SELECT ON `testdb`.* TO %s"))
 		require.NoError(t, err)
 		t.Cleanup(func() { utils.CloseAndLog(limited) })
 		require.NoError(t, limited.PingContext(t.Context()))
@@ -280,6 +268,70 @@ func TestRecordedQuarantinesDistinguishesNoLogFromAnUnreadableOne(t *testing.T) 
 		assert.Contains(t, err.Error(), "read recorded quarantines of testdb.orders for apply apply-a")
 		assert.Empty(t, recorded)
 	})
+}
+
+// mysqlUserDSN creates a user holding only grants, each a GRANT statement
+// with %s where the account goes, and returns a DSN that connects as it. The
+// user is dropped when the test ends.
+func mysqlUserDSN(t *testing.T, db *sql.DB, user string, grants ...string) string {
+	t.Helper()
+	const password = "pending-drops-test-pw"
+	account := "'" + user + "'@'%'"
+	_, err := db.ExecContext(t.Context(), "CREATE USER IF NOT EXISTS "+account+" IDENTIFIED BY '"+password+"'")
+	require.NoError(t, err, "create user %s", user)
+	t.Cleanup(func() {
+		_, err := db.ExecContext(context.WithoutCancel(t.Context()), "DROP USER IF EXISTS "+account)
+		assert.NoError(t, err, "drop user %s", user)
+	})
+	for _, grant := range grants {
+		stmt := fmt.Sprintf(grant, account)
+		_, err := db.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, stmt)
+	}
+	cfg, err := mysql.ParseDSN(sharedDSN)
+	require.NoError(t, err)
+	cfg.User, cfg.Passwd = user, password
+	return cfg.FormatDSN()
+}
+
+// A cleaner account may drop an expired copy without any access to the
+// quarantine log, so the listing of pending drops does not show the log. The
+// log still marks the copy recorded, so the pass reads the log anyway, fails
+// on the denied read, and drops nothing.
+func TestCleaner_StopsWhenItCannotSeeTheQuarantineLog(t *testing.T) {
+	db := setupCleanerTest(t)
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	recordedCopy := recordQuarantine(t, db, "apply-a", "orders", old)
+	createRecordedCopy(t, db, recordedCopy)
+	markRecorded(t, db, recordedCopy)
+	dsn := mysqlUserDSN(t, db, "pending_drops_no_log",
+		"GRANT SELECT ON `testdb`.* TO %s",
+		"GRANT SELECT, DROP ON `"+Database+"`.`"+recordedCopy+"` TO %s")
+	cleaner := NewCleaner([]Target{{Database: "testdb", Environment: "staging", DSN: dsn, Locker: namedlock.MySQL{}}},
+		DefaultRetention, false, slog.Default())
+
+	err := cleaner.Run(t.Context())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read the recorded copies in "+Database+"."+LogTable)
+	assert.Contains(t, quarantinedTables(t, db), recordedCopy, "a recorded copy is never dropped")
+}
+
+// A log missing its quarantine_table column is damaged, not merely older than
+// the recorded mark, though reading the mark fails the same way on both. The
+// pass stops before any drop instead of reading the damaged log as one with
+// nothing recorded.
+func TestCleaner_StopsOnALogMissingItsNameColumn(t *testing.T) {
+	db := setupCleanerTest(t)
+	expired := recordBeforeDropIdentifiers(t, db, "orders", time.Now().Add(-8*24*time.Hour))
+	_, err := db.ExecContext(t.Context(), "ALTER TABLE `"+Database+"`.`"+LogTable+"` RENAME COLUMN `quarantine_table` TO `copy_name`")
+	require.NoError(t, err)
+
+	err = testCleaner(t, DefaultRetention, false).Run(t.Context())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "its quarantine_table column cannot be read")
+	assert.Contains(t, quarantinedTables(t, db), expired, "nothing is dropped")
 }
 
 // A quarantine log the cleaner cannot read stops the pass before any drop,

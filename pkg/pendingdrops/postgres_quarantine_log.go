@@ -110,8 +110,13 @@ func addPostgresRecordedColumn(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // postgresLogHasRecordedSQL reports whether the PostgreSQL log has the
-// recorded mark.
-const postgresLogHasRecordedSQL = "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)"
+// recorded mark. It reads the catalog rather than information_schema, which
+// hides a column the role cannot access: a mark the cleaner cannot read must
+// fail the read of the log, not be taken for absent.
+const postgresLogHasRecordedSQL = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a" +
+	" JOIN pg_catalog.pg_class c ON c.oid = a.attrelid" +
+	" JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace" +
+	" WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3 AND a.attnum > 0 AND NOT a.attisdropped)"
 
 func execTolerantOfConcurrentCreate(ctx context.Context, pool *pgxpool.Pool, sql string) error {
 	_, err := pool.Exec(ctx, sql)

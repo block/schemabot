@@ -197,15 +197,14 @@ func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, db *sql.D
 	// The quarantine log records which apply moved each table here; it is
 	// not a quarantined table and is never dropped. It also marks the copies
 	// a control plane records, which no cleaner drops, so a log that cannot
-	// be read stops the pass before any drop.
+	// be read stops the pass before any drop. The log is read whether or not
+	// the listing shows it, since the listing hides a table the account
+	// cannot access, and a log hidden that way still marks copies.
 	hasLog := slices.Contains(tables, LogTable)
-	recorded := map[string]struct{}{}
-	if hasLog {
-		recorded, err = recordedCopies(ctx, conn, c.logger)
-		if err != nil {
-			metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
-			return fmt.Errorf("read the recorded copies in %s.%s on %s/%s before dropping anything: %w", Database, LogTable, target.Database, target.Environment, err)
-		}
+	recorded, err := recordedCopies(ctx, conn, c.logger)
+	if err != nil {
+		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
+		return fmt.Errorf("read the recorded copies in %s.%s on %s/%s before dropping anything: %w", Database, LogTable, target.Database, target.Environment, err)
 	}
 
 	now := c.nowFunc()

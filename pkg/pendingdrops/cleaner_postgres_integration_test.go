@@ -5,6 +5,7 @@ package pendingdrops
 import (
 	"database/sql"
 	"log/slog"
+	"net/url"
 	"testing"
 	"time"
 
@@ -220,6 +221,32 @@ func TestCleanerLeavesThePostgresQuarantinesAControlPlaneRecords(t *testing.T) {
 	assert.True(t, testutil.PostgresTableExists(t, db, recordedSchema, "legacy_users"), "a recorded quarantine is the drop driver's to expire")
 	assert.False(t, schemaExists(t, db, unrecordedSchema), "a quarantine that predates the rows is still the cleaner's")
 	assert.ElementsMatch(t, []string{recordedSchema, droppedByDriver}, postgresLogRecordNames(t, db))
+}
+
+// A cleaner role owns an expired quarantine schema but may read only the
+// log's quarantine_schema column, so information_schema would not show it the
+// recorded mark. The pass reads the mark anyway, fails on the denied read,
+// and drops nothing, since the control plane records that schema.
+func TestCleanerStopsWhenItCannotReadThePostgresRecordedMark(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_cleaner_hidden_mark")
+	recordedSchema := quarantinePostgresTable(t, dsn, db, "legacy_users", pgCleanerNow.Add(-8*24*time.Hour))
+	_, err := db.ExecContext(t.Context(),
+		"UPDATE _pending_drops.schemabot_quarantine_log SET recorded = true WHERE quarantine_schema = $1", recordedSchema)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "CREATE ROLE cleaner_no_mark LOGIN PASSWORD 'cleaner_no_mark'"+
+		"; GRANT USAGE ON SCHEMA _pending_drops TO cleaner_no_mark"+
+		"; GRANT SELECT (quarantine_schema) ON _pending_drops.schemabot_quarantine_log TO cleaner_no_mark"+
+		"; ALTER SCHEMA "+pgx.Identifier{recordedSchema}.Sanitize()+" OWNER TO cleaner_no_mark")
+	require.NoError(t, err)
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+	u.User = url.UserPassword("cleaner_no_mark", "cleaner_no_mark")
+
+	err = postgresCleaner(u.String(), false).Run(t.Context())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "permission denied")
+	assert.True(t, schemaExists(t, db, recordedSchema), "a recorded quarantine is never dropped")
 }
 
 // A PostgreSQL log written before the recorded mark existed marks nothing,

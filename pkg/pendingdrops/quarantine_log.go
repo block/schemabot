@@ -438,15 +438,19 @@ func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, rec
 
 // recordedCopies returns the copies the quarantine log marks recorded, keyed
 // by their lower-cased names, since a server with lower_case_table_names set
-// lists a copy under a folded name. A log created before the mark existed
-// records none. The log is read directly, so a log that exists but cannot be
-// read is an error rather than a log with nothing recorded.
+// lists a copy under a folded name. A target with no log, and a log created
+// before the mark existed, record none. The log is read directly, so a log
+// that exists but cannot be read is an error rather than a log with nothing
+// recorded.
 func recordedCopies(ctx context.Context, conn *sql.Conn, logger *slog.Logger) (map[string]struct{}, error) {
 	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` WHERE `"+recordedColumn+"` = 1")
-	if mysqlerr.Is(err, erBadFieldError) {
-		logger.Debug("pending drops: the quarantine log predates the recorded mark, so it records no copy for a control plane",
+	if isMissingLog(err) {
+		logger.Debug("pending drops: the target has no quarantine log, so it records no copy for a control plane",
 			"quarantine_log", Database+"."+LogTable)
 		return map[string]struct{}{}, nil
+	}
+	if mysqlerr.Is(err, erBadFieldError) {
+		return logBeforeTheRecordedMark(ctx, conn, logger, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read the recorded copies in %s.%s: %w", Database, LogTable, err)
@@ -464,6 +468,24 @@ func recordedCopies(ctx context.Context, conn *sql.Conn, logger *slog.Logger) (m
 		return nil, fmt.Errorf("iterate the recorded copies in %s.%s: %w", Database, LogTable, err)
 	}
 	return recorded, nil
+}
+
+// logBeforeTheRecordedMark handles a read of the recorded mark that named an
+// unknown column. A log written before the mark existed lacks only the mark,
+// and records no copy. The same error also names a log missing its
+// quarantine_table column, which is damaged, so the name column is read on its
+// own first: a log that fails that read is an error, never one with nothing
+// recorded.
+func logBeforeTheRecordedMark(ctx context.Context, conn *sql.Conn, logger *slog.Logger, markErr error) (map[string]struct{}, error) {
+	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` LIMIT 0")
+	if err != nil {
+		return nil, fmt.Errorf("read the recorded copies in %s.%s: the log has no %s column and its quarantine_table column cannot be read: %w (reading the mark: %w)",
+			Database, LogTable, recordedColumn, err, markErr)
+	}
+	utils.CloseAndLog(rows)
+	logger.Debug("pending drops: the quarantine log predates the recorded mark, so it records no copy for a control plane",
+		"quarantine_log", Database+"."+LogTable)
+	return map[string]struct{}{}, nil
 }
 
 // isRecorded reports whether the copy named name is in recorded, the set
