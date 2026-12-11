@@ -1460,6 +1460,22 @@ message TableProgress {
   // apply failed or was cancelled: the statement ran, but what it added to the
   // table is gone.
   bool constraints_removed = 21;
+  // The tables this task's statement moved into the pending drops quarantine
+  // instead of dropping them. Empty for a statement that moved nothing.
+  repeated MovedCopy moved_copies = 22;
+}
+
+// A table a DROP moved into the pending drops quarantine.
+message MovedCopy {
+  // The schema and name the table had before the move.
+  string source_schema = 1;
+  string source_table = 2;
+  // The schema and name the table has in the quarantine.
+  string quarantine_schema = 3;
+  string quarantine_table = 4;
+  // The drop the copy belongs to. Empty when the schema change names no apply
+  // to derive one from.
+  string drop_id = 5;
 }
 
 // SettledControlRequest reports the fate of a durable control request the
@@ -1509,6 +1525,10 @@ message ProgressResponse {
   // run: no driver has claimed it and its apply has settled, so nothing will
   // claim it again. The caller settles the operation rather than wait on it.
   bool operation_never_starts = 14;
+  // Set by a data plane that reports moved_copies on its tables. A caller
+  // reads an empty moved_copies as "moved nothing" only when this is set: a
+  // data plane that predates the field leaves both unset.
+  bool reports_moved_copies = 15;
 }
 
 // CutoverRequest triggers the cutover phase.
