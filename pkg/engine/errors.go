@@ -14,6 +14,11 @@ import (
 // and retrying sooner is only refused again.
 var ErrTargetHeld = errors.New("target is held by another run of a schema change")
 
+// ErrNoSessionAffinity is the cause a caller wraps for a failed result whose
+// NoSessionAffinity is set, so a refusal that reached it as progress reads the
+// same, to errors.Is, as one the engine returned from a call.
+var ErrNoSessionAffinity = errors.New("target connection does not keep one database session")
+
 // ErrCancelledByOperator is the cause a driver cancels a drive's context with
 // when an operator command ends the schema change for good, as a cancel does.
 // No driver resumes the change afterwards, so work the engine set up for it

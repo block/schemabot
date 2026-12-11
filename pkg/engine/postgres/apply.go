@@ -672,8 +672,14 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	// expected outcome — a tracker still reporting a live build here means
 	// the executor returned without finishing it, and the terminal result
 	// then carries the tracker's last-known position instead of a fresh
-	// read the reserved session can no longer answer.
+	// read the reserved session can no longer answer. A failure that is the
+	// executor finding a pooler is marked as one, so a caller that reads only
+	// the progress result can still tell it from the schema change failing.
+	var err error
 	publish := func(result *engine.ProgressResult) {
+		if result.State == engine.StateFailed && IsPooledTargetRefusal(err) {
+			result.NoSessionAffinity = true
+		}
 		if err := executorProgressMetadata(ctx, tracker, result); err != nil {
 			logger.Warn("PostgreSQL apply terminal progress reports the last-known executor position",
 				"namespace", change.namespace, "table", change.table, "task_id", key, "error", err)
@@ -686,7 +692,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 			return executeOptimistic(ctx, conn, change, tableSizeLimit, tracker, logger, e.tableOwner)
 		}
 	}
-	err := execute(ctx, conn, change, e.tableSizeLimit, tracker, logger)
+	err = execute(ctx, conn, change, e.tableSizeLimit, tracker, logger)
 	if err == nil {
 		publish(progressResult(engine.StateCompleted, "completed", started, change, ""))
 		return

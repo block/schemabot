@@ -171,6 +171,9 @@ func ensurePostgresSchema(parent context.Context, dsn string, logger *slog.Logge
 	applyStart := time.Now()
 	for _, run := range plan.runs() {
 		if err := applyStorageConvergenceRun(ctx, eng, dsn, run, o, logger); err != nil {
+			if postgresengine.IsPooledTargetRefusal(err) {
+				return pooledStorageError(target.database, err)
+			}
 			return err
 		}
 	}
@@ -270,6 +273,9 @@ func planPostgresStorageConvergence(ctx context.Context, eng *postgresengine.Eng
 		IgnoreTables: withholdableFromPlanner(undeclared, tables),
 		Credentials:  &engine.Credentials{DSN: dsn},
 	})
+	if postgresengine.IsPooledTargetRefusal(err) {
+		return nil, pooledStorageError(target.database, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("plan storage schema on database %q: %w", target.database, err)
 	}
@@ -980,6 +986,17 @@ const pooledStorageRefusal = "refusing to bootstrap storage database %q: the sto
 	"with session-scoped advisory locks that such a pooler grants without excluding anyone, so two pods would converge this schema and later " +
 	"drive the same apply at once. Point the storage DSN at the database's direct session endpoint (on hosted platforms this is usually the " +
 	"standard PostgreSQL port rather than the pooled one), or run the pooler in session pool mode: %w"
+
+// pooledStorageError is the storage refusal for a pooler that the engine,
+// rather than the bootstrap's own probe, found while planning or applying.
+// The bootstrap's probe is one-sided: it proves a pooler when it sees one,
+// but a transaction-mode pooler under light load can keep a client on one
+// backend long enough to pass it. The engine checks the same property on its
+// own connections, so the operator reads the same refusal, wrapping
+// namedlock.ErrNoSessionAffinity, whichever check fires first.
+func pooledStorageError(database string, cause error) error {
+	return fmt.Errorf(pooledStorageRefusal, database, fmt.Errorf("%w: %w", namedlock.ErrNoSessionAffinity, cause))
+}
 
 // sessionAffinityVerifier is implemented by a locker that can prove, on a
 // given pool, that the session its locks live on is the session its caller

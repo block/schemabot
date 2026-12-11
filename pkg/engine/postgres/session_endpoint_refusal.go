@@ -38,9 +38,21 @@ func sessionEndpointRefusal(err error) error {
 	switch {
 	case errors.Is(err, dbconn.ErrStartupParameterRefused):
 		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(err, "%s", refusedStartupParameterRefusal)}
-	case errors.Is(err, dbconn.ErrNoSessionAffinity), errors.Is(err, dbconn.ErrSessionSettingsDiscarded):
+	case IsPooledTargetRefusal(err):
 		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(err, "%s", pooledTargetRefusal)}
 	default:
 		return nil
 	}
+}
+
+// IsPooledTargetRefusal reports whether err carries the finding that the
+// target's connection does not keep one PostgreSQL session: either a lock or
+// a session setting did not survive from one statement to the next. pg-sprite
+// returns the finding from a call, and an apply that failed on it reaches its
+// caller as a progress result marked NoSessionAffinity, which the caller wraps
+// as engine.ErrNoSessionAffinity; this recognizes all three.
+func IsPooledTargetRefusal(err error) bool {
+	return errors.Is(err, dbconn.ErrNoSessionAffinity) ||
+		errors.Is(err, dbconn.ErrSessionSettingsDiscarded) ||
+		errors.Is(err, engine.ErrNoSessionAffinity)
 }
