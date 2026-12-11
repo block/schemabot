@@ -31,6 +31,12 @@ import (
 // leaseTakeoverPollDeadline bounds each wait in the lease takeover scenario.
 // The wait for the reclaiming drive to finish is bounded per stretch without
 // progress instead, since that drive copies most of the table again.
+
+// leaseTakeoverSettleCeiling bounds the whole wait for the reclaiming drive,
+// so a drive that keeps changing without ever finishing, such as one that
+// restarts its copy or retries its cutover forever, fails the test here with
+// what it last observed instead of running until the package's own timeout.
+const leaseTakeoverSettleCeiling = 5 * time.Minute
 const leaseTakeoverPollDeadline = 30 * time.Second
 
 // leaseTakeoverSeedRows sizes the table so the original copy is still running
@@ -360,13 +366,18 @@ func testLeaseTakeoverDoesNotOrphanTheEngineRun(t *testing.T, deferCutover bool)
 // polling deadline bounds each stretch in which the apply makes no progress,
 // not the whole wait: any change to the apply's state, or to a task's state or
 // its copy, checksum, or cutover counters, starts a fresh window, and a window
-// with no change fails the test. A copy that keeps moving is allowed to take
-// as long as the runner needs, and one that stops fails within the deadline.
+// with no change fails the test. A copy that keeps moving may take as long as
+// the runner needs up to leaseTakeoverSettleCeiling, and one that stops fails
+// within the deadline.
 func pollWhileApplyAdvances(t *testing.T, store storage.Storage, applyID int64, interval time.Duration, cond func() bool, failureMsg func() string) {
 	t.Helper()
 	mark := applyProgressMark(t, store, applyID)
 	deadline := time.Now().Add(leaseTakeoverPollDeadline)
+	ceiling := time.Now().Add(leaseTakeoverSettleCeiling)
 	for !cond() {
+		if time.Now().After(ceiling) {
+			require.FailNowf(t, "apply never settled", "%s; not settled within %s, last at %s", failureMsg(), leaseTakeoverSettleCeiling, mark)
+		}
 		if next := applyProgressMark(t, store, applyID); next != mark {
 			mark = next
 			deadline = time.Now().Add(leaseTakeoverPollDeadline)
