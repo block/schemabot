@@ -1839,17 +1839,21 @@ func placementCopyingTaskStates() []string {
 }
 
 // placementGateSQL excludes an operation that would start a copy while a
-// sibling of the same apply is copying on its placement. An engine names a
-// placement for each shard it plans, such as the host that serves it, and an
-// apply copies one operation at a time per placement, so shards that share a
-// host take turns instead of contending for its buffer pool and disk. An
-// operation with no placement is not limited. Like the driver cap, the gate is
-// soft: two drivers claiming at the same instant can each see the placement
-// free, so it can briefly run one copy over.
+// sibling is copying on its placement. An engine names a placement for each
+// shard it plans, such as the host that serves it, and an apply copies one
+// operation at a time per placement, so tables whose shards share a host take
+// turns instead of contending for its buffer pool and disk. An operation with
+// no placement is not limited. A sibling is an operation of the same apply,
+// deployment and target: each rollout member's placements name its own hosts,
+// and a mirrored member's plan carries the primary's, so members never wait on
+// each other's placements. Like the driver cap, the gate is soft: drivers
+// claiming at the same instant can each see the placement free and each start
+// a copy there, and those copies run to completion.
 //
-// A sibling counts by its state, not by its lease. A copy keeps running on
-// its host after the driver that dispatched it dies, so a stale lease does not
-// free the placement. The exception is failed_retryable, which is copying only
+// A sibling counts by its state, not by its lease. Its copy may still be
+// running after the driver that dispatched it dies, on a remote data plane for
+// one, so a stale lease does not free the placement until crash recovery
+// settles the operation. The exception is failed_retryable, which is copying only
 // while a driver redispatches it, so it counts only under a fresh lease. A
 // sibling in a copying state whose tasks have all finished copying (see
 // placementCopyingTaskStates) does not count either; one with no tasks does.
@@ -1871,6 +1875,8 @@ const placementGateSQL = `
 						SELECT 1
 						FROM apply_operations AS copying_here
 						WHERE copying_here.apply_id = apply_operations.apply_id
+							AND copying_here.deployment = apply_operations.deployment
+							AND copying_here.target = apply_operations.target
 							AND copying_here.placement = apply_operations.placement
 							AND copying_here.id <> apply_operations.id
 							AND (

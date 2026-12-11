@@ -167,6 +167,47 @@ func TestApplyOperations(t *testing.T, h Harness) {
 		assert.NotEqual(t, copyingOnA, next.ID)
 	})
 
+	// FindNextApplyOperation_PlacementIsPerMember verifies that each rollout
+	// member is scheduled against its own placements: under a parallel
+	// rollout, two members whose plans name the same host, as a mirrored
+	// member's plan carries the primary's, copy at once, whether they differ
+	// by target or by deployment.
+	t.Run("FindNextApplyOperation_PlacementIsPerMember", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "operation_placement_member_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_operation_placement_member", 935)
+
+		insertOnHostA := func(deployment, target string) int64 {
+			id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: deployment, Target: target, OperationKey: target + "/-80/orders",
+				OperationKind: storage.ApplyOperationKindWork, Placement: "host-a",
+				CutoverPolicy: storage.CutoverPolicyParallel,
+			})
+			require.NoError(t, err)
+			return id
+		}
+		east := insertOnHostA("region-a", "us-east")
+		west := insertOnHostA("region-a", "us-west")
+
+		claimed := map[int64]bool{}
+		for range 2 {
+			op, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
+			require.NoError(t, err)
+			require.NotNil(t, op, "another target's copy on the same host does not hold this one back")
+			claimed[op.ID] = true
+		}
+		assert.Equal(t, map[int64]bool{east: true, west: true}, claimed)
+
+		// us-west finishes so the driver cap has room; us-east still copies.
+		require.NoError(t, store.ApplyOperations().MarkCompleted(ctx, west))
+		otherDeployment := insertOnHostA("region-b", "us-east")
+		next, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
+		require.NoError(t, err)
+		require.NotNil(t, next, "another deployment's copy on the same host does not hold this one back")
+		assert.Equal(t, otherDeployment, next.ID)
+	})
+
 	// Insert_RolloutStepRoundTrips verifies that a row inserted with a table
 	// step reads that step back, that a row of a member's whole change reads
 	// step 0, and that a negative step is refused rather than stored as a
