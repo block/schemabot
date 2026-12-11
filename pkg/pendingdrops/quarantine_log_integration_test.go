@@ -282,42 +282,26 @@ func TestRecordedQuarantinesDistinguishesNoLogFromAnUnreadableOne(t *testing.T) 
 	})
 }
 
-// A quarantine log the cleaner cannot read fails the pass under its own
-// reason, after the expired copies have still been dropped. When a drop fails
-// in the same pass, the error names both failures, so neither is hidden
-// behind the other.
+// A quarantine log the cleaner cannot read stops the pass before any drop,
+// under its own reason: the log marks the copies a control plane records,
+// and a cleaner that cannot read the marks cannot tell which copies are its
+// to drop.
 func TestCleaner_ReportsAQuarantineLogItCannotRead(t *testing.T) {
-	old := time.Now().Add(-8 * 24 * time.Hour)
+	db := setupCleanerTest(t)
+	expired := createQuarantinedTable(t, db, "old_orders", time.Now().Add(-8*24*time.Hour))
+	breakQuarantineLog(t, db)
+	reader := newManualMetricReader(t)
 
-	t.Run("the log alone", func(t *testing.T) {
-		db := setupCleanerTest(t)
-		expired := createQuarantinedTable(t, db, "old_orders", old)
-		breakQuarantineLog(t, db)
-		reader := newManualMetricReader(t)
-
-		err := testCleaner(t, DefaultRetention, false).Run(t.Context())
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), LogTable)
-		assert.Equal(t, map[string]string{"testdb": "log_error"}, cleanupErrorReasonsByDatabase(t, reader))
-		assert.NotContains(t, quarantinedTables(t, db), expired, "the copies are still dropped")
-	})
-
-	t.Run("with a copy that cannot be dropped", func(t *testing.T) {
-		db := setupCleanerTest(t)
-		expired := createUndroppableQuarantinedTable(t, db, "parent_table", old)
-		breakQuarantineLog(t, db)
-
-		err := testCleaner(t, DefaultRetention, false).Run(t.Context())
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "drop expired pending drops tables")
-		assert.Contains(t, err.Error(), "prune "+Database+"."+LogTable)
-		assert.Contains(t, quarantinedTables(t, db), expired)
-	})
+	err := testCleaner(t, DefaultRetention, false).Run(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read the recorded copies in "+Database+"."+LogTable)
+	assert.Equal(t, map[string]string{"testdb": "log_error"}, cleanupErrorReasonsByDatabase(t, reader))
+	assert.Contains(t, quarantinedTables(t, db), expired, "nothing is dropped")
 }
 
 // logViewColumns are the quarantine log columns the views built by
 // makeQuarantineLogReadOnly and makeQuarantineLogWritable expose.
-const logViewColumns = "quarantine_table, apply_identifier, source_schema, source_table, " + dropIdentifierColumn + ", " + statusColumn
+const logViewColumns = "quarantine_table, apply_identifier, source_schema, source_table, " + dropIdentifierColumn + ", " + statusColumn + ", " + recordedColumn
 
 // makeQuarantineLogReadOnly replaces the quarantine log with a view that lists
 // the given records but refuses deletes, as a log the account can read but not
@@ -328,8 +312,8 @@ func makeQuarantineLogReadOnly(t *testing.T, db *sql.DB, records ...string) {
 		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", Database),
 		fmt.Sprintf("DROP TABLE IF EXISTS `%s`.`%s`", Database, LogTable),
 		fmt.Sprintf("CREATE TABLE `%s`.`log_base` (quarantine_table varchar(64) NOT NULL, apply_identifier varchar(255) NOT NULL, "+
-			"source_schema varchar(64) NOT NULL, source_table varchar(64) NOT NULL, %s varchar(64) NOT NULL, %s %s)",
-			Database, dropIdentifierColumn, statusColumn, statusColumnType),
+			"source_schema varchar(64) NOT NULL, source_table varchar(64) NOT NULL, %s varchar(64) NOT NULL, %s %s, %s %s)",
+			Database, dropIdentifierColumn, statusColumn, statusColumnType, recordedColumn, recordedColumnType),
 		fmt.Sprintf("CREATE VIEW `%s`.`%s` AS SELECT DISTINCT %s FROM `%s`.`log_base`", Database, LogTable, logViewColumns, Database),
 	} {
 		_, err := db.ExecContext(t.Context(), stmt)
@@ -462,4 +446,61 @@ func TestCleaner_KeepsTheQuarantineLogInStepWithTheCopies(t *testing.T) {
 		assert.Contains(t, logs.String(), "quarantine_table="+names["expired, no copy"], "the record a live pass would delete is named")
 		assert.NotContains(t, logs.String(), "quarantine_table="+names["expired copy"], "a copy a dry run leaves in place keeps its record")
 	})
+}
+
+// markRecorded marks the log record of the copy named quarantineTable as one
+// a control plane records.
+func markRecorded(t *testing.T, db *sql.DB, quarantineTable string) {
+	t.Helper()
+	result, err := db.ExecContext(t.Context(),
+		"UPDATE `"+Database+"`.`"+LogTable+"` SET `"+recordedColumn+"` = 1 WHERE quarantine_table = ?", quarantineTable)
+	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected, "mark %s recorded", quarantineTable)
+}
+
+// A control plane records two expired copies: one still in pending drops,
+// and one its drop driver has already dropped, whose record waits for the
+// driver to prune it. A third expired copy predates the rows. The cleaner
+// drops only the third and deletes no record of the first two, so a copy one
+// deployment records is never dropped by another deployment's cleaner.
+func TestCleaner_LeavesTheCopiesAControlPlaneRecords(t *testing.T) {
+	db := setupCleanerTest(t)
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	recordedCopy := createQuarantinedTable(t, db, "orders", old)
+	unrecordedCopy := createQuarantinedTable(t, db, "customers", old)
+	recordQuarantines(t, db, "apply-a", []QuarantinedTable{
+		{SchemaName: "testdb", TableName: "orders", QuarantineSchema: Database, QuarantineTable: recordedCopy},
+		{SchemaName: "testdb", TableName: "customers", QuarantineSchema: Database, QuarantineTable: unrecordedCopy},
+	}, old)
+	droppedByDriver := recordQuarantine(t, db, "apply-a", "invoices", old)
+	markRecorded(t, db, recordedCopy)
+	markRecorded(t, db, droppedByDriver)
+
+	var logs bytes.Buffer
+	require.NoError(t, testCleanerLoggingTo(t, &logs, DefaultRetention, false).Run(t.Context()))
+
+	tables := quarantinedTables(t, db)
+	assert.Contains(t, tables, recordedCopy, "a recorded copy is the drop driver's to expire")
+	assert.NotContains(t, tables, unrecordedCopy, "a copy that predates the rows is still the cleaner's")
+	assert.Equal(t, []string{recordedCopy}, recordedNames(t, db, "apply-a", "orders"))
+	assert.Equal(t, []string{droppedByDriver}, recordedNames(t, db, "apply-a", "invoices"), "the record of a recorded copy is the drop driver's to prune")
+	assert.Empty(t, recordedNames(t, db, "apply-a", "customers"))
+	assert.Contains(t, logs.String(), "skipped_recorded=1")
+}
+
+// A log written before the recorded mark existed marks nothing, so the
+// cleaner drops its expired copy as it always has, and the pass adds the mark
+// to the log.
+func TestCleaner_ReadsALogWrittenBeforeTheRecordedMark(t *testing.T) {
+	db := setupCleanerTest(t)
+	expired := recordBeforeDropIdentifiers(t, db, "orders", time.Now().Add(-8*24*time.Hour))
+
+	require.NoError(t, testCleaner(t, DefaultRetention, false).Run(t.Context()))
+
+	assert.NotContains(t, quarantinedTables(t, db), expired)
+	has, err := logHasColumn(t.Context(), db, recordedColumn)
+	require.NoError(t, err)
+	assert.True(t, has, "the pass adds the recorded mark")
 }

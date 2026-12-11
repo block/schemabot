@@ -214,7 +214,10 @@ already quarantined instead of reporting the drop as lost. Leave the log in
 place: it is SchemaBot's durable record of which apply made each copy, the
 cleaner never drops it, and the cleaner deletes a row on its own once that
 row's copy is gone and past retention. A copy with no log row has no ID, so no
-restore can name it.
+restore can name it. A row marked `recorded` names a copy a SchemaBot control
+plane tracks and expires itself, so no cleaner on any deployment drops that
+copy or deletes its row. A log the cleaner cannot read stops its pass before it
+drops anything.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty

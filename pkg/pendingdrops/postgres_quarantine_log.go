@@ -26,8 +26,15 @@ var createPostgresLogTableSQL = "CREATE TABLE IF NOT EXISTS " + pgx.Identifier{D
   source_schema text NOT NULL,
   source_table text NOT NULL,
   apply_identifier text NOT NULL,
-  quarantined_at timestamptz NOT NULL
+  quarantined_at timestamptz NOT NULL,
+  recorded boolean NOT NULL DEFAULT false
 )`
+
+// addPostgresRecordedSQL adds the recorded mark (see recordedColumn) to a
+// PostgreSQL log created before it existed. A constant default makes it a
+// catalog change, with no rewrite of the log.
+var addPostgresRecordedSQL = "ALTER TABLE " + pgx.Identifier{Database, LogTable}.Sanitize() +
+	" ADD COLUMN IF NOT EXISTS " + recordedColumn + " boolean NOT NULL DEFAULT false"
 
 // sqlstateUniqueViolation is what CREATE SCHEMA or CREATE TABLE IF NOT
 // EXISTS returns when a concurrent session creates the same object between
@@ -59,6 +66,9 @@ func RecordPostgresQuarantine(ctx context.Context, pool *pgxpool.Pool, applyIden
 	if err := execTolerantOfConcurrentCreate(ctx, pool, createPostgresLogTableSQL); err != nil {
 		return fmt.Errorf("create %s.%s: %w", Database, LogTable, err)
 	}
+	if err := addPostgresRecordedColumn(ctx, pool); err != nil {
+		return err
+	}
 	logTable := pgx.Identifier{Database, LogTable}.Sanitize()
 	tag, err := pool.Exec(ctx, "INSERT INTO "+logTable+
 		" (quarantine_schema, source_schema, source_table, apply_identifier, quarantined_at) VALUES ($1, $2, $3, $4, $5)"+
@@ -82,6 +92,26 @@ func RecordPostgresQuarantine(ctx context.Context, pool *pgxpool.Pool, applyIden
 	}
 	return nil
 }
+
+// addPostgresRecordedColumn adds the recorded mark to a log that lacks it. It
+// looks first, so a log that has it is not locked by an ALTER on every move.
+func addPostgresRecordedColumn(ctx context.Context, pool *pgxpool.Pool) error {
+	var has bool
+	if err := pool.QueryRow(ctx, postgresLogHasRecordedSQL, Database, LogTable, recordedColumn).Scan(&has); err != nil {
+		return fmt.Errorf("look up the %s column of %s.%s: %w", recordedColumn, Database, LogTable, err)
+	}
+	if has {
+		return nil
+	}
+	if _, err := pool.Exec(ctx, addPostgresRecordedSQL); err != nil {
+		return fmt.Errorf("add %s to %s.%s: %w", recordedColumn, Database, LogTable, err)
+	}
+	return nil
+}
+
+// postgresLogHasRecordedSQL reports whether the PostgreSQL log has the
+// recorded mark.
+const postgresLogHasRecordedSQL = "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)"
 
 func execTolerantOfConcurrentCreate(ctx context.Context, pool *pgxpool.Pool, sql string) error {
 	_, err := pool.Exec(ctx, sql)
