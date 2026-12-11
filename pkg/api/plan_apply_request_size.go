@@ -20,14 +20,18 @@ import (
 // gRPC server chooses that server's limit, which this server cannot read, so
 // this check assumes the default, and the refusal of an oversized dispatch when
 // it is sent remains the backstop.
-func (s *Service) refuseOversizedApplyRequest(req PlanRequest, resp *ternv1.PlanResponse, route storedPlanRoute) error {
+//
+// The plan is measured as storePlan would store it from req, planIdentifier,
+// changes and shards on route: the primary's plan, or a rollout member's diff
+// (refuseMemberOversizedApplyRequest).
+func (s *Service) refuseOversizedApplyRequest(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaChange, shards []*ternv1.ShardPlan, route storedPlanRoute) error {
 	limit := s.maxApplyRequestBytes
 	if limit <= 0 {
 		limit = tern.DefaultMaxRecvMsgBytes
 	}
-	plan, err := planRow(req, resp.PlanId, resp.Changes, resp.Shards, route)
+	plan, err := planRow(req, planIdentifier, changes, shards, route)
 	if err != nil {
-		return fmt.Errorf("measure the apply request of plan %s for database %s deployment %q target %q: %w", resp.PlanId, req.Database, route.Deployment, route.Target, err)
+		return fmt.Errorf("measure the apply request of plan %s for database %s deployment %q target %q: %w", planIdentifier, req.Database, route.Deployment, route.Target, err)
 	}
 	size := tern.ApplyRequestSize(plan)
 	if size <= limit-tern.ApplyDispatchReserveBytes {
@@ -42,7 +46,7 @@ func (s *Service) refuseOversizedApplyRequest(req PlanRequest, resp *ternv1.Plan
 		"target", route.Target,
 		"repository", req.Repository,
 		"pull_request", plan.PullRequest,
-		"plan_id", resp.PlanId,
+		"plan_id", planIdentifier,
 		"apply_request_bytes", size,
 		"limit_bytes", limit,
 		"reserved_bytes", tern.ApplyDispatchReserveBytes)
