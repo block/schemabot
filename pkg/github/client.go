@@ -1685,6 +1685,60 @@ func (ic *InstallationClient) FetchPRFiles(ctx context.Context, repo string, pr 
 	return files, nil
 }
 
+// RecentPullRequestCommits returns the SHAs of up to limit of the newest
+// commits on a pull request, newest first. GitHub lists a pull request's
+// commits oldest first and stops at 250, so on a longer pull request the first
+// SHA returned is not the head: callers that need the commits before the head
+// compare it with the head they read.
+//
+// It reads at most three pages: the first, to learn the page count, then the
+// last and, when the last holds fewer than limit commits, the one before it.
+func (ic *InstallationClient) RecentPullRequestCommits(ctx context.Context, repo string, pr, limit int) ([]string, error) {
+	owner, repoName := splitRepo(repo)
+	type commitsPage struct {
+		commits []*gh.RepositoryCommit
+		resp    *gh.Response
+	}
+	listPage := func(page int) (commitsPage, error) {
+		return retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationListPullRequestCommits, "list pull request commits", []any{"repo", repo, "pr", pr, "page", page}, func(ctx context.Context) (commitsPage, error) {
+			commits, resp, err := ic.client.PullRequests.ListCommits(ctx, owner, repoName, pr, &gh.ListOptions{PerPage: 100, Page: page})
+			if err != nil {
+				return commitsPage{}, classifyGitHubAPIError(err)
+			}
+			return commitsPage{commits: commits, resp: resp}, nil
+		})
+	}
+
+	first, err := listPage(1)
+	if err != nil {
+		return nil, fmt.Errorf("list commits of %s#%d: %w", repo, pr, err)
+	}
+	commits := first.commits
+	if lastPage := first.resp.LastPage; lastPage > 1 {
+		last, err := listPage(lastPage)
+		if err != nil {
+			return nil, fmt.Errorf("list commits of %s#%d page %d: %w", repo, pr, lastPage, err)
+		}
+		commits = last.commits
+		if len(commits) < limit {
+			previous := first
+			if lastPage > 2 {
+				previous, err = listPage(lastPage - 1)
+				if err != nil {
+					return nil, fmt.Errorf("list commits of %s#%d page %d: %w", repo, pr, lastPage-1, err)
+				}
+			}
+			commits = append(previous.commits, commits...)
+		}
+	}
+
+	shas := make([]string, 0, limit)
+	for i := len(commits) - 1; i >= 0 && len(shas) < limit; i-- {
+		shas = append(shas, commits[i].GetSHA())
+	}
+	return shas, nil
+}
+
 func (ic *InstallationClient) fetchPRFiles(ctx context.Context, repo string, pr int) ([]PRFile, error) {
 	owner, repoName := splitRepo(repo)
 	opts := &gh.ListOptions{PerPage: 100}

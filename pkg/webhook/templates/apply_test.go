@@ -2623,6 +2623,20 @@ func TestRenderApplyBlockedByStalePriorEnvCheck(t *testing.T) {
 	assert.NotContains(t, result, "Retry the apply command")
 }
 
+func TestRenderApplyBlockedByPriorEnvNotOnHead(t *testing.T) {
+	result := RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
+		"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12")
+
+	assert.Contains(t, result, "⏳ Apply Blocked")
+	assert.Contains(t, result, "`orders`")
+	assert.Contains(t, result, "The `SchemaBot (staging)` check last ran on commit `0123456`. It has not run on the latest commit `abcdef1` yet.")
+	assert.Contains(t, result, "Wait for the `SchemaBot (staging)` check on `abcdef1` to finish. Then retry:")
+	assert.Contains(t, result, "schemabot apply -e production")
+	assert.NotContains(t, result, "schemabot plan",
+		"the check on the latest commit is already on its way, so a manual plan is not the next step")
+	assert.NotContains(t, result, "could not find a completed")
+}
+
 func TestRenderApplyBlockedByUntrustedPriorEnvCheck(t *testing.T) {
 	result := RenderApplyBlockedByUntrustedPriorEnvCheck("staging", "SchemaBot (staging)", []string{"schemabot-staging"})
 

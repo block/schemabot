@@ -1629,6 +1629,7 @@ const (
 	GitHubOperationListIssueTimeline             = "list_issue_timeline"
 	GitHubOperationListMatchingRefs              = "list_matching_refs"
 	GitHubOperationListPRFiles                   = "list_pr_files"
+	GitHubOperationListPullRequestCommits        = "list_pull_request_commits"
 	GitHubOperationListPullRequests              = "list_pull_requests"
 	GitHubOperationListPullRequestsForCommit     = "list_pull_requests_for_commit"
 	GitHubOperationListReviews                   = "list_reviews"
@@ -1853,6 +1854,7 @@ func isKnownGitHubOperation(operation string) bool {
 		GitHubOperationListIssueTimeline,
 		GitHubOperationListMatchingRefs,
 		GitHubOperationListPRFiles,
+		GitHubOperationListPullRequestCommits,
 		GitHubOperationListPullRequests,
 		GitHubOperationListPullRequestsForCommit,
 		GitHubOperationListReviews,
