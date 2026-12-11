@@ -1051,7 +1051,10 @@ produced an apply names that apply instead of storing another (`answerRollbackAl
 (`rollbackCommandCore` and `resumeRollbackCommand`, `pkg/webhook/rollback.go`); storage refuses
 a second apply from a pinned rollback plan in the
 transaction that creates it, so two concurrent confirms store one apply between them
-(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
+(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`); and a rollback pin
+whose plan already produced an apply is never withdrawn, under the same lock row that apply's
+creation holds, so a failed plan comment cannot take back the pin its apply ran from
+(`withdrawUnconsumedRollbackPin`, `pkg/storage/internal/sqlstore/locks.go`).
 An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
 predicate, stops a drive that has ended or lost its lease from writing over a terminal operation
 (`operationWriteGuard`,

@@ -114,6 +114,13 @@ func TestPostgresStorageParity(t *testing.T) {
 			return NewPostgres(h.db)
 		}, postgresLockWaiter(h.db))
 	})
+	t.Run("RollbackPinWithdrawalWaitsForApplyCreate", func(t *testing.T) {
+		testRollbackPinWithdrawalWaitsForApplyCreate(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		}, postgresLockWaiter(h.db))
+	})
 	t.Run("ApplyCreateQueuedBehindReleaseSeesLockIntentChanged", func(t *testing.T) {
 		testApplyCreateQueuedBehindReleaseSeesLockIntentChanged(t, func(t *testing.T, classifier ErrorClassifier) *Storage {
 			t.Helper()
