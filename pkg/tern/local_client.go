@@ -2394,7 +2394,7 @@ func (c *LocalClient) planResultToProtoChanges(result *engine.PlanResult) (chang
 		// A SchemaChange with an empty shard targets the whole namespace
 		// (non-sharded engines) and contributes no shard rows.
 		if sc.Sharded() {
-			protoSP := &ternv1.ShardPlan{Shard: sc.ShardName(), Namespace: ns}
+			protoSP := &ternv1.ShardPlan{Shard: sc.ShardName(), Namespace: ns, Placement: strings.TrimSpace(sc.Shard.Placement)}
 			for _, t := range sc.TableChanges {
 				protoSP.Changes = append(protoSP.Changes, protoTableChangeFromEngine(t, ns))
 			}
@@ -3242,7 +3242,7 @@ func (c *LocalClient) namespacesFromEngineChanges(changes []engine.SchemaChange,
 		// it has changes). A SchemaChange with an empty shard targets the whole
 		// namespace (non-sharded engines) and contributes no shard rows.
 		if sc.Sharded() {
-			sp := storage.ShardPlan{Shard: sc.ShardName(), Namespace: ns}
+			sp := storage.ShardPlan{Shard: sc.ShardName(), Namespace: ns, Placement: strings.TrimSpace(sc.Shard.Placement)}
 			for _, tc := range sc.TableChanges {
 				sp.Changes = append(sp.Changes, storageTableChangeFromEngine(tc, ns))
 			}

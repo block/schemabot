@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -166,6 +167,79 @@ func TestProtoShardPlansToStorageCarriesPerShardChanges(t *testing.T) {
 	assert.Equal(t, pershardNamespace, got[0].Changes[0].Namespace)
 	assert.Equal(t, "ALTER TABLE `mutes` ADD INDEX (`created_at`)", got[0].Changes[0].DDL)
 	assert.Equal(t, "alter", got[0].Changes[0].Operation)
+}
+
+// Every operation of a shard carries the placement its plan reports, so the
+// claim can copy one shard per host at a time. A shard with two changed tables
+// gives both of its operations the same placement, and a shard placed nowhere
+// leaves its operations unlimited.
+func TestBuildShardedApplyOperationGroupsStampsEachShardsPlacement(t *testing.T) {
+	mutesDDL := "ALTER TABLE `mutes` ADD INDEX (`created_at`)"
+	logsDDL := "ALTER TABLE `logs` ADD INDEX (`created_at`)"
+	plan := &storage.Plan{
+		Database: "cdb-resolute",
+		Shards: []storage.ShardPlan{
+			{Namespace: pershardNamespace, Shard: "-80", Placement: "host-a:3306", Changes: []storage.TableChange{
+				{Namespace: pershardNamespace, Table: "mutes", DDL: mutesDDL, Operation: "alter"},
+				{Namespace: pershardNamespace, Table: "logs", DDL: logsDDL, Operation: "alter"},
+			}},
+			{Namespace: pershardNamespace, Shard: "80-", Changes: []storage.TableChange{
+				{Namespace: pershardNamespace, Table: "mutes", DDL: mutesDDL, Operation: "alter"},
+			}},
+		},
+	}
+
+	groups, err := buildShardedApplyOperationGroups(plan, pershardMembers(plan), newMemberOperationKeys(pershardMembers(plan)), "production", storage.ApplyOptions{}, "", "", pershardTestTime())
+	require.NoError(t, err)
+
+	placements := map[string]string{}
+	for _, g := range groups {
+		if g.Operation.OperationKind == storage.ApplyOperationKindWork {
+			placements[g.Operation.OperationKey] = g.Operation.Placement
+		}
+	}
+	assert.Equal(t, map[string]string{
+		pershardNamespace + "/-80/mutes": "host-a:3306",
+		pershardNamespace + "/-80/logs":  "host-a:3306",
+		pershardNamespace + "/80-/mutes": "",
+	}, placements)
+}
+
+// A placement wider than the column that stores it fails the apply before any
+// operation is written, rather than being cut short into a different placement.
+func TestBuildShardedApplyOperationGroupsRefusesAnOverlongPlacement(t *testing.T) {
+	plan := &storage.Plan{
+		Database: "cdb-resolute",
+		Shards: []storage.ShardPlan{
+			{Namespace: pershardNamespace, Shard: "-80", Placement: strings.Repeat("h", storage.PlacementMaxLen+1), Changes: []storage.TableChange{
+				{Namespace: pershardNamespace, Table: "mutes", DDL: "ALTER TABLE `mutes` ADD INDEX (`created_at`)", Operation: "alter"},
+			}},
+		},
+	}
+
+	_, err := buildShardedApplyOperationGroups(plan, pershardMembers(plan), newMemberOperationKeys(pershardMembers(plan)), "production", storage.ApplyOptions{}, "", "", pershardTestTime())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `placement for namespace "cdb_resolute_sharded" shard "-80" exceeds 255 characters`)
+}
+
+// A data plane's placement crosses the gRPC hop onto the control plane's
+// stored plan, trimmed of surrounding whitespace.
+func TestProtoShardPlansToStorageCarriesPlacement(t *testing.T) {
+	got, err := protoShardPlansToStorage([]*ternv1.ShardPlan{{
+		Namespace: pershardNamespace,
+		Shard:     "-80",
+		Placement: " host-a:3306 ",
+		Changes: []*ternv1.TableChange{{
+			Namespace:  pershardNamespace,
+			TableName:  "mutes",
+			Ddl:        "ALTER TABLE `mutes` ADD INDEX (`created_at`)",
+			ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+		}},
+	}})
+
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "host-a:3306", got[0].Placement)
 }
 
 // A VSchema-only plan carries no table DDL, so it is shaped as one

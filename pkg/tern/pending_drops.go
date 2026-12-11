@@ -6,17 +6,13 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/block/spirit/pkg/utils"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/inventory"
-	"github.com/block/schemabot/pkg/mysqlconn"
-	"github.com/block/schemabot/pkg/pendingdrops"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
-	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/targetauth"
 )
 
 // PendingDropsRetentionMetadataKey carries the deployment's pending drops
@@ -63,22 +59,15 @@ func ListPendingDropsWith(ctx context.Context, client Client, req *ternv1.ListPe
 	return lister.ListPendingDrops(ctx, req)
 }
 
-// ListPendingDrops lists the pending drops quarantine of the MySQL server this
-// client executes against. The quarantine is implemented for MySQL targets
-// only, so any other type fails with ErrPendingDropsUnsupported.
+// ListPendingDrops lists the quarantine of the server this client executes
+// against, through its engine. An engine with no quarantine fails with
+// ErrPendingDropsUnsupported.
 func (c *LocalClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPendingDropsRequest) (*ternv1.ListPendingDropsResponse, error) {
-	if c.config.Type != storage.DatabaseTypeMySQL {
-		return nil, fmt.Errorf("list pending drops for database %s type %s: %w", c.config.Database, c.config.Type, ErrPendingDropsUnsupported)
-	}
-	db, err := mysqlconn.Open(c.config.TargetDSN)
+	quarantine, err := c.pendingDropQuarantine("list pending drops")
 	if err != nil {
-		return nil, fmt.Errorf("open database %s for listing pending drops: %w", c.config.Database, err)
+		return nil, err
 	}
-	defer utils.CloseAndLog(db)
-	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("connect to database %s for listing pending drops: %w", c.config.Database, targetauth.Wrap(err))
-	}
-	copies, err := pendingdrops.List(ctx, db)
+	copies, err := quarantine.ListPendingDrops(ctx, c.credentials())
 	if err != nil {
 		return nil, fmt.Errorf("list pending drops for database %s: %w", c.config.Database, err)
 	}
@@ -99,6 +88,19 @@ func (c *LocalClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPend
 		"cleanup", resp.Cleanup.String(),
 	)
 	return resp, nil
+}
+
+// pendingDropQuarantine returns this client's engine as a quarantine, or
+// fails with ErrPendingDropsUnsupported when the engine has none. Whether a
+// target quarantines drops is the engine's to say, never the database type's.
+func (c *LocalClient) pendingDropQuarantine(action string) (engine.PendingDropQuarantine, error) {
+	quarantine, ok := c.getEngine().(engine.PendingDropQuarantine)
+	if !ok {
+		c.logger.Info("refused pending drops request: the target's engine has no quarantine",
+			"database", c.config.Database, "type", c.config.Type, "action", action)
+		return nil, fmt.Errorf("%s for database %s type %s: %w", action, c.config.Database, c.config.Type, ErrPendingDropsUnsupported)
+	}
+	return quarantine, nil
 }
 
 // pendingDropsRetention returns the retention the deployment's cleaner applies,
@@ -139,7 +141,7 @@ func (c *LocalClient) pendingDropsCleanup() ternv1.PendingDropsCleanup {
 	}
 }
 
-func pendingDropCopyProto(copied pendingdrops.Copy) *ternv1.PendingDropCopy {
+func pendingDropCopyProto(copied engine.PendingDrop) *ternv1.PendingDropCopy {
 	out := &ternv1.PendingDropCopy{
 		Table:           copied.Table,
 		DropId:          copied.DropID,
