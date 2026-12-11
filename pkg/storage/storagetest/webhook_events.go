@@ -863,7 +863,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		loaded, err = events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
 		require.NoError(t, err)
 		require.NotNil(t, loaded.CommandProgress)
-		assert.Equal(t, replanned, loaded.CommandProgress.WebhookCommandPlan, "an empty prior pin records as empty")
+		assert.Equal(t, replanned, loaded.CommandProgress.WebhookCommandPlan, "a re-recorded plan replaces the earlier one")
 		assert.Nil(t, loaded.CommandProgress.CommentPostingAt, "a newly recorded plan has no comment yet")
 		assert.Nil(t, loaded.CommandProgress.CommentPostedAt)
 		assert.Zero(t, loaded.CommandProgress.CommentID)
