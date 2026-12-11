@@ -803,9 +803,8 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 	})
 
 	rollbackPlan := storage.WebhookCommandPlan{
-		PlanID:             "plan-p1",
-		PriorPendingPlanID: "rollback:plan-p0",
-		LockOwner:          "block/example#123",
+		PlanID:    "plan-p1",
+		LockOwner: "block/example#123",
 	}
 
 	// A command records the plan it pinned, then that it is about to post the
@@ -909,7 +908,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.Equal(t, displaced.ID, current.ID)
 		require.NotEqual(t, displaced.LeaseToken, current.LeaseToken)
 
-		currentPlan := storage.WebhookCommandPlan{PlanID: "plan-p2", PriorPendingPlanID: "", LockOwner: "block/example#123"}
+		currentPlan := storage.WebhookCommandPlan{PlanID: "plan-p2", LockOwner: "block/example#123"}
 		require.NoError(t, events.RecordCommandPlan(ctx, current.ID, current.LeaseToken, currentPlan))
 		require.NoError(t, events.MarkCommandCommentPosting(ctx, current.ID, current.LeaseToken))
 		require.NoError(t, events.MarkCommandCommentPosted(ctx, current.ID, current.LeaseToken, 2002))

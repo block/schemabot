@@ -4264,10 +4264,6 @@ type WebhookEvent struct {
 type WebhookCommandPlan struct {
 	// PlanID is the plan the command made.
 	PlanID string
-	// PriorPendingPlanID is the lock's pending plan pin the command found
-	// before it pinned its own plan. Empty means the command found no lock, or
-	// a lock with no plan pinned.
-	PriorPendingPlanID string
 	// LockOwner is the lock owner the command pinned the plan under.
 	LockOwner string
 }
