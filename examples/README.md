@@ -121,4 +121,4 @@ multi-app/
 
 Each service has its own `schemabot.yaml` config. For single-namespace databases, the config lives inside the namespace directory alongside the SQL files. For multiple namespaces (like `payments` with `payments` + `payments_audit`), the config lives at the schema root above the namespace directories.
 
-Use `deploy/aws/scripts/setup-test-repo.sh` to push this layout to a test repo.
+`schemabot github create-app` can create a test repository from a schema directory whose root holds a `schemabot.yaml`.
