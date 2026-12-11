@@ -53,6 +53,20 @@ type PendingDrop struct {
 	Bytes int64
 }
 
+// MovedCopy is one table a schema change moved into its target's quarantine
+// instead of dropping it: where the table was, where its data is now, and the
+// drop it belongs to. An engine reports a copy only once the move has landed,
+// so each one is a table SchemaBot holds the data of.
+type MovedCopy struct {
+	SourceSchema     string
+	SourceTable      string
+	QuarantineSchema string
+	QuarantineTable  string
+	// DropID is the drop the copy belongs to, from PendingDropID, or empty
+	// when the schema change names no apply to derive one from.
+	DropID string
+}
+
 // RestorePendingDropRequest names a drop and the schemas its copies may be
 // restored into.
 type RestorePendingDropRequest struct {
