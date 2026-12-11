@@ -5,6 +5,7 @@ package pendingdrops
 import (
 	"database/sql"
 	"log/slog"
+	"net/url"
 	"testing"
 	"time"
 
@@ -197,4 +198,78 @@ func TestCleanerRefusesAPostgresTargetBehindTransactionPooling(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, namedlock.ErrNoSessionAffinity)
 	assert.True(t, schemaExists(t, db, expired), "nothing is dropped without the cleanup lock's exclusion")
+}
+
+// A control plane records one expired quarantine schema, and a second whose
+// schema its drop driver has already dropped. A third expired schema
+// predates the rows. The cleaner drops only the third and keeps both records
+// of the first two, for the drop driver that expires them.
+func TestCleanerLeavesThePostgresQuarantinesAControlPlaneRecords(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_cleaner_recorded")
+	recordedSchema := quarantinePostgresTable(t, dsn, db, "legacy_users", pgCleanerNow.Add(-8*24*time.Hour))
+	unrecordedSchema := quarantinePostgresTable(t, dsn, db, "legacy_orders", pgCleanerNow.Add(-8*24*time.Hour))
+	droppedByDriver := QuarantineSchemaName("public", "legacy_invoices", pgCleanerNow.Add(-9*24*time.Hour), 0)
+	_, err := db.ExecContext(t.Context(),
+		"INSERT INTO _pending_drops.schemabot_quarantine_log VALUES ($1, 'public', 'legacy_invoices', 'apply-1', now(), true)", droppedByDriver)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(),
+		"UPDATE _pending_drops.schemabot_quarantine_log SET recorded = true WHERE quarantine_schema = $1", recordedSchema)
+	require.NoError(t, err)
+
+	require.NoError(t, postgresCleaner(dsn, false).Run(t.Context()))
+
+	assert.True(t, testutil.PostgresTableExists(t, db, recordedSchema, "legacy_users"), "a recorded quarantine is the drop driver's to expire")
+	assert.False(t, schemaExists(t, db, unrecordedSchema), "a quarantine that predates the rows is still the cleaner's")
+	assert.ElementsMatch(t, []string{recordedSchema, droppedByDriver}, postgresLogRecordNames(t, db))
+}
+
+// A cleaner role owns an expired quarantine schema but may read only the
+// log's quarantine_schema column, so information_schema would not show it the
+// recorded mark. The pass reads the mark anyway, fails on the denied read,
+// and drops nothing, since the control plane records that schema.
+func TestCleanerStopsWhenItCannotReadThePostgresRecordedMark(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_cleaner_hidden_mark")
+	recordedSchema := quarantinePostgresTable(t, dsn, db, "legacy_users", pgCleanerNow.Add(-8*24*time.Hour))
+	_, err := db.ExecContext(t.Context(),
+		"UPDATE _pending_drops.schemabot_quarantine_log SET recorded = true WHERE quarantine_schema = $1", recordedSchema)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "CREATE ROLE cleaner_no_mark LOGIN PASSWORD 'cleaner_no_mark'"+
+		"; GRANT USAGE ON SCHEMA _pending_drops TO cleaner_no_mark"+
+		"; GRANT SELECT (quarantine_schema) ON _pending_drops.schemabot_quarantine_log TO cleaner_no_mark"+
+		"; ALTER SCHEMA "+pgx.Identifier{recordedSchema}.Sanitize()+" OWNER TO cleaner_no_mark")
+	require.NoError(t, err)
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+	u.User = url.UserPassword("cleaner_no_mark", "cleaner_no_mark")
+
+	err = postgresCleaner(u.String(), false).Run(t.Context())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "permission denied")
+	assert.True(t, schemaExists(t, db, recordedSchema), "a recorded quarantine is never dropped")
+}
+
+// A PostgreSQL log written before the recorded mark existed marks nothing,
+// so the cleaner drops its expired quarantine as it always has, and the next
+// move adds the mark to the log.
+func TestCleanerReadsAPostgresLogWrittenBeforeTheRecordedMark(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_cleaner_premark")
+	expired := QuarantineSchemaName("public", "legacy_users", pgCleanerNow.Add(-8*24*time.Hour), 0)
+	_, err := db.ExecContext(t.Context(), "CREATE SCHEMA _pending_drops"+
+		"; CREATE TABLE _pending_drops.schemabot_quarantine_log (quarantine_schema text PRIMARY KEY, source_schema text NOT NULL,"+
+		" source_table text NOT NULL, apply_identifier text NOT NULL, quarantined_at timestamptz NOT NULL)"+
+		"; CREATE SCHEMA "+pgx.Identifier{expired}.Sanitize()+
+		"; CREATE TABLE "+pgx.Identifier{expired, "legacy_users"}.Sanitize()+" (id int)")
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(),
+		"INSERT INTO _pending_drops.schemabot_quarantine_log VALUES ($1, 'public', 'legacy_users', 'apply-0', now())", expired)
+	require.NoError(t, err)
+
+	require.NoError(t, postgresCleaner(dsn, false).Run(t.Context()))
+	assert.False(t, schemaExists(t, db, expired))
+
+	quarantinePostgresTable(t, dsn, db, "legacy_orders", pgCleanerNow)
+	var has bool
+	require.NoError(t, db.QueryRowContext(t.Context(), postgresLogHasRecordedSQL, Database, LogTable, recordedColumn).Scan(&has))
+	assert.True(t, has, "the next move adds the recorded mark")
 }
