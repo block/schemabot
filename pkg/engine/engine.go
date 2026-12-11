@@ -736,6 +736,15 @@ type PlanRequest struct {
 	// read. Empty when the caller addresses the database without naming a
 	// target.
 	Target string
+
+	// Shards restricts a sharded engine's plan to the named shards, using the
+	// names the engine reports in SchemaChange.Shard. A check about one shard
+	// then reads that shard alone instead of every shard of the database. An
+	// engine that cannot plan part of a target ignores the field and plans all
+	// of it, so a caller that sets it still selects its shards from the result
+	// and must not read a missing shard as one with nothing to change. Empty
+	// plans every shard.
+	Shards []string
 }
 
 // PlanResult contains the computed schema change plan.
