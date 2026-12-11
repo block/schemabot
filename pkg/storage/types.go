@@ -1286,6 +1286,10 @@ type NamespacePlanData struct {
 	// the same list; Plan.DropTables reads their union.
 	DropTables []string `json:"drop_tables,omitempty"`
 
+	// DropHiddenTables records the one-time command list independently of the
+	// effective DropTables used by dispatch and resume.
+	DropHiddenTables []string `json:"drop_hidden_tables,omitempty"`
+
 	// Finalize records that the engine asked for this namespace's group
 	// finalizer to run once every shard's DDL has landed, independent of a
 	// VSchema change (engine.MetadataNeedsFinalizer). It is a typed field
@@ -1923,6 +1927,10 @@ type Apply struct {
 	ExpectedLockOwner     string
 	ExpectedPendingPlanID string
 
+	// CheckClaimHeadSHA asks creation to claim the PR check in the same
+	// transaction that queues the apply. It is only used during creation.
+	CheckClaimHeadSHA string
+
 	// PlanID points to plans.id.
 	PlanID int64
 
@@ -2470,6 +2478,14 @@ func (op *ApplyOperation) Lease() OperationLease {
 // ApplyOptions contains durable user and engine options for an apply.
 // Stored as JSON in the database for flexibility across engine types.
 type ApplyOptions struct {
+	// HiddenTableCleanup identifies applies whose checks must be computed from
+	// a declarative re-plan.
+	HiddenTableCleanup bool `json:"hidden_table_cleanup,omitempty"`
+
+	// HiddenTableCleanupOwnsCheck records a PR cleanup that also ran schema
+	// work. Its check is held until a declarative plan verifies completion.
+	HiddenTableCleanupOwnsCheck bool `json:"hidden_table_cleanup_owns_check,omitempty"`
+
 	// ChangeEventApp is the managed app label forwarded to a remote worker for
 	// change events. It is stored on the worker's apply and kept out of engine
 	// options.

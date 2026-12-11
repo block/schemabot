@@ -176,16 +176,33 @@ func (s *Service) planRolloutMembers(ctx context.Context, req PlanRequest, prima
 		return PlanRollup{}, fmt.Errorf("resolve member planning for %s/%s: %w", req.Database, req.Environment, err)
 	}
 
+	req, err = req.withHiddenTableDrops()
+	if err != nil {
+		return PlanRollup{}, err
+	}
 	diffs, err := s.PlanDeploymentDiffs(ctx, req, primaryPlan, primaryMember, targets)
 	if err != nil {
 		return PlanRollup{}, fmt.Errorf("plan deployment diffs for %s/%s: %w", req.Database, req.Environment, err)
 	}
 
+	hiddenDrops, err := hiddenTableDropReport(req.DropHiddenTables, diffs, req.Shards)
+	if err != nil {
+		return PlanRollup{}, err
+	}
+	if len(hiddenDrops) > 0 && planning == PlanMirrored {
+		if err := refuseHiddenDropDeclarativeDrift(diffs, targets, req.DropHiddenTables); err != nil {
+			return PlanRollup{}, err
+		}
+		// Hidden tables are target-local, so even mirrored targets need
+		// their own reviewed and stored plans for this command.
+		planning = PlanIndependent
+	}
 	rollup, err := RollupDeploymentDiffs(diffs, targets, planning)
 	if err != nil {
 		return PlanRollup{}, fmt.Errorf("roll up deployment diffs for %s/%s: %w", req.Database, req.Environment, err)
 	}
 
+	rollup.HiddenTableDrops = hiddenDrops
 	if err := s.persistMemberPlans(ctx, req, planning, primaryPlan.GetPlanId(), diffs, &rollup); err != nil {
 		return PlanRollup{}, fmt.Errorf("persist member plans for %s/%s: %w", req.Database, req.Environment, err)
 	}

@@ -752,16 +752,10 @@ that `apply_id` and no newer apply exists for the same PR, environment, and data
 completion is the deliberate asymmetry, since it clears the gate for a row an older apply may
 still nominally own.
 
-The third path exists because an apply-owned row whose apply never arrives would otherwise block
-the PR forever with no operator recourse. It is narrow rather than conditional: it fires only on a
-successful plan that found no changes, only for the same head SHA the row already carries, and
-only against a row that is `in_progress` with a non-NULL `apply_id`. Those predicates are the
-whole authorization, expressed in the `WHERE` clause, so this one is settled by row count rather
-than by the transactional read below. Note what is not among them: the owning apply is not
-required to have settled. What stands in for that is the no-op plan itself, since an apply still
-copying has not yet changed the target and its plan would still report changes. That is a property
-of the plan rather than a guard, and it is the reason this path is reached only from an operator's
-explicit plan command and is skipped outright when review-time deployment drift blocks the check.
+The third path lets an operator recover a check whose owning apply never arrives. An explicit
+plan for the same head must show no changes and have no review-time deployment drift block.
+The recovery write requires an `in_progress` row with an `apply_id` and a claim that allows
+no-op recovery.
 
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
 single transaction with the row held, because a row count cannot answer the question: the writes
@@ -774,7 +768,10 @@ under a row lock, and the three release paths (`CompleteForApply`,
 `MarkActionRequiredForApply` with its held-only form `MarkActionRequiredForHeldApply`,
 `RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
 interface (`pkg/storage/storage.go`, `pkg/storage/internal/sqlstore/checks.go`,
-`pkg/webhook/apply_check_records.go`); refusals are counted.
+`pkg/webhook/apply_check_records.go`). `claimCheckForNewApply`
+(`pkg/storage/internal/sqlstore/checks.go`) claims the check when the apply is queued.
+`verifyCompletedMixedApply` (`pkg/webhook/merge_gate_mixed_apply.go`) verifies completion with
+a fresh plan before settling that claim. Refusals are counted.
 
 ### MG-6: Started applies keep blocking after the change disappears
 

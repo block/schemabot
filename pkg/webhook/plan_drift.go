@@ -88,12 +88,17 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 		return reviewDriftOutcome{admissionErr: err}, nil
 	}
 	if err != nil {
-		h.logger.Error("review-time drift rollup failed; the plan check will block the PR closed",
+		h.logger.Error("review-time drift rollup failed",
 			"repo", repo,
 			"pr", pr,
 			"database", planReq.Database,
+			"database_type", planReq.Type,
 			"environment", planReq.Environment,
+			"plan_id", planResp.PlanID,
 			"error", err)
+		if len(planReq.DropHiddenTables) > 0 {
+			return reviewDriftOutcome{state: driftBlocked, hiddenDropErr: err}, nil
+		}
 		// Keep the stored Change column short and stable; the root cause is in the
 		// log above, and the raw error is untrusted for the aggregate's markdown.
 		// The preview says drift could not be verified so reviewers see why the
@@ -103,6 +108,7 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 			summary: "drift check failed (see the server logs)",
 		}, &templates.DeploymentDriftData{Computed: false}
 	}
+	planResp.HiddenTableDrops = rollup.HiddenTableDrops
 	if planResp.RunningApply != nil {
 		rollup = rollup.WithoutInvalidIndexRebuildNotes()
 	}

@@ -34,6 +34,8 @@ type PlanCmd struct {
 	Repository  string   `help:"Repository name (optional, for tracking)"`
 	PullRequest int      `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	JSON        bool     `help:"Output as JSON"`
+
+	DropHiddenTables hiddenTableDropList `name:"drop-hidden-tables" help:"Drop these exact hidden MySQL tables once (comma-separated names beginning with _)"`
 }
 
 // Run executes the plan command.
@@ -132,7 +134,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		var result *apitypes.PlanResponse
 		err := withLoading("Generating schema change plan...", !cmd.JSON, func() error {
 			var planErr error
-			result, ignoredByEnv[env], planErr = client.CallPlanAPIForTarget(ep, cfg.Database, cfg.Type, env, cfg.SchemaDir, cmd.Repository, cmd.PullRequest, cfg.PlanExclusions(), false, client.PlanNarrowing{Target: cmd.Target, Shards: cmd.Shards}, true)
+			result, ignoredByEnv[env], planErr = client.CallPlanAPIForTarget(ep, cfg.Database, cfg.Type, env, cfg.SchemaDir, cmd.Repository, cmd.PullRequest, cfg.PlanExclusions(), false, client.PlanNarrowing{Target: cmd.Target, Shards: cmd.Shards, DropHiddenTables: cmd.DropHiddenTables}, true)
 			return planErr
 		})
 		if err != nil {
@@ -308,7 +310,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 	// differently.
 	bothConfigured := stagingResult != nil && productionResult != nil
 	plansIdentical := bothConfigured && stagingHasChanges && productionHasChanges &&
-		everyPlanMatches(results, stagingResult)
+		len(stagingResult.HiddenTableDrops) == 0 && everyPlanMatches(results, stagingResult)
 
 	// Header box (title + database only, environment shown below)
 	templates.WritePlanHeader(templates.PlanHeaderData{
@@ -585,6 +587,11 @@ func shownUnmatchedDropTables(result *apitypes.PlanResponse) []string {
 // ones no member matched.
 func writeUnmatchedDropTables(result *apitypes.PlanResponse) {
 	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result), result.WholeRollout() != nil)
+	for _, line := range presentation.HiddenTableDropLines(result.HiddenTableDrops, func(value string) string {
+		return fmt.Sprintf("%q", value)
+	}) {
+		fmt.Println(line)
+	}
 }
 
 // rendersNamespaceChanges reports whether the plan has DDL, a VSchema change,

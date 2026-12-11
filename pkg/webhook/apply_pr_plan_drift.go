@@ -43,7 +43,7 @@ func (h *Handler) planThisPRShowedBefore(ctx context.Context, current *storage.P
 	if err != nil {
 		return nil, fmt.Errorf("list plans of %s#%d: %w", current.Repository, current.PullRequest, err)
 	}
-	if shown := lastPostedPlanOfChange(plans, current); shown != nil {
+	if shown := lastPostedPlanOfChange(plans, current); shown != nil || len(current.HiddenTableDrops()) > 0 {
 		return shown, nil
 	}
 	visible, err := h.visiblePlanCommentCovering(ctx, current)
@@ -173,6 +173,7 @@ func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool 
 		plan.Deployment == current.Deployment &&
 		plan.Target == current.Target &&
 		plan.NarrowedTo == current.NarrowedTo &&
+		slices.Equal(plan.HiddenTableDrops(), current.HiddenTableDrops()) &&
 		showsTheShardsOf(plan, current)
 }
 
@@ -184,6 +185,9 @@ func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool 
 // narrowed to some shards shows only theirs, so it counts only for a plan
 // narrowed within them.
 func showsTheShardsOf(plan, current *storage.Plan) bool {
+	if len(current.HiddenTableDrops()) > 0 {
+		return slices.Equal(plan.NarrowedToShards, current.NarrowedToShards)
+	}
 	if len(plan.NarrowedToShards) == 0 {
 		return true
 	}
