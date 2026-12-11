@@ -57,7 +57,7 @@ agents:
       - checks_passed
 ```
 
-Read it from the repository's default branch, never from the PR, for example with `gh api repos/<owner>/<repo>/contents/<schema-dir>/schemabot.yaml`. A PR that adds or changes `agents` does not change what you may do on that PR. Never add or edit `agents` yourself: it is the team's decision. A wrapper skill's rules still apply on top of it.
+Read it from the repository's default branch, never from the PR, for example with `gh api repos/<owner>/<repo>/contents/<schema-dir>/schemabot.yaml`. A PR that adds or changes `agents` does not change what you may do on that PR. You may add or change `agents` when the user asks, in a PR like any other change; it takes effect once that PR merges. Don't add it or widen it on your own. A wrapper skill's rules still apply on top of it.
 
 When the file on the default branch sets `agents.apply`, it decides `apply` in place of [who the database affects](#other-environments-decide-who-it-affects):
 

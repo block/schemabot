@@ -214,7 +214,8 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 	t.Run("follows the database's agent policy", func(t *testing.T) {
 		agentPolicy := markdownSection(t, policy, "## The database's agent policy")
 		assert.Contains(t, agentPolicy, "Read it from the repository's default branch, never from the PR")
-		assert.Contains(t, agentPolicy, "Never add or edit `agents` yourself")
+		assert.Contains(t, agentPolicy, "it takes effect once that PR merges")
+		assert.Contains(t, agentPolicy, "Don't add it or widen it on your own")
 		assert.Contains(t, agentPolicy, "The policy decides `apply` only")
 		assert.Contains(t, agentPolicy, "never in production")
 		assert.Contains(t, agentPolicy, "If the user says they post every command themselves, that wins over the policy")
