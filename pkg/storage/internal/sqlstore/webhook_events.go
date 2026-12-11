@@ -18,7 +18,7 @@ import (
 const webhookEventColumns = `id, provider, delivery_id, event, action, repository, pull_request, head_sha, tenant_id,
 	payload, state, attempts, lease_owner, lease_token, lease_expires_at, retry_after, last_error,
 	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at, reopens,
-	command_plan_id, command_prior_pending_plan_id, command_lock_owner, command_plan_received_at,
+	command_plan_id, command_lock_owner, command_plan_received_at,
 	command_comment_posting_at, command_comment_posted_at, command_comment_id`
 
 type webhookEventStore struct {
@@ -694,7 +694,7 @@ const clearWebhookCommandComment = `command_comment_posting_at = NULL, command_c
 
 // clearWebhookCommandProgress is the SET list that clears everything a
 // delivery's command recorded: its plan and the plan comment's progress.
-const clearWebhookCommandProgress = `command_plan_id = NULL, command_prior_pending_plan_id = NULL, command_lock_owner = NULL, ` +
+const clearWebhookCommandProgress = `command_plan_id = NULL, command_lock_owner = NULL, ` +
 	`command_plan_received_at = NULL, ` + clearWebhookCommandComment
 
 // commandPlanIsCurrent is the predicate that a delivery's recorded plan
@@ -718,10 +718,10 @@ func (s *webhookEventStore) RecordCommandPlan(ctx context.Context, id int64, lea
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events
-		SET command_plan_id = ?, command_prior_pending_plan_id = ?, command_lock_owner = ?,
+		SET command_plan_id = ?, command_lock_owner = ?,
 			command_plan_received_at = received_at, `+clearWebhookCommandComment+`, updated_at = NOW()
 		WHERE id = ? AND lease_token = ?
-	`, plan.PlanID, plan.PriorPendingPlanID, plan.LockOwner, id, leaseToken)
+	`, plan.PlanID, plan.LockOwner, id, leaseToken)
 	if err != nil {
 		return fmt.Errorf("record command plan %s for webhook event %d: %w", plan.PlanID, id, err)
 	}
@@ -1117,7 +1117,7 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 	var event storage.WebhookEvent
 	var leaseOwner, leaseToken, lastError sql.NullString
 	var leaseExpiresAt, retryAfter, startedAt, completedAt, quotaWaitNotedAt sql.NullTime
-	var commandPlanID, commandPriorPendingPlanID, commandLockOwner sql.NullString
+	var commandPlanID, commandLockOwner sql.NullString
 	var commandPlanReceivedAt, commandCommentPostingAt, commandCommentPostedAt sql.NullTime
 	var commandCommentID sql.NullInt64
 	err := row.Scan(
@@ -1125,7 +1125,7 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 		&event.HeadSHA, &event.TenantID, &event.Payload, &event.State, &event.Attempts,
 		&leaseOwner, &leaseToken, &leaseExpiresAt, &retryAfter, &lastError,
 		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt, &event.Reopens,
-		&commandPlanID, &commandPriorPendingPlanID, &commandLockOwner, &commandPlanReceivedAt,
+		&commandPlanID, &commandLockOwner, &commandPlanReceivedAt,
 		&commandCommentPostingAt, &commandCommentPostedAt, &commandCommentID,
 	)
 	if err != nil {
@@ -1155,9 +1155,8 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 	if commandPlanID.Valid && commandPlanReceivedAt.Valid && commandPlanReceivedAt.Time.Equal(event.ReceivedAt) {
 		progress := &storage.WebhookCommandProgress{
 			WebhookCommandPlan: storage.WebhookCommandPlan{
-				PlanID:             commandPlanID.String,
-				PriorPendingPlanID: commandPriorPendingPlanID.String,
-				LockOwner:          commandLockOwner.String,
+				PlanID:    commandPlanID.String,
+				LockOwner: commandLockOwner.String,
 			},
 			CommentID: commandCommentID.Int64,
 		}
