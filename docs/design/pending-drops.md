@@ -49,9 +49,10 @@ is restored, every write to it fails, as it would without pending drops.
 - A restore calls only the targets that hold a copy. Nothing searches the
   servers of an environment to find them.
 - A pod roll at any point loses no restore and leaves no copy unaccounted for.
-- Nothing reads every server on a schedule. Storage is the index of what
-  SchemaBot moved, and every call to a target is about one copy SchemaBot
-  recorded or an operator asked for.
+- Nothing reads every server on a schedule, once the cleaner that predates
+  these rows is removed. Storage is the index of what SchemaBot moved, and
+  every call to a target is about one copy SchemaBot recorded or an operator
+  asked for.
 - A restore across hundreds of shards never waits on a request that can time
   out, and running it again finishes whatever is left.
 - Everything works the same in bundled mode and split mode, and on targets a
@@ -243,8 +244,9 @@ carries the time it was moved, and its source schema. The control plane writes
 the drop's `pending_drops` row and a `quarantined` target row for each copy in
 the same transaction that records that step done, so a step is never recorded
 done without the rows for what it moved. Every row is a copy SchemaBot moved
-and will restore or expire. Nothing is written for a drop that never ran, so
-nothing has to be checked later to learn whether it did.
+and will restore or expire, or, rarely, a move it could not yet read, as
+below. Nothing is written for a drop that never ran, so nothing has to be
+checked later to learn whether it did.
 
 **A crash in the move does not lose the copy.** The target writes the log row,
 with the drop ID, before the rename. A move that crashes after the rename and
@@ -252,17 +254,24 @@ before its result is recorded is resumed by the driver that takes over the
 apply's lease, which reads that one table's log row and copy on the target and
 records the copy then, as it resumes every other step of an apply.
 
-**A cancel does not lose a copy either.** A cancel can stop an apply while a
-rename is in flight, and the rename can still finish. So the driver that holds
-the apply's lease settles every move the apply started before it records the
-cancel: it reads each started table's log row and copy on the target, and
-records the copy, or that the rename never ran. The apply becomes `cancelled`
-in the transaction that writes those rows. A resumed apply settles its moves
-the same way before it acts on a queued cancel. The cancel request itself still
-resolves at once: it is recorded and acknowledged, and the driver works it
-under its claim. A target that does not answer keeps the apply short of
-`cancelled`, where the operator sees it, until the target answers. A copy is
-never left without a row.
+**No apply ends with a move unsettled.** An apply can end while a rename is
+in flight: a cancel stops it, or a sibling task fails and fails the apply. The
+rename can still finish, and an apply that has ended is never claimed again.
+So before the apply becomes `failed` or `cancelled`, the driver that holds its
+lease settles every move it started: it reads each started table's log row and
+copy on the target, and records the copy, or that the rename never ran. The
+apply ends in the transaction that writes those rows. A resumed apply settles
+its moves the same way before it acts on a queued cancel.
+
+**Settling never waits on a target for long.** The driver gives each target a
+bounded number of tries, each under the target call deadline. A move it still
+cannot read is written as an `unsettled` target row, and the apply ends
+anyway, so a shard that is down neither holds a driver nor keeps the database
+locked. An `unsettled` row is work like any other: a driver claims it from
+storage, reads that one table's log row and copy, and records the copy as
+`quarantined`, or removes the row if the rename never ran. A restore settles
+the drop's `unsettled` rows first, and reports a copy it still cannot read as
+skipped. So a row is still written only for a move SchemaBot will finish.
 
 **Only the plane that admits the apply writes them.** That is the control plane
 in split mode, and the one server in bundled mode. A data plane creates an apply
@@ -276,6 +285,7 @@ no live lease is on it:
 
 | The drop | The driver |
 |---|---|
+| Has an `unsettled` copy | reads that copy on its target and records it, or removes the row |
 | Has a restore request | restores every quarantined copy, then clears the request |
 | Has a copy past its retention, and no restore request | drops that copy |
 | Has a copy whose result is final and older than its retention | prunes that copy's log row on the target |
@@ -569,9 +579,17 @@ so no cleaner on a shared server can drop a recorded copy early.
 **The cleaner is removed only when nothing is left for it.** Passing retention
 makes a copy eligible for its drop, not gone: an unreachable server or a failed
 `DROP TABLE` leaves the copy for the next pass. So the cleaner runs until one of
-its passes reaches every server and finds no copy left to expire. Until then a
-copy from before the switch is listed as untracked and restored by hand, as the
-operator guide describes.
+its passes reaches every target it reaps and finds no copy left to expire: no
+unrecorded copy whose name carries a valid time. Until then a copy from before
+the switch is listed as untracked and restored by hand, as the operator guide
+describes.
+
+**Some copies from before the switch have no cleaner.** The cleaner reaps only
+the targets its own process configures. A copy moved before the switch on a
+target a data plane resolves at request time was never reaped, and nothing
+reaps it after the switch either. It stays, listed as untracked, until an
+operator removes it by hand. Disk is the cost, never a table. The same holds
+for a copy whose name carries no valid time, which no cleaner ever drops.
 
 ## Decision: the quarantine is an engine capability
 
@@ -599,7 +617,8 @@ production. There is no per-database opt-in.
 Production waits for three gates:
 
 1. **Every server is reached.** The list shows a deployment cleaning up each
-   server.
+   server that holds a recorded copy, and the cleaner's last pass reached
+   every target it reaps.
 2. **A plan blocks a drop the target cannot quarantine**, for a missing
    privilege or a table with triggers, so the failure shows on the PR, not
    part-way through an apply.
@@ -620,13 +639,16 @@ pins it: a target that holds copies never shows a `_pending_drops` table.
   enforcement moves from the cleaner to the control-plane drivers and the
   target's checks. Every cleaner skips a copy the target marks as recorded,
   so a recorded copy is dropped only under its own deployment's retention. The
-  cleaner stays until a pass that reaches every server finds no copy left for
-  it, so no copy is stranded.
+  cleaner stays until a pass that reaches every target it reaps finds no copy
+  left for it. A copy from before the switch that no cleaner reaps stays until
+  an operator removes it, which costs disk and never the recovery window.
 - **OW-1, OW-2, OW-6, OW-10** (work runs under a claim, writes carry the lease
   token, there is one way to claim, and only drivers write to targets).
   Extended to pending drops.
 - **CO-1, CO-2** (durable before acknowledged, and every command resolves).
-  Extended to restore.
+  Extended to restore, and upheld for a cancel that settles its moves: the
+  request is acknowledged at once, and settling is bounded, so the apply
+  reaches `cancelled` even while a shard is down.
 - **AZ-1, AZ-2** (the server decides where a change runs, and authorization
   fails closed). Upheld: a restore derives the database from the apply, and a
   copy whose apply SchemaBot cannot find is refused.
