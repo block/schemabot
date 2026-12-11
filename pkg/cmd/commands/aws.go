@@ -264,7 +264,8 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	_, _ = fmt.Fprintf(out, ".\n\nTry it:\n  %s databases%s\n", cliname.Name(), profileFlag)
 
-	if cmd.connectsGitHub(setup) {
+	switch {
+	case cmd.connectsGitHub(setup):
 		if ready, missing := githubReady(ctx, exec.LookPath); ready {
 			_, _ = fmt.Fprintln(out, "\nConnecting GitHub.")
 			if err := connectGitHub(ctx, out, &setup, dir, tf, outputs); err != nil {
@@ -273,7 +274,13 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		} else {
 			_, _ = fmt.Fprintf(out, "\nTo connect GitHub, %s and run `%s` again.\n", missing, cmd.rerunCommand())
 		}
-	} else if setup.GitHub == nil {
+	case setup.GitHub != nil:
+		// The server's URL can change, for one when create runs after a
+		// destroy, and the App only reaches the URL it was given.
+		if err := pointGitHubApp(ctx, out, githubAPIURL, setup.GitHub, outputs.WebhookURL); err != nil {
+			return err
+		}
+	default:
 		_, _ = fmt.Fprintf(out, "\nWebhook URL for a GitHub App: %s\n", outputs.WebhookURL)
 	}
 	if setup.Demo != nil {
@@ -378,6 +385,9 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 	_, _ = fmt.Fprintf(out, "Database: %s, with the shop sample\n", engineTitle(setup.Engine))
 	_, _ = fmt.Fprintf(out, "Image: %s\n", setup.Image)
 	_, _ = fmt.Fprintf(out, "CLI profile: %s\n", setup.Profile)
+	if setup.GitHub != nil {
+		_, _ = fmt.Fprintf(out, "GitHub App: %s\n", gitHubAppLabel(setup.GitHub))
+	}
 	if setup.ExportedTo != "" {
 		_, _ = fmt.Fprintf(out, "Terraform folder: %s, exported from %s (state in s3://%s)\n", setup.ExportedTo, dir, setup.Bucket)
 		return nil
@@ -463,6 +473,9 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "\nDeleted %s. The state bucket %s stays, with the history of every change.\n", setup.Name, setup.Bucket)
+	if setup.GitHub != nil {
+		_, _ = fmt.Fprintf(out, "The GitHub App %s stays on GitHub, with its test repository: a later `%s aws create` points it at the new server. Delete them on GitHub when you no longer need them.\n", gitHubAppLabel(setup.GitHub), cliname.Name())
+	}
 	return nil
 }
 
