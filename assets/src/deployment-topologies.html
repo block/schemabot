@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>SchemaBot deployment topologies</title>
+<style>html,body{margin:0;background:#fff}svg{display:block;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}text{font-variant-numeric:tabular-nums}.mono{font-family:SFMono-Regular,Menlo,Consolas,monospace}</style>
+<svg id="art" width="1100" height="690" viewBox="0 0 1100 690" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Four SchemaBot topologies: local only on a developer machine, one server, separate staging and production deployments with their own GitHub Apps, and a control plane per environment that sends changes to data planes inside that environment's networks."></svg>
+<script>
+const C={ink:'#1f2328',muted:'#59636e',line:'#d1d9e0',soft:'#f6f8fa',blue:'#0969da',blueBg:'#ddf4ff',green:'#1a7f37',greenBg:'#dafbe1',amber:'#9a6700',amberBg:'#fff8c5',purple:'#8250df',purpleBg:'#fbefff'};
+const clamp=x=>Math.max(0,Math.min(1,x));
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const rect=(x,y,w,h,fill=C.soft,stroke='none',r=8,dash='')=>`<rect x="${x}" y="${y}" width="${Math.max(0,w)}" height="${h}" rx="${r}" fill="${fill}" stroke="${stroke}"${dash?` stroke-dasharray="${dash}"`:''}/>`;
+const txt=(x,y,s,size=16,color=C.ink,weight=400,cls='',anchor='start')=>`<text x="${x}" y="${y}" font-size="${size}" fill="${color}" font-weight="${weight}" class="${cls}" text-anchor="${anchor}">${esc(s)}</text>`;
+const path=(d,color=C.line,w=2)=>`<path d="${d}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+const dot=(x,y,c=C.blue)=>`<circle cx="${x}" cy="${y}" r="5" fill="${c}"/>`;
+const harrow=(x1,x2,y,c=C.blue)=>{const d=x2>x1?-1:1;return path(`M${x1} ${y} H${x2}`,c)+path(`M${x2+d*7} ${y-5} L${x2} ${y} L${x2+d*7} ${y+5}`,c);};
+// A dot that repeats the trip from a to b every period seconds.
+const pulse=(t,period,a,b,c=C.blue,offset=0)=>{const u=((t+offset)%period)/period;if(u>.7)return '';const v=u/.7;return dot(a[0]+(b[0]-a[0])*v,a[1]+(b[1]-a[1])*v,c);};
+// A database: a short cylinder with a name and a caption.
+function db(x,y,w,name,caption,c=C.ink){
+ const h=86,ry=9;
+ return `<path d="M${x} ${y+ry} V${y+h-ry} A${w/2} ${ry} 0 0 0 ${x+w} ${y+h-ry} V${y+ry}" fill="#fff" stroke="${C.line}" stroke-width="2"/>`+
+  `<ellipse cx="${x+w/2}" cy="${y+ry}" rx="${w/2}" ry="${ry}" fill="${C.soft}" stroke="${C.line}" stroke-width="2"/>`+
+  txt(x+w/2,y+46,name,16,c,650,'','middle')+txt(x+w/2,y+68,caption,12,C.muted,400,'','middle');
+}
+function github(t){
+ return rect(36,246,190,198,'#fff',C.line,12)+txt(54,280,'GitHub',20,C.ink,650)+txt(54,304,'Pull requests',13,C.muted)
+  +rect(52,318,158,30,C.soft)+txt(64,338,'plan comment',12,C.ink,500)
+  +rect(52,356,158,30,C.soft)+txt(64,376,'apply comment',12,C.ink,500)
+  +rect(52,394,158,30,C.greenBg)+txt(64,414,'Check run passes',12,C.green,600);
+}
+function localOnly(t){
+ let s=rect(60,196,620,328,'#fff',C.muted,16,'6 5')+txt(80,222,'Developer machine',14,C.muted,650);
+ s+=rect(84,270,210,150,'#fff',C.line,12)+txt(104,304,'CLI',20,C.ink,650)+txt(104,334,'schemabot plan',12,C.ink,400,'mono')+txt(104,356,'schemabot apply',12,C.ink,400,'mono')+txt(104,394,'Run by you or an agent',12,C.muted);
+ s+=rect(354,240,300,224,'#fff',C.blue,12)+txt(374,274,'Local runtime',20,C.ink,650)+txt(374,296,'Started by schemabot init',13,C.muted)
+  +rect(370,312,268,40,C.blueBg)+txt(384,337,'Plans · applies · progress',13,C.ink,600)
+  +rect(370,360,268,40,C.soft)+txt(384,385,'Spirit · pg-sprite · Vitess',13,C.ink,600)
+  +rect(370,408,268,40,C.soft)+txt(384,433,'Its own state database',13,C.ink,600);
+ s+=db(800,206,220,'shop','sample, in Docker')+db(800,384,220,'orders','a database you can reach');
+ s+=harrow(294,354,345)+path('M654 345 H730 V249 H800',C.blue)+path('M730 345 V427 H800',C.blue)+path('M793 244 L800 249 L793 254',C.blue)+path('M793 422 L800 427 L793 432',C.blue);
+ s+=pulse(t,1.4,[294,345],[354,345])+pulse(t,1.6,[730,249],[800,249],C.blue,.5)+pulse(t,1.6,[730,427],[800,427],C.blue,1.1);
+ return s;
+}
+function oneServer(t){
+ let s=github(t);
+ s+=rect(326,206,380,278,'#fff',C.blue,12)+txt(346,240,'SchemaBot server',20,C.ink,650)+txt(346,263,'schemabot serve',13,C.muted,400,'mono');
+ s+=rect(342,282,348,56,C.blueBg)+txt(358,306,'Webhooks · checks · storage',14,C.ink,600)+txt(358,326,'What talks to GitHub',12,C.muted);
+ s+=rect(342,348,348,56,C.soft)+txt(358,372,'Plans and the engine',14,C.ink,600)+txt(358,392,'What talks to the databases',12,C.muted);
+ s+=rect(342,414,348,52,C.amberBg)+txt(358,436,'Holds the GitHub App key',13,C.amber,600)+txt(358,455,'and every database credential',12,C.amber);
+ s+=db(840,214,200,'shop','staging')+db(840,376,200,'shop','production');
+ s+=harrow(226,326,345)+path('M706 345 H770 V257 H840',C.blue)+path('M770 345 V419 H840',C.blue)+path('M833 252 L840 257 L833 262',C.blue)+path('M833 414 L840 419 L833 424',C.blue);
+ s+=pulse(t,1.6,[226,345],[326,345])+pulse(t,1.6,[770,257],[840,257],C.blue,.5)+pulse(t,1.6,[770,419],[840,419],C.blue,1.1);
+ return s;
+}
+function isolated(t){
+ let s=github(t);
+ const dep=(y,env)=>rect(326,y,420,142,'#fff',C.blue,12)+txt(346,y+30,'SchemaBot · '+env,18,C.ink,650)+txt(346,y+52,'App: schemabot-'+env,12,C.purple,600,'mono')
+  +rect(342,y+64,388,28,C.blueBg)+txt(356,y+83,'Webhooks · checks · storage · engine',13,C.ink,600)
+  +txt(346,y+114,'allowed_environments: ['+env+']',12,C.ink,400,'mono')+txt(346,y+133,'Holds '+env+' credentials only',12,C.green,600);
+ s+=dep(188,'staging')+dep(358,'production');
+ s+=db(840,214,200,'shop','staging')+db(840,384,200,'shop','production');
+ s+=path('M226 345 H276 V259 H326',C.blue)+path('M276 345 V429 H326',C.blue)+path('M319 254 L326 259 L319 264',C.blue)+path('M319 424 L326 429 L319 434',C.blue);
+ s+=harrow(746,840,259)+harrow(746,840,429);
+ s+=pulse(t,1.6,[276,260],[326,260])+pulse(t,1.6,[276,430],[326,430],C.blue,.8)+pulse(t,1.2,[746,260],[840,260],C.blue,.3)+pulse(t,1.2,[746,430],[840,430],C.blue,.9);
+ return s;
+}
+function split(t){
+ let s=github(t);
+ // Each environment has its own control plane, and it sends work only to that environment's data planes.
+ const cp=(y,h,name)=>{const e=name.toLowerCase();return rect(270,y,264,h,'#fff',C.blue,12)+txt(286,y+28,name+' control plane',17,C.ink,650)+txt(286,y+49,'App: schemabot-'+e,12,C.purple,600,'mono')
+   +rect(284,y+62,236,30,C.blueBg)+txt(296,y+82,'Webhooks · checks · storage',13,C.ink,600)
+   +rect(284,y+100,236,24,C.greenBg)+txt(296,y+117,'No database credentials',12,C.green,600);};
+ // One data plane in its own network, next to the database it serves.
+ const dp=(y,net,label)=>rect(576,y,488,60,'#fff',C.muted,10,'6 5')+txt(590,y+20,net,12,C.muted,650)
+   +rect(590,y+26,272,26,C.soft)+txt(602,y+44,'Data plane · '+label+' credentials',12,C.ink,600)
+   +rect(904,y+12,146,36,'#fff',C.line,8)+txt(977,y+35,'shop · '+label,12,C.ink,600,'','middle')
+   +harrow(862,904,y+39);
+ s+=cp(178,134,'Staging')+dp(196,'Staging network','staging');
+ s+=cp(344,134,'Production')+dp(330,'Production · us-east','us-east')+dp(402,'Production · eu-west','eu-west')+dp(474,'Production · ap-southeast','ap-southeast');
+ s+=path('M534 245 H576',C.blue)+path('M569 240 L576 245 L569 250',C.blue)+txt(540,236,'gRPC',11,C.blue,600);
+ s+=path('M534 411 H556 V369 H590',C.blue)+path('M556 411 V441 H590',C.blue)+path('M556 411 V513 H590',C.blue)
+  +path('M583 364 L590 369 L583 374',C.blue)+path('M583 436 L590 441 L583 446',C.blue)+path('M583 508 L590 513 L583 518',C.blue);
+ s+=path('M226 345 H246 V245 H270',C.blue)+path('M246 345 V411 H270',C.blue)+path('M263 240 L270 245 L263 250',C.blue)+path('M263 406 L270 411 L263 416',C.blue);
+ s+=pulse(t,1.6,[246,245],[270,245])+pulse(t,1.6,[246,411],[270,411],C.blue,.8)+pulse(t,1.6,[534,245],[576,245],C.blue,.4)
+  +pulse(t,1.8,[556,369],[590,369],C.blue,.2)+pulse(t,1.8,[556,441],[590,441],C.blue,.8)+pulse(t,1.8,[556,513],[590,513],C.blue,1.4);
+ return s;
+}
+const shapes=[[0,7,localOnly],[7,14,oneServer],[14,21,isolated],[21,28,split]];
+function renderFrame(t){
+ t=Math.max(0,Math.min(t,27.9));
+ const phase=Math.min(3,Math.floor(t/7));
+ const labels=['Local only','One server','Staging and production apart','Control plane + data planes'];
+ const captions=[
+  'schemabot init runs SchemaBot on a developer machine, with no server and no GitHub.',
+  'One server takes GitHub webhooks and runs the changes itself. The place to start for a team.',
+  'Staging and production each run their own SchemaBot, with its own GitHub App, storage and credentials.',
+  'Each environment has its own control plane, and a data plane in each region or network it runs in.'
+ ];
+ const outgrow=[
+  'Point it at a sample or any database the machine can reach. Move on when your team wants the PR workflow.',
+  'Split it when staging must not hold production credentials, or a database is on a network it can’t reach.',
+  'Production applies only after it reads a passing check from the staging App. Both checks gate the merge.',
+  'One production apply reaches every region: each data plane runs it next to its own databases.'
+ ];
+ let s=rect(0,0,1100,690,'#fff','none',0)+txt(36,37,'SCHEMABOT / DEPLOYMENT TOPOLOGIES',13,C.muted,650)+txt(36,92,'Run SchemaBot where your databases and credentials live.',30,C.ink,650);
+ for(let i=0;i<4;i++){const x=36+i*260;s+=rect(x,116,248,3,i<phase?C.green:i===phase?C.blue:C.line)+txt(x,144,labels[i],15,i===phase?C.blue:C.muted,i===phase?650:500);}
+ for(const [a,b,draw] of shapes){
+  if(t<a||t>=b)continue;
+  const o=Math.min(a===0?1:clamp((t-a)/.5),b>=28?1:clamp((b-t)/.5));
+  s+=`<g opacity="${o}">${draw(t)}</g>`;
+ }
+ s+=rect(36,562,1028,76,C.soft)+txt(55,592,captions[phase],17,C.ink,500)+txt(55,620,outgrow[phase],15,C.muted,500);
+ s+=txt(36,668,'Every topology runs the same SchemaBot release with different config, and they combine: each deployment can split its planes.',12,C.muted);
+ document.getElementById('art').innerHTML=s;return {phase};
+}
+window.renderFrame=renderFrame;renderFrame(0);
+</script></html>

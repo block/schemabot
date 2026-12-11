@@ -1232,7 +1232,7 @@ VSchema updates are never modelled as task rows — a task row represents table 
 
 ### Integration Modes
 
-There are two ways to deploy the tern layer:
+There are two ways to deploy the tern layer. [Deployments](deployments.md) shows the topologies they make up, with animations of each.
 
 **Local Mode** (`LocalClient`) — Everything runs in one process. SchemaBot calls the engine directly and manages all state in its own storage (MySQL or PostgreSQL).
 
