@@ -669,11 +669,13 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 // check state is not written: the publish is the same aggregate fold every
 // terminal refresh runs, so it shows only what stored check state says. It runs
 // under the terminal refresh's deadline, and a publish that fails again leaves
-// the row's outcome publish token set for the next reconciliation pass.
-func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) {
+// the row's outcome publish token set for the next reconciliation pass. It
+// reports whether the refresh's own deadline ended the publish.
+func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) (reachedDeadline bool) {
 	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
 	defer cancel()
 	h.publishTerminalApplyOutcome(ctx, a, logCtx, applyCheckLogFields(a, logCtx))
+	return errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut)
 }
 
 // publishTerminalApplyOutcome publishes a terminal apply's stored outcome on
@@ -1152,6 +1154,14 @@ func (h *Handler) clientForRepo(repo string, installationID int64) (*github.Inst
 // reconciliation pass refreshes; the rest wait for the next pass.
 const terminalCheckReconcileBatch = 100
 
+// unpublishedOutcomeDeadlineStreakLimit is how many consecutive stored outcomes
+// one unpublished-outcome pass publishes that each end at the refresh deadline
+// before the pass stops. A run of them means GitHub accepts requests and does
+// not answer, and every further row would wait out its own deadline while the
+// inbox sweeps behind the pass wait too. Rows left out keep their outcome
+// publish token and are published by the next pass.
+const unpublishedOutcomeDeadlineStreakLimit = 3
+
 // summaryReconcileBatch bounds how many missing summaries one reconciliation
 // pass posts. Each repair is a GitHub post that can wait out a request timeout,
 // and the pass runs ahead of the inbox sweeps, so a backlog drains over several
@@ -1196,7 +1206,9 @@ func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
 // passed its deadline, so a publisher still delivering the outcome is not
 // raced, and each publish is the same aggregate fold the refresh runs. Each
 // pass takes the page after the one the previous pass took, and starts from
-// the first again after a page that comes back short.
+// the first again after a page that comes back short. A pass that stops early,
+// because consecutive publishes ended at the refresh deadline, leaves the page
+// where it stopped so the next pass starts at the first row it did not publish.
 func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 	// The extra second covers a stored timestamp kept in whole seconds, which
 	// can read up to a second earlier than the write it stamped.
@@ -1217,9 +1229,26 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies whose stored check outcome no Check Run shows", "count", len(applies))
-	for _, apply := range applies {
+	deadlineStreak := 0
+	for i, apply := range applies {
 		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
-		h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation")
+		if !h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation") {
+			deadlineStreak = 0
+			continue
+		}
+		deadlineStreak++
+		if deadlineStreak < unpublishedOutcomeDeadlineStreakLimit || i == len(applies)-1 {
+			continue
+		}
+		// The next pass reads the rows after this one, so the rows left out here
+		// are the first it publishes.
+		h.unpublishedOutcomeCursor.Store(apply.ID)
+		h.logger.Warn("unpublished terminal check reconciliation stopped this pass because GitHub is not answering; the remaining stored check outcomes stay owed a publish and the next pass publishes them first",
+			append(apply.LogAttrs(),
+				"consecutive_deadlines", deadlineStreak,
+				"deadline", h.terminalCheckRefreshDeadline(),
+				"skipped", len(applies)-1-i)...)
+		return
 	}
 }
 
