@@ -2288,16 +2288,19 @@ unfinished row copy, require the operator to confirm the specific consequences d
 them. The re-plan that runs just before execution re-checks that verdict, so a plan that changed
 after the confirmation stops rather than running something the operator never saw. An opt-in
 covers only the unsafe changes of the plan it was given against: the confirmation a paused apply
-offers carries the opt-in forward only when a comparison of its primary target's plan with that
-plan found no unsafe change that plan lacked. Otherwise it names each new one the comparison found
-and asks for the opt-in again, as it also does when no comparison could be made. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
+offers carries the opt-in forward only when, for every rollout member, the primary target included,
+a comparison with that member's plan in the round the opt-in was given against found no unsafe
+change it lacked. Otherwise it names each new one the comparison found, under the target that
+gained it, and asks for the opt-in again, as it also does when no comparison could be made for any
+member. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
 (`pkg/api/plan_handlers.go`, `pkg/webhook/apply_gating.go`, `pkg/webhook/apply_execute.go`), including
 `apply-confirm` judging unsafe changes by its own `--allow-unsafe` alone (`blockUnsafeWithoutOptIn`
 in `pkg/webhook/apply_member_work.go`, called from `executeApply`) and every paused comment
 leaving the flag out of its `apply-confirm` unless a comparison proved its plan has no unsafe
 change the plan the flag was given against lacked (`withholdsUnsafeConsent` and
 `reasksUnsafeConsent` in `pkg/webhook/templates/plan.go`), the comparison being made against the
-plan the PR showed (`unsafeChangesNotShown` in `pkg/webhook/apply_pr_plan_drift.go`, called from
+plan the PR showed (`roundUnsafeChangesNotShown`, which applies `unsafeChangesNotShown` to the
+primary target and each member, in `pkg/webhook/apply_pr_plan_drift.go`, called from
 `applyCommandCore` in `pkg/webhook/apply_handlers.go`) and against the plan an apply was started
 from or confirmed against (`compareUnsafeConsent`, called from `postAutoConfirmDowngrade` in
 `pkg/webhook/apply_execute.go`), the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the

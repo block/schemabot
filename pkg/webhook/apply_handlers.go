@@ -779,16 +779,23 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// so it does not consent to an unsafe change that plan did not have:
 		// the comment names each one and its apply-confirm asks for the flag
 		// again. This is the one pause here that can make the comparison;
-		// every other one leaves the flag out (see withholdsUnsafeConsent).
-		notShown := unsafeChangesNotShown(shown, storedPlan)
+		// every other one leaves the flag out (see withholdsUnsafeConsent), as
+		// does this one when a target's plans cannot be compared.
+		notShown, compareErr := h.roundUnsafeChangesNotShown(ctx, shown, storedPlan, environment)
 		h.logger.Info("automatic apply downgraded: the database changed since the plan this PR showed",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA,
-			"unsafe_changes_not_shown", len(notShown))
+			"unsafe_changes_not_shown", len(notShown), "unsafe_comparison_failed", compareErr != nil)
 		commentData.PendingManualConfirmation = true
 		commentData.PausedApplyCause = planChangedSincePRPlanCause(shown, storedPlan)
-		commentData.UnsafeConsentComparedWith = templates.UnsafeConsentGivenOnPRPlan
-		commentData.UnsafeChangesNotShown = notShown
+		if compareErr != nil {
+			h.logger.Warn("automatic apply leaves --allow-unsafe out of its apply-confirm: could not compare every target's unsafe changes with the plan this PR showed",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+				"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "error", compareErr)
+		} else {
+			commentData.UnsafeConsentComparedWith = templates.UnsafeConsentGivenOnPRPlan
+			commentData.UnsafeChangesNotShown = notShown
+		}
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan drift")
 	case shown == nil:
