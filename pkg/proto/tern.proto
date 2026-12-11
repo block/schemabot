@@ -120,6 +120,25 @@ service Tern {
     };
   }
 
+  // RestorePendingDrop renames the copies of a drop in the pending drops
+  // quarantine of the target's server back to the tables their quarantine log
+  // records name, and deletes the records. It covers only the copies from
+  // schemas the target serves. With check_only it checks every copy and
+  // renames none; a restore then names the copies the check returned, and is
+  // refused unless they are still exactly the drop's copies.
+  //
+  // The caller makes sure no apply can run on the database while it restores.
+  // A refusal changes nothing and is reported in the response, not as an
+  // error. A target whose engine has no pending drops quarantine returns
+  // FAILED_PRECONDITION, and a data plane that predates this RPC returns
+  // UNIMPLEMENTED.
+  rpc RestorePendingDrop(RestorePendingDropRequest) returns (RestorePendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/restore"
+      body: "*"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -530,6 +549,73 @@ message PendingDropCopy {
   int64 rows = 6;
   // bytes is the space the copy's data and indexes take on disk.
   int64 bytes = 7;
+  // drop_id is the copy's drop identifier, as the quarantine log records it.
+  // It is empty when the log has no record of the copy, or recorded it before
+  // drop identifiers existed.
+  string drop_id = 8;
+}
+
+// RestorePendingDropRequest names the copy to restore and the quarantine log
+// record the caller expects it to have.
+message RestorePendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to restore on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // drop_id names the drop, as the quarantine log records it.
+  string drop_id = 5;
+  // check_only checks every copy the restore would rename, and renames none.
+  bool check_only = 6;
+  // tables are the copies a check returned, which the restore renames. The
+  // restore is refused unless they are exactly the drop's copies on the
+  // target. Ignored with check_only.
+  repeated string tables = 7;
+}
+enum RestorePendingDropRefusal {
+  // The restore was not refused.
+  RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // The target holds no copy of the drop.
+  RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND = 1;
+  // The drop's copies are not the ones the check returned.
+  RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED = 2;
+  // One schema holds two copies of the drop.
+  RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES = 3;
+  // The schema a copy came from no longer exists.
+  RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING = 4;
+  // A table already holds a copy's source name.
+  RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS = 5;
+  // A cleanup pass held the cleanup lock for the whole wait.
+  RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 6;
+}
+message RestorePendingDropResponse {
+  // refusal is set when nothing changed.
+  RestorePendingDropRefusal refusal = 1;
+  // refused_copy is the copy the refusal is about, when it is about one.
+  PendingDropCopy refused_copy = 2;
+  // copies are the drop's copies on the target as they were before any
+  // rename: the ones a check would rename, or the ones a restore renamed.
+  repeated PendingDropCopy copies = 3;
+  // incomplete is true when a rename failed after the checks passed. The
+  // copies listed stay restored, and failed_table and the copies after it
+  // stay quarantined for a retry.
+  bool incomplete = 4;
+  string failed_table = 5;
+  // log_records_kept names the restored copies whose quarantine log records
+  // could not be marked restored. A later restore reads them as restored,
+  // and the cleaner deletes them after retention.
+  repeated string log_records_kept = 6;
+  // server_identity names the server the target runs on, the same through
+  // every target that reaches it, so a caller restoring on several targets
+  // can tell when two of them share a server.
+  string server_identity = 7;
+  // already_restored are the drop's copies an earlier restore already renamed
+  // back, so a retry after a lost response or a crash reports them instead
+  // of finding no copy.
+  repeated PendingDropCopy already_restored = 8;
 }
 
 // PullSchemaRequest requests a live schema export for a database route.
@@ -807,6 +893,12 @@ message PlanRequest {
   // a dispatch or a resume) leaves it off: it plans only the namespaces its
   // source changed, so every other namespace would read as unmanaged.
   bool report_unmanaged_namespaces = 19;
+  // The shards the caller asks this plan to be applied to ahead of the rest,
+  // as a canary rollout's first step. A shard named here is that shard of
+  // every namespace the plan changes it in. Empty plans every shard together.
+  // The data plane records the narrowing on the plan it stores, and refuses
+  // it when its engine cannot apply a plan to some shards first.
+  repeated string narrow_to_shards = 20;
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses

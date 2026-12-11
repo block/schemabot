@@ -906,9 +906,10 @@ refusing member work the apply's operation shape cannot carry, rather than settl
 done (`rejectMemberWorkOutsideShape` in `pkg/api/plan_handlers.go`); the failing
 aggregate published from that round when the stored check state cannot be written
 (`failClosedOnUnstoredRollout` in `pkg/webhook/apply_member_work.go`, and `pkg/webhook/plan.go`);
-the refusal to record a plan narrowed to one member (`upsertPlanCheckRecord`); an apply narrowed to
-one member blocking the check before it dispatches (`storeNarrowedApplyCheck` in
-`pkg/webhook/apply_check_records.go`) and when it completes (`completedNarrowedApply` in
+the refusal to record a plan narrowed to one member or to some shards (`upsertPlanCheckRecord`); an
+apply narrowed to one member or to some shards blocking the check before it dispatches (`storeNarrowedApplyCheck` in
+`pkg/webhook/apply_check_records.go`, and over HTTP a pull request's plan narrowed to shards refused by
+`refuseHTTPApplyOfPullRequestShardNarrowing` in `pkg/api/plan_shard_narrowing.go`) and when it completes (`completedNarrowedApply` in
 `updateCheckRecordForApplyResult`, `pkg/webhook/check_records.go`); an environment whose
 namespace placement refuses its plan stored as a failing check on every plan command
 (`storeNamespacePlacementCheck` in `pkg/webhook/check_records.go`, called by the single- and
@@ -1555,6 +1556,18 @@ lock or under another holder's. *Enforced:* `refuseNamedLockNotHeld` in `createS
 (`pkg/api/plan_handlers.go`), and `pinRecordedLock` and `verifyExpectedLockIntent` in
 `pkg/storage/internal/sqlstore/applies.go`, which lock the recorded row inside the transaction that
 inserts the apply.
+
+### OW-12: A pending drop has one plane and one driver
+
+A table an apply drops is recorded as a pending drop only by the plane that admits the apply, in
+the transaction that creates it, so the drop and the apply exist together or not at all and a
+plane that runs a dispatched operation never records the drop. A driver changes a pending
+drop's copies only while it holds the drop's lease, proven under the drop's row lock, and a driver
+whose lease another has taken changes nothing. *Enforced:* `createStoredApply`
+(`pkg/api/plan_handlers.go`), which alone sets `RecordsPendingDrops`; `insertPendingDrops` in
+`CreateWithGroupedOperations`, the only create path that accepts `RecordsPendingDrops`
+(`pkg/storage/internal/sqlstore/applies.go`); and `ClaimNext` and
+`underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
 
 ## Control operations (CO)
 
@@ -2390,7 +2403,7 @@ exactly why the consent gate rather than the recovery window is the protection y
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
 rename into `_pending_drops` carrying a UTC timestamp prefix, a table without a valid timestamp
 prefix is never auto-dropped because its age cannot be established, and cleanup passes are
-serialized per target under an advisory lock.
+serialized per server under an advisory lock.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)) on Spirit,

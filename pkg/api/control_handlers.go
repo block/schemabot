@@ -367,6 +367,11 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 	if err := validateRollbackSourceScope(req, apply); err != nil {
 		return apply, nil, err
 	}
+	if err := refuseShardNarrowedRollback(apply); err != nil {
+		s.logger.Warn("rollback refused: the apply changed only some shards, and a rollback would run on every shard",
+			append(apply.LogAttrs(), "narrowed_to_shards", apply.GetOptions().NarrowedToShards)...)
+		return apply, nil, err
+	}
 
 	plan, err := planStore.GetByID(ctx, apply.PlanID)
 	if err != nil {

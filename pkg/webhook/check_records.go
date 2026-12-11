@@ -487,12 +487,12 @@ const (
 // stored change summary so the Change column says why an unchanged PR was
 // re-planned; ordinary plan writes pass "".
 func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, drift reviewDriftOutcome, refreshNote string) (string, *storage.Check, planCheckWrite, error) {
-	// A plan narrowed to one rollout member says nothing about the others, so
-	// recording it would let one member's result stand for the whole rollout
-	// (MG-12). Refusing the write leaves the stored check state as the last
+	// A plan narrowed to one rollout member, or to some shards, says nothing
+	// about the rest, so recording it would let part of the environment's
+	// result stand for all of it (MG-12). Refusing the write leaves the stored check state as the last
 	// rollout-wide round recorded it, so a narrowed plan can never move it
 	// toward passing.
-	if planResp != nil && planResp.NarrowedTo != "" {
+	if planResp != nil && planNarrowed(planResp) {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:    "plan_check_recorded",
 			Repository:   repo,
@@ -501,12 +501,12 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			Environment:  environment,
 			Status:       "error",
 		})
-		h.logger.Warn("stored check state not written: the plan was narrowed to one rollout member and cannot speak for the rollout",
+		h.logger.Warn("stored check state not written: the plan was narrowed and cannot speak for the environment",
 			"repo", repo, "pr", pr, "head_sha", schema.HeadSHA,
 			"environment", environment, "database_type", schema.Type, "database", schema.Database,
-			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
-		return "", nil, planCheckNotWritten, fmt.Errorf("plan %s for repo %s pr %d environment %s database %s was narrowed to rollout member %s; a narrowed plan never records stored check state",
-			planResp.PlanID, repo, pr, environment, schema.Database, planResp.NarrowedTo)
+			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
+		return "", nil, planCheckNotWritten, fmt.Errorf("plan %s for repo %s pr %d environment %s database %s was narrowed to target %q shards %v; a narrowed plan never records stored check state",
+			planResp.PlanID, repo, pr, environment, schema.Database, planResp.NarrowedTo, planResp.NarrowedToShards)
 	}
 	headSHA := schema.HeadSHA
 	if headSHA == "" {
@@ -929,15 +929,15 @@ func isCompletedRollback(a *storage.Apply) bool {
 }
 
 // completedNarrowedApply reports whether a forward apply narrowed to one
-// rollout member completed. It changed one target, so its success cannot pass
-// the environment's check (MG-12). A check already blocked because the PR
+// rollout member, or to some shards, completed. It changed part of the
+// environment, so its success cannot pass the environment's check (MG-12). A check already blocked because the PR
 // removed the schema change keeps that reason, which names the reconciliation
 // the operator owes.
 func completedNarrowedApply(a *storage.Apply, check *storage.Check) bool {
 	if !state.IsState(a.State, state.Apply.Completed) || a.IsRollback() {
 		return false
 	}
-	if storage.ParseApplyOptions(a.Options).NarrowedTo == "" {
+	if !storage.ParseApplyOptions(a.Options).Narrowed() {
 		return false
 	}
 	return !checkBlockedByRemovedSchemaAfterApply(check)
@@ -1152,8 +1152,7 @@ func (h *Handler) storeApplyResult(ctx context.Context, repo string, pr int, app
 		if !narrowedApplyKeepsBlock(check.BlockingReason) {
 			check.BlockingReason = narrowedApplyBlock.blockingReason
 			check.ErrorMessage = narrowedApplyBlock.message
-			check.ChangeSummary = narrowedApplyCompletedSummary(
-				h.narrowedTargetName(storage.ParseApplyOptions(apply.Options).NarrowedTo, apply.Database, apply.Environment))
+			check.ChangeSummary = narrowedApplyCompletedSummary(h.narrowedApplyScope(apply))
 			// The narrowed apply says nothing about the other targets, so the
 			// row carries no counts of them.
 			check.RolloutTargets, check.RolloutTargetsWithWork = 0, 0

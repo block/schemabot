@@ -415,6 +415,17 @@ type ReleaseArtifactsRequest struct {
 	// unchanged, and reports one that differs as preexisting: it was replaced
 	// under the name since, so it is not the one the apply added.
 	LeftDefinitions map[string]map[string]string
+	// ApplyIdentifier names the cancelled apply, as ApplyRequest's does. An
+	// engine that keeps what the schema change built, by moving it into a
+	// quarantine, records each copy it moves under this apply on the target
+	// before it moves it, so the copy is listed, restored, and expired as the
+	// apply's. Empty when the caller drives no stored apply.
+	ApplyIdentifier string
+	// OriginApplyIdentifier and CanonicalSchemas are ApplyRequest's. An engine
+	// derives each kept copy's drop ID from them, as it does a dropped
+	// table's, so the copy has one ID on every target of the apply.
+	OriginApplyIdentifier string
+	CanonicalSchemas      map[string]string
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
@@ -477,6 +488,9 @@ type EngineConstraint struct {
 type PreservedArtifact struct {
 	Source      string
 	Destination string
+	// DropID is the ID a restore takes to bring the copy back, or empty when
+	// the release recorded no apply for it.
+	DropID string
 }
 
 // ReleaseCancelledArtifacts reclaims eng's leftovers for the given target when
@@ -1412,13 +1426,28 @@ type ApplyRequest struct {
 	// keys them by it so a later attempt in another process can recognize its
 	// own work. Empty when the caller drives no stored apply.
 	ApplyIdentifier string
-	Database        string             // Target database
-	Changes         []SchemaChange     // Per-namespace changes to apply (DDL + files from plan)
-	TargetShards    []string           // Optional shard selector for sharded engines
-	SchemaFiles     schema.SchemaFiles // Full declarative schema files (for engines that apply whole files)
-	Options         map[string]string  // Options like "defer_cutover", "skip_revert"
-	ResumeState     *ResumeState       // Fresh context or full resume state after restart
-	Credentials     *Credentials       // Resolved credentials (from discovery)
+	// OriginApplyIdentifier names the apply as the control plane that admitted
+	// it names it, when a data plane drives it under an apply of its own. Each
+	// data plane mints its own ApplyIdentifier, so this is the one name every
+	// target of the apply shares: an engine derives from it the identifiers a
+	// person uses to act on the same work across all of them, such as a
+	// dropped table's drop ID. Empty when ApplyIdentifier is itself the
+	// origin, as it is when one server admits and drives the apply.
+	OriginApplyIdentifier string
+	// CanonicalSchemas maps each physical schema this target names differently
+	// from the schema repository (schema overrides) to the repository's name
+	// for it. An engine derives identifiers that must agree across targets,
+	// such as a dropped table's drop ID, from the repository's name, so
+	// targets whose physical schemas embed a region or environment still
+	// agree. Empty when every schema is named as the repository names it.
+	CanonicalSchemas map[string]string
+	Database         string             // Target database
+	Changes          []SchemaChange     // Per-namespace changes to apply (DDL + files from plan)
+	TargetShards     []string           // Optional shard selector for sharded engines
+	SchemaFiles      schema.SchemaFiles // Full declarative schema files (for engines that apply whole files)
+	Options          map[string]string  // Options like "defer_cutover", "skip_revert"
+	ResumeState      *ResumeState       // Fresh context or full resume state after restart
+	Credentials      *Credentials       // Resolved credentials (from discovery)
 
 	// IgnoreTables lists the live tables the plan was reviewed under the
 	// ignore_tables config withholding (see PlanRequest.IgnoreTables). An engine

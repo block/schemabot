@@ -358,6 +358,12 @@ type PlanCommentData struct {
 	// an apply of a narrowed plan has to name the same target.
 	Target string
 
+	// Shards are the shards a plan or apply was narrowed to with --shard,
+	// sorted. Empty means the comment covers every shard. The metadata line
+	// names them, and the copy-paste apply carries them, because an apply of
+	// the plan runs on those shards alone.
+	Shards []string
+
 	Tenant       string
 	HeadSHA      string
 	Repository   string
@@ -1142,6 +1148,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		// that consent again in the words every other apply instruction uses.
 		rerun := ApplyCommand(data.Environment, data.ScopedDatabase, ApplyCommandOptions{
 			Target:       data.Target,
+			Shards:       data.Shards,
 			Tenant:       data.Tenant,
 			DeferCutover: data.DeferCutover && !data.NoCutoverToDefer,
 			SkipRevert:   data.SkipRevert,
@@ -1185,15 +1192,16 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	case data.MemberApplyRefusal != "":
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)
 	case data.applyFailsOnRefusedChange():
-		writeRefusedChangeReplan(&sb, "this plan", AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant))
+		writeRefusedChangeReplan(&sb, "this plan", AppendTenantFlag(appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards), data.Tenant))
 	case data.waitingOnRunningApply():
 		writeWaitingOnRunningApply(&sb, data, false)
 	default:
-		applyCmd := appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target)
+		applyCmd := appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards)
 		if data.Tenant != "" {
 			applyCmd += fmt.Sprintf(" --tenant %s", data.Tenant)
 		}
 		writeApplyInstruction(&sb, appendFreezeOverride(applyCmd, data.Freezes), data)
+		writeNarrowedApplyFinish(&sb, data)
 		writeWhoCanApplyIfApplyOffered(&sb, data)
 	}
 
@@ -1630,6 +1638,34 @@ func appendTargetFlag(command, target string) string {
 	return fmt.Sprintf("%s --target %s", command, target)
 }
 
+// AppendShardFlags appends one --shard flag per shard to a pasteable command
+// hint when the comment was narrowed to some shards. Each value is bound with
+// `=`, so a shard named `-80` stays the shard rather than reading as a flag.
+func AppendShardFlags(command string, shards []string) string {
+	if len(shards) == 0 {
+		return command
+	}
+	return command + " --shard=" + strings.Join(shards, ",")
+}
+
+// appendNarrowingFlags appends the --target and --shard flags a narrowed
+// comment's pasteable command has to carry.
+func appendNarrowingFlags(command, target string, shards []string) string {
+	return AppendShardFlags(appendTargetFlag(command, target), shards)
+}
+
+// writeNarrowedApplyFinish tells the operator of a plan narrowed to some
+// shards that its apply changes those shards alone, and which apply finishes
+// the change on the rest: the same apply without --shard, which keeps the
+// plan's database, target and tenant.
+func writeNarrowedApplyFinish(sb *strings.Builder, data PlanCommentData) {
+	if len(data.Shards) == 0 {
+		return
+	}
+	finish := AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant)
+	fmt.Fprintf(sb, "This apply changes only the shards named above. To finish the change on every other shard, comment %s after it completes.\n", ui.CodeSpan(finish))
+}
+
 // writePlanMetadata writes the metadata line for plan comments.
 // Schema name (the schema directory) is shown for MySQL. Vitess uses keyspace headers instead.
 func writePlanMetadata(sb *strings.Builder, data PlanCommentData) {
@@ -1640,6 +1676,13 @@ func writePlanMetadata(sb *strings.Builder, data PlanCommentData) {
 	}
 	if data.Target != "" {
 		parts = append(parts, fmt.Sprintf("**Target**: %s", ui.CodeSpan(data.Target)))
+	}
+	if len(data.Shards) > 0 {
+		spans := make([]string, len(data.Shards))
+		for i, shard := range data.Shards {
+			spans[i] = ui.CodeSpan(shard)
+		}
+		parts = append(parts, fmt.Sprintf("**Shards**: %s", strings.Join(spans, ", ")))
 	}
 	if data.Tenant != "" {
 		parts = append(parts, fmt.Sprintf("**Tenant**: %s", ui.CodeSpan(data.Tenant)))
@@ -6128,6 +6171,7 @@ func scopedCommand(baseCommand, environment, database, tenant string) string {
 // hints: apply-confirm takes its target from the plan it confirms.
 type ApplyCommandOptions struct {
 	Target       string
+	Shards       []string
 	Tenant       string
 	AllowUnsafe  bool
 	DeferCutover bool
@@ -6173,7 +6217,7 @@ func writeRerunCommand(sb *strings.Builder, lead, consent, command, gap string) 
 // them.
 func scopedApplyCommand(baseCommand, environment, database string, opts ApplyCommandOptions) string {
 	command := appendDatabaseFlag(fmt.Sprintf("%s -e %s", baseCommand, environment), database)
-	command = AppendTenantFlag(appendTargetFlag(command, opts.Target), opts.Tenant)
+	command = AppendTenantFlag(appendNarrowingFlags(command, opts.Target, opts.Shards), opts.Tenant)
 	if opts.AllowUnsafe {
 		command += " --allow-unsafe"
 	}

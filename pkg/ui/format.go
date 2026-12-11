@@ -556,6 +556,19 @@ func CodeSpan(content string) string {
 	return delimiter + " " + content + " " + delimiter
 }
 
+// ShardList names shards the way every surface names them: "shard `-80`" for
+// one, "shards `-80`, `80-`" for several.
+func ShardList(shards []string) string {
+	spans := make([]string, len(shards))
+	for i, shard := range shards {
+		spans[i] = CodeSpan(shard)
+	}
+	if len(spans) == 1 {
+		return "shard " + spans[0]
+	}
+	return "shards " + strings.Join(spans, ", ")
+}
+
 // longestBacktickRun returns the length of the longest consecutive run of
 // backticks in s.
 func longestBacktickRun(s string) int {
