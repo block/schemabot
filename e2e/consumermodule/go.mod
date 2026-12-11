@@ -8,7 +8,7 @@
 // pkg/api/telemetry.go; the test guards this precondition.
 module github.com/block/schemabot/e2e/consumermodule
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/block/schemabot v0.0.0
@@ -37,7 +37,7 @@ require (
 	github.com/aws/smithy-go v1.28.11 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/block/mysql v1.11.1-0.20261207231013-8d633964df76 // indirect
-	github.com/block/pg-sprite v0.5.11-0.20261209024041-641ad3292e72 // indirect
+	github.com/block/pg-sprite v0.5.11-0.20261210063923-b70fdd386d1d // indirect
 	github.com/block/spirit v0.21.0 // indirect
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
@@ -110,7 +110,7 @@ require (
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect

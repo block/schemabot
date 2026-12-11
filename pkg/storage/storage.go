@@ -171,6 +171,10 @@ type Storage interface {
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
 
+	// PendingDrops returns the tables admitted applies drop, tracked until
+	// every copy of each is settled.
+	PendingDrops() PendingDropStore
+
 	// WriteCutoff returns a time on the database's clock that splits row
 	// writes by their updated_at: a row whose updated_at is before the
 	// returned time was last written before WriteCutoff returned, and a write
@@ -1275,6 +1279,16 @@ type PlanStore interface {
 	DeleteByPR(ctx context.Context, repo string, pr int) error
 }
 
+// UnsettledWork names an apply whose work can still change its target. The
+// operation fields are set when the apply has settled and one of its
+// operations has not.
+type UnsettledWork struct {
+	ApplyIdentifier     string
+	ApplyState          string
+	OperationDeployment string
+	OperationState      string
+}
+
 // ApplyStore manages schema change execution state.
 // Applies are created when Apply() is called and updated during execution.
 // Methods accepting *Apply canonicalize repository, database, database type,
@@ -1654,6 +1668,16 @@ type ApplyStore interface {
 	// binds SchemaBot's own applies and nothing else, and fn must be bounded,
 	// because every apply competing for the target waits behind it.
 	WithTargetHeld(ctx context.Context, database, dbType, environment string, fn func(context.Context) error) error
+
+	// UnsettledWorkOnTarget returns an apply of the target named by database,
+	// dbType, and environment whose work can still change the target, or nil
+	// when there is none. That is an apply that has not settled, stopped
+	// included because it can be started again, or a settled apply with an
+	// operation that has not settled: a sibling's failure can settle the parent
+	// while an operation is still under way, and its drive can reopen the
+	// parent (ST-1, OW-5). Read it under WithTargetHeld, so no apply is created
+	// or claimed between the read and the held work's last statement.
+	UnsettledWorkOnTarget(ctx context.Context, database, dbType, environment string) (*UnsettledWork, error)
 
 	// ExpireRetryable transitions failed_retryable applies that exhausted their
 	// retry budget or recovery freshness window to permanent failed, settling
@@ -2467,11 +2491,13 @@ type ApplyOperationStore interface {
 	//
 	// A remote apply this control plane did not start is the ordinary empty
 	// answer, not an error — another control plane or a direct engine run owns
-	// it, and there is no handle to offer. The correlation is read from the
-	// operation rows because a multi-operation apply has no single authoritative
-	// remote identifier; every operation carrying one remote apply id belongs to
-	// the same parent, so more than one parent matching means the correlation
-	// itself is broken and the store refuses to guess.
+	// it, and there is no handle to offer. A whole-apply drive records the
+	// remote identifier on the apply row, and an operation-scoped drive on each
+	// operation row, because a multi-operation apply has no single
+	// authoritative remote identifier, so both are read. Every row carrying one
+	// remote apply id belongs to the same parent, so more than one parent
+	// matching means the correlation itself is broken and the store refuses to
+	// guess.
 	ApplyIdentifierForRemoteApply(ctx context.Context, externalID string) (string, error)
 
 	// SaveEngineResumeState stores opaque engine resume state on the operation.
@@ -2553,9 +2579,11 @@ type ApplyOperationStore interface {
 	// re-leased without changing its state — recovering an in-flight cutover whose
 	// driver died, which carries no ordering gate.
 	//
-	// owner identifies the claiming driver and is required. Returns the claimed
-	// row, or nil if nothing is ready to cut over.
-	FindNextApplyOperationCutover(ctx context.Context, owner string) (*ApplyOperation, error)
+	// owner identifies the claiming driver and is required. opts carry the
+	// deployment caps (CapDeploymentDrivers) that also bound how many of a
+	// deployment's operations cut over at once. Returns the claimed row, or nil
+	// if nothing is ready to cut over.
+	FindNextApplyOperationCutover(ctx context.Context, owner string, opts ...OperationClaimOption) (*ApplyOperation, error)
 
 	// CutoverBlocker returns the earliest earlier operation of another rollout
 	// member (deployment, target) that holds the operation's cutover, or nil
@@ -2828,6 +2856,24 @@ type ControlRequestStore interface {
 	// write, so it must decide from the request it is given. The request's
 	// status and timestamps are left as they are.
 	UpdateMetadata(ctx context.Context, applyID int64, operation ControlOperation, update func(*ApplyControlRequest) ([]byte, error)) (found bool, err error)
+
+	// RecordCommandOnObserved records the operator command commandID on the
+	// apply's request for operation, the one the caller read at revision
+	// observed, when it is the latest command to reach that request
+	// (ApplyControlRequest.TakesControlCommand). The check and the write are
+	// made under the request's row lock and change only its metadata: the
+	// request keeps its status and revision, so recording a command never
+	// re-arms a request, and the driver that settles the request settles the
+	// same one that now answers one more command.
+	//
+	// A request that settled after the caller read it still records the
+	// command, so a re-send of the command finds the request settled
+	// (ApplyControlRequest.SettledByControlCommand); CommandRecord.Request
+	// carries its status for the caller to answer with. A request whose
+	// revision is no longer observed was re-armed by a later command and is
+	// never written: the outcome is CommandRevisionMoved. A commandID that
+	// names no command records nothing and is CommandKept.
+	RecordCommandOnObserved(ctx context.Context, applyID int64, operation ControlOperation, observed int64, commandID string) (CommandRecord, error)
 
 	// GetPending returns the pending request for an apply operation.
 	GetPending(ctx context.Context, applyID int64, operation ControlOperation) (*ApplyControlRequest, error)

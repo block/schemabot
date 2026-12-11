@@ -24,6 +24,10 @@ type QuarantinedTable struct {
 	TableName        string
 	QuarantineSchema string
 	QuarantineTable  string
+	// DropID is the copy's drop identifier, set once the quarantine log
+	// records the move. It is empty for a move the log does not record, and
+	// for a record written before drop identifiers existed.
+	DropID string
 }
 
 // MoveTable quarantines a table by renaming it into the _pending_drops

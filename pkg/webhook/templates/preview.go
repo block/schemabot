@@ -185,7 +185,7 @@ func PreviewCommentPlanCatalogOnly() string {
 			Keyspace:    "app",
 			Statements:  []string{add, index},
 			CatalogOnly: map[string]bool{add: true},
-			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue; the table is not rewritten."}},
+			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue. The table is not rewritten."}},
 		}},
 	})
 }
@@ -208,7 +208,7 @@ func PreviewCommentPlanSetNotNull() string {
 			Keyspace:    "app",
 			Statements:  []string{add, validate, setNotNull, drop},
 			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
-			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }
@@ -286,6 +286,32 @@ func PreviewCommentPlanIgnoreTables() string {
 			Tables:    []string{"_orders_old", "_users_old"},
 			Reason:    engine.ExemptReasonLeadingUnderscore,
 		}},
+	})
+}
+
+// PreviewCommentPlanIgnoreTablesSharded renders a clean plan for a sharded
+// database whose shard schemas each hold the table the config ignores. The
+// shards share one disclosure line that names the first three, and the full
+// list of shards follows it, collapsed.
+func PreviewCommentPlanIgnoreTablesSharded() string {
+	var exempt []ExemptTablesData
+	for i := 1; i <= 8; i++ {
+		exempt = append(exempt, ExemptTablesData{
+			Namespace: fmt.Sprintf("testapp_%02d", i),
+			Tables:    []string{"flyway_schema_history"},
+			Reason:    engine.ExemptReasonIgnoreTables,
+		})
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ExemptTables: exempt,
 	})
 }
 
@@ -620,7 +646,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 				"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
 				"Commit, then plan again.",
 			}),
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -1051,7 +1077,7 @@ func PreviewCommentApplyBlockedRejected() string {
 		},
 		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ADD COLUMN order_ref text UNIQUE", engine.JoinBlockedCauses([]string{
 			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change`,
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -1128,6 +1154,21 @@ func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
 func PreviewCommentPlanBaseSchemaChanged() string {
 	data := previewPlanData()
 	data.BaseSchema = &BaseSchemaData{BaseBranch: "main", ChangedPaths: []string{"schema/staging"}}
+	return RenderPlanComment(data)
+}
+
+// PreviewCommentPlanReplanChanged renders the plan comment the merge gate
+// posts when another PR's apply changed what this PR's plan would run: it
+// replaces the PR's earlier plan comment for the environment and says what
+// differs from it.
+func PreviewCommentPlanReplanChanged() string {
+	data := previewPlanData()
+	data.RequestedBy = ""
+	data.ScopedDatabase = data.Database
+	data.PlanChangedCause = &PausedApplyCauseData{
+		Heading: "The database changed since this PR's plan at 2026-03-14 10:30 UTC, so this plan differs from it",
+		Entries: []string{"`products` (alter) is new"},
+	}
 	return RenderPlanComment(data)
 }
 
@@ -1292,7 +1333,7 @@ func PreviewCommentPlanDriftDetected() string {
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "eu", Primary: true, Class: "match"},
 				{Deployment: "au", Class: "diverged", Detail: "1 unexpected, 2 missing change(s) vs this plan"},
-				{Deployment: "us", Class: "errored", Detail: "diff failed; see server logs"},
+				{Deployment: "us", Class: "errored", Detail: "diff failed (see the server logs)"},
 			},
 		},
 	})
@@ -1401,6 +1442,16 @@ func PreviewCommentPlanRolloutCopyDiscardedPaused() string {
 	})
 }
 
+// PreviewCommentPlanNarrowedToShards renders a plan of production narrowed to
+// shard -80 with --shard: the metadata line names the shard, and the apply it
+// offers carries the same --shard.
+func PreviewCommentPlanNarrowedToShards() string {
+	data := previewPlanData()
+	data.Environment = "production"
+	data.Shards = []string{"-80"}
+	return RenderPlanComment(data)
+}
+
 // PreviewCommentPlanRolloutWide renders a plan comment for a 32-target rollout
 // where 4 targets already hold the tables and 28 new targets are about to
 // create them. The 28 targets' names sit in a collapsed grid. Lint names the
@@ -1467,6 +1518,123 @@ func previewPlanRolloutWide(total int) string {
 					{Message: sharedTimestamp, Table: "orders", LinterName: "has_timestamp"},
 					{Message: `Column "last_login_at" uses "TIMESTAMP" which overflows on 2038-01-19. Consider using "DATETIME" instead.`, Table: "users", LinterName: "has_timestamp"},
 				}},
+			},
+		},
+	})
+}
+
+// PreviewCommentPlanRolloutTargetRows renders a plan comment for a rollout of
+// 200 targets that each carry a leftover index of their own to drop, so no two
+// targets share a plan. A section per target would not fit in
+// one comment, so each target is a row naming its schema, what its plan
+// changes, and the stored plan to print, and the copy applying discards on one
+// target is still disclosed under that target's heading.
+func PreviewCommentPlanRolloutTargetRows() string {
+	return previewPlanRolloutTargetRows(200)
+}
+
+// previewPlanRolloutTargetRows renders a rollout of total targets where
+// target n holds the database as schema shop_n and runs its own plan: a new
+// table and a drop of its leftover index idx_legacy_n, which is unsafe.
+func previewPlanRolloutTargetRows(total int) string {
+	return RenderPlanComment(planRolloutTargetRowsData(total))
+}
+
+// planRolloutTargetRowsData is the plan previewPlanRolloutTargetRows renders.
+func planRolloutTargetRowsData(total int) PlanCommentData {
+	changes := func(n int) []KeyspaceChangeData {
+		return []KeyspaceChangeData{{
+			Keyspace: fmt.Sprintf("shop_%03d", n),
+			Statements: []string{
+				"CREATE TABLE `refunds` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `order_id` bigint unsigned NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+				fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`;", n),
+			},
+		}}
+	}
+	unsafe := func(n int) []UnsafeChangeData {
+		return []UnsafeChangeData{{
+			Table:      "orders",
+			Reason:     fmt.Sprintf("Index `idx_legacy_%03d` should be made invisible before dropping", n),
+			DDL:        fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`", n),
+			ChangeType: "drop",
+		}}
+	}
+	var deployments []DeploymentDriftEntry
+	var plans []DeploymentPlanGroup
+	for n := 1; n <= total; n++ {
+		target := fmt.Sprintf("shop_%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		plans = append(plans, DeploymentPlanGroup{
+			Members:       []string{"us/" + target},
+			Primary:       n == 1,
+			Changes:       changes(n),
+			PlanID:        fmt.Sprintf("plan_%03d", n),
+			UnsafeChanges: unsafe(n),
+		})
+	}
+	return PlanCommentData{
+		Database:         "shop",
+		SchemaName:       "shop_001",
+		Environment:      "production",
+		HeadSHA:          previewHeadSHA,
+		Repository:       previewRepository,
+		RequestedBy:      previewRequestedBy,
+		IsMySQL:          true,
+		DatabaseType:     "mysql",
+		Changes:          changes(1),
+		PlanID:           "plan_001",
+		HasUnsafeChanges: true,
+		UnsafeChanges:    unsafe(1),
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans:       plans,
+			DiscardedCopies: []TargetExistingCopy{{
+				Target: "us/shop_007",
+				Copy: ExistingCopyData{
+					Namespace: "shop_007",
+					Tables:    []string{"orders"},
+					Reason:    "statement_differs",
+					Age:       "3h 12m",
+					Statement: "ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`)",
+				},
+			}},
+		},
+	}
+}
+
+// PreviewCommentPlanRolloutOwnSchemas renders a plan comment for a rollout of
+// 40 targets that each hold the database under a schema of their own and run
+// the same DDL. The DDL renders once, and a collapsed table names the schema
+// each target runs it under, the way every shard of a keyspace shares one plan.
+func PreviewCommentPlanRolloutOwnSchemas() string {
+	var deployments []DeploymentDriftEntry
+	var members, namespaces []string
+	for n := 1; n <= 40; n++ {
+		target := fmt.Sprintf("shop-%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		members = append(members, "us/"+target)
+		namespaces = append(namespaces, fmt.Sprintf("shop_%d_production", n))
+	}
+	alter := []KeyspaceChangeData{{
+		Keyspace:   namespaces[0],
+		Statements: []string{"ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;"},
+	}}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "shop",
+		SchemaName:   "shop",
+		Environment:  "production",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes:      alter,
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans: []DeploymentPlanGroup{
+				{Members: members, MemberNamespaces: namespaces, Primary: true, Changes: alter},
 			},
 		},
 	})
@@ -1540,7 +1708,7 @@ func PreviewCommentPlanRolloutTableSizes() string {
 func PreviewCommentPlanRolloutPrimaryTargetTableSizes() string {
 	members := previewRolloutMembers()
 	members[2].Class = "errored"
-	members[2].Detail = "diff failed; see server logs"
+	members[2].Detail = "diff failed (see the server logs)"
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
 		SchemaName:   "testapp",
@@ -1927,7 +2095,7 @@ func PreviewCommentStoppedAfterStartResumed() string {
 		Timestamp:   "2026-01-15 14:30:00",
 		Environment: "staging",
 		CommandName: action.Start,
-		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.",
+		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.",
 	})
 }
 
@@ -2094,6 +2262,20 @@ func PreviewCommentBaseSchemaFreshnessRejected() string {
 	})
 }
 
+// PreviewCommentBaseSchemaFreshnessRejectedLinkTarget renders a sample base
+// freshness rejection where the base branch changed a directory that the
+// schema directory reads through a symlink, so the schema directory's own
+// files are unchanged.
+func PreviewCommentBaseSchemaFreshnessRejectedLinkTarget() string {
+	return RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
+		RequestedBy: previewRequestedBy,
+		Database:    "testapp",
+		Environment: "staging",
+		SchemaPath:  "schema/staging",
+		LinkTarget:  "schema/shared/orders",
+	})
+}
+
 // PreviewCommentBaseSchemaFreshnessRejectedSharedSchemaPeer renders a sample
 // base freshness rejection where the base branch changed the schema of a
 // database that shares a schema with the one being applied.
@@ -2214,7 +2396,7 @@ func PreviewCommentReviewGateError() string {
 		RequestedBy: previewRequestedBy,
 		Environment: "staging",
 		CommandName: action.Apply,
-		ErrorDetail: "Review gate check failed; see server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.",
+		ErrorDetail: "Review gate check failed. See the server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.",
 	})
 }
 

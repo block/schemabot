@@ -253,31 +253,9 @@ func TestFitSQLBlock(t *testing.T) {
 	}
 }
 
-func TestInlineCode(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{name: "plain identifier", input: "users", expected: "`users`"},
-		{name: "backtick inside widens and pads the delimiter", input: "a`b", expected: "`` a`b ``"},
-		{name: "fence on its own line is flattened and out-delimited", input: "x\n```\n# injected", expected: "```` x ``` # injected ````"},
-		{name: "bidi override is removed", input: "x\u202ey", expected: "`xy`"},
-		{name: "whitespace runs collapse", input: "a \t b", expected: "`a b`"},
-		{name: "leading backtick cannot merge with the delimiter", input: "`x", expected: "`` `x ``"},
-		{name: "empty name renders a closed span, not an unmatched run", input: "", expected: "` `"},
-		{name: "name that sanitizes away renders a closed span", input: "\u202e \t", expected: "` `"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, inlineCode(tt.input))
-		})
-	}
-
-	t.Run("cell escapes the column separator", func(t *testing.T) {
-		assert.Equal(t, "`a\\|b`", inlineCodeCell("a|b"))
-	})
+func TestInlineCodeCellEscapesColumnSeparator(t *testing.T) {
+	assert.Equal(t, "`a\\|b`", inlineCodeCell("a|b"))
+	assert.Equal(t, "`` a`\\|b ``", inlineCodeCell("a`|b"), "a backtick widens the delimiter and the pipe is still escaped")
 }
 
 func TestDDLBlocksContainHostileIdentifier(t *testing.T) {

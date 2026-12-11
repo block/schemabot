@@ -26,6 +26,7 @@ CREATE TABLE `apply_operations` (
   `already_converged` tinyint(1) NOT NULL DEFAULT '0',
   `rollout_step` int NOT NULL DEFAULT '0',
   `ended_by_operation_id` bigint unsigned DEFAULT NULL,
+  `placement` varchar(255) NOT NULL DEFAULT '',
   PRIMARY KEY (`id`),
   UNIQUE KEY `idx_apply_operation` (`apply_id`,`deployment`,`operation_key`),
   KEY `idx_deployment_state` (`deployment`,`state`),

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -176,6 +177,100 @@ func TestEngine_ReleaseCancelledArtifacts_PostCutoverPreservesBothCopies(t *test
 	}
 	assert.ElementsMatch(t, []int{5, 9}, []int{rowCounts[quarantined[0]], rowCounts[quarantined[1]]},
 		"both copies keep their rows")
+}
+
+// A schema change cancelled after cutover belongs to an apply, so the release
+// records each copy it keeps in the quarantine log before moving it, under the
+// apply on this server and a drop ID of its own derived from the apply the
+// control plane named, the repository's name for the schema, and the table.
+// The shadow table and the swapped-out original are two drops, and a restore
+// by the shadow table's drop ID brings it back without touching the other.
+func TestEngine_ReleaseCancelledArtifacts_RecordsEachKeptCopyUnderItsDropID(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+
+	const baseTable = "invoices"
+	shadow, original := utils.NewTableName(baseTable), utils.OldTableName(baseTable)
+	releaseTestCleanup(t, db, baseTable, shadow)
+	seedArtifact(t, db, baseTable, 2)
+	seedArtifact(t, db, shadow, 5)
+	seedArtifact(t, db, original, 9)
+
+	eng := New(Config{})
+	result, err := eng.ReleaseCancelledArtifacts(t.Context(), &engine.ReleaseArtifactsRequest{
+		Database:              "testdb",
+		Tables:                []string{baseTable},
+		Credentials:           &engine.Credentials{DSN: dsn},
+		ApplyIdentifier:       "apply-dataplane",
+		OriginApplyIdentifier: "apply-origin",
+		CanonicalSchemas:      map[string]string{"testdb": "shop"},
+	})
+	require.NoError(t, err, "ReleaseCancelledArtifacts()")
+
+	shadowDrop := engine.PendingDropID("apply-origin", "shop", shadow)
+	originalDrop := engine.PendingDropID("apply-origin", "shop", original)
+	require.NotEqual(t, shadowDrop, originalDrop)
+	dropIDs := map[string]string{}
+	for _, preserved := range result.Preserved {
+		dropIDs[preserved.Source] = preserved.DropID
+	}
+	assert.Equal(t, map[string]string{"testdb." + shadow: shadowDrop, "testdb." + original: originalDrop}, dropIDs)
+
+	listed, err := pendingdrops.List(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+	for _, copied := range listed {
+		assert.Equal(t, "apply-dataplane", copied.ApplyIdentifier, "the record names the apply on this server")
+		assert.Equal(t, "testdb", copied.SourceSchema)
+		assert.Equal(t, dropIDs["testdb."+copied.SourceTable], copied.DropID, "the record carries the copy's drop ID")
+	}
+
+	req := pendingdrops.RestoreRequest{Database: "shop", Environment: "staging", DropID: shadowDrop, CheckOnly: true}
+	checked, err := pendingdrops.Restore(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	require.Len(t, checked.Copies, 1)
+	req.CheckOnly = false
+	req.Tables = []string{checked.Copies[0].Table}
+	restored, err := pendingdrops.Restore(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	require.Len(t, restored.Copies, 1)
+	assert.True(t, tableExists(t, db, shadow), "the restore renames the shadow table back")
+	assert.False(t, tableExists(t, db, original), "the swapped-out original is another drop and stays quarantined")
+	left, err := pendingdrops.List(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, left, 1)
+	assert.Equal(t, originalDrop, left[0].DropID)
+}
+
+// A schema change that names no apply has no apply to record its copies
+// under, so the release keeps them in the quarantine as before, without a
+// record and without a drop ID.
+func TestEngine_ReleaseCancelledArtifacts_KeepsACopyWithNoApplyUnrecorded(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+
+	const baseTable = "receipts"
+	releaseTestCleanup(t, db, baseTable)
+	seedArtifact(t, db, baseTable, 2)
+	seedArtifact(t, db, utils.NewTableName(baseTable), 4)
+
+	eng := New(Config{})
+	result, err := eng.ReleaseCancelledArtifacts(t.Context(), &engine.ReleaseArtifactsRequest{
+		Database:    "testdb",
+		Tables:      []string{baseTable},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.NoError(t, err, "ReleaseCancelledArtifacts()")
+	require.Len(t, result.Preserved, 1)
+	assert.Empty(t, result.Preserved[0].DropID)
+
+	listed, err := pendingdrops.List(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Empty(t, listed[0].ApplyIdentifier, "no record names an apply for the copy")
+	assert.Equal(t, 4, quarantinedRowCount(t, db, listed[0].Table))
 }
 
 // Spirit's `_<table>_new` and `_<table>_old` names for a 44-character table

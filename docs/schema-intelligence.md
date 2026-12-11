@@ -892,7 +892,7 @@ Retry-After: 3
 
 ```json
 {
-  "error": "too many pull requests for this database and environment; retry in 3s",
+  "error": "too many pull requests for this database and environment. Retry in 3s",
   "error_code": "rate_limited",
   "retry_after_seconds": 3
 }
@@ -1209,7 +1209,9 @@ several operations when a rollout goes table by table.
 A sharded apply lists one operation per shard and table it changes, plus each
 keyspace's finalizer, and the response sets `sharded: true`. An apply that
 runs more than one operation, sharded or across several targets, also carries
-`max_operations_at_once`: how many of its operations the server runs at once.
+`max_operations_at_once`: how many of its operations run at once. That is the
+server's `max_drivers_per_apply`, lowered where a deployment's data plane runs
+fewer of one apply's operations at once.
 While the apply runs, the CLI and the PR comment state it beside the counts
 while more operations are running or queued for a slot than that, as "3
 queued (1 at a time)", so the queued operations read as waiting their turn.
@@ -2131,7 +2133,7 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 ```json
 {
-  "error": "starting_after apply apply-example-76 is in environment staging, not production; repeat the previous page's filters"
+  "error": "starting_after apply apply-example-76 is in environment staging, not production. Repeat the previous page's filters"
 }
 ```
 
@@ -2311,7 +2313,7 @@ carries it gets no size line. A change the engine refuses carries
      ~ orders
        ALTER TABLE public.orders
            ADD COLUMN note text;
-       ℹ️ Changes the catalog only; no table rewrite.
+       ℹ️ Changes the catalog only. The table is not rewritten.
 ```
 
 A table change can also carry `notes`: facts about running it that its DDL
@@ -2333,7 +2335,7 @@ build fails while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "Builds the index while reads and writes continue; the table is not rewritten.",
+    "Builds the index while reads and writes continue. The table is not rewritten.",
     "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
@@ -2342,7 +2344,7 @@ build fails while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
-       ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+       ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
        ℹ️ Rebuilds invalid index `public.events_name_key`:
           - Once no build is running on it, the apply drops the invalid copy and builds it again.
           - The build fails while rows repeat its key (`name`).
@@ -2375,7 +2377,9 @@ together: one deployment can address several targets, so read the pair. A plan
 made for one member with a target selector (`schemabot plan --target`) carries
 that member's `deployment/target` as `narrowed_to`; it says nothing about the
 environment's other members and is applied to that member alone. A plan of the
-whole rollout omits the field. Because a plan is
+whole rollout omits the field. Likewise, a plan of a sharded target made for
+some of its shards first carries those shards, sorted, as `narrowed_to_shards`;
+it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. Because a plan is
 stamped with the commit it was computed from, a caller can join it back to the
 repository to inspect the proposed change at that commit. To establish what
 actually ran, inspect the apply's task DDL and outcome through progress.
@@ -3005,7 +3009,7 @@ target that logged nothing:
 
 ```json
 {
-  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\"; its targets are shop-001, shop-002",
+  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\". Its targets are shop-001, shop-002",
   "error_code": ""
 }
 ```
@@ -3035,7 +3039,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&target=shop-002
     "operations": [{"operation_key": "shop-002", "target": "shop-002", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one target's logs; upgrade it or omit --target."
+    "message": "The selected data plane does not support reading one target's logs. Upgrade it or omit --target."
   }]
 }
 ```
@@ -3075,7 +3079,7 @@ unsharded target's, returns `400` too, rather than its whole log:
 
 ```json
 {
-  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\"; its shards are -80, 80-",
+  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\". Its shards are -80, 80-",
   "error_code": ""
 }
 ```
@@ -3105,7 +3109,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&shard=-80
     "operations": [{"operation_key": "main/-80/orders", "target": "shop-production", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard."
+    "message": "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard."
   }]
 }
 ```
@@ -3215,7 +3219,7 @@ The successful source below has no log entries yet:
     "operations": [{"target": "archive-production", "operation_kind": "work"}],
     "code": "RemoteLogReadFailed",
     "reason": "remote_log_read_failed",
-    "message": "Data-plane logs could not be read; check server logs and retry."
+    "message": "Data-plane logs could not be read. Check server logs and retry."
   }]
 }
 ```

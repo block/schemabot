@@ -787,9 +787,10 @@ may count on an operator having run the release before it.
 
 Drop the column only once every running pod is on a release from step 2 or
 later. A pod whose code still names the column fails every query on its table
-after the drop. On MySQL, `storage plan` reports the drop as a refused
-destructive statement until then; opt in with `storage apply --allow-unsafe`
-(see [What is never automatic](#what-is-never-automatic)). On PostgreSQL, run
+after the drop. On MySQL, `storage plan --release <tag>`, with the tag of a release
+from step 2 or later, reports the drop as a refused destructive statement
+until then; opt in with `storage apply --release <tag> --allow-unsafe`, naming
+the same tag (see [What is never automatic](#what-is-never-automatic)). On PostgreSQL, run
 the `ALTER TABLE ... DROP COLUMN` by hand. Rolling back afterwards to a release
 that still declares a nullable column adds it back empty, which is harmless.
 
@@ -813,6 +814,17 @@ documented in that release's notes.
 | Check before step 2 | `SELECT COUNT(*) FROM apply_comments WHERE pending_freeze_github_comment_id IS NOT NULL` returns 0 on every deployment that might upgrade straight to the step 2 release. |
 | Cost if rows remain | Each of those progress comments stays unfolded, showing its last progress above the comment that replaced it. Nothing else reads the column: no apply, check, lock, or lease depends on it. |
 | Step 2 removes | The column from both schema files, the `PendingFreezeCommentID` field, `ClearPendingFreeze`, `finishEarlierReleaseFreeze`, and `IsFrozenByEarlierRelease` with its headline list. |
+
+### `webhook_events.command_prior_pending_plan_id`
+
+| | |
+|---|---|
+| Step | 2. Removed from the code and from both schema files. Only v0.1.93 names the column: it writes it and selects it on every read of a delivery. |
+| Replaced by | Nothing. A command whose undisclosed pin is withdrawn clears it, and the operator plans again. The pin the command found before it is not restored. |
+| Why it is still read | It is not. |
+| Check before step 2 | None. Nothing ever read a value left in it. |
+| Cost if rows remain | None. |
+| Drop it | Once no pod runs v0.1.93. A v0.1.93 pod fails every delivery read after the drop. Until the drop, each MySQL boot refuses it and logs the refusal at warn level. On MySQL, run `storage plan --release <tag>`, then `storage apply --release <tag> --allow-unsafe`, with the tag of the release that no longer declares the column. On PostgreSQL, run `ALTER TABLE webhook_events DROP COLUMN command_prior_pending_plan_id;`. A MySQL deployment that sets `allow_destructive_schema_changes` and upgrades straight from v0.1.93 turns the setting off first, as [above](#retiring-a-column) describes. |
 
 ## Retired indexes
 

@@ -606,6 +606,8 @@ var knownDirectWriteAuthOperations = map[string]bool{
 	"freeze_create":      true,
 	"freeze_lift":        true,
 
+	"restore_pending_drop": true,
+
 	"freeze_override_approve": true,
 
 	"storage_schema_plan":  true,
@@ -2280,6 +2282,11 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     lock; the row waits for GitHub and the claim's attempt was refunded. A
 //     sustained rate means GitHub is unreachable and closed PRs keep their
 //     database locks until it answers.
+//   - "pr_not_found_deferred": a PR close cleanup got a 404 for the live
+//     pull request or its repository, so it released no lock; the row waits
+//     and the claim's attempt was refunded. A 404 can pass, but a sustained
+//     rate for one PR means GitHub no longer shows it to the App, and its
+//     lock stays held until an operator releases it.
 //   - "superseded": the claimed auto-plan delivery planned nothing, for one
 //     of two reasons. Either it was discarded without processing because a
 //     newer covering delivery exists for the same pull request, which
@@ -2302,6 +2309,7 @@ var knownWebhookDispatchOutcomes = map[string]bool{
 	"rate_limit_deferred":         true,
 	"command_not_driven_deferred": true,
 	"github_unavailable_deferred": true,
+	"pr_not_found_deferred":       true,
 	"superseded":                  true,
 	"released":                    true,
 	"lease_lost":                  true,

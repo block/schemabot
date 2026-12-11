@@ -8,6 +8,7 @@ to see what is changing across your fleet.
 |---|---|
 | Try SchemaBot for the first time | [Initialize your database](#initialize-your-database) or [try the demo](../README.md#quick-start) |
 | See what is in a database | [Read the live schema](#read-the-live-schema) |
+| Recover a dropped table | [List quarantined tables](#list-quarantined-tables) |
 | Make a schema change | [Plan and apply a change](#plan-and-apply-a-change) |
 | Check an ongoing change | [Follow progress and control the apply](#follow-and-control-a-change) |
 | Manage a PlanetScale deploy request | [Deploy, follow shards, and control cutover](#manage-planetscale-deploy-requests) |
@@ -326,6 +327,60 @@ Read [a stored plan](schema-intelligence.md#inspect-a-stored-plan) to see
 its DDL, or [change history](schema-intelligence.md#what-changed-in-this-database)
 to follow what actually ran. A plan and an apply have separate identifiers.
 
+### List quarantined tables
+
+When [pending drops](pending-drops.md) is on, a `DROP TABLE` moves the table
+into the `_pending_drops` database instead of dropping it. List what the
+quarantine holds for a database in one environment:
+
+```console
+$ schemabot pending-drops -d orders -e staging
+Pending drops on the server for orders (staging): 2 quarantined tables
+The quarantine belongs to the server, so it can hold other databases' tables.
+
+  20261208143022123_refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 22h (2026-12-15 14:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+  20261201090000000__line_items_new
+    Source:      not recorded
+    Quarantined: 7 days ago
+    Expires:     due now (2026-12-08 09:00 UTC). The cleaner drops it on its next pass.
+    Size:        ~0 rows, ~16.4 KB
+```
+
+`Source` and `Apply` come from the quarantine log. A copy with no log row, such
+as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
+past retention, `Expires` says whether the cleaner drops it, keeps it in
+dry-run mode, or does not reap this target. The quarantine belongs to the
+server, so the list shows every database's copies there, and targets that
+share a server list the same copies under each target's own count. Pass `--json` for the same
+list in a script. The list covers databases whose engine quarantines dropped tables, which today is MySQL.
+
+### Restore a quarantined table
+
+Restore a dropped table by its ID. The command renames every copy of the drop
+back, on every target of the database whose apply dropped it:
+
+```console
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
+Restored orders.refunds.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+```
+
+You name only the ID and the environment. SchemaBot finds the database from the
+apply that dropped the table and checks that you may change it. It checks every
+target before it renames on any, so a problem it can see in advance, such as a
+new `orders.refunds` already in place, restores nothing and says what to fix. A
+rename that fails after the checks leaves that target holding its copy. The
+output names it, the command exits non-zero, and running it again restores the
+rest. While an apply of the database can still run, the restore is refused,
+because the apply could drop the table again.
+
 ## Plan and apply a change
 
 This walkthrough adds an index to an existing `orders` table. You edit the
@@ -624,10 +679,55 @@ mirrored deployments, or removing all but the first, does not let the rollback
 through. An apply that ran one plan on every target is refused only if its
 targets are now each planned against their own schema.
 
+### Apply to some shards first
+
+A sharded target applies a schema change to every shard by default. When its
+engine can apply a plan to some shards before the rest, pass `--shard` to try
+the change on those shards first, then apply again without it to finish:
+
+```console
+$ schemabot apply -s ./schema -e production --shard=-80
+...
+Shards: -80 (an apply of this plan runs on these shards alone; apply again without --shard to finish)
+
+Do you want to apply these changes? Only 'yes' will be accepted: yes
+```
+
+`--shard` takes a comma-separated list, as in `--shard=-80,80-c0`, and can
+also be repeated. A shard name that starts with `-` is joined to the flag with
+`=`. `plan` takes the same flag and needs `-e` with it. A shard name selects
+that shard in every namespace the plan changes it in. The PR comment commands
+take it the same way: `schemabot apply -e production --shard=-80,80-c0`.
+
+The apply runs on the named shards alone and holds back the work that has to
+wait until every shard has the change. The apply without `--shard` plans again,
+finds the first shards already done, and runs the rest of the shards and the
+held work. Like a narrowed target, a plan or apply narrowed to shards never
+records a passing GitHub check result.
+
+The server refuses `--shard` when the engine applies every shard together, when
+the environment has more than one target, together with `--target`, for a
+shard the plan does not change, and when the shards named are every shard the
+plan changes, since then nothing is left for a second apply. The CLI refuses
+`plan --shard` and `apply --shard` together with `--repository` and
+`--pull-request` before anything is sent, and names the PR comment to use
+instead, since only an apply from the comment keeps the pull request's check
+blocked until every shard has the change. A space after a comma in the list is
+not part of a
+shard name.
+
+An apply narrowed to shards cannot be rolled back. To undo it, take the change
+out of the schema files and apply that without `--shard`: only the shards the
+narrowed apply changed differ from those files, so that apply changes only
+them.
+
 ### Understand a refusal
 
 Changes classified as unsafe require an explicit `--allow-unsafe` opt-in.
-Review the exact DDL and its consequences before providing it. Some changes
+Review the exact DDL and its consequences before providing it. On Vitess, a
+column drop approved this way runs as instant DDL, so it takes effect at once
+and has no revert window. Apply with `--defer-cutover` to keep one; see
+[The revert window](vitess.md#the-revert-window). Some changes
 are unsupported or blocked by the engine; the flag does not make them valid.
 `apply` and `rollback` refuse a blocked plan before they check or take a lock
 or ask for confirmation, for a single target, the whole rollout, or `--target`

@@ -18,7 +18,7 @@ import (
 // renders for a statement on "users", written out in full so a wording change
 // is a reviewed change.
 var plannerRefusalSentences = map[planner.Reason]string{
-	planner.ReasonNotNullWithoutDefault:  `statement for table "users" is refused: it adds a NOT NULL column with no default, but the table has rows that would hold NULL. Give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change, then plan again`,
+	planner.ReasonNotNullWithoutDefault:  "statement for table \"users\" is refused: it adds a `NOT NULL` column with no default, but the table has rows that would hold `NULL`. Give the column a default, or add it nullable, fill every row, and set `NOT NULL` in a later change, then plan again",
 	planner.ReasonReplicaIdentity:        `statement for table "users" is refused: it drops the index, key, or column the table's replica identity uses, which makes every UPDATE and DELETE on the table fail while a publication publishes them. Point the table's replica identity at another index outside SchemaBot with ALTER TABLE ... REPLICA IDENTITY, then plan again`,
 	planner.ReasonCascadingDrop:          `statement for table "users" is refused: it drops with CASCADE, which also drops the views, policies, and foreign keys that depend on what it drops, none of which the plan shows. Drop each dependent object as its own change, and remove CASCADE, then plan again`,
 	planner.ReasonColumnLimit:            `statement for table "users" is refused: it adds a column to a table that has used all 1600 of PostgreSQL's column numbers, and a dropped column keeps its number until its table is rebuilt. Copy the table into a new one, which gives back the numbers its dropped columns hold (VACUUM FULL does not), then plan again`,
@@ -81,7 +81,7 @@ func TestPlannerRefusalReasonJoinsDistinctReasons(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:    engine.ExecutionModeBlocked,
 		encoded: true,
-		reason: `statement for table "users" is refused: it adds a NOT NULL column with no default, but the table has rows that would hold NULL. Give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change ‖ ` +
+		reason: "statement for table \"users\" is refused: it adds a `NOT NULL` column with no default, but the table has rows that would hold `NULL`. Give the column a default, or add it nullable, fill every row, and set `NOT NULL` in a later change ‖ " +
 			`it uses an operation SchemaBot's PostgreSQL support has no safe way to run. Make the change outside SchemaBot through a separately reviewed process, then plan again`,
 	}, got)
 }
@@ -124,7 +124,7 @@ func TestPlannerRefusalReasonJoinsDependentObjectsAndOtherReasons(t *testing.T) 
 		mode:    engine.ExecutionModeBlocked,
 		encoded: true,
 		reason: `statement for table "users" is refused: it changes or drops a column that view "public"."user_emails" reads. Drop or redefine the view outside SchemaBot ‖ ` +
-			`it adds a NOT NULL column with no default, but the table has rows that would hold NULL. Give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change, then plan again`,
+			"it adds a `NOT NULL` column with no default, but the table has rows that would hold `NULL`. Give the column a default, or add it nullable, fill every row, and set `NOT NULL` in a later change, then plan again",
 	}, executionVerdict(pgplan.FormatVersion, "", st, "public", "users", nil))
 }
 
@@ -177,7 +177,7 @@ func TestPlannerRefusalNamesTheTablesAtTheColumnLimit(t *testing.T) {
 // again. A column whose domain makes it NOT NULL cannot be added nullable
 // first, so it gets the way through the domain's base type instead.
 func TestPlannerRefusalReasonNamesTheNotNullColumn(t *testing.T) {
-	cause := `statement for table "users" is refused: it adds NOT NULL column "tier" with no default, but the table has rows that would hold NULL`
+	cause := "statement for table \"users\" is refused: it adds `NOT NULL` column \"tier\" with no default, but the table has rows that would hold `NULL`"
 	for _, tc := range []struct {
 		name     string
 		decision planner.Decision
@@ -186,7 +186,7 @@ func TestPlannerRefusalReasonNamesTheNotNullColumn(t *testing.T) {
 		{
 			name:     "plain type",
 			decision: planner.Decision{Route: planner.RouteRefuse, Reason: planner.ReasonNotNullWithoutDefault, Column: "tier"},
-			want:     cause + ". Give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change, then plan again",
+			want:     cause + ". Give the column a default, or add it nullable, fill every row, and set `NOT NULL` in a later change, then plan again",
 		},
 		{
 			name:     "domain that makes it NOT NULL",

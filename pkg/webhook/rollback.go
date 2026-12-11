@@ -411,9 +411,8 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	// withdrawn when the record cannot be written.
 	if result.Delivery != nil {
 		if err := h.webhookEventStore().RecordCommandPlan(ctx, result.Delivery.ID, result.Delivery.LeaseToken, storage.WebhookCommandPlan{
-			PlanID:             planResp.PlanID,
-			PriorPendingPlanID: observedPin,
-			LockOwner:          lockOwner,
+			PlanID:    planResp.PlanID,
+			LockOwner: lockOwner,
 		}); err != nil {
 			h.logger.Error("failed to record the pinned rollback plan on the delivery; withdrawing the pin, which no later attempt could find",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID, "error", err)...)
@@ -734,7 +733,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 		Database:         database,
 		Environment:      environment,
 		RequestedBy:      requestedBy,
-		OperationsAtOnce: h.operationsAtOnce(),
+		OperationsAtOnce: h.plannedOperationsAtOnce(environment, plannedDeployments(planResp, nil)...),
 		DatabaseType:     dbType,
 		IsMySQL:          dbType == "mysql",
 		ApplyID:          sourceApplyID,
@@ -1714,7 +1713,7 @@ func rollbackPlanUnsafeChanges(plan *storage.Plan) []templates.UnsafeChangeData 
 // an unlock, a newer rollback, or an apply re-pinned it. Nothing ran, and the
 // plan the operator reviewed is no longer the one the lock names, so the
 // recovery is a fresh rollback plan rather than re-confirming.
-const msgRollbackLockIntentChanged = "The pending rollback changed while this command was running. The rollback was rejected and nothing was applied; run the rollback command again to review a fresh rollback plan before confirming."
+const msgRollbackLockIntentChanged = "The pending rollback changed while this command was running. The rollback was rejected and nothing was applied. Run the rollback command again to review a fresh rollback plan before confirming."
 
 // rollbackExecutionErrorMessage renders the PR-facing detail for a failed
 // rollback dispatch. It shares the apply renderer so a rollback rejected for a
@@ -1791,7 +1790,7 @@ func (h *Handler) rollbackConfirmPlanForPR(ctx context.Context, repo string, pr 
 			return nil, nil, rollbackConfirmRefusal("rollback lock %s/%s has mismatched pinned plan: %s", lock.DatabaseName, lock.DatabaseType, mismatch)
 		}
 		if matchedPlan != nil {
-			return nil, nil, rollbackConfirmRefusal("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment)
+			return nil, nil, rollbackConfirmRefusal("multiple rollback plans are pending for environment %s. Cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment)
 		}
 		matchedLock = lock
 		matchedPlan = plan

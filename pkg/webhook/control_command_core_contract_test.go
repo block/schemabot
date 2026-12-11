@@ -183,7 +183,7 @@ func TestControlCommandCoreAuthoredRefusalIsTerminal(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, retry, "a refusal the requester can act on must not be re-driven")
 	body := requireComment(t, comments, "stop refusal comment")
-	assert.Contains(t, body, "stop is not supported for this schema change; use cancel to permanently cancel it")
+	assert.Contains(t, body, "stop is not supported for this schema change. Use cancel to permanently cancel it")
 }
 
 // Once the operation has returned without an error it has been decided, and a

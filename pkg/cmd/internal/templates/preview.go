@@ -98,6 +98,9 @@ const (
 	PreviewPullRateLimitedResponse PreviewType = "pull_rate_limited_response" // API: the 429 a service caller reads off the wire
 	PreviewRateLimitAll            PreviewType = "rate_limit_all"             // Show all rate limit previews
 
+	// Pending drops previews
+	PreviewPendingDropsAll PreviewType = "pending_drops_all" // CLI: the tables a database's servers hold in quarantine, and restores from it
+
 	// Lint and unsafe previews
 	PreviewLintViolations PreviewType = "lint_violations" // Lint violations output
 	PreviewUnsafeBlocked  PreviewType = "unsafe_blocked"  // Unsafe changes blocked
@@ -131,6 +134,7 @@ const (
 	PreviewCommentPlanEnumLabelKept            PreviewType = "comment_plan_enum_label_kept"            // PostgreSQL plan with nothing to run that keeps a dropped enum label
 	PreviewCommentPlanRollbackBlockers         PreviewType = "comment_plan_rollback_blockers"          // PostgreSQL plan whose apply cannot be rolled back, and why
 	PreviewCommentPlanIgnoreTables             PreviewType = "comment_plan_ignore_tables"              // Clean plan with a live table withheld by ignore_tables
+	PreviewCommentPlanIgnoreTablesSharded      PreviewType = "comment_plan_ignore_tables_sharded"      // Clean plan whose shard schemas share one ignore_tables line
 	PreviewCommentPlanDropTables               PreviewType = "comment_plan_drop_tables"                // Plan dropping a leftover "_" table named by drop_tables
 	PreviewCommentPlanDropTablesUnmatched      PreviewType = "comment_plan_drop_tables_unmatched"      // Clean plan whose drop_tables entry names no table
 	PreviewCommentPlanWhoCanApply              PreviewType = "comment_plan_who_can_apply"              // Plan listing who can run the apply under PR command authorization
