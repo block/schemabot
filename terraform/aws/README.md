@@ -75,12 +75,11 @@ To try SchemaBot first, [`schemabot aws create`](../../docs/aws.md) runs this mo
 
 ## Try a change before it is released
 
-`schemabot aws create` uses the module and image of the CLI's own release. To run a checkout of this repository instead, build the image from it, then point `create` at the image and at the checkout's module:
+`schemabot aws create` uses the module and image of the CLI's own release. A CLI built from a checkout of this repository, run inside that checkout, builds the server from it instead and uses the module beside it:
 
 ```bash
 make build
-image=$(scripts/aws-dev-image.sh)
-bin/schemabot aws create --image "$image" --module-source "$PWD/terraform/aws"
+bin/schemabot aws create
 ```
 
-`scripts/aws-dev-image.sh` needs Docker with `buildx`. It pushes the image to an ECR repository named `schemabot-dev` in your account, which `aws destroy` leaves behind; delete it with `aws ecr delete-repository --repository-name schemabot-dev --force`. Run `create` again after a change to pick it up: Terraform copies the module from the checkout on every run.
+The plan says `Image  built from this checkout at <commit>`, and the first step builds and pushes the image with `scripts/aws-dev-image.sh`, which needs Docker with `buildx` and the AWS CLI. It pushes to an ECR repository named `schemabot-dev` in your account, which `aws destroy` leaves behind; delete it with `aws ecr delete-repository --repository-name schemabot-dev --force`. Run `create` again after a change to pick it up. `--image` and `--module-source` replace either one.
