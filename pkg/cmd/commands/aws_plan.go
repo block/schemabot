@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -19,6 +20,9 @@ import (
 // awsStyles are the colors the aws commands draw with. On a stream that is
 // not a color terminal every style renders plain text.
 type awsStyles struct {
+	// ui is the shared CLI palette the styles below come from, kept for the
+	// heading, which it draws whole.
+	ui     termui.Styles
 	bold   lipgloss.Style
 	faint  lipgloss.Style
 	blue   lipgloss.Style
@@ -26,6 +30,9 @@ type awsStyles struct {
 	amber  lipgloss.Style
 	red    lipgloss.Style
 	border lipgloss.Style
+	sky    lipgloss.Style
+	violet lipgloss.Style
+	pink   lipgloss.Style
 }
 
 func newAWSStyles(out io.Writer) awsStyles {
@@ -47,6 +54,7 @@ func awsStylesFrom(t termui.Styles) awsStyles {
 		return st.Foreground(t.Profile.Convert(st.GetForeground()))
 	}
 	return awsStyles{
+		ui:     t,
 		bold:   fit(t.Bold),
 		faint:  fit(t.Muted),
 		blue:   fit(t.Accent),
@@ -54,7 +62,16 @@ func awsStylesFrom(t termui.Styles) awsStyles {
 		amber:  fit(t.Warning),
 		red:    fit(t.Danger),
 		border: fit(t.Slate),
+		sky:    fit(t.Sky),
+		violet: fit(t.Violet),
+		pink:   fit(t.Pink),
 	}
+}
+
+// strong is st in bold. Without color it stays plain, as every aws style
+// does, so text printed to a file or a pipe carries no escapes.
+func (s awsStyles) strong(st lipgloss.Style) lipgloss.Style {
+	return st.Inherit(s.bold)
 }
 
 // awsCreatePlan is everything create shows before it asks to go ahead.
@@ -77,10 +94,21 @@ type awsCreatePlan struct {
 // 80-column terminal.
 const awsPlanWidth = 70
 
+// heading is the one-line SchemaBot heading the create wizard opens with,
+// reduced to the colors the output can show, as every other style here is.
+func (s awsStyles) heading(task string) string {
+	var b strings.Builder
+	if _, err := fmt.Fprint(s.ui.Writer(&b), s.ui.Brand(task)); err != nil {
+		slog.Debug("drawing the plain heading", "error", err)
+		return "SchemaBot  /  " + task
+	}
+	return b.String()
+}
+
 // renderAWSPlan draws the account check and the plan box.
 func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 	var b strings.Builder
-	b.WriteString("\n  " + s.bold.Inherit(s.blue).Render("SchemaBot") + s.faint.Render("  ›  aws create") + "\n\n")
+	b.WriteString("\n  " + s.heading("create on AWS") + "\n\n")
 
 	account := s.bold.Render(formatAWSAccount(p.Identity.Account))
 	if p.Identity.Alias != "" {
@@ -92,7 +120,12 @@ func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 	_, _ = fmt.Fprintf(&b, "  %s %-9s %s  %s\n", check, "Region", s.bold.Render(p.Setup.Region),
 		s.faint.Render(p.Identity.RegionSource+" · --region changes it"))
 	b.WriteString("\n")
+	b.WriteString(renderAWSPlanBox(s, p))
+	return b.String()
+}
 
+// renderAWSPlanBox draws the box of what create makes and what it costs.
+func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
 	sign, verb := s.green.Render("+"), "Creates"
 	if p.Updating {
 		sign, verb = s.amber.Render("~"), "Updates "+p.Setup.Name
@@ -120,20 +153,19 @@ func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 	var body []string
 	body = append(body, "")
 	for _, r := range rows {
-		left := fmt.Sprintf("%s %s %s", r.sign, s.bold.Render(padRight(r.name, 20)), s.faint.Render(r.detail))
-		body = append(body, joinEnds(left, r.cost, awsPlanWidth-4))
+		left := fmt.Sprintf("%s %s %s", r.sign, s.strong(s.sky).Render(padRight(r.name, 20)), s.faint.Render(r.detail))
+		body = append(body, joinEnds(left, s.amber.Render(r.cost), awsPlanWidth-4))
 	}
 	body = append(body, "")
 	total := awsdeploy.TotalHourly(costs)
 	body = append(body, fmt.Sprintf("%s %s %s %s", s.faint.Render(padRight("Cost", 7)),
-		s.bold.Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
-		s.bold.Render(fmt.Sprintf("≈ $%.0f a month", total*awsdeploy.HoursPerMonth))))
+		s.strong(s.amber).Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
+		s.strong(s.amber).Render(fmt.Sprintf("≈ $%.0f a month", total*awsdeploy.HoursPerMonth))))
 	body = append(body, s.faint.Render(padRight("", 7)+" on-demand prices, billed to this account"))
 	body = append(body, s.faint.Render(padRight("Image", 7))+" "+p.Image)
-	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.blue.Render(p.Undo))
+	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.pink.Render(p.Undo))
 	body = append(body, "")
-	b.WriteString(drawBox(s, verb, body, awsPlanWidth))
-	return b.String()
+	return drawBox(s, verb, body, awsPlanWidth)
 }
 
 // monthly writes a monthly cost the way the plan shows it.
@@ -149,7 +181,7 @@ func monthly(dollars float64) string {
 func drawBox(s awsStyles, title string, lines []string, width int) string {
 	var b strings.Builder
 	top := "╭─ " + title + " " + strings.Repeat("─", max(0, width-lipgloss.Width(title)-3)) + "╮"
-	b.WriteString("  " + s.border.Render("╭─ ") + s.bold.Render(title) + s.border.Render(strings.TrimPrefix(top, "╭─ "+title)) + "\n")
+	b.WriteString("  " + s.border.Render("╭─ ") + s.strong(s.blue).Render(title) + s.border.Render(strings.TrimPrefix(top, "╭─ "+title)) + "\n")
 	for _, line := range lines {
 		pad := max(0, width-2-lipgloss.Width(line))
 		b.WriteString("  " + s.border.Render("│") + "  " + line + strings.Repeat(" ", pad) + s.border.Render("│") + "\n")

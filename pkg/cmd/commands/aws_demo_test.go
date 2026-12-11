@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+
 	"github.com/block/schemabot/pkg/awsdeploy"
 )
 
@@ -20,7 +22,7 @@ import (
 // takes seconds here.
 //
 // scripts/render-aws-create-demo.sh builds this into a binary and records it
-// in a terminal, where it reads the consent from the keyboard. It exits the
+// in a terminal, where the wizard reads its keys from the keyboard. It exits the
 // process when it is done, so the recording ends on the CLI's own output
 // rather than on the test runner's.
 func TestAWSCreateDemo(t *testing.T) {
@@ -28,33 +30,30 @@ func TestAWSCreateDemo(t *testing.T) {
 	style := newAWSStyles(out)
 	ctx := t.Context()
 
-	identity, err := withSpinner(out, "Checking your AWS sign-in", func() (awsIdentity, error) {
-		time.Sleep(1200 * time.Millisecond)
+	whoAmI := func() (awsIdentity, error) {
+		time.Sleep(1500 * time.Millisecond)
 		return awsIdentity{
+			Config:       aws.Config{Region: "us-west-2"},
 			Account:      "123456789012",
 			Alias:        "acme-dev",
 			ARN:          "arn:aws:sts::123456789012:assumed-role/Admin/alex",
 			RegionSource: "from AWS profile default",
 		}, nil
-	})
-	if err != nil {
-		t.Fatalf("sign in: %v", err)
 	}
-	setup := awsSetup{Settings: awsdeploy.Settings{Name: "schemabot", Region: "us-west-2", Engine: "postgres"}, Profile: awsProfileName}
-	plan := awsCreatePlan{
-		Identity:       identity,
-		Setup:          setup,
-		Image:          "ghcr.io/block/schemabot:v0.1.92",
-		ConnectsGitHub: true,
-		Undo:           "schemabot aws destroy",
+	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+		time.Sleep(600 * time.Millisecond)
+		return awsCreatePlan{
+			Identity: identity,
+			Setup:    awsSetup{Settings: awsdeploy.Settings{Name: "schemabot", Region: "us-west-2", Engine: engine}, Profile: awsProfileName},
+			Image:    "ghcr.io/block/schemabot:v0.1.92",
+			Undo:     "schemabot aws destroy",
+			// A fresh run at a terminal connects a GitHub App, so the plan
+			// lists it.
+			ConnectsGitHub: true,
+		}, nil, nil
 	}
-	_, _ = fmt.Fprint(out, renderAWSPlan(style, plan))
-	ok, err := confirm(os.Stdin, out, awsConsentQuestion(style, plan))
-	if err != nil {
-		t.Fatalf("read the consent: %v", err)
-	}
-	if !ok {
-		os.Exit(1)
+	if _, _, err := runAWSCreateWizard(ctx, awsWizardInput{whoAmI: whoAmI, prepare: prepare}); err != nil {
+		t.Fatalf("run the wizard: %v", err)
 	}
 
 	steps := []awsStep{
@@ -78,7 +77,6 @@ func TestAWSCreateDemo(t *testing.T) {
 			return nil
 		}},
 	}
-	_, _ = fmt.Fprintln(out)
 	if err := runAWSSteps(ctx, out, "/Users/alex/.schemabot/aws/schemabot/create.log", steps); err != nil {
 		t.Fatalf("run the steps: %v", err)
 	}
