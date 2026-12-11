@@ -4729,11 +4729,14 @@ func (c *LocalClient) Progress(ctx context.Context, req *ternv1.ProgressRequest)
 // them once for all the operations it answers.
 func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressReads, applyOperationID string) (*ternv1.ProgressResponse, error) {
 	apply := reads.apply
-	tasks := reads.tasks
 	scopedOp, err := reads.scopeOperation(ctx, c, applyOperationID)
 	if err != nil {
 		return nil, err
 	}
+	if err := reads.tasksNoOlderThanVerdict(ctx, c, scopedOp); err != nil {
+		return nil, err
+	}
+	tasks := reads.tasks
 	if scopedOp != nil {
 		tasks = tasksForOperation(tasks, scopedOp.ID)
 		if len(tasks) == 0 {
