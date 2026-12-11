@@ -465,7 +465,7 @@ func TestRunAsksToReloadASuspendedInstall(t *testing.T) {
 		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
 		VerifyInstallation: func(_ context.Context, _ Saved, id int64) (Installation, error) {
 			if verified.Add(1) == 1 {
-				return Installation{}, fmt.Errorf("installation %d: %w", id, errInstallationSuspended)
+				return Installation{}, fmt.Errorf("installation %d: %w", id, ErrInstallationSuspended)
 			}
 			return Installation{ID: id, Account: "acme-corp", AccountIsOrg: true, AllRepos: true}, nil
 		},

@@ -464,7 +464,7 @@ func (f *flow) installedCallback(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), exchangeTimeout)
 	defer cancel()
 	inst, err := f.cfg.VerifyInstallation(ctx, saved, id)
-	if errors.Is(err, errInstallationSuspended) {
+	if errors.Is(err, ErrInstallationSuspended) {
 		slog.Warn("the GitHub App installation is suspended", "app", saved.App.Slug, "installation_id", id, "error", err)
 		f.renderMessage(w, http.StatusConflict, 2, "SchemaBot is installed but suspended",
 			"Unsuspend it in the account's GitHub App settings, then reload this page.")
