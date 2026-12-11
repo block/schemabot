@@ -75,11 +75,11 @@ To try SchemaBot first, [`schemabot aws create`](../../docs/aws.md) runs this mo
 
 ## Try a change before it is released
 
-`schemabot aws create` uses the module and image of the CLI's own release. A CLI built from a checkout of this repository, run inside that checkout, builds the server from it instead and uses the module beside it:
+`schemabot aws create` never builds anything. A release of the CLI, such as the one Homebrew installs, uses the module and image of its own tag. Any other build runs the newest image of main, and run inside a checkout of this repository it uses the module beside it, which Terraform reads from disk:
 
 ```bash
 make build
 bin/schemabot aws create
 ```
 
-The plan says `Image  built from this checkout at <commit>`, and the first step builds and pushes the image with `scripts/aws-dev-image.sh`, which needs Docker with `buildx` and the AWS CLI. It pushes to an ECR repository named `schemabot-dev` in your account, which `aws destroy` leaves behind; delete it with `aws ecr delete-repository --repository-name schemabot-dev --force`. Run `create` again after a change to pick it up. `--image` and `--module-source` replace either one.
+The plan's image row says `ghcr.io/block/schemabot:latest (main, sha256:…)`: create pins the service to the digest `latest` has when it runs, so running `create` again rolls it to the newest build and picks up a change to the module. `--image` runs another image, such as one you pushed yourself, and `--module-source` another module.

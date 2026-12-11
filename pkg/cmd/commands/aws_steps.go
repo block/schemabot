@@ -23,7 +23,10 @@ type awsStep struct {
 	// Hint is shown under the step while it runs, such as how long it
 	// usually takes.
 	Hint string
-	Run  func(ctx context.Context, r awsStepReport) error
+	// Tracks is true for a step that runs a Terraform apply and reports
+	// its resources as they change.
+	Tracks bool
+	Run    func(ctx context.Context, r awsStepReport) error
 }
 
 // awsStepReport is how a running step tells the list what it is doing.
@@ -206,7 +209,7 @@ func (m *awsStepList) render() string {
 		}
 		b.WriteString(strings.TrimRight(line, " ") + "\n")
 		if state.status == awsStepRunning {
-			b.WriteString(m.runningDetail(step))
+			b.WriteString(m.runningDetail(step, state.started))
 		}
 	}
 	switch {
@@ -220,9 +223,18 @@ func (m *awsStepList) render() string {
 	return b.String()
 }
 
+// sameTick is how long something that started during a step has run,
+// counted in the step's own seconds, so its time and the step's tick
+// together rather than a fraction of a second apart.
+func sameTick(now, stepStarted, started time.Time) time.Duration {
+	return now.Sub(stepStarted) - started.Sub(stepStarted).Truncate(time.Second)
+}
+
 // runningDetail is drawn under the running step: Terraform's progress as a
-// bar, the resource it has worked on longest, and the step's hint.
-func (m *awsStepList) runningDetail(step awsStep) string {
+// bar, the resource it has worked on longest, and the step's hint. Before
+// Terraform starts on any resource, it says Terraform is working out the
+// changes, so the wait has a reason.
+func (m *awsStepList) runningDetail(step awsStep, started time.Time) string {
 	s := m.styles
 	var lines []string
 	if m.total > 0 {
@@ -231,11 +243,14 @@ func (m *awsStepList) runningDetail(step awsStep) string {
 	}
 	if len(m.working) > 0 {
 		longest := m.working[0]
-		line := fmt.Sprintf("%s %s · %s", actionVerb(longest.Action), longest.Label, termui.Elapsed(m.now().Sub(longest.Started)))
+		line := fmt.Sprintf("%s %s · %s", actionVerb(longest.Action), longest.Label, termui.Elapsed(sameTick(m.now(), started, longest.Started)))
 		if more := len(m.working) - 1; more > 0 {
 			line += fmt.Sprintf(" · %d more", more)
 		}
 		lines = append(lines, s.Muted.Render(line))
+	}
+	if step.Tracks && m.total == 0 && len(m.working) == 0 {
+		lines = append(lines, s.Muted.Render("Terraform is working out what to change"))
 	}
 	if step.Hint != "" {
 		lines = append(lines, s.Muted.Render(step.Hint))
@@ -285,6 +300,11 @@ func (r awsStepSender) Resources(done, total int, working []awsResourceWork) {
 	r.send(awsStepResourcesMsg{done: done, total: total, working: working})
 }
 
+// errAWSStepsStopped is the operator stopping the steps with ctrl+c. It is
+// not a failure: what the steps made so far stays, and running them again
+// picks up from there.
+var errAWSStepsStopped = errors.New("stopped with ctrl+c")
+
 // runAWSSteps runs the steps in order and stops at the first that fails.
 // On a terminal it draws them as an animated list; anywhere else it prints a
 // line as each starts and finishes.
@@ -297,7 +317,26 @@ func runAWSSteps(ctx context.Context, out *os.File, logPath string, steps []awsS
 	model := newAWSStepList(termui.ForOutput(out), steps, logPath, cancel)
 	model.started = make(chan struct{})
 	program := tea.NewProgram(model, tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithoutSignalHandler(), tea.WithColorProfile(model.styles.Profile))
-	return runAWSStepProgram(runCtx, cancel, steps, model.started, program)
+	return model.result(runAWSStepProgram(runCtx, cancel, steps, model.started, program))
+}
+
+// stoppedBySignal marks err as errAWSStepsStopped when the command's
+// context was cancelled, which is how ctrl+c or SIGTERM reaches the steps
+// when no screen reads the keys. A deadline is a failure, not a stop.
+func stoppedBySignal(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return fmt.Errorf("%w: %w", errAWSStepsStopped, err)
+	}
+	return err
+}
+
+// result is how the steps ended: err as it is, or, when the operator
+// pressed ctrl+c, err marked as errAWSStepsStopped.
+func (m *awsStepList) result(err error) error {
+	if err != nil && m.stopping {
+		return fmt.Errorf("%w: %w", errAWSStepsStopped, err)
+	}
+	return err
 }
 
 // awsStepProgram is the part of a Bubble Tea program the step runner uses,
@@ -365,7 +404,7 @@ func runAWSStepsPlain(ctx context.Context, out io.Writer, steps []awsStep) error
 		elapsed := formatStepDuration(time.Since(started))
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "✗ %s (%s)\n", step.Title, elapsed)
-			return err
+			return stoppedBySignal(ctx, err)
 		}
 		if note != "" {
 			note = ", " + note

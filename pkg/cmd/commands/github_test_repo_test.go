@@ -63,6 +63,8 @@ func (g *fakeGH) run(_ context.Context, stdin []byte, args ...string) ([]byte, e
 		return []byte(`{"sha":"commit"}`), nil
 	case call == "api --method PATCH repos/acme-corp/schemabot-test-2/git/refs/heads/main --input -":
 		return []byte(`{}`), nil
+	case call == "api --method PATCH repos/acme-corp/schemabot-test-2 --input -":
+		return []byte(`{}`), nil
 	}
 	return nil, errors.New("unexpected gh call: " + call)
 }
@@ -163,6 +165,7 @@ func TestCreateTestRepoPushesSchemaFiles(t *testing.T) {
 	assert.Equal(t, "tree", commit["tree"])
 	assert.Equal(t, []any{"base"}, commit["parents"])
 	assert.Equal(t, map[string]any{"sha": "commit"}, gh.inputs["api --method PATCH repos/acme-corp/schemabot-test-2/git/refs/heads/main --input -"])
+	assert.Equal(t, map[string]any{"allow_update_branch": true}, gh.inputs["api --method PATCH repos/acme-corp/schemabot-test-2 --input -"], "pull requests offer to update their branch")
 }
 
 // An owner with every candidate name taken gets an error naming the range,

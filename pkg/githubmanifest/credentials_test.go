@@ -1,6 +1,7 @@
 package githubmanifest
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -65,6 +66,15 @@ func TestSaveWritesPrivateFiles(t *testing.T) {
 		Owner: "acme-corp", OwnerIsOrg: true,
 	}, app)
 	assert.Equal(t, app, saved.App)
+
+	// The logo is saved for the user to upload in the App's settings.
+	assert.Equal(t, filepath.Join(dir, "logo.png"), saved.Logo)
+	logo, err := os.ReadFile(saved.Logo)
+	require.NoError(t, err)
+	assert.True(t, bytes.HasPrefix(logo, []byte("\x89PNG\r\n\x1a\n")), "the logo is a PNG")
+	read, err := ReadSaved(dir)
+	require.NoError(t, err)
+	assert.Equal(t, saved.Logo, read.Logo, "reading the App back finds its logo")
 
 	entries, err := os.ReadDir(root)
 	require.NoError(t, err)

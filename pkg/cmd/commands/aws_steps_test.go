@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -50,6 +51,47 @@ func TestAWSStepList_View(t *testing.T) {
 
 	m.Update(awsStepEndMsg{index: 1, err: errors.New("quota exceeded")})
 	assert.Contains(t, m.render(), "✗ Create SchemaBot and its database")
+}
+
+// A resource's time and its step's time tick on the same frame: the step
+// below started 17.4 seconds before the server update, and the two always
+// read 17 seconds apart.
+func TestAWSStepList_ResourceTimeTicksWithTheStep(t *testing.T) {
+	start := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	now := start
+	steps := []awsStep{{Title: "Update SchemaBot", Tracks: true}}
+	m := newAWSStepList(termui.New(io.Discard, false), steps, "/tmp/create.log", func() {})
+	m.now = func() time.Time { return now }
+	m.Update(awsStepStartMsg{index: 0})
+	m.Update(awsStepResourcesMsg{total: 1, working: []awsResourceWork{
+		{Label: "the SchemaBot server", Action: "update", Started: start.Add(17400 * time.Millisecond)},
+	}})
+	for _, tc := range []struct {
+		at             time.Duration
+		step, resource string
+	}{
+		{46200 * time.Millisecond, "46s", "29s"},
+		{46900 * time.Millisecond, "46s", "29s"},
+		{47 * time.Second, "47s", "30s"},
+	} {
+		now = start.Add(tc.at)
+		view := m.render()
+		assert.Contains(t, view, "Update SchemaBot   ", tc.at)
+		assert.Regexp(t, `Update SchemaBot +`+tc.step+`\n`, view, tc.at)
+		assert.Contains(t, view, "updating the SchemaBot server · "+tc.resource, tc.at)
+	}
+}
+
+// Before Terraform starts on any resource, the step says Terraform is
+// working out what to change, so the wait has a reason.
+func TestAWSStepList_SaysTerraformIsPlanning(t *testing.T) {
+	steps := []awsStep{{Title: "Update SchemaBot", Tracks: true}, {Title: "Load the shop sample"}}
+	m := newAWSStepList(termui.New(io.Discard, false), steps, "/tmp/create.log", func() {})
+	m.Update(awsStepStartMsg{index: 0})
+	assert.Contains(t, m.render(), "└ Terraform is working out what to change")
+	m.Update(awsStepEndMsg{index: 0})
+	m.Update(awsStepStartMsg{index: 1})
+	assert.NotContains(t, m.render(), "working out", "a step that runs no apply has nothing to plan")
 }
 
 // ctrl+c stops the steps by cancelling them, which interrupts Terraform
@@ -170,4 +212,54 @@ func TestAWSStepsWaitForTheScreen(t *testing.T) {
 	opened := &fakeStepProgram{started: make(chan struct{}), finished: make(chan struct{})}
 	require.NoError(t, runAWSStepProgram(ctx, cancel, steps, opened.started, opened))
 	assert.True(t, ran, "the steps run once the screen is up")
+}
+
+// ctrl+c is the operator stopping create, not a failure: the steps' error
+// is marked as stopped, and create says what stays and the two ways on
+// instead of printing an error. A step that fails on its own stays an error.
+func TestAWSStepsStoppedWithCtrlCIsNotAnError(t *testing.T) {
+	failed := newAWSStepList(termui.New(io.Discard, false), []awsStep{{Title: "Create SchemaBot and its database"}}, "/tmp/create.log", func() {})
+	assert.NotErrorIs(t, failed.result(errors.New("apply failed")), errAWSStepsStopped)
+
+	stopped := newAWSStepList(termui.New(io.Discard, false), []awsStep{{Title: "Create SchemaBot and its database"}}, "/tmp/create.log", func() {})
+	stopped.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	require.ErrorIs(t, stopped.result(context.Canceled), errAWSStepsStopped)
+	assert.NoError(t, stopped.result(nil), "steps that finished before the stop took effect succeeded")
+
+	var out bytes.Buffer
+	printAWSStopped(&out, newAWSStyles(&bytes.Buffer{}), "schemabot aws create", "schemabot aws destroy", "/Users/alex/.schemabot/aws/schemabot/create.log")
+	assert.Equal(t, "\n  Stopped. Anything create made so far stays in your AWS account.\n"+
+		"  Run schemabot aws create again to finish from where it stopped, or schemabot aws destroy to remove it.\n"+
+		"  The full log is in /Users/alex/.schemabot/aws/schemabot/create.log\n", out.String())
+	assert.NotContains(t, out.String(), "Error")
+}
+
+// A failed step says how to finish from where it failed before the error
+// itself, which the command's caller prints.
+func TestAWSFailedCreateSaysHowToFinish(t *testing.T) {
+	var out bytes.Buffer
+	printAWSFailed(&out, newAWSStyles(&bytes.Buffer{}), "schemabot aws create", "schemabot aws destroy", "/Users/alex/.schemabot/aws/schemabot/create.log")
+	assert.Equal(t, "\n  Run schemabot aws create again to finish from where it stopped, or schemabot aws destroy to remove it.\n"+
+		"  The full log is in /Users/alex/.schemabot/aws/schemabot/create.log\n", out.String())
+}
+
+// With the output redirected there is no screen to read ctrl+c, so the
+// signal cancels the command's context instead. A step that fails because
+// of it is a stop too; a step that fails on a deadline is still a failure.
+func TestAWSPlainStepsStoppedBySignalAreNotAnError(t *testing.T) {
+	waits := []awsStep{{Title: "Create SchemaBot and its database", Run: func(ctx context.Context, _ awsStepReport) error {
+		<-ctx.Done()
+		return fmt.Errorf("terraform apply: %w", ctx.Err())
+	}}}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var out bytes.Buffer
+	require.ErrorIs(t, runAWSStepsPlain(ctx, &out, waits), errAWSStepsStopped)
+
+	ctx, cancelDeadline := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancelDeadline()
+	err := runAWSStepsPlain(ctx, &out, waits)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotErrorIs(t, err, errAWSStepsStopped)
 }

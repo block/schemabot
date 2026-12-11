@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/go-github/v86/github"
@@ -24,66 +26,115 @@ const demoBranch = "try-schemabot"
 
 // demoCommentTimeout bounds the wait for SchemaBot's first comment on the
 // demo pull request. A plan of the sample takes seconds once the webhook
-// arrives; the rest is GitHub delivering it.
-const demoCommentTimeout = 5 * time.Minute
+// arrives; the rest is GitHub delivering it. Tests shorten it.
+var demoCommentTimeout = 5 * time.Minute
 
-// connectGitHub creates the GitHub App SchemaBot runs as, pointed at the
-// setup's webhook URL, with a test repository holding the shop sample. It
-// passes the App to the server, then opens a pull request that changes the
-// sample and waits for SchemaBot to comment on it. Steps the user skips in
-// the browser end the step early with a note, not an error: the server runs
-// either way.
-func connectGitHub(ctx context.Context, out io.Writer, setup *awsSetup, dir string, tf awsdeploy.Terraform, outputs awsdeploy.Outputs) error {
+// createGitHubApp creates the GitHub App SchemaBot runs as, with a test
+// repository holding the shop sample, before create builds anything in AWS.
+// The server has no address yet, so the App starts with a placeholder
+// webhook URL that a later step points at the server. Making the App first
+// lets the one Terraform apply start SchemaBot with it, instead of deploying
+// the server a second time to hand it the App. The App, and the demo pull
+// request when the test repository is ready for one, go on the setup.
+func createGitHubApp(ctx context.Context, out io.Writer, style awsStyles, setup *awsSetup) (githubmanifest.Saved, error) {
 	files, err := awsdeploy.SampleSchema(setup.Engine)
 	if err != nil {
-		return err
+		return githubmanifest.Saved{}, err
 	}
-	app := &GitHubCreateAppCmd{WebhookURL: outputs.WebhookURL, schemaFiles: files, out: out}
+	app := &GitHubCreateAppCmd{schemaFiles: files, out: out}
 	saved, err := app.create(ctx)
 	if err != nil {
-		return err
+		return githubmanifest.Saved{}, err
 	}
-	_, _ = fmt.Fprintf(out, "\nCreated GitHub App %s. Passing it to SchemaBot...\n", saved.App.Slug)
+	printCreatedGitHubApp(out, style, saved)
+	setup.GitHub = savedGitHubApp(saved)
+	if saved.Installation != nil && saved.TestRepoErr == nil && saved.TestRepo != nil {
+		setup.Demo = &awsDemo{Repo: saved.TestRepo.FullName, AppSlug: saved.App.Slug}
+	}
+	return saved, nil
+}
 
-	setup.GitHub = &awsdeploy.GitHubApp{
+// savedGitHubApp is the setup's record of an App create-app saved.
+func savedGitHubApp(saved githubmanifest.Saved) *awsdeploy.GitHubApp {
+	return &awsdeploy.GitHubApp{
 		AppID:             saved.App.ID,
 		PrivateKeyFile:    filepath.Join(saved.Dir, githubmanifest.PrivateKeyFile),
 		WebhookSecretFile: filepath.Join(saved.Dir, githubmanifest.WebhookSecretFile),
 	}
-	if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
-		return err
-	}
-	if err := writeAWSSetup(dir, *setup); err != nil {
-		return err
-	}
-	if err := tf.Apply(ctx); err != nil {
-		return err
-	}
-	healthCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
-		return fmt.Errorf("SchemaBot did not come back after taking the GitHub App; check its logs in %s: %w", outputs.LogGroup, err)
-	}
+}
 
+// findGitHubApp finds the saved App --github-app names: the folder holding
+// its credentials, or the slug of an App saved in ~/.schemabot/credentials.
+func findGitHubApp(name, credentialsDir string) (githubmanifest.Saved, error) {
+	if info, err := os.Stat(name); err == nil && info.IsDir() {
+		return githubmanifest.ReadSaved(name)
+	}
+	saved, err := githubmanifest.FindSaved(credentialsDir)
+	if err != nil {
+		return githubmanifest.Saved{}, err
+	}
+	slugs := make([]string, 0, len(saved))
+	for _, app := range saved {
+		if app.App.Slug == name {
+			return app, nil
+		}
+		slugs = append(slugs, app.App.Slug)
+	}
+	if len(slugs) == 0 {
+		return githubmanifest.Saved{}, fmt.Errorf("no GitHub App named %s: %s holds no saved Apps; pass the folder that holds its app.json and private-key.pem", name, credentialsDir)
+	}
+	return githubmanifest.Saved{}, fmt.Errorf("no GitHub App named %s in %s; the saved Apps are %s", name, credentialsDir, strings.Join(slugs, ", "))
+}
+
+// pointGitHubAppStep sends the setup's App's webhooks to the server once it
+// answers. An App create made this run starts with a placeholder URL, and a
+// server create rebuilt, such as after a destroy, has a new address.
+func pointGitHubAppStep(setup *awsSetup, outputs *awsdeploy.Outputs) awsStep {
+	return awsStep{
+		Title: "Point the GitHub App at SchemaBot",
+		Run: func(ctx context.Context, r awsStepReport) error {
+			changed, err := pointGitHubApp(ctx, githubAPIURL, setup.GitHub, outputs.WebhookURL)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				r.Note("already there")
+			}
+			return nil
+		},
+	}
+}
+
+// printNewGitHubApp says what is left on GitHub after create made an App:
+// installing it, a test repository that could not be made, or how SchemaBot
+// answered the demo pull request.
+func printNewGitHubApp(out io.Writer, style awsStyles, saved githubmanifest.Saved, result demoResult, logGroup string) {
 	switch {
 	case saved.Installation == nil:
-		_, _ = fmt.Fprintf(out, "\nThe App is not installed yet. Install it on the repositories SchemaBot should watch:\n  %s\n", saved.App.InstallURL())
-		return nil
+		_, _ = fmt.Fprintf(out, "\n  %s %s\n    %s\n", style.amber.Render("!"), style.bold.Render("The App is not installed yet"), style.faint.Render("Install it on the repositories SchemaBot should watch: ")+style.blue.Render(saved.App.InstallURL()))
 	case saved.TestRepoErr != nil:
 		_, _ = fmt.Fprint(out, "\n"+testRepoFailure(saved.TestRepoErr))
-		return nil
 	case saved.TestRepo == nil:
-		_, _ = fmt.Fprintln(out, "\nSchemaBot answers pull requests on the repositories you installed the App on. Add a schemabot.yaml there to try a change.")
-		return nil
+		printGitHubConnected(out, style, saved.App.Slug)
+	default:
+		printDemoResult(out, style, result, logGroup)
 	}
+}
 
-	// Record the demo before the steps that can fail, so a later create
-	// finishes it instead of leaving it half done.
-	setup.Demo = &awsDemo{Repo: saved.TestRepo.FullName, AppSlug: saved.App.Slug}
-	if err := writeAWSSetup(dir, *setup); err != nil {
-		return err
+// printGitHubConnected says SchemaBot answers pull requests as the App.
+func printGitHubConnected(out io.Writer, style awsStyles, slug string) {
+	_, _ = fmt.Fprintf(out, "\n  %s %s %s\n    %s\n", style.green.Render("✓"), style.bold.Render("SchemaBot is connected to GitHub as"), style.blue.Render(slug), style.faint.Render("It answers pull requests on the repositories the App is installed on. Add a schemabot.yaml there to try a change."))
+}
+
+// printCreatedGitHubApp says the browser part is over.
+func printCreatedGitHubApp(out io.Writer, style awsStyles, saved githubmanifest.Saved) {
+	_, _ = fmt.Fprintf(out, "  %s %s %s\n", style.green.Render("✓"), style.bold.Render("Created GitHub App"), style.blue.Render(saved.App.Slug))
+	if saved.Logo == "" {
+		return
 	}
-	return runDemo(ctx, out, runGH, setup, dir, outputs.LogGroup)
+	// GitHub takes an App's logo only in its settings page, so the App
+	// comments with its owner's avatar until someone uploads one.
+	_, _ = fmt.Fprintf(out, "    %s\n      %s\n      %s\n", style.faint.Render("Give it SchemaBot's logo: upload this file under Display information in its settings."), saved.Logo, style.blue.Render(saved.App.SettingsURL(githubmanifest.DefaultGitHubURL)))
 }
 
 // awsDemo is a demo pull request create has yet to finish: the test
@@ -95,46 +146,127 @@ type awsDemo struct {
 	PR      *demoPR `json:"pr,omitempty"`
 }
 
-// runDemo opens the demo pull request, unless an earlier create already
-// did, and waits for SchemaBot's plan of it. The setup's record keeps the
-// demo until SchemaBot has planned it, so a create that stops part-way picks
-// it up again.
-func runDemo(ctx context.Context, out io.Writer, gh ghCLI, setup *awsSetup, dir, logGroup string) error {
-	demo := setup.Demo
-	if demo.PR == nil {
-		pr, err := openDemoPR(ctx, gh, demo.Repo, setup.Engine)
-		if err != nil {
-			return fmt.Errorf("open the demo pull request in %s: %w", demo.Repo, err)
-		}
-		demo.PR = &pr
-		if err := writeAWSSetup(dir, *setup); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(out, "\nOpened %s, which adds a note column to orders.", pr.URL)
+// demoResult is how the demo steps ended: the pull request, and SchemaBot's
+// conclusion on it, which is empty when SchemaBot had not planned it in
+// time.
+type demoResult struct {
+	URL        string
+	Conclusion string
+	// Repo is the test repository.
+	Repo string
+	// Unenforced is true when GitHub keeps rulesets off the test
+	// repository, so merging does not wait for SchemaBot's check.
+	Unenforced bool
+}
+
+// demoSteps make SchemaBot's check required to merge in the test
+// repository, open the demo pull request, and wait for SchemaBot's plan of
+// it.
+// The setup's record keeps the demo until SchemaBot has planned it, so a
+// create that stops part-way picks it up again.
+func demoSteps(gh ghCLI, setup *awsSetup, dir string, result *demoResult) []awsStep {
+	return []awsStep{
+		{
+			Title: "Require SchemaBot's check to merge",
+			Run: func(ctx context.Context, r awsStepReport) error {
+				err := requireSchemaBotCheck(ctx, gh, setup.Demo.Repo, setup.GitHub.AppID)
+				if errors.Is(err, errRulesetsUnavailable) {
+					// The demo works without the rule; only merging is not
+					// held back.
+					r.Note("not enforced on a free private repository")
+					result.Unenforced = true
+					return nil
+				}
+				return err
+			},
+		},
+		{
+			Title: "Open a demo pull request",
+			Run: func(ctx context.Context, r awsStepReport) error {
+				demo := setup.Demo
+				if demo.PR != nil {
+					r.Note(fmt.Sprintf("#%d, opened before", demo.PR.Number))
+					return nil
+				}
+				pr, err := openDemoPR(ctx, gh, demo.Repo, setup.Engine)
+				if err != nil {
+					return fmt.Errorf("open the demo pull request in %s: %w", demo.Repo, err)
+				}
+				demo.PR = &pr
+				r.Note(fmt.Sprintf("#%d adds a note column to orders", pr.Number))
+				return writeAWSSetup(dir, *setup)
+			},
+		},
+		{
+			Title: "Wait for SchemaBot's plan",
+			Hint:  "SchemaBot comments on the pull request with its plan",
+			Run: func(ctx context.Context, r awsStepReport) error {
+				demo := setup.Demo
+				result.URL, result.Repo = demo.PR.URL, demo.Repo
+				planCtx, cancel := context.WithTimeout(ctx, demoCommentTimeout)
+				defer cancel()
+				conclusion, err := waitForPlan(planCtx, gh, demo.Repo, demo.PR.Number, demo.AppSlug)
+				if err != nil {
+					if ctx.Err() != nil {
+						return err
+					}
+					slog.Warn("SchemaBot did not plan the demo pull request in time", "repository", demo.Repo, "pr", demo.PR.Number, "error", err)
+					r.Note("not yet")
+					return nil
+				}
+				result.Conclusion = conclusion
+				setup.Demo = nil
+				return writeAWSSetup(dir, *setup)
+			},
+		},
 	}
-	_, _ = fmt.Fprintf(out, "\nWaiting for SchemaBot's plan of %s...\n", demo.PR.URL)
-	planCtx, cancel := context.WithTimeout(ctx, demoCommentTimeout)
-	defer cancel()
-	conclusion, err := waitForPlan(planCtx, gh, demo.Repo, demo.PR.Number, demo.AppSlug)
-	if err != nil {
-		slog.Warn("SchemaBot did not plan the demo pull request in time", "repository", demo.Repo, "pr", demo.PR.Number, "error", err)
-		_, _ = fmt.Fprintf(out, "SchemaBot has not planned it yet. Its logs are in %s; the pull request is %s\n", logGroup, demo.PR.URL)
-		return nil
-	}
-	url := demo.PR.URL
-	setup.Demo = nil
-	if err := writeAWSSetup(dir, *setup); err != nil {
-		return err
-	}
-	switch conclusion {
+}
+
+// printDemoResult ends create with the demo pull request: how SchemaBot
+// answered it, and the comment that applies it.
+func printDemoResult(out io.Writer, style awsStyles, result demoResult, logGroup string) {
+	var mark, headline, next string
+	applies := false
+	switch result.Conclusion {
 	case checkConclusionActionRequired:
-		_, _ = fmt.Fprintf(out, "SchemaBot planned the change: %s\nComment `schemabot apply -e staging` on the pull request to apply it.\n", url)
+		mark, headline, applies = style.green.Render("✓"), "SchemaBot planned your pull request", true
 	case checkConclusionSuccess:
-		_, _ = fmt.Fprintf(out, "SchemaBot found nothing to change: %s\n", url)
+		mark, headline = style.green.Render("✓"), "SchemaBot found nothing to change in your pull request"
+	case "":
+		mark, headline = style.amber.Render("!"), "SchemaBot has not planned your pull request yet"
+		next = "Its logs are in " + logGroup + "."
 	default:
-		_, _ = fmt.Fprintf(out, "SchemaBot could not plan the change. Its comment on the pull request says why: %s\n", url)
+		mark, headline = style.red.Render("✗"), "SchemaBot could not plan your pull request"
+		next = "Its comment on the pull request says why."
 	}
-	return nil
+	_, _ = fmt.Fprintf(out, "\n  %s %s\n    %s\n", mark, style.bold.Render(headline), style.blue.Render(result.URL))
+	if next != "" {
+		_, _ = fmt.Fprintf(out, "    %s\n", style.faint.Render(next))
+	}
+	if applies {
+		// The command is a pull request comment, so it is always
+		// "schemabot", whatever this CLI is called.
+		_, _ = fmt.Fprintf(out, "\n    %s\n      %s\n", style.faint.Render("To apply it, comment on the pull request:"), style.pink.Render("schemabot apply -e staging"))
+	}
+	if result.Unenforced && result.Repo != "" {
+		printUnenforcedCheck(out, style, result.Repo)
+	}
+}
+
+// printUnenforcedCheck says that merging in the test repository does not
+// wait for SchemaBot's check, and how to change that: GitHub enforces
+// required checks on a private repository only on a paid plan, and the test
+// repository holds nothing but sample files, so it can be public instead.
+func printUnenforcedCheck(out io.Writer, style awsStyles, repo string) {
+	_, _ = fmt.Fprintf(out, "\n  %s %s\n", style.amber.Render("!"), style.bold.Render("Merging does not wait for SchemaBot's check"))
+	for _, line := range []string{
+		"GitHub requires checks on a private repository only with GitHub Pro or Team, from $4 a month.",
+		"The test repository holds only sample files, so making it public is free:",
+	} {
+		_, _ = fmt.Fprintf(out, "    %s\n", style.faint.Render(line))
+	}
+	_, _ = fmt.Fprintf(out, "    %s\n", style.pink.Render("gh repo edit "+repo+" --visibility public --accept-visibility-change-consequences"))
+	_, _ = fmt.Fprintf(out, "    %s %s\n", style.faint.Render("Then require "+demoCheckName+" at"), style.blue.Render("https://github.com/"+repo+"/settings/rules"))
 }
 
 // demoPR is the pull request openDemoPR opened.
@@ -283,22 +415,23 @@ var githubAPIURL = github.NewClient(nil).BaseURL
 // githubWebURL is GitHub's web origin, where an App's settings page lives.
 const githubWebURL = "https://github.com"
 
-// pointGitHubApp makes the setup's App send its webhooks to webhookURL.
-func pointGitHubApp(ctx context.Context, out io.Writer, apiURL *url.URL, app *awsdeploy.GitHubApp, webhookURL string) error {
+// pointGitHubApp makes the setup's App send its webhooks to webhookURL,
+// and reports whether they went somewhere else before.
+func pointGitHubApp(ctx context.Context, apiURL *url.URL, app *awsdeploy.GitHubApp, webhookURL string) (bool, error) {
 	saved, err := githubmanifest.ReadSaved(filepath.Dir(app.PrivateKeyFile))
 	if err != nil {
-		return fmt.Errorf("read GitHub App %d, which the setup connected: %w", app.AppID, err)
+		return false, fmt.Errorf("read GitHub App %d, which the setup connected: %w", app.AppID, err)
 	}
 	changed, err := githubmanifest.PointWebhook(ctx, apiURL, saved, webhookURL)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if !changed {
+	if changed {
+		slog.Info("GitHub App now sends its webhooks to the server", "app", saved.App.Slug, "webhook_url", webhookURL)
+	} else {
 		slog.Debug("GitHub App already sends its webhooks to the server", "app", saved.App.Slug, "webhook_url", webhookURL)
-		return nil
 	}
-	_, _ = fmt.Fprintf(out, "\nGitHub App %s now sends its webhooks to %s\n", saved.App.Slug, webhookURL)
-	return nil
+	return changed, nil
 }
 
 // gitHubAppLabel names the setup's App and its settings page, or says why

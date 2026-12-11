@@ -91,6 +91,12 @@ func ReadSaved(dir string) (Saved, error) {
 			return Saved{}, fmt.Errorf("the saved GitHub App %s in %s: %w", app.Slug, dir, err)
 		}
 	}
+	logo := filepath.Join(dir, LogoFile)
+	if _, err := os.Stat(logo); err == nil {
+		saved.Logo = logo
+	} else {
+		slog.Debug("the saved GitHub App has no logo file", "app", app.Slug, "dir", dir, "error", err)
+	}
 	return saved, nil
 }
 

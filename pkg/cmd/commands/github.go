@@ -108,7 +108,7 @@ func (cmd *GitHubCreateAppCmd) create(ctx context.Context) (githubmanifest.Saved
 	if err := opts.Validate(); err != nil {
 		return githubmanifest.Saved{}, err
 	}
-	if _, err := fmt.Fprintf(out, "Creating GitHub App %s. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.\n\n", name); err != nil {
+	if _, err := fmt.Fprintf(out, "Creating GitHub App %s.\nFinish in the browser: create the App, then install it on the repositories it should watch.\n\n", name); err != nil {
 		return githubmanifest.Saved{}, fmt.Errorf("print the setup steps: %w", err)
 	}
 
@@ -207,16 +207,20 @@ func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL, intro 
 	if err != nil {
 		return err
 	}
+	logo := ""
+	if saved.Logo != "" {
+		logo = "Logo: GitHub takes an App's logo only in its settings. Upload " + saved.Logo + " under Display information:\n  " + settings + "\n"
+	}
 	_, err = fmt.Fprintf(w, `Created GitHub App %s (ID %d).
 Saved its credentials to %s
 
 %s%s
-%s
+%s%s
 %s
 
 %s
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
-`, app.Slug, app.ID, saved.Dir, installSummary(saved), testRepoSummary(saved), webhook, intro, config)
+`, app.Slug, app.ID, saved.Dir, installSummary(saved), testRepoSummary(saved), webhook, logo, intro, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)
 	}

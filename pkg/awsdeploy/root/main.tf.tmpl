@@ -23,8 +23,10 @@ module "schemabot" {
   image = "{{.Image}}"
   database = {
     engine = "{{.Engine}}"{{if not .DeletionProtection}}
-    # Turned off by `schemabot aws destroy`, which deletes the server.
-    deletion_protection = false{{end}}
+    # Turned off by `schemabot aws destroy`, which deletes the server and
+    # keeps no snapshot of it.
+    deletion_protection = false
+    final_snapshot      = false{{end}}
   }
   api_tokens = { cli = "write" }
 {{- with .GitHub}}

@@ -58,13 +58,18 @@ type doneData struct {
 	More int
 	// TestRepo is the test repository created for the App, if any.
 	TestRepo *TestRepo
+	// Logo is the saved logo file to upload, and Settings the App's settings
+	// page where it goes; Logo is empty when none was saved.
+	Logo     string
+	Settings string
 }
 
-func newDoneData(address string, saved Saved, inst Installation) doneData {
+func newDoneData(address, githubURL string, saved Saved, inst Installation) doneData {
 	d := doneData{
 		pageData: pageData{Step: 3, Address: address},
 		Slug:     saved.App.Slug, Account: inst.Account, AccountIsOrg: inst.AccountIsOrg, AllRepos: inst.AllRepos,
 		Total: inst.RepoTotal(), TestRepo: saved.TestRepo,
+		Logo: saved.Logo, Settings: saved.App.SettingsURL(githubURL),
 	}
 	d.Repos, d.More = inst.ShownRepos()
 	return d
