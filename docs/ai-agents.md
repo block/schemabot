@@ -9,6 +9,7 @@
 - [Give it its own account](#give-it-its-own-account)
 - [You decide what runs in production](#you-decide-what-runs-in-production)
 - [Decide when your agent should ask](#decide-when-your-agent-should-ask)
+- [Set an agent policy for your database](#set-an-agent-policy-for-your-database)
 - [Add your own rules](#add-your-own-rules)
 - [Back it up with server settings](#back-it-up-with-server-settings)
 
@@ -164,6 +165,42 @@ Staging changes can affect other people too. A change can disrupt their tests
 or hold a database lock while it runs. Use your team's service criticality
 ratings if you have them; otherwise, treat any staging database you cannot
 confirm is isolated as shared. Any configured approval requirements still apply.
+
+## Set an agent policy for your database
+
+Your database's `schemabot.yaml` can say where and when an agent may apply a
+change on its own. The [agent skill](#install-the-agent-skill) reads it and
+follows it. Without it, your agent uses the staging defaults above.
+
+```yaml
+database: orders
+type: mysql
+
+agents:
+  apply:
+    environments:
+      - staging
+    when:
+      - approved
+      - checks_passed
+```
+
+- `environments` lists where your agent may post `apply`. Elsewhere it hands
+  you the command. Production is never allowed, and SchemaBot refuses a file
+  that lists it.
+- `when` lists conditions that must all hold before your agent applies
+  without being asked:
+  - `approved`: the pull request has an approving review.
+  - `checks_passed`: the pull request's required checks passed, not counting
+    SchemaBot's own.
+- Leave out `when` and your agent applies in a listed environment only when
+  you ask.
+
+Your agent reads the policy from your repository's default branch, so a pull
+request can't change it for itself. The policy covers `apply` only. Every
+other boundary on this page still holds, and SchemaBot itself does not act on
+the policy: it can't tell your agent's comment from yours. To make SchemaBot
+require approval for everyone, use the [review gate](#back-it-up-with-server-settings).
 
 <a id="give-your-agent-clear-instructions"></a>
 

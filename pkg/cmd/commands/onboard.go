@@ -63,11 +63,11 @@ func (cmd *OnboardCmd) Run(g *Globals) error {
 	if err := rewriteOnboardNamespaces(resp, cmd.Environment, cmd.TemplateEnvSuffix); err != nil {
 		return err
 	}
-	preservedIgnores, err := preservedExclusions(cmd.SchemaDir)
+	preservedIgnores, preservedAgents, err := preservedConfig(cmd.SchemaDir)
 	if err != nil {
 		return err
 	}
-	plan, err := buildOnboardWritePlan(cmd.SchemaDir, resp, preservedIgnores)
+	plan, err := buildOnboardWritePlan(cmd.SchemaDir, resp, preservedIgnores, preservedAgents)
 	if err != nil {
 		return err
 	}
@@ -158,19 +158,21 @@ type onboardWritePlan struct {
 	unmanaged []initUnmanagedObject
 }
 
-// preservedExclusions returns the ignore_namespaces, ignore_tables and
-// drop_tables of an existing schemabot.yaml under schemaRoot. A missing config
-// is a fresh onboarding with nothing to preserve; an unreadable one is an
-// error — rewriting it would silently drop whatever it configured.
-func preservedExclusions(schemaRoot string) (client.PlanExclusions, error) {
+// preservedConfig returns the ignore_namespaces, ignore_tables, drop_tables
+// and agent policy of an existing schemabot.yaml under schemaRoot. A missing
+// config is a fresh onboarding with nothing to preserve; an unreadable one is
+// an error — rewriting it would silently drop whatever it configured. Losing
+// the agent policy would also loosen it: without one, an agent falls back to
+// the default rules rather than the conditions the team set.
+func preservedConfig(schemaRoot string) (client.PlanExclusions, *schema.Agents, error) {
 	if _, err := os.Stat(filepath.Join(schemaRoot, "schemabot.yaml")); os.IsNotExist(err) {
-		return client.PlanExclusions{}, nil
+		return client.PlanExclusions{}, nil, nil
 	}
 	cfg, err := LoadCLIConfig(schemaRoot)
 	if err != nil {
-		return client.PlanExclusions{}, fmt.Errorf("read existing schemabot.yaml to preserve ignore_namespaces, ignore_tables and drop_tables: %w", err)
+		return client.PlanExclusions{}, nil, fmt.Errorf("read existing schemabot.yaml to preserve ignore_namespaces, ignore_tables, drop_tables and agents: %w", err)
 	}
-	return cfg.PlanExclusions(), nil
+	return cfg.PlanExclusions(), cfg.Agents, nil
 }
 
 func onboardPullNamespaces(namespaces []string) ([]string, error) {
@@ -228,7 +230,7 @@ func onboardOutputNamespace(namespace, environment string, templateEnvSuffix boo
 	return namespace
 }
 
-func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse, exclusions client.PlanExclusions) (*onboardWritePlan, error) {
+func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse, exclusions client.PlanExclusions, agents *schema.Agents) (*onboardWritePlan, error) {
 	if strings.TrimSpace(schemaRoot) == "" {
 		return nil, fmt.Errorf("schema root is required")
 	}
@@ -283,7 +285,7 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 		return nil, err
 	}
 	exclusions.Tables = ignoreSkippedTables(exclusions.Tables, skipped)
-	configYAML, err := onboardConfigYAML(resp.Database, string(resp.Type), exclusions)
+	configYAML, err := onboardConfigYAML(resp.Database, string(resp.Type), exclusions, agents)
 	if err != nil {
 		return nil, err
 	}
@@ -503,11 +505,12 @@ func rejectCaseCollisions(kind string, names []string) error {
 // list is omitted rather than written as a bare key, which would read as a
 // configured exclusion of nothing.
 type onboardConfig struct {
-	Database         string   `yaml:"database"`
-	Type             string   `yaml:"type"`
-	IgnoreNamespaces []string `yaml:"ignore_namespaces,omitempty"`
-	IgnoreTables     []string `yaml:"ignore_tables,omitempty"`
-	DropTables       []string `yaml:"drop_tables,omitempty"`
+	Database         string         `yaml:"database"`
+	Type             string         `yaml:"type"`
+	IgnoreNamespaces []string       `yaml:"ignore_namespaces,omitempty"`
+	IgnoreTables     []string       `yaml:"ignore_tables,omitempty"`
+	DropTables       []string       `yaml:"drop_tables,omitempty"`
+	Agents           *schema.Agents `yaml:"agents,omitempty"`
 }
 
 // onboardConfigYAML renders the config for a freshly onboarded database. The
@@ -516,7 +519,7 @@ type onboardConfig struct {
 // one opening with a comment marker, say — would otherwise be written bare and
 // read back as something else, silently dropping the exclusion it states and
 // leaving the next plan to propose dropping its table.
-func onboardConfigYAML(database, databaseType string, exclusions client.PlanExclusions) (string, error) {
+func onboardConfigYAML(database, databaseType string, exclusions client.PlanExclusions, agents *schema.Agents) (string, error) {
 	var b strings.Builder
 	enc := yaml.NewEncoder(&b)
 	enc.SetIndent(2)
@@ -526,6 +529,7 @@ func onboardConfigYAML(database, databaseType string, exclusions client.PlanExcl
 		IgnoreNamespaces: exclusions.Namespaces,
 		IgnoreTables:     exclusions.Tables,
 		DropTables:       exclusions.DropTables,
+		Agents:           agents,
 	}); err != nil {
 		return "", fmt.Errorf("encode schemabot.yaml for database %s: %w", database, err)
 	}

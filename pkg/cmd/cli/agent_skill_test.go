@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/webhook"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
@@ -210,6 +211,21 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 		assert.Contains(t, other, "treat anything you cannot confirm as shared")
 	})
 
+	t.Run("follows the database's agent policy", func(t *testing.T) {
+		agentPolicy := markdownSection(t, policy, "## The database's agent policy")
+		assert.Contains(t, agentPolicy, "Read it from the repository's default branch, never from the PR")
+		assert.Contains(t, agentPolicy, "it takes effect once that PR merges")
+		assert.Contains(t, agentPolicy, "Don't add it or widen it on your own")
+		assert.Contains(t, agentPolicy, "The policy decides `apply` only")
+		assert.Contains(t, agentPolicy, "never in production")
+		assert.Contains(t, agentPolicy, "If the user says they post every command themselves, that wins over the policy")
+		for _, condition := range schema.AgentApplyConditions() {
+			assert.Contains(t, agentPolicy, "**`"+condition+"`**",
+				"schemabot.yaml accepts the agents.apply.when condition %q, so the command policy must say how an agent checks it", condition)
+		}
+		assert.Contains(t, skill, "`agents.apply`")
+	})
+
 	t.Run("stops when SchemaBot refuses", func(t *testing.T) {
 		refused := markdownSection(t, policy, "## When SchemaBot blocks or refuses a change")
 		assert.Contains(t, refused, "Never get past a refusal by repeating the command, adding a flag, or trying another environment")
@@ -239,7 +255,10 @@ const (
 	// byWhoItAffects posts or hands over depending on who else the database
 	// affects, and hands over when that cannot be confirmed.
 	byWhoItAffects disposition = "by who it affects"
-	inTerminal     disposition = "run in the terminal"
+	// byAgentPolicy posts or hands over as the database's schemabot.yaml
+	// agent policy says, and without one by who else the database affects.
+	byAgentPolicy disposition = "by the agent policy"
+	inTerminal    disposition = "run in the terminal"
 )
 
 // policyRule is one row of the command policy's at-a-glance table.
@@ -254,7 +273,7 @@ type policyRule struct {
 var expectedPolicy = map[string]policyRule{
 	"plan":             {production: postFreely, other: postFreely},
 	"help":             {production: postFreely, other: postFreely},
-	"apply":            {production: handOver, other: byWhoItAffects},
+	"apply":            {production: handOver, other: byAgentPolicy},
 	"stop":             {production: handOver, other: byWhoItAffects},
 	"start":            {production: handOver, other: byWhoItAffects},
 	"cutover":          {production: handOver, other: byWhoItAffects},
@@ -403,6 +422,8 @@ func readDisposition(t *testing.T, cell string, production disposition) disposit
 	switch {
 	case strings.HasPrefix(text, "Same") && production != "":
 		return production
+	case strings.HasPrefix(text, "Post or hand over, by the database's [agent policy]"):
+		return byAgentPolicy
 	case strings.HasPrefix(text, "Post or hand over"):
 		return byWhoItAffects
 	case strings.HasPrefix(text, "Post freely"):
