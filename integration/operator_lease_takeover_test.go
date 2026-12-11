@@ -28,16 +28,21 @@ import (
 	"github.com/block/schemabot/pkg/tern"
 )
 
-// leaseTakeoverPollDeadline bounds each wait in the lease takeover scenario.
-// The wait for the reclaiming drive to finish is bounded per stretch without
-// progress instead, since that drive copies most of the table again.
+const (
+	// leaseTakeoverPollDeadline bounds each wait in the lease takeover
+	// scenario. The wait for the reclaiming drive to finish is bounded per
+	// stretch without progress instead, since that drive copies most of the
+	// table again.
+	leaseTakeoverPollDeadline = 30 * time.Second
 
-// leaseTakeoverSettleCeiling bounds the whole wait for the reclaiming drive,
-// so a drive that keeps changing without ever finishing, such as one that
-// restarts its copy or retries its cutover forever, fails the test here with
-// what it last observed instead of running until the package's own timeout.
-const leaseTakeoverSettleCeiling = 5 * time.Minute
-const leaseTakeoverPollDeadline = 30 * time.Second
+	// leaseTakeoverSettleCeiling bounds the whole wait for the reclaiming
+	// drive, so a drive that keeps changing without ever finishing, such as
+	// one that restarts its copy or retries its cutover forever, fails the
+	// test here with what it last observed. It leaves most of the package's
+	// test timeout to the package's other tests, so this failure, not the
+	// timeout's goroutine dump, is the one a stuck drive produces.
+	leaseTakeoverSettleCeiling = 3 * time.Minute
+)
 
 // leaseTakeoverSeedRows sizes the table so the original copy is still running
 // when the peer claims the apply and for some time after.
