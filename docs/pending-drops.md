@@ -65,7 +65,10 @@ plan: DROP TABLE `users`   RENAME TABLE `app`.`users`
    two schemas, say) uses progressively more hash characters until it is
    unique, so every table gets its own copy.
    The rename is atomic and metadata-only, so it completes immediately
-   regardless of table size. The apply log records the quarantine table name.
+   regardless of table size. The apply log records the quarantine table name,
+   and the DROP's task records the copy: its source table, its quarantine
+   table, and its drop ID. A resumed DROP phase that finds the copy already in
+   place records it the same way.
 3. **Retention** — the table sits in `_pending_drops` with its data intact.
    Nothing reads or writes it.
 4. **Cleanup** — a background cleaner in the SchemaBot server periodically

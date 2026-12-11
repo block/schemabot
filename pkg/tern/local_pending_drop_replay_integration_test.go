@@ -378,6 +378,17 @@ func (s *pendingDropReplay) requirePendingDropReplayConverged(t *testing.T, clie
 	}
 	for _, table := range pendingDropReplayTables {
 		require.NotNil(t, taskByTable[table], "a task must exist for %s", table)
+		// Each task records the one copy that holds its table's rows, whichever
+		// attempt moved it and whether the attempt that finished the task
+		// moved it or found it in place.
+		copies := quarantinedCopies(t, s.dsn, table)
+		require.Len(t, copies, 1)
+		moved := taskByTable[table].MovedCopies
+		require.Len(t, moved, 1, "the task for %s records the copy its DROP moved", table)
+		assert.Equal(t, table, moved[0].SourceTable)
+		assert.Equal(t, pendingdrops.Database, moved[0].QuarantineSchema)
+		assert.Contains(t, copies, moved[0].QuarantineTable, "the task for %s names the copy pending drops holds", table)
+		assert.NotEmpty(t, moved[0].DropID, "the copy of %s carries the drop it belongs to", table)
 	}
 
 	replanResp, err := client.Plan(ctx, &ternv1.PlanRequest{

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -432,6 +433,56 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		require.NoError(t, err)
 		require.NotNil(t, gotLegacy)
 		assert.Zero(t, gotLegacy.PlanChangeOrdinal)
+	})
+
+	// A DROP task records the copies its statement moved into pending drops.
+	// A task reads back with every copy in the order it was written, a task
+	// that moved nothing reads back with none, and a later write that carries
+	// no copies, such as a stale progress write, keeps the recorded ones.
+	t.Run("MovedCopies_RecordedByUpdate_SurviveAWriteWithoutThem", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_moved_copies_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_moved_copies", 904)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		drop := newTask(apply, "task_moved_copies_drop", "orders", now)
+		_, err := store.Tasks().Create(ctx, drop)
+		require.NoError(t, err)
+		untouched := newTask(apply, "task_moved_copies_none", "users", now)
+		_, err = store.Tasks().Create(ctx, untouched)
+		require.NoError(t, err)
+
+		copies := []engine.MovedCopy{
+			{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010203", DropID: "drop_orders"},
+			{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010305"},
+		}
+		got, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Empty(t, got.MovedCopies)
+		got.State = state.Task.Completed
+		got.MovedCopies = copies
+		require.NoError(t, store.Tasks().Update(ctx, got))
+
+		recorded, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, recorded)
+		assert.Equal(t, copies, recorded.MovedCopies)
+
+		recorded.MovedCopies = nil
+		recorded.State = state.Task.Failed
+		require.NoError(t, store.Tasks().Update(ctx, recorded))
+		kept, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, kept)
+		assert.Equal(t, state.Task.Failed, kept.State)
+		assert.Equal(t, copies, kept.MovedCopies, "a write without copies keeps the ones recorded")
+
+		gotUntouched, err := store.Tasks().Get(ctx, untouched.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, gotUntouched)
+		assert.Empty(t, gotUntouched.MovedCopies)
 	})
 
 	t.Run("Create_Get_Update", func(t *testing.T) {
