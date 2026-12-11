@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -159,6 +161,133 @@ func TestPlanCommentScopeCovers(t *testing.T) {
 	assert.False(t, planCommentScopeCovers("production", "staging"), "a comment of another environment does not")
 	assert.False(t, planCommentScopeCovers("staging-eu", "staging"), "an environment whose name starts the same does not")
 	assert.False(t, planCommentScopeCovers("", "staging"), "a comment with no scope covers nothing")
+}
+
+// A plan comment keeps the casing its environments are configured with, while a
+// plan or apply stores its environment folded to lower case, so the comparison
+// ignores the casing of either side.
+func TestPlanCommentScopeCoversIgnoresCase(t *testing.T) {
+	assert.True(t, planCommentScopeCovers("Staging", "staging"), "a mixed-case scope covers the stored environment")
+	assert.True(t, planCommentScopeCovers("Production,Staging", "staging"), "each environment of a mixed-case scope is covered")
+	assert.True(t, planCommentScopeCovers("Production,Staging", "production"), "the first environment of a mixed-case scope is covered")
+	assert.True(t, planCommentScopeCovers("staging", "Staging"), "a mixed-case environment is covered by a lower-case scope")
+	assert.True(t, planCommentScopeCovers("PRODUCTION,STAGING", "Staging"), "casing differs on both sides")
+	assert.False(t, planCommentScopeCovers("Production", "staging"), "another environment is not covered whatever the casing")
+	assert.False(t, planCommentScopeCovers("Staging-EU", "staging"), "an environment whose name starts the same is not covered whatever the casing")
+}
+
+// planStore serves a fixed set of stored plans for every PR.
+type planStore struct {
+	storage.PlanStore
+	plans []*storage.Plan
+}
+
+func (s *planStore) GetByPR(context.Context, string, int) ([]*storage.Plan, error) {
+	return s.plans, nil
+}
+
+// planAndCommentStorage is a storage whose only populated stores are the plans
+// and the plan comments.
+type planAndCommentStorage struct {
+	emptyStorage
+	plans        storage.PlanStore
+	planComments storage.PlanCommentStore
+}
+
+func (s *planAndCommentStorage) Plans() storage.PlanStore { return s.plans }
+
+func (s *planAndCommentStorage) PlanComments() storage.PlanCommentStore { return s.planComments }
+
+// The PR showed a plan of its earlier head, and a push that changed no schema
+// file left the apply's head with no plan of its own. The apply compares with
+// the plan behind the plan comment the PR still shows for its environment,
+// whatever casing the comment's environments are configured with. A comment
+// that does not cover the environment leaves the plan the PR showed
+// unaccounted for.
+func TestPlanThisPRShowedBeforeFindsCommentWhateverItsCasing(t *testing.T) {
+	postedAt := time.Date(2026, 11, 30, 1, 40, 59, 0, time.UTC)
+	shownAt := postedAt.Add(time.Second)
+	earlier := &storage.Plan{
+		ID: 10, PlanIdentifier: "plan_pr", HeadSHA: "abc123",
+		Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+		PostingAt: &postedAt, ShownAt: &shownAt,
+	}
+	current := &storage.Plan{
+		ID: 20, PlanIdentifier: "plan_apply", HeadSHA: "def789", Repository: "octocat/hello-world", PullRequest: 1,
+		Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+	}
+
+	for _, tt := range []struct {
+		scope string
+		found bool
+	}{
+		{scope: "staging", found: true},
+		{scope: "Staging", found: true},
+		{scope: "Production,Staging", found: true},
+		{scope: "Production", found: false},
+	} {
+		t.Run(tt.scope, func(t *testing.T) {
+			comments := []*storage.PlanComment{{ID: 1, HeadSHA: "abc123", EnvironmentScope: tt.scope}}
+			h := &Handler{
+				service: api.New(&planAndCommentStorage{
+					plans:        &planStore{plans: []*storage.Plan{earlier, current}},
+					planComments: &slotPlanCommentStore{comments: comments},
+				}, &api.ServerConfig{}, nil, testLogger()),
+				logger: testLogger(),
+			}
+
+			shown, err := h.planThisPRShowedBefore(t.Context(), current)
+
+			if !tt.found {
+				require.ErrorIs(t, err, errShownPlanCommentUntracked)
+				assert.Nil(t, shown)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, shown, "the plan behind the visible comment is the one compared")
+			assert.Equal(t, "plan_pr", shown.PlanIdentifier)
+		})
+	}
+}
+
+// Several unretired plan comments can cover the apply's environment, such as
+// one posted before a config re-cased the environment and one after. The
+// apply compares with the newest of them, and never with a comment whose
+// environment only starts with the apply's.
+func TestVisiblePlanCommentCoveringPicksTheNewestCoveringComment(t *testing.T) {
+	current := &storage.Plan{
+		Repository: "octocat/hello-world", PullRequest: 1, Database: "orders",
+		DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+	}
+	for _, tt := range []struct {
+		name     string
+		comments []*storage.PlanComment
+		wantID   int64
+	}{
+		{"the newest of two covering comments", []*storage.PlanComment{
+			{ID: 1, HeadSHA: "aaa", EnvironmentScope: "staging"},
+			{ID: 2, HeadSHA: "bbb", EnvironmentScope: "Production,Staging"},
+		}, 2},
+		{"a newer comment for a longer-named environment is skipped", []*storage.PlanComment{
+			{ID: 1, HeadSHA: "aaa", EnvironmentScope: "Staging"},
+			{ID: 2, HeadSHA: "bbb", EnvironmentScope: "Staging-EU"},
+		}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &Handler{
+				service: api.New(&planCommentStorage{
+					planComments: &slotPlanCommentStore{comments: tt.comments},
+				}, &api.ServerConfig{}, nil, testLogger()),
+				logger: testLogger(),
+			}
+
+			got, err := h.visiblePlanCommentCovering(t.Context(), current)
+
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tt.wantID, got.ID)
+		})
+	}
 }
 
 // A plan whose tables read the same still differs from the PR's when a shard
