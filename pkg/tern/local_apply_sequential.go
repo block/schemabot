@@ -1434,6 +1434,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 			if tp != nil {
 				applyEngineTableDisplayFields(task, tp)
 			}
+			recordTaskMovedCopies(logger, task, result.MovedCopies, false)
 
 			if result.State.IsTerminal() {
 				if retryableFailure {
@@ -1990,7 +1991,7 @@ func (c *LocalClient) cancelTasksQueuedBehindSiblingFailure(ctx context.Context,
 	if !ok {
 		return fmt.Errorf("cancel tasks of apply %s queued behind a failed sibling: the drive holds no operation lease", apply.ApplyIdentifier)
 	}
-	if _, _, _, err := c.markTasksWithState(ctx, tasksForOperation(tasks, opLease.OperationID), apply.ID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled); err != nil {
+	if _, _, _, err := c.markTasksWithState(ctx, tasksForOperation(tasks, opLease.OperationID), apply.ID, StatementIndex[engine.TableProgress]{}, nil, state.Task.Cancelled); err != nil {
 		// A refused write leaves the operation's tasks partly settled; the
 		// error keeps the operation row claimable so the next drive finishes.
 		return fmt.Errorf("%w: cancel tasks of apply %s operation %d queued behind a failed sibling: %w", ErrTaskVerdictRefused, apply.ApplyIdentifier, opLease.OperationID, err)

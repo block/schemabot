@@ -3383,7 +3383,7 @@ func TestLocalClient_ControlOperationCountsOnlyLandedTaskWrites(t *testing.T) {
 	}
 
 	marked, skipped, applyID, err := client.markTasksWithState(t.Context(),
-		[]*storage.Task{landing, refused, alreadyDone}, apply.ID, StatementIndex[engine.TableProgress]{}, state.Task.Stopped)
+		[]*storage.Task{landing, refused, alreadyDone}, apply.ID, StatementIndex[engine.TableProgress]{}, nil, state.Task.Stopped)
 
 	require.Error(t, err, "a refused task write must be reported, not absorbed into the count")
 	assert.Contains(t, err.Error(), "failed to settle 1 of 2 tasks",
@@ -3393,6 +3393,47 @@ func TestLocalClient_ControlOperationCountsOnlyLandedTaskWrites(t *testing.T) {
 	assert.Equal(t, apply.ID, applyID)
 	assert.Equal(t, state.Task.Stopped, landing.State, "every task is still attempted")
 	assert.Equal(t, state.Task.Completed, alreadyDone.State)
+}
+
+// A stop settles each task from the engine's last snapshot, so the copies a
+// DROP moved before the stop are kept on the task that moved them. A stop is
+// not followed by another poll that could record them later.
+func TestLocalClient_StopKeepsTheCopiesItsSnapshotReports(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              45,
+		ApplyIdentifier: "apply-stop-drop",
+		State:           state.Apply.Running,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+	}
+	orders := &storage.Task{
+		ID: 12, ApplyID: apply.ID, TaskIdentifier: "task-orders",
+		Database: "testdb", Namespace: "testdb", TableName: "orders",
+		DDLAction: "drop", State: state.Task.Running,
+	}
+	sessions := &storage.Task{
+		ID: 13, ApplyID: apply.ID, TaskIdentifier: "task-sessions",
+		Database: "testdb", Namespace: "testdb", TableName: "sessions",
+		DDLAction: "drop", State: state.Task.Running,
+	}
+	client := newMySQLControlTestClient(apply, nil, &controlCaptureEngine{})
+	stor := client.storage.(*controlTestStorage)
+	stor.tasks = &controlTestTaskStore{tasks: []*storage.Task{orders, sessions}}
+
+	ordersCopy := engine.MovedCopy{
+		SourceSchema: "testdb", SourceTable: "orders",
+		QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
+	}
+	marked, _, _, err := client.markTasksWithState(t.Context(),
+		[]*storage.Task{orders, sessions}, apply.ID, StatementIndex[engine.TableProgress]{},
+		[]engine.MovedCopy{ordersCopy}, state.Task.Stopped)
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), marked)
+	assert.Equal(t, []engine.MovedCopy{ordersCopy}, orders.MovedCopies,
+		"the task whose DROP moved the table keeps the copy")
+	assert.Empty(t, sessions.MovedCopies,
+		"a task whose table was not moved is given no other table's copy")
 }
 
 // selectivelyFailingTaskStore refuses the write for one named task and serves

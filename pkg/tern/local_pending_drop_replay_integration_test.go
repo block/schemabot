@@ -378,6 +378,17 @@ func (s *pendingDropReplay) requirePendingDropReplayConverged(t *testing.T, clie
 	}
 	for _, table := range pendingDropReplayTables {
 		require.NotNil(t, taskByTable[table], "a task must exist for %s", table)
+		// Each task records the one copy that holds its table's rows, whichever
+		// attempt moved it and whether the attempt that finished the task
+		// moved it or found it in place.
+		copies := quarantinedCopies(t, s.dsn, table)
+		require.Len(t, copies, 1)
+		moved := taskByTable[table].MovedCopies
+		require.Len(t, moved, 1, "the task for %s records the copy its DROP moved", table)
+		assert.Equal(t, table, moved[0].SourceTable)
+		assert.Equal(t, pendingdrops.Database, moved[0].QuarantineSchema)
+		assert.Contains(t, copies, moved[0].QuarantineTable, "the task for %s names the copy pending drops holds", table)
+		assert.NotEmpty(t, moved[0].DropID, "the copy of %s carries the drop it belongs to", table)
 	}
 
 	replanResp, err := client.Plan(ctx, &ternv1.PlanRequest{
@@ -510,4 +521,41 @@ func TestLocalClient_ResumeWhileAbandonedRenameQueuedQuarantinesEachTableOnce(t 
 		"[replay_b_sessions] table `testdb`.`replay_b_sessions` already quarantined as `%s`.`%s` earlier in this schema change; recoverable until the pending drops retention period expires",
 		pendingdrops.Database, abandonedCopy)),
 		"the apply log must name the pending drops copy of replay_b_sessions exactly once")
+}
+
+// The same opening, but the first attempt's RENAME of the second table lands
+// once the transaction ends, before the operator resumes. The table is gone
+// when the resume plans again, so the resume settles the second table's task
+// without handing its DROP to the engine, and no engine poll reports the copy
+// the abandoned RENAME wrote. The resume reads that copy from the quarantine
+// and records it on the task before closing it, so every task still names the
+// copy that holds its table's rows.
+func TestLocalClient_ResumeAfterAbandonedRenameLandsRecordsTheCopy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	s := stopPendingDropReplayMidQuarantine(t)
+	ctx := t.Context()
+	abandoned := queueAbandonedRename(t, s, "replay_b_sessions")
+
+	_, err := s.locker.ExecContext(ctx, "UNLOCK TABLES")
+	require.NoError(t, err)
+	require.NoError(t, awaitPendingDropReplayDrive(t, abandoned, "the abandoned RENAME did not land once the lock was released"),
+		"the abandoned RENAME must land once the lock is released")
+	require.False(t, targetTableExists(t, s.dsn, "replay_b_sessions"), "the abandoned RENAME moves the second table before the resume")
+
+	second, resume := s.startPendingDropReplayResume(t)
+	require.NoError(t, awaitPendingDropReplayDrive(t, resume, "the resume did not return"),
+		"the resume must complete the apply")
+	taskByTable := s.requirePendingDropReplayConverged(t, second)
+	stoppedTask, thirdTask := taskByTable["replay_b_sessions"], taskByTable["replay_c_tokens"]
+
+	logs, err := s.stor.ApplyLogs().GetByApply(ctx, s.apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs, fmt.Sprintf("Task %s already completed", stoppedTask.TaskIdentifier)),
+		"the resume settles the second table's task from the re-plan")
+	assert.Zero(t, countLogMessagesContaining(logs, fmt.Sprintf("Resuming task %s ", stoppedTask.TaskIdentifier)),
+		"the resume does not hand the engine a DROP whose table is gone")
+	assert.Equal(t, 1, countLogMessagesContaining(logs, fmt.Sprintf("Resuming task %s ", thirdTask.TaskIdentifier)),
+		"the resume hands the engine the third table's DROP")
 }
