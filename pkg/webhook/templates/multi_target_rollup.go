@@ -104,12 +104,10 @@ func targetsThrottle(cells []TableProgressData) presentation.TableFacts {
 }
 
 // writeThrottleNote writes the reason the throttler gives for holding back a
-// table rolled up across targets (presentation.ThrottleNote), in the PR
+// table rolled up across targets (presentation.ThrottleNotes), in the PR
 // comment's markup for a note.
 func writeThrottleNote(sb *strings.Builder, throttle presentation.TableFacts) {
-	if note, ok := presentation.ThrottleNote(throttle); ok {
-		writeTableDetails(sb, []presentation.TableDetail{note})
-	}
+	writeTableDetails(sb, presentation.ThrottleNotes(throttle))
 }
 
 // lineRunsIndexBuild reports whether a target running the line's table is in

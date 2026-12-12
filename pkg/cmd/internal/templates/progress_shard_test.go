@@ -12,13 +12,13 @@ import (
 // from its row counts, so a shard's early progress on a huge table reads as
 // the small fraction it is instead of a rounded-up 1%.
 func TestFormatShardLineShowsSubPercentFraction(t *testing.T) {
-	line := formatShardLine(ShardProgress{
+	line := copyingShardLine(ShardProgress{
 		Shard:           "-80",
 		Status:          state.Task.Running,
 		RowsCopied:      3_000,
 		RowsTotal:       1_604_159,
 		PercentComplete: 0,
-	}, "queued", "copying")
+	})
 
 	assert.Contains(t, line, "0.19% · 3,000 / 1,604,159 rows")
 	assert.NotContains(t, line, " 0%")
@@ -27,16 +27,21 @@ func TestFormatShardLineShowsSubPercentFraction(t *testing.T) {
 // A shard's copy ETA reads in days past a day, like every other duration, so a
 // slow shard shows "1d 1h".
 func TestFormatShardLineETAPastADay(t *testing.T) {
-	line := formatShardLine(ShardProgress{
+	line := copyingShardLine(ShardProgress{
 		Shard:           "-80",
 		Status:          state.Task.Running,
 		RowsCopied:      400,
 		RowsTotal:       1_000,
 		PercentComplete: 40,
 		ETASeconds:      90_000,
-	}, "queued", "copying")
+	})
 
 	assert.Contains(t, line, "ETA: 1d 1h")
+}
+
+// copyingShardLine is s's line in a table whose shards are copying.
+func copyingShardLine(s ShardProgress) string {
+	return formatShardLine(s, listedPart(s, "copying"), "queued")
 }
 
 func TestIsPlanetScaleEngine(t *testing.T) {
@@ -82,25 +87,66 @@ func TestFormatShardProgressShowsMostBehindCopyingShardsFirst(t *testing.T) {
 	assert.NotContains(t, out, "s70")
 }
 
-// Only the shard the throttler holds back names the signal on its line, so an
+// Only the shards the throttler holds back are marked on their lines, so an
 // operator can tell which shard's host is under load while the others copy.
-func TestFormatShardProgressNamesEachThrottledShard(t *testing.T) {
+// The counts line says how many are held back, and while every held-back
+// shard names the same signal the marks stay bare: the table's note names it.
+func TestFormatShardProgressMarksEachThrottledShard(t *testing.T) {
 	out := FormatShardProgress([]ShardProgress{
-		{Shard: "-80", Status: state.Task.Running, PercentComplete: 30, RowsCopied: 300, RowsTotal: 1000, Throttled: true, ThrottleReason: "replica lag 12s >= 10s"},
+		{Shard: "-80", Status: state.Task.Running, PercentComplete: 30, RowsCopied: 300, RowsTotal: 1000, Throttled: true, ThrottleReason: "commit-latency 112.4ms >= 100ms"},
 		{Shard: "80-", Status: state.Task.Running, PercentComplete: 70, RowsCopied: 700, RowsTotal: 1000},
 	})
 
-	lines := strings.Split(out, "\n")
-	var throttled, unthrottled string
-	for _, line := range lines {
-		switch {
-		case strings.Contains(line, " -80"):
-			throttled = line
-		case strings.Contains(line, " 80-"):
-			unthrottled = line
+	assert.Contains(t, out, "Shards: 2 (2 copying · 1 throttled)")
+	assert.Contains(t, shardLine(out, "-80"), "30.00% · 300 / 1,000 rows · throttled")
+	assert.NotContains(t, shardLine(out, "-80"), "commit-latency")
+	assert.Contains(t, shardLine(out, "80-"), "70.00% · 700 / 1,000 rows")
+	assert.NotContains(t, shardLine(out, "80-"), "throttled")
+}
+
+// When the held-back shards name different signals, each shard's line names
+// its own signal, without the reading, so the line stays short and the
+// operator can tell which host is held back by what.
+func TestFormatShardProgressNamesMixedThrottleSignals(t *testing.T) {
+	out := FormatShardProgress([]ShardProgress{
+		{Shard: "-80", Status: state.Task.Running, PercentComplete: 30, RowsCopied: 300, RowsTotal: 1000, Throttled: true, ThrottleReason: "commit-latency 112.4ms >= 100ms"},
+		{Shard: "80-", Status: state.Task.Running, PercentComplete: 70, RowsCopied: 700, RowsTotal: 1000, Throttled: true, ThrottleReason: "threads-running 412 >= 400"},
+	})
+
+	assert.Contains(t, out, "Shards: 2 (2 copying · 2 throttled)")
+	assert.Contains(t, shardLine(out, "-80"), "30.00% · 300 / 1,000 rows · throttled: commit-latency")
+	assert.NotContains(t, shardLine(out, "-80"), "112.4ms")
+	assert.Contains(t, shardLine(out, "80-"), "70.00% · 700 / 1,000 rows · throttled: threads-running")
+	assert.NotContains(t, shardLine(out, "80-"), "412")
+}
+
+// shardLine is the line of out that lists the named shard.
+func shardLine(out, shard string) string {
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.Contains(line, " "+shard+":") || strings.Contains(line, " "+shard+"\x1b") {
+			return line
 		}
 	}
-	assert.Contains(t, throttled, "30.00% · 300 / 1,000 rows · throttled: replica lag 12s >= 10s")
-	assert.Contains(t, unthrottled, "70.00% · 700 / 1,000 rows")
-	assert.NotContains(t, unthrottled, "throttled")
+	return ""
+}
+
+// A sharded table explains its throttle with one note per signal, counting
+// the shards each holds back, with the reading of the slowest of them, so a
+// wide table's notes stay a line or two however many shards are held back.
+func TestShardedTableNotesEachThrottleSignal(t *testing.T) {
+	shards := []ShardProgress{
+		{Shard: "-40", Status: state.Task.Running, PercentComplete: 30, RowsCopied: 300, RowsTotal: 1000, Throttled: true, ThrottleReason: "commit-latency 112.4ms >= 100ms"},
+		{Shard: "40-80", Status: state.Task.Running, PercentComplete: 50, RowsCopied: 500, RowsTotal: 1000, Throttled: true, ThrottleReason: "commit-latency 101.0ms >= 100ms"},
+		{Shard: "80-c0", Status: state.Task.Running, PercentComplete: 40, RowsCopied: 400, RowsTotal: 1000, Throttled: true, ThrottleReason: "threads-running 412 >= 400"},
+		{Shard: "c0-", Status: state.Task.Running, PercentComplete: 70, RowsCopied: 700, RowsTotal: 1000},
+	}
+	out := formatShardedPhaseProgress(TableProgress{
+		TableName: "orders", Status: state.Task.Running, RowsCopied: 1900, RowsTotal: 4000, PercentComplete: 47,
+		Throttled: true, ThrottleReason: shards[0].ThrottleReason, Shards: shards,
+	})
+
+	assert.Contains(t, out, "Throttled on 2 shards: commit-latency 112.4ms >= 100ms · backing off while database writes commit slowly")
+	assert.Contains(t, out, "Throttled on 1 shard: threads-running 412 >= 400 · backing off while the database's active threads exceed its budget")
+	assert.NotContains(t, out, "101.0ms")
+	assert.Contains(t, out, "Shards: 4 (4 copying · 3 throttled)")
 }

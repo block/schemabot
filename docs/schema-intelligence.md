@@ -1237,8 +1237,12 @@ or an instant `ALTER`), so a running shard reads as applying rather than as a
 table copy. A shard the engine's throttler is holding back sets
 `throttled: true` and its own `throttle_reason`. The table's `throttled` and
 `throttle_reason` name only its first throttled shard, so the shards say which
-ones are held back: the CLI and the PR comment both end each such shard's
-line with `throttled: <reason>`.
+ones are held back. The CLI and the PR comment count them on the shards line
+(`· 31 throttled`), end each listed shard's line with `throttled`, and add one
+note per signal under the table with the reading of its slowest shard
+(`Throttled on 28 shards: commit-latency 112.4ms >= 100ms`). When the
+held-back shards name different signals, each shard's line names its own
+(`throttled: commit-latency`).
 `estimated_bytes` is the table's planned size
 across all its shards, and `planned_shards` the number of shards the plan
 recorded it spanning. A shard whose wave has not started reports its

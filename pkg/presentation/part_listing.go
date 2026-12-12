@@ -38,11 +38,15 @@ type Part struct {
 	// RunningCopying when empty (RunningWord).
 	RunningLabel string
 	// Throttled reports that the engine's throttler is pausing the part's
-	// work, and ThrottleReason names the signal when the surface shows it.
-	// A table's shards can sit on different hosts, so each one says whether
-	// it is the one held back.
+	// work, and ThrottleReason is the engine's reason. A table's shards can
+	// sit on different hosts, so each one says whether it is held back.
 	Throttled      bool
 	ThrottleReason string
+	// ThrottleSignal is the signal the part's line names after "throttled",
+	// set only while the table's held-back parts name more than one
+	// (MarkThrottleSignal). The reading stays in the table's notes, so the
+	// line stays short.
+	ThrottleSignal string
 }
 
 // runningLabel is the word p is named by while it works on its change.
@@ -514,17 +518,18 @@ func PartGlyph(status string) string {
 // part still to run, how far a stopped or cancelled part got, or its phase.
 // Progress reads the way a table's own does, the percent and then its rows:
 // "62.00% · 620 / 1,000 rows". A part the throttler is holding back while it
-// works ends with "throttled" and the signal when the part names one:
-// "62.00% · 620 / 1,000 rows · throttled: replica lag 12s >= 10s".
+// works ends with "throttled", and with its signal when the table's held-back
+// parts name more than one: "62.00% · 620 / 1,000 rows · throttled:
+// commit-latency". The readings are in the table's notes (ThrottleNotes).
 func PartDetail(p Part, pendingWord string) string {
 	detail := partStateDetail(p, pendingWord)
 	if !p.Throttled || !state.IsInFlightTaskState(p.Status) {
 		return detail
 	}
-	if p.ThrottleReason == "" {
+	if p.ThrottleSignal == "" {
 		return detail + " · throttled"
 	}
-	return detail + " · throttled: " + p.ThrottleReason
+	return detail + " · throttled: " + p.ThrottleSignal
 }
 
 // partStateDetail is PartDetail without the throttle.
@@ -595,6 +600,10 @@ type PartCounts struct {
 	Queued            int
 	Failed            int
 	Cancelled         int
+	// Throttled is how many of the parts the throttler holds back while they
+	// work (CountThrottled). It overlaps the states above, so Summary names
+	// it apart from them.
+	Throttled int
 	// PendingLabel is the word Phrases counts Queued parts by, PendingQueued
 	// when empty (PendingWord).
 	PendingLabel string
@@ -675,6 +684,17 @@ func (c PartCounts) Phrases() []string {
 		return []string{"none"}
 	}
 	return parts
+}
+
+// Summary is the counts line's words: the counts by state, then how many
+// parts the throttler holds back: "226 copying, 30 waiting for cutover · 31
+// throttled".
+func (c PartCounts) Summary() string {
+	summary := strings.Join(c.Phrases(), ", ")
+	if c.Throttled > 0 {
+		summary += fmt.Sprintf(" · %d throttled", c.Throttled)
+	}
+	return summary
 }
 
 // otherPartStatusOrder is the order the counts list the statuses PartCounts
