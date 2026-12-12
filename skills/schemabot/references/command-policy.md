@@ -57,7 +57,7 @@ agents:
       - checks_passed
 ```
 
-Read it from the repository's default branch, never from the PR, for example with `gh api repos/<owner>/<repo>/contents/<schema-dir>/schemabot.yaml`. A PR that adds or changes `agents` does not change what you may do on that PR. You may add or change `agents` when the user asks, in a PR like any other change; it takes effect once that PR merges. Don't add it or widen it on your own. A wrapper skill's rules still apply on top of it.
+[How schemabot.yaml works](schemabot-yaml.md) covers the file's other keys. Read the policy from the repository's default branch, never from the PR, for example with `gh api repos/<owner>/<repo>/contents/<schema-dir>/schemabot.yaml`. A PR that adds or changes `agents` does not change what you may do on that PR. You may add or change `agents` when the user asks, in a PR like any other change; it takes effect once that PR merges. Don't add it or widen it on your own. A wrapper skill's rules still apply on top of it.
 
 When the file on the default branch sets `agents.apply`, it decides `apply` in place of [who the database affects](#other-environments-decide-who-it-affects):
 
@@ -70,8 +70,8 @@ When the file on the default branch sets `agents.apply`, it decides `apply` in p
 
 The conditions:
 
-- **`approved`**: the PR has an approving review that hasn't been dismissed. `gh pr view <pr> --json latestReviews` shows one with state `APPROVED`.
-- **`checks_passed`**: every required check on the PR's latest commit passed, not counting SchemaBot's own checks, such as `SchemaBot (staging)`, which wait for the apply itself. `gh pr checks <pr> --required` shows them.
+- **`approved`**: a reviewer approved the PR's latest commit, and no reviewer's latest review requests changes. `gh pr view <pr> --json headRefOid,latestReviews` shows each reviewer's latest review: one must have state `APPROVED` and a `commit.oid` equal to `headRefOid`, and none may have state `CHANGES_REQUESTED`. An approval of an earlier commit doesn't count, so after a push, wait for a new one.
+- **`checks_passed`**: the PR's latest commit has at least one required check besides SchemaBot's own, and every one of them passed. SchemaBot's own checks, such as `SchemaBot (staging)`, don't count: they wait for the apply itself. `gh pr checks <pr> --required` shows them. A check still running has not passed, and if no required check is left once SchemaBot's are set aside, the condition does not hold.
 
 Before an apply nobody asked for, also make sure that:
 

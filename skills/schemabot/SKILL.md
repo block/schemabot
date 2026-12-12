@@ -45,6 +45,7 @@ No plan comment can mean the files already match the live database; read the Sch
 | Load | When |
 |---|---|
 | [Agent command policy](references/command-policy.md) | Before posting or handing over any command |
+| [schemabot.yaml](references/schemabot-yaml.md) | Reading or changing a database's `schemabot.yaml`: its keys, what each one does, and which settings live on the server instead |
 | [Authoring schema changes](references/authoring.md) | Finding or editing schema files, adding tables and columns, choosing the layout for an engine |
 | [PR workflow and commands](references/pr-workflow.md) | Opening or reading a SchemaBot PR, reading check states, controlling an apply in flight, review requirements |
 | [Refusals, blocks, and failures](references/refusals-and-failures.md) | A plan is blocked, an apply is refused or failed, a freeze holds a change, or an apply reached a final state |

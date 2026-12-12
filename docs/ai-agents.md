@@ -47,6 +47,11 @@ Copy the skill from a release tag rather than from `main`. That way it matches
 the SchemaBot version you run, and changes on `main` reach your agent only when
 you upgrade.
 
+The skill also explains [`schemabot.yaml`](../skills/schemabot/references/schemabot-yaml.md):
+what each key does, which ones your agent may change and when, and which
+settings live on the SchemaBot server instead. Your agent changes the file only
+when you ask.
+
 CI checks every `schemabot` command in the skill against the PR comment parser
 and the CLI. An example that SchemaBot would reject fails the build.
 
@@ -186,13 +191,15 @@ agents:
 ```
 
 - `environments` lists where your agent may post `apply`. Elsewhere it hands
-  you the command. Production is never allowed, and SchemaBot refuses a file
-  that lists it.
+  you the command. Your agent never applies to production, whatever your
+  server calls it, and SchemaBot refuses a file that lists `production`.
 - `when` lists conditions that must all hold before your agent applies
   without being asked:
-  - `approved`: the pull request has an approving review.
-  - `checks_passed`: the pull request's required checks passed, not counting
-    SchemaBot's own.
+  - `approved`: a reviewer approved the pull request's latest commit, and no
+    reviewer's latest review requests changes. An approval of an earlier
+    commit doesn't count.
+  - `checks_passed`: the pull request has at least one required check
+    besides SchemaBot's own, and all of them passed.
 - Leave out `when` and your agent applies in a listed environment only when
   you ask.
 

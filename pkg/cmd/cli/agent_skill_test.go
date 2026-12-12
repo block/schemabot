@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/webhook"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -213,7 +215,9 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 
 	t.Run("follows the database's agent policy", func(t *testing.T) {
 		agentPolicy := markdownSection(t, policy, "## The database's agent policy")
-		assert.Contains(t, agentPolicy, "Read it from the repository's default branch, never from the PR")
+		assert.Contains(t, agentPolicy, "from the repository's default branch, never from the PR")
+		assert.Contains(t, agentPolicy, "An approval of an earlier commit doesn't count")
+		assert.Contains(t, agentPolicy, "if no required check is left once SchemaBot's are set aside, the condition does not hold")
 		assert.Contains(t, agentPolicy, "it takes effect once that PR merges")
 		assert.Contains(t, agentPolicy, "Don't add it or widen it on your own")
 		assert.Contains(t, agentPolicy, "The policy decides `apply` only")
@@ -242,6 +246,25 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 		assert.Contains(t, outside, "never act in the PlanetScale console")
 		assert.Contains(t, skill, "**Never act outside SchemaBot.**")
 	})
+}
+
+// An agent that changes a schemabot.yaml needs to know what each key does and
+// when it may touch it, and the file is parsed strictly, so a key the skill
+// leaves out is one an agent guesses at. Every key the CLI accepts must have a
+// row in the skill's schemabot.yaml reference.
+func TestAgentSkillExplainsEverySchemabotYAMLKey(t *testing.T) {
+	reference := readSkillFile(t, "references/schemabot-yaml.md")
+	keys := markdownSection(t, reference, "## The keys")
+	config := reflect.TypeFor[commands.CLIConfig]()
+	for field := range config.Fields() {
+		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		assert.Contains(t, keys, "| `"+name+"` |",
+			"schemabot.yaml accepts %q, so the skill's schemabot.yaml reference must say what it does and when an agent may change it", name)
+	}
+	assert.Contains(t, readSkillFile(t, "SKILL.md"), "(references/schemabot-yaml.md)")
 }
 
 // disposition is what an agent does with a command: the at-a-glance table in

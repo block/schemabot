@@ -30,16 +30,18 @@ type AgentApply struct {
 	// When lists the conditions that must all hold before an agent posts an
 	// apply nobody asked for. Without it, an agent posts an apply in a listed
 	// environment only when its user asks.
-	When []string `yaml:"when"`
+	When []string `yaml:"when,omitempty"`
 }
 
 // Agent apply conditions a schemabot.yaml can list under agents.apply.when.
 const (
-	// AgentApplyWhenApproved holds when the pull request has an approving
-	// review that has not been dismissed.
+	// AgentApplyWhenApproved holds when a reviewer approved the pull
+	// request's latest commit and no reviewer's latest review requests
+	// changes. An approval of an earlier commit does not count.
 	AgentApplyWhenApproved = "approved"
-	// AgentApplyWhenChecksPassed holds when the required checks on the pull
-	// request's latest commit passed, not counting SchemaBot's own.
+	// AgentApplyWhenChecksPassed holds when the pull request's latest commit
+	// has at least one required check besides SchemaBot's own, and all of
+	// them passed. With none left, it does not hold.
 	AgentApplyWhenChecksPassed = "checks_passed"
 )
 
@@ -48,8 +50,9 @@ func AgentApplyConditions() []string {
 	return []string{AgentApplyWhenApproved, AgentApplyWhenChecksPassed}
 }
 
-// productionEnvironment is the environment an agent never applies to,
-// whatever a schemabot.yaml lists.
+// productionEnvironment is the environment name a schemabot.yaml may not
+// list. A server can name its production environment something else; the
+// agent skill never applies to production whatever it is called.
 const productionEnvironment = "production"
 
 // ValidateAgents rejects an agents section an agent could misread: one
