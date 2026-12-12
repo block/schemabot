@@ -63,6 +63,12 @@ type SchemabotConfig struct {
 	// shows every table a plan will drop. MySQL only. Each drop is an unsafe
 	// change and goes through the usual review.
 	DropTables []string `yaml:"drop_tables,omitempty" json:"drop_tables,omitempty"`
+	// Agents is the database's agent policy: where and when a coding agent may
+	// post an apply on its own. The server does not act on it, since it cannot
+	// tell an agent's comment from its user's; the agent skill reads it from
+	// the default branch. It is declared and validated so the strict parse
+	// accepts a file that carries it and refuses one an agent could misread.
+	Agents *schema.Agents `yaml:"agents,omitempty" json:"-"`
 }
 
 // GetType returns the database type. Type is always set — FetchConfig rejects empty values.
@@ -280,6 +286,9 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 		return nil, &invalidConfigError{path: configPath, cause: err}
 	}
 	if _, err := engine.NewDroppedTables(config.DropTables); err != nil {
+		return nil, &invalidConfigError{path: configPath, cause: err}
+	}
+	if err := schema.ValidateAgents(config.Agents); err != nil {
 		return nil, &invalidConfigError{path: configPath, cause: err}
 	}
 

@@ -23,7 +23,7 @@ Read [Agent command policy](references/command-policy.md) before you post or han
 1. **Production: never post.** Hand the exact command to the human. The comment is the authorization, and SchemaBot records its author as the operator.
 2. **Never post `--allow-unsafe`, `--skip-revert`, `--override`, or `unlock --force`**, in any environment.
 3. **Ask first** before `apply-confirm`, `release`, `unlock`, `rollback`, `rollback-confirm`, `revert`, or `skip-revert`, and before closing a PR.
-4. **Other environments: find out who else uses the database first.** Hand the command over if the database is shared, critical, or you can't tell. Otherwise say what you are about to do, then post it.
+4. **Other environments: follow the database's agent policy, or find out who else uses the database.** If its schemabot.yaml on the default branch sets `agents.apply`, post `apply` only where and when that allows. Without one, hand the command over if the database is shared, critical, or you can't tell. Otherwise say what you are about to do, then post it.
 5. **The user can opt out.** If they say they post every command themselves, hand every command over.
 6. **Stop when SchemaBot refuses**, and tell the user its reason. Rewrite the schema files only into a form SchemaBot names or the user agrees to, then plan again.
 7. **Never act outside SchemaBot.** No DDL of your own against the database, and on Vitess nothing in the PlanetScale console.
@@ -45,6 +45,7 @@ No plan comment can mean the files already match the live database; read the Sch
 | Load | When |
 |---|---|
 | [Agent command policy](references/command-policy.md) | Before posting or handing over any command |
+| [schemabot.yaml](references/schemabot-yaml.md) | Reading or changing a database's `schemabot.yaml`: its keys, what each one does, and which settings live on the server instead |
 | [Authoring schema changes](references/authoring.md) | Finding or editing schema files, adding tables and columns, choosing the layout for an engine |
 | [PR workflow and commands](references/pr-workflow.md) | Opening or reading a SchemaBot PR, reading check states, controlling an apply in flight, review requirements |
 | [Refusals, blocks, and failures](references/refusals-and-failures.md) | A plan is blocked, an apply is refused or failed, a freeze holds a change, or an apply reached a final state |

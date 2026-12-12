@@ -852,7 +852,7 @@ The targets of one environment are each planned against their own live schema, s
 
 ## Environment Order
 
-Environment availability and promotion order are server-owned. Repository `schemabot.yaml` files identify the database and type; they do not list or opt into environments. SchemaBot resolves the environments for a database from server config:
+Environment availability and promotion order are server-owned. Repository `schemabot.yaml` files identify the database and type; they do not add environments or opt into them. The only environment names they carry are in `agents.apply.environments`, which tells a coding agent where it may apply and changes nothing on the server. SchemaBot resolves the environments for a database from server config:
 
 ```yaml
 environment_order:
