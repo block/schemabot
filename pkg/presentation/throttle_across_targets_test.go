@@ -13,7 +13,7 @@ import (
 
 // A table rolled up across targets reads as throttled while any target still
 // in flight is held back, and names each distinct signal of those targets
-// once, in the order the targets are listed, so ThrottleNote explains every
+// once, in the order the targets are listed, so ThrottleNotes explains every
 // one.
 func TestThrottleAcrossTargets(t *testing.T) {
 	const latency = "commit-latency 112.4ms >= 100ms"
@@ -49,7 +49,7 @@ func TestThrottleAcrossTargets(t *testing.T) {
 }
 
 // Many targets held back at once give a reason that stays within the bound
-// of any one reason and ends on a whole signal, so ThrottleNote still has a
+// of any one reason and ends on a whole signal, so ThrottleNotes still has a
 // tip for it.
 func TestThrottleAcrossTargetsBoundsManyTargets(t *testing.T) {
 	var targets []TargetThrottle
