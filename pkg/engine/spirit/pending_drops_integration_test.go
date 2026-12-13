@@ -1537,6 +1537,7 @@ func TestEngine_SettlePendingDrop_ReportsWhatBecameOfEachMove(t *testing.T) {
 			SourceTable:  table,
 			DropID:       engine.PendingDropID("apply-settle", database, table),
 			Mode:         engine.PendingDropSettleFinal,
+			Record:       true,
 		})
 		require.NoError(t, err)
 		require.NotEmpty(t, result.ServerIdentity)
@@ -1580,6 +1581,7 @@ func TestEngine_PrunePendingDropRecords_DeletesOnlyFinishedRecords(t *testing.T)
 			SourceTable:  table,
 			DropID:       engine.PendingDropID("apply-prune", database, table),
 			Mode:         engine.PendingDropSettleFinal,
+			Record:       true,
 		})
 		require.NoError(t, err)
 		require.Equal(t, engine.PendingDropSettleMoved, settled.Outcome)

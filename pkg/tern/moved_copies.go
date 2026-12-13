@@ -201,6 +201,7 @@ func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.Pending
 		OperationKey: operationKey,
 		DropID:       engine.PendingDropID(origin, task.Namespace, task.TableName),
 		Mode:         mode,
+		Record:       q.apply.GetOptions().MarkPendingDropCopies,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("settle the move of DROP task %s on %s.%s for database %s, whose table is already gone: %w",

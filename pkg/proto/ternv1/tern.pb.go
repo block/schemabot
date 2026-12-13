@@ -1993,7 +1993,12 @@ type SettlePendingDropRequest struct {
 	// drop_id names the drop the move belonged to.
 	DropId string `protobuf:"bytes,8,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
 	// mode says what the settle may conclude about a move that has not run.
-	Mode          SettlePendingDropMode `protobuf:"varint,9,opt,name=mode,proto3,enum=tern.v1.SettlePendingDropMode" json:"mode,omitempty"`
+	Mode SettlePendingDropMode `protobuf:"varint,9,opt,name=mode,proto3,enum=tern.v1.SettlePendingDropMode" json:"mode,omitempty"`
+	// record marks the log record of a move that landed recorded, so every
+	// cleaner leaves its copy to the caller. Only a caller whose plane expires
+	// recorded copies sets it: a copy marked for a plane that never expires it
+	// stays in the quarantine forever.
+	Record        bool `protobuf:"varint,10,opt,name=record,proto3" json:"record,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2089,6 +2094,13 @@ func (x *SettlePendingDropRequest) GetMode() SettlePendingDropMode {
 		return x.Mode
 	}
 	return SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_UNSPECIFIED
+}
+
+func (x *SettlePendingDropRequest) GetRecord() bool {
+	if x != nil {
+		return x.Record
+	}
+	return false
 }
 
 type SettlePendingDropResponse struct {
@@ -8264,7 +8276,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x0falready_dropped\x18\x03 \x01(\bR\x0ealreadyDropped\x12&\n" +
 	"\x0flog_record_kept\x18\x04 \x01(\bR\rlogRecordKept\x12'\n" +
 	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\x12+\n" +
-	"\x11retention_seconds\x18\x06 \x01(\x03R\x10retentionSeconds\"\xbe\x02\n" +
+	"\x11retention_seconds\x18\x06 \x01(\x03R\x10retentionSeconds\"\xd6\x02\n" +
 	"\x18SettlePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -8274,7 +8286,9 @@ const file_tern_proto_rawDesc = "" +
 	"\fsource_table\x18\x06 \x01(\tR\vsourceTable\x12#\n" +
 	"\roperation_key\x18\a \x01(\tR\foperationKey\x12\x17\n" +
 	"\adrop_id\x18\b \x01(\tR\x06dropId\x122\n" +
-	"\x04mode\x18\t \x01(\x0e2\x1e.tern.v1.SettlePendingDropModeR\x04mode\"\xc1\x02\n" +
+	"\x04mode\x18\t \x01(\x0e2\x1e.tern.v1.SettlePendingDropModeR\x04mode\x12\x16\n" +
+	"\x06record\x18\n" +
+	" \x01(\bR\x06record\"\xc1\x02\n" +
 	"\x19SettlePendingDropResponse\x12;\n" +
 	"\arefusal\x18\x01 \x01(\x0e2!.tern.v1.SettlePendingDropRefusalR\arefusal\x12;\n" +
 	"\frefused_copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\vrefusedCopy\x12;\n" +

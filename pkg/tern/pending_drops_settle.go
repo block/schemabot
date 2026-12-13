@@ -123,6 +123,7 @@ func (c *LocalClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettleP
 		OperationKey: req.GetOperationKey(),
 		DropID:       req.GetDropId(),
 		Mode:         mode,
+		Record:       req.GetRecord(),
 	})
 	var serverIdentity string
 	if result != nil {

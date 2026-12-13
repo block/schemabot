@@ -168,6 +168,7 @@ func TestLocalClientSettlesThroughTheEngine(t *testing.T) {
 		assert.Equal(t, "shop_eu.users", eng.settled.OperationKey)
 		assert.Equal(t, "drop-3e9b0c7d21a4f586", eng.settled.DropID)
 		assert.Equal(t, "examplesql://shop", eng.settled.Credentials.DSN)
+		assert.False(t, eng.settled.Record, "a request that does not ask leaves a landed copy unmarked")
 		assert.Equal(t, ternv1.SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_NEVER_MOVED, resp.GetOutcome())
 		assert.True(t, resp.GetFenced())
 		assert.Nil(t, resp.GetCopy(), "a move that never ran has no copy")
@@ -177,9 +178,12 @@ func TestLocalClientSettlesThroughTheEngine(t *testing.T) {
 		client, eng := newClient()
 		eng.settleResult = &engine.SettlePendingDropResult{ServerIdentity: "server-1", Outcome: engine.PendingDropSettleMoved,
 			Copy: engine.PendingDrop{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}}
-		resp, err := client.SettlePendingDrop(t.Context(), settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_RESUME))
+		req := settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_RESUME)
+		req.Record = true
+		resp, err := client.SettlePendingDrop(t.Context(), req)
 		require.NoError(t, err)
 		assert.Equal(t, engine.PendingDropSettleResume, eng.settled.Mode)
+		assert.True(t, eng.settled.Record, "the request's ask to mark the copy reaches the engine")
 		assert.Equal(t, ternv1.SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_MOVED, resp.GetOutcome())
 		assert.False(t, resp.GetFenced())
 		assert.Equal(t, "20261208143022123_users", resp.GetCopy().GetTable())

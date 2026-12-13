@@ -757,6 +757,11 @@ message SettlePendingDropRequest {
   string drop_id = 8;
   // mode says what the settle may conclude about a move that has not run.
   SettlePendingDropMode mode = 9;
+  // record marks the log record of a move that landed recorded, so every
+  // cleaner leaves its copy to the caller. Only a caller whose plane expires
+  // recorded copies sets it: a copy marked for a plane that never expires it
+  // stays in the quarantine forever.
+  bool record = 10;
 }
 enum SettlePendingDropMode {
   // No mode; the settle is rejected.
