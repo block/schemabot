@@ -85,6 +85,10 @@ type PruneResult struct {
 
 // pruneRecordRow is the quarantine log's record of a copy a prune names.
 type pruneRecordRow struct {
+	// table is the copy's name as the log stores it. The log compares names
+	// without case, so a request can find a record under another spelling;
+	// the presence check and the delete use this one, the copy's real name.
+	table    string
 	dropID   string
 	status   string
 	recorded bool
@@ -226,12 +230,12 @@ func pruneOne(ctx context.Context, session *lockedSession, logger *slog.Logger, 
 		return PrunedRecord{Record: record, Outcome: PruneKept, Reason: reason}, nil
 	}
 	if row.status == statusQuarantined || row.status == statusDropping {
-		present, err := serverHasTable(ctx, session, Database, record.Table)
+		present, err := serverHasTable(ctx, session, Database, row.table)
 		if err != nil {
 			return PrunedRecord{}, err
 		}
 		if present {
-			reason := fmt.Errorf("%s.%s is still present and its record says %s: %w", Database, record.Table, row.status, ErrCopyStillPresent)
+			reason := fmt.Errorf("%s.%s is still present and its record says %s: %w", Database, row.table, row.status, ErrCopyStillPresent)
 			logger.Warn("pending drops: kept a quarantine log record a prune named, because its copy is still present", append(attrs, "status", row.status)...)
 			return PrunedRecord{Record: record, Outcome: PruneKept, Reason: reason}, nil
 		}
@@ -240,8 +244,8 @@ func pruneOne(ctx context.Context, session *lockedSession, logger *slog.Logger, 
 	// itself changed since is not deleted on a stale read.
 	if err := session.exec(ctx,
 		"DELETE FROM %n.%n WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %? AND "+statusColumn+" = %? AND `"+recordedColumn+"` = 1",
-		Database, LogTable, record.Table, record.DropID, row.status); err != nil {
-		return PrunedRecord{}, fmt.Errorf("delete the %s.%s record of %s: %w", Database, LogTable, record.Table, err)
+		Database, LogTable, row.table, record.DropID, row.status); err != nil {
+		return PrunedRecord{}, fmt.Errorf("delete the %s.%s record of %s: %w", Database, LogTable, row.table, err)
 	}
 	logger.Info("pending drops: pruned a quarantine log record", append(attrs, "status", row.status)...)
 	return PrunedRecord{Record: record, Outcome: PruneDeleted}, nil
@@ -256,8 +260,8 @@ func readPruneRecord(ctx context.Context, q rowQuerier, record PruneRecord) (*pr
 		marked int
 	)
 	err := q.QueryRowContext(ctx,
-		"SELECT "+dropIdentifierColumn+", "+statusColumn+", `"+recordedColumn+"` FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?",
-		record.Table).Scan(&dropID, &row.status, &marked)
+		"SELECT quarantine_table, "+dropIdentifierColumn+", "+statusColumn+", `"+recordedColumn+"` FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?",
+		record.Table).Scan(&row.table, &dropID, &row.status, &marked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,6 +105,34 @@ func TestPruneDeletesTheRecordsOfFinishedCopies(t *testing.T) {
 	for _, r := range again.Records {
 		assert.Equal(t, PruneAlreadyGone, r.Outcome, r.Record.Table)
 	}
+}
+
+// A request can name a copy in another case than the log stores it, since the
+// log compares names without case. On a server whose table names are case
+// sensitive, the prune checks the copy under the log's spelling, so a copy
+// still present keeps its record however the request spells it.
+func TestPruneChecksTheCopyUnderTheLogsSpelling(t *testing.T) {
+	db := setupCleanerTest(t)
+	var lowerCase int
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT @@lower_case_table_names").Scan(&lowerCase))
+	heldID, held := quarantineRecordedCopy(t, db, "prune_case", "orders", dayAgo())
+	respelled := strings.ToUpper(held)
+	require.NotEqual(t, held, respelled)
+
+	result, err := Prune(t.Context(), db, slog.Default(), pruneRequest(PruneRecord{Table: respelled, DropID: heldID}))
+	require.NoError(t, err)
+	require.Len(t, result.Records, 1)
+	assert.Equal(t, PruneKept, result.Records[0].Outcome, "lower_case_table_names=%d", lowerCase)
+	assert.ErrorIs(t, result.Records[0].Reason, ErrCopyStillPresent)
+	assert.ErrorContains(t, result.Records[0].Reason, held)
+	assert.True(t, logHasRecord(t, db, held), "a copy still present keeps its record")
+
+	removeCopy(t, db, held)
+	result, err = Prune(t.Context(), db, slog.Default(), pruneRequest(PruneRecord{Table: respelled, DropID: heldID}))
+	require.NoError(t, err)
+	require.Len(t, result.Records, 1)
+	assert.Equal(t, PruneDeleted, result.Records[0].Outcome)
+	assert.False(t, logHasRecord(t, db, held))
 }
 
 // A prune keeps every record it may not delete, whatever its copy's state: one
