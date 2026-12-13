@@ -3,6 +3,7 @@ package tern
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -215,6 +216,22 @@ func TestQuarantineCopiesSettlesUnderTheMovesIdentity(t *testing.T) {
 		"the ID comes from the admitting apply and the namespace the move named")
 	assert.Equal(t, "testdb_eu", orders.SourceSchema, "the table is read in the target's own schema")
 	assert.Equal(t, engine.PendingDropSettleResume, orders.Mode, "a stop keeps the apply's moves alive")
+	assert.False(t, orders.Record, "an apply whose admitting plane does not expire recorded copies leaves the copy to the cleaners")
+}
+
+// A settled copy is marked recorded only when the plane that admitted the
+// apply expires recorded copies, as the apply's options say.
+func TestQuarantineCopiesMarksTheCopyOnlyForAPlaneThatExpiresIt(t *testing.T) {
+	for _, mark := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mark=%t", mark), func(t *testing.T) {
+			f := newSettleCopiesFixture()
+			f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: mark})
+
+			require.NoError(t, f.client.quarantineCopiesFor(f.apply).recordOn(t.Context(), f.orders, state.Task.Completed))
+
+			assert.Equal(t, mark, f.eng.settled(t, "orders").Record)
+		})
+	}
 }
 
 // A task settles finally only when it ends its apply's move for good.

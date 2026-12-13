@@ -255,6 +255,10 @@ type SettlePendingDropRequest struct {
 	OperationKey string
 	DropID       string
 	Mode         PendingDropSettleMode
+	// Record marks the quarantine log record of a move that landed recorded,
+	// so every cleaner leaves its copy to the caller. Only a caller whose
+	// plane expires recorded copies sets it.
+	Record bool
 }
 
 // SettlePendingDropResult is what a settle concluded.

@@ -259,7 +259,9 @@ cancel, a stop, or a resume after a restart closes, reads what became of its
 move under the same lock. A task the apply cancels or fails fences a move that
 has not run, so it can never land after the apply ended. A stopped task fences
 nothing, so its move still runs when the apply starts again. A task whose move
-landed records the copy it made, so the copy is never lost track of.
+landed records the copy it made, so the copy is never lost track of. The read
+marks the copy `recorded` only when the control plane that admitted the apply
+expires recorded copies itself; otherwise the copy stays with the cleaners.
 
 The cleaner reads the quarantine log before it drops anything, so its database
 account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on

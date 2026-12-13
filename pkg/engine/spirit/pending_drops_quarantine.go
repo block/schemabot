@@ -178,6 +178,7 @@ func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendin
 		SourceTable:  req.SourceTable,
 		DropID:       req.DropID,
 		Mode:         mode,
+		Record:       req.Record,
 	})
 	out := &engine.SettlePendingDropResult{ServerIdentity: serverIdentity}
 	if err != nil {
