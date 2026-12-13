@@ -254,6 +254,13 @@ cleanup pass to finish, and the `DROP` fails if the lock does not come. A move
 whose apply has already settled finds a `fenced` log row and renames nothing,
 so the table stays where it was.
 
+A `DROP` task that closes without a progress poll to report it, such as one a
+cancel, a stop, or a resume after a restart closes, reads what became of its
+move under the same lock. A task the apply cancels or fails fences a move that
+has not run, so it can never land after the apply ended. A stopped task fences
+nothing, so its move still runs when the apply starts again. A task whose move
+landed records the copy it made, so the copy is never lost track of.
+
 The cleaner reads the quarantine log before it drops anything, so its database
 account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on
 the whole `_pending_drops` database. An account granted only the quarantined
