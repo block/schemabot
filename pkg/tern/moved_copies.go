@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -65,44 +66,131 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 	return ofNamespace
 }
 
-// recoverTaskMovedCopies records on a DROP task the copies an earlier attempt
-// moved, read from the target's quarantine, for a resume that settles the task
-// without replaying its DROP: the table is already gone, so no engine poll
-// will report the copy. Only copies that exist and that this apply moved are
-// taken, each matched to the task's table as a grouped poll matches them. A
-// quarantine that cannot be read fails the resume, so a task never closes
-// without the copy that holds its table's data.
-func (c *LocalClient) recoverTaskMovedCopies(ctx context.Context, apply *storage.Apply, task *storage.Task) error {
+// quarantineCopies records, on a DROP task that closes without an engine poll
+// to report it, the copy its DROP moved, read from the target's quarantine.
+// Every path that settles a task without a poll goes through it: a resume or a
+// lost-work settlement that finds the change already landed, a stop or cancel
+// the engine answers with "already completed", and the stops, cancels and
+// halts that record tasks without a final snapshot. The table is gone by then,
+// so no later poll will name the copy that holds its data.
+//
+// One settle shares one quarantineCopies, so the quarantine is listed at most
+// once however many tasks the settle closes, and a failed read fails the
+// settle at that one point. A read that fails keeps the task open, since a
+// task must never close without the copy that holds its table's data.
+type quarantineCopies struct {
+	c *LocalClient
+	// applyIdentifier names the apply whose copies are taken. When the settle
+	// has no apply in scope it is read from the first task's apply.
+	applyIdentifier string
+	listed          bool
+	ofApply         []engine.MovedCopy
+	// listErr is the failed read, returned to every later task of the
+	// settle rather than read again.
+	listErr error
+}
+
+// quarantineCopiesFor starts the quarantine reads of one settle. apply may be
+// nil when the settle holds only task rows.
+func (c *LocalClient) quarantineCopiesFor(apply *storage.Apply) *quarantineCopies {
+	q := &quarantineCopies{c: c}
+	if apply != nil {
+		q.applyIdentifier = apply.ApplyIdentifier
+	}
+	return q
+}
+
+// recordOn puts the copies this apply moved from the task's table on a DROP
+// task about to settle to settlesTo. A task that is not a DROP, already records
+// its copies, or never started has nothing to read. Only copies that exist and
+// that this apply moved are taken, each matched to the task's table as a
+// grouped poll matches them.
+func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, settlesTo string) error {
+	c := q.c
 	if ddl.OpToStatementType(task.DDLAction) != ddl.StatementDropTable {
 		return nil
 	}
 	if len(task.MovedCopies) > 0 {
-		c.logger.Debug("DROP task settled by the resume re-plan already records its copies",
-			append(task.LogAttrs(), "copies", len(task.MovedCopies))...)
+		c.logger.Debug("DROP task settling without a poll already records its copies",
+			append(task.LogAttrs(), "settles_to", settlesTo, "copies", len(task.MovedCopies))...)
+		return nil
+	}
+	if state.IsState(task.State, state.Task.Pending) {
+		c.logger.Debug("DROP task settling without a poll never started, so it moved no copy",
+			append(task.LogAttrs(), "settles_to", settlesTo)...)
 		return nil
 	}
 	quarantine, ok := c.getEngine().(engine.PendingDropQuarantine)
 	if !ok {
-		c.logger.Debug("DROP task settled by the resume re-plan has no quarantine to read copies from; the engine drops tables outright",
-			task.LogAttrs()...)
+		c.logger.Debug("DROP task settling without a poll has no quarantine to read copies from; the engine drops tables outright",
+			append(task.LogAttrs(), "settles_to", settlesTo)...)
 		return nil
 	}
 	if pendingDropsDisabled(c.config.Metadata) {
-		c.logger.Debug("DROP task settled by the resume re-plan records no copies: the pending drops quarantine is off for this database",
-			task.LogAttrs()...)
+		c.logger.Debug("DROP task settling without a poll records no copies: the pending drops quarantine is off for this database",
+			append(task.LogAttrs(), "settles_to", settlesTo)...)
 		return nil
+	}
+	if err := q.list(ctx, quarantine, task); err != nil {
+		return err
+	}
+	copies := copiesOfTaskTable(c.logger, task, q.ofApply)
+	if len(copies) == 0 {
+		if state.IsState(settlesTo, state.Task.Completed) {
+			c.logger.Warn("DROP task settling completed without a poll has no copy in the quarantine from this apply; the task records none",
+				append(task.LogAttrs(), "apply_id", q.applyIdentifier)...)
+		} else {
+			c.logger.Debug("DROP task settling without a poll has no copy in the quarantine from this apply; its DROP did not land",
+				append(task.LogAttrs(), "apply_id", q.applyIdentifier, "settles_to", settlesTo)...)
+		}
+		return nil
+	}
+	task.MovedCopies = copies
+	c.logger.Info("recorded the copies a DROP moved on its task, which settles without a poll",
+		append(task.LogAttrs(), "apply_id", q.applyIdentifier, "settles_to", settlesTo, "copies", len(copies))...)
+	return nil
+}
+
+// list reads the quarantine once and keeps the copies this apply moved.
+func (q *quarantineCopies) list(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task) error {
+	if q.listed {
+		return nil
+	}
+	if q.listErr != nil {
+		return q.listErr
+	}
+	q.listErr = q.read(ctx, quarantine, task)
+	if q.listErr != nil {
+		return q.listErr
+	}
+	q.listed = true
+	return nil
+}
+
+func (q *quarantineCopies) read(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task) error {
+	c := q.c
+	if q.applyIdentifier == "" {
+		apply, err := c.storage.Applies().Get(ctx, task.ApplyID)
+		if err != nil {
+			return fmt.Errorf("load the apply of task %s to record the copy its DROP of table %s moved: %w",
+				task.TaskIdentifier, task.TableName, err)
+		}
+		if apply == nil {
+			return fmt.Errorf("load the apply of task %s to record the copy its DROP of table %s moved: %w",
+				task.TaskIdentifier, task.TableName, storage.ErrApplyNotFound)
+		}
+		q.applyIdentifier = apply.ApplyIdentifier
 	}
 	drops, err := quarantine.ListPendingDrops(ctx, c.credentials())
 	if err != nil {
 		return fmt.Errorf("read the pending drops of database %s to record the copy of task %s, whose table %s is already gone: %w",
 			c.config.Database, task.TaskIdentifier, task.TableName, err)
 	}
-	var ofApply []engine.MovedCopy
 	for _, drop := range drops {
-		if drop.ApplyIdentifier != apply.ApplyIdentifier {
+		if drop.ApplyIdentifier != q.applyIdentifier {
 			continue
 		}
-		ofApply = append(ofApply, engine.MovedCopy{
+		q.ofApply = append(q.ofApply, engine.MovedCopy{
 			SourceSchema:     drop.SourceSchema,
 			SourceTable:      drop.SourceTable,
 			QuarantineSchema: drop.QuarantineSchema,
@@ -110,14 +198,5 @@ func (c *LocalClient) recoverTaskMovedCopies(ctx context.Context, apply *storage
 			DropID:           drop.DropID,
 		})
 	}
-	copies := copiesOfTaskTable(c.logger, task, ofApply)
-	if len(copies) == 0 {
-		c.logger.Warn("DROP task settled by the resume re-plan has no copy in the quarantine from this apply; the task records none",
-			task.LogAttrs()...)
-		return nil
-	}
-	task.MovedCopies = copies
-	c.logger.Info("recorded the copies an earlier attempt moved on a DROP task the resume re-plan settles",
-		append(task.LogAttrs(), "copies", len(copies))...)
 	return nil
 }

@@ -2126,6 +2126,7 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 		return nil, fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	eachTarget := engineRunsEachTargetSeparately(eng)
+	completedCopies := c.quarantineCopiesFor(nil)
 	var stopped []*storage.Task
 	endSweep := func(task *storage.Task, sweepErr error) (*engine.Credentials, error) {
 		return nil, c.settleTargetsBeforeSweepFailure(ctx, stopped, task, targetApplyID, state.Task.Stopped, "stop", sweepErr)
@@ -2153,7 +2154,7 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 		}
 		if _, stopErr := eng.Stop(ctx, req); stopErr != nil {
 			if eachTarget && engine.IsAlreadyCompleted(stopErr) {
-				if err := c.settleTaskCompletedOnEngine(ctx, task, "stop", time.Now()); err != nil {
+				if err := c.settleTaskCompletedOnEngine(ctx, task, "stop", time.Now(), completedCopies); err != nil {
 					return endSweep(task, err)
 				}
 				continue
@@ -2254,6 +2255,7 @@ func (c *LocalClient) cancelEngineForTasks(ctx context.Context, eng engine.Engin
 		return fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	eachTarget := engineRunsEachTargetSeparately(eng)
+	completedCopies := c.quarantineCopiesFor(nil)
 	var cancelled []*storage.Task
 	endSweep := func(task *storage.Task, sweepErr error) error {
 		return c.settleTargetsBeforeSweepFailure(ctx, cancelled, task, targetApplyID, state.Task.Cancelled, "cancel", sweepErr)
@@ -2284,7 +2286,7 @@ func (c *LocalClient) cancelEngineForTasks(ctx context.Context, eng engine.Engin
 				return c.resolveFailedEngineCancel(ctx, eng, task, creds, req.ResumeState, cancelErr)
 			}
 			if engine.IsAlreadyCompleted(cancelErr) {
-				if err := c.settleTaskCompletedOnEngine(ctx, task, "cancel", time.Now()); err != nil {
+				if err := c.settleTaskCompletedOnEngine(ctx, task, "cancel", time.Now(), completedCopies); err != nil {
 					return endSweep(task, err)
 				}
 				continue
@@ -2679,6 +2681,7 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 	var stoppedCount, skippedCount int64
 	var applyID int64
 	var refused []error
+	copies := c.quarantineCopiesFor(nil)
 
 	for _, task := range tasks {
 		if targetApplyID > 0 && task.ApplyID != targetApplyID {
@@ -2701,6 +2704,14 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 		// A stop can cover several tasks, so each takes the copies of its own
 		// table, as a grouped poll's tasks do.
 		recordTaskMovedCopies(c.logger, task, movedCopies, true)
+		// A DROP whose copy the snapshot did not name, or that settles with no
+		// snapshot at all, takes it from the quarantine.
+		if err := copies.recordOn(ctx, task, newState); err != nil {
+			c.logger.Error("failed to read the copy a DROP moved; the task keeps its previous state",
+				append(task.LogAttrs(), "target_state", newState, "error", err)...)
+			refused = append(refused, err)
+			continue
+		}
 
 		if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, newState,
 			fmt.Sprintf("Task %s %s", task.TaskIdentifier, newState)); err != nil {
@@ -3124,7 +3135,8 @@ func (c *LocalClient) markApplyCancelled(ctx context.Context, applyID int64) err
 
 // settleTaskCompletedOnEngine records one task completed after the engine
 // rejected a stop or cancel because the task's schema change had already
-// completed.
+// completed. A DROP's copy is read from the quarantine first (see
+// quarantineCopies), since no poll follows to report it.
 //
 // The completed state must durably land before the settle proceeds: resolving
 // the durable control request and terminalizing the apply over a refused write
@@ -3132,7 +3144,10 @@ func (c *LocalClient) markApplyCancelled(ctx context.Context, applyID int64) err
 // settle as done while the task row durably stays non-terminal. Failing the
 // settle keeps the request pending so a later claim redoes it under a current
 // lease.
-func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *storage.Task, operation string, now time.Time) error {
+func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *storage.Task, operation string, now time.Time, copies *quarantineCopies) error {
+	if err := copies.recordOn(ctx, task, state.Task.Completed); err != nil {
+		return fmt.Errorf("settle task %s completed after the engine rejected the %s as already completed: %w", task.TaskIdentifier, operation, err)
+	}
 	task.ProgressPercent = 100
 	task.CompletedAt = &now
 	if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, state.Task.Completed,
@@ -3163,6 +3178,7 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 	if targetApply != nil {
 		applyID = targetApply.ID
 	}
+	copies := c.quarantineCopiesFor(targetApply)
 	for _, task := range tasks {
 		if targetApplyID > 0 && task.ApplyID != targetApplyID {
 			continue
@@ -3178,7 +3194,7 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 			queuedCount++
 			continue
 		}
-		if err := c.settleTaskCompletedOnEngine(ctx, task, operation, now); err != nil {
+		if err := c.settleTaskCompletedOnEngine(ctx, task, operation, now, copies); err != nil {
 			return 0, 0, err
 		}
 		completedCount++

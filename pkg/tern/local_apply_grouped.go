@@ -1532,9 +1532,10 @@ func (c *LocalClient) settleLostEngineWorkForTasks(ctx context.Context, apply *s
 	if err != nil {
 		return settled, fmt.Errorf("verify target schema for apply %s: %w", apply.ApplyIdentifier, err)
 	}
+	copies := c.quarantineCopiesFor(apply)
 	for _, task := range unverified {
 		verdict, _ := replanVerdictForTask(replanDDL, c.enginePlansEachShard(), task)
-		if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState); err != nil {
+		if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState, copies); err != nil {
 			return settled, err
 		}
 		settled.add(task)
