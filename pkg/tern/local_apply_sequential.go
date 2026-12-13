@@ -1581,8 +1581,18 @@ func progressWriteRejectedForGood(err error, consecutiveFailures int) bool {
 // markTaskFailed sets a task to FAILED state with the given error message and
 // persists it. A write that does not land is returned with the task left as it
 // arrived, so no caller reads a failure verdict storage never recorded.
+//
+// A failed task ends its apply's move for good, and no poll follows to report
+// what a started DROP moved, so the move is settled first: a landed copy is
+// recorded on the task and a move that has not run is fenced. A settle that
+// cannot read the target is returned the same way, so the task stays open
+// rather than closing without the copy that holds its table's data.
 func (c *LocalClient) markTaskFailed(ctx context.Context, task *storage.Task, errMsg string) error {
 	previous := *task
+	if err := c.quarantineCopiesFor(nil).recordOn(ctx, task, state.Task.Failed); err != nil {
+		*task = previous
+		return fmt.Errorf("settle the move of task %s before recording it failed: %w", task.TaskIdentifier, err)
+	}
 	now := time.Now()
 	task.ErrorMessage = errMsg
 	task.CompletedAt = &now

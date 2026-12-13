@@ -255,8 +255,9 @@ whose apply has already settled finds a `fenced` log row and renames nothing,
 so the table stays where it was.
 
 A `DROP` task that closes without a progress poll to report it, such as one a
-cancel, a stop, or a resume after a restart closes, reads what became of its
-move under the same lock. A task the apply cancels or fails fences a move that
+cancel, a stop, a failure, or a resume after a restart closes, or one a later
+apply's conflict check finds stale, reads what became of its move under the
+same lock. A read that cannot reach the target keeps the task open. A task the apply cancels or fails fences a move that
 has not run, so it can never land after the apply ended. A stopped task fences
 nothing, so its move still runs when the apply starts again. A task whose move
 landed records the copy it made, so the copy is never lost track of. The read
