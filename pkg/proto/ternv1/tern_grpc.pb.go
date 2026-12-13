@@ -26,6 +26,7 @@ const (
 	Tern_ResolveNamespaces_FullMethodName       = "/tern.v1.Tern/ResolveNamespaces"
 	Tern_ListPendingDrops_FullMethodName        = "/tern.v1.Tern/ListPendingDrops"
 	Tern_RestorePendingDrop_FullMethodName      = "/tern.v1.Tern/RestorePendingDrop"
+	Tern_DropPendingDrop_FullMethodName         = "/tern.v1.Tern/DropPendingDrop"
 	Tern_Apply_FullMethodName                   = "/tern.v1.Tern/Apply"
 	Tern_Progress_FullMethodName                = "/tern.v1.Tern/Progress"
 	Tern_BatchProgress_FullMethodName           = "/tern.v1.Tern/BatchProgress"
@@ -139,6 +140,16 @@ type TernClient interface {
 	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
 	// UNIMPLEMENTED.
 	RestorePendingDrop(ctx context.Context, in *RestorePendingDropRequest, opts ...grpc.CallOption) (*RestorePendingDropResponse, error)
+	// DropPendingDrop drops one expired copy from the pending drops quarantine
+	// of the target's server, under the lock every restore and cleaner on the
+	// server takes. The data plane checks the copy against its own pending
+	// drops policy: its retention, by the target's clock, and its cleanup.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error. A target whose engine has no pending drops quarantine returns
+	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
+	// UNIMPLEMENTED.
+	DropPendingDrop(ctx context.Context, in *DropPendingDropRequest, opts ...grpc.CallOption) (*DropPendingDropResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
 	//
@@ -349,6 +360,16 @@ func (c *ternClient) RestorePendingDrop(ctx context.Context, in *RestorePendingD
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RestorePendingDropResponse)
 	err := c.cc.Invoke(ctx, Tern_RestorePendingDrop_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *ternClient) DropPendingDrop(ctx context.Context, in *DropPendingDropRequest, opts ...grpc.CallOption) (*DropPendingDropResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DropPendingDropResponse)
+	err := c.cc.Invoke(ctx, Tern_DropPendingDrop_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -592,6 +613,16 @@ type TernServer interface {
 	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
 	// UNIMPLEMENTED.
 	RestorePendingDrop(context.Context, *RestorePendingDropRequest) (*RestorePendingDropResponse, error)
+	// DropPendingDrop drops one expired copy from the pending drops quarantine
+	// of the target's server, under the lock every restore and cleaner on the
+	// server takes. The data plane checks the copy against its own pending
+	// drops policy: its retention, by the target's clock, and its cleanup.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error. A target whose engine has no pending drops quarantine returns
+	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
+	// UNIMPLEMENTED.
+	DropPendingDrop(context.Context, *DropPendingDropRequest) (*DropPendingDropResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
 	//
@@ -757,6 +788,9 @@ func (UnimplementedTernServer) ListPendingDrops(context.Context, *ListPendingDro
 }
 func (UnimplementedTernServer) RestorePendingDrop(context.Context, *RestorePendingDropRequest) (*RestorePendingDropResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RestorePendingDrop not implemented")
+}
+func (UnimplementedTernServer) DropPendingDrop(context.Context, *DropPendingDropRequest) (*DropPendingDropResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DropPendingDrop not implemented")
 }
 func (UnimplementedTernServer) Apply(context.Context, *ApplyRequest) (*ApplyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Apply not implemented")
@@ -942,6 +976,24 @@ func _Tern_RestorePendingDrop_Handler(srv interface{}, ctx context.Context, dec 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(TernServer).RestorePendingDrop(ctx, req.(*RestorePendingDropRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Tern_DropPendingDrop_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DropPendingDropRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TernServer).DropPendingDrop(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Tern_DropPendingDrop_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TernServer).DropPendingDrop(ctx, req.(*DropPendingDropRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1232,6 +1284,10 @@ var Tern_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RestorePendingDrop",
 			Handler:    _Tern_RestorePendingDrop_Handler,
+		},
+		{
+			MethodName: "DropPendingDrop",
+			Handler:    _Tern_DropPendingDrop_Handler,
 		},
 		{
 			MethodName: "Apply",
