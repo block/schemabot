@@ -31,6 +31,14 @@ func (e *quarantineListingEngine) RestorePendingDrop(context.Context, *engine.Re
 	return nil, errors.New("restore is not used by these tests")
 }
 
+func (e *quarantineListingEngine) DropPendingDrop(context.Context, *engine.DropPendingDropRequest) (*engine.DropPendingDropResult, error) {
+	return nil, errors.New("drop is not used by these tests")
+}
+
+// The settle reads the quarantine only through an engine that implements it,
+// so a fake that stops implementing it must fail to build, not read nothing.
+var _ engine.PendingDropQuarantine = (*quarantineListingEngine)(nil)
+
 // settleCopiesFixture is an apply dropping orders and sessions, both started,
 // and audit_log, still queued, against a quarantine that holds the copy this
 // apply moved from orders and a copy another apply moved from sessions.

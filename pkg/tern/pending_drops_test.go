@@ -157,9 +157,12 @@ type quarantineEngine struct {
 	engine.Engine
 	creds    *engine.Credentials
 	restored *engine.RestorePendingDropRequest
+	dropped  *engine.DropPendingDropRequest
 	// err, when set, fails every call.
 	err error
 }
+
+var _ engine.PendingDropQuarantine = (*quarantineEngine)(nil)
 
 func (e *quarantineEngine) ListPendingDrops(_ context.Context, creds *engine.Credentials) ([]engine.PendingDrop, error) {
 	e.creds = creds
@@ -177,6 +180,17 @@ func (e *quarantineEngine) RestorePendingDrop(_ context.Context, req *engine.Res
 	about := engine.PendingDrop{Table: "20261203140509_shop_refunds", DropID: req.DropID, SourceSchema: "shop_eu", SourceTable: "refunds"}
 	return &engine.RestorePendingDropResult{ServerIdentity: "server-1"},
 		&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropSourceTableExists, Copy: about, Cause: errors.New("table shop_eu.refunds exists")}
+}
+
+func (e *quarantineEngine) DropPendingDrop(_ context.Context, req *engine.DropPendingDropRequest) (*engine.DropPendingDropResult, error) {
+	e.dropped = req
+	if e.err != nil {
+		return nil, e.err
+	}
+	return &engine.DropPendingDropResult{
+		ServerIdentity: "server-1",
+		Copy:           engine.PendingDrop{Table: req.Table, DropID: req.DropID, SourceSchema: req.SourceSchema, SourceTable: "refunds"},
+	}, nil
 }
 
 // Whether a target quarantines drops is its engine's to say, not its database
