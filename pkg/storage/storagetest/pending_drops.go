@@ -1,6 +1,7 @@
 package storagetest
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -134,6 +135,38 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		assert.Equal(t, storage.PendingDropTargetQuarantined, copies[0].State)
 		assert.Equal(t, "20261213040506789_orders", copies[0].QuarantineTable)
 		assert.Nil(t, copies[0].QuarantinedAt, "a copy reported without a time is recorded without one")
+	})
+
+	// The task's end and its copies land together or not at all. Here the
+	// copy's name is longer than the copy column holds, so recording the copy
+	// fails after the task's UPDATE succeeded. The write returns the error,
+	// the task still reads running with no copies, and the row stays
+	// expected, so the task never reads as finished without its copy.
+	t.Run("ATaskEndWhoseCopyCannotBeRecordedRollsBack", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-rollback", state.Apply.Running)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-rollback", "shop", "orders", state.Task.Running)),
+		})
+		task, err := store.Tasks().Get(ctx, "t-rollback")
+		require.NoError(t, err)
+		task.State = state.Task.Completed
+		task.MovedCopies = []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops",
+			QuarantineTable: "20261213040506789_" + strings.Repeat("o", 64),
+			DropID:          engine.PendingDropID("apply-pd-rollback", "shop", "orders"),
+		}}
+		require.Error(t, store.Tasks().Update(ctx, task), "a copy the row cannot hold fails the write")
+
+		stored, err := store.Tasks().Get(ctx, "t-rollback")
+		require.NoError(t, err)
+		assert.Equal(t, state.Task.Running, stored.State, "the task's end rolls back with its copy")
+		assert.Empty(t, stored.MovedCopies, "the task's copies roll back with its end")
+		copies := pendingDropCopies(t, store, applyID)
+		require.Len(t, copies, 1)
+		assert.Equal(t, storage.PendingDropTargetExpected, copies[0].State)
+		assert.Empty(t, copies[0].QuarantineTable)
 	})
 
 	// An operation attached to the apply after admission has no expected

@@ -718,12 +718,15 @@ func TestEngine_ResumeDropPhase_RecognizesItsCopyAfterARestart(t *testing.T) {
 	require.Len(t, recorded, 1, "the log names the copy before anything else reads it")
 	assert.Contains(t, copies, recorded[0].QuarantineTable)
 
+	quarantinedAt, ok := pendingdrops.ParseTimestamp(recorded[0].QuarantineTable)
+	require.True(t, ok, "the copy's name carries its quarantine time: %s", recorded[0].QuarantineTable)
 	want := []engine.MovedCopy{{
 		SourceSchema:     database,
 		SourceTable:      "durable_orders",
 		QuarantineSchema: pendingdrops.Database,
 		QuarantineTable:  recorded[0].QuarantineTable,
 		DropID:           engine.PendingDropID("apply-orders", database, "durable_orders"),
+		QuarantinedAt:    quarantinedAt,
 	}}
 	assert.Equal(t, want, firstReport, "the attempt that moved the table reports its copy")
 
@@ -859,12 +862,15 @@ func TestEngine_Apply_RecordsWhichApplyQuarantinedTheTable(t *testing.T) {
 	require.Len(t, recorded, 1)
 	assert.Contains(t, listQuarantinedTables(t, db), recorded[0].QuarantineTable, "the record names the copy that holds the table")
 
+	quarantinedAt, ok := pendingdrops.ParseTimestamp(recorded[0].QuarantineTable)
+	require.True(t, ok, "the copy's name carries its quarantine time: %s", recorded[0].QuarantineTable)
 	want := []engine.MovedCopy{{
 		SourceSchema:     "testdb",
 		SourceTable:      "apply_drops_me",
 		QuarantineSchema: pendingdrops.Database,
 		QuarantineTable:  recorded[0].QuarantineTable,
 		DropID:           engine.PendingDropID("apply-drops-me", "testdb", "apply_drops_me"),
+		QuarantinedAt:    quarantinedAt,
 	}}
 	progress, err := eng.Progress(t.Context(), &engine.ProgressRequest{Database: "testdb"})
 	require.NoError(t, err)

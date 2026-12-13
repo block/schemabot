@@ -277,14 +277,17 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 	}
 
 	guard := taskGuardNone
-	var verifyLeaseStillOwned func() error
+	// verifyLeaseStillOwned reads through the querier the write used, so a
+	// write inside a transaction proves its lease on the transaction's own
+	// connection rather than waiting on the pool for a second one.
+	var verifyLeaseStillOwned func(queryRower) error
 	if absence, ok := storage.OperationLeaseAbsenceFromContext(ctx); ok {
 		if absence.ApplyID != task.ApplyID || task.ApplyOperationID == nil || *task.ApplyOperationID != absence.OperationID {
 			return fmt.Errorf("invalid operation lease absence guard for task %d: %w", task.ID, storage.ErrOperationLeaseActive)
 		}
 		guard = taskGuardOperationAbsent
 		args = append(args, absence.ApplyID, absence.OperationID)
-		verifyLeaseStillOwned = func() error { return storage.ErrOperationLeaseActive }
+		verifyLeaseStillOwned = func(queryRower) error { return storage.ErrOperationLeaseActive }
 	} else if opLease, ok := storage.OperationLeaseFromContext(ctx); ok {
 		if !opLease.Valid() {
 			return fmt.Errorf("invalid operation lease for task %d: %w", task.ID, storage.ErrApplyLeaseLost)
@@ -299,19 +302,19 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 		}
 		guard = taskGuardOperation
 		args = append(args, opLease.OperationID, opLease.Token)
-		verifyLeaseStillOwned = func() error { return ensureOperationLeaseStillOwned(ctx, s.db, opLease) }
+		verifyLeaseStillOwned = func(q queryRower) error { return ensureOperationLeaseStillOwned(ctx, q, opLease) }
 	} else if lease, hasLease, err := applyLeaseFromContext(ctx, task.ApplyID); err != nil {
 		return err
 	} else if hasLease {
 		guard = taskGuardApply
 		args = append(args, lease.Token)
-		verifyLeaseStillOwned = func() error { return ensureApplyLeaseStillOwned(ctx, s.db, lease) }
+		verifyLeaseStillOwned = func(q queryRower) error { return ensureApplyLeaseStillOwned(ctx, q, lease) }
 	}
 
 	statement := taskUpdateStatement(s.dialect, guard)
 	if !recordsPendingDropCopies(task) {
 		result, err := s.db.ExecContext(ctx, statement, args...)
-		return s.checkTaskUpdate(task, result, err, verifyLeaseStillOwned)
+		return s.checkTaskUpdate(s.db, task, result, err, verifyLeaseStillOwned)
 	}
 
 	// The write that records a DROP TABLE task's end also records the copies
@@ -323,7 +326,7 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 	}
 	defer rollbackTx(ctx, tx, "update task with its moved copies")
 	result, err := tx.ExecContext(ctx, statement, args...)
-	if err := s.checkTaskUpdate(task, result, err, verifyLeaseStillOwned); err != nil {
+	if err := s.checkTaskUpdate(tx, task, result, err, verifyLeaseStillOwned); err != nil {
 		return err
 	}
 	if err := recordPendingDropCopies(ctx, tx, s.dialect, s.identity, task); err != nil {
@@ -339,7 +342,7 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 // guarded write that matched no row proves its lease again, so a write the
 // lease check refused reads as a lost lease rather than as a write that
 // landed.
-func (s *taskStore) checkTaskUpdate(task *storage.Task, result sql.Result, err error, verifyLeaseStillOwned func() error) error {
+func (s *taskStore) checkTaskUpdate(q queryRower, task *storage.Task, result sql.Result, err error, verifyLeaseStillOwned func(queryRower) error) error {
 	if err != nil {
 		if s.classifier != nil && s.classifier.IsValueRejected(err) {
 			return fmt.Errorf("update task %d (%s): %w: %w", task.ID, task.TaskIdentifier, storage.ErrValueRejected, err)
@@ -354,7 +357,7 @@ func (s *taskStore) checkTaskUpdate(task *storage.Task, result sql.Result, err e
 		return fmt.Errorf("read task update rows affected for task %d: %w", task.ID, err)
 	}
 	if rows == 0 {
-		return verifyLeaseStillOwned()
+		return verifyLeaseStillOwned(q)
 	}
 	return nil
 }
