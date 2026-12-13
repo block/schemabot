@@ -154,8 +154,18 @@ func (r *progressReads) recordedApply(ctx context.Context, c *LocalClient) (*sto
 // read, a task that finished between the two reads would be served as it was
 // before it finished under a terminal state, and a caller that stops polling
 // on that state would never see the task's final row.
+//
+// When the first read already found every task terminal there is nothing to
+// re-read: the drive writes a task's copies with its terminal row or before
+// it, never after, so a terminal row is already the final one. Resting states
+// such as stopped are not terminal and still take the second read.
 func (r *progressReads) tasksNoOlderThanVerdict(ctx context.Context, c *LocalClient, scopedOp *storage.ApplyOperation) error {
 	if r.tasksReread {
+		return nil
+	}
+	if everyTaskTerminal(r.tasks) {
+		c.logger.Debug("progress: every task was terminal when first read, so the tasks are not read again",
+			r.apply.LogAttrs()...)
 		return nil
 	}
 	if !r.verdictIsTerminal(ctx, c, scopedOp) {
@@ -168,6 +178,16 @@ func (r *progressReads) tasksNoOlderThanVerdict(ctx context.Context, c *LocalCli
 	r.tasks = tasks
 	r.tasksReread = true
 	return nil
+}
+
+// everyTaskTerminal reports whether every task is in a terminal state.
+func everyTaskTerminal(tasks []*storage.Task) bool {
+	for _, task := range tasks {
+		if !state.IsTerminalTaskState(task.State) {
+			return false
+		}
+	}
+	return true
 }
 
 // verdictIsTerminal reports whether the recorded state an answer overlays on

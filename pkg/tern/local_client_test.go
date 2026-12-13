@@ -7017,4 +7017,35 @@ func TestLocalClient_ProgressServesFinalTasksUnderATerminalVerdict(t *testing.T)
 		require.Len(t, batch.Operations, 1)
 		requireFinalTask(t, batch.Operations[0].Progress)
 	})
+	t.Run("batch with a running operation first", func(t *testing.T) {
+		client, tasks := newClient()
+		runningOp := int64(4)
+		running := newTask(state.Task.Running, nil)
+		running.ID, running.ApplyOperationID, running.TaskIdentifier, running.TableName = 16, &runningOp, "task-alter-users", "users"
+		running.DDLAction = "alter"
+		tasks.before = append(tasks.before, running)
+		tasks.after = append(tasks.after, running)
+		client.storage.(*exactProgressStorage).applyOperations = &exactProgressApplyOperationStore{ops: []*storage.ApplyOperation{
+			operation, {ID: runningOp, ApplyID: 47, State: state.Apply.Running},
+		}}
+
+		batch, err := client.BatchProgress(t.Context(), &ternv1.BatchProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationIds: []string{"4", "3"}})
+
+		require.NoError(t, err)
+		require.Len(t, batch.Operations, 2)
+		first := batch.Operations[0].Progress
+		require.Len(t, first.Tables, 1)
+		assert.Equal(t, "users", first.Tables[0].TableName, "the running operation serves only its own task")
+		assert.Equal(t, state.Task.Running, first.Tables[0].Status)
+		requireFinalTask(t, batch.Operations[1].Progress)
+		assert.Equal(t, 2, tasks.reads, "the completed operation's entry reads the tasks again, once")
+	})
+	t.Run("every task already terminal", func(t *testing.T) {
+		client, tasks := newClient()
+		tasks.before = tasks.after
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+		assert.Equal(t, 1, tasks.reads, "a terminal row is already final, so the tasks are read once")
+	})
 }
