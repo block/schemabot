@@ -32,6 +32,12 @@ type PendingDropSettler interface {
 // SettlePendingDropWith settles through client, and fails with
 // ErrPendingDropsUnsupported when client cannot settle.
 func SettlePendingDropWith(ctx context.Context, client Client, req *ternv1.SettlePendingDropRequest) (*ternv1.SettlePendingDropResponse, error) {
+	// The mode is checked before the request is routed, so a settle that
+	// does not say what it may conclude is rejected as such whatever the
+	// target.
+	if _, err := engineSettleMode(req.GetMode()); err != nil {
+		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceSchema(), req.GetSourceTable(), req.GetDatabase(), err)
+	}
 	settler, ok := client.(PendingDropSettler)
 	if !ok {
 		return nil, fmt.Errorf("tern client %T for database %s cannot settle pending drops: %w", client, req.GetDatabase(), ErrPendingDropsUnsupported)

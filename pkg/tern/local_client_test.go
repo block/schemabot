@@ -870,6 +870,7 @@ type exactProgressStorage struct {
 	controlRequests storage.ControlRequestStore
 	applyOperations storage.ApplyOperationStore
 	plans           storage.PlanStore
+	driverPools     storage.DriverPoolStore
 }
 
 // Applies serves the fixture's apply store; a fixture with none has no apply
@@ -896,6 +897,65 @@ func (s *exactProgressStorage) ControlRequests() storage.ControlRequestStore {
 }
 func (s *exactProgressStorage) ApplyOperations() storage.ApplyOperationStore {
 	return s.applyOperations
+}
+
+// DriverPools serves the fixture's live operators; a fixture with none has no
+// live operator.
+func (s *exactProgressStorage) DriverPools() storage.DriverPoolStore {
+	if s.driverPools != nil {
+		return s.driverPools
+	}
+	return &liveOperators{}
+}
+
+// liveOperators is a driver pool store whose live operators are fixed.
+type liveOperators struct {
+	storage.DriverPoolStore
+	live []*storage.DriverPool
+	err  error
+}
+
+func (l *liveOperators) ListLive(context.Context) ([]*storage.DriverPool, error) {
+	return l.live, l.err
+}
+
+// A data plane reports that its moves honor the pending drops fence only
+// while every live operator says its drivers do. An operator from an older
+// release, a data plane with no live operator, and a failed read all answer
+// false, which makes a settle wait for the task to end instead of fencing it.
+func TestProgressReportsTheFenceOnlyWhenEveryLiveOperatorHonorsIt(t *testing.T) {
+	apply := &storage.Apply{ID: 46, ApplyIdentifier: "apply-fence", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit, State: state.Apply.Completed}
+	current := &storage.DriverPool{ServerID: "host-a/1/operator-new", Drivers: 4, MovesHonorPendingDropFence: true}
+	older := &storage.DriverPool{ServerID: "host-b/1/operator-old", Drivers: 4}
+	for _, tc := range []struct {
+		name  string
+		pools *liveOperators
+		want  bool
+	}{
+		{"every live operator honors the fence", &liveOperators{live: []*storage.DriverPool{current, {ServerID: "host-c/1/operator-new", MovesHonorPendingDropFence: true}}}, true},
+		{"an older operator is still live", &liveOperators{live: []*storage.DriverPool{current, older}}, false},
+		{"no live operator", &liveOperators{}, false},
+		{"the live operators cannot be read", &liveOperators{err: errors.New("storage unavailable")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataPlane := &LocalClient{
+				config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+				storage: &exactProgressStorage{
+					applies: &exactProgressApplyStore{apply: apply},
+					tasks: &exactProgressTaskStore{tasks: []*storage.Task{{
+						ID: 14, ApplyID: apply.ID, TaskIdentifier: "task-fence", Database: "testdb",
+						DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+						Namespace: "testdb", TableName: "orders", DDLAction: "drop", State: state.Task.Completed,
+					}}},
+					driverPools: tc.pools,
+				},
+				logger: slog.Default(),
+			}
+			served, err := dataPlane.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: apply.ApplyIdentifier, Environment: "staging"})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, served.MovesHonorPendingDropFence)
+		})
+	}
 }
 
 type exactProgressApplyOperationStore struct {

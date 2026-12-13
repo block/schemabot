@@ -5878,11 +5878,14 @@ type ProgressResponse struct {
 	// reads an empty moved_copies as "moved nothing" only when this is set: a
 	// data plane that predates the field leaves both unset.
 	ReportsMovedCopies bool `protobuf:"varint,15,opt,name=reports_moved_copies,json=reportsMovedCopies,proto3" json:"reports_moved_copies,omitempty"`
-	// Set by a data plane whose moves into the pending drops quarantine honor
-	// the fence SettlePendingDrop writes: a move that finds its drop fenced
-	// renames nothing and fails its task. A data plane that predates the fence
-	// leaves this unset, and its moves are never fenced: the caller waits for
-	// the data plane to report the task terminal instead.
+	// Set while every operator the data plane has heard from within its live
+	// window moves into the pending drops quarantine honoring the fence
+	// SettlePendingDrop writes: a move that finds its drop fenced renames
+	// nothing and fails its task. During a rolling deploy an operator from an
+	// older release keeps it unset until it stops, as does a data plane with no
+	// live operator or one that predates the fence. While it is unset the
+	// caller fences nothing and waits for the data plane to report the task
+	// terminal instead.
 	MovesHonorPendingDropFence bool `protobuf:"varint,16,opt,name=moves_honor_pending_drop_fence,json=movesHonorPendingDropFence,proto3" json:"moves_honor_pending_drop_fence,omitempty"`
 	unknownFields              protoimpl.UnknownFields
 	sizeCache                  protoimpl.SizeCache

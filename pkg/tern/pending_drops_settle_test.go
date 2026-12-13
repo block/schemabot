@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
@@ -91,11 +93,13 @@ func TestGRPCClientSettlePendingDrop(t *testing.T) {
 		require.ErrorIs(t, err, ErrPendingDropSettleUnimplemented)
 		assert.NotErrorIs(t, err, ErrPendingDropsUnsupported)
 	})
-	t.Run("a settle with no mode is rejected as such", func(t *testing.T) {
-		answering := &pendingDropSettlingClient{err: fmt.Errorf("settle: %w", errSettleModeUnspecified)}
+	t.Run("a settle with no mode is rejected before it is routed", func(t *testing.T) {
+		answering := &pendingDropSettlingClient{err: errors.New("the target cannot be resolved")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		_, err := client.SettlePendingDrop(t.Context(), settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_UNSPECIFIED))
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
 		require.ErrorContains(t, err, "mode must be resume or final")
+		assert.Zero(t, answering.calls, "nothing is routed for a settle with no mode")
 	})
 	t.Run("a failed settle is asked once and names no infrastructure", func(t *testing.T) {
 		answering := &pendingDropSettlingClient{err: errors.New("settle on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}

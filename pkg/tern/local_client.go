@@ -5001,10 +5001,8 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		// Every task row carries its copies, so an empty list on a table
 		// means its statement moved nothing.
 		ReportsMovedCopies: true,
-		// Every move takes the server's cleanup lock and renames nothing
-		// once a settle fenced its drop.
-		MovesHonorPendingDropFence: true,
 	}
+	resp.MovesHonorPendingDropFence = c.movesHonorPendingDropFence(ctx, apply)
 	if scopedOp != nil {
 		resp.ApplyOperationId = applyOperationID
 		resp.ApplyState = storageStateToProto(apply.State)
@@ -5491,6 +5489,35 @@ func dsnLogAttrs(dsn string) []any {
 // forever, so an embedder that never states the intent must not inherit it.
 func pendingDropsDisabled(metadata map[string]string) bool {
 	return metadata["pending_drops"] != "true"
+}
+
+// movesHonorPendingDropFence reports whether every move this data plane can
+// run now honors a settle's fence: every operator heard from within the live
+// window says its drivers do. During a rolling deploy an operator from an
+// older release can still claim the apply and move without reading the
+// fence, so its live row keeps the answer false until it stops. A data plane
+// with no live operator has nothing to vouch for the next one to start, so it
+// answers false too. False only makes the caller wait for the task to end
+// instead of fencing it, so a failed read answers false.
+func (c *LocalClient) movesHonorPendingDropFence(ctx context.Context, apply *storage.Apply) bool {
+	live, err := c.storage.DriverPools().ListLive(ctx)
+	if err != nil {
+		c.logger.Warn("could not read the live operators, so progress reports that moves do not honor the pending drops fence; a settle waits for the task to end instead of fencing it",
+			append(apply.LogAttrs(), "error", err)...)
+		return false
+	}
+	if len(live) == 0 {
+		c.logger.Debug("no live operator, so progress reports that moves do not honor the pending drops fence", apply.LogAttrs()...)
+		return false
+	}
+	for _, server := range live {
+		if !server.MovesHonorPendingDropFence {
+			c.logger.Debug("a live operator predates the pending drops fence, so progress reports that moves do not honor it",
+				append(apply.LogAttrs(), "server_id", server.ServerID)...)
+			return false
+		}
+	}
+	return true
 }
 
 // operationNeverStarts reports whether op will never run: no driver has ever

@@ -11251,6 +11251,9 @@ func TestGRPCClient_MirrorsTheCopiesADataPlaneDropMoved(t *testing.T) {
 		storage: &exactProgressStorage{
 			applies: &exactProgressApplyStore{apply: remoteApply},
 			tasks:   &exactProgressTaskStore{tasks: []*storage.Task{remoteTask}},
+			driverPools: &liveOperators{live: []*storage.DriverPool{
+				{ServerID: "host-a/1/operator", Drivers: 4, MovesHonorPendingDropFence: true},
+			}},
 		},
 		logger: slog.Default(),
 	}
