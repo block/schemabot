@@ -42,6 +42,35 @@ func newLockedSession(ctx context.Context, db *sql.DB, conn *sql.Conn, logger *s
 	return &lockedSession{db: db, conn: conn, connID: connID, logger: logger}, nil
 }
 
+// logSession runs the quarantine log's statements on one connection or on
+// the pool. A cleaner that holds the cleanup lock passes its lockedSession; a
+// writer that takes no lock, such as a move recording its intent, passes a
+// poolSession.
+type logSession interface {
+	rowQuerier
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	exec(ctx context.Context, stmt string, args ...any) error
+}
+
+// poolSession runs each statement on a session of its own from the pool,
+// ending a cancelled one with dbconn.ExecKillOnCancel.
+type poolSession struct {
+	db     *sql.DB
+	logger *slog.Logger
+}
+
+func (p poolSession) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return p.db.QueryRowContext(ctx, query, args...)
+}
+
+func (p poolSession) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return p.db.QueryContext(ctx, query, args...)
+}
+
+func (p poolSession) exec(ctx context.Context, stmt string, args ...any) error {
+	return dbconn.ExecKillOnCancel(ctx, p.db, p.logger, stmt, args...)
+}
+
 // QueryRowContext runs a query on the locked session.
 func (s *lockedSession) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	return s.conn.QueryRowContext(ctx, query, args...)

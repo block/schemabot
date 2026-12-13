@@ -131,9 +131,11 @@ func TestSettleFencesAnIntentThatNeverRanOnlyWhenFinal(t *testing.T) {
 
 // A move that has not started has no record. A final settle writes a fenced
 // record under the drop ID and source table, so the move finds it when it
-// starts; a resume writes nothing.
+// starts; a resume writes nothing. The fence is named for the server's UTC
+// clock even when the DSN reads DATETIME values in another zone.
 func TestSettleWritesAFenceForAMoveThatHasNotStarted(t *testing.T) {
-	db := setupCleanerTest(t)
+	setupCleanerTest(t)
+	db := openInZone(t, "Asia/Manila")
 	createRestoreSchema(t, db, "settle_unstarted")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE `settle_unstarted`.`settle_orders` (id INT PRIMARY KEY)")
 	require.NoError(t, err)
@@ -153,8 +155,9 @@ func TestSettleWritesAFenceForAMoveThatHasNotStarted(t *testing.T) {
 	require.Len(t, records, 1, "one fence for the move")
 	for name, status := range records {
 		assert.Equal(t, statusFenced, status)
-		_, ok := ParseTimestamp(name)
+		at, ok := ParseTimestamp(name)
 		assert.True(t, ok, "the fence is named the way a move names its copy: %s", name)
+		assert.WithinDuration(t, time.Now().UTC(), at, time.Minute, "the fence is named for the server's UTC clock, whatever zone the DSN reads DATETIME values in")
 		assert.False(t, tableExists(t, db, Database, name), "a fence is no copy")
 	}
 
