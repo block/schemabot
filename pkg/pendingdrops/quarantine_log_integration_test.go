@@ -542,6 +542,29 @@ func TestCleaner_LeavesTheCopiesAControlPlaneRecords(t *testing.T) {
 	assert.Contains(t, logs.String(), "skipped_recorded=1")
 }
 
+// A control plane marks a record after the pass read the log, so the pass
+// holds it as unrecorded. The prune deletes the record of an unrecorded copy
+// that is gone and keeps the record the control plane marked, because each
+// delete re-checks the mark on the row.
+func TestCleaner_PruneKeepsARecordMarkedAfterThePassReadTheLog(t *testing.T) {
+	db := setupCleanerTest(t)
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	markedLate := recordQuarantine(t, db, "apply-a", "orders", old)
+	unrecorded := recordQuarantine(t, db, "apply-a", "customers", old)
+	markRecorded(t, db, markedLate)
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(conn)
+	target := Target{Database: "testdb", Environment: "staging", DSN: sharedDSN, Locker: namedlock.MySQL{}}
+
+	pruned, err := testCleaner(t, DefaultRetention, false).pruneQuarantineLog(t.Context(), conn, target, true, true, nil, map[string]struct{}{}, time.Now().Add(-DefaultRetention))
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, pruned)
+	assert.Equal(t, []string{markedLate}, recordedNames(t, db, "apply-a", "orders"), "a recorded copy's record is the drop driver's to prune")
+	assert.Empty(t, recordedNames(t, db, "apply-a", "customers"), "the record of %s is the cleaner's to prune", unrecorded)
+}
+
 // A log written before the recorded mark existed marks nothing, so the
 // cleaner drops its expired copy as it always has, and the pass adds the mark
 // to the log.

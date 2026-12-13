@@ -62,11 +62,14 @@ const (
 
 // The recorded mark says a control plane holds a pending drop row for the
 // copy and expires it itself. It is the server-wide handover from the
-// cleaners to the drop drivers: every cleaner, on every deployment that
-// reaches the server, skips a recorded copy and keeps its record, so a copy
-// one deployment records is never dropped by another deployment's cleaner
-// under a shorter retention. A record written before the mark existed reads
-// as not recorded, which is right: no control plane holds a row for it.
+// cleaners to the drop drivers: every cleaner that reads the mark, on every
+// deployment that reaches the server, skips a recorded copy and keeps its
+// record, so a copy one deployment records is never dropped by another
+// deployment's cleaner under a shorter retention. A cleaner from a release
+// before the mark ignores it, so no control plane may mark a copy until every
+// deployment that cleans the server reads the mark. A record written before
+// the mark existed reads as not recorded, which is right: no control plane
+// holds a row for it.
 const (
 	recordedColumn     = "recorded"
 	recordedColumnType = "tinyint(1) NOT NULL DEFAULT '0'"
@@ -438,36 +441,37 @@ func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, rec
 
 // recordedCopies returns the copies the quarantine log marks recorded, keyed
 // by their lower-cased names, since a server with lower_case_table_names set
-// lists a copy under a folded name. A target with no log, and a log created
-// before the mark existed, record none. The log is read directly, so a log
-// that exists but cannot be read is an error rather than a log with nothing
-// recorded.
-func recordedCopies(ctx context.Context, conn *sql.Conn, logger *slog.Logger) (map[string]struct{}, error) {
+// lists a copy under a folded name, and whether the log has the mark at all.
+// A target with no log, and a log created before the mark existed, record
+// none. The log is read directly, so a log that exists but cannot be read is
+// an error rather than a log with nothing recorded.
+func recordedCopies(ctx context.Context, conn *sql.Conn, logger *slog.Logger) (map[string]struct{}, bool, error) {
 	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` WHERE `"+recordedColumn+"` = 1")
 	if isMissingLog(err) {
 		logger.Debug("pending drops: the target has no quarantine log, so it records no copy for a control plane",
 			"quarantine_log", Database+"."+LogTable)
-		return map[string]struct{}{}, nil
+		return map[string]struct{}{}, false, nil
 	}
 	if mysqlerr.Is(err, erBadFieldError) {
-		return logBeforeTheRecordedMark(ctx, conn, logger, err)
+		recorded, err := logBeforeTheRecordedMark(ctx, conn, logger, err)
+		return recorded, false, err
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read the recorded copies in %s.%s: %w", Database, LogTable, err)
+		return nil, false, fmt.Errorf("read the recorded copies in %s.%s: %w", Database, LogTable, err)
 	}
 	defer utils.CloseAndLog(rows)
 	recorded := map[string]struct{}{}
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("scan a recorded copy in %s.%s: %w", Database, LogTable, err)
+			return nil, false, fmt.Errorf("scan a recorded copy in %s.%s: %w", Database, LogTable, err)
 		}
 		recorded[strings.ToLower(name)] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate the recorded copies in %s.%s: %w", Database, LogTable, err)
+		return nil, false, fmt.Errorf("iterate the recorded copies in %s.%s: %w", Database, LogTable, err)
 	}
-	return recorded, nil
+	return recorded, true, nil
 }
 
 // logBeforeTheRecordedMark handles a read of the recorded mark that named an

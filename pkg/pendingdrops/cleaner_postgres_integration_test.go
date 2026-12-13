@@ -223,6 +223,32 @@ func TestCleanerLeavesThePostgresQuarantinesAControlPlaneRecords(t *testing.T) {
 	assert.ElementsMatch(t, []string{recordedSchema, droppedByDriver}, postgresLogRecordNames(t, db))
 }
 
+// A control plane marks a record after the pass read the log, so the pass
+// holds it as unrecorded. The prune deletes the record of an unrecorded
+// schema that is gone and keeps the record the control plane marked, because
+// each delete re-checks the mark on the row.
+func TestCleanerPruneKeepsAPostgresRecordMarkedAfterThePassReadTheLog(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_cleaner_marked_late")
+	current := quarantinePostgresTable(t, dsn, db, "legacy_users", pgCleanerNow)
+	markedLate := QuarantineSchemaName("public", "legacy_orders", pgCleanerNow.Add(-9*24*time.Hour), 0)
+	unrecorded := QuarantineSchemaName("public", "legacy_invoices", pgCleanerNow.Add(-9*24*time.Hour), 0)
+	_, err := db.ExecContext(t.Context(),
+		"INSERT INTO _pending_drops.schemabot_quarantine_log VALUES ($1, 'public', 'legacy_orders', 'apply-1', now(), true), ($2, 'public', 'legacy_invoices', 'apply-1', now(), false)",
+		markedLate, unrecorded)
+	require.NoError(t, err)
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(conn)
+	cleaner := postgresCleaner(dsn, false)
+	readBeforeTheMark := postgresLog{names: []string{markedLate, unrecorded}, recorded: map[string]struct{}{}, hasMark: true}
+
+	pruned, err := cleaner.prunePostgresQuarantineLog(t.Context(), conn, cleaner.targets[0], readBeforeTheMark, []string{current}, pgCleanerNow.Add(-DefaultRetention))
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, pruned)
+	assert.ElementsMatch(t, []string{current, markedLate}, postgresLogRecordNames(t, db))
+}
+
 // A cleaner role owns an expired quarantine schema but may read only the
 // log's quarantine_schema column, so information_schema would not show it the
 // recorded mark. The pass reads the mark anyway, fails on the denied read,

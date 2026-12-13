@@ -215,9 +215,11 @@ place: it is SchemaBot's durable record of which apply made each copy, the
 cleaner never drops it, and the cleaner deletes a row on its own once that
 row's copy is gone and past retention. A copy with no log row has no ID, so no
 restore can name it. A row marked `recorded` names a copy a SchemaBot control
-plane tracks and expires itself, so no cleaner on any deployment drops that
-copy or deletes its row. A log the cleaner cannot read stops its pass before it
-drops anything.
+plane tracks and expires itself, so no cleaner that knows the mark drops that
+copy or deletes its row. A cleaner from a release before the mark ignores it,
+so every deployment that cleans the server must run a release that reads the
+mark before any control plane marks a row. A log the cleaner cannot read stops
+its pass before it drops anything.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty
@@ -241,6 +243,12 @@ with the target configured as local-mode MySQL and `cleanup_enabled: true`.
 
 A failed target or a failed `DROP` is logged, counted, and retried on the next
 pass; one bad target never blocks cleanup for the others.
+
+The cleaner reads the quarantine log before it drops anything, so its database
+account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`. An
+account granted only the quarantined tables is refused that read (MySQL error
+1142). The pass then stops before it drops anything and counts a `log_error`,
+and the copies stay until the account can read the log.
 
 ## Configuration
 

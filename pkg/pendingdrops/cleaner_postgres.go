@@ -127,7 +127,7 @@ func (c *Cleaner) cleanPostgresTarget(ctx context.Context, target Target, conn *
 		dropped++
 	}
 
-	prunedRecords, logErr := c.prunePostgresQuarantineLog(ctx, conn, target, logged.unrecordedNames(), remaining, cutoff)
+	prunedRecords, logErr := c.prunePostgresQuarantineLog(ctx, conn, target, logged, remaining, cutoff)
 
 	attrs := []any{
 		"database", target.Database,
@@ -260,6 +260,9 @@ func listQuarantineSchemas(ctx context.Context, conn *sql.Conn) ([]string, error
 type postgresLog struct {
 	names    []string
 	recorded map[string]struct{}
+	// hasMark reports whether the log has the recorded mark. A log created
+	// before the mark existed records nothing.
+	hasMark bool
 }
 
 // isRecorded reports whether a control plane records the quarantine schema
@@ -302,12 +305,14 @@ func (c *Cleaner) readPostgresQuarantineLog(ctx context.Context, conn *sql.Conn,
 
 // prunePostgresQuarantineLog deletes the log records of quarantine schemas
 // past retention that no longer exist, as pruneQuarantineLog does on MySQL.
-// recorded is what the log held at the start of the pass that no control
-// plane records, and remaining
-// lists the quarantine schemas still present after it.
-func (c *Cleaner) prunePostgresQuarantineLog(ctx context.Context, conn *sql.Conn, target Target, recorded, remaining []string, cutoff time.Time) (int, error) {
+// logged is what the log held at the start of the pass, and only its records
+// no control plane records are the cleaner's to prune. remaining lists the
+// quarantine schemas still present after the pass. When the log has the
+// recorded mark, each delete also requires the record to be unrecorded, so a
+// record marked after the pass read the log is never deleted.
+func (c *Cleaner) prunePostgresQuarantineLog(ctx context.Context, conn *sql.Conn, target Target, logged postgresLog, remaining []string, cutoff time.Time) (int, error) {
 	logTable := pgx.Identifier{Database, LogTable}.Sanitize()
-	expired := prunableLogRecords(recorded, remaining, cutoff, ParseQuarantineSchemaTimestamp)
+	expired := prunableLogRecords(logged.unrecordedNames(), remaining, cutoff, ParseQuarantineSchemaTimestamp)
 	if c.dryRun {
 		for _, name := range expired {
 			c.logger.Info("pending drops cleanup dry run: quarantine log record of a schema that is gone would be deleted",
@@ -318,9 +323,14 @@ func (c *Cleaner) prunePostgresQuarantineLog(ctx context.Context, conn *sql.Conn
 		}
 		return len(expired), nil
 	}
+	deleteSQL := "DELETE FROM " + logTable + " WHERE quarantine_schema = $1"
+	if logged.hasMark {
+		deleteSQL += " AND NOT " + recordedColumn
+	}
 	pruned := 0
 	for _, name := range expired {
-		if _, err := conn.ExecContext(ctx, "DELETE FROM "+logTable+" WHERE quarantine_schema = $1", name); err != nil {
+		result, err := conn.ExecContext(ctx, deleteSQL, name)
+		if err != nil {
 			c.logger.Error("pending drops cleanup: could not delete the quarantine log record of a schema that is gone; it is deleted on a later pass",
 				"database", target.Database,
 				"environment", target.Environment,
@@ -329,6 +339,18 @@ func (c *Cleaner) prunePostgresQuarantineLog(ctx context.Context, conn *sql.Conn
 			)
 			metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
 			return pruned, fmt.Errorf("delete log record of schema %s: %w", name, err)
+		}
+		deleted, err := result.RowsAffected()
+		if err != nil {
+			return pruned, fmt.Errorf("count the deleted log record of schema %s: %w", name, err)
+		}
+		if deleted == 0 {
+			c.logger.Info("pending drops cleanup: deleted no quarantine log record for a schema that is gone, because a control plane recorded it after this pass read the log or the record was already deleted",
+				"database", target.Database,
+				"environment", target.Environment,
+				"quarantine_schema", name,
+			)
+			continue
 		}
 		pruned++
 	}
@@ -351,7 +373,7 @@ func postgresLogRecords(ctx context.Context, conn *sql.Conn, logTable string) (p
 		return postgresLog{}, fmt.Errorf("read %s: %w", logTable, err)
 	}
 	defer utils.CloseAndLog(rows)
-	logged := postgresLog{recorded: map[string]struct{}{}}
+	logged := postgresLog{recorded: map[string]struct{}{}, hasMark: hasRecorded}
 	for rows.Next() {
 		var name string
 		var recorded bool
