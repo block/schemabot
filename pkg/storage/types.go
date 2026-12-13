@@ -3559,6 +3559,12 @@ type Task struct {
 	// what it added to the table is gone. The task stays completed, since its
 	// state records what the statement did; this records what became of it.
 	ConstraintsRemoved bool
+	// MovedCopies lists the tables the task's statement moved into the
+	// target's pending drops quarantine instead of dropping, as the engine
+	// reported them. A write never clears them: a write with none keeps the
+	// copies already recorded, since a copy that landed stays in pending drops
+	// whatever happens to the task afterwards.
+	MovedCopies []engine.MovedCopy
 
 	// Execution flags
 	IsInstant         bool   // True if INSTANT DDL (no copy needed)

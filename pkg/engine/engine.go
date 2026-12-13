@@ -1571,6 +1571,13 @@ type ProgressResult struct {
 	// surfaces this once per apply so an operator sees the degraded visibility in
 	// Datadog without enabling debug logging.
 	PerShardProgressUnavailable string
+
+	// MovedCopies lists every table this schema change has moved into the
+	// target's pending drops quarantine so far, oldest first, including the
+	// copies an earlier attempt of the same apply moved that a replay found
+	// in place. Empty when the schema change moved nothing, and for engines
+	// without a quarantine.
+	MovedCopies []MovedCopy
 }
 
 // Reasons a sharded engine could not report per-shard/row-copy progress for a

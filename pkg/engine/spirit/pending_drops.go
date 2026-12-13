@@ -155,6 +155,7 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 		// to the copy that holds its rows.
 		e.emitTableLog(table.TableName, quarantinedLogLine(table))
 		metrics.RecordPendingDropMoved(ctx, table.SchemaName)
+		e.recordMovedCopy(table)
 	}
 	return nil
 }
@@ -232,6 +233,7 @@ func (e *Engine) resolveOvertakenQuarantine(ctx context.Context, db *sql.DB, mov
 		e.emitTableLog(prior.TableName,
 			fmt.Sprintf("table `%s`.`%s` already quarantined as `%s`.`%s` earlier in this schema change; recoverable until the pending drops retention period expires",
 				prior.SchemaName, prior.TableName, prior.QuarantineSchema, prior.QuarantineTable))
+		e.recordMovedCopy(prior)
 	}
 	return nil
 }
@@ -283,6 +285,7 @@ func (e *Engine) resolveMissingDropTarget(ctx context.Context, db *sql.DB, targe
 		e.emitTableLog(target.table,
 			fmt.Sprintf("table already quarantined as `%s`.`%s` earlier in this schema change; nothing left to quarantine",
 				prior.QuarantineSchema, prior.QuarantineTable))
+		e.recordMovedCopy(prior)
 		return nil
 	}
 	if ifExists {
@@ -326,6 +329,51 @@ func (e *Engine) recordQuarantinedDrop(table pendingdrops.QuarantinedTable) {
 	}
 	key := dropTarget{schema: table.SchemaName, table: table.TableName}
 	rm.quarantinedDrops[key] = append(rm.quarantinedDrops[key], table)
+}
+
+// recordMovedCopy adds a copy known to hold a dropped table's data to the
+// copies the running schema change reports, once per quarantine table. A copy
+// read back from the quarantine log carries no drop ID, so it gets the one the
+// running schema change derives, which is the ID its record was written with.
+func (e *Engine) recordMovedCopy(table pendingdrops.QuarantinedTable) {
+	dropID := table.DropID
+	if dropID == "" {
+		if running := e.runningDropIdentity(); running != nil {
+			dropID = running.dropID(table.SchemaName, table.TableName)
+		}
+	}
+	moved := engine.MovedCopy{
+		SourceSchema:     table.SchemaName,
+		SourceTable:      table.TableName,
+		QuarantineSchema: table.QuarantineSchema,
+		QuarantineTable:  table.QuarantineTable,
+		DropID:           dropID,
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rm := e.runningSchemaChange
+	if rm == nil {
+		// Only a concurrent Drain clears the tracked change while a
+		// quarantine is in flight. The copy is in place and in the
+		// quarantine log; only this attempt's report of it is lost.
+		e.logger.Warn("no running schema change to report the moved copy on; the copy stays in pending drops but this attempt's progress does not list it",
+			"database", moved.SourceSchema,
+			"table", moved.SourceTable,
+			"quarantine_table", moved.QuarantineTable,
+		)
+		return
+	}
+	for _, existing := range rm.movedCopies {
+		if existing.QuarantineSchema == moved.QuarantineSchema && existing.QuarantineTable == moved.QuarantineTable {
+			e.logger.Debug("moved copy already reported by this schema change",
+				"database", moved.SourceSchema,
+				"table", moved.SourceTable,
+				"quarantine_table", moved.QuarantineTable,
+			)
+			return
+		}
+	}
+	rm.movedCopies = append(rm.movedCopies, moved)
 }
 
 // recordedQuarantines returns every destination recorded for target by the

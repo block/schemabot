@@ -34,8 +34,10 @@ type PendingDropQuarantine interface {
 
 // PendingDrop is one table held in a target's quarantine.
 type PendingDrop struct {
-	// Table is the table's name in the quarantine.
-	Table string
+	// QuarantineSchema is the schema that holds the table, and Table its
+	// name there.
+	QuarantineSchema string
+	Table            string
 	// DropID is the drop the table belongs to, from NewPendingDropID, or
 	// empty for a table the quarantine has no record of.
 	DropID string
@@ -51,6 +53,20 @@ type PendingDrop struct {
 	// Rows and Bytes are the engine's estimates of the table's size.
 	Rows  int64
 	Bytes int64
+}
+
+// MovedCopy is one table a schema change moved into its target's quarantine
+// instead of dropping it: where the table was, where its data is now, and the
+// drop it belongs to. An engine reports a copy only once the move has landed,
+// so each one is a table SchemaBot holds the data of.
+type MovedCopy struct {
+	SourceSchema     string
+	SourceTable      string
+	QuarantineSchema string
+	QuarantineTable  string
+	// DropID is the drop the copy belongs to, from PendingDropID, or empty
+	// when the schema change names no apply to derive one from.
+	DropID string
 }
 
 // RestorePendingDropRequest names a drop and the schemas its copies may be
