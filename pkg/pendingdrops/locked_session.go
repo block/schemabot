@@ -3,6 +3,7 @@ package pendingdrops
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,7 +11,13 @@ import (
 
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
+
+	"github.com/block/schemabot/pkg/namedlock"
 )
+
+// killLockedSession kills the session of a cancelled statement and waits for
+// it to exit. A variable so tests can make the kill fail.
+var killLockedSession = dbconn.KillSessionAndWait
 
 // serverClockLayout is how serverClock asks the server to write its clock.
 const serverClockLayout = "2006-01-02 15:04:05.000"
@@ -100,10 +107,13 @@ func (s *lockedSession) exec(ctx context.Context, stmt string, args ...any) erro
 	err = errors.Join(err, ctx.Err())
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
 	defer cancel()
-	if killErr := dbconn.KillSessionAndWait(killCtx, s.db, s.connID); killErr != nil {
+	if killErr := killLockedSession(killCtx, s.db, s.connID); killErr != nil {
 		s.logger.Error("pending drops: a cancelled statement may still be running, because its session could not be confirmed stopped",
 			"pid", s.connID, "error", err, "kill_error", killErr)
-		return errors.Join(err, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, killErr))
+		// The error names the session, as Spirit's own executor does, so a
+		// caller can report work that may still hold the target.
+		return &dbconn.CancelledStatementError{ConnID: s.connID,
+			Err: errors.Join(err, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, killErr))}
 	}
 	s.logger.Info("pending drops: killed the session of a cancelled statement, so it cannot take effect after the caller stopped",
 		"pid", s.connID)
@@ -141,4 +151,49 @@ func missingOwnershipColumn(ctx context.Context, q rowQuerier) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// releaseServerLock releases lockName on conn, on a context that outlives a
+// cancelled caller. A release that fails leaves the session possibly holding
+// the lock, and closing a pooled connection would only return that session
+// to the pool with the lock still on it, so the connection is discarded: its
+// session ends, and the lock with it. Nothing is returned, because the
+// operation's outcome is already decided; attrs name it in the logs.
+func releaseServerLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, attrs ...any) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
+	defer cancel()
+	released, err := locker.Release(releaseCtx, conn, lockName)
+	attrs = append(attrs, "lock_name", lockName)
+	switch {
+	case err != nil:
+		if discardErr := discardSession(conn); discardErr != nil {
+			logger.Error("pending drops: could not release the cleanup lock or discard its connection; the lock is freed when the connection closes",
+				append(attrs, "error", err, "discard_error", discardErr)...)
+			return
+		}
+		logger.Warn("pending drops: could not release the cleanup lock, so its connection was discarded, which ends the session and frees the lock",
+			append(attrs, "error", err)...)
+	case !released:
+		logger.Warn("pending drops: the cleanup lock was not held at release", attrs...)
+	}
+}
+
+// discardSession takes conn out of the pool and closes it, which ends its
+// session on the server.
+func discardSession(conn *sql.Conn) error {
+	err := conn.Raw(func(any) error { return driver.ErrBadConn })
+	if errors.Is(err, driver.ErrBadConn) {
+		// The sentinel this injects to mark the connection bad: the pool has
+		// closed it as asked.
+		return nil
+	}
+	return err
+}
+
+// closeLockConn closes conn, which held the server lock. A connection that a
+// failed release discarded is already closed, which is not an error.
+func closeLockConn(logger *slog.Logger, conn *sql.Conn) {
+	if err := conn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) {
+		logger.Error("pending drops: could not close the connection that held the cleanup lock", "error", err)
+	}
 }

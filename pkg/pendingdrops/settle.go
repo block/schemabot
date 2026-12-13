@@ -116,7 +116,7 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 	if err != nil {
 		return nil, fmt.Errorf("acquire connection to settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
 	}
-	defer utils.CloseAndLog(conn)
+	defer closeLockConn(logger, conn)
 
 	locker := namedlock.MySQL{}
 	acquired, err := locker.Acquire(ctx, conn, serverLockName, restoreLockWait)
@@ -349,17 +349,5 @@ func logSettle(logger *slog.Logger, req SettleRequest, msg string, outcome Settl
 }
 
 func releaseSettleLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, req SettleRequest) {
-	// Release on a context that outlives a cancelled request, so the lock is
-	// not left held on a pooled session.
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, serverLockName)
-	switch {
-	case err != nil:
-		logger.Warn("pending drops: could not release the cleanup lock after a settle; it is freed when the connection closes",
-			append(settleAttrs(req), "lock_name", serverLockName, "error", err)...)
-	case !released:
-		logger.Warn("pending drops: the cleanup lock was not held at release after a settle",
-			append(settleAttrs(req), "lock_name", serverLockName)...)
-	}
+	releaseServerLock(ctx, logger, conn, locker, serverLockName, append(settleAttrs(req), "operation", "settle")...)
 }

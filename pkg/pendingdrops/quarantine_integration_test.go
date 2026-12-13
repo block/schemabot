@@ -18,6 +18,9 @@ import (
 	"github.com/block/schemabot/pkg/namedlock"
 )
 
+// operationDeadline bounds each operation a test waits on.
+const operationDeadline = 30 * time.Second
+
 // moveIntent names the move of schema.table for apply-drop, stamped now, the
 // way a DROP phase names it before it records and renames.
 func moveIntent(t *testing.T, schema, table string, now time.Time) []QuarantinedTable {
@@ -113,9 +116,19 @@ func TestASettleWaitsOutARenameInFlight(t *testing.T) {
 	require.NoError(t, err, "an open transaction holds a metadata lock on the source table")
 
 	moved := moveIntent(t, "move_inflight", "move_orders", time.Now().UTC())
+	// The move runs on a context the test bounds and cancels when it ends,
+	// and the test waits for it, so a failed assertion never leaves it
+	// holding the cleanup lock.
+	moveCtx, cancelMove := context.WithTimeout(t.Context(), operationDeadline)
 	done := make(chan error, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		cancelMove()
+		<-finished
+	})
 	go func() {
-		_, err := Quarantine(context.WithoutCancel(t.Context()), db, slog.Default(), "apply-drop", moved, time.Now().UTC())
+		defer close(finished)
+		_, err := Quarantine(moveCtx, db, slog.Default(), "apply-drop", moved, time.Now().UTC())
 		done <- err
 	}()
 	waitForRenameWaiting(t, db)
@@ -128,7 +141,7 @@ func TestASettleWaitsOutARenameInFlight(t *testing.T) {
 	select {
 	case err := <-done:
 		require.NoError(t, err)
-	case <-time.After(30 * time.Second):
+	case <-time.After(operationDeadline):
 		t.Fatal("the move did not finish after the metadata lock was released")
 	}
 
@@ -142,7 +155,7 @@ func TestASettleWaitsOutARenameInFlight(t *testing.T) {
 // lock.
 func waitForRenameWaiting(t *testing.T, db *sql.DB) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(operationDeadline)
 	for time.Now().Before(deadline) {
 		var waiting int
 		require.NoError(t, db.QueryRowContext(t.Context(),

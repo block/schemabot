@@ -135,7 +135,7 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 	if err != nil {
 		return nil, fmt.Errorf("acquire connection to restore %s: %w", req.DropID, err)
 	}
-	defer utils.CloseAndLog(conn)
+	defer closeLockConn(logger, conn)
 
 	locker := namedlock.MySQL{}
 	lockName := serverLockName
@@ -452,19 +452,8 @@ func checkSameCopies(req RestoreRequest, copies, landed []Copy) error {
 }
 
 func releaseRestoreLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, req RestoreRequest) {
-	// Release on a context that outlives a cancelled request, so the lock is
-	// not left held on a pooled session.
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, lockName)
-	switch {
-	case err != nil:
-		logger.Warn("pending drops: could not release the cleanup lock after a restore; it is freed when the connection closes",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "lock_name", lockName, "error", err)
-	case !released:
-		logger.Warn("pending drops: the cleanup lock was not held at release after a restore",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "lock_name", lockName)
-	}
+	releaseServerLock(ctx, logger, conn, locker, lockName,
+		"operation", "restore", "database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
 }
 
 // ServerIdentity returns the identity of the server db reaches, the same

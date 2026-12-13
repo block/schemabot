@@ -107,20 +107,8 @@ func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait t
 		return nil, nil, fmt.Errorf("%s after waiting %s for the cleanup lock %s: %w", operation, wait, serverLockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	release := func() {
-		// Release on a context that outlives a cancelled request, so the
-		// lock is not left held on a pooled session.
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-		defer cancel()
-		released, err := locker.Release(releaseCtx, conn, serverLockName)
-		switch {
-		case err != nil:
-			logger.Warn("pending drops: could not release the cleanup lock; it is freed when the connection closes",
-				"operation", operation, "lock_name", serverLockName, "error", err)
-		case !released:
-			logger.Warn("pending drops: the cleanup lock was not held at release",
-				"operation", operation, "lock_name", serverLockName)
-		}
-		utils.CloseAndLog(conn)
+		releaseServerLock(ctx, logger, conn, locker, serverLockName, "operation", operation)
+		closeLockConn(logger, conn)
 	}
 	session, err := newLockedSession(ctx, db, conn, logger)
 	if err != nil {
