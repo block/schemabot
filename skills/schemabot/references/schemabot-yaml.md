@@ -26,7 +26,7 @@ The file is parsed strictly. An unknown or misspelled key, or a value SchemaBot 
 
 | Key | What it does | When to change it |
 |---|---|---|
-| `database` | Names the database as the SchemaBot server registers it. Required. | It is set at onboarding and stays. Pointing the directory at another database would plan these files against that database. A new database gets its own directory from `schemabot onboard`. |
+| `database` | Names the database as the SchemaBot server registers it. Required. | It is set at onboarding and stays. The server decides which repositories and schema directories may manage each database, so a directory can name only a database the server lets it manage. A new database gets its own directory from `schemabot onboard`. |
 | `type` | The engine: `mysql`, `vitess`, or `postgres`. Without it, `mysql`. | It is set at onboarding and stays. It must match how the server registered the database. |
 | `ignore_namespaces` | Namespace subdirectories that are never planned or applied, such as a keyspace that only local test infrastructure has. Bare names, not paths. `{env}` is substituted as in directory names. | When the user asks. From that PR on, plans stop reconciling the namespace, and each plan says so under its summary. |
 | `ignore_tables` | Live tables the plan neither creates nor drops: a table a library creates and manages for itself, such as Flyway's `flyway_schema_history` or Quartz's `QRTZ_` tables, or a table a job creates at runtime, such as a monthly `events_202612`. A plain entry matches one name exactly. An entry wrapped in slashes, such as `/^events_[0-9]+$/`, is a regular expression over the whole name. | When a plan proposes dropping a table no file declares, and the user confirms SchemaBot should not manage it. Never to clear a drop the user hasn't explained. A table can't be both declared in a file and ignored. |
@@ -41,7 +41,7 @@ The file is parsed strictly. An unknown or misspelled key, or a value SchemaBot 
 These are set on the SchemaBot server, not in `schemabot.yaml`. Changing them is for whoever runs SchemaBot:
 
 - which environments a database has, and the order a change goes through them;
-- which repositories may use the database;
+- which repositories and schema directories may manage the database;
 - review and approval requirements, lint rules, and what counts as an unsafe change.
 
 If the user wants one of these changed, tell them who sets it. Editing the file can't change it.
