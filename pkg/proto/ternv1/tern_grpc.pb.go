@@ -27,6 +27,7 @@ const (
 	Tern_ListPendingDrops_FullMethodName        = "/tern.v1.Tern/ListPendingDrops"
 	Tern_RestorePendingDrop_FullMethodName      = "/tern.v1.Tern/RestorePendingDrop"
 	Tern_DropPendingDrop_FullMethodName         = "/tern.v1.Tern/DropPendingDrop"
+	Tern_SettlePendingDrop_FullMethodName       = "/tern.v1.Tern/SettlePendingDrop"
 	Tern_Apply_FullMethodName                   = "/tern.v1.Tern/Apply"
 	Tern_Progress_FullMethodName                = "/tern.v1.Tern/Progress"
 	Tern_BatchProgress_FullMethodName           = "/tern.v1.Tern/BatchProgress"
@@ -150,6 +151,19 @@ type TernClient interface {
 	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
 	// UNIMPLEMENTED.
 	DropPendingDrop(ctx context.Context, in *DropPendingDropRequest, opts ...grpc.CallOption) (*DropPendingDropResponse, error)
+	// SettlePendingDrop reads what became of one table's move into the pending
+	// drops quarantine, under the lock every restore, drop and cleaner on the
+	// server takes: the move landed, never ran, or lost its copy and source
+	// table outside SchemaBot. A landed move's copy is marked recorded, so
+	// every cleaner leaves it to the caller. In final mode a move that has not
+	// run is fenced, so it can never land afterwards; resume mode writes no
+	// fence.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error. A target whose engine has no pending drops quarantine returns
+	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
+	// UNIMPLEMENTED.
+	SettlePendingDrop(ctx context.Context, in *SettlePendingDropRequest, opts ...grpc.CallOption) (*SettlePendingDropResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
 	//
@@ -370,6 +384,16 @@ func (c *ternClient) DropPendingDrop(ctx context.Context, in *DropPendingDropReq
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DropPendingDropResponse)
 	err := c.cc.Invoke(ctx, Tern_DropPendingDrop_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *ternClient) SettlePendingDrop(ctx context.Context, in *SettlePendingDropRequest, opts ...grpc.CallOption) (*SettlePendingDropResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SettlePendingDropResponse)
+	err := c.cc.Invoke(ctx, Tern_SettlePendingDrop_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -623,6 +647,19 @@ type TernServer interface {
 	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
 	// UNIMPLEMENTED.
 	DropPendingDrop(context.Context, *DropPendingDropRequest) (*DropPendingDropResponse, error)
+	// SettlePendingDrop reads what became of one table's move into the pending
+	// drops quarantine, under the lock every restore, drop and cleaner on the
+	// server takes: the move landed, never ran, or lost its copy and source
+	// table outside SchemaBot. A landed move's copy is marked recorded, so
+	// every cleaner leaves it to the caller. In final mode a move that has not
+	// run is fenced, so it can never land afterwards; resume mode writes no
+	// fence.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error. A target whose engine has no pending drops quarantine returns
+	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
+	// UNIMPLEMENTED.
+	SettlePendingDrop(context.Context, *SettlePendingDropRequest) (*SettlePendingDropResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
 	//
@@ -791,6 +828,9 @@ func (UnimplementedTernServer) RestorePendingDrop(context.Context, *RestorePendi
 }
 func (UnimplementedTernServer) DropPendingDrop(context.Context, *DropPendingDropRequest) (*DropPendingDropResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DropPendingDrop not implemented")
+}
+func (UnimplementedTernServer) SettlePendingDrop(context.Context, *SettlePendingDropRequest) (*SettlePendingDropResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SettlePendingDrop not implemented")
 }
 func (UnimplementedTernServer) Apply(context.Context, *ApplyRequest) (*ApplyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Apply not implemented")
@@ -994,6 +1034,24 @@ func _Tern_DropPendingDrop_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(TernServer).DropPendingDrop(ctx, req.(*DropPendingDropRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Tern_SettlePendingDrop_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SettlePendingDropRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TernServer).SettlePendingDrop(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Tern_SettlePendingDrop_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TernServer).SettlePendingDrop(ctx, req.(*SettlePendingDropRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1288,6 +1346,10 @@ var Tern_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DropPendingDrop",
 			Handler:    _Tern_DropPendingDrop_Handler,
+		},
+		{
+			MethodName: "SettlePendingDrop",
+			Handler:    _Tern_SettlePendingDrop_Handler,
 		},
 		{
 			MethodName: "Apply",

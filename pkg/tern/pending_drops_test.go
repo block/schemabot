@@ -159,6 +159,8 @@ type quarantineEngine struct {
 	restored *engine.RestorePendingDropRequest
 	dropped  *engine.DropPendingDropRequest
 	settled  *engine.SettlePendingDropRequest
+	// settleResult, when set, is what a settle returns.
+	settleResult *engine.SettlePendingDropResult
 	// err, when set, fails every call.
 	err error
 }
@@ -198,6 +200,9 @@ func (e *quarantineEngine) SettlePendingDrop(_ context.Context, req *engine.Sett
 	e.settled = req
 	if e.err != nil {
 		return nil, e.err
+	}
+	if e.settleResult != nil {
+		return e.settleResult, nil
 	}
 	return &engine.SettlePendingDropResult{ServerIdentity: "server-1", Outcome: engine.PendingDropSettleNeverMoved, Fenced: true}, nil
 }

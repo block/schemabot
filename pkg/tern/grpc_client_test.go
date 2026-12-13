@@ -10917,6 +10917,7 @@ func TestGRPCMethodDeadlineCoversEveryTernRPC(t *testing.T) {
 		ternv1.Tern_ListPendingDrops_FullMethodName:   true,
 		ternv1.Tern_RestorePendingDrop_FullMethodName: true,
 		ternv1.Tern_DropPendingDrop_FullMethodName:    true,
+		ternv1.Tern_SettlePendingDrop_FullMethodName:  true,
 	}
 
 	require.Empty(t, ternv1.Tern_ServiceDesc.Streams, "streaming RPCs bypass the unary deadline interceptor")
@@ -11256,6 +11257,7 @@ func TestGRPCClient_MirrorsTheCopiesADataPlaneDropMoved(t *testing.T) {
 	served, err := dataPlane.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: remoteApply.ApplyIdentifier, Environment: "staging"})
 	require.NoError(t, err)
 	assert.True(t, served.ReportsMovedCopies, "a data plane that records copies says so")
+	assert.True(t, served.MovesHonorPendingDropFence, "a data plane whose moves honor a settle's fence says so")
 	require.Len(t, served.Tables, 1)
 
 	storedApply := &storage.Apply{ID: 32, ApplyIdentifier: remoteApply.ApplyIdentifier, State: state.Apply.Running}

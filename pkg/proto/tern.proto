@@ -155,6 +155,25 @@ service Tern {
     };
   }
 
+  // SettlePendingDrop reads what became of one table's move into the pending
+  // drops quarantine, under the lock every restore, drop and cleaner on the
+  // server takes: the move landed, never ran, or lost its copy and source
+  // table outside SchemaBot. A landed move's copy is marked recorded, so
+  // every cleaner leaves it to the caller. In final mode a move that has not
+  // run is fenced, so it can never land afterwards; resume mode writes no
+  // fence.
+  //
+  // A refusal changes nothing and is reported in the response, not as an
+  // error. A target whose engine has no pending drops quarantine returns
+  // FAILED_PRECONDITION, and a data plane that predates this RPC returns
+  // UNIMPLEMENTED.
+  rpc SettlePendingDrop(SettlePendingDropRequest) returns (SettlePendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/settle"
+      body: "*"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -689,6 +708,78 @@ message DropPendingDropResponse {
   bool log_record_kept = 4;
   // server_identity names the server the target runs on.
   string server_identity = 5;
+}
+
+// SettlePendingDropRequest names one table's move by the drop that made it.
+message SettlePendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to settle on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // source_schema and source_table name the table the move took, as the move
+  // reported it. With no quarantine log record, the target cannot recover
+  // them from the drop ID, and the fence it writes needs them.
+  string source_schema = 5;
+  string source_table = 6;
+  // operation_key names the operation that ran the move, which routes the
+  // settle on an engine that runs one target's operations on several
+  // servers.
+  string operation_key = 7;
+  // drop_id names the drop the move belonged to.
+  string drop_id = 8;
+  // mode says what the settle may conclude about a move that has not run.
+  SettlePendingDropMode mode = 9;
+}
+enum SettlePendingDropMode {
+  // No mode; the settle is rejected.
+  SETTLE_PENDING_DROP_MODE_UNSPECIFIED = 0;
+  // The read of a driver that takes over a live apply. It writes no fence,
+  // because the apply's replay still owns the move.
+  SETTLE_PENDING_DROP_MODE_RESUME = 1;
+  // The read made before an apply settles, or after it did. It fences a
+  // move that has not run.
+  SETTLE_PENDING_DROP_MODE_FINAL = 2;
+}
+enum SettlePendingDropOutcome {
+  // The settle was refused and concluded nothing.
+  SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED = 0;
+  // The move landed. Its copy is now recorded.
+  SETTLE_PENDING_DROP_OUTCOME_MOVED = 1;
+  // The move's rename never ran.
+  SETTLE_PENDING_DROP_OUTCOME_NEVER_MOVED = 2;
+  // The move's copy and source table are both gone, removed outside
+  // SchemaBot.
+  SETTLE_PENDING_DROP_OUTCOME_MISSING = 3;
+}
+enum SettlePendingDropRefusal {
+  // The settle was not refused.
+  SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // There is no move left to settle: a restore or drop has acted on a copy
+  // of the drop, or the quarantine holds two copies of it.
+  SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED = 1;
+  // A cleanup pass, restore, or drop held the server's lock for the whole
+  // wait.
+  SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 2;
+}
+message SettlePendingDropResponse {
+  // refusal is set when nothing changed.
+  SettlePendingDropRefusal refusal = 1;
+  // refused_copy is the copy the refusal is about, when it is about one.
+  PendingDropCopy refused_copy = 2;
+  // outcome is what the settle concluded. It is unset when refused.
+  SettlePendingDropOutcome outcome = 3;
+  // copy is the copy a landed move made, as the quarantine log records it.
+  // It is set only for SETTLE_PENDING_DROP_OUTCOME_MOVED.
+  PendingDropCopy copy = 4;
+  // fenced is true when this settle wrote or marked the fence that keeps the
+  // move from running later.
+  bool fenced = 5;
+  // server_identity names the server the target runs on.
+  string server_identity = 6;
 }
 
 // PullSchemaRequest requests a live schema export for a database route.
@@ -1602,6 +1693,12 @@ message ProgressResponse {
   // reads an empty moved_copies as "moved nothing" only when this is set: a
   // data plane that predates the field leaves both unset.
   bool reports_moved_copies = 15;
+  // Set by a data plane whose moves into the pending drops quarantine honor
+  // the fence SettlePendingDrop writes: a move that finds its drop fenced
+  // renames nothing and fails its task. A data plane that predates the fence
+  // leaves this unset, and its moves are never fenced: the caller waits for
+  // the data plane to report the task terminal instead.
+  bool moves_honor_pending_drop_fence = 16;
 }
 
 // CutoverRequest triggers the cutover phase.

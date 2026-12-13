@@ -5001,6 +5001,9 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		// Every task row carries its copies, so an empty list on a table
 		// means its statement moved nothing.
 		ReportsMovedCopies: true,
+		// Every move takes the server's cleanup lock and renames nothing
+		// once a settle fenced its drop.
+		MovesHonorPendingDropFence: true,
 	}
 	if scopedOp != nil {
 		resp.ApplyOperationId = applyOperationID
