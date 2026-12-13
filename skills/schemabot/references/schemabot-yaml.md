@@ -1,6 +1,8 @@
 # schemabot.yaml
 
-Each database SchemaBot manages has one `schemabot.yaml`. The directory that holds it is the database's schema directory: the table files sit next to it, or in one subdirectory per namespace. See [Authoring](authoring.md) for the layout.
+`schemabot.yaml` does two jobs. It marks a directory as managed by SchemaBot: SchemaBot finds a database's schema files by finding this file, and the directory that holds it is the database's schema directory. And it holds the client-side settings, the ones a repository sets for itself, such as tables the plan should leave alone or where an agent may apply. Everything else is set on the SchemaBot server, as [What the file does not hold](#what-the-file-does-not-hold) lists.
+
+Each database has one `schemabot.yaml`. Its table files sit next to it, or in one subdirectory per namespace. See [Authoring](authoring.md) for the layout.
 
 ```yaml
 database: orders
