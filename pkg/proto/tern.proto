@@ -139,6 +139,22 @@ service Tern {
     };
   }
 
+  // DropPendingDrop drops one expired copy from the pending drops quarantine
+  // of the target's server, under the lock every restore and cleaner on the
+  // server takes. The data plane checks the copy against its own pending
+  // drops policy: its retention, by the target's clock, and its cleanup.
+  //
+  // A refusal changes nothing and is reported in the response, not as an
+  // error. A target whose engine has no pending drops quarantine returns
+  // FAILED_PRECONDITION, and a data plane that predates this RPC returns
+  // UNIMPLEMENTED.
+  rpc DropPendingDrop(DropPendingDropRequest) returns (DropPendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/drop"
+      body: "*"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -616,6 +632,63 @@ message RestorePendingDropResponse {
   // back, so a retry after a lost response or a crash reports them instead
   // of finding no copy.
   repeated PendingDropCopy already_restored = 8;
+}
+
+// DropPendingDropRequest names one quarantined copy to drop and the record
+// the caller expects it to have.
+message DropPendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to drop on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // source_schema is the schema the copy came from, as the move reported it.
+  string source_schema = 5;
+  // table is the copy's name in the pending drops database, unique on its
+  // server.
+  string table = 6;
+  // drop_id names the drop the caller expects the copy to belong to.
+  string drop_id = 7;
+}
+enum DropPendingDropRefusal {
+  // The drop was not refused.
+  DROP_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // The quarantine holds no such copy.
+  DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND = 1;
+  // The quarantine log does not record the copy as the request's recorded
+  // copy of the drop.
+  DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED = 2;
+  // The copy's name carries no quarantine time, so it is never dropped
+  // automatically.
+  DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN = 3;
+  // The copy has not passed the deployment's retention, by the target's
+  // clock.
+  DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED = 4;
+  // The deployment's cleanup is off, or it does not report one.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF = 5;
+  // The deployment's cleanup is a dry run.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN = 6;
+  // A cleanup pass, restore, or other drop held the server's lock for the
+  // whole wait.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 7;
+}
+message DropPendingDropResponse {
+  // refusal is set when nothing changed.
+  DropPendingDropRefusal refusal = 1;
+  // copy is the copy, as the quarantine log records it. It is set when the
+  // copy was dropped, already dropped, or refused for a reason about it.
+  PendingDropCopy copy = 2;
+  // already_dropped is true when an earlier drop removed the copy, as a
+  // retry after a lost response or a crash finds.
+  bool already_dropped = 3;
+  // log_record_kept is true when the copy was dropped and its quarantine log
+  // record could not be marked dropped.
+  bool log_record_kept = 4;
+  // server_identity names the server the target runs on.
+  string server_identity = 5;
 }
 
 // PullSchemaRequest requests a live schema export for a database route.

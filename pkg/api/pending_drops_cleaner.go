@@ -186,11 +186,20 @@ func (s *Service) pendingDropsTargetCounts() (local, routed int) {
 // target this process does not configure, such as one a target resolver
 // returns, which the cleaner never reaps.
 func (c *ServerConfig) PendingDropsCleanupFor(envConfig *EnvironmentConfig) string {
+	if envConfig == nil || !envConfig.HasLocalDSN() {
+		// The cleaner reaps only targets configured with a local DSN.
+		return tern.PendingDropsCleanupOff
+	}
+	return c.PendingDropsExpiry()
+}
+
+// PendingDropsExpiry reports what this deployment does with an expired copy a
+// control plane recorded, on any target it executes against, wherever the
+// target came from. Its cleaner skips recorded copies, so this is the policy
+// a drop of one of them is checked against.
+func (c *ServerConfig) PendingDropsExpiry() string {
 	switch {
 	case !c.PendingDropsCleanupEnabled():
-		return tern.PendingDropsCleanupOff
-	case envConfig == nil, !envConfig.HasLocalDSN():
-		// The cleaner reaps only targets configured with a local DSN.
 		return tern.PendingDropsCleanupOff
 	case c.PendingDrops.DryRun:
 		return tern.PendingDropsCleanupDryRun
