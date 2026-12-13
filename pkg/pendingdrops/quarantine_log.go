@@ -380,7 +380,7 @@ func RecordedQuarantines(ctx context.Context, db *sql.DB, applyIdentifier, schem
 		"SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` "+
 			"WHERE apply_identifier = ? AND source_schema = ? AND source_table = ? ORDER BY quarantined_at, quarantine_table",
 		applyIdentifier, schemaName, tableName)
-	if isMissingLog(err) {
+	if isMissingTable(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -403,40 +403,47 @@ func RecordedQuarantines(ctx context.Context, db *sql.DB, applyIdentifier, schem
 	return recorded, nil
 }
 
-// The server errors that say the quarantine log has not been created:
-// ER_BAD_DB_ERROR when the pending drops database is missing and
-// ER_NO_SUCH_TABLE when the database exists without the log. A denied read is
-// neither; it is reported, not read as an empty log.
+// The server errors that say a table does not exist: ER_BAD_DB_ERROR when its
+// database is missing and ER_NO_SUCH_TABLE when the database exists without
+// it. A denied read is neither; it is reported, not read as an absent table.
 const erBadDB = 1049
 
-// isMissingLog reports whether err is the server saying the quarantine log, or
-// the pending drops database that holds it, does not exist.
-func isMissingLog(err error) bool {
+// isMissingTable reports whether err is the server saying a table, or the
+// database that holds it, does not exist.
+func isMissingTable(err error) bool {
 	return mysqlerr.Is(err, erBadDB, mysqlerr.NoSuchTable)
 }
 
 // expiredLogRecords returns the log records the cleaner may delete, given the
-// pending drops tables still present after the pass (see prunableLogRecords).
-// A recorded copy's record is never among them: the drop driver that expires
-// the copy prunes its record too.
-func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, recorded map[string]struct{}, cutoff time.Time) ([]string, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"`")
+// pending drops tables still present after the pass (see prunableLogRecords),
+// and whether the log has the status column. A recorded copy's record is
+// never among them: the drop driver that expires the copy prunes its record
+// too. Nor is a fence, which has no copy to age out: it is what keeps a move
+// its apply settled before from ever landing, so it stays.
+func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, recorded map[string]struct{}, cutoff time.Time) ([]string, bool, error) {
+	hasStatus := true
+	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` WHERE "+statusColumn+" <> ?", statusFenced)
+	if mysqlerr.Is(err, erBadFieldError) {
+		// A log created before the status column existed holds no fence.
+		hasStatus = false
+		rows, err = conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"`")
+	}
 	if err != nil {
-		return nil, fmt.Errorf("read %s.%s: %w", Database, LogTable, err)
+		return nil, false, fmt.Errorf("read %s.%s: %w", Database, LogTable, err)
 	}
 	defer utils.CloseAndLog(rows)
 	var names []string
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("scan %s.%s record: %w", Database, LogTable, err)
+			return nil, false, fmt.Errorf("scan %s.%s record: %w", Database, LogTable, err)
 		}
 		names = append(names, name)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate %s.%s: %w", Database, LogTable, err)
+		return nil, false, fmt.Errorf("iterate %s.%s: %w", Database, LogTable, err)
 	}
-	return prunableLogRecords(unrecordedCopies(names, recorded), tables, cutoff, ParseTimestamp), nil
+	return prunableLogRecords(unrecordedCopies(names, recorded), tables, cutoff, ParseTimestamp), hasStatus, nil
 }
 
 // recordedCopies returns the copies the quarantine log marks recorded, keyed
@@ -447,7 +454,7 @@ func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, rec
 // an error rather than a log with nothing recorded.
 func recordedCopies(ctx context.Context, conn *sql.Conn, logger *slog.Logger) (map[string]struct{}, bool, error) {
 	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` WHERE `"+recordedColumn+"` = 1")
-	if isMissingLog(err) {
+	if isMissingTable(err) {
 		logger.Debug("pending drops: the target has no quarantine log, so it records no copy for a control plane",
 			"quarantine_log", Database+"."+LogTable)
 		return map[string]struct{}{}, false, nil

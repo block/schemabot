@@ -216,6 +216,22 @@ func TestSettleRefusals(t *testing.T) {
 		assert.Equal(t, statusRestored, recordedStatus(t, db, name), "no fence over a restored copy")
 	})
 
+	t.Run("another copy of the drop was restored", func(t *testing.T) {
+		db := setupCleanerTest(t)
+		dropID, name := quarantineCopyAt(t, db, "settle_mixed", "settle_orders", dayAgo())
+		earlier, err := Destinations([]TableMove{{SchemaName: "settle_mixed", TableName: "settle_orders"}}, dayAgo().Add(-time.Hour))
+		require.NoError(t, err)
+		_, err = db.ExecContext(t.Context(),
+			"INSERT INTO `"+Database+"`.`"+LogTable+"` (quarantine_table, source_schema, source_table, apply_identifier, quarantined_at, "+
+				dropIdentifierColumn+", "+statusColumn+") VALUES (?, 'settle_mixed', 'settle_orders', 'apply-drop', ?, ?, ?)",
+			earlier[0].QuarantineTable, dayAgo().Add(-time.Hour), dropID, statusRestored)
+		require.NoError(t, err)
+
+		settleRefused(t, db, settleRequest("settle_mixed", "settle_orders", dropID, SettleFinal), ErrRecordChanged)
+		assert.False(t, recordedMark(t, db, name), "no copy of a drop something acted on is recorded")
+		assert.Equal(t, statusQuarantined, recordedStatus(t, db, name))
+	})
+
 	t.Run("a cleanup pass holds the lock", func(t *testing.T) {
 		original := restoreLockWait
 		restoreLockWait = 100 * time.Millisecond
@@ -233,4 +249,55 @@ func TestSettleRefusals(t *testing.T) {
 		settleRefused(t, db, settleRequest("settle_locked", "settle_orders", dropID, SettleFinal), ErrCleanupRunning)
 		assert.Equal(t, statusQuarantined, recordedStatus(t, db, name), "nothing is fenced while the lock is held")
 	})
+}
+
+// A settle reads the copy itself, so a copy the account cannot read is an
+// error, not a copy that is gone: the settle reports neither missing nor a
+// fence, and records nothing.
+func TestSettleFailsOnACopyItCannotRead(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, name := quarantineCopyAt(t, db, "settle_hidden", "settle_orders", dayAgo())
+	limited, err := sql.Open("block-mysql", mysqlUserDSN(t, db, "pending_drops_settle_blind",
+		"GRANT SELECT ON `testdb`.* TO %s",
+		"GRANT SELECT ON `settle_hidden`.* TO %s",
+		"GRANT SELECT, INSERT, UPDATE ON `"+Database+"`.`"+LogTable+"` TO %s"))
+	require.NoError(t, err)
+	defer utils.CloseAndLog(limited)
+
+	result, err := Settle(t.Context(), limited, slog.Default(), settleRequest("settle_hidden", "settle_orders", dropID, SettleFinal))
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.Contains(t, err.Error(), name, "the error names the copy it could not read")
+	assert.False(t, recordedMark(t, db, name))
+	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name), "no fence over a copy the settle could not read")
+}
+
+// A fence has no copy to age out, so a cleanup pass past retention keeps it,
+// on both paths a settle writes one: the intent of a move that crashed before
+// its rename, and the record written for a move that never started. The same
+// pass prunes the intent nothing fenced, so the fences stay by their status.
+func TestCleanerKeepsFencesPastRetention(t *testing.T) {
+	db := setupCleanerTest(t)
+	intentDrop, intent := writeMoveIntent(t, db, "fence_intent", "orders")
+	_, err := Settle(t.Context(), db, slog.Default(), settleRequest("fence_intent", "orders", intentDrop, SettleFinal))
+	require.NoError(t, err)
+	createRestoreSchema(t, db, "fence_unstarted")
+	_, err = db.ExecContext(t.Context(), "CREATE TABLE `fence_unstarted`.`orders` (id INT PRIMARY KEY)")
+	require.NoError(t, err)
+	unstartedDrop := engine.PendingDropID("apply-drop", "fence_unstarted", "orders")
+	_, err = Settle(t.Context(), db, slog.Default(), settleRequest("fence_unstarted", "orders", unstartedDrop, SettleFinal))
+	require.NoError(t, err)
+	unfencedDrop, _ := writeMoveIntent(t, db, "fence_none", "orders")
+
+	cleaner := testCleaner(t, DefaultRetention, false)
+	cleaner.nowFunc = func() time.Time { return time.Now().Add(2 * DefaultRetention) }
+	require.NoError(t, cleaner.Run(t.Context()))
+
+	assert.Equal(t, map[string]string{intent: statusFenced}, moveRecords(t, db, "fence_intent", "orders", intentDrop), "the fenced intent stays")
+	unstarted := moveRecords(t, db, "fence_unstarted", "orders", unstartedDrop)
+	require.Len(t, unstarted, 1, "the fence of the move that never started stays")
+	for _, status := range unstarted {
+		assert.Equal(t, statusFenced, status)
+	}
+	assert.Empty(t, moveRecords(t, db, "fence_none", "orders", unfencedDrop), "the pass prunes an unfenced intent past retention")
 }

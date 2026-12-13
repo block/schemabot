@@ -137,16 +137,16 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 	if err != nil {
 		return nil, err
 	}
+	if record := actedOn(records); record != nil {
+		return nil, fmt.Errorf("settle the move of %s.%s: the log records its copy %s %s: %w",
+			req.SourceSchema, req.SourceTable, record.copied.Table, record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
+	}
 	landed, err := landedCopy(ctx, session, req, records)
 	if err != nil {
 		return nil, err
 	}
 	if landed != nil {
 		return settleLanded(ctx, session, logger, req, *landed)
-	}
-	if record := actedOn(records); record != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s: the log records its copy %s %s: %w",
-			req.SourceSchema, req.SourceTable, record.copied.Table, record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	if fenced(records) {
 		logSettle(logger, req, "pending drops: the move was fenced before it started; it renames nothing", SettleNeverMoved)
@@ -278,7 +278,9 @@ func settleLanded(ctx context.Context, session *lockedSession, logger *slog.Logg
 
 // actedOn returns a record a restore or drop has marked, or nil. Such a
 // record is a move that landed and was settled before, whose copy something
-// has acted on since, so there is no move left to settle.
+// has acted on since, so there is no move left to settle. It is checked
+// before any landed copy is marked, so a drop with one record acted on never
+// has another of its copies recorded.
 func actedOn(records []settleRecord) *settleRecord {
 	for i, record := range records {
 		if record.status != statusQuarantined && record.status != statusFenced {

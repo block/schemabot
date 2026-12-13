@@ -370,13 +370,14 @@ func (c *Cleaner) releaseCleanupLock(ctx context.Context, target Target, conn *s
 // records, whose records stay for the driver that expires them. When the log
 // has the recorded mark, each delete also requires the record to be
 // unrecorded, so a record marked after the pass read the log is never
-// deleted. A dry run reports how many records it would delete and deletes
+// deleted, and when it has the status, not a fence, which a settle may have
+// written since. A dry run reports how many records it would delete and deletes
 // none, and a target with no log has nothing to prune.
 func (c *Cleaner) pruneQuarantineLog(ctx context.Context, conn *sql.Conn, target Target, hasLog, logHasMark bool, remaining []string, recorded map[string]struct{}, cutoff time.Time) (int, error) {
 	if !hasLog {
 		return 0, nil
 	}
-	expired, err := expiredLogRecords(ctx, conn, remaining, recorded, cutoff)
+	expired, logHasStatus, err := expiredLogRecords(ctx, conn, remaining, recorded, cutoff)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
 		return 0, err
@@ -394,6 +395,9 @@ func (c *Cleaner) pruneQuarantineLog(ctx context.Context, conn *sql.Conn, target
 	deleteSQL := "DELETE FROM `" + Database + "`.`" + LogTable + "` WHERE quarantine_table = ?"
 	if logHasMark {
 		deleteSQL += " AND `" + recordedColumn + "` = 0"
+	}
+	if logHasStatus {
+		deleteSQL += " AND `" + statusColumn + "` <> '" + statusFenced + "'"
 	}
 	pruned := 0
 	for _, name := range expired {
