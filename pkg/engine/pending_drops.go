@@ -39,6 +39,16 @@ type PendingDropQuarantine interface {
 	// error too when it refused, so the caller always learns the server it
 	// reached.
 	DropPendingDrop(ctx context.Context, req *DropPendingDropRequest) (*DropPendingDropResult, error)
+
+	// SettlePendingDrop reads what became of one table's move, under the
+	// same server lock, and concludes that it landed, never ran, or lost its
+	// copy outside SchemaBot. A landed move's copy is marked recorded, so
+	// every cleaner leaves it to the caller. In final mode a move that has
+	// not run is fenced, so it can never land afterwards. A settle with no
+	// move left to settle, or that meets the lock held, changes nothing and
+	// returns a *PendingDropRefusedError. It returns a result whenever it
+	// reached the server, with an error too when it refused.
+	SettlePendingDrop(ctx context.Context, req *SettlePendingDropRequest) (*SettlePendingDropResult, error)
 }
 
 // PendingDrop is one table held in a target's quarantine.
@@ -174,7 +184,8 @@ type DropPendingDropResult struct {
 // ErrPendingDropCleanupRunning, which it shares with RestorePendingDrop.
 var (
 	// ErrPendingDropRecordChanged is a copy the quarantine no longer records
-	// as the caller's recorded copy of the drop.
+	// as the caller's recorded copy of the drop, or a move a settle finds
+	// already acted on.
 	ErrPendingDropRecordChanged = errors.New("the quarantine no longer records the copy as expected")
 	// ErrPendingDropAgeUnknown is a copy whose age the quarantine cannot
 	// tell, which is never dropped automatically.
@@ -188,6 +199,63 @@ var (
 	// and keeps them.
 	ErrPendingDropCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
 )
+
+// PendingDropSettleMode says what a settle may conclude about a move that
+// has not run.
+type PendingDropSettleMode int
+
+const (
+	// PendingDropSettleResume is the read of a driver that takes over a live
+	// apply. It writes no fence, because the apply's replay still owns the
+	// move.
+	PendingDropSettleResume PendingDropSettleMode = iota + 1
+	// PendingDropSettleFinal is the read made before an apply settles, or
+	// after it did. It fences a move that has not run.
+	PendingDropSettleFinal
+)
+
+// PendingDropSettleOutcome is what a settle concluded about a move.
+type PendingDropSettleOutcome int
+
+const (
+	// PendingDropSettleMoved is a move that landed. Its copy is now recorded.
+	PendingDropSettleMoved PendingDropSettleOutcome = iota + 1
+	// PendingDropSettleNeverMoved is a move whose rename never ran.
+	PendingDropSettleNeverMoved
+	// PendingDropSettleMissing is a move whose copy and source table are both
+	// gone, removed outside SchemaBot.
+	PendingDropSettleMissing
+)
+
+// SettlePendingDropRequest names one table's move by the drop that made it.
+type SettlePendingDropRequest struct {
+	Credentials *Credentials
+	// Database and Environment are the database and environment the settle
+	// is authorized against.
+	Database    string
+	Environment string
+	// SourceSchema and SourceTable name the table the move took, as the move
+	// reported it, and DropID the drop it belonged to. OperationKey names
+	// the operation that ran the move, which routes the settle on an engine
+	// that runs one target's operations on several servers.
+	SourceSchema string
+	SourceTable  string
+	OperationKey string
+	DropID       string
+	Mode         PendingDropSettleMode
+}
+
+// SettlePendingDropResult is what a settle concluded.
+type SettlePendingDropResult struct {
+	// ServerIdentity names the server the settle reached.
+	ServerIdentity string
+	Outcome        PendingDropSettleOutcome
+	// Copy is the copy a landed move made. It is zero for any other outcome.
+	Copy PendingDrop
+	// Fenced reports that this settle wrote the fence that keeps the move
+	// from running later.
+	Fenced bool
+}
 
 // The reasons RestorePendingDrop refuses. An engine wraps its own failure in
 // the one that says what kept the drop from being restored, so every operator

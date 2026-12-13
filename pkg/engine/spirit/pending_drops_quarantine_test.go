@@ -60,3 +60,31 @@ func TestCleanupModeKeepsTheDeploymentsCleanup(t *testing.T) {
 	assert.Equal(t, pendingdrops.CleanupUnreported, cleanupMode(engine.PendingDropsCleanupUnreported))
 	assert.Equal(t, pendingdrops.CleanupUnreported, cleanupMode(engine.PendingDropsCleanup(99)))
 }
+
+// A settle's mode and outcome cross into and out of pendingdrops as the
+// values that say the same thing, and a value either side does not know is
+// an error rather than a guess.
+func TestSettleModeAndOutcomeSayTheSameThing(t *testing.T) {
+	for engineMode, want := range map[engine.PendingDropSettleMode]pendingdrops.SettleMode{
+		engine.PendingDropSettleResume: pendingdrops.SettleResume,
+		engine.PendingDropSettleFinal:  pendingdrops.SettleFinal,
+	} {
+		got, err := settleMode(engineMode)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	_, err := settleMode(engine.PendingDropSettleMode(0))
+	require.Error(t, err)
+
+	for outcome, want := range map[pendingdrops.SettleOutcome]engine.PendingDropSettleOutcome{
+		pendingdrops.SettleMoved:      engine.PendingDropSettleMoved,
+		pendingdrops.SettleNeverMoved: engine.PendingDropSettleNeverMoved,
+		pendingdrops.SettleMissing:    engine.PendingDropSettleMissing,
+	} {
+		got, err := settleOutcome(outcome)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	_, err = settleOutcome(pendingdrops.SettleOutcome(0))
+	require.Error(t, err)
+}
