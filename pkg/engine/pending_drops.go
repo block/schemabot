@@ -49,6 +49,15 @@ type PendingDropQuarantine interface {
 	// returns a *PendingDropRefusedError. It returns a result whenever it
 	// reached the server, with an error too when it refused.
 	SettlePendingDrop(ctx context.Context, req *SettlePendingDropRequest) (*SettlePendingDropResult, error)
+
+	// PrunePendingDropRecords deletes the quarantine's records of copies the
+	// caller has finished with, under the same server lock. It deletes a
+	// record only when a restore or drop finished with its copy or the copy
+	// is gone, and keeps any other, saying why. A prune the deployment's
+	// cleanup does not allow, or that meets the lock held, changes nothing
+	// and returns a *PendingDropRefusedError. It returns a result whenever it
+	// reached the server, with an error too when it refused.
+	PrunePendingDropRecords(ctx context.Context, req *PrunePendingDropRecordsRequest) (*PrunePendingDropRecordsResult, error)
 }
 
 // PendingDrop is one table held in a target's quarantine.
@@ -198,6 +207,9 @@ var (
 	// ErrPendingDropCleanupDryRun is a deployment that logs expired copies
 	// and keeps them.
 	ErrPendingDropCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
+	// ErrPendingDropCopyPresent is a record a prune keeps because its copy
+	// is still in the quarantine and nothing has finished with it.
+	ErrPendingDropCopyPresent = errors.New("the copy is still in the quarantine")
 )
 
 // PendingDropSettleMode says what a settle may conclude about a move that
@@ -255,6 +267,59 @@ type SettlePendingDropResult struct {
 	// Fenced reports that this settle wrote the fence that keeps the move
 	// from running later.
 	Fenced bool
+}
+
+// PendingDropRecord names one record of a target's quarantine by its copy
+// and the drop the caller expects it to belong to.
+type PendingDropRecord struct {
+	Table  string
+	DropID string
+}
+
+// PrunePendingDropRecordsRequest names the records of copies the caller has
+// finished with, and the policy of the deployment that governs them.
+type PrunePendingDropRecordsRequest struct {
+	Credentials *Credentials
+	// Database and Environment are the database and environment the prune
+	// is authorized against.
+	Database    string
+	Environment string
+	Records     []PendingDropRecord
+	// Cleanup is what the deployment does with an expired copy. Only
+	// PendingDropsCleanupDrops prunes, so a deployment that keeps its copies
+	// keeps their records too.
+	Cleanup PendingDropsCleanup
+}
+
+// PendingDropPruneOutcome is what a prune did with one record.
+type PendingDropPruneOutcome int
+
+const (
+	// PendingDropPruneDeleted is a record the prune deleted.
+	PendingDropPruneDeleted PendingDropPruneOutcome = iota + 1
+	// PendingDropPruneAlreadyGone is a record the quarantine no longer
+	// holds, as a retry after a lost response finds.
+	PendingDropPruneAlreadyGone
+	// PendingDropPruneKept is a record the prune left, for its reason.
+	PendingDropPruneKept
+)
+
+// PrunedPendingDropRecord is what a prune did with one record.
+type PrunedPendingDropRecord struct {
+	Record  PendingDropRecord
+	Outcome PendingDropPruneOutcome
+	// Reason says why a kept record was kept: a *PendingDropRefusedError
+	// whose reason is ErrPendingDropRecordChanged or
+	// ErrPendingDropCopyPresent.
+	Reason error
+}
+
+// PrunePendingDropRecordsResult reports each record in the order the
+// request named them.
+type PrunePendingDropRecordsResult struct {
+	// ServerIdentity names the server the prune reached.
+	ServerIdentity string
+	Records        []PrunedPendingDropRecord
 }
 
 // The reasons RestorePendingDrop refuses. An engine wraps its own failure in
