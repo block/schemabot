@@ -111,3 +111,9 @@ func TestPrunedRecordsSayTheSameThing(t *testing.T) {
 	_, err = prunedRecords([]pendingdrops.PrunedRecord{{Record: pendingdrops.PruneRecord{Table: "d"}}})
 	require.ErrorContains(t, err, "unknown prune outcome")
 }
+
+// A prune the control plane accepts is one the quarantine accepts too, so the
+// two limits on how many records one prune names are the same.
+func TestPruneRecordLimitsAgree(t *testing.T) {
+	assert.Equal(t, pendingdrops.MaxPruneRecords, engine.MaxPendingDropPruneRecords)
+}

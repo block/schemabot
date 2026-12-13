@@ -276,6 +276,10 @@ type PendingDropRecord struct {
 	DropID string
 }
 
+// MaxPendingDropPruneRecords is the most records one prune names, so one
+// call holds the server's lock for a bounded time.
+const MaxPendingDropPruneRecords = 500
+
 // PrunePendingDropRecordsRequest names the records of copies the caller has
 // finished with, and the policy of the deployment that governs them.
 type PrunePendingDropRecordsRequest struct {

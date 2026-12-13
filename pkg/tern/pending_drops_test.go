@@ -162,6 +162,8 @@ type quarantineEngine struct {
 	pruned   *engine.PrunePendingDropRecordsRequest
 	// settleResult, when set, is what a settle returns.
 	settleResult *engine.SettlePendingDropResult
+	// pruneResult, when set, is what a prune returns.
+	pruneResult *engine.PrunePendingDropRecordsResult
 	// err, when set, fails every call.
 	err error
 }
@@ -212,6 +214,9 @@ func (e *quarantineEngine) PrunePendingDropRecords(_ context.Context, req *engin
 	e.pruned = req
 	if e.err != nil {
 		return nil, e.err
+	}
+	if e.pruneResult != nil {
+		return e.pruneResult, nil
 	}
 	out := &engine.PrunePendingDropRecordsResult{ServerIdentity: "server-1"}
 	for _, r := range req.Records {
