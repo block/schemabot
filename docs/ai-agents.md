@@ -143,7 +143,10 @@ your team and the settings you can enforce on the server.
 
 Let your agent prepare the change and explain what will happen. Under the
 policy below, you run the production command yourself. The final decision
-stays with you, and the record shows who actually took it.
+stays with you, and the record shows who actually took it. A team can opt
+its database in to agent applies in production with an
+[agent policy](#set-an-agent-policy-for-your-database); every other
+production command stays yours.
 
 PR approval is a separate check. Where the review gate is enabled, SchemaBot
 requires approval before applying a change. The check still applies when
@@ -154,7 +157,7 @@ what your agent is about to do with your credentials.
 
 | Task | Suggested boundary |
 |---|---|
-| Run a production command such as `apply`, `apply-confirm`, `cutover`, or `rollback` | You run it yourself, even if you asked your agent to |
+| Run a production command such as `apply`, `apply-confirm`, `cutover`, or `rollback` | You run it yourself, even if you asked your agent to, unless your database's agent policy lists production for `apply` |
 | Run a command with `--allow-unsafe`, `--skip-revert`, or `--force`, in any environment | You review what it gives up and run the command yourself |
 | Ask to override a freeze with `--override`, in any environment | You decide whether to ask, write the reason, and run the command yourself. See [guidance for agents](freeze.md#guidance-for-agents) |
 | Apply to a shared staging database or one that other teams depend on | Your agent hands you the command |
@@ -191,8 +194,9 @@ agents:
 ```
 
 - `environments` lists where your agent may post `apply`. Elsewhere it hands
-  you the command. Your agent never applies to production, whatever your
-  server calls it, and SchemaBot refuses a file that lists `production`.
+  you the command. Production is off until you list it. When you ask your
+  agent to add it, the agent warns you and asks if you are sure, because it
+  then posts production applies from your account.
 - `when` lists conditions that must all hold before your agent applies
   without being asked:
   - `approved`: a reviewer approved the pull request's latest commit, and no
@@ -205,7 +209,8 @@ agents:
 
 Your agent reads the policy from your repository's default branch, so a pull
 request can't change it for itself. The policy covers `apply` only. Every
-other boundary on this page still holds, and SchemaBot itself does not act on
+other boundary on this page still holds, so an unsafe change is still yours
+to run in every environment, and SchemaBot itself does not act on
 the policy: it can't tell your agent's comment from yours. To make SchemaBot
 require approval for everyone, use the [review gate](#back-it-up-with-server-settings).
 
