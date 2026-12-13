@@ -308,7 +308,38 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 		verifyLeaseStillOwned = func() error { return ensureApplyLeaseStillOwned(ctx, s.db, lease) }
 	}
 
-	result, err := s.db.ExecContext(ctx, taskUpdateStatement(s.dialect, guard), args...)
+	statement := taskUpdateStatement(s.dialect, guard)
+	if !recordsPendingDropCopies(task) {
+		result, err := s.db.ExecContext(ctx, statement, args...)
+		return s.checkTaskUpdate(task, result, err, verifyLeaseStillOwned)
+	}
+
+	// The write that records a DROP TABLE task's end also records the copies
+	// it moved, in one transaction, so the task never reads as finished
+	// without the pending drop rows for what it moved.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update of task %d (%s) with its moved copies: %w", task.ID, task.TaskIdentifier, err)
+	}
+	defer rollbackTx(ctx, tx, "update task with its moved copies")
+	result, err := tx.ExecContext(ctx, statement, args...)
+	if err := s.checkTaskUpdate(task, result, err, verifyLeaseStillOwned); err != nil {
+		return err
+	}
+	if err := recordPendingDropCopies(ctx, tx, s.dialect, s.identity, task); err != nil {
+		return fmt.Errorf("update task %d (%s): %w", task.ID, task.TaskIdentifier, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit update of task %d (%s) with its moved copies: %w", task.ID, task.TaskIdentifier, err)
+	}
+	return nil
+}
+
+// checkTaskUpdate turns the result of Update's statement into its error. A
+// guarded write that matched no row proves its lease again, so a write the
+// lease check refused reads as a lost lease rather than as a write that
+// landed.
+func (s *taskStore) checkTaskUpdate(task *storage.Task, result sql.Result, err error, verifyLeaseStillOwned func() error) error {
 	if err != nil {
 		if s.classifier != nil && s.classifier.IsValueRejected(err) {
 			return fmt.Errorf("update task %d (%s): %w: %w", task.ID, task.TaskIdentifier, storage.ErrValueRejected, err)
