@@ -245,10 +245,11 @@ A failed target or a failed `DROP` is logged, counted, and retried on the next
 pass; one bad target never blocks cleanup for the others.
 
 The cleaner reads the quarantine log before it drops anything, so its database
-account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`. An
-account granted only the quarantined tables is refused that read (MySQL error
-1142). The pass then stops before it drops anything and counts a `log_error`,
-and the copies stay until the account can read the log.
+account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on
+the whole `_pending_drops` database. An account granted only the quarantined
+tables is refused that read (MySQL error 1142), even on a target that has no
+log yet. The pass then stops before it drops anything and counts a
+`log_error`, and the copies stay until the account can read the log.
 
 ## Configuration
 
