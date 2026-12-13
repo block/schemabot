@@ -110,28 +110,29 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 		e.recordQuarantinedDrop(table)
 	}
 	// The durable record follows the same rule as the one in memory: it is
-	// written before the RENAME. A drop that cannot record which apply moved
-	// the table does not run, so no copy lands in pending drops that a later
-	// attempt cannot recognize as its own.
+	// written before the RENAME, under the same hold of the server's cleanup
+	// lock. A drop that cannot record which apply moved the table does not
+	// run, so no copy lands in pending drops that a later attempt cannot
+	// recognize as its own, and a drop a settle has fenced renames nothing.
+	applyIdentifier := ""
 	if running := e.runningDropIdentity(); running != nil {
-		applyIdentifier := running.applyIdentifier
+		applyIdentifier = running.applyIdentifier
 		for i := range moved {
 			moved[i].DropID = running.dropID(moved[i].SchemaName, moved[i].TableName)
 		}
-		recorded, err := pendingdrops.RecordQuarantines(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now())
-		if err != nil {
-			return fmt.Errorf("record which apply quarantines the DROP TABLE targets before moving them: %w", err)
-		}
-		// The same destinations, each with the drop identifier its record
-		// carries.
-		moved = recorded
 	} else {
 		e.changeLogger().Debug("schema change names no apply; the quarantine is recorded in this process only and a replay in another process will not recognize the copies",
 			"database", database,
 			"tables", quarantinedSourceTables(moved),
 		)
 	}
-	if err := pendingdrops.MoveTablesTo(ctx, db, e.changeLogger(), moved); err != nil {
+	recorded, err := pendingdrops.Quarantine(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now())
+	if recorded != nil {
+		// The same destinations, each with the drop identifier its record
+		// carries.
+		moved = recorded
+	}
+	if err != nil {
 		// ER_NO_SUCH_TABLE is what the RENAME returns when a source table is
 		// gone by the time the server runs it.
 		if !mysqlerr.Is(err, mysqlerr.NoSuchTable) {

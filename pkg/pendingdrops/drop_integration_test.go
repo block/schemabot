@@ -46,9 +46,8 @@ func quarantineCopyAt(t *testing.T, db *sql.DB, schema, table string, at time.Ti
 	moved, err := Destinations([]TableMove{{SchemaName: schema, TableName: table}}, at)
 	require.NoError(t, err)
 	moved[0].DropID = dropID
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-drop", moved, at)
+	_, err = Quarantine(t.Context(), db, slog.Default(), "apply-drop", moved, at)
 	require.NoError(t, err)
-	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
 	return dropID, moved[0].QuarantineTable
 }
 

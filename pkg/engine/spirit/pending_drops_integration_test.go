@@ -800,12 +800,42 @@ func TestEngine_DropPhase_RefusesToQuarantineWhenTheLogCannotBeWritten(t *testin
 	eng := engineForApply(t, dsn, "apply-a")
 	err = eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `probe_keep`")
 	require.Error(t, err, "the drop must fail when the quarantine log cannot be written")
-	assert.Contains(t, err.Error(), "record which apply quarantines the DROP TABLE targets before moving them")
+	assert.Contains(t, err.Error(), "record which apply quarantines the tables before moving them")
 
 	exists, err := tableExistsInSchema(t.Context(), db, database, "probe_keep")
 	require.NoError(t, err)
 	assert.True(t, exists, "the table stays in place when its quarantine cannot be recorded")
 	assert.Equal(t, []string{"log_base", pendingdrops.LogTable}, listQuarantinedTables(t, db), "no copy lands in pending drops")
+}
+
+// A DROP TABLE whose move a final settle fenced, because its apply settled
+// before the move started, fails and leaves the table in place: a data plane
+// that resumes the DROP phase after its apply settled cannot rename.
+func TestEngine_DropPhase_RefusesAMoveASettleFenced(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE `fenced_orders` (id INT PRIMARY KEY AUTO_INCREMENT)")
+	require.NoError(t, err, "create fenced_orders")
+	host, username, password, database, err := parseDSN(dsn)
+	require.NoError(t, err, "parse DSN")
+
+	settled, err := pendingdrops.Settle(t.Context(), db, slog.Default(), pendingdrops.SettleRequest{
+		Database: database, Environment: "staging", SourceSchema: database, SourceTable: "fenced_orders",
+		DropID: engine.PendingDropID("apply-a", database, "fenced_orders"), Mode: pendingdrops.SettleFinal,
+	})
+	require.NoError(t, err)
+	require.True(t, settled.Fenced, "the settle fenced the move")
+
+	eng := engineForApply(t, dsn, "apply-a")
+	err = eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `fenced_orders`")
+	require.ErrorIs(t, err, pendingdrops.ErrMoveFenced)
+
+	exists, err := tableExistsInSchema(t.Context(), db, database, "fenced_orders")
+	require.NoError(t, err)
+	assert.True(t, exists, "the table stays in place")
+	assert.Equal(t, []string{pendingdrops.LogTable}, listQuarantinedTables(t, db), "no copy lands in pending drops")
 }
 
 // A DROP TABLE target that is missing is resolved against the target's
