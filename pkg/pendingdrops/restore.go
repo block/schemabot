@@ -402,16 +402,23 @@ func markRestoreState(ctx context.Context, db *sql.DB, logger *slog.Logger, tabl
 	return nil
 }
 
-// serverHasTable reports whether schema.table exists on the server.
+// serverHasTable reports whether schema.table exists on the server. It reads
+// the table itself rather than information_schema, which hides a table the
+// account cannot access: only the server saying the table or its database
+// does not exist reads as absent, and any other error, a denied read among
+// them, is returned.
 func serverHasTable(ctx context.Context, q rowQuerier, schema, table string) (bool, error) {
-	var found int
-	err := q.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
-		schema, table).Scan(&found)
-	if err != nil {
+	var probe int
+	err := q.QueryRowContext(ctx, "SELECT 1 FROM "+quoteIdentifier(schema)+"."+quoteIdentifier(table)+" LIMIT 0").Scan(&probe)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return true, nil
+	case isMissingTable(err):
+		return false, nil
+	case err != nil:
 		return false, fmt.Errorf("look up %s.%s: %w", schema, table, err)
 	}
-	return found > 0, nil
+	return true, nil
 }
 
 // checkSameCopies refuses a restore whose checked copies are not the drop's
