@@ -144,7 +144,7 @@ your team and the settings you can enforce on the server.
 Let your agent prepare the change and explain what will happen. Under the
 policy below, you run the production command yourself. The final decision
 stays with you, and the record shows who actually took it. A team can opt
-its database in to agent applies in production with an
+its database in to agent applies with an
 [agent policy](#set-an-agent-policy-for-your-database); every other
 production command stays yours.
 
