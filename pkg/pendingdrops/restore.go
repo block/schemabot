@@ -403,9 +403,9 @@ func markRestoreState(ctx context.Context, db *sql.DB, logger *slog.Logger, tabl
 }
 
 // serverHasTable reports whether schema.table exists on the server.
-func serverHasTable(ctx context.Context, db *sql.DB, schema, table string) (bool, error) {
+func serverHasTable(ctx context.Context, q rowQuerier, schema, table string) (bool, error) {
 	var found int
-	err := db.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
 		schema, table).Scan(&found)
 	if err != nil {

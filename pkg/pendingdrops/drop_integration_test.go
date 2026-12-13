@@ -3,12 +3,14 @@
 package pendingdrops
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -197,6 +199,19 @@ func TestDropRefusals(t *testing.T) {
 		keptQuarantined(t, db, ageless)
 	})
 
+	t.Run("the quarantine log predates recorded copies", func(t *testing.T) {
+		db := setupCleanerTest(t)
+		dropID, name := quarantineRecordedCopy(t, db, "drop_legacy", "drop_users", dayAgo())
+		_, err := db.ExecContext(t.Context(), "ALTER TABLE `"+Database+"`.`"+LogTable+"` DROP COLUMN `"+recordedColumn+"`")
+		require.NoError(t, err)
+		refused(t, db, dropRequest("drop_legacy", name, dropID), ErrRecordChanged)
+		assert.True(t, tableExists(t, db, Database, name), "the copy stays")
+		assert.Equal(t, statusQuarantined, recordedStatus(t, db, name), "its record is unchanged")
+		has, err := logHasColumn(t.Context(), db, recordedColumn)
+		require.NoError(t, err)
+		assert.False(t, has, "a drop reads the log as it is and adds no column")
+	})
+
 	t.Run("the copy has not passed its retention", func(t *testing.T) {
 		db := setupCleanerTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_young", "drop_users", time.Now().UTC())
@@ -240,4 +255,85 @@ func TestDropRefusals(t *testing.T) {
 		refused(t, db, dropRequest("drop_locked", name, dropID), ErrCleanupRunning)
 		keptQuarantined(t, db, name)
 	})
+}
+
+// openInZone opens the test server with the Go MySQL driver reading DATETIME
+// values in the named zone, as a deployment whose DSN sets loc does.
+func openInZone(t *testing.T, zone string) *sql.DB {
+	t.Helper()
+	cfg, err := mysql.ParseDSN(sharedDSN)
+	require.NoError(t, err)
+	cfg.Loc, err = time.LoadLocation(zone)
+	require.NoError(t, err)
+	db, err := sql.Open("block-mysql", cfg.FormatDSN())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(db) })
+	require.NoError(t, db.PingContext(t.Context()))
+	return db
+}
+
+// A copy's age is told by the server's UTC clock whatever zone the DSN reads
+// DATETIME values in: an expired copy is dropped under a zone ahead of UTC,
+// and a young one kept under a zone behind it.
+func TestDropTellsAgeByTheServersUTCClock(t *testing.T) {
+	setupCleanerTest(t)
+
+	t.Run("a zone ahead of UTC still drops an expired copy", func(t *testing.T) {
+		db := openInZone(t, "Asia/Manila")
+		dropID, name := quarantineRecordedCopy(t, db, "drop_east", "drop_users", time.Now().UTC().Add(-2*dropRetention))
+		result, err := Drop(t.Context(), db, slog.Default(), dropRequest("drop_east", name, dropID))
+		require.NoError(t, err)
+		assert.Equal(t, name, result.Copy.Table)
+		assert.False(t, tableExists(t, db, Database, name))
+	})
+
+	t.Run("a zone behind UTC still keeps a young copy", func(t *testing.T) {
+		db := openInZone(t, "America/Los_Angeles")
+		dropID, name := quarantineRecordedCopy(t, db, "drop_west", "drop_users", time.Now().UTC().Add(-dropRetention/2))
+		_, err := Drop(t.Context(), db, slog.Default(), dropRequest("drop_west", name, dropID))
+		require.ErrorIs(t, err, ErrCopyNotExpired)
+		assert.True(t, tableExists(t, db, Database, name))
+	})
+}
+
+// A drop whose DROP TABLE waits on a metadata lock and is then cancelled
+// leaves the copy in place: the statement runs on the session that holds the
+// cleanup lock, and the cancel kills that session before Drop returns, so the
+// DROP cannot land once the lock it waited on is gone. The record still says
+// dropping, which a retry reads as a drop to carry out.
+func TestACancelledDropNeverLandsLater(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, name := quarantineRecordedCopy(t, db, "drop_cancel", "drop_users", dayAgo())
+
+	reader, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(reader)
+	_, err = reader.ExecContext(t.Context(), "BEGIN")
+	require.NoError(t, err)
+	_, err = reader.ExecContext(t.Context(), fmt.Sprintf("SELECT * FROM `%s`.`%s`", Database, name))
+	require.NoError(t, err, "an open transaction holds a metadata lock on the copy")
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = Drop(ctx, db, slog.Default(), dropRequest("drop_cancel", name, dropID))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	_, err = reader.ExecContext(t.Context(), "COMMIT")
+	require.NoError(t, err, "the metadata lock is released")
+	assert.True(t, tableExists(t, db, Database, name), "the cancelled DROP did not land after the lock was released")
+	assert.Equal(t, statusDropping, recordedStatus(t, db, name))
+
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(conn)
+	acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, serverLockName, 0)
+	require.NoError(t, err)
+	assert.True(t, acquired, "the cleanup lock was freed with the killed session")
+	_, err = namedlock.MySQL{}.Release(t.Context(), conn, serverLockName)
+	require.NoError(t, err)
+
+	result, err := Drop(t.Context(), db, slog.Default(), dropRequest("drop_cancel", name, dropID))
+	require.NoError(t, err, "a retry carries out the drop")
+	assert.False(t, result.AlreadyDropped)
+	assert.False(t, tableExists(t, db, Database, name))
 }

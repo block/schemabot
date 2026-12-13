@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/namedlock"
@@ -132,29 +131,33 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 		return nil, fmt.Errorf("drop %s.%s after waiting %s for the cleanup lock %s: %w", Database, req.Table, restoreLockWait, lockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	defer releaseDropLock(ctx, logger, conn, locker, lockName, req)
+	session, err := newLockedSession(ctx, db, conn, logger)
+	if err != nil {
+		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
+	}
 
-	record, err := readDropRecord(ctx, db, logger, req)
+	record, err := readDropRecord(ctx, session, logger, req)
 	if err != nil {
 		return nil, err
 	}
-	present, err := serverHasTable(ctx, db, Database, req.Table)
+	present, err := serverHasTable(ctx, session, Database, req.Table)
 	if err != nil {
 		return nil, err
 	}
 	if !present {
-		return copyGone(ctx, db, logger, req, record)
+		return copyGone(ctx, session, logger, req, record)
 	}
-	if err := checkDroppable(ctx, conn, req, record); err != nil {
+	if err := checkDroppable(ctx, session, req, record); err != nil {
 		return nil, err
 	}
 
 	result := &DropResult{Copy: record.copied}
-	if err := markDropState(ctx, db, logger, req, statusDropping); err != nil {
+	if err := markDropState(ctx, session, req, statusDropping); err != nil {
 		return nil, fmt.Errorf("mark the record of %s.%s dropping: %w", Database, req.Table, err)
 	}
 	// A plain DROP TABLE, not IF EXISTS: the copy was found under the lock,
 	// so a copy gone by now is an error to surface, not a drop to report.
-	if err := dbconn.ExecKillOnCancel(ctx, db, logger, "DROP TABLE %n.%n", Database, req.Table); err != nil {
+	if err := session.exec(ctx, "DROP TABLE %n.%n", Database, req.Table); err != nil {
 		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
 	}
 	logger.Info("pending drops: dropped an expired quarantined table",
@@ -167,7 +170,7 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 		"apply_id", record.copied.ApplyIdentifier,
 		"retention", req.Retention,
 	)
-	if err := markDropState(ctx, db, logger, req, statusDropped); err != nil {
+	if err := markDropState(ctx, session, req, statusDropped); err != nil {
 		logger.Warn("pending drops: dropped a table but could not mark its quarantine log record dropped; it still says dropping, which a later drop reads the same",
 			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "error", err)
 		result.LogRecordKept = true
@@ -206,11 +209,13 @@ func checkCleanupDrops(req DropRequest) error {
 	}
 }
 
-// readDropRecord reads the quarantine log's record of the copy, after adding
-// any column a log created before it lacks. It returns nil when the server
-// has no log or the log has no record of the copy.
-func readDropRecord(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest) (*dropRecord, error) {
-	hasLog, err := serverHasTable(ctx, db, Database, LogTable)
+// readDropRecord reads the quarantine log's record of the copy. It returns
+// nil when the server has no log, the log has no record of the copy, or the
+// log predates the columns that say whether a control plane recorded a copy.
+// It reads the log as it is and adds no column: a drop changes only the
+// record of the copy it names.
+func readDropRecord(ctx context.Context, q rowQuerier, logger *slog.Logger, req DropRequest) (*dropRecord, error) {
+	hasLog, err := serverHasTable(ctx, q, Database, LogTable)
 	if err != nil {
 		return nil, err
 	}
@@ -219,15 +224,21 @@ func readDropRecord(ctx context.Context, db *sql.DB, logger *slog.Logger, req Dr
 			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table)
 		return nil, nil
 	}
-	if err := upgradeLog(ctx, db, logger); err != nil {
-		return nil, fmt.Errorf("upgrade the quarantine log to drop %s.%s: %w", Database, req.Table, err)
+	missing, err := missingOwnershipColumn(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("check the quarantine log's columns to drop %s.%s: %w", Database, req.Table, err)
+	}
+	if missing != "" {
+		logger.Info("pending drops: the quarantine log predates recorded copies, so it records no copy a control plane could have recorded",
+			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "missing_column", missing)
+		return nil, nil
 	}
 	var (
 		record dropRecord
 		dropID sql.NullString
 		marked int
 	)
-	err = db.QueryRowContext(ctx,
+	err = q.QueryRowContext(ctx,
 		"SELECT quarantine_table, source_schema, source_table, apply_identifier, "+
 			dropIdentifierColumn+", "+statusColumn+", `"+recordedColumn+"` FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?",
 		req.Table).Scan(&record.copied.Table, &record.copied.SourceSchema, &record.copied.SourceTable, &record.copied.ApplyIdentifier,
@@ -251,14 +262,14 @@ func readDropRecord(ctx context.Context, db *sql.DB, logger *slog.Logger, req Dr
 // copyGone answers a drop whose copy is no longer in the pending drops
 // database: a retry of a drop that landed when the record says so, and a
 // refusal otherwise.
-func copyGone(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest, record *dropRecord) (*DropResult, error) {
+func copyGone(ctx context.Context, session *lockedSession, logger *slog.Logger, req DropRequest, record *dropRecord) (*DropResult, error) {
 	if !dropLanded(req, record) {
 		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCopyNotFound})
 	}
 	result := &DropResult{Copy: record.copied, AlreadyDropped: true}
 	if record.status == statusDropping {
 		// The drop landed and the mark after it did not, so it is made now.
-		if err := markDropState(ctx, db, logger, req, statusDropped); err != nil {
+		if err := markDropState(ctx, session, req, statusDropped); err != nil {
 			logger.Warn("pending drops: could not mark a quarantine log record dropped after its drop landed; a later drop reads it the same",
 				"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "error", err)
 			result.LogRecordKept = true
@@ -287,7 +298,7 @@ func recordMatches(req DropRequest, record *dropRecord) bool {
 // checkDroppable refuses a copy that is present but that the log does not
 // record as the caller's recorded copy, or that has not expired by the
 // server's clock.
-func checkDroppable(ctx context.Context, conn *sql.Conn, req DropRequest, record *dropRecord) error {
+func checkDroppable(ctx context.Context, q rowQuerier, req DropRequest, record *dropRecord) error {
 	if err := checkRecordForDrop(req, record); err != nil {
 		return err
 	}
@@ -295,9 +306,9 @@ func checkDroppable(ctx context.Context, conn *sql.Conn, req DropRequest, record
 	if !ok {
 		return fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Copy: record.copied, Reason: ErrCopyAgeUnknown})
 	}
-	var now time.Time
-	if err := conn.QueryRowContext(ctx, "SELECT UTC_TIMESTAMP(3)").Scan(&now); err != nil {
-		return fmt.Errorf("read the server's clock to drop %s.%s: %w", Database, req.Table, err)
+	now, err := serverClock(ctx, q)
+	if err != nil {
+		return fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
 	}
 	expiresAt := quarantinedAt.Add(req.Retention)
 	if !expiresAt.Before(now) {
@@ -332,8 +343,8 @@ func checkRecordForDrop(req DropRequest, record *dropRecord) error {
 
 // markDropState sets the status of the record of the copy the drop names,
 // only while the record still names the drop.
-func markDropState(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest, state string) error {
-	if err := dbconn.ExecKillOnCancel(ctx, db, logger,
+func markDropState(ctx context.Context, session *lockedSession, req DropRequest, state string) error {
+	if err := session.exec(ctx,
 		"UPDATE %n.%n SET "+statusColumn+" = %? WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %?",
 		Database, LogTable, state, req.Table, req.DropID); err != nil {
 		return fmt.Errorf("mark the %s.%s record of %s %s: %w", Database, LogTable, req.Table, state, err)

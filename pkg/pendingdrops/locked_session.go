@@ -1,0 +1,115 @@
+package pendingdrops
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/block/spirit/pkg/dbconn"
+	"github.com/block/spirit/pkg/dbconn/sqlescape"
+)
+
+// serverClockLayout is how serverClock asks the server to write its clock.
+const serverClockLayout = "2006-01-02 15:04:05.000"
+
+// lockedSession is the session that holds the server's cleanup lock. Every
+// check and write a cleaner makes under the lock runs on it, so none of them
+// runs on a session the lock does not cover: when the session ends, its lock
+// and its statement end together, and no other cleaner can take the lock
+// while a statement of this one still runs.
+//
+// The pool is used only to kill the session when the caller cancels a
+// statement. Spirit's dbconn.ExecKillOnCancel does that for a session it
+// takes from the pool itself; a variant that runs on a session the caller
+// holds would retire exec.
+type lockedSession struct {
+	db     *sql.DB
+	conn   *sql.Conn
+	connID int
+	logger *slog.Logger
+}
+
+// newLockedSession wraps conn, which holds the cleanup lock, after reading
+// the session ID a cancelled statement's kill needs.
+func newLockedSession(ctx context.Context, db *sql.DB, conn *sql.Conn, logger *slog.Logger) (*lockedSession, error) {
+	var connID int
+	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connID); err != nil {
+		return nil, fmt.Errorf("read the session ID of the connection that holds the pending drops cleanup lock: %w", err)
+	}
+	return &lockedSession{db: db, conn: conn, connID: connID, logger: logger}, nil
+}
+
+// QueryRowContext runs a query on the locked session.
+func (s *lockedSession) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return s.conn.QueryRowContext(ctx, query, args...)
+}
+
+// QueryContext runs a query on the locked session.
+func (s *lockedSession) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return s.conn.QueryContext(ctx, query, args...)
+}
+
+// exec runs a statement on the locked session, formatted the way
+// dbconn.ExecKillOnCancel formats one. When the caller cancels it, the Go
+// MySQL driver closes the socket but MySQL keeps running the statement, so
+// exec kills the session and waits for it to exit before returning. The
+// statement then has either finished or been rolled back, and nothing it
+// started takes effect after the caller gave up. Killing the session also
+// frees the lock, which the caller's release then finds not held.
+func (s *lockedSession) exec(ctx context.Context, stmt string, args ...any) error {
+	query, err := sqlescape.EscapeSQL(stmt, args...)
+	if err != nil {
+		return fmt.Errorf("format a pending drops statement: %w", err)
+	}
+	_, err = s.conn.ExecContext(ctx, query)
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	err = errors.Join(err, ctx.Err())
+	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
+	defer cancel()
+	if killErr := dbconn.KillSessionAndWait(killCtx, s.db, s.connID); killErr != nil {
+		s.logger.Error("pending drops: a cancelled statement may still be running, because its session could not be confirmed stopped",
+			"pid", s.connID, "error", err, "kill_error", killErr)
+		return errors.Join(err, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, killErr))
+	}
+	s.logger.Info("pending drops: killed the session of a cancelled statement, so it cannot take effect after the caller stopped",
+		"pid", s.connID)
+	return err
+}
+
+// serverClock reads the server's UTC clock. The server writes it as text,
+// which is parsed as UTC: scanning UTC_TIMESTAMP into a time.Time would read
+// it in the DSN's loc, which shifts it by that zone's offset whenever loc is
+// not UTC.
+func serverClock(ctx context.Context, q rowQuerier) (time.Time, error) {
+	var text string
+	if err := q.QueryRowContext(ctx, "SELECT CAST(UTC_TIMESTAMP(3) AS CHAR)").Scan(&text); err != nil {
+		return time.Time{}, fmt.Errorf("read the server's clock: %w", err)
+	}
+	now, err := time.ParseInLocation(serverClockLayout, text, time.UTC)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse the server's clock %q: %w", text, err)
+	}
+	return now, nil
+}
+
+// missingOwnershipColumn names the first column the quarantine log lacks of
+// those that say which drop a record belongs to, what has happened to it, and
+// whether a control plane recorded it, or "" when it has all of them. A log
+// created before they existed records no copy a control plane recorded.
+func missingOwnershipColumn(ctx context.Context, q rowQuerier) (string, error) {
+	for _, column := range []string{dropIdentifierColumn, statusColumn, recordedColumn} {
+		has, err := logHasColumn(ctx, q, column)
+		if err != nil {
+			return "", err
+		}
+		if !has {
+			return column, nil
+		}
+	}
+	return "", nil
+}
