@@ -124,26 +124,11 @@ func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDro
 	if req.Credentials == nil || req.Credentials.DSN == "" {
 		return nil, fmt.Errorf("DSN credentials required to drop pending drop %s", req.Table)
 	}
-	// The drop qualifies the copy and the log, so it connects without a
-	// default schema: a source schema dropped since the move does not fail
-	// the connect.
-	cfg, err := mysql.ParseDSN(req.Credentials.DSN)
+	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database, "drop pending drop "+req.Table)
 	if err != nil {
-		return nil, fmt.Errorf("parse the DSN of database %s to drop pending drop %s: %w", req.Database, req.Table, err)
-	}
-	cfg.DBName = ""
-	db, err := mysqlconn.Open(cfg.FormatDSN())
-	if err != nil {
-		return nil, fmt.Errorf("open database %s to drop pending drop %s: %w", req.Database, req.Table, err)
+		return nil, err
 	}
 	defer utils.CloseAndLog(db)
-	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("connect to database %s to drop pending drop %s: %w", req.Database, req.Table, targetauth.Wrap(err))
-	}
-	serverIdentity, err := pendingdrops.ServerIdentity(ctx, db)
-	if err != nil {
-		return nil, fmt.Errorf("identify the server of database %s to drop pending drop %s: %w", req.Database, req.Table, err)
-	}
 	result, err := pendingdrops.Drop(ctx, db, e.logger, pendingdrops.DropRequest{
 		Database:     req.Database,
 		Environment:  req.Environment,
@@ -163,6 +148,104 @@ func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDro
 		return out, dropRefusal(err)
 	}
 	return out, nil
+}
+
+// SettlePendingDrop reads what became of one table's move, under the cleanup
+// lock every restore, drop and cleaner on the server takes. Only a failed
+// first ping is classified as the target refusing the session, so a router
+// retries on fresh credentials only before anything could have been written.
+func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendingDropRequest) (*engine.SettlePendingDropResult, error) {
+	if req == nil {
+		return nil, fmt.Errorf("settle pending drop request is required")
+	}
+	if req.Credentials == nil || req.Credentials.DSN == "" {
+		return nil, fmt.Errorf("DSN credentials required to settle the move of %s.%s", req.SourceSchema, req.SourceTable)
+	}
+	mode, err := settleMode(req.Mode)
+	if err != nil {
+		return nil, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
+	}
+	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database,
+		fmt.Sprintf("settle the move of %s.%s", req.SourceSchema, req.SourceTable))
+	if err != nil {
+		return nil, err
+	}
+	defer utils.CloseAndLog(db)
+	result, err := pendingdrops.Settle(ctx, db, e.logger, pendingdrops.SettleRequest{
+		Database:     req.Database,
+		Environment:  req.Environment,
+		SourceSchema: req.SourceSchema,
+		SourceTable:  req.SourceTable,
+		DropID:       req.DropID,
+		Mode:         mode,
+	})
+	out := &engine.SettlePendingDropResult{ServerIdentity: serverIdentity}
+	if err != nil {
+		return out, dropRefusal(err)
+	}
+	outcome, err := settleOutcome(result.Outcome)
+	if err != nil {
+		return out, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
+	}
+	out.Outcome = outcome
+	out.Fenced = result.Fenced
+	if outcome == engine.PendingDropSettleMoved {
+		out.Copy = pendingDrop(result.Copy)
+	}
+	return out, nil
+}
+
+// openQuarantineServer opens and pings the server behind credentials for a
+// quarantine operation, and reads its identity. The operation qualifies every
+// table it touches, so it connects without a default schema: a source schema
+// dropped since the move does not fail the connect. Only a failed ping is
+// classified as the target refusing the session.
+func openQuarantineServer(ctx context.Context, credentials *engine.Credentials, database, operation string) (*sql.DB, string, error) {
+	cfg, err := mysql.ParseDSN(credentials.DSN)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse the DSN of database %s to %s: %w", database, operation, err)
+	}
+	cfg.DBName = ""
+	db, err := mysqlconn.Open(cfg.FormatDSN())
+	if err != nil {
+		return nil, "", fmt.Errorf("open database %s to %s: %w", database, operation, err)
+	}
+	if err := db.PingContext(ctx); err != nil {
+		utils.CloseAndLog(db)
+		return nil, "", fmt.Errorf("connect to database %s to %s: %w", database, operation, targetauth.Wrap(err))
+	}
+	serverIdentity, err := pendingdrops.ServerIdentity(ctx, db)
+	if err != nil {
+		utils.CloseAndLog(db)
+		return nil, "", fmt.Errorf("identify the server of database %s to %s: %w", database, operation, err)
+	}
+	return db, serverIdentity, nil
+}
+
+// settleMode returns the pendingdrops settle mode that says the same as mode.
+func settleMode(mode engine.PendingDropSettleMode) (pendingdrops.SettleMode, error) {
+	switch mode {
+	case engine.PendingDropSettleResume:
+		return pendingdrops.SettleResume, nil
+	case engine.PendingDropSettleFinal:
+		return pendingdrops.SettleFinal, nil
+	default:
+		return 0, fmt.Errorf("unknown settle mode %d", int(mode))
+	}
+}
+
+// settleOutcome returns the engine outcome that says the same as outcome.
+func settleOutcome(outcome pendingdrops.SettleOutcome) (engine.PendingDropSettleOutcome, error) {
+	switch outcome {
+	case pendingdrops.SettleMoved:
+		return engine.PendingDropSettleMoved, nil
+	case pendingdrops.SettleNeverMoved:
+		return engine.PendingDropSettleNeverMoved, nil
+	case pendingdrops.SettleMissing:
+		return engine.PendingDropSettleMissing, nil
+	default:
+		return 0, fmt.Errorf("unknown settle outcome %s", outcome)
+	}
 }
 
 // cleanupMode returns the pendingdrops cleanup mode that says the same as
