@@ -11217,3 +11217,64 @@ func TestRemoteTaskStateChangeMessageCarriesTheFailureCause(t *testing.T) {
 	assert.Equal(t, "Remote task users on shard 80-c0 changed state",
 		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0", State: state.Task.Running, ErrorMessage: cause}))
 }
+
+// A DROP that ran on a data plane leaves its copy recorded on the data
+// plane's task row. Progress serves that copy across the gRPC hop, and the
+// control plane mirrors it onto its own task row, so control-plane storage
+// knows where the dropped table went. A later answer from a data plane that
+// predates the field carries no copies, and the mirrored record stays.
+func TestGRPCClient_MirrorsTheCopiesADataPlaneDropMoved(t *testing.T) {
+	ordersCopy := engine.MovedCopy{
+		SourceSchema:     "testdb",
+		SourceTable:      "orders",
+		QuarantineSchema: "_pending_drops",
+		QuarantineTable:  "_orders_20261212",
+		DropID:           "drop-orders",
+	}
+	remoteApply := &storage.Apply{
+		ID:              46,
+		ApplyIdentifier: "apply-drop-orders",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Engine:          storage.EngineSpirit,
+		State:           state.Apply.Completed,
+	}
+	remoteTask := &storage.Task{
+		ID: 14, ApplyID: remoteApply.ID, TaskIdentifier: "task-drop-orders",
+		Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+		Namespace: "testdb", TableName: "orders", DDLAction: "drop", State: state.Task.Completed,
+		MovedCopies: []engine.MovedCopy{ordersCopy},
+	}
+	dataPlane := &LocalClient{
+		config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+		storage: &exactProgressStorage{
+			applies: &exactProgressApplyStore{apply: remoteApply},
+			tasks:   &exactProgressTaskStore{tasks: []*storage.Task{remoteTask}},
+		},
+		logger: slog.Default(),
+	}
+	served, err := dataPlane.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: remoteApply.ApplyIdentifier, Environment: "staging"})
+	require.NoError(t, err)
+	assert.True(t, served.ReportsMovedCopies, "a data plane that records copies says so")
+	require.Len(t, served.Tables, 1)
+
+	storedApply := &storage.Apply{ID: 32, ApplyIdentifier: remoteApply.ApplyIdentifier, State: state.Apply.Running}
+	storedTask := &storage.Task{
+		ID: 38, ApplyID: storedApply.ID, TaskIdentifier: "task-drop-orders",
+		Namespace: "testdb", TableName: "orders", DDLAction: "drop", State: state.Task.Running,
+	}
+	controlPlane := &GRPCClient{
+		storage: &mockStorage{
+			tasks: &mockTaskStore{tasks: []*storage.Task{storedTask}},
+			logs:  &mockApplyLogStore{},
+		},
+	}
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, controlPlane.syncStoredTasksFromRemoteTasks(t.Context(), storedApply, []*storage.Task{storedTask}, served.Tables, now))
+	assert.Equal(t, []engine.MovedCopy{ordersCopy}, storedTask.MovedCopies,
+		"the control plane records the copy the data plane's DROP moved")
+
+	olderDataPlane := []*ternv1.TableProgress{{TableName: "orders", Namespace: "testdb", Status: state.Task.Completed}}
+	require.NoError(t, controlPlane.syncStoredTasksFromRemoteTasks(t.Context(), storedApply, []*storage.Task{storedTask}, olderDataPlane, now))
+	assert.Equal(t, []engine.MovedCopy{ordersCopy}, storedTask.MovedCopies,
+		"an answer without copies never erases a mirrored one")
+}
