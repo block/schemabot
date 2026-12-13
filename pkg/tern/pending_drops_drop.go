@@ -122,16 +122,17 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 		c.logger.Info("refused to drop pending drop",
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
 			"quarantine_table", req.GetTable(), "source_schema", req.GetSourceSchema(), "refusal", refusal.String(), "reason", err)
-		return &ternv1.DropPendingDropResponse{Refusal: refusal, Copy: about, ServerIdentity: serverIdentity}, nil
+		return &ternv1.DropPendingDropResponse{Refusal: refusal, Copy: about, ServerIdentity: serverIdentity, RetentionSeconds: int64(retention.Seconds())}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("drop pending drop %s for database %s: %w", req.GetTable(), c.config.Database, err)
 	}
 	return &ternv1.DropPendingDropResponse{
-		Copy:           pendingDropCopyProto(result.Copy),
-		AlreadyDropped: result.AlreadyDropped,
-		LogRecordKept:  result.LogRecordKept,
-		ServerIdentity: serverIdentity,
+		Copy:             pendingDropCopyProto(result.Copy),
+		AlreadyDropped:   result.AlreadyDropped,
+		LogRecordKept:    result.LogRecordKept,
+		ServerIdentity:   serverIdentity,
+		RetentionSeconds: int64(retention.Seconds()),
 	}, nil
 }
 

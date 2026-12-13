@@ -1890,8 +1890,12 @@ type DropPendingDropResponse struct {
 	LogRecordKept bool `protobuf:"varint,4,opt,name=log_record_kept,json=logRecordKept,proto3" json:"log_record_kept,omitempty"`
 	// server_identity names the server the target runs on.
 	ServerIdentity string `protobuf:"bytes,5,opt,name=server_identity,json=serverIdentity,proto3" json:"server_identity,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// retention_seconds is the retention of the deployment that answered, the
+	// age past which it drops a copy, so the caller can tell when the copy is
+	// due. It is 0 from a deployment that reports no retention.
+	RetentionSeconds int64 `protobuf:"varint,6,opt,name=retention_seconds,json=retentionSeconds,proto3" json:"retention_seconds,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *DropPendingDropResponse) Reset() {
@@ -1957,6 +1961,13 @@ func (x *DropPendingDropResponse) GetServerIdentity() string {
 		return x.ServerIdentity
 	}
 	return ""
+}
+
+func (x *DropPendingDropResponse) GetRetentionSeconds() int64 {
+	if x != nil {
+		return x.RetentionSeconds
+	}
+	return 0
 }
 
 // SettlePendingDropRequest names one table's move by the drop that made it.
@@ -8246,13 +8257,14 @@ const file_tern_proto_rawDesc = "" +
 	"\x06target\x18\x04 \x01(\tR\x06target\x12#\n" +
 	"\rsource_schema\x18\x05 \x01(\tR\fsourceSchema\x12\x14\n" +
 	"\x05table\x18\x06 \x01(\tR\x05table\x12\x17\n" +
-	"\adrop_id\x18\a \x01(\tR\x06dropId\"\xfc\x01\n" +
+	"\adrop_id\x18\a \x01(\tR\x06dropId\"\xa9\x02\n" +
 	"\x17DropPendingDropResponse\x129\n" +
 	"\arefusal\x18\x01 \x01(\x0e2\x1f.tern.v1.DropPendingDropRefusalR\arefusal\x12,\n" +
 	"\x04copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12'\n" +
 	"\x0falready_dropped\x18\x03 \x01(\bR\x0ealreadyDropped\x12&\n" +
 	"\x0flog_record_kept\x18\x04 \x01(\bR\rlogRecordKept\x12'\n" +
-	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\"\xbe\x02\n" +
+	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\x12+\n" +
+	"\x11retention_seconds\x18\x06 \x01(\x03R\x10retentionSeconds\"\xbe\x02\n" +
 	"\x18SettlePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +

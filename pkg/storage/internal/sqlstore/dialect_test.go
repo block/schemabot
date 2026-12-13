@@ -306,6 +306,15 @@ func TestPostgresDialect(t *testing.T) {
 		d.RelativeTime(TimestampPrecisionDefault, AfterCurrentTime, LiteralIntervalAmount(2), IntervalDay))
 }
 
+// A deadline a row's own columns set adds the seconds column to the time
+// column in each dialect's interval arithmetic.
+func TestDialectAddSeconds(t *testing.T) {
+	assert.Equal(t, "DATE_ADD(pt.quarantined_at, INTERVAL pt.retention_seconds SECOND)",
+		MySQLDialect{}.AddSeconds("pt.quarantined_at", "pt.retention_seconds"))
+	assert.Equal(t, "(pt.quarantined_at + pt.retention_seconds * interval '1 second')",
+		PostgresDialect{}.AddSeconds("pt.quarantined_at", "pt.retention_seconds"))
+}
+
 func TestPostgresDialectBinaryEquals(t *testing.T) {
 	assert.Equal(t, "owner = ?", PostgresDialect{}.BinaryEquals("owner"))
 	assert.Equal(t, "pending_plan_id = ?", PostgresDialect{}.BinaryEquals("pending_plan_id"))

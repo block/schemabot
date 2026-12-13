@@ -236,7 +236,7 @@ func (s *pendingDropStore) ClaimNext(ctx context.Context, owner string, arm stor
 // applies, tasks, and pending_drop_targets without locking them: only the
 // pending_drops row is locked, so a claim never blocks an apply driver.
 func claimablePendingDropQuery(dialect Dialect, arm storage.PendingDropArm) (string, []any, error) {
-	armPredicate, armArgs, err := pendingDropArmPredicate(arm)
+	armPredicate, armArgs, err := pendingDropArmPredicate(dialect, arm)
 	if err != nil {
 		return "", nil, err
 	}
@@ -254,7 +254,7 @@ func claimablePendingDropQuery(dialect Dialect, arm storage.PendingDropArm) (str
 
 // pendingDropArmPredicate returns the condition, over pending_drops d, that
 // makes a drop claimable for arm.
-func pendingDropArmPredicate(arm storage.PendingDropArm) (string, []any, error) {
+func pendingDropArmPredicate(dialect Dialect, arm storage.PendingDropArm) (string, []any, error) {
 	switch arm {
 	case storage.PendingDropArmConfirm:
 		// The claim starts from the copies still expected, which the
@@ -278,6 +278,27 @@ func pendingDropArmPredicate(arm storage.PendingDropArm) (string, []any, error) 
 				WHERE t.apply_id = d.apply_id AND t.ddl_action = ? AND t.namespace = d.schema_name AND t.table_name = d.table_name
 					AND t.state NOT IN (` + placeholders(len(terminal)) + `)
 			)`, args, nil
+	case storage.PendingDropArmExpiry:
+		// The condition PendingDropTarget.ExpiryDue states, over the copies
+		// still quarantined, which the (state, pending_drop_id) index finds.
+		// A drop with an open request is the restore's, which beats expiry.
+		now := dialect.CurrentTimestamp(TimestampPrecisionDefault)
+		retryCutoff := dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime,
+			LiteralIntervalAmount(uint64(storage.PendingDropRetryAfter.Seconds())), IntervalSecond)
+		backoffCutoff := dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime,
+			LiteralIntervalAmount(uint64(storage.PendingDropBackoff.Seconds())), IntervalSecond)
+		args := []any{storage.PendingDropRequestNone, storage.PendingDropTargetQuarantined}
+		args = append(args, stringArgs(storage.PendingDropBackoffOutcomes)...)
+		return `d.request = ?
+			AND d.id IN (
+				SELECT pt.pending_drop_id FROM pending_drop_targets pt
+				WHERE pt.state = ?
+					AND pt.quarantined_at IS NOT NULL
+					AND (pt.retention_seconds = 0 OR ` + dialect.AddSeconds("pt.quarantined_at", "pt.retention_seconds") + ` <= ` + now + `)
+					AND (pt.outcome_at IS NULL
+						OR (pt.outcome IN (` + placeholders(len(storage.PendingDropBackoffOutcomes)) + `) AND pt.outcome_at <= ` + backoffCutoff + `)
+						OR (pt.outcome NOT IN (` + placeholders(len(storage.PendingDropBackoffOutcomes)) + `) AND pt.outcome_at <= ` + retryCutoff + `))
+			)`, append(args, stringArgs(storage.PendingDropBackoffOutcomes)...), nil
 	default:
 		return "", nil, fmt.Errorf("claim pending drop: unknown arm %q", arm)
 	}

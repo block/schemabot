@@ -1,0 +1,248 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
+)
+
+// expiryDrops is a pending drop store holding one drop, claimable for
+// expiry while one of its copies is due, as the claim query decides.
+type expiryDrops struct {
+	storage.PendingDropStore
+	drop         *storage.PendingDrop
+	targets      []*storage.PendingDropTarget
+	request      storage.PendingDropRequest
+	heartbeatErr error
+	claims       int
+	released     int
+}
+
+func (d *expiryDrops) ClaimNext(_ context.Context, _ string, arm storage.PendingDropArm) (*storage.PendingDrop, error) {
+	if arm != storage.PendingDropArmExpiry {
+		return nil, errors.New("the expiry driver claims only for expiry")
+	}
+	if d.request != storage.PendingDropRequestNone {
+		return nil, nil
+	}
+	for _, target := range d.targets {
+		if target.ExpiryDue(time.Now()) {
+			d.claims++
+			claimed := *d.drop
+			return &claimed, nil
+		}
+	}
+	return nil, nil
+}
+
+func (d *expiryDrops) Get(context.Context, string) (*storage.PendingDrop, error) {
+	current := *d.drop
+	current.Request = d.request
+	return &current, nil
+}
+
+func (d *expiryDrops) ListTargets(context.Context, int64) ([]*storage.PendingDropTarget, error) {
+	listed := make([]*storage.PendingDropTarget, len(d.targets))
+	for i, target := range d.targets {
+		copied := *target
+		listed[i] = &copied
+	}
+	return listed, nil
+}
+
+func (d *expiryDrops) Heartbeat(context.Context, *storage.PendingDrop) error { return d.heartbeatErr }
+
+func (d *expiryDrops) Release(context.Context, *storage.PendingDrop) error {
+	d.released++
+	return nil
+}
+
+func (d *expiryDrops) UpdateTarget(_ context.Context, _ *storage.PendingDrop, target *storage.PendingDropTarget) error {
+	for i, stored := range d.targets {
+		if stored.ID == target.ID {
+			written := *target
+			d.targets[i] = &written
+			return nil
+		}
+	}
+	return errors.New("the drop has no such copy")
+}
+
+type expiryStorage struct {
+	mockStorage
+	drops *expiryDrops
+}
+
+func (s *expiryStorage) PendingDrops() storage.PendingDropStore { return s.drops }
+
+// droppingTernClient answers DropPendingDrop with a fixed answer and keeps
+// the requests.
+type droppingTernClient struct {
+	*mockTernClient
+	answer *ternv1.DropPendingDropResponse
+	err    error
+	calls  []*ternv1.DropPendingDropRequest
+}
+
+func (c *droppingTernClient) DropPendingDrop(_ context.Context, req *ternv1.DropPendingDropRequest) (*ternv1.DropPendingDropResponse, error) {
+	c.calls = append(c.calls, req)
+	return c.answer, c.err
+}
+
+const weekSeconds = int64(7 * 24 * 60 * 60)
+
+// newExpiryFixture is a drop of shop.orders with a copy on db-a, moved eight
+// days ago under a deployment that has not reported its retention, and a copy
+// on db-b, moved yesterday under a seven-day retention.
+func newExpiryFixture(t *testing.T, client *droppingTernClient) (*Service, *expiryDrops) {
+	t.Helper()
+	eightDaysAgo := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	yesterday := time.Now().UTC().Add(-24 * time.Hour)
+	drops := &expiryDrops{
+		drop: &storage.PendingDrop{
+			ID: 7, DropIdentifier: "drop-3e9b0c7d21a4f586", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL,
+			Environment: "staging", SchemaName: "shop", TableName: "orders", LeaseToken: "token-1",
+		},
+		targets: []*storage.PendingDropTarget{
+			{ID: 1, PendingDropID: 7, Deployment: "primary", Target: "db-a", SourceSchema: "shop", QuarantineTable: "_20261203T140509Z_orders",
+				QuarantinedAt: &eightDaysAgo, State: storage.PendingDropTargetQuarantined},
+			{ID: 2, PendingDropID: 7, Deployment: "primary", Target: "db-b", SourceSchema: "shop", QuarantineTable: "_20261210T091500Z_orders",
+				QuarantinedAt: &yesterday, RetentionSeconds: weekSeconds, State: storage.PendingDropTargetQuarantined},
+		},
+		request: storage.PendingDropRequestNone,
+	}
+	svc := New(&expiryStorage{drops: drops}, testServerConfig(), map[string]tern.Client{"primary/staging": client}, slog.New(slog.DiscardHandler))
+	return svc, drops
+}
+
+// A pass drops the copy that is due, records it dropped with the retention
+// its deployment reported, leaves the copy still within retention alone, and
+// releases the drop.
+func TestPendingDropExpiryPassDropsTheCopyThatIsDue(t *testing.T) {
+	client := &droppingTernClient{mockTernClient: &mockTernClient{}, answer: &ternv1.DropPendingDropResponse{
+		Copy: &ternv1.PendingDropCopy{Table: "_20261203T140509Z_orders"}, ServerIdentity: "server-1", RetentionSeconds: weekSeconds,
+	}}
+	svc, drops := newExpiryFixture(t, client)
+
+	require.NoError(t, svc.runPendingDropExpiryPass(t.Context()))
+
+	require.Len(t, client.calls, 1, "only the copy that is due is dropped")
+	call := client.calls[0]
+	assert.Equal(t, "shop", call.GetDatabase())
+	assert.Equal(t, storage.DatabaseTypeMySQL, call.GetType())
+	assert.Equal(t, "staging", call.GetEnvironment())
+	assert.Equal(t, "db-a", call.GetTarget())
+	assert.Equal(t, "shop", call.GetSourceSchema())
+	assert.Equal(t, "_20261203T140509Z_orders", call.GetTable())
+	assert.Equal(t, "drop-3e9b0c7d21a4f586", call.GetDropId())
+
+	dropped := drops.targets[0]
+	assert.Equal(t, storage.PendingDropTargetDropped, dropped.State)
+	assert.Empty(t, dropped.Outcome)
+	assert.Equal(t, weekSeconds, dropped.RetentionSeconds, "the deployment's retention is recorded from its answer")
+	require.NotNil(t, dropped.OutcomeAt)
+	assert.Equal(t, storage.PendingDropTargetQuarantined, drops.targets[1].State)
+	assert.Nil(t, drops.targets[1].OutcomeAt, "a copy within retention is not called")
+	assert.Equal(t, 1, drops.claims)
+	assert.Equal(t, 1, drops.released)
+}
+
+// Each answer that keeps the copy records why, and the copy waits before it
+// is claimed again, so one pass calls each copy once.
+func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		answer  *ternv1.DropPendingDropResponse
+		err     error
+		state   storage.PendingDropTargetState
+		outcome string
+	}{
+		{name: "not expired by the target's clock", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED, RetentionSeconds: weekSeconds,
+		}, state: storage.PendingDropTargetQuarantined, outcome: "NOT_EXPIRED"},
+		{name: "gone from the quarantine", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND,
+		}, state: storage.PendingDropTargetMissing, outcome: "COPY_NOT_FOUND"},
+		{name: "cleanup off", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF,
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeCleanupOff},
+		{name: "the log no longer records the copy as this drop's", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED,
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeRecordChanged},
+		{name: "a data plane that predates the call", err: tern.ErrPendingDropDropUnimplemented,
+			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeUnimplemented},
+		{name: "a target that does not answer", err: errors.New("connection refused"),
+			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &droppingTernClient{mockTernClient: &mockTernClient{}, answer: tc.answer, err: tc.err}
+			svc, drops := newExpiryFixture(t, client)
+
+			require.NoError(t, svc.runPendingDropExpiryPass(t.Context()))
+
+			assert.Len(t, client.calls, 1, "the copy waits before it is claimed again")
+			kept := drops.targets[0]
+			assert.Equal(t, tc.state, kept.State)
+			assert.Equal(t, tc.outcome, kept.Outcome)
+			require.NotNil(t, kept.OutcomeAt)
+			assert.False(t, kept.ExpiryDue(time.Now()), "the outcome makes the copy wait")
+		})
+	}
+}
+
+// A restore requested while the drop is claimed beats expiry: the driver
+// rereads the request before each copy and drops nothing.
+func TestPendingDropExpiryYieldsToARestore(t *testing.T) {
+	client := &droppingTernClient{mockTernClient: &mockTernClient{}, answer: &ternv1.DropPendingDropResponse{}}
+	svc, drops := newExpiryFixture(t, client)
+	claimed := *drops.drop
+
+	drops.request = storage.PendingDropRequestRestore
+	require.NoError(t, svc.expirePendingDrop(t.Context(), &claimed))
+
+	assert.Empty(t, client.calls)
+	assert.Equal(t, storage.PendingDropTargetQuarantined, drops.targets[0].State)
+}
+
+// A driver whose lease another driver took changes nothing and calls no
+// target, and a drop that stays due ends the pass rather than spinning.
+func TestPendingDropExpiryStopsWhenTheLeaseIsLost(t *testing.T) {
+	client := &droppingTernClient{mockTernClient: &mockTernClient{}, answer: &ternv1.DropPendingDropResponse{}}
+	svc, drops := newExpiryFixture(t, client)
+	drops.heartbeatErr = storage.ErrPendingDropLeaseLost
+
+	require.NoError(t, svc.runPendingDropExpiryPass(t.Context()))
+
+	assert.Empty(t, client.calls)
+	assert.Equal(t, storage.PendingDropTargetQuarantined, drops.targets[0].State)
+	assert.Equal(t, 2, drops.claims, "the second claim of a drop this pass worked ends the pass")
+}
+
+// The refusals that wait out the long backoff are recorded under the names
+// the claim query's backoff list holds.
+func TestPendingDropRefusalNamesMatchTheBackoffOutcomes(t *testing.T) {
+	assert.Equal(t, storage.PendingDropOutcomeCleanupOff, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF))
+	assert.Equal(t, storage.PendingDropOutcomeCleanupDryRun, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN))
+	assert.Equal(t, storage.PendingDropOutcomeRecordChanged, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED))
+}
+
+// A process with the quarantine off starts no driver, since the rows it
+// holds promise nothing about expiry.
+func TestPendingDropsDriverStartsOnlyWithTheQuarantine(t *testing.T) {
+	svc, _ := newExpiryFixture(t, &droppingTernClient{mockTernClient: &mockTernClient{}})
+	svc.StartPendingDropsDriver(t.Context())
+	svc.pendingDropDriverMu.Lock()
+	started := svc.pendingDropDriverCancel != nil
+	svc.pendingDropDriverMu.Unlock()
+	assert.False(t, started)
+	svc.StopPendingDropsDriver()
+}

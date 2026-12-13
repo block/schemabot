@@ -149,6 +149,7 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 		assert.Equal(t, "drop-3e9b0c7d21a4f586", eng.dropped.DropID)
 		assert.Equal(t, "server-1", resp.GetServerIdentity())
 		assert.Equal(t, "refunds", resp.GetCopy().GetSourceTable())
+		assert.Equal(t, int64(72*60*60), resp.GetRetentionSeconds(), "the answer says when this deployment drops a copy")
 	})
 	t.Run("a target this deployment's cleaner skips drops under the deployment's expiry", func(t *testing.T) {
 		client, eng := newClient(map[string]string{
@@ -190,5 +191,6 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 		resp, err := client.DropPendingDrop(t.Context(), req)
 		require.NoError(t, err)
 		assert.Equal(t, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED, resp.GetRefusal())
+		assert.Equal(t, int64(72*60*60), resp.GetRetentionSeconds(), "a refusal also says when the copy is due")
 	})
 }

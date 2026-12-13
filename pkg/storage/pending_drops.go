@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -50,7 +51,50 @@ const (
 	// PendingDropArmConfirm claims a drop whose apply has settled, whose
 	// DROP TABLE tasks are terminal, and which still has an expected copy.
 	PendingDropArmConfirm PendingDropArm = "confirm"
+	// PendingDropArmExpiry claims a drop with no open request that has a
+	// quarantined copy due for its drop: see PendingDropTarget.ExpiryDue.
+	PendingDropArmExpiry PendingDropArm = "expiry"
 )
+
+// Outcomes a driver records on a copy that a target call left in place. A
+// target refusal is recorded by the refusal's own name.
+const (
+	// PendingDropOutcomeCleanupOff is the refusal of a deployment whose
+	// cleanup is off.
+	PendingDropOutcomeCleanupOff = "CLEANUP_OFF"
+	// PendingDropOutcomeCleanupDryRun is the refusal of a deployment whose
+	// cleanup is a dry run.
+	PendingDropOutcomeCleanupDryRun = "CLEANUP_DRY_RUN"
+	// PendingDropOutcomeRecordChanged is the refusal of a target whose log no
+	// longer records the copy as this drop's.
+	PendingDropOutcomeRecordChanged = "RECORD_CHANGED"
+	// PendingDropOutcomeUnimplemented is a data plane that predates the call.
+	PendingDropOutcomeUnimplemented = "UNIMPLEMENTED"
+	// PendingDropOutcomeError is a call that failed without an answer.
+	PendingDropOutcomeError = "ERROR"
+)
+
+const (
+	// PendingDropRetryAfter is how long a copy a driver just called its
+	// target for waits before a claim takes it again. It is shorter than the
+	// claim poll, so a copy waits one poll, and it keeps one pass of the poll
+	// from working the same copy twice.
+	PendingDropRetryAfter = 5 * time.Minute
+	// PendingDropBackoff is how long a copy waits after an outcome that a
+	// later poll would only repeat: the deployment's cleanup is off or a dry
+	// run, the log no longer records the copy as this drop's, or the data
+	// plane predates the call. Each changes only when an operator acts.
+	PendingDropBackoff = 6 * time.Hour
+)
+
+// PendingDropBackoffOutcomes are the outcomes that wait PendingDropBackoff
+// rather than PendingDropRetryAfter.
+var PendingDropBackoffOutcomes = []string{
+	PendingDropOutcomeCleanupOff,
+	PendingDropOutcomeCleanupDryRun,
+	PendingDropOutcomeRecordChanged,
+	PendingDropOutcomeUnimplemented,
+}
 
 // PendingDrop is one table an apply drops, tracked from the apply's admission
 // until every copy of it is settled. It is the unit a driver claims.
@@ -160,4 +204,27 @@ type PendingDropStore interface {
 	// drop's lease. It returns ErrPendingDropLeaseLost, and changes nothing,
 	// when the lease is no longer drop's.
 	UpdateTarget(ctx context.Context, drop *PendingDrop, target *PendingDropTarget) error
+}
+
+// ExpiryDue reports whether the copy is due for its drop at now: it is
+// quarantined with a known quarantine time, its retention has passed by that
+// time or its deployment has not reported one yet, and the wait after its
+// last outcome has passed. The target rechecks the age by its own clock, so a
+// copy called due early is only refused. The expiry arm's claim query states
+// the same condition.
+func (t *PendingDropTarget) ExpiryDue(now time.Time) bool {
+	if t.State != PendingDropTargetQuarantined || t.QuarantinedAt == nil {
+		return false
+	}
+	if t.RetentionSeconds > 0 && now.Before(t.QuarantinedAt.Add(time.Duration(t.RetentionSeconds)*time.Second)) {
+		return false
+	}
+	if t.OutcomeAt == nil {
+		return true
+	}
+	wait := PendingDropRetryAfter
+	if slices.Contains(PendingDropBackoffOutcomes, t.Outcome) {
+		wait = PendingDropBackoff
+	}
+	return !now.Before(t.OutcomeAt.Add(wait))
 }

@@ -269,6 +269,69 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		assert.NotErrorIs(t, err, storage.ErrPendingDropLeaseLost)
 	})
 
+	// The expiry arm claims a drop only for a quarantined copy that is due:
+	// its retention passed by its quarantine time, or its deployment has not
+	// reported a retention yet, and the wait after its last outcome passed.
+	t.Run("ExpiryClaimTakesOnlyACopyThatIsDue", func(t *testing.T) {
+		day := int64(24 * 60 * 60)
+		for _, tc := range []struct {
+			name      string
+			age       time.Duration
+			retention int64
+			outcome   string
+			outcomeAt time.Duration
+			noTime    bool
+			state     storage.PendingDropTargetState
+			due       bool
+		}{
+			{name: "past retention", age: 8 * 24 * time.Hour, retention: 7 * day, due: true},
+			{name: "within retention", age: 6 * 24 * time.Hour, retention: 7 * day},
+			{name: "retention not reported yet", age: time.Hour, due: true},
+			{name: "no quarantine time", age: 8 * 24 * time.Hour, retention: 7 * day, noTime: true},
+			{name: "not quarantined", age: 8 * 24 * time.Hour, retention: 7 * day, state: storage.PendingDropTargetDropped},
+			{name: "just refused as not expired", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: "NOT_EXPIRED", outcomeAt: time.Minute},
+			{name: "refused as not expired a poll ago", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: "NOT_EXPIRED", outcomeAt: 10 * time.Minute, due: true},
+			{name: "cleanup off within the backoff", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: storage.PendingDropOutcomeCleanupOff, outcomeAt: time.Hour},
+			{name: "cleanup off past the backoff", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: storage.PendingDropOutcomeCleanupOff, outcomeAt: 7 * time.Hour, due: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				store := h.NewStorage(t)
+				drop, copies := claimedSettledDrop(t, store, "apply-pd-expiry")
+				now := time.Now().UTC()
+				quarantinedAt := now.Add(-tc.age)
+				target := copies[0]
+				target.State = storage.PendingDropTargetQuarantined
+				if tc.state != "" {
+					target.State = tc.state
+				}
+				target.SourceSchema = "shop"
+				target.QuarantineTable = "_20261203T140509Z_orders"
+				if !tc.noTime {
+					target.QuarantinedAt = &quarantinedAt
+				}
+				target.RetentionSeconds = tc.retention
+				if tc.outcome != "" {
+					outcomeAt := now.Add(-tc.outcomeAt)
+					target.Outcome = tc.outcome
+					target.OutcomeAt = &outcomeAt
+				}
+				require.NoError(t, store.PendingDrops().UpdateTarget(ctx, drop, target))
+				require.NoError(t, store.PendingDrops().Release(ctx, drop))
+
+				claimed, err := store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmExpiry)
+				require.NoError(t, err)
+				if tc.due {
+					require.NotNil(t, claimed, "the copy is due, so its drop is claimable")
+					assert.Equal(t, drop.ID, claimed.ID)
+				} else {
+					assert.Nil(t, claimed, "nothing is due")
+				}
+				assert.Equal(t, tc.due, target.ExpiryDue(now), "ExpiryDue states the claim's condition")
+			})
+		}
+	})
+
 	t.Run("UnreachableStorageReturnsErrors", func(t *testing.T) {
 		ctx := t.Context()
 		drops := h.NewUnreachableStorage(t).PendingDrops()
@@ -279,6 +342,8 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		_, err = drops.ListTargets(ctx, 1)
 		require.Error(t, err)
 		_, err = drops.ClaimNext(ctx, "driver-1", storage.PendingDropArmConfirm)
+		require.Error(t, err)
+		_, err = drops.ClaimNext(ctx, "driver-1", storage.PendingDropArmExpiry)
 		require.Error(t, err)
 	})
 }

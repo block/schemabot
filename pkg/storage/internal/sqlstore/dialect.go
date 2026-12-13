@@ -42,6 +42,10 @@ type Dialect interface {
 	// build-time literal or a bound query parameter; a parameterized amount emits
 	// exactly one placeholder that the caller supplies as a query argument.
 	RelativeTime(precision TimestampPrecision, direction RelativeTimeDirection, amount IntervalAmount, unit IntervalUnit) string
+	// AddSeconds returns an expression for the time timeExpr evaluates to,
+	// plus the number of seconds secondsExpr evaluates to, for a deadline
+	// that a row's own columns set.
+	AddSeconds(timeExpr, secondsExpr string) string
 	// JSONBooleanIsTrue returns a predicate that is true only when the JSON value
 	// at path is the boolean true. Missing paths, JSON null, SQL NULL, strings,
 	// numbers, objects, and arrays must all yield false. Path contains plain
@@ -629,6 +633,16 @@ func (d PostgresDialect) UpsertClause(conflictColumns []string, assignments []Up
 		sets[i] = a.Column + " = " + expr
 	}
 	return "ON CONFLICT (" + strings.Join(conflictColumns, ", ") + ") DO UPDATE SET " + strings.Join(sets, ", ")
+}
+
+// AddSeconds adds a whole number of seconds to a MySQL time expression.
+func (MySQLDialect) AddSeconds(timeExpr, secondsExpr string) string {
+	return "DATE_ADD(" + timeExpr + ", INTERVAL " + secondsExpr + " SECOND)"
+}
+
+// AddSeconds adds a number of seconds to a PostgreSQL time expression.
+func (PostgresDialect) AddSeconds(timeExpr, secondsExpr string) string {
+	return "(" + timeExpr + " + " + secondsExpr + " * interval '1 second')"
 }
 
 // CurrentTimestamp returns PostgreSQL's transaction timestamp. PostgreSQL
