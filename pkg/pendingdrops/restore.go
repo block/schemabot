@@ -385,7 +385,7 @@ func upgradeLogToMark(ctx context.Context, db *sql.DB, logger *slog.Logger, req 
 			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
 		return nil
 	}
-	if err := upgradeLog(ctx, db, logger); err != nil {
+	if err := upgradeLog(ctx, poolSession{db: db, logger: logger}, logger); err != nil {
 		return fmt.Errorf("upgrade the quarantine log to restore %s: %w", req.DropID, err)
 	}
 	return nil

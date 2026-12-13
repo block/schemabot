@@ -148,7 +148,7 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 	if len(moved) == 0 {
 		return nil, nil
 	}
-	if err := ensureLogTable(ctx, db, logger); err != nil {
+	if err := ensureLogTable(ctx, poolSession{db: db, logger: logger}, logger); err != nil {
 		return nil, err
 	}
 	insert := "INSERT INTO %n.%n (quarantine_table, source_schema, source_table, apply_identifier, quarantined_at, " +
@@ -180,37 +180,37 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 // derive. Each statement runs through ExecKillOnCancel, so a stopped schema
 // change leaves none of them queued on the server to take effect after it
 // exits.
-func ensureLogTable(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
-	if err := dbconn.ExecKillOnCancel(ctx, db, logger, "CREATE DATABASE IF NOT EXISTS %n", Database); err != nil {
+func ensureLogTable(ctx context.Context, s logSession, logger *slog.Logger) error {
+	if err := s.exec(ctx, "CREATE DATABASE IF NOT EXISTS %n", Database); err != nil {
 		return fmt.Errorf("create %s database: %w", Database, err)
 	}
-	if err := dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(createLogTableSQL)); err != nil {
+	if err := s.exec(ctx, "%r", sqlescape.RawSQL(createLogTableSQL)); err != nil {
 		return fmt.Errorf("create %s.%s: %w", Database, LogTable, err)
 	}
-	return upgradeLog(ctx, db, logger)
+	return upgradeLog(ctx, s, logger)
 }
 
 // upgradeLog adds the drop identifier, the status and the recorded mark to a
 // quarantine log that lacks any of them, and gives every record that has no identifier the one
 // its columns derive. The log must exist.
-func upgradeLog(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
-	if err := addMissingLogColumn(ctx, db, logger, dropIdentifierColumn, addDropIdentifierSQL); err != nil {
+func upgradeLog(ctx context.Context, s logSession, logger *slog.Logger) error {
+	if err := addMissingLogColumn(ctx, s, logger, dropIdentifierColumn, addDropIdentifierSQL); err != nil {
 		return err
 	}
-	if err := addMissingLogColumn(ctx, db, logger, statusColumn, addStatusSQL); err != nil {
+	if err := addMissingLogColumn(ctx, s, logger, statusColumn, addStatusSQL); err != nil {
 		return err
 	}
-	if err := addMissingLogColumn(ctx, db, logger, recordedColumn, addRecordedSQL); err != nil {
+	if err := addMissingLogColumn(ctx, s, logger, recordedColumn, addRecordedSQL); err != nil {
 		return err
 	}
-	return identifyUnidentifiedRecords(ctx, db, logger)
+	return identifyUnidentifiedRecords(ctx, s, logger)
 }
 
 // addMissingLogColumn runs alter when the quarantine log has no column named
 // column. Another writer that adds it first makes the alter fail with a
 // duplicate column, which leaves the log as this writer wanted it.
-func addMissingLogColumn(ctx context.Context, db *sql.DB, logger *slog.Logger, column, alter string) error {
-	has, err := logHasColumn(ctx, db, column)
+func addMissingLogColumn(ctx context.Context, s logSession, logger *slog.Logger, column, alter string) error {
+	has, err := logHasColumn(ctx, s, column)
 	if err != nil {
 		return err
 	}
@@ -219,7 +219,7 @@ func addMissingLogColumn(ctx context.Context, db *sql.DB, logger *slog.Logger, c
 	}
 	logger.Info("pending drops: adding a column to a quarantine log created before it existed",
 		"quarantine_log", Database+"."+LogTable, "column", column)
-	err = dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(alter))
+	err = s.exec(ctx, "%r", sqlescape.RawSQL(alter))
 	if mysqlerr.Is(err, erDupFieldName) {
 		logger.Info("pending drops: another writer added the column to the quarantine log first",
 			"quarantine_log", Database+"."+LogTable, "column", column)
@@ -237,8 +237,8 @@ func addMissingLogColumn(ctx context.Context, db *sql.DB, logger *slog.Logger, c
 // ID of the drop that moved it on every target that recorded it. The update
 // only fills an identifier that is still empty, and two writers that race on
 // one record derive the same identifier, so the record ends with one ID.
-func identifyUnidentifiedRecords(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
-	rows, err := db.QueryContext(ctx,
+func identifyUnidentifiedRecords(ctx context.Context, s logSession, logger *slog.Logger) error {
+	rows, err := s.QueryContext(ctx,
 		"SELECT quarantine_table, apply_identifier, source_schema, source_table FROM `"+Database+"`.`"+LogTable+"` WHERE "+dropIdentifierColumn+" IS NULL")
 	if err != nil {
 		return fmt.Errorf("read the %s.%s records without a drop identifier: %w", Database, LogTable, err)
@@ -260,13 +260,13 @@ func identifyUnidentifiedRecords(ctx context.Context, db *sql.DB, logger *slog.L
 	for _, record := range unidentified {
 		name := record.quarantineTable
 		dropID := record.dropID()
-		if err := dbconn.ExecKillOnCancel(ctx, db, logger,
+		if err := s.exec(ctx,
 			"UPDATE %n.%n SET "+dropIdentifierColumn+" = %? WHERE quarantine_table = %? AND "+dropIdentifierColumn+" IS NULL",
 			Database, LogTable, dropID, name); err != nil {
 			return fmt.Errorf("give the %s.%s record of %s a drop identifier: %w", Database, LogTable, name, err)
 		}
 		var stored sql.NullString
-		err := db.QueryRowContext(ctx,
+		err := s.QueryRowContext(ctx,
 			"SELECT "+dropIdentifierColumn+" FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?", name).Scan(&stored)
 		if errors.Is(err, sql.ErrNoRows) {
 			// A pass pruned the record after this one read it, so its copy is

@@ -290,7 +290,7 @@ func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, db *sql.D
 	// on the target.
 	var upgradeErr error
 	if hasLog && !c.dryRun {
-		upgradeErr = upgradeLog(ctx, db, c.logger)
+		upgradeErr = upgradeLog(ctx, poolSession{db: db, logger: c.logger}, c.logger)
 	}
 
 	attrs := []any{
