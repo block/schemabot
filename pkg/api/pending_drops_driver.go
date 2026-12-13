@@ -87,31 +87,27 @@ func (s *Service) pendingDropsDriverLoop(ctx context.Context) {
 }
 
 // runPendingDropExpiryPass claims and works every drop due for expiry, one
-// at a time, until none is left. Each copy a driver calls its target for
-// waits PendingDropRetryAfter before it is due again, so a pass that claims a
-// drop it already worked has nothing left to do and ends.
+// at a time and in ID order, until none is left above the last drop it
+// claimed. Each drop is claimed at most once a pass, so a drop that stays due
+// after its work, or whose lease another driver takes, never keeps the pass
+// from the drops behind it.
 func (s *Service) runPendingDropExpiryPass(ctx context.Context) error {
 	drops := s.storage.PendingDrops()
 	owner := storage.LeaseOwnerProcess() + "/pending-drops"
-	worked := map[int64]bool{}
+	var after int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("pending drops expiry pass: %w", err)
 		}
-		drop, err := drops.ClaimNext(ctx, owner, storage.PendingDropArmExpiry)
+		drop, err := drops.ClaimNext(ctx, owner, storage.PendingDropArmExpiry, after)
 		if err != nil {
 			return fmt.Errorf("claim a pending drop due for expiry: %w", err)
 		}
 		if drop == nil {
-			s.logger.Debug("no pending drop is due for expiry")
+			s.logger.Debug("no pending drop is due for expiry above the last one this pass claimed", "after", after)
 			return nil
 		}
-		if worked[drop.ID] {
-			s.logger.Warn("pending drop is still due after this pass worked it; leaving it for the next poll", drop.LogAttrs()...)
-			s.releasePendingDrop(ctx, drop)
-			return nil
-		}
-		worked[drop.ID] = true
+		after = drop.ID
 		err = s.expirePendingDrop(ctx, drop)
 		s.releasePendingDrop(ctx, drop)
 		if errors.Is(err, storage.ErrPendingDropLeaseLost) {
@@ -187,24 +183,42 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 	now := time.Now().UTC()
 	target.OutcomeAt = &now
 
-	client, err := s.ternClientContext(ctx, target.Deployment, drop.Environment)
-	if err != nil {
+	callCtx, cancel := context.WithTimeout(ctx, pendingDropTargetCallTimeout)
+	defer cancel()
+	var resp *ternv1.DropPendingDropResponse
+	var held, noClient bool
+	// A restore renames copies back under the same hold, so a copy is never
+	// dropped while a restore is checking or renaming it.
+	err := s.storage.Applies().WithTargetHeld(callCtx, drop.Database, drop.DatabaseType, drop.Environment, func(heldCtx context.Context) error {
+		held = true
+		client, err := s.ternClientContext(heldCtx, target.Deployment, drop.Environment)
+		if err != nil {
+			noClient = true
+			return err
+		}
+		resp, err = tern.DropPendingDropWith(heldCtx, client, &ternv1.DropPendingDropRequest{
+			Database:     drop.Database,
+			Type:         drop.DatabaseType,
+			Environment:  drop.Environment,
+			Target:       target.Target,
+			SourceSchema: target.SourceSchema,
+			Table:        target.QuarantineTable,
+			DropId:       drop.DropIdentifier,
+		})
+		return err
+	})
+	if !held {
+		target.Outcome = storage.PendingDropOutcomeError
+		s.logger.Warn("pending drop copy not dropped: could not hold its database's apply target, which a restore also holds; it is retried on a later poll",
+			append(attrs, "error", err)...)
+		return
+	}
+	if noClient {
 		target.Outcome = storage.PendingDropOutcomeError
 		s.logger.Warn("pending drop copy not dropped: no Tern client for its deployment; it is retried on a later poll",
 			append(attrs, "error", err)...)
 		return
 	}
-	callCtx, cancel := context.WithTimeout(ctx, pendingDropTargetCallTimeout)
-	defer cancel()
-	resp, err := tern.DropPendingDropWith(callCtx, client, &ternv1.DropPendingDropRequest{
-		Database:     drop.Database,
-		Type:         drop.DatabaseType,
-		Environment:  drop.Environment,
-		Target:       target.Target,
-		SourceSchema: target.SourceSchema,
-		Table:        target.QuarantineTable,
-		DropId:       drop.DropIdentifier,
-	})
 	switch {
 	case errors.Is(err, tern.ErrPendingDropDropUnimplemented):
 		target.Outcome = storage.PendingDropOutcomeUnimplemented

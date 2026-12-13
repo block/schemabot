@@ -23,15 +23,17 @@ type expiryDrops struct {
 	targets      []*storage.PendingDropTarget
 	request      storage.PendingDropRequest
 	heartbeatErr error
+	afters       []int64
 	claims       int
 	released     int
 }
 
-func (d *expiryDrops) ClaimNext(_ context.Context, _ string, arm storage.PendingDropArm) (*storage.PendingDrop, error) {
+func (d *expiryDrops) ClaimNext(_ context.Context, _ string, arm storage.PendingDropArm, after int64) (*storage.PendingDrop, error) {
 	if arm != storage.PendingDropArmExpiry {
 		return nil, errors.New("the expiry driver claims only for expiry")
 	}
-	if d.request != storage.PendingDropRequestNone {
+	d.afters = append(d.afters, after)
+	if d.request != storage.PendingDropRequestNone || d.drop.ID <= after {
 		return nil, nil
 	}
 	for _, target := range d.targets {
@@ -79,10 +81,28 @@ func (d *expiryDrops) UpdateTarget(_ context.Context, _ *storage.PendingDrop, ta
 
 type expiryStorage struct {
 	mockStorage
-	drops *expiryDrops
+	drops   *expiryDrops
+	applies *heldTargets
 }
 
 func (s *expiryStorage) PendingDrops() storage.PendingDropStore { return s.drops }
+func (s *expiryStorage) Applies() storage.ApplyStore            { return s.applies }
+
+// heldTargets holds an apply target by running fn, and records each hold, or
+// refuses every hold with err.
+type heldTargets struct {
+	storage.ApplyStore
+	held []string
+	err  error
+}
+
+func (h *heldTargets) WithTargetHeld(ctx context.Context, database, dbType, environment string, fn func(context.Context) error) error {
+	if h.err != nil {
+		return h.err
+	}
+	h.held = append(h.held, database+"/"+dbType+"/"+environment)
+	return fn(ctx)
+}
 
 // droppingTernClient answers DropPendingDrop with a fixed answer and keeps
 // the requests.
@@ -104,6 +124,13 @@ const weekSeconds = int64(7 * 24 * 60 * 60)
 // days ago under a deployment that has not reported its retention, and a copy
 // on db-b, moved yesterday under a seven-day retention.
 func newExpiryFixture(t *testing.T, client *droppingTernClient) (*Service, *expiryDrops) {
+	svc, drops, _ := newExpiryFixtureWithTargets(t, client)
+	return svc, drops
+}
+
+// newExpiryFixtureWithTargets is newExpiryFixture, also returning the apply
+// targets the driver holds.
+func newExpiryFixtureWithTargets(t *testing.T, client *droppingTernClient) (*Service, *expiryDrops, *heldTargets) {
 	t.Helper()
 	eightDaysAgo := time.Now().UTC().Add(-8 * 24 * time.Hour)
 	yesterday := time.Now().UTC().Add(-24 * time.Hour)
@@ -120,8 +147,9 @@ func newExpiryFixture(t *testing.T, client *droppingTernClient) (*Service, *expi
 		},
 		request: storage.PendingDropRequestNone,
 	}
-	svc := New(&expiryStorage{drops: drops}, testServerConfig(), map[string]tern.Client{"primary/staging": client}, slog.New(slog.DiscardHandler))
-	return svc, drops
+	held := &heldTargets{}
+	svc := New(&expiryStorage{drops: drops, applies: held}, testServerConfig(), map[string]tern.Client{"primary/staging": client}, slog.New(slog.DiscardHandler))
+	return svc, drops, held
 }
 
 // A pass drops the copy that is due, records it dropped with the retention
@@ -214,7 +242,7 @@ func TestPendingDropExpiryYieldsToARestore(t *testing.T) {
 }
 
 // A driver whose lease another driver took changes nothing and calls no
-// target, and a drop that stays due ends the pass rather than spinning.
+// target, and the pass moves on past that drop rather than claiming it again.
 func TestPendingDropExpiryStopsWhenTheLeaseIsLost(t *testing.T) {
 	client := &droppingTernClient{mockTernClient: &mockTernClient{}, answer: &ternv1.DropPendingDropResponse{}}
 	svc, drops := newExpiryFixture(t, client)
@@ -224,7 +252,29 @@ func TestPendingDropExpiryStopsWhenTheLeaseIsLost(t *testing.T) {
 
 	assert.Empty(t, client.calls)
 	assert.Equal(t, storage.PendingDropTargetQuarantined, drops.targets[0].State)
-	assert.Equal(t, 2, drops.claims, "the second claim of a drop this pass worked ends the pass")
+	assert.Equal(t, 1, drops.claims, "a pass claims a drop once")
+	assert.Equal(t, []int64{0, 7}, drops.afters, "the next claim starts above the drop the pass claimed")
+}
+
+// A copy is dropped only while its database's apply target is held, the hold
+// a restore takes, and a hold that cannot be had drops nothing and records an
+// error so the copy waits before the next claim.
+func TestPendingDropExpiryDropsUnderTheRestoreHold(t *testing.T) {
+	client := &droppingTernClient{mockTernClient: &mockTernClient{}, answer: &ternv1.DropPendingDropResponse{}}
+	svc, drops, held := newExpiryFixtureWithTargets(t, client)
+	claimed := *drops.drop
+	require.NoError(t, svc.expirePendingDrop(t.Context(), &claimed))
+	assert.Equal(t, []string{"shop/" + storage.DatabaseTypeMySQL + "/staging"}, held.held)
+	require.Len(t, client.calls, 1)
+
+	client = &droppingTernClient{mockTernClient: &mockTernClient{}, answer: &ternv1.DropPendingDropResponse{}}
+	svc, drops, held = newExpiryFixtureWithTargets(t, client)
+	held.err = errors.New("acquire apply target lock: context deadline exceeded")
+	claimed = *drops.drop
+	require.NoError(t, svc.expirePendingDrop(t.Context(), &claimed))
+	assert.Empty(t, client.calls)
+	assert.Equal(t, storage.PendingDropTargetQuarantined, drops.targets[0].State)
+	assert.Equal(t, storage.PendingDropOutcomeError, drops.targets[0].Outcome)
 }
 
 // The refusals that wait out the long backoff are recorded under the names

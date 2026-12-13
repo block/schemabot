@@ -55,7 +55,7 @@ func TestMySQLPendingDropConfirmClaimStaysIndexed(t *testing.T) {
 	_, err = conn.ExecContext(ctx, "ANALYZE TABLE pending_drops, pending_drop_targets")
 	require.NoError(t, err)
 
-	query, args, err := claimablePendingDropQuery(MySQLDialect{}, storage.PendingDropArmConfirm)
+	query, args, err := claimablePendingDropQuery(MySQLDialect{}, storage.PendingDropArmConfirm, 0)
 	require.NoError(t, err)
 	plan := explainPlan(ctx, t, testDB, "FORMAT=TREE "+query, args...)
 	assert.Contains(t, plan, "using idx_pending_drop_target_state",

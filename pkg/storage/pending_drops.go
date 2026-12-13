@@ -188,9 +188,12 @@ type PendingDropStore interface {
 	// were written.
 	ListTargets(ctx context.Context, pendingDropID int64) ([]*PendingDropTarget, error)
 
-	// ClaimNext claims one pending drop that arm has work for and no live
-	// lease holds, for owner. It returns nil when there is none.
-	ClaimNext(ctx context.Context, owner string, arm PendingDropArm) (*PendingDrop, error)
+	// ClaimNext claims, for owner, the pending drop with the lowest ID above
+	// after that arm has work for and no live lease holds. It returns nil when
+	// there is none. A pass that passes the ID of each drop it claims as the
+	// next after claims every drop at most once, so a drop that stays due
+	// never keeps the pass from the drops behind it.
+	ClaimNext(ctx context.Context, owner string, arm PendingDropArm, after int64) (*PendingDrop, error)
 
 	// Heartbeat renews drop's lease. It returns ErrPendingDropLeaseLost when
 	// the lease is no longer drop's.

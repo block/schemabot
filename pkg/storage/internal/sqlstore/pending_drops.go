@@ -189,11 +189,11 @@ func (s *pendingDropStore) ListTargets(ctx context.Context, pendingDropID int64)
 // holds. A lease is live while its heartbeat is newer than the apply lease's
 // staleness window, so a driver that died gives its drop up as an apply
 // driver gives up its apply.
-func (s *pendingDropStore) ClaimNext(ctx context.Context, owner string, arm storage.PendingDropArm) (*storage.PendingDrop, error) {
+func (s *pendingDropStore) ClaimNext(ctx context.Context, owner string, arm storage.PendingDropArm, after int64) (*storage.PendingDrop, error) {
 	if owner == "" {
 		return nil, fmt.Errorf("claim pending drop for the %s arm: owner is required", arm)
 	}
-	query, args, err := claimablePendingDropQuery(s.dialect, arm)
+	query, args, err := claimablePendingDropQuery(s.dialect, arm, after)
 	if err != nil {
 		return nil, err
 	}
@@ -231,11 +231,12 @@ func (s *pendingDropStore) ClaimNext(ctx context.Context, owner string, arm stor
 	return drop, nil
 }
 
-// claimablePendingDropQuery is the claim's locking read of one pending drop
-// that arm has work for and no live lease holds. The arm's subqueries read
+// claimablePendingDropQuery is the claim's locking read of the pending drop
+// with the lowest ID above after that arm has work for and no live lease
+// holds. The arm's subqueries read
 // applies, tasks, and pending_drop_targets without locking them: only the
 // pending_drops row is locked, so a claim never blocks an apply driver.
-func claimablePendingDropQuery(dialect Dialect, arm storage.PendingDropArm) (string, []any, error) {
+func claimablePendingDropQuery(dialect Dialect, arm storage.PendingDropArm, after int64) (string, []any, error) {
 	armPredicate, armArgs, err := pendingDropArmPredicate(dialect, arm)
 	if err != nil {
 		return "", nil, err
@@ -245,11 +246,12 @@ func claimablePendingDropQuery(dialect Dialect, arm storage.PendingDropArm) (str
 	return `
 		SELECT ` + pendingDropColumns + `
 		FROM pending_drops d
-		WHERE (d.lease_token = '' OR d.lease_heartbeat IS NULL OR d.lease_heartbeat < ` + staleCutoff + `)
+		WHERE d.id > ?
+			AND (d.lease_token = '' OR d.lease_heartbeat IS NULL OR d.lease_heartbeat < ` + staleCutoff + `)
 			AND ` + armPredicate + `
 		ORDER BY d.id
 		LIMIT 1
-		FOR UPDATE SKIP LOCKED`, armArgs, nil
+		FOR UPDATE SKIP LOCKED`, append([]any{after}, armArgs...), nil
 }
 
 // pendingDropArmPredicate returns the condition, over pending_drops d, that
