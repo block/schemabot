@@ -482,6 +482,12 @@ func (c *LocalClient) settleOrphanedTask(ctx context.Context, t *storage.Task, a
 		append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_state", apply.State, "settled_state", settledState)...)
 
 	previous := *t
+	if err := c.quarantineCopiesFor(apply).recordOn(ctx, t, settledState); err != nil {
+		*t = previous
+		c.logger.Warn("conflict check: orphaned task keeps blocking the database: could not settle what its DROP moved before settling it",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error", err)...)
+		return
+	}
 	now := time.Now()
 	t.State = settledState
 	t.UpdatedAt = now
@@ -744,6 +750,12 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 		// drive that owned the task wrote and outranks this process's memory.
 		previous := *t
 		settledState := taskStateFromProgressResult(result)
+		if err := c.quarantineCopiesFor(apply).recordOn(settlementCtx, t, settledState); err != nil {
+			*t = previous
+			c.logger.Warn("conflict check: stale task keeps blocking: could not settle what its DROP moved before recording the engine's terminal report",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error", err)...)
+			return false
+		}
 		rests := staleTaskSettlementRests(settledState)
 		if !rests {
 			now := time.Now()
@@ -792,6 +804,12 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 		// As with a terminal report, the task stops blocking only once its
 		// failure is durable, and the write carries the same absence guard.
 		previous := *t
+		if err := c.quarantineCopiesFor(apply).recordOn(settlementCtx, t, state.Task.Failed); err != nil {
+			*t = previous
+			c.logger.Warn("conflict check: abandoned task keeps blocking: could not settle what its DROP moved before failing it",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
+			return false
+		}
 		now := time.Now()
 		t.ErrorMessage = "Task abandoned: engine has no active schema change (server may have crashed)"
 		t.CompletedAt = &now

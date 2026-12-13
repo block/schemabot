@@ -3,6 +3,7 @@ package tern
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -483,6 +484,57 @@ func TestConflictCheckKeepsStaleTaskWhenSettlementWriteFails(t *testing.T) {
 				assert.Contains(t, err.Error(), "schema change already in progress")
 				assert.Equal(t, state.Task.Running, running.State)
 				assert.Nil(t, running.CompletedAt)
+			})
+		}
+	}
+}
+
+// A stale DROP task the conflict check settles has no poll to report what its
+// move did, whether the engine's terminal report settles it or it is failed as
+// abandoned work, so its move is read first: the landed copy is recorded on
+// the task. A read that cannot reach the target keeps the task blocking.
+func TestConflictCheckSettlesAStaleDropsMove(t *testing.T) {
+	reports := map[string]struct {
+		report *engine.ProgressResult
+		mode   engine.PendingDropSettleMode
+	}{
+		"own-process terminal report": {&engine.ProgressResult{State: engine.StateCompleted, Message: "Complete"}, engine.PendingDropSettleResume},
+		"abandoned in-flight work":    {&engine.ProgressResult{State: engine.StatePending, Message: "No active schema change"}, engine.PendingDropSettleFinal},
+	}
+	for name, tc := range reports {
+		for _, readFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read fails=%t", name, readFails), func(t *testing.T) {
+				running := &storage.Task{
+					ID: 15, ApplyID: 151, TaskIdentifier: "task-stale-drop", Database: "testdb",
+					DatabaseType: storage.DatabaseTypeMySQL, Namespace: "testdb", TableName: "users",
+					DDLAction: "drop", State: state.Task.Running,
+				}
+				client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+				client.config.TargetDSN = "root@tcp(127.0.0.1:3306)/"
+				client.config.Metadata = map[string]string{"pending_drops": "true"}
+				apply := staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")
+				client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: apply}
+				copied := engine.PendingDrop{QuarantineSchema: "_pending_drops", Table: "20261208143022123_users",
+					SourceSchema: "testdb", SourceTable: "users", DropID: "drop-users", ApplyIdentifier: apply.ApplyIdentifier}
+				eng := &quarantineSettlingEngine{
+					controlCaptureEngine: &controlCaptureEngine{progressResult: tc.report},
+					results:              map[string]*engine.SettlePendingDropResult{"users": {Outcome: engine.PendingDropSettleMoved, Copy: copied}},
+				}
+				if readFails {
+					eng.settleErr = errors.New("target unreachable")
+				}
+				client.spiritEngine = eng
+
+				resolved := client.tryResolveStaleTask(t.Context(), running, apply, "testdb", newConflictScanMemo())
+				if readFails {
+					assert.False(t, resolved, "a task whose move could not be read keeps blocking")
+					assert.Equal(t, state.Task.Running, running.State)
+					assert.Empty(t, running.MovedCopies)
+					return
+				}
+				assert.True(t, resolved)
+				assert.Equal(t, tc.mode, eng.settled(t, "users").Mode)
+				assert.Equal(t, []engine.MovedCopy{movedCopyOf(copied)}, running.MovedCopies)
 			})
 		}
 	}

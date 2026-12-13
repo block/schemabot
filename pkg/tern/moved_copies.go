@@ -71,9 +71,10 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 // lock with SettlePendingDrop. Every path that settles a task without a poll
 // goes through it: a resume or a lost-work settlement that finds the change
 // already landed, a stop or cancel the engine answers with "already
-// completed", and the stops, cancels and halts that record tasks without a
-// final snapshot. The table is gone by then, so no later poll will name the
-// copy that holds its data.
+// completed", the stops, cancels and halts that record tasks without a final
+// snapshot, every failure the drive records (markTaskFailed), and the conflict
+// check's settlement of a stale task. The table is gone by then, so no later
+// poll will name the copy that holds its data.
 //
 // A task that settles to cancelled or failed ends its apply's move for good,
 // so its settle is final: a move that has not run is fenced and can never land
@@ -176,13 +177,13 @@ func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.Pending
 	if err := q.loadApply(ctx, task); err != nil {
 		return nil, err
 	}
-	physical, err := c.physicalNamespace(task.Namespace)
-	if err != nil {
-		return nil, fmt.Errorf("resolve the schema of task %s to settle the move of table %s: %w", task.TaskIdentifier, task.TableName, err)
-	}
 	creds, err := c.credentialsForTask(task)
 	if err != nil {
 		return nil, fmt.Errorf("resolve credentials of task %s to settle the move of table %s: %w", task.TaskIdentifier, task.TableName, err)
+	}
+	physical, err := c.moveSchema(task, creds)
+	if err != nil {
+		return nil, fmt.Errorf("resolve the schema of task %s to settle the move of table %s: %w", task.TaskIdentifier, task.TableName, err)
 	}
 	origin := q.apply.GetOptions().OriginApplyIdentifier
 	if origin == "" {
@@ -216,6 +217,24 @@ func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.Pending
 
 // loadApply reads the apply of the settle's first task when the settle has
 // none in scope.
+// moveSchema returns the schema the task's move ran in on its target. A MySQL
+// target connects each task through credentials resolved for its namespace,
+// and the database that DSN names is where the move ran: a schema override's
+// physical schema, or the database a target DSN binds whatever the namespace.
+// Any other target runs the namespace in its physical schema.
+func (c *LocalClient) moveSchema(task *storage.Task, creds *engine.Credentials) (string, error) {
+	if usesPerNamespaceCredentials(c.config.Type) {
+		database, err := mysqlDSNDatabase(creds.DSN)
+		if err != nil {
+			return "", fmt.Errorf("read the database task %s's MySQL DSN names: %w", task.TaskIdentifier, err)
+		}
+		if database != "" {
+			return database, nil
+		}
+	}
+	return c.physicalNamespace(task.Namespace)
+}
+
 func (q *quarantineCopies) loadApply(ctx context.Context, task *storage.Task) error {
 	if q.apply != nil {
 		return nil

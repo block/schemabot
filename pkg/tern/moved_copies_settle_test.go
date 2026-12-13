@@ -234,6 +234,45 @@ func TestQuarantineCopiesMarksTheCopyOnlyForAPlaneThatExpiresIt(t *testing.T) {
 	}
 }
 
+// A MySQL target whose DSN binds a database runs the move there whatever the
+// task's namespace, so the settle reads that database, while the drop ID still
+// comes from the namespace every target of the apply shares.
+func TestQuarantineCopiesSettlesInTheDatabaseTheDSNBinds(t *testing.T) {
+	f := newSettleCopiesFixture()
+	f.client.config.TargetDSN = "root@tcp(127.0.0.1:3306)/testdb_eu"
+
+	require.NoError(t, f.client.quarantineCopiesFor(f.apply).recordOn(t.Context(), f.orders, state.Task.Stopped))
+
+	orders := f.eng.settled(t, "orders")
+	assert.Equal(t, "testdb_eu", orders.SourceSchema, "the move ran in the database the DSN binds")
+	assert.Equal(t, engine.PendingDropID(f.apply.ApplyIdentifier, "testdb", "orders"), orders.DropID)
+}
+
+// A drive that fails a started DROP task settles its move first, finally,
+// since no poll follows: the landed copy is recorded on the failed task. A
+// settle that cannot read the target keeps the task open.
+func TestMarkTaskFailedSettlesTheDropsMove(t *testing.T) {
+	t.Run("the landed copy is recorded", func(t *testing.T) {
+		f := newSettleCopiesFixture()
+
+		require.NoError(t, f.client.markTaskFailed(t.Context(), f.orders, "engine failed"))
+
+		assert.Equal(t, engine.PendingDropSettleFinal, f.eng.settled(t, "orders").Mode)
+		assert.Equal(t, state.Task.Failed, f.orders.State)
+		assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+	})
+	t.Run("a failed read keeps the task open", func(t *testing.T) {
+		f := newSettleCopiesFixture()
+		f.eng.settleErr = errors.New("target unreachable")
+
+		err := f.client.markTaskFailed(t.Context(), f.orders, "engine failed")
+		require.ErrorContains(t, err, "target unreachable")
+		assert.Equal(t, state.Task.Running, f.orders.State, "the task is left as it arrived")
+		assert.Empty(t, f.orders.ErrorMessage)
+		assert.Empty(t, f.orders.MovedCopies)
+	})
+}
+
 // A task settles finally only when it ends its apply's move for good.
 func TestSettleModeFor(t *testing.T) {
 	for settlesTo, want := range map[string]engine.PendingDropSettleMode{
