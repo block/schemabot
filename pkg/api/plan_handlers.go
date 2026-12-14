@@ -219,6 +219,48 @@ func (e *RemoteDeploymentUnavailableError) Unwrap() error {
 	return e.Err
 }
 
+// ternClientUnavailableError is a failure to build the client for a deployment
+// that a later attempt can clear, such as a secrets backend call that failed.
+// A deployment missing from the server configuration, and a configuration entry
+// that can never produce a client, are not this error: no retry changes them.
+type ternClientUnavailableError struct {
+	Deployment string
+	Err        error
+}
+
+func (e *ternClientUnavailableError) Error() string {
+	return fmt.Sprintf("client for deployment %q unavailable: %v", e.Deployment, e.Err)
+}
+
+func (e *ternClientUnavailableError) Unwrap() error {
+	return e.Err
+}
+
+// ternClientFailure classifies a failure to build the client for deployment.
+// Only a failure a later attempt can clear is marked as unavailable, so the
+// plan and apply handlers answer it with a retryable 503. The other failures
+// keep their own handling.
+func ternClientFailure(deployment string, err error) error {
+	if errors.Is(err, errTernDeploymentNotConfigured) || errors.Is(err, errTernClientConfig) {
+		return err
+	}
+	return &ternClientUnavailableError{Deployment: deployment, Err: err}
+}
+
+// engineUnavailableTarget reports whether err means the schema change engine
+// behind a deployment could not be reached, because its remote data plane did
+// not answer or because its client could not be built. It names the
+// deployment, and the target when one is known, for the server log.
+func engineUnavailableTarget(err error) (deployment, target string, ok bool) {
+	if remote, found := errors.AsType[*RemoteDeploymentUnavailableError](err); found {
+		return remote.Deployment, remote.Target, true
+	}
+	if client, found := errors.AsType[*ternClientUnavailableError](err); found {
+		return client.Deployment, "", true
+	}
+	return "", "", false
+}
+
 // RemotePlanRefusalError is a remote data plane declining to plan the declared
 // schema, answered as FailedPrecondition, which the data plane sends only for
 // an engine's plan refusal. Its text is the refusal's own, without the gRPC
@@ -859,6 +901,13 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, rejectionMessage("plan", apitypes.ErrCodeActiveApplyExists, err))
 			return
 		}
+		if deployment, target, ok := engineUnavailableTarget(err); ok {
+			s.logger.Error("plan failed because the schema change engine is unavailable",
+				"database", req.Database, "environment", req.Environment, "repository", req.Repository,
+				"deployment", deployment, "target", target, "error", err)
+			s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, planUnavailableMessage(req.Database, req.Environment))
+			return
+		}
 		if s.refusedSchema(w, req, err) {
 			return
 		}
@@ -1063,7 +1112,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, "tern client")
-		return nil, nil, fmt.Errorf("database %q (%s): %w", req.Database, req.Environment, err)
+		return nil, nil, fmt.Errorf("database %q (%s): %w", req.Database, req.Environment, ternClientFailure(deployment, err))
 	}
 
 	directExecution, err := s.config.DirectExecutionPolicyFor(req.Database, req.Environment, resolvedTarget.DatabaseType)
@@ -1891,6 +1940,12 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		if planErr, ok := errors.AsType[*applyPlanError](err); ok {
 			attrs = planErr.LogAttrs()
 		}
+		if _, target, ok := engineUnavailableTarget(err); ok {
+			s.logger.Error("apply was not attempted because the schema change engine is unavailable; no apply was recorded",
+				append(attrs, "environment", req.Environment, "target", target, "error", err)...)
+			s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, applyUnavailableMessage(req.PlanID))
+			return
+		}
 		s.logger.Error("apply failed", append(attrs, "environment", req.Environment, "error", err)...)
 		s.writeError(w, http.StatusInternalServerError, applyFailureMessage(req.PlanID, err))
 		return
@@ -2281,6 +2336,23 @@ func planBudgetExceededMessage(operation, database, environment string, budget t
 func pullUnavailableMessage(database, environment string) string {
 	return fmt.Sprintf("pull schema failed for database %q in environment %q: SchemaBot could not reach the deployment that serves it. "+
 		"Retry in a moment. %s", database, environment, retryFailureTail)
+}
+
+// planUnavailableMessage is the 503 body of a plan whose deployment could not
+// be reached. The cause can name the address it dialed, so it stays in the
+// server log with the deployment and target.
+func planUnavailableMessage(database, environment string) string {
+	return fmt.Sprintf("plan failed for database %q in environment %q: SchemaBot could not reach the deployment that serves it. "+
+		"Plan again in a moment. %s", database, environment, retryFailureTail)
+}
+
+// applyUnavailableMessage is the 503 body of an apply whose deployment could
+// not be reached. The client is resolved before any apply is stored, so the
+// message says nothing was recorded and the apply can be sent again. The cause
+// stays in the server log.
+func applyUnavailableMessage(planID string) string {
+	return fmt.Sprintf("apply failed for plan %s: SchemaBot could not reach the deployment that runs it. "+
+		"The apply was not attempted and nothing was recorded. Apply again in a moment. %s", planID, retryFailureTail)
 }
 
 // planFailureMessage is the 500 body of a failed plan. The cause stays in the
@@ -2719,7 +2791,7 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, "tern client")
 		metrics.RecordApply(ctx, plan.Repository, plan.Database, plan.Deployment, req.Environment, "error")
-		return nil, 0, fmt.Errorf("database %q (%s): %w", plan.Database, req.Environment, err)
+		return nil, 0, fmt.Errorf("database %q (%s): %w", plan.Database, req.Environment, ternClientFailure(deployment, err))
 	}
 
 	options := maps.Clone(req.Options)

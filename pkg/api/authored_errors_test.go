@@ -107,6 +107,7 @@ var markedErrorTypes = map[string]authoredErrorCase{
 var unmarkedErrorTypes = map[string]string{
 	// Their text carries a cause that can name a host, a DSN, or a driver's words.
 	"RemoteDeploymentUnavailableError": "text carries the data plane's dial error",
+	"ternClientUnavailableError":       "text carries the client build failure",
 	"NamespaceResolutionError":         "text carries the data plane's error",
 	"DropTablesCheckError":             "text carries a storage error",
 	"UnselectedTableDropCheckError":    "text carries its cause; a schema file parse failure inside it is marked by itself",
