@@ -183,6 +183,26 @@ service Tern {
     };
   }
 
+  // PrunePendingDropRecords deletes the quarantine log records of copies the
+  // caller has finished with, under the lock every restore and cleaner on the
+  // server takes. A record is deleted only when it names the caller's drop,
+  // a control plane recorded it, and its copy is gone. A fence is never
+  // deleted. The data plane checks the request against its own pending drops
+  // expiry, so a deployment that keeps its copies keeps their records.
+  //
+  // A refusal changes nothing and is reported in the response, not as an
+  // error, as is each record the prune keeps. A target whose engine has no
+  // pending drops quarantine returns FAILED_PRECONDITION, a request that
+  // names no record, too many, or a record without its table or drop
+  // returns INVALID_ARGUMENT, and a data plane that predates this RPC
+  // returns UNIMPLEMENTED.
+  rpc PrunePendingDropRecords(PrunePendingDropRecordsRequest) returns (PrunePendingDropRecordsResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/prune"
+      body: "*"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -808,6 +828,78 @@ message SettlePendingDropResponse {
   bool fenced = 5;
   // server_identity names the server the target runs on.
   string server_identity = 6;
+}
+
+// PendingDropRecord names one quarantine log record by its copy and the drop
+// the caller expects it to belong to.
+message PendingDropRecord {
+  // table is the copy's name in the pending drops database.
+  string table = 1;
+  // drop_id names the drop the caller expects the record to belong to.
+  string drop_id = 2;
+}
+// PrunePendingDropRecordsRequest names the records of copies the caller has
+// finished with.
+message PrunePendingDropRecordsRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to prune on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // records are the records to delete, at most 500.
+  repeated PendingDropRecord records = 5;
+}
+enum PrunePendingDropRecordsRefusal {
+  // The prune was not refused.
+  PRUNE_PENDING_DROP_RECORDS_REFUSAL_UNSPECIFIED = 0;
+  // The deployment's cleanup is off, or it does not report one.
+  PRUNE_PENDING_DROP_RECORDS_REFUSAL_CLEANUP_OFF = 1;
+  // The deployment's cleanup is a dry run.
+  PRUNE_PENDING_DROP_RECORDS_REFUSAL_CLEANUP_DRY_RUN = 2;
+  // A cleanup pass, restore, drop, or settle held the server's lock for the
+  // whole wait.
+  PRUNE_PENDING_DROP_RECORDS_REFUSAL_CLEANUP_RUNNING = 3;
+}
+enum PendingDropPruneOutcome {
+  // Never set on a record the response reports.
+  PENDING_DROP_PRUNE_OUTCOME_UNSPECIFIED = 0;
+  // The prune deleted the record.
+  PENDING_DROP_PRUNE_OUTCOME_DELETED = 1;
+  // The log no longer holds the record, as a retry after a lost response
+  // finds.
+  PENDING_DROP_PRUNE_OUTCOME_ALREADY_GONE = 2;
+  // The prune left the record, for the reason kept_reason gives.
+  PENDING_DROP_PRUNE_OUTCOME_KEPT = 3;
+}
+enum PendingDropPruneKeptReason {
+  // The record was not kept.
+  PENDING_DROP_PRUNE_KEPT_REASON_UNSPECIFIED = 0;
+  // The record names another drop, no control plane recorded it, or it is
+  // a fence or a restore's mark, so it is never pruned.
+  PENDING_DROP_PRUNE_KEPT_REASON_RECORD_CHANGED = 1;
+  // The record's copy is still in the quarantine, so a restore or drop
+  // still needs the record.
+  PENDING_DROP_PRUNE_KEPT_REASON_COPY_PRESENT = 2;
+}
+// PrunedPendingDropRecord is what the prune did with one record.
+message PrunedPendingDropRecord {
+  // record is the record as the request named it.
+  PendingDropRecord record = 1;
+  // outcome is what the prune did with the record.
+  PendingDropPruneOutcome outcome = 2;
+  // kept_reason says why a kept record was kept.
+  PendingDropPruneKeptReason kept_reason = 3;
+}
+message PrunePendingDropRecordsResponse {
+  // refusal is set when nothing changed, and then records is empty.
+  PrunePendingDropRecordsRefusal refusal = 1;
+  // records reports each record in the order the request named it.
+  repeated PrunedPendingDropRecord records = 2;
+  // server_identity names the server the target runs on.
+  string server_identity = 3;
 }
 
 // PullSchemaRequest requests a live schema export for a database route.
