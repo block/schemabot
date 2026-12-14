@@ -2383,9 +2383,20 @@ type PlanCommentStore interface {
 	// succeeded. An already-minimized row is not an error.
 	MarkMinimized(ctx context.Context, id int64) error
 
-	// MarkDeleted stamps deleted_at after the GitHub delete call succeeded.
-	// An already-deleted row is not an error.
-	MarkDeleted(ctx context.Context, id int64) error
+	// MarkDeleted stamps deleted_at. The sweep stamps it before it calls the
+	// GitHub delete, so every reader that lists unretired comments stops
+	// treating the comment as shown while the delete is in flight. It reports
+	// whether this call stamped the row: a row already marked, by another
+	// sweep or an earlier delete, or a missing row, reports false and is not
+	// an error, so only the sweep that stamped the row goes on to delete it
+	// or clear the mark.
+	MarkDeleted(ctx context.Context, id int64) (bool, error)
+
+	// UnmarkDeleted clears deleted_at on a comment whose GitHub delete did not
+	// happen, so the comment is listed as unretired again and a later sweep
+	// retries it. Only the sweep whose MarkDeleted stamped the row calls it.
+	// A row that is not marked deleted is not an error.
+	UnmarkDeleted(ctx context.Context, id int64) error
 }
 
 // ApplyOperationStore manages per-(apply, deployment, operation_key) child rows
