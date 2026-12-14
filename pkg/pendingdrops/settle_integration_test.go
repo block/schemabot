@@ -294,6 +294,96 @@ func TestSettleRecordsACopyWhoseRenameWasQueued(t *testing.T) {
 	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name))
 }
 
+// A move records its intent without the cleanup lock, so an attempt can
+// record and rename while a settle waits on its probe of the source. The
+// settle reads the log again after the probe, so it records that attempt's
+// copy instead of judging by the records it read first: with an earlier
+// attempt's record it would report the move missing, and with none a final
+// settle would write a fence beside the landed copy.
+func TestSettleRecordsACopyWhoseIntentWasWrittenDuringItsProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		schema  string
+		earlier bool
+	}{
+		{name: "an earlier attempt left a record", schema: "0settle_late_earlier", earlier: true},
+		{name: "no record before the probe", schema: "0settle_late_none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupCleanerTest(t)
+			const table = "settle_orders"
+			createRestoreSchema(t, db, tc.schema)
+			_, err := db.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE `%s`.`%s` (id INT PRIMARY KEY)", tc.schema, table))
+			require.NoError(t, err)
+			dropID := engine.PendingDropID("apply-drop", tc.schema, table)
+			attempt := func(at time.Time) []QuarantinedTable {
+				moved, err := Destinations([]TableMove{{SchemaName: tc.schema, TableName: table}}, at)
+				require.NoError(t, err)
+				moved[0].DropID = dropID
+				return moved
+			}
+			require.NoError(t, ensureLogTable(t.Context(), poolSession{db: db, logger: slog.Default()}, slog.Default()))
+			var first string
+			if tc.earlier {
+				at := time.Now().UTC().Add(-time.Minute)
+				earlier := attempt(at)
+				_, err := RecordQuarantines(t.Context(), db, slog.Default(), "apply-drop", earlier, at)
+				require.NoError(t, err)
+				first = earlier[0].QuarantineTable
+			}
+			now := time.Now().UTC()
+			later := attempt(now)
+			tx, renamed := queueMoveRename(t, db, tc.schema, table, later[0].QuarantineTable)
+
+			type settled struct {
+				result *SettleResult
+				err    error
+			}
+			done := make(chan settled, 1)
+			go func() {
+				result, err := Settle(t.Context(), db, slog.Default(), settleRequest(tc.schema, table, dropID, SettleFinal))
+				done <- settled{result, err}
+			}()
+			waitForMetadataLockWait(t, db, "FROM `"+tc.schema+"`.`"+table+"` LIMIT 0")
+			// The intent is inserted as RecordQuarantines inserts it, without
+			// its CREATE DATABASE IF NOT EXISTS, which would queue behind the
+			// rename's lock on the pending drops database.
+			_, err = db.ExecContext(t.Context(), "INSERT INTO `"+Database+"`.`"+LogTable+"` (quarantine_table, source_schema, source_table, apply_identifier, quarantined_at, "+dropIdentifierColumn+") VALUES (?, ?, ?, ?, ?, ?)",
+				later[0].QuarantineTable, tc.schema, table, "apply-drop", now, dropID)
+			require.NoError(t, err)
+			require.NoError(t, tx.Commit())
+
+			select {
+			case err := <-renamed:
+				require.NoError(t, err)
+			case <-time.After(cleanerTestDeadline):
+				require.FailNow(t, "the queued rename never landed")
+			}
+			var out settled
+			select {
+			case out = <-done:
+			case <-time.After(cleanerTestDeadline):
+				require.FailNow(t, "the settle never returned")
+			}
+			require.NoError(t, out.err)
+			assert.Equal(t, SettleMoved, out.result.Outcome)
+			assert.False(t, out.result.Fenced)
+			assert.Equal(t, later[0].QuarantineTable, out.result.Copy.Table)
+			assert.True(t, recordedMark(t, db, later[0].QuarantineTable), "the copy the later attempt made is recorded")
+			records := moveRecords(t, db, tc.schema, table, dropID)
+			for name, status := range records {
+				assert.NotEqual(t, statusFenced, status, "no fence is written beside the landed copy: %s", name)
+			}
+			if tc.earlier {
+				assert.Equal(t, statusQuarantined, records[first], "the earlier attempt's record is left as it was")
+				assert.Len(t, records, 2)
+			} else {
+				assert.Len(t, records, 1)
+			}
+		})
+	}
+}
+
 // A settle refuses, changing nothing, when there is no move left to settle or
 // the server lock is held.
 func TestSettleRefusals(t *testing.T) {
