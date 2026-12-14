@@ -1586,15 +1586,13 @@ func progressWriteRejectedForGood(err error, consecutiveFailures int) bool {
 // what a started DROP moved, so the move is read first and a landed copy is
 // recorded on the task. A move that has not run is fenced once the failure has
 // landed. A read that cannot reach the target is returned wrapped in
-// errDropSettleUnread, so the task stays open rather than closing without the
-// copy that holds its table's data.
+// errDropSettleUnread, which the caller logs as such, so the task stays open
+// rather than closing without the copy that holds its table's data.
 func (c *LocalClient) markTaskFailed(ctx context.Context, apply *storage.Apply, task *storage.Task, errMsg string) error {
 	previous := *task
 	copies := c.quarantineCopiesFor(apply)
 	if err := copies.recordOn(ctx, task, state.Task.Failed); err != nil {
 		*task = previous
-		c.logger.Warn("could not read the target to settle what a failed DROP task moved; the task stays open",
-			append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
 		return fmt.Errorf("settle the move of task %s before recording it failed: %w: %w", task.TaskIdentifier, errDropSettleUnread, err)
 	}
 	now := time.Now()

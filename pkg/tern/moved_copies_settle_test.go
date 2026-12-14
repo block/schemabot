@@ -197,6 +197,45 @@ func TestQuarantineCopiesRecordsACopyThatLandsAfterTheRead(t *testing.T) {
 	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal}, f.eng.modesOf("orders"))
 }
 
+// A copy is marked recorded only once a task names it. When a move lands
+// between its task's read and the settled write, the fence's settle finds it
+// without marking it, the copy is written on the task, and only then is it
+// marked. A task write that fails leaves the copy unmarked, with the cleaners.
+func TestQuarantineCopiesMarksALateCopyOnlyAfterTheTaskNamesIt(t *testing.T) {
+	for _, writeFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("task write fails=%t", writeFails), func(t *testing.T) {
+			f := newSettleCopiesFixture()
+			f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: true})
+			landed := f.eng.results["orders"]
+			delete(f.eng.results, "orders")
+			copies := f.client.quarantineCopiesFor(f.apply)
+
+			require.NoError(t, copies.recordOn(t.Context(), f.orders, state.Task.Failed))
+			require.NoError(t, f.client.persistTaskStateTransition(t.Context(), f.orders, 0, state.Task.Failed, ""))
+			f.eng.results["orders"] = landed
+			if writeFails {
+				f.client.storage.(*controlTestStorage).tasks = &refusingControlTaskStore{err: errors.New("storage down")}
+			}
+			err := copies.afterWrite(t.Context(), f.orders)
+
+			var records []bool
+			for _, req := range f.eng.settles {
+				records = append(records, req.Record)
+			}
+			if writeFails {
+				require.ErrorContains(t, err, "storage down")
+				assert.Empty(t, f.orders.MovedCopies)
+				assert.Equal(t, []bool{false, false}, records, "a copy no task names is never marked")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+			assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal, engine.PendingDropSettleResume}, f.eng.modesOf("orders"))
+			assert.Equal(t, []bool{false, false, true}, records, "the copy is marked after the task names it")
+		})
+	}
+}
+
 // refusingControlTaskStore refuses every task write.
 type refusingControlTaskStore struct {
 	storage.TaskStore
@@ -398,6 +437,25 @@ func TestAdoptEngineTerminalTruthSettlesTheDropsMoves(t *testing.T) {
 
 		assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
 		assert.Empty(t, f.eng.settles)
+	})
+	t.Run("a failed read after earlier tasks settled leaves the operation claimable", func(t *testing.T) {
+		f := newSettleCopiesFixture()
+		f.eng.settleErr = errors.New("target unreachable")
+		alter := &storage.Task{
+			ID: 24, ApplyID: f.apply.ID, TaskIdentifier: "task-alter-customers",
+			Database: "testdb", Namespace: "testdb", TableName: "customers",
+			DDLAction: "alter", State: state.Task.Running,
+		}
+		f.client.storage.(*controlTestStorage).tasks = &controlTestTaskStore{tasks: []*storage.Task{alter, f.orders}}
+
+		err := f.client.adoptEngineTerminalTruth(t.Context(), f.apply, []*storage.Task{alter, f.orders},
+			&engine.ProgressResult{State: engine.StateFailed, ErrorMessage: "duplicate key"}, state.Apply.Failed, state.Task.Failed, "operator")
+
+		require.ErrorIs(t, err, ErrTaskVerdictRefused, "the operator must not derive the operation from a partly settled task set")
+		require.ErrorIs(t, err, errDropSettleUnread)
+		assert.Equal(t, state.Task.Failed, alter.State, "the task adopted before the read stays adopted")
+		assert.Equal(t, state.Task.Running, f.orders.State)
+		assert.Equal(t, state.Apply.Running, f.apply.State)
 	})
 	t.Run("a failed read keeps the task and the apply as stored", func(t *testing.T) {
 		f := newSettleCopiesFixture()
