@@ -166,8 +166,8 @@ that needs its rollout done a particular way. Bundling one of those makes every
 other change in the tag inherit its constraint. So read the commits in the range
 before tagging, and look for:
 
-- Storage schema column renames or removals, which need the expand/contract
-  sequence below
+- Storage schema column renames or removals, which follow the rename rules
+  below
 - Protobuf or API changes that require the data planes to roll before the control
   plane image
 - Config shape changes, where the new binary rejects the deployed config or the
@@ -181,11 +181,15 @@ does not make the change safe for an install that skips both tags. A change that
 is only safe after another release has rolled out is not ready to merge: make it
 safe on its own first, as the checks below describe.
 
-Column renames deserve special care: do them as expand/contract across several
-releases rather than one. Add the new column and teach the code to tolerate both
-shapes, release and deploy that everywhere, switch reads and writes in a later
-release, and only drop the old column once every binary that touches it has
-rolled. Keep the contraction step away from unrelated fixes, so an operator can
+Column renames deserve special care, because an install can jump from a release
+that knows only the old column straight to one that reads only the new one. So
+the release that switches reads to the new column also carries the data into it,
+and every later release keeps doing so, so an upgrade from any earlier release
+finds its rows where the code looks. Decide whether the old column can go from
+the storage itself, never from which tags have rolled out: a drop is safe only
+when no row still holds data only in the old column, and the bootstrap's refusal
+of destructive statements (below) keeps it from running until an operator opts
+in. Keep the contraction step away from unrelated fixes, so an operator can
 choose a pre-contraction release without giving up the fix they came for.
 
 ## Two planes, and deploy ordering
