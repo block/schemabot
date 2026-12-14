@@ -1,6 +1,6 @@
 // pending_drops_quarantine.go implements engine.PendingDropQuarantine: the
-// list and restore of the tables Spirit moved into the server's pending drops
-// database.
+// list, restore and drop of the tables Spirit moved into the server's pending
+// drops database.
 package spirit
 
 import (
@@ -110,6 +110,104 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 		return out, restoreRefusal(err)
 	}
 	return out, nil
+}
+
+// DropPendingDrop drops one expired copy from the server's pending drops
+// database, under the cleanup lock every restore and cleaner on the server
+// takes. Only a failed first ping is classified as the target refusing the
+// session, so a router retries on fresh credentials only before anything
+// could have been dropped.
+func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDropRequest) (*engine.DropPendingDropResult, error) {
+	if req == nil {
+		return nil, fmt.Errorf("drop pending drop request is required")
+	}
+	if req.Credentials == nil || req.Credentials.DSN == "" {
+		return nil, fmt.Errorf("DSN credentials required to drop pending drop %s", req.Table)
+	}
+	// The drop qualifies the copy and the log, so it connects without a
+	// default schema: a source schema dropped since the move does not fail
+	// the connect.
+	cfg, err := mysql.ParseDSN(req.Credentials.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("parse the DSN of database %s to drop pending drop %s: %w", req.Database, req.Table, err)
+	}
+	cfg.DBName = ""
+	db, err := mysqlconn.Open(cfg.FormatDSN())
+	if err != nil {
+		return nil, fmt.Errorf("open database %s to drop pending drop %s: %w", req.Database, req.Table, err)
+	}
+	defer utils.CloseAndLog(db)
+	if err := db.PingContext(ctx); err != nil {
+		return nil, fmt.Errorf("connect to database %s to drop pending drop %s: %w", req.Database, req.Table, targetauth.Wrap(err))
+	}
+	serverIdentity, err := pendingdrops.ServerIdentity(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("identify the server of database %s to drop pending drop %s: %w", req.Database, req.Table, err)
+	}
+	result, err := pendingdrops.Drop(ctx, db, e.logger, pendingdrops.DropRequest{
+		Database:     req.Database,
+		Environment:  req.Environment,
+		SourceSchema: req.SourceSchema,
+		Table:        req.Table,
+		DropID:       req.DropID,
+		Retention:    req.Retention,
+		Cleanup:      cleanupMode(req.Cleanup),
+	})
+	out := &engine.DropPendingDropResult{ServerIdentity: serverIdentity}
+	if result != nil {
+		out.Copy = pendingDrop(result.Copy)
+		out.AlreadyDropped = result.AlreadyDropped
+		out.LogRecordKept = result.LogRecordKept
+	}
+	if err != nil {
+		return out, dropRefusal(err)
+	}
+	return out, nil
+}
+
+// cleanupMode returns the pendingdrops cleanup mode that says the same as
+// cleanup. An unknown value is unreported, which drops nothing.
+func cleanupMode(cleanup engine.PendingDropsCleanup) pendingdrops.CleanupMode {
+	switch cleanup {
+	case engine.PendingDropsCleanupDrops:
+		return pendingdrops.CleanupDrops
+	case engine.PendingDropsCleanupDryRun:
+		return pendingdrops.CleanupDryRun
+	case engine.PendingDropsCleanupOff:
+		return pendingdrops.CleanupOff
+	default:
+		return pendingdrops.CleanupUnreported
+	}
+}
+
+// dropRefusals maps each refusal pendingdrops.Drop returns to the engine
+// refusal that says the same thing.
+var dropRefusals = []struct {
+	cause, refusal error
+}{
+	{pendingdrops.ErrCopyNotFound, engine.ErrPendingDropNotFound},
+	{pendingdrops.ErrRecordChanged, engine.ErrPendingDropRecordChanged},
+	{pendingdrops.ErrCopyAgeUnknown, engine.ErrPendingDropAgeUnknown},
+	{pendingdrops.ErrCopyNotExpired, engine.ErrPendingDropNotExpired},
+	{pendingdrops.ErrCleanupOff, engine.ErrPendingDropCleanupOff},
+	{pendingdrops.ErrCleanupDryRun, engine.ErrPendingDropCleanupDryRun},
+	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning},
+}
+
+// dropRefusal returns a refusal as the engine refusal that says the same
+// thing, keeping the drop's own error as its cause, and any other error as it
+// is.
+func dropRefusal(err error) error {
+	var refused *pendingdrops.RefusedError
+	if !errors.As(err, &refused) {
+		return err
+	}
+	for _, r := range dropRefusals {
+		if errors.Is(refused.Reason, r.cause) {
+			return &engine.PendingDropRefusedError{Reason: r.refusal, Copy: pendingDrop(refused.Copy), Cause: err}
+		}
+	}
+	return err
 }
 
 // servedSchemas returns the schemas a target serves when the caller names
