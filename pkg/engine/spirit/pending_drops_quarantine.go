@@ -199,6 +199,71 @@ func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendin
 	return out, nil
 }
 
+// PrunePendingDropRecords deletes the server's quarantine log records of
+// copies the caller has finished with, under the cleanup lock every move,
+// restore, drop, settle and cleaner on the server takes. Only a failed first
+// ping is classified as the target refusing the session, so a router retries
+// on fresh credentials only before anything could have been deleted.
+func (e *Engine) PrunePendingDropRecords(ctx context.Context, req *engine.PrunePendingDropRecordsRequest) (*engine.PrunePendingDropRecordsResult, error) {
+	if req == nil {
+		return nil, fmt.Errorf("prune pending drop records request is required")
+	}
+	if req.Credentials == nil || req.Credentials.DSN == "" {
+		return nil, fmt.Errorf("DSN credentials required to prune %d pending drop records", len(req.Records))
+	}
+	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database,
+		fmt.Sprintf("prune %d pending drop records", len(req.Records)))
+	if err != nil {
+		return nil, err
+	}
+	defer utils.CloseAndLog(db)
+	records := make([]pendingdrops.PruneRecord, 0, len(req.Records))
+	for _, r := range req.Records {
+		records = append(records, pendingdrops.PruneRecord{Table: r.Table, DropID: r.DropID})
+	}
+	result, err := pendingdrops.Prune(ctx, db, e.logger, pendingdrops.PruneRequest{
+		Database:    req.Database,
+		Environment: req.Environment,
+		Records:     records,
+		Cleanup:     cleanupMode(req.Cleanup),
+	})
+	out := &engine.PrunePendingDropRecordsResult{ServerIdentity: serverIdentity}
+	if result != nil {
+		pruned, convertErr := prunedRecords(result.Records)
+		if convertErr != nil {
+			return out, fmt.Errorf("prune pending drop records: %w", convertErr)
+		}
+		out.Records = pruned
+	}
+	if err != nil {
+		return out, dropRefusal(err)
+	}
+	return out, nil
+}
+
+// prunedRecords returns each record a prune reports as the engine reports
+// it, with a kept record's reason as the engine refusal that says the same
+// thing.
+func prunedRecords(records []pendingdrops.PrunedRecord) ([]engine.PrunedPendingDropRecord, error) {
+	out := make([]engine.PrunedPendingDropRecord, 0, len(records))
+	for _, r := range records {
+		pruned := engine.PrunedPendingDropRecord{Record: engine.PendingDropRecord{Table: r.Record.Table, DropID: r.Record.DropID}}
+		switch r.Outcome {
+		case pendingdrops.PruneDeleted:
+			pruned.Outcome = engine.PendingDropPruneDeleted
+		case pendingdrops.PruneAlreadyGone:
+			pruned.Outcome = engine.PendingDropPruneAlreadyGone
+		case pendingdrops.PruneKept:
+			pruned.Outcome = engine.PendingDropPruneKept
+			pruned.Reason = dropRefusal(&pendingdrops.RefusedError{Reason: r.Reason})
+		default:
+			return nil, fmt.Errorf("record %s: unknown prune outcome %s", r.Record.Table, r.Outcome)
+		}
+		out = append(out, pruned)
+	}
+	return out, nil
+}
+
 // openQuarantineServer opens and pings the server behind credentials for a
 // quarantine operation, and reads its identity. The operation qualifies every
 // table it touches, so it connects without a default schema: a source schema
@@ -267,7 +332,8 @@ func cleanupMode(cleanup engine.PendingDropsCleanup) pendingdrops.CleanupMode {
 	}
 }
 
-// dropRefusals maps each refusal pendingdrops.Drop returns to the engine
+// dropRefusals maps each refusal pendingdrops.Drop and pendingdrops.Prune
+// return, and each reason Prune gives for a kept record, to the engine
 // refusal that says the same thing.
 var dropRefusals = []struct {
 	cause, refusal error
@@ -279,6 +345,7 @@ var dropRefusals = []struct {
 	{pendingdrops.ErrCleanupOff, engine.ErrPendingDropCleanupOff},
 	{pendingdrops.ErrCleanupDryRun, engine.ErrPendingDropCleanupDryRun},
 	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning},
+	{pendingdrops.ErrCopyStillPresent, engine.ErrPendingDropCopyPresent},
 	{pendingdrops.ErrServerChanged, engine.ErrPendingDropServerChanged},
 }
 

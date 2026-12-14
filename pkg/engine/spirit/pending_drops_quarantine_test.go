@@ -88,3 +88,31 @@ func TestSettleModeAndOutcomeSayTheSameThing(t *testing.T) {
 	_, err = settleOutcome(pendingdrops.SettleOutcome(0))
 	require.Error(t, err)
 }
+
+// Each record a prune reports reaches the caller with the engine's outcome,
+// and a kept record's reason as the engine refusal that says the same thing.
+func TestPrunedRecordsSayTheSameThing(t *testing.T) {
+	kept := fmt.Errorf("still there: %w", pendingdrops.ErrCopyStillPresent)
+	records, err := prunedRecords([]pendingdrops.PrunedRecord{
+		{Record: pendingdrops.PruneRecord{Table: "a", DropID: "drop-a"}, Outcome: pendingdrops.PruneDeleted},
+		{Record: pendingdrops.PruneRecord{Table: "b", DropID: "drop-b"}, Outcome: pendingdrops.PruneAlreadyGone},
+		{Record: pendingdrops.PruneRecord{Table: "c", DropID: "drop-c"}, Outcome: pendingdrops.PruneKept, Reason: kept},
+	})
+	require.NoError(t, err)
+	require.Len(t, records, 3)
+	assert.Equal(t, engine.PendingDropRecord{Table: "a", DropID: "drop-a"}, records[0].Record)
+	assert.Equal(t, engine.PendingDropPruneDeleted, records[0].Outcome)
+	assert.Equal(t, engine.PendingDropPruneAlreadyGone, records[1].Outcome)
+	assert.Equal(t, engine.PendingDropPruneKept, records[2].Outcome)
+	var refused *engine.PendingDropRefusedError
+	require.ErrorAs(t, records[2].Reason, &refused)
+	assert.ErrorIs(t, records[2].Reason, engine.ErrPendingDropCopyPresent)
+
+	_, err = prunedRecords([]pendingdrops.PrunedRecord{{Record: pendingdrops.PruneRecord{Table: "d"}}})
+	require.ErrorContains(t, err, "unknown prune outcome")
+}
+
+// The engine's documented prune cap is the one the quarantine enforces.
+func TestPruneCapMatchesTheQuarantines(t *testing.T) {
+	assert.Equal(t, engine.MaxPrunePendingDropRecords, pendingdrops.MaxPruneRecords)
+}
