@@ -272,8 +272,8 @@ type SettlePendingDropResult struct {
 	Outcome        PendingDropSettleOutcome
 	// Copy is the copy a landed move made. It is zero for any other outcome.
 	Copy PendingDrop
-	// Fenced reports that this settle wrote the fence that keeps the move
-	// from running later.
+	// Fenced reports that this settle wrote or marked the fence. A fence
+	// covers only a move that starts after it and reads the fence.
 	Fenced bool
 }
 

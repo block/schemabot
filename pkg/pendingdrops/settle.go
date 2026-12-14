@@ -26,8 +26,8 @@ const (
 	// It writes no fence, because the apply's replay still owns the move.
 	SettleResume SettleMode = iota + 1
 	// SettleFinal is the read an apply makes before it settles, or that
-	// settles a move after its apply did. It fences a move that has not run,
-	// so the move can never land afterwards.
+	// settles a move after its apply did. It fences a move that has not run.
+	// A fence covers only a move that starts after it and reads the log.
 	SettleFinal
 )
 
@@ -112,8 +112,8 @@ type settleRecord struct {
 // that landed has its record marked recorded, so every cleaner leaves its copy
 // to the control plane that now holds a row for it. In final mode, a move
 // that has not run is fenced: its records are marked fenced, or one fenced
-// record is written when the log has none, so a move that starts later finds
-// the fence and renames nothing.
+// record is written when the log has none. A fence covers only a move that
+// starts after it and reads the log.
 func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequest) (*SettleResult, error) {
 	if err := validateSettleRequest(req); err != nil {
 		return nil, err
@@ -142,13 +142,9 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 		return nil, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
 	}
 
-	records, err := readSettleRecords(ctx, session, logger, req)
+	records, err := readUnactedRecords(ctx, session, logger, req)
 	if err != nil {
 		return nil, err
-	}
-	if record := actedOn(records); record != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s: the log records its copy %s %s: %w",
-			req.SourceSchema, req.SourceTable, record.copied.Table, record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	landed, err := landedCopy(ctx, session, req, records)
 	if err != nil {
@@ -158,15 +154,22 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 		return settleLanded(ctx, session, logger, req, *landed)
 	}
 	if fenced(records) {
-		logSettle(logger, req, "pending drops: the move was fenced before it started; it renames nothing", SettleNeverMoved)
+		logSettle(logger, req, "pending drops: the move was fenced before it started", SettleNeverMoved)
 		return &SettleResult{Outcome: SettleNeverMoved}, nil
 	}
-	// The source is probed before the copies are read again. A rename the
-	// server still has queued holds the source's metadata lock, so the probe
-	// waits for it, and once it lands the second read finds its copy. RENAME
-	// TABLE is atomic, so a source gone with no copy after the probe is a
-	// table removed outside SchemaBot, never a move still landing.
+	// The source is probed before the log and the copies are read again. A
+	// rename the server still has queued holds the source's metadata lock, so
+	// the probe waits for it, and once it lands the second read finds its
+	// copy. A move records its intent without the cleanup lock, so the log is
+	// read again too: an attempt that recorded and renamed while the probe
+	// waited has a record the first read did not see. RENAME TABLE is atomic,
+	// so a source gone with no copy after the probe is a table removed outside
+	// SchemaBot, never a move still landing.
 	sourcePresent, err := serverHasTable(ctx, session, req.SourceSchema, req.SourceTable)
+	if err != nil {
+		return nil, err
+	}
+	records, err = readUnactedRecords(ctx, session, logger, req)
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +191,7 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 	if err := fenceMove(ctx, session, logger, req, records); err != nil {
 		return nil, err
 	}
-	logSettle(logger, req, "pending drops: fenced a move whose rename has not run, so it can never land", SettleNeverMoved)
+	logSettle(logger, req, "pending drops: fenced a move whose rename has not run", SettleNeverMoved)
 	return &SettleResult{Outcome: SettleNeverMoved, Fenced: true}, nil
 }
 
@@ -205,6 +208,21 @@ func validateSettleRequest(req SettleRequest) error {
 		return fmt.Errorf("settle pending drop of %s.%s: mode %s is not resume or final", req.SourceSchema, req.SourceTable, req.Mode)
 	}
 	return nil
+}
+
+// readUnactedRecords reads every quarantine log record of the move, and
+// refuses the settle, changing nothing, when a restore or drop has acted on a
+// copy of it.
+func readUnactedRecords(ctx context.Context, session *lockedSession, logger *slog.Logger, req SettleRequest) ([]settleRecord, error) {
+	records, err := readSettleRecords(ctx, session, logger, req)
+	if err != nil {
+		return nil, err
+	}
+	if record := actedOn(records); record != nil {
+		return nil, fmt.Errorf("settle the move of %s.%s: the log records its copy %s %s: %w",
+			req.SourceSchema, req.SourceTable, record.copied.Table, record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
+	}
+	return records, nil
 }
 
 // readSettleRecords reads every quarantine log record of the move, after
