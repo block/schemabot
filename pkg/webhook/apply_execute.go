@@ -1303,6 +1303,7 @@ func (h *Handler) compareUnsafeConsent(ctx context.Context, commentData *templat
 		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: could not compare every target's unsafe changes in the re-plan's round with the round the flag was given against",
 			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
 			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier, "error", err)
+		commentData.UnsafeConsentUnplannedTargets = unsafeConsentUnplannedTargets(err)
 		return
 	}
 	commentData.UnsafeConsentComparedWith = consentGivenOn

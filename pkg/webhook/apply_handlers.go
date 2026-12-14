@@ -741,6 +741,11 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// waits the same way rather than skipping the comparison, and so does a PR
 	// plan whose comment began posting but was never recorded as posted.
 	shown, shownErr := h.planThisPRShowedBefore(ctx, storedPlan)
+	var changedTargets []changedRoundTarget
+	var changedTargetsErr error
+	if shown != nil && shownErr == nil && !publicationUnrecorded(shown) {
+		changedTargets, changedTargetsErr = h.prRoundOtherTargetsChanged(ctx, shown, storedPlan, environment)
+	}
 	switch {
 	case errors.Is(shownErr, errShownPlanCommentUntracked):
 		h.logger.Warn("automatic apply downgraded: this PR showed a plan of an earlier head that no tracked plan comment accounts for, so which plan the PR shows is unknown",
@@ -772,7 +777,17 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		}
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan publication unrecorded")
-	case shown != nil && prPlanChanged(shown, storedPlan):
+	case changedTargetsErr != nil:
+		h.logger.Warn("automatic apply downgraded: could not read the other targets' plans of the plan this PR showed or of this apply",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA, "error", changedTargetsErr)
+		commentData.PendingManualConfirmation = true
+		commentData.PausedApplyCause = &templates.PausedApplyCauseData{
+			Heading: "The other targets' plans this PR showed before this apply could not be read",
+		}
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "PR plan read failure")
+	case shown != nil && (prPlanChanged(shown, storedPlan) || len(changedTargets) > 0):
 		// The apply's --allow-unsafe was given against the plan the PR showed,
 		// so it does not consent to an unsafe change that plan did not have:
 		// the comment names each one and its apply-confirm asks for the flag
@@ -783,13 +798,17 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Info("automatic apply downgraded: the database changed since the plan this PR showed",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA,
-			"unsafe_changes_not_shown", len(notShown), "unsafe_comparison_failed", compareErr != nil)
+			"unsafe_changes_not_shown", len(notShown), "unsafe_comparison_failed", compareErr != nil, "changed_targets", len(changedTargets))
 		commentData.PendingManualConfirmation = true
 		commentData.PausedApplyCause = planChangedSincePRPlanCause(shown, storedPlan)
+		if len(changedTargets) > 0 {
+			commentData.PausedApplyCause.Entries = changedRoundTargetEntries(changedTargets, true)
+		}
 		if compareErr != nil {
 			h.logger.Warn("automatic apply leaves --allow-unsafe out of its apply-confirm: could not compare every target's unsafe changes with the plan this PR showed",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "error", compareErr)
+			commentData.UnsafeConsentUnplannedTargets = unsafeConsentUnplannedTargets(compareErr)
 		} else {
 			commentData.UnsafeConsentComparedWith = templates.UnsafeConsentGivenOnPRPlan
 			commentData.UnsafeChangesNotShown = notShown
