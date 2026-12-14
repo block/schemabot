@@ -209,9 +209,9 @@ func (e *DatabaseNotFoundError) Error() string {
 type InvalidConfigInfo struct {
 	Path  string
 	Error string
-	// Err is the error that made the config unusable. A *ConfigReadError
-	// means GitHub could not return the file, which a retry can fix; anything
-	// else is a config that was read and failed to parse or validate.
+	// Err is the error that made the config unusable: the config was read and
+	// failed to parse or validate. A config GitHub could not return fails the
+	// discovery instead of being listed here.
 	Err error
 }
 
@@ -340,8 +340,10 @@ func (ic *InstallationClient) FindAllConfigs(ctx context.Context, repo, ref stri
 
 // collectConfigsFromTree fetches and parses every schemabot.yaml among the
 // given tree entries. Unparseable configs are reported as invalid rather than
-// failing the whole discovery. A read the quota reserve refused says nothing
-// about the config, so it fails the walk instead of being reported as invalid.
+// failing the whole discovery. A config GitHub could not return, for an outage
+// or because the quota reserve refused the read, says nothing about the file,
+// so it fails the walk: reported as invalid, it would leave the walk's callers
+// choosing among the other configs as if this one were known bad.
 func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, ref string, entries []TreeEntry) (*FindAllConfigsResult, error) {
 	result := &FindAllConfigsResult{}
 	for _, entry := range entries {
@@ -349,8 +351,8 @@ func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, 
 			continue
 		}
 		config, err := ic.FetchConfig(ctx, repo, entry.Path, ref)
-		if errors.Is(err, ErrGitHubQuotaReserved) {
-			return nil, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", entry.Path, repo, ref, err)
+		if readErr, ok := errors.AsType[*ConfigReadError](err); ok {
+			return nil, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", entry.Path, repo, ref, readErr)
 		}
 		if err != nil {
 			ic.logger.Warn("failed to parse config", "path", entry.Path, "error", err)
@@ -479,6 +481,8 @@ func (ic *InstallationClient) findConfigsInDatabaseHintDirs(ctx context.Context,
 // scanHintDirsForConfigs scans the recursive subtree of each directory for
 // schemabot.yaml files. The scan is recursive per directory, so configs
 // nested below a directory are found (allowed_dirs matching is prefix-based).
+// Like collectConfigsFromTree, it fails on a config GitHub could not return
+// rather than reporting it as invalid.
 func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, ref string, dirs []string) (*FindAllConfigsResult, error) {
 	result := &FindAllConfigsResult{}
 	seen := make(map[string]struct{})
@@ -513,8 +517,8 @@ func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, 
 			seen[configPath] = struct{}{}
 
 			config, err := ic.FetchConfig(ctx, repo, configPath, ref)
-			if errors.Is(err, ErrGitHubQuotaReserved) {
-				return nil, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", configPath, repo, ref, err)
+			if readErr, ok := errors.AsType[*ConfigReadError](err); ok {
+				return nil, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", configPath, repo, ref, readErr)
 			}
 			if err != nil {
 				ic.logger.Warn("failed to parse config", "path", configPath, "error", err)
@@ -558,11 +562,6 @@ func (ic *InstallationClient) FindConfigByDatabaseNameInItsDirs(ctx context.Cont
 	result, err := ic.scanHintDirsForConfigs(ctx, repo, ref, dirs)
 	if err != nil {
 		return nil, "", true, fmt.Errorf("scan the configured schema dirs of database %s in repo %s ref %s: %w", databaseName, repo, ref, err)
-	}
-	for _, invalid := range result.InvalidConfigs {
-		if readErr, ok := errors.AsType[*ConfigReadError](invalid.Err); ok {
-			return nil, "", true, fmt.Errorf("read the configs in the schema dirs of database %s in repo %s ref %s: %w", databaseName, repo, ref, readErr)
-		}
 	}
 	if len(result.InvalidConfigs) > 0 {
 		return nil, "", true, fmt.Errorf("%w at %s", ErrInvalidConfig, strings.Join(invalidConfigPaths(result.InvalidConfigs), ", "))

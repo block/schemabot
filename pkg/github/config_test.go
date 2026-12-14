@@ -689,6 +689,56 @@ func TestFindAllConfigsInConfiguredDirsReturnsQuotaReserveRefusal(t *testing.T) 
 	assert.Nil(t, result, "no partial discovery is returned, so no config is recorded as invalid")
 }
 
+// A repository holds two configs and GitHub answers the read of one with a
+// server error. An unscoped command must not resolve to the config it could
+// read, as if the other were known bad: the lookup fails as GitHub being
+// unavailable, so the author is asked to retry rather than planned against
+// the wrong database. This holds whether the configs are found in the full
+// tree or, for a repository too large to list, in its configured schema
+// directories.
+func TestFindConfigInRepoFailsWhenGitHubCannotReturnOneOfTwoConfigs(t *testing.T) {
+	const failing = "apps/widgets/schema/schemabot.yaml"
+	for name, register := range map[string]func(*testing.T, *http.ServeMux, *InstallationClient){
+		"full tree": func(t *testing.T, mux *http.ServeMux, _ *InstallationClient) {
+			mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": []any{
+					map[string]any{"path": "apps/widgets/schema/orders/schemabot.yaml", "type": "blob", "sha": "blob-orders"},
+					map[string]any{"path": failing, "type": "blob", "sha": "blob-widgets"},
+				}}))
+			})
+		},
+		"configured schema dirs of a truncated tree": func(t *testing.T, mux *http.ServeMux, ic *InstallationClient) {
+			registerTruncatedRepoWithSchemaSubtree(t, mux, []map[string]any{
+				{"path": "orders/schemabot.yaml", "type": "blob", "sha": "blob-orders", "mode": "100644"},
+				{"path": "schemabot.yaml", "type": "blob", "sha": "blob-widgets", "mode": "100644"},
+			})
+			ic.SetConfigDirHints(widgetsConfigDirHints(t, "apps/widgets/schema"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setGitHubUnavailableReadRetryDelay(t, time.Millisecond)
+			client, mux := setupConfigTestGitHubServer(t)
+			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			registerConfigTestPullRequest(t, mux)
+			register(t, mux, ic)
+			registerFileContent(t, mux, "/repos/octocat/hello-world/contents/apps/widgets/schema/orders/schemabot.yaml", "database: orders\ntype: mysql\n")
+			mux.HandleFunc("GET /repos/octocat/hello-world/contents/"+failing, func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "server error", http.StatusInternalServerError)
+			})
+
+			config, _, invalid, err := ic.FindConfigInRepo(t.Context(), "octocat/hello-world", 1)
+
+			require.ErrorIs(t, err, ErrGitHubUnavailable)
+			assert.NotErrorIs(t, err, ErrInvalidConfig)
+			readErr, ok := errors.AsType[*ConfigReadError](err)
+			require.True(t, ok, "want a *ConfigReadError, got %v", err)
+			assert.Equal(t, failing, readErr.Path)
+			assert.Nil(t, config, "the command must not resolve to the config that could be read")
+			assert.Empty(t, invalid, "the config GitHub could not return is not reported as invalid")
+		})
+	}
+}
+
 // A lookup of one database walks the whole tree when GitHub lists it in
 // full. A config the quota reserve refused fails the lookup with the refusal
 // instead of leaving the database unfound.
