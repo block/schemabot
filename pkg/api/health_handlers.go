@@ -39,13 +39,20 @@ func (s *Service) handleLivez(w http.ResponseWriter, _ *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "alive"})
 }
 
+// ternHealthUnavailableMessage is what /tern-health answers when the client for
+// a configured deployment cannot be built. The route needs no authentication,
+// and the cause can name secret locations, credentials, and database hosts, so
+// it goes to the server log and never to the caller.
+const ternHealthUnavailableMessage = "SchemaBot could not build a client for this deployment's schema change engine. " +
+	"Whoever runs SchemaBot can find the cause in the server log."
+
 func (s *Service) handleTernHealth(w http.ResponseWriter, r *http.Request) {
 	deployment := storage.CanonicalKey(r.PathValue("deployment"))
 	environment := storage.CanonicalKey(r.PathValue("environment"))
 
 	client, err := s.TernClient(deployment, environment)
 	if err != nil {
-		s.writeError(w, http.StatusNotFound, err.Error())
+		s.writeTernHealthClientFailure(w, deployment, environment, err)
 		return
 	}
 
@@ -60,6 +67,25 @@ func (s *Service) handleTernHealth(w http.ResponseWriter, r *http.Request) {
 		"deployment":  deployment,
 		"environment": environment,
 	})
+}
+
+// writeTernHealthClientFailure answers a /tern-health request whose Tern client
+// could not be obtained. Only a deployment or environment absent from the
+// server configuration is a 404. Any other failure, such as a DSN or token that
+// cannot be read right now, is a 503 with the engine-unavailable code, so a
+// probe does not read a configured deployment as missing. Neither answer
+// carries the failure's text.
+func (s *Service) writeTernHealthClientFailure(w http.ResponseWriter, deployment, environment string, err error) {
+	if errors.Is(err, errTernDeploymentNotConfigured) {
+		s.logger.Debug("tern health requested for a deployment that is not in the server configuration",
+			"deployment", deployment, "environment", environment, "error", err)
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeDeploymentNotFound,
+			fmt.Sprintf("no tern client configured for deployment %q, environment %q", deployment, environment))
+		return
+	}
+	s.logger.Error("tern health check could not build the tern client, so it answers 503 engine unavailable",
+		"deployment", deployment, "environment", environment, "error", err)
+	s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, ternHealthUnavailableMessage)
 }
 
 // writeJSON writes a JSON response with the given status code.
