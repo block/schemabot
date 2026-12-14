@@ -1234,6 +1234,11 @@ func (s *taskStore) reapStrandedRetryable(ctx context.Context, limit int) ([]*st
 			continue
 		}
 		settled, err := s.reapStrandedRetryableTask(ctx, task)
+		if errors.Is(err, errTaskCopiesNotRecorded) {
+			slog.WarnContext(ctx, "stranded task left unchanged: the copies it moved could not be recorded; the sweep moves on and retries it on the next pass",
+				append(task.LogAttrs(), "error", err)...)
+			continue
+		}
 		if err != nil {
 			return reaped, err
 		}
@@ -1313,17 +1318,27 @@ func (s *taskStore) settleTask(ctx context.Context, task *storage.Task, statemen
 		return false, err
 	}
 	landed, err := taskWriteLanded(result)
-	if err != nil || !landed {
+	if err != nil {
 		return false, err
 	}
+	if !landed {
+		// The caller logs a guarded write that matched no row.
+		return false, nil
+	}
 	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, []int64{task.ID}); err != nil {
-		return false, err
+		return false, fmt.Errorf("%w: %w", errTaskCopiesNotRecorded, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit the write that ends the task with its moved copies: %w", err)
 	}
 	return true, nil
 }
+
+// errTaskCopiesNotRecorded marks a reaper write that rolled back because the
+// copies its DROP TABLE task moved could not be recorded. The task stays as
+// it was, and the sweep moves on to the next one, since each task it settles
+// is independent of the others.
+var errTaskCopiesNotRecorded = errors.New("the copies the task moved could not be recorded")
 
 // taskWriteLanded reports whether a guarded task write changed its row.
 func taskWriteLanded(result sql.Result) (bool, error) {
@@ -1505,6 +1520,11 @@ func (s *taskStore) reapStrandedActive(ctx context.Context, limit int) ([]*stora
 			continue
 		}
 		settled, err := s.reapStrandedActiveTask(ctx, task, parent)
+		if errors.Is(err, errTaskCopiesNotRecorded) {
+			slog.WarnContext(ctx, "stranded task left unchanged: the copies it moved could not be recorded; the sweep moves on and retries it on the next pass",
+				append(task.LogAttrs(), "error", err)...)
+			continue
+		}
 		if err != nil {
 			return reaped, err
 		}

@@ -4,6 +4,7 @@ package sqlstore
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,4 +156,66 @@ func TestPendingDropStore_ReapersRecordTheCopiesOfTheTasksTheyEnd(t *testing.T) 
 			assert.Equal(t, "20261213040506789_orders", copies[0].QuarantineTable)
 		})
 	}
+}
+
+// A stranded DROP TABLE task whose copy cannot be recorded stays as it is,
+// and the reaper still settles the tasks behind it. Here the task stores a
+// copy whose name is longer than the copy column holds, so recording it fails
+// on every pass. The active reaper leaves that task running and its copy row
+// expected, logs why, and settles an unrelated stranded task under the same
+// parent.
+func TestPendingDropStore_ReaperSkipsATaskWhoseCopyCannotBeRecorded(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+	lock := createTestLock(t, store, "pd_reap_skip_db", "mysql")
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-pd-reap-skip", LockID: lock.ID, PlanID: 1,
+		Database: lock.DatabaseName, DatabaseType: lock.DatabaseType,
+		Repository: lock.Repository, PullRequest: lock.PullRequest,
+		Environment: "staging", Deployment: "primary", Engine: storage.EngineSpirit,
+		State: state.Apply.Completed, RecordsPendingDrops: true,
+	}
+	now := time.Now()
+	dropTask := &storage.Task{
+		TaskIdentifier: "task-pd-reap-skip", PlanID: 1,
+		Database: lock.DatabaseName, DatabaseType: lock.DatabaseType, Engine: storage.EngineSpirit,
+		Repository: lock.Repository, PullRequest: lock.PullRequest, Environment: "staging",
+		State: state.Task.Running, Namespace: "shop", TableName: "orders",
+		DDL: "DROP TABLE `orders`", DDLAction: "drop", CreatedAt: now, UpdatedAt: now,
+	}
+	applyID, err := store.Applies().CreateWithGroupedOperations(ctx, apply, []*storage.ApplyOperationWithTasks{{
+		Operation: &storage.ApplyOperation{Deployment: "primary", Target: "db-a", State: state.ApplyOperation.Pending},
+		Tasks:     []*storage.Task{dropTask},
+	}})
+	require.NoError(t, err)
+	apply.ID = applyID
+
+	stored, err := store.Tasks().Get(ctx, "task-pd-reap-skip")
+	require.NoError(t, err)
+	stored.MovedCopies = []engine.MovedCopy{{
+		SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops",
+		QuarantineTable: "20261213040506789_" + strings.Repeat("o", 64),
+		DropID:          engine.PendingDropID("apply-pd-reap-skip", "shop", "orders"),
+	}}
+	require.NoError(t, store.Tasks().Update(ctx, stored), "a running task records no copy yet")
+	other := createRetryableReapTask(t, store, apply, "task-pd-reap-other", "users", state.Task.Running, "")
+	backdateApplyUpdatedAt(t, applyID, strandedActiveParentQuiescence+time.Minute)
+	backdateTaskUpdatedAt(t, "task-pd-reap-skip", strandedActiveTaskQuiescence+2*time.Minute)
+	backdateTaskUpdatedAt(t, other.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
+
+	reaped, err := store.tasks.reapStrandedActive(ctx, 10)
+	require.NoError(t, err, "one task's unrecordable copy does not fail the pass")
+	require.Len(t, reaped, 1)
+	assert.Equal(t, other.TaskIdentifier, reaped[0].Task.TaskIdentifier)
+	assertTaskState(t, store, "task-pd-reap-skip", state.Task.Running)
+	assertTaskState(t, store, other.TaskIdentifier, state.Task.Completed)
+
+	drops, err := store.PendingDrops().ListByApply(ctx, applyID)
+	require.NoError(t, err)
+	require.Len(t, drops, 1)
+	copies, err := store.PendingDrops().ListTargets(ctx, drops[0].ID)
+	require.NoError(t, err)
+	require.Len(t, copies, 1)
+	assert.Equal(t, storage.PendingDropTargetExpected, copies[0].State, "the task's end rolled back with its copy")
 }
