@@ -718,18 +718,31 @@ func WriteIgnoredNamespaces(ignored, unmatched []string) {
 	}
 }
 
-// WriteExemptTables disclosure: one line per namespace holding live tables no
-// schema file declares that the plan leaves in place rather than dropping, so
-// a reader can tell an exempted table from a declared one. No-op when nothing
-// was exempted, which is the ordinary case. environment is the plan's, for the
-// wording that depends on it; empty when the caller has none. The namespace,
-// the table names and an unrecognized reason are the server's, so each is held
-// to the line without its control runes.
+// WriteExemptTables disclosure: a line for the live tables no schema file
+// declares that the plan leaves in place rather than dropping, so a reader can
+// tell an exempted table from a declared one. Namespaces that exempt the same
+// tables for the same reason share one line, as on the PR comment. No-op when
+// nothing was exempted, which is the ordinary case. environment is the plan's,
+// for the wording that depends on it; empty when the caller has none. The
+// namespaces, the table names and an unrecognized reason are the server's, so
+// each is held to the line without its control runes.
 func WriteExemptTables(groups []*apitypes.ExemptTablesResponse, environment string) {
-	wrote := false
+	var present []*apitypes.ExemptTablesResponse
 	for _, group := range groups {
-		if group == nil || len(group.Tables) == 0 {
-			continue
+		if group != nil && len(group.Tables) > 0 {
+			present = append(present, group)
+		}
+	}
+	runs := presentation.GroupExemptNamespaces(present, func(g *apitypes.ExemptTablesResponse) (string, []string) {
+		return g.Reason, g.Tables
+	})
+	plain := func(name string) string { return name }
+	wrote := false
+	for _, run := range runs {
+		group := run[0]
+		namespaces := make([]string, len(run))
+		for i, g := range run {
+			namespaces[i] = ui.TerminalSafeLine(g.Namespace)
 		}
 		shown, more := presentation.ExemptTableNames(terminalSafeEach(group.Tables, ui.TerminalSafeLine))
 		names := strings.Join(shown, ", ")
@@ -737,9 +750,12 @@ func WriteExemptTables(groups []*apitypes.ExemptTablesResponse, environment stri
 			names += fmt.Sprintf(", and %d more", more)
 		}
 		cause := presentation.ExemptTablesCause(group.Reason)
-		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", ui.TerminalSafeLine(group.Namespace), exemptCauseText(cause), names)
+		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", presentation.ExemptNamespacesLabel(namespaces, plain), exemptCauseText(cause), names)
 		if cause.UnmanagedNamespace {
 			fmt.Println("   " + presentation.UnmanagedNamespaceAction(group.Namespace, environment, strconv.Quote))
+		}
+		if presentation.ExemptNamespacesUnnamed(namespaces) {
+			fmt.Println("   Namespaces: " + strings.Join(namespaces, ", "))
 		}
 		wrote = true
 	}

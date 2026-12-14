@@ -62,6 +62,7 @@ func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 func (m *mockStorage) ArtifactReleases() storage.ArtifactReleaseStore {
 	return noArtifactReleases{}
 }
+func (m *mockStorage) PendingDrops() storage.PendingDropStore { return nil }
 func (m *mockStorage) WriteCutoff(context.Context) (time.Time, error) {
 	return time.Time{}, errors.New("mockStorage has no clock")
 }

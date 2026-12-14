@@ -90,6 +90,11 @@ func (s *Service) StartOperator(ctx context.Context) {
 	server := &storage.DriverPool{
 		ServerID: newDriverPoolServerID(),
 		Drivers:  driverCount,
+		// This release's drivers move a dropped table only under the server
+		// lock and rename nothing once a settle fenced its drop, so a data
+		// plane reports its moves honor the fence while every live operator
+		// says so.
+		MovesHonorPendingDropFence: true,
 	}
 	s.driverPoolServerID = server.ServerID
 	heartbeatEvery := s.operatorHeartbeatEvery

@@ -847,6 +847,9 @@ var requestEffects = map[string]requestEffect{
 	"/api/locks":         shownBy("locks"),
 	"/api/locks/acquire": shownBy("locks"),
 
+	// A restore moves the table out of the quarantine, which the list shows.
+	"/api/pending-drops/restore": shownBy("pending-drops"),
+
 	// Freeze routes carry an ID, so effectOf looks them up by these prefixes.
 	// Setting or lifting a freeze shows in the freeze list, and an override
 	// approval in the override request itself.

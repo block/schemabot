@@ -3,6 +3,7 @@ package templates
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -104,6 +105,14 @@ func WriteProgress(data ProgressData) {
 		}
 	}
 	colorFn := stateColorFunc(data.State)
+	// One shard waiting to retry does not stop the others, so a sharded apply
+	// with work still under way reads as running, with the retries beside it.
+	if data.Sharded {
+		if label := PartlyRetryingState(data.State, data.Operations, data.Tables, data.Released); label != "" {
+			displayState = label
+			colorFn = stateColorFunc(state.Apply.Running)
+		}
+	}
 
 	var rows []BoxRow
 
@@ -839,15 +848,20 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 // Table-specific throttle reasons remain beside each affected table.
 func FormatThrottleReference(tables []TableProgress) string {
 	for _, table := range tables {
-		if !table.Throttled || ui.ThrottleTip(table.ThrottleReason) == "" {
+		if !state.IsState(table.Status, state.Task.Running, state.Task.Checksumming) {
 			continue
 		}
-		if !state.IsState(table.Status, state.Task.Running, state.Task.Checksumming) {
+		if !notesNameDocs(presentation.ThrottleNotes(tableFacts(table))) {
 			continue
 		}
 		return "  " + DocsLine(ui.MySQLThrottleDocURL) + "\n\n"
 	}
 	return ""
+}
+
+// notesNameDocs reports whether any of a table's notes points at a docs page.
+func notesNameDocs(notes []presentation.TableDetail) bool {
+	return slices.ContainsFunc(notes, func(d presentation.TableDetail) bool { return d.DocsURL != "" })
 }
 
 // DocsLine points a terminal surface at one documentation page, the way a PR
@@ -905,6 +919,7 @@ func tableFacts(t TableProgress) presentation.TableFacts {
 	if t.AcrossTargets {
 		return f
 	}
+	f.ThrottleGroups = shardThrottleGroups(t.Shards)
 	return f.WithShardCoverage(len(t.Shards), shardsReporting(t))
 }
 
@@ -920,9 +935,9 @@ func writeTableDetail(b *strings.Builder, d presentation.TableDetail) {
 }
 
 // writeThrottleTooltip explains the header's "(throttled)" annotation with the
-// engine's reason (presentation.ThrottleNote).
+// engine's reasons (presentation.ThrottleNotes).
 func writeThrottleTooltip(b *strings.Builder, t TableProgress) {
-	if note, ok := presentation.ThrottleNote(tableFacts(t)); ok {
+	for _, note := range presentation.ThrottleNotes(tableFacts(t)) {
 		writeTableDetail(b, note)
 	}
 }
@@ -1258,6 +1273,28 @@ type ActiveApplyData struct {
 	StartedAt           string
 	CompletedAt         string
 	UpdatedAt           string
+	// StateLabel replaces the stored state in the STATE column when the apply
+	// reads differently from it, such as a sharded apply that is retrying while
+	// other shards still work ("Running · 3 shards waiting to retry"). Empty
+	// means the stored state's own label stands.
+	StateLabel string
+}
+
+// stateCell is what the STATE column shows for a.
+func (a ActiveApplyData) stateCell() string {
+	if a.StateLabel != "" {
+		return a.StateLabel
+	}
+	return state.Label(a.State)
+}
+
+// displayState is the state a's row is colored by: running for an apply that
+// reads as running, otherwise its stored state.
+func (a ActiveApplyData) displayState() string {
+	if a.StateLabel != "" {
+		return state.Apply.Running
+	}
+	return a.State
 }
 
 // StatusListData contains data for rendering the status list.
@@ -1313,7 +1350,10 @@ func statusFilterPhrases(data StatusListData) []string {
 // request's filters by state. The counts come from the server unbounded by
 // limit, so the line stays truthful when the table below it is a truncated
 // page. Ordered by count descending (ties by state name) so the dominant
-// outcome reads first.
+// outcome reads first. The counts are of stored states, so a partly retrying
+// sharded apply counts as retrying here even where its row reads as running:
+// relabelling a row takes a progress read, and the counts cover applies that
+// are not on the page.
 func writeStatusStateSummary(counts map[string]int) {
 	if len(counts) == 0 {
 		return
@@ -1361,7 +1401,7 @@ func WriteStatusList(data StatusListData) {
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
 
-	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.displayState() })
 
 	writeStatusListFooter(data)
 }
@@ -1382,7 +1422,7 @@ func writeSectionedStatusList(data StatusListData) {
 		} else {
 			writeActiveStatusHeader(data, len(data.Active))
 			fmt.Println()
-			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.State })
+			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.displayState() })
 			if data.ActiveHasMore {
 				fmt.Printf("\n%sShowing the %d most recent active schema changes.%s\n", ANSIDim(), len(data.Active), ANSIReset())
 			}
@@ -1398,7 +1438,7 @@ func writeSectionedStatusList(data StatusListData) {
 	fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
-	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.displayState() })
 	writeStatusListFooter(data)
 }
 
@@ -1571,7 +1611,7 @@ func statusListColumns(data StatusListData, rows []ActiveApplyData) []statusColu
 		)
 	}
 	columns = append(columns,
-		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return state.Label(a.State) }},
+		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return a.stateCell() }},
 		statusColumn[ActiveApplyData]{header: "STARTED", value: func(a ActiveApplyData) string { return formatStartedAt(a.StartedAt) }},
 	)
 	columns = append(columns,

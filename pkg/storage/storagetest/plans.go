@@ -526,6 +526,36 @@ func TestPlans(t *testing.T, h Harness) {
 		assert.Equal(t, plan.DirectExecution, got.DirectExecution)
 	})
 
+	t.Run("RoundTripsShardNarrowing", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		// An apply of a plan narrowed to some of its shards reads the shards
+		// it runs on off the row, so a plan of every shard has to read back
+		// as no narrowing rather than as a narrowing to none.
+		for identifier, shards := range map[string][]string{
+			"plan_canary":     {"-80", "c0-"},
+			"plan_all_shards": nil,
+		} {
+			_, err := store.Plans().Create(ctx, &storage.Plan{
+				PlanIdentifier:   identifier,
+				Database:         "commerce",
+				DatabaseType:     storage.DatabaseTypeMySQL,
+				Repository:       "org/repo",
+				PullRequest:      123,
+				Environment:      "staging",
+				NarrowedToShards: shards,
+				CreatedAt:        time.Now().UTC().Truncate(time.Second),
+			})
+			require.NoError(t, err)
+
+			got, err := store.Plans().Get(ctx, identifier)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, shards, got.NarrowedToShards, identifier)
+		}
+	})
+
 	t.Run("DirectExecutionOptOutRoundTripsDistinctFromAbsent", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
