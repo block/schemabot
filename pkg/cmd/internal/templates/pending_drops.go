@@ -57,12 +57,12 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 			fmt.Println()
 		}
 		for _, copied := range target.Copies {
-			writePendingDropCopy(copied, target.Cleanup)
+			writePendingDropCopy(copied, target)
 		}
 	}
 }
 
-func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
+func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) {
 	fmt.Printf("  %s\n", ui.TerminalSafeLine(copied.Table))
 	if copied.DropID != "" {
 		fmt.Printf("    ID:          %s\n", ui.TerminalSafeLine(copied.DropID))
@@ -86,7 +86,7 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
 	case !expiresOK:
 		fmt.Println("    Expires:     unknown")
 	case !expiresAt.After(ui.NowFunc()):
-		fmt.Printf("    Expires:     due now (%s)%s\n", expiresAt.UTC().Format("2006-01-02 15:04 UTC"), dueCleanupNote(cleanup))
+		fmt.Printf("    Expires:     due now (%s)%s\n", expiresAt.UTC().Format("2006-01-02 15:04 UTC"), dueNote(copied, target))
 	default:
 		fmt.Printf("    Expires:     in %s (%s)\n", ui.FormatHumanDuration(expiresAt.Sub(ui.NowFunc())), expiresAt.UTC().Format("2006-01-02 15:04 UTC"))
 	}
@@ -147,8 +147,33 @@ func targetSuffix(resp *apitypes.PendingDropsResponse, target apitypes.PendingDr
 	return ""
 }
 
-// dueCleanupNote says what the reporting deployment does with a copy whose
-// retention has expired. It speaks only for that deployment.
+// dueNote says what the reporting deployment does with a copy whose retention
+// has expired. Cleaners skip a recorded copy, so its expiry policy speaks for
+// it instead of the cleaner's mode.
+func dueNote(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) string {
+	if copied.Recorded {
+		return dueExpiryNote(target.Expiry)
+	}
+	return dueCleanupNote(target.Cleanup)
+}
+
+// dueExpiryNote says what the reporting deployment does with an expired copy
+// a control plane recorded. It speaks only for that deployment.
+func dueExpiryNote(expiry string) string {
+	switch expiry {
+	case apitypes.PendingDropsCleanupDrops:
+		return ". This deployment drops it with the rest of its drop."
+	case apitypes.PendingDropsCleanupDryRun:
+		return ". This deployment's expiry runs in dry-run mode, so it keeps the table."
+	case apitypes.PendingDropsCleanupOff:
+		return ". This deployment does not drop it."
+	default:
+		return ""
+	}
+}
+
+// dueCleanupNote says what the reporting deployment's cleaner does with a copy
+// whose retention has expired. It speaks only for that deployment.
 func dueCleanupNote(cleanup string) string {
 	switch cleanup {
 	case apitypes.PendingDropsCleanupDrops:

@@ -145,8 +145,13 @@ type TernClient interface {
 	// server takes. The data plane checks the copy against its own pending
 	// drops policy: its retention, by the target's clock, and its cleanup.
 	//
+	// The data plane cannot see a control plane's leases, so the caller must
+	// hold the drop's lease for the whole call, and should pin the server it
+	// expects with expected_server_identity.
+	//
 	// A refusal changes nothing and is reported in the response, not as an
-	// error. A target whose engine has no pending drops quarantine returns
+	// error. A request that names no copy returns INVALID_ARGUMENT, a target
+	// whose engine has no pending drops quarantine returns
 	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
 	// UNIMPLEMENTED.
 	DropPendingDrop(ctx context.Context, in *DropPendingDropRequest, opts ...grpc.CallOption) (*DropPendingDropResponse, error)
@@ -618,8 +623,13 @@ type TernServer interface {
 	// server takes. The data plane checks the copy against its own pending
 	// drops policy: its retention, by the target's clock, and its cleanup.
 	//
+	// The data plane cannot see a control plane's leases, so the caller must
+	// hold the drop's lease for the whole call, and should pin the server it
+	// expects with expected_server_identity.
+	//
 	// A refusal changes nothing and is reported in the response, not as an
-	// error. A target whose engine has no pending drops quarantine returns
+	// error. A request that names no copy returns INVALID_ARGUMENT, a target
+	// whose engine has no pending drops quarantine returns
 	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
 	// UNIMPLEMENTED.
 	DropPendingDrop(context.Context, *DropPendingDropRequest) (*DropPendingDropResponse, error)

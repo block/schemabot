@@ -144,8 +144,13 @@ service Tern {
   // server takes. The data plane checks the copy against its own pending
   // drops policy: its retention, by the target's clock, and its cleanup.
   //
+  // The data plane cannot see a control plane's leases, so the caller must
+  // hold the drop's lease for the whole call, and should pin the server it
+  // expects with expected_server_identity.
+  //
   // A refusal changes nothing and is reported in the response, not as an
-  // error. A target whose engine has no pending drops quarantine returns
+  // error. A request that names no copy returns INVALID_ARGUMENT, a target
+  // whose engine has no pending drops quarantine returns
   // FAILED_PRECONDITION, and a data plane that predates this RPC returns
   // UNIMPLEMENTED.
   rpc DropPendingDrop(DropPendingDropRequest) returns (DropPendingDropResponse) {
@@ -529,8 +534,12 @@ message ListPendingDropsResponse {
   // cleaner drops it. It is zero when the deployment does not report it.
   int64 retention_seconds = 3;
   // cleanup says what the deployment's cleaner does with a copy once its
-  // retention expires.
+  // retention expires. Cleaners skip recorded copies.
   PendingDropsCleanup cleanup = 4;
+  // expiry says what the deployment does with a recorded copy once its
+  // retention expires: a control plane recorded it and expires it itself,
+  // whatever the cleaner's mode for this target.
+  PendingDropsCleanup expiry = 5;
 }
 
 // PendingDropsCleanup is what a deployment's cleaner does with an expired copy.
@@ -569,6 +578,9 @@ message PendingDropCopy {
   // It is empty when the log has no record of the copy, or recorded it before
   // drop identifiers existed.
   string drop_id = 8;
+  // recorded is true when a control plane recorded the copy as one it
+  // expires itself, so the deployment's expiry, not its cleaner, drops it.
+  bool recorded = 9;
 }
 
 // RestorePendingDropRequest names the copy to restore and the quarantine log
@@ -652,6 +664,10 @@ message DropPendingDropRequest {
   string table = 6;
   // drop_id names the drop the caller expects the copy to belong to.
   string drop_id = 7;
+  // expected_server_identity, when set, is the server_identity the caller
+  // expects the copy's server to have. The drop is refused with
+  // SERVER_CHANGED, changing nothing, when the target reaches another server.
+  string expected_server_identity = 8;
 }
 enum DropPendingDropRefusal {
   // The drop was not refused.
@@ -674,6 +690,8 @@ enum DropPendingDropRefusal {
   // A cleanup pass, restore, or other drop held the server's lock for the
   // whole wait.
   DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 7;
+  // The target reached a server other than expected_server_identity.
+  DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED = 8;
 }
 message DropPendingDropResponse {
   // refusal is set when nothing changed.

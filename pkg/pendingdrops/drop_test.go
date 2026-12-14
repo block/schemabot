@@ -31,7 +31,9 @@ func TestDropRejectsAnIncompleteRequest(t *testing.T) {
 	}
 }
 
-// Only a deployment whose cleanup drops lets a drop reach the server.
+// Only a deployment whose cleanup drops lets a drop reach the server. A
+// deployment that keeps copies is refused as such whether or not it reports a
+// retention.
 func TestDropRefusesAPolicyThatKeepsCopies(t *testing.T) {
 	for _, tc := range []struct {
 		cleanup CleanupMode
@@ -41,8 +43,12 @@ func TestDropRefusesAPolicyThatKeepsCopies(t *testing.T) {
 		{CleanupDryRun, ErrCleanupDryRun},
 		{CleanupUnreported, ErrCleanupOff},
 	} {
-		req := DropRequest{SourceSchema: "shop", Table: "20260101000000000_users", DropID: "drop-id", Retention: time.Hour, Cleanup: tc.cleanup}
-		_, err := Drop(t.Context(), nil, slog.Default(), req)
-		require.ErrorIs(t, err, tc.want)
+		for _, retention := range []time.Duration{time.Hour, 0} {
+			req := DropRequest{SourceSchema: "shop", Table: "20260101000000000_users", DropID: "drop-id", Retention: retention, Cleanup: tc.cleanup}
+			_, err := Drop(t.Context(), nil, slog.Default(), req)
+			var refused *RefusedError
+			require.ErrorAs(t, err, &refused, "cleanup %d, retention %s", tc.cleanup, retention)
+			require.ErrorIs(t, err, tc.want)
+		}
 	}
 }

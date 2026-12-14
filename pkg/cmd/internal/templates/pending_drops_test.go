@@ -60,6 +60,47 @@ func TestDueCleanupNote(t *testing.T) {
 	}
 }
 
+// Cleaners skip a copy a control plane recorded, so a recorded copy past its
+// retention reports the deployment's expiry, not its cleaner's mode. A target
+// whose cleaner is off for this deployment still drops a recorded copy when
+// its expiry drops.
+func TestWritePendingDropsReportsTheExpiryOfARecordedCopy(t *testing.T) {
+	pinPendingDropsNow(t)
+	out := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{
+			Database: "shop", Environment: "staging",
+			Targets: []apitypes.PendingDropsTarget{{
+				QuarantineEnabled: true,
+				Cleanup:           apitypes.PendingDropsCleanupOff,
+				Expiry:            apitypes.PendingDropsCleanupDrops,
+				Copies: []apitypes.PendingDropCopy{
+					{
+						Table: "20261201090000000_users", DropID: "drop-3e9b0c7d21a4f586", QuarantinedAt: "2026-12-01T09:00:00Z", ExpiresAt: "2026-12-08T09:00:00Z",
+						SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Recorded: true,
+					},
+					{Table: "20261201080000000__orders_new", QuarantinedAt: "2026-12-01T08:00:00Z", ExpiresAt: "2026-12-08T08:00:00Z"},
+				},
+			}},
+		})
+	})
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). This deployment drops it with the rest of its drop.\n")
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 08:00 UTC). This deployment does not drop it.\n",
+		"a copy no control plane recorded still reports the cleaner's mode")
+}
+
+// A recorded copy past its retention says what the deployment's expiry will do
+// with it.
+func TestDueExpiryNote(t *testing.T) {
+	for expiry, want := range map[string]string{
+		apitypes.PendingDropsCleanupDrops:  ". This deployment drops it with the rest of its drop.",
+		apitypes.PendingDropsCleanupDryRun: ". This deployment's expiry runs in dry-run mode, so it keeps the table.",
+		apitypes.PendingDropsCleanupOff:    ". This deployment does not drop it.",
+		"":                                 "",
+	} {
+		assert.Equal(t, want, dueExpiryNote(expiry), expiry)
+	}
+}
+
 // With nothing quarantined, the operator also learns when the quarantine is
 // off, because then a DROP TABLE is not recoverable at all.
 func TestWritePendingDropsEmpty(t *testing.T) {
