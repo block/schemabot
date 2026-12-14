@@ -14,13 +14,14 @@ import (
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
+	"google.golang.org/protobuf/proto"
 )
 
 // unplannedMemberDetail is the detail a plan response gives for a member that
 // could not be planned, with what to do next. The raw error can carry dial
 // failures and internal hostnames, so it is logged with the member rather
 // than returned.
-const unplannedMemberDetail = "could not be planned; see server logs for the cause, then plan again"
+const unplannedMemberDetail = "could not be planned. See server logs for the cause, then plan again"
 
 // unplannedDetail is the attention detail for a member that could not be
 // planned. A member the engine refused for the declared schema gets the
@@ -55,7 +56,7 @@ func MemberRefusalDetail(err error) (string, bool) {
 // notPlannedBesideErroredPrimaryDetail is the detail a plan response gives
 // for a member that was not planned because the primary's plan reported
 // errors, which the response carries.
-const notPlannedBesideErroredPrimaryDetail = "not planned, because the primary's plan reported errors; fix them, then plan again"
+const notPlannedBesideErroredPrimaryDetail = "not planned, because the primary's plan reported errors. Fix them, then plan again"
 
 // divergedMemberDetail is the detail a plan response gives for a member whose
 // own plan differs from the primary plan it is expected to mirror, with what
@@ -63,7 +64,7 @@ const notPlannedBesideErroredPrimaryDetail = "not planned, because the primary's
 // out is a narrowed apply: of this member when it lacks the change, or of the
 // others when it already has it. selector is what --target accepts for it.
 func divergedMemberDetail(selector string) string {
-	return fmt.Sprintf("its live schema differs from the primary's, so the primary's plan does not describe it; apply each target on its own with --target until they match (this one is --target %s), then plan again", selector)
+	return fmt.Sprintf("its live schema differs from the primary's, so the primary's plan does not describe it. Apply each target on its own with --target until they match (this one is --target %s), then plan again", selector)
 }
 
 // planRollout plans the other members of a rollout for a plan requested
@@ -111,14 +112,14 @@ func (s *Service) planRollout(ctx context.Context, req PlanRequest, primaryPlan 
 	// itself.
 	primary := routing.ExecutionTarget{Deployment: planResp.Deployment, Target: planResp.Target, Namespaces: planResp.SelectedNamespaces}
 	if primary.MemberID() != targets[0].MemberID() {
-		return nil, fmt.Errorf("plan %s for %s/%s was made for rollout member %s, not the rollout primary %s; the other members are planned only beside the primary's plan",
+		return nil, fmt.Errorf("plan %s for %s/%s was made for rollout member %s, not the rollout primary %s. The other members are planned only beside the primary's plan",
 			primaryPlan.GetPlanId(), req.Database, req.Environment, primary.MemberID(), targets[0].MemberID())
 	}
 	rollup, err := s.planRolloutMembers(ctx, req, primaryPlan, primary, targets)
 	if err != nil {
 		return nil, err
 	}
-	rollout := planRolloutResponse(rollup, "database", req.Database, "environment", req.Environment, "plan_id", primaryPlan.GetPlanId())
+	rollout := PlanRolloutResponse(rollup, "database", req.Database, "environment", req.Environment, "plan_id", primaryPlan.GetPlanId())
 	rollout.ShapeRefusal = rolloutShapeRefusal(req.Database, req.Environment, targets)
 	rollout.UnmatchedDropTables = rollup.UnmatchedDropTables()
 	rollout.IgnoredManagedNamespaces = rollup.IgnoredManagedNamespaces()
@@ -194,11 +195,11 @@ func unplannedMemberApplyOutcome(planning MemberPlanning) string {
 	return "the plan lists it as needing attention, and the CLI refuses a rollout-wide apply until it is planned"
 }
 
-// planRolloutResponse groups a rollout's members by the plan each would run,
+// PlanRolloutResponse groups a rollout's members by the plan each would run,
 // one group per distinct plan with the primary's first, and lists the members
 // an apply cannot run on as planned.
 //
-// Members are grouped on the plan fingerprint, which two members share exactly
+// Members are grouped on the work fingerprint, which two members share exactly
 // when their plans are the same work, together with the execution verdict each
 // change runs under and its reason (see planGroupKey). A member that errored has no
 // fingerprint and no plan, and a mirrored member that diverged would still run
@@ -207,7 +208,7 @@ func unplannedMemberApplyOutcome(planning MemberPlanning) string {
 // Each grouped member's table sizes are read from its own plan, not from its
 // group's, since a group's changes are its first member's. logAttrs identify
 // the plan in logs.
-func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRolloutResponse {
+func PlanRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRolloutResponse {
 	members := make([]routing.ExecutionTarget, len(rollup.Entries))
 	for i, e := range rollup.Entries {
 		members[i] = routing.ExecutionTarget{Deployment: e.Deployment, Target: e.Target}
@@ -221,6 +222,9 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		MultiTarget: IsMultiTargetRollout(members),
 	}
 	byPlan := make(map[string]*apitypes.PlanMemberGroupResponse, len(rollup.Entries))
+	// groupFirst is each group's first member, whose plan the group's Changes
+	// show.
+	groupFirst := make(map[*apitypes.PlanMemberGroupResponse]DeploymentRollupEntry, len(rollup.Entries))
 	var lint rolloutLintMerge
 	for i, e := range rollup.Entries {
 		switch e.Class {
@@ -242,11 +246,19 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 			plan := planResponseFromProto(&ternv1.PlanResponse{Changes: e.ChangeSet.Changes, Shards: e.ChangeSet.Shards})
 			group = &apitypes.PlanMemberGroupResponse{Primary: i == 0, Changes: plan.Changes, Shards: plan.Shards}
 			byPlan[key] = group
+			groupFirst[group] = e
 			resp.Groups = append(resp.Groups, group)
 		}
 		group.Members = append(group.Members, names[i])
+		group.MemberNamespaces = append(group.MemberNamespaces, e.WorkNamespace)
 		resp.TableSizes = append(resp.TableSizes, memberTableSizes(names[i], e, logAttrs...)...)
-		lint.add(names[i], e)
+		// A finding names the namespace it was raised in, and a member grouped
+		// under a schema of its own raised it in that schema, so it is read
+		// in the group's first member's words before the findings merge.
+		lint.add(names[i], e.InGroupOf(groupFirst[group]))
+	}
+	for _, g := range resp.Groups {
+		g.MemberNamespaces = GroupMemberNamespaces(g.MemberNamespaces)
 	}
 	// Each member was planned against its own live schema, so each raised its
 	// own findings. A mirrored rollout runs the primary's plan everywhere, and
@@ -268,6 +280,20 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		}
 	})
 	return resp
+}
+
+// GroupMemberNamespaces is the per-member namespace list a display group
+// shows: nil when every member runs its plan under the same namespace, since
+// the group's changes then name each member's own, and the list otherwise.
+// The CLI and the PR comment both read it, so they show a schema table for
+// the same groups.
+func GroupMemberNamespaces(namespaces []string) []string {
+	for _, ns := range namespaces {
+		if ns != namespaces[0] {
+			return namespaces
+		}
+	}
+	return nil
 }
 
 // rolloutLintMerge collects the advisory lint findings of every planned member
@@ -505,7 +531,7 @@ func planGroupKey(e DeploymentRollupEntry) string {
 			if tc.GetExecutionMode() == "" {
 				continue
 			}
-			verdicts = append(verdicts, strings.Join([]string{namespace, shard, tc.GetTableName(), tc.GetExecutionMode(), tc.GetModeReason()}, "\x00"))
+			verdicts = append(verdicts, strings.Join([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), tc.GetExecutionMode(), tc.GetModeReason()}, "\x00"))
 		}
 	}
 	for _, sc := range e.ChangeSet.Changes {
@@ -518,23 +544,23 @@ func planGroupKey(e DeploymentRollupEntry) string {
 	return ChangeLabelsKey(e) + "\x1e" + strings.Join(verdicts, "\x1e")
 }
 
-// ChangeLabelsKey is the entry's plan fingerprint together with the
+// ChangeLabelsKey is the entry's work fingerprint together with the
 // catalog-only label and the notes of every change. Each target proves a
 // change catalog-only against its own catalog, and notes what it found on
 // its own tables, so members that run the same DDL can differ in which
 // statements carry a label or a note. A group shows its first member's
 // labels and notes, so a display group keyed by this never shows one that
-// is not every member's. The fingerprint itself stays the work alone, which
-// is what drift and dedupe compare.
+// is not every member's. It is a display grouping key only: drift and dedupe
+// compare PlanFingerprint, for which the namespace is part of the work.
 func ChangeLabelsKey(e DeploymentRollupEntry) string {
 	var labeled []string
 	record := func(namespace, shard string, changes []*ternv1.TableChange) {
 		for _, tc := range changes {
 			if apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()) {
-				labeled = append(labeled, strings.Join([]string{namespace, shard, tc.GetTableName(), tc.GetDdl()}, "\x00"))
+				labeled = append(labeled, strings.Join([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), e.statementKey(tc.GetDdl())}, "\x00"))
 			}
 			if len(tc.GetNotes()) > 0 {
-				labeled = append(labeled, strings.Join(append([]string{namespace, shard, tc.GetTableName(), tc.GetDdl(), "notes"}, tc.GetNotes()...), "\x00"))
+				labeled = append(labeled, strings.Join(append([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), e.statementKey(tc.GetDdl()), "notes"}, tc.GetNotes()...), "\x00"))
 			}
 		}
 	}
@@ -545,7 +571,149 @@ func ChangeLabelsKey(e DeploymentRollupEntry) string {
 		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
 	}
 	slices.Sort(labeled)
-	return e.PlanFingerprint + "\x1d" + strings.Join(labeled, "\x1d")
+	return e.WorkFingerprint + "\x1d" + strings.Join(labeled, "\x1d")
+}
+
+// groupedNamespace is how a grouping key names one of the entry's namespaces:
+// the entry's sole namespace is left out, the way WorkFingerprint leaves it
+// out, so members that each hold the database under a namespace of their own
+// key the same when they run the same work.
+func (e DeploymentRollupEntry) groupedNamespace(namespace string) string {
+	if e.WorkNamespace != "" && namespace == e.WorkNamespace {
+		return ""
+	}
+	return namespace
+}
+
+// statementKey is how a grouping key names one of the entry's statements: by
+// the identity its work fingerprint keys it by, so members that write the same
+// statement under schemas of their own key it the same. A statement with no
+// recorded identity is named by its text.
+func (e DeploymentRollupEntry) statementKey(ddl string) string {
+	if identity, ok := e.StatementIdentities[ddl]; ok {
+		return identity
+	}
+	return ddl
+}
+
+// InGroupOf returns the entry as it reads in the display group that first
+// heads: its sole namespace is renamed to first's, and each statement is
+// written as first writes the statement with the same identity. A display
+// group merges each member's refusals, verdicts, and findings into its first
+// member's by namespace, table, and statement, so a member grouped under a
+// schema of its own is read in first's words before it is merged. A statement
+// first does not plan keeps its own text, and the merge then shows it apart.
+// The entry itself is not changed: its messages are cloned.
+func (e DeploymentRollupEntry) InGroupOf(first DeploymentRollupEntry) DeploymentRollupEntry {
+	from, to := e.WorkNamespace, first.WorkNamespace
+	if !readsUnderAnotherSchema(from, to) {
+		return e
+	}
+	// A statement's identity leaves its schema out, so two statements on
+	// tables of one name in different schemas share it. Each is matched in
+	// its own namespace, never across.
+	written := map[string]string{}
+	record := func(namespace string, changes []*ternv1.TableChange) {
+		for _, tc := range changes {
+			identity, ok := first.StatementIdentities[tc.GetDdl()]
+			if !ok {
+				continue
+			}
+			key := namespace + "\x00" + identity
+			if _, ok := written[key]; !ok {
+				written[key] = tc.GetDdl()
+			}
+		}
+	}
+	for _, sc := range first.ChangeSet.Changes {
+		record(sc.GetNamespace(), sc.GetTableChanges())
+	}
+	for _, sp := range first.ChangeSet.Shards {
+		record(sp.GetNamespace(), sp.GetChanges())
+	}
+	rename := func(ns string) string {
+		if ns == from {
+			return to
+		}
+		return ns
+	}
+	rewrite := func(namespace, ddl string) string {
+		identity, ok := e.StatementIdentities[ddl]
+		if !ok {
+			return ddl
+		}
+		if theirs, ok := written[namespace+"\x00"+identity]; ok {
+			return theirs
+		}
+		slog.Warn("display group member plans a statement its group's first member does not; the statement is shown apart",
+			"database_type", e.DatabaseType, "deployment", e.Deployment, "target", e.Target,
+			"group_deployment", first.Deployment, "group_target", first.Target)
+		return ddl
+	}
+	renameTables := func(changes []*ternv1.TableChange) []*ternv1.TableChange {
+		out := make([]*ternv1.TableChange, len(changes))
+		for i, tc := range changes {
+			if tc == nil {
+				continue
+			}
+			c := proto.CloneOf(tc)
+			c.Namespace = rename(c.GetNamespace())
+			c.Ddl = rewrite(c.GetNamespace(), c.GetDdl())
+			out[i] = c
+		}
+		return out
+	}
+	cs := tern.ChangeSet{
+		Changes: make([]*ternv1.SchemaChange, len(e.ChangeSet.Changes)),
+		Shards:  make([]*ternv1.ShardPlan, len(e.ChangeSet.Shards)),
+	}
+	for i, sc := range e.ChangeSet.Changes {
+		if sc == nil {
+			continue
+		}
+		c := proto.CloneOf(sc)
+		c.Namespace = rename(c.GetNamespace())
+		c.TableChanges = renameTables(sc.GetTableChanges())
+		cs.Changes[i] = c
+	}
+	for i, sp := range e.ChangeSet.Shards {
+		if sp == nil {
+			continue
+		}
+		c := proto.CloneOf(sp)
+		c.Namespace = rename(c.GetNamespace())
+		c.Changes = renameTables(sp.GetChanges())
+		cs.Shards[i] = c
+	}
+	e.ChangeSet = cs
+	lint := make([]*ternv1.LintViolation, len(e.LintViolations))
+	for i, v := range e.LintViolations {
+		if v == nil {
+			continue
+		}
+		c := proto.CloneOf(v)
+		c.Namespace = rename(c.GetNamespace())
+		lint[i] = c
+	}
+	e.LintViolations = lint
+	// Every statement of the entry is in its sole namespace, now to, so the
+	// rewritten texts are as distinct as the originals.
+	identities := make(map[string]string, len(e.StatementIdentities))
+	for ddl, identity := range e.StatementIdentities {
+		identities[rewrite(to, ddl)] = identity
+	}
+	e.StatementIdentities = identities
+	e.WorkNamespace = to
+	return e
+}
+
+// readsUnderAnotherSchema reports whether a member whose sole namespace is
+// from reads differently in a group whose first member's is to. A member with
+// no sole namespace keyed every name into its work, so it groups only with
+// members that name the same ones, and a member already under to is read as
+// it is.
+func readsUnderAnotherSchema(from, to string) bool {
+	return from != "" && to != "" && from != to
 }
 
 // RolloutUnrenderedError refuses a rollout-wide plan or apply of an
@@ -560,7 +728,7 @@ type RolloutUnrenderedError struct {
 }
 
 func (e *RolloutUnrenderedError) Error() string {
-	return fmt.Sprintf("%s/%s has %d rollout members, and this client does not show the plan of each one; upgrade the schemabot CLI to plan or apply a multi-target environment, or plan and apply one member with its target",
+	return fmt.Sprintf("%s/%s has %d rollout members, and this client does not show the plan of each one. Upgrade the schemabot CLI to plan or apply a multi-target environment, or plan and apply one member with its target",
 		e.Database, e.Environment, e.Members)
 }
 

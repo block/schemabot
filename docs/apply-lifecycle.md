@@ -378,7 +378,7 @@ Content-Type: application/json
 
 ```json
 {
-  "error": "apply rejected: stored plan plan-example-42 contains unsafe change for table \"old_orders\": DROP TABLE removes all data; retry with allow_unsafe=true",
+  "error": "apply rejected: stored plan plan-example-42 contains unsafe change for table \"old_orders\": DROP TABLE removes all data. Retry with allow_unsafe=true",
   "error_code": "unsafe_opt_in_required"
 }
 ```

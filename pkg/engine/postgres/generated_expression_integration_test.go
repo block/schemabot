@@ -55,7 +55,7 @@ CREATE INDEX notes_search_idx ON notes USING gin (search);`,
 	for _, sc := range result.Changes {
 		changes = append(changes, sc.TableChanges...)
 	}
-	require.Len(t, changes, 2, "only the expression change and the column add are planned; the index is untouched")
+	require.Len(t, changes, 2, "only the expression change and the column add are planned. The index is untouched")
 
 	byDDL := map[string]engine.TableChange{}
 	for _, tc := range changes {

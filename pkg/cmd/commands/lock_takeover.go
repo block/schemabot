@@ -47,14 +47,14 @@ func lockHolderData(database, dbType string, lock *client.LockInfo) templates.Lo
 // could not be held to the lock it was given for.
 func errLockTakeoverUnidentified(database, dbType string, lock *client.LockInfo, notDone, instead string) error {
 	return fmt.Errorf("the lock on %s (%s) is held by %s, and this SchemaBot server does not report lock IDs, "+
-		"so the lock released could not be checked against the one you approve; %s. Add -y to %s without asking, "+
+		"so the lock released could not be checked against the one you approve, and %s. Add -y to %s without asking, "+
 		"or upgrade the server", database, dbType, ui.TerminalSafeLine(lock.Owner), notDone, instead)
 }
 
 // errLockChangedSincePrompt is the refusal for a forced command whose lock is
 // no longer the one the prompt named when it goes to release it.
 func errLockChangedSincePrompt(database, dbType string, lock *client.LockInfo) error {
-	return fmt.Errorf("the lock on %s (%s) is now held by %s, a lock you were not shown, so nothing was changed; run the command again to review it",
+	return fmt.Errorf("the lock on %s (%s) is now held by %s, a lock you were not shown, so nothing was changed. Run the command again to review it",
 		database, dbType, ui.TerminalSafeLine(lock.Owner))
 }
 
@@ -77,13 +77,13 @@ func errLockReplacedSinceChecked(ep, database, dbType, notDone string, showLoadi
 	case err != nil:
 		slog.Warn("could not read the lock held now after a forced release was refused because the lock was taken again; the refusal will not name the holder",
 			"database", database, "database_type", dbType, "error", err)
-		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, so %s; run the command again to review the lock held now",
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, so %s. Run the command again to review the lock held now",
 			database, dbType, notDone)
 	case current == nil:
-		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, and no lock is held on it now, so %s; run the command again if you still need to",
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, and no lock is held on it now, so %s. Run the command again if you still need to",
 			database, dbType, notDone)
 	default:
-		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked and is now held by %s, so %s; run the command again to review it",
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked and is now held by %s, so %s. Run the command again to review it",
 			database, dbType, ui.TerminalSafeLine(current.Owner), notDone)
 	}
 	return &refusalError{text: text, cause: cause}

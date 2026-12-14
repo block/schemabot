@@ -33,6 +33,12 @@ type planCommentSlot struct {
 	// PlanIDs names the stored plans the comment renders, which are recorded
 	// as shown once the comment posts.
 	PlanIDs []string
+	// UnlessNewerPlanThan, when set, is the stored plan the comment renders,
+	// and the comment posts only while no plan of the same database and
+	// environment stored after it has begun posting its own comment. A plan
+	// that a newer one made obsolete then never posts last and retires the
+	// newer comment (see newerPlanBeganPosting).
+	UnlessNewerPlanThan *storage.Plan
 }
 
 // environmentScope canonicalizes the slot's environments (sorted,
@@ -71,6 +77,7 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 		return
 	}
 
+	verifyStart := time.Now()
 	info, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
 		h.logger.Error("could not verify plan comment target", "repo", repo, "pr", pr, "error", err)
@@ -104,18 +111,48 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 		h.postComment(repo, pr, installationID, body)
 		return
 	}
+	if slot.UnlessNewerPlanThan != nil && h.newerPlanBeganPosting(ctx, slot.UnlessNewerPlanThan) {
+		return
+	}
+
+	verifyMS := time.Since(verifyStart).Milliseconds()
 
 	var nodeID string
+	var postedBytes int
+	var fitMS, createMS int64
+	var postAttempted bool
+	publishStart := time.Now()
 	commentID, err := h.publishPlans(ctx, slot.PlanIDs, func() (int64, error) {
-		id, node, postErr := client.CreateIssueComment(ctx, repo, pr, h.renderPRComment(repo, pr, slot.soleEnvironment(), body))
+		postAttempted = true
+		fitStart := time.Now()
+		fitted := h.renderPRComment(repo, pr, slot.soleEnvironment(), body)
+		fitMS, postedBytes = time.Since(fitStart).Milliseconds(), len(fitted)
+		createStart := time.Now()
+		id, node, postErr := client.CreateIssueComment(ctx, repo, pr, fitted)
+		createMS = time.Since(createStart).Milliseconds()
 		nodeID = node
 		return id, postErr
 	}, "repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType, "head_sha", slot.HeadSHA)
+	publishMS := time.Since(publishStart).Milliseconds()
 	if err != nil {
-		h.logger.Error("failed to post plan comment",
-			"repo", repo, "pr", pr, "installation_id", installationID, "error", err)
+		attrs := []any{"repo", repo, "pr", pr, "installation_id", installationID,
+			"rendered_bytes", len(body), "post_attempted", postAttempted, "verify_ms", verifyMS}
+		if postAttempted {
+			// Only a post that ran has fit and create timings; a zero would
+			// otherwise read as a fast GitHub call.
+			attrs = append(attrs, "posted_bytes", postedBytes, "fit_ms", fitMS, "create_ms", createMS)
+		}
+		h.logger.Error("failed to post plan comment", append(attrs, "publish_ms", publishMS, "error", err)...)
 		return
 	}
+	// verify_ms is the PR re-read that proves the head current plus the check
+	// that the PR's target is still eligible, fit_ms the check against
+	// GitHub's size cap, create_ms the GitHub call itself, and publish_ms all
+	// of publishing, including recording the plans as posted.
+	h.logger.Info("plan comment posted",
+		"repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType,
+		"head_sha", slot.HeadSHA, "comment_id", commentID, "rendered_bytes", len(body), "posted_bytes", postedBytes,
+		"verify_ms", verifyMS, "fit_ms", fitMS, "create_ms", createMS, "publish_ms", publishMS)
 
 	posted := &storage.PlanComment{
 		Repository:       repo,
@@ -679,7 +716,7 @@ func planRenderedByPlanComment(plan *storage.Plan, comment *storage.PlanComment)
 	return storage.CanonicalKey(plan.Database) == storage.CanonicalKey(comment.DatabaseName) &&
 		storage.CanonicalKey(plan.DatabaseType) == storage.CanonicalKey(comment.DatabaseType) &&
 		plan.HeadSHA == comment.HeadSHA &&
-		planCommentCoversStoredEnvironment(comment, plan.Environment)
+		planCommentScopeCovers(comment.EnvironmentScope, plan.Environment)
 }
 
 // applyTargetsPlanCommentScope reports whether the apply targets the
@@ -687,7 +724,7 @@ func planRenderedByPlanComment(plan *storage.Plan, comment *storage.PlanComment)
 func applyTargetsPlanCommentScope(apply *storage.Apply, comment *storage.PlanComment) bool {
 	return storage.CanonicalKey(apply.Database) == storage.CanonicalKey(comment.DatabaseName) &&
 		storage.CanonicalKey(apply.DatabaseType) == storage.CanonicalKey(comment.DatabaseType) &&
-		planCommentCoversStoredEnvironment(comment, apply.Environment)
+		planCommentScopeCovers(comment.EnvironmentScope, apply.Environment)
 }
 
 // newerPlanCommentShownAtApply reports whether a comment recorded after
@@ -697,7 +734,7 @@ func applyTargetsPlanCommentScope(apply *storage.Apply, comment *storage.PlanCom
 // minimized nor deleted by then; a comment retired since still counts.
 func newerPlanCommentShownAtApply(comments []*storage.PlanComment, prior *storage.PlanComment, apply *storage.Apply) bool {
 	for _, c := range comments {
-		if c.ID <= prior.ID || !planCommentCoversStoredEnvironment(c, apply.Environment) {
+		if c.ID <= prior.ID || !planCommentScopeCovers(c.EnvironmentScope, apply.Environment) {
 			continue
 		}
 		if c.CreatedAt.Before(apply.CreatedAt) && planCommentStillShownAt(c, apply.CreatedAt) {
@@ -717,14 +754,6 @@ func planCommentStillShownAt(comment *storage.PlanComment, t time.Time) bool {
 		}
 	}
 	return true
-}
-
-// planCommentCoversStoredEnvironment reports whether the comment renders the
-// plan for an environment read from storage. Applies and plans store their
-// environment folded to lower case while the comment keeps the configured
-// casing, so both sides are folded before planCommentScopeCovers compares them.
-func planCommentCoversStoredEnvironment(comment *storage.PlanComment, environment string) bool {
-	return planCommentScopeCovers(storage.CanonicalKey(comment.EnvironmentScope), storage.CanonicalKey(environment))
 }
 
 // minimizeSupersededPlanComment collapses a superseded plan comment in the PR

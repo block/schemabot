@@ -39,7 +39,7 @@ func RenderFreezeOverrideApprovalRefused(reason string) string {
 // completed, for a cause that is not the commenter's and may pass: a read
 // failed. Nothing was approved.
 func RenderFreezeOverrideApprovalFailed(problem string) string {
-	return glyph.Attention + " Nothing was approved. " + problem + " Try again; if it persists, the SchemaBot server logs have the cause."
+	return glyph.Attention + " Nothing was approved. " + problem + " Try again. If it persists, the SchemaBot server logs have the cause."
 }
 
 // RenderFreezeOverrideApprovalUnavailable renders an approval that no retry
