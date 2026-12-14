@@ -698,12 +698,19 @@ func TestEngine_ResumeDropPhase_RecognizesItsCopyAfterARestart(t *testing.T) {
 	host, username, password, database, err := parseDSN(dsn)
 	require.NoError(t, err, "parse DSN")
 
+	var eng *Engine
 	attempt := func(applyIdentifier string) error {
-		eng := engineForApply(t, dsn, applyIdentifier)
+		eng = engineForApply(t, dsn, applyIdentifier)
 		return eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `durable_orders`")
+	}
+	reportedCopies := func() []engine.MovedCopy {
+		progress, err := eng.Progress(t.Context(), &engine.ProgressRequest{Database: database})
+		require.NoError(t, err)
+		return progress.MovedCopies
 	}
 
 	require.NoError(t, attempt("apply-orders"), "the first attempt quarantines the table")
+	firstReport := reportedCopies()
 	copies := listQuarantinedTables(t, db)
 	require.Len(t, copies, 2, "the copy and the quarantine log: %v", copies)
 	recorded, err := pendingdrops.RecordedQuarantines(t.Context(), db, "apply-orders", database, "durable_orders")
@@ -711,8 +718,21 @@ func TestEngine_ResumeDropPhase_RecognizesItsCopyAfterARestart(t *testing.T) {
 	require.Len(t, recorded, 1, "the log names the copy before anything else reads it")
 	assert.Contains(t, copies, recorded[0].QuarantineTable)
 
+	quarantinedAt, ok := pendingdrops.ParseTimestamp(recorded[0].QuarantineTable)
+	require.True(t, ok, "the copy's name carries its quarantine time: %s", recorded[0].QuarantineTable)
+	want := []engine.MovedCopy{{
+		SourceSchema:     database,
+		SourceTable:      "durable_orders",
+		QuarantineSchema: pendingdrops.Database,
+		QuarantineTable:  recorded[0].QuarantineTable,
+		DropID:           engine.PendingDropID("apply-orders", database, "durable_orders"),
+		QuarantinedAt:    quarantinedAt,
+	}}
+	assert.Equal(t, want, firstReport, "the attempt that moved the table reports its copy")
+
 	require.NoError(t, attempt("apply-orders"), "a fresh engine for the same apply skips the table it already quarantined")
 	assert.Len(t, listQuarantinedTables(t, db), 2, "the table is quarantined exactly once")
+	assert.Equal(t, want, reportedCopies(), "the replay reports the copy it found, with the drop ID the record was written with")
 
 	err = attempt("apply-other")
 	require.Error(t, err)
@@ -783,12 +803,42 @@ func TestEngine_DropPhase_RefusesToQuarantineWhenTheLogCannotBeWritten(t *testin
 	eng := engineForApply(t, dsn, "apply-a")
 	err = eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `probe_keep`")
 	require.Error(t, err, "the drop must fail when the quarantine log cannot be written")
-	assert.Contains(t, err.Error(), "record which apply quarantines the DROP TABLE targets before moving them")
+	assert.Contains(t, err.Error(), "record which apply quarantines the tables before moving them")
 
 	exists, err := tableExistsInSchema(t.Context(), db, database, "probe_keep")
 	require.NoError(t, err)
 	assert.True(t, exists, "the table stays in place when its quarantine cannot be recorded")
 	assert.Equal(t, []string{"log_base", pendingdrops.LogTable}, listQuarantinedTables(t, db), "no copy lands in pending drops")
+}
+
+// A DROP TABLE whose move a final settle fenced, because its apply settled
+// before the move started, fails and leaves the table in place: a data plane
+// that resumes the DROP phase after its apply settled cannot rename.
+func TestEngine_DropPhase_RefusesAMoveASettleFenced(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE `fenced_orders` (id INT PRIMARY KEY AUTO_INCREMENT)")
+	require.NoError(t, err, "create fenced_orders")
+	host, username, password, database, err := parseDSN(dsn)
+	require.NoError(t, err, "parse DSN")
+
+	settled, err := pendingdrops.Settle(t.Context(), db, slog.Default(), pendingdrops.SettleRequest{
+		Database: database, Environment: "staging", SourceSchema: database, SourceTable: "fenced_orders",
+		DropID: engine.PendingDropID("apply-a", database, "fenced_orders"), Mode: pendingdrops.SettleFinal,
+	})
+	require.NoError(t, err)
+	require.True(t, settled.Fenced, "the settle fenced the move")
+
+	eng := engineForApply(t, dsn, "apply-a")
+	err = eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `fenced_orders`")
+	require.ErrorIs(t, err, pendingdrops.ErrMoveFenced)
+
+	exists, err := tableExistsInSchema(t.Context(), db, database, "fenced_orders")
+	require.NoError(t, err)
+	assert.True(t, exists, "the table stays in place")
+	assert.Equal(t, []string{pendingdrops.LogTable}, listQuarantinedTables(t, db), "no copy lands in pending drops")
 }
 
 // A DROP TABLE target that is missing is resolved against the target's
@@ -841,6 +891,26 @@ func TestEngine_Apply_RecordsWhichApplyQuarantinedTheTable(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, recorded, 1)
 	assert.Contains(t, listQuarantinedTables(t, db), recorded[0].QuarantineTable, "the record names the copy that holds the table")
+
+	quarantinedAt, ok := pendingdrops.ParseTimestamp(recorded[0].QuarantineTable)
+	require.True(t, ok, "the copy's name carries its quarantine time: %s", recorded[0].QuarantineTable)
+	want := []engine.MovedCopy{{
+		SourceSchema:     "testdb",
+		SourceTable:      "apply_drops_me",
+		QuarantineSchema: pendingdrops.Database,
+		QuarantineTable:  recorded[0].QuarantineTable,
+		DropID:           engine.PendingDropID("apply-drops-me", "testdb", "apply_drops_me"),
+		QuarantinedAt:    quarantinedAt,
+	}}
+	progress, err := eng.Progress(t.Context(), &engine.ProgressRequest{Database: "testdb"})
+	require.NoError(t, err)
+	assert.Equal(t, want, progress.MovedCopies, "progress reports the copy the drop moved")
+
+	eng.Drain()
+	drained, err := eng.Progress(t.Context(), &engine.ProgressRequest{Database: "testdb"})
+	require.NoError(t, err)
+	assert.Equal(t, engine.StateCompleted, drained.State)
+	assert.Equal(t, want, drained.MovedCopies, "the drained outcome still reports the copy")
 }
 
 // waitFor polls condition until it holds or the deadline passes.
@@ -1081,10 +1151,12 @@ func quarantineOvertakenBy(t *testing.T, db *sql.DB, dsn, lockedTables, overtaki
 // attempt of apply-overtaken moved `testdb`.`table` to quarantineTable.
 func recordEarlierCopy(t *testing.T, db *sql.DB, table, quarantineTable string) {
 	t.Helper()
-	require.NoError(t, pendingdrops.RecordQuarantines(t.Context(), db, slog.Default(), "apply-overtaken", []pendingdrops.QuarantinedTable{{
+	_, err := pendingdrops.RecordQuarantines(t.Context(), db, slog.Default(), "apply-overtaken", []pendingdrops.QuarantinedTable{{
 		SchemaName: "testdb", TableName: table,
 		QuarantineSchema: pendingdrops.Database, QuarantineTable: quarantineTable,
-	}}, time.Now()), "record the earlier attempt's copy of %s", table)
+		DropID: engine.PendingDropID("apply-overtaken", "testdb", table),
+	}}, time.Now())
+	require.NoError(t, err, "record the earlier attempt's copy of %s", table)
 }
 
 // A resume on an engine with no memory of the earlier attempt quarantines two
@@ -1438,4 +1510,54 @@ func TestFindRecordedCopy_ReturnsTheExistenceCheckFailure(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled, "the existence check's failure is returned, not read as a missing copy")
 	assert.Contains(t, err.Error(), "check recorded pending drops table `20260101000000000_unchecked_copy` exists")
 	assert.False(t, found)
+}
+
+// A control plane settles each table's move through the engine. The move
+// that landed comes back as moved with its copy, now recorded; a move of a
+// table the drop never reached comes back as never moved, fenced by a final
+// settle so it can never land afterwards.
+func TestEngine_SettlePendingDrop_ReportsWhatBecameOfEachMove(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+
+	for _, table := range []string{"settle_moved", "settle_unmoved"} {
+		_, err := db.ExecContext(t.Context(), "CREATE TABLE `"+table+"` (id INT PRIMARY KEY AUTO_INCREMENT)")
+		require.NoError(t, err, "create %s", table)
+	}
+	host, username, password, database, err := parseDSN(dsn)
+	require.NoError(t, err, "parse DSN")
+	eng := engineForApply(t, dsn, "apply-settle")
+	require.NoError(t, eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `settle_moved`"))
+	recorded, err := pendingdrops.RecordedQuarantines(t.Context(), db, "apply-settle", database, "settle_moved")
+	require.NoError(t, err)
+	require.Len(t, recorded, 1)
+
+	settle := func(table string) *engine.SettlePendingDropResult {
+		t.Helper()
+		result, err := eng.SettlePendingDrop(t.Context(), &engine.SettlePendingDropRequest{
+			Credentials:  &engine.Credentials{DSN: dsn},
+			Database:     database,
+			Environment:  "staging",
+			SourceSchema: database,
+			SourceTable:  table,
+			DropID:       engine.PendingDropID("apply-settle", database, table),
+			Mode:         engine.PendingDropSettleFinal,
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, result.ServerIdentity)
+		return result
+	}
+
+	moved := settle("settle_moved")
+	assert.Equal(t, engine.PendingDropSettleMoved, moved.Outcome)
+	assert.False(t, moved.Fenced)
+	assert.Equal(t, recorded[0].QuarantineTable, moved.Copy.Table)
+	assert.Equal(t, database, moved.Copy.SourceSchema)
+	assert.Equal(t, "settle_moved", moved.Copy.SourceTable)
+
+	unmoved := settle("settle_unmoved")
+	assert.Equal(t, engine.PendingDropSettleNeverMoved, unmoved.Outcome)
+	assert.True(t, unmoved.Fenced)
+	assert.Zero(t, unmoved.Copy)
 }

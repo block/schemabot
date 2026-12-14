@@ -107,6 +107,9 @@ func TestIssueCommentGateBlockParity(t *testing.T) {
 		{name: "rollback misplaced defer-cutover", comment: "schemabot rollback apply_123 -e production --defer-cutover -t alpha", want: issueCommentGateDeferCutover},
 		{name: "unsupported database", comment: "schemabot stop -e production -d accounts -t alpha", want: issueCommentGateDatabase},
 		{name: "unsupported target", comment: "schemabot apply-confirm -e production --target payments-002 -t alpha", want: issueCommentGateTarget},
+		{name: "unsupported shard", comment: "schemabot apply-confirm -e production --shard=-80 -t alpha", want: issueCommentGateShard},
+		{name: "shards pass on apply", comment: "schemabot apply -e production --shard=-80 --shard 80- -t alpha", want: issueCommentGatePass},
+		{name: "shard-narrowed plan missing environment", comment: "schemabot plan --shard=-80 -t alpha", want: issueCommentGateMissingEnvironment},
 		{name: "unsupported override", comment: `schemabot rollback apply_123 -e production --override "fix" -t alpha`, want: issueCommentGateOverride},
 		{name: "override passes on apply", comment: `schemabot apply -e production --override "fix" -t alpha`, want: issueCommentGatePass},
 		{name: "blank override reason", comment: `schemabot apply -e production --override "" -t alpha`, want: issueCommentGateOverrideReason},
@@ -759,7 +762,7 @@ func TestDurableIssueCommentDriverAnswersApplyThroughCore(t *testing.T) {
 	require.Empty(t, store.failed)
 	body := requireComment(t, comments, "environment-not-configured apply answer")
 	require.Contains(t, body, "## ❌ Apply Failed")
-	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+	require.Contains(t, body, "database `orders` environment `staging` is not configured on this server")
 }
 
 // A routed apply-confirm command must reach its own core, not apply's: the
@@ -779,7 +782,7 @@ func TestDurableIssueCommentDriverAnswersApplyConfirmThroughCore(t *testing.T) {
 	require.Empty(t, store.failed)
 	body := requireComment(t, comments, "environment-not-configured apply-confirm answer")
 	require.Contains(t, body, "## ❌ Apply-confirm Failed")
-	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+	require.Contains(t, body, "database `orders` environment `staging` is not configured on this server")
 }
 
 // A routed unlock command must reach the command core through the driver: with
@@ -1852,7 +1855,7 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneRetryFailure(t *testing.T)
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal unlock failure")
 	require.Contains(t, body, "Unlock Failed")
-	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	require.NotContains(t, body, "lock lookup failed")
 	require.Empty(t, comments, "the final attempt must post only one answer")
 }

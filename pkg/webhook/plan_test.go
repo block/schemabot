@@ -236,6 +236,35 @@ func TestBuildPlanCommentData_ShowsDropOfUnderscoreTable(t *testing.T) {
 	assert.Contains(t, comment, "DROP TABLE removes all data")
 }
 
+// A plan narrowed to shard -80 shows only what its apply runs there. Shard
+// 80- also drops a table, and the comment neither shows that statement nor
+// counts it as an unsafe change of this apply, because the apply never runs it
+// (UX-10).
+func TestPlanCommentOfShardNarrowedPlanShowsOnlyTheNamedShards(t *testing.T) {
+	schema := &ghclient.SchemaRequestResult{Database: "shop", Type: "mysql"}
+	addIndex := &apitypes.TableChangeResponse{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)", ChangeType: "alter"}
+	dropLegacy := &apitypes.TableChangeResponse{TableName: "legacy", DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true, UnsafeReason: "DROP TABLE removes all data"}
+	planResp := &apitypes.PlanResponse{
+		NarrowedToShards: []string{"-80"},
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace:    "shop",
+			TableChanges: []*apitypes.TableChangeResponse{addIndex, dropLegacy},
+		}},
+		Shards: []*apitypes.ShardPlanResponse{
+			{Namespace: "shop", Shard: "-80", Changes: []*apitypes.TableChangeResponse{addIndex}},
+			{Namespace: "shop", Shard: "80-", Changes: []*apitypes.TableChangeResponse{addIndex, dropLegacy}},
+		},
+	}
+	planResp.KeepNarrowedShards()
+
+	data := buildPlanCommentData(schema, planResp, "staging", "", "testuser", "", "")
+	comment := templates.RenderPlanComment(data)
+
+	assert.Contains(t, comment, "ADD INDEX `idx_status`")
+	assert.NotContains(t, comment, "DROP TABLE `legacy`", "shard 80- is left for later, so its drop is not shown")
+	assert.False(t, data.HasUnsafeChanges, "the apply of shard -80 runs no unsafe change")
+}
+
 // An unsafe change on a single shard (per-shard plan) is surfaced with its shard,
 // even when the collapsed namespace-level Changes don't carry it.
 func TestBuildPlanCommentData_PerShardUnsafe(t *testing.T) {
@@ -1135,7 +1164,7 @@ func TestUserFacingErrorHidesTheTransportErrorOfAnUnreachableRemoteDeployment(t 
 			Err:        status.Error(codes.Unavailable, dialFailure),
 		})
 
-		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.", got)
 		assert.NotContains(t, got, "10.1.2.3")
 	})
 	t.Run("a deployment without a target", func(t *testing.T) {
@@ -1144,13 +1173,13 @@ func TestUserFacingErrorHidesTheTransportErrorOfAnUnreachableRemoteDeployment(t 
 			Err:        status.Error(codes.Unavailable, dialFailure),
 		})
 
-		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie`. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie`. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.", got)
 		assert.NotContains(t, got, "10.1.2.3")
 	})
 	t.Run("a gRPC unavailable status", func(t *testing.T) {
 		got := userFacingError(fmt.Errorf("plan orders/staging: %w", status.Error(codes.Unavailable, dialFailure)))
 
-		assert.Equal(t, "SchemaBot could not reach the remote schema change service. Run the command again once the service is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.Equal(t, "SchemaBot could not reach the remote schema change service. Run the command again once the service is healthy. If it fails again, the SchemaBot server logs have the cause.", got)
 		assert.NotContains(t, got, "10.1.2.3")
 	})
 }
@@ -1167,7 +1196,7 @@ func TestUserFacingErrorHidesTheCauseOfAFailedDropTablesCheck(t *testing.T) {
 
 	got := userFacingError(err)
 
-	assert.Equal(t, "SchemaBot could not check whether an apply that may still resume needs a table listed under `drop_tables`, so the plan was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause.", got)
+	assert.Equal(t, "SchemaBot could not check whether an apply that may still resume needs a table listed under `drop_tables`, so the plan was refused. Run the command again. If it fails again, the SchemaBot server logs have the cause.", got)
 	assert.NotContains(t, got, "10.1.2.3")
 }
 

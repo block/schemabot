@@ -7,6 +7,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // RenderRollbackMissingArguments renders the message posted when `schemabot rollback`
@@ -53,6 +54,12 @@ func RenderUnsupportedTargetFlag(action string) string {
 	return fmt.Sprintf("The `--target` flag is not supported for `%s`. Only `plan` and `apply` take it.", action)
 }
 
+// RenderUnsupportedShardFlag renders the message posted when `--shard` is
+// supplied to a command that cannot be narrowed to some shards.
+func RenderUnsupportedShardFlag(action string) string {
+	return fmt.Sprintf("The `--shard` flag is not supported for `%s`. Only `plan` and `apply` take it.", action)
+}
+
 // RenderUnsupportedOverrideFlag renders the message posted when `--override`
 // is supplied to a command that no freeze can refuse.
 func RenderUnsupportedOverrideFlag(action string) string {
@@ -66,6 +73,16 @@ func RenderInvalidOverrideReason(action, problem string) string {
 	return fmt.Sprintf("Could not read `--override` on `%s`: %s. Give the reason in quotes, like `--override \"fix the index\"`.", action, problem)
 }
 
+// RenderShardMissingEnv renders the message posted when `--shard` is given
+// without `-e`. Shards belong to one environment's target, so the usage line
+// keeps the shards the caller typed and asks only for the environment. Each
+// shard is unvalidated text from the comment, so the usage line is a code span
+// it cannot break out of.
+func RenderShardMissingEnv(action string, shards []string) string {
+	return "`--shard` picks shards inside one environment, so it needs `-e` too.\n\n" +
+		"**Usage**: " + ui.CodeSpan(AppendShardFlags(fmt.Sprintf("schemabot %s -e <environment>", action), shards))
+}
+
 // RenderTargetMissingEnv renders the message posted when `--target` is given
 // without `-e`. A target is a member of one environment's rollout, so the
 // usage line keeps the target the caller typed and asks only for the
@@ -73,7 +90,7 @@ func RenderInvalidOverrideReason(action, problem string) string {
 // line is a code span it cannot break out of.
 func RenderTargetMissingEnv(action, target string) string {
 	return "`--target` picks a target inside one environment, so it needs `-e` too.\n\n" +
-		"**Usage**: " + inlineCode(fmt.Sprintf("schemabot %s -e <environment> --target %s", action, target))
+		"**Usage**: " + ui.CodeSpan(fmt.Sprintf("schemabot %s -e <environment> --target %s", action, target))
 }
 
 // StopCommandAcceptedData contains data for a PR comment stop acknowledgement.
@@ -153,12 +170,12 @@ func RenderControlMissingApplyID(cliName, command, environment string) string {
 // RenderStopCommandAccepted renders the acknowledgement posted when a PR
 // comment stop command records durable stop intent.
 func RenderStopCommandAccepted(data StopCommandAcceptedData) string {
-	statusLine := "Stop request accepted. SchemaBot will stop this schema change; status remains available from the PR progress comment or CLI."
+	statusLine := "Stop request accepted. SchemaBot will stop this schema change. The PR progress comment and the CLI show its status."
 	switch data.Status {
 	case apitypes.ControlStatusAlreadyRequested:
 		statusLine = "Stop was already requested. SchemaBot will keep the existing stop request pending until the operator owner finishes it."
 	case apitypes.ControlStatusStartWithdrawn:
-		statusLine = "The start requested earlier had not taken effect yet, so this stop withdrew it. The schema change stays stopped; start it again to resume."
+		statusLine = "The start requested earlier had not taken effect yet, so this stop withdrew it. The schema change stays stopped. Start it again to resume."
 	}
 
 	body := "## Stop Request Accepted\n\n" +
@@ -185,22 +202,22 @@ func RenderStartWithdrawn(data StartWithdrawnData) string {
 		body += fmt.Sprintf("**Stopped by**: @%s\n", data.StoppedBy)
 	}
 	if data.StoppedByFreeze != "" {
-		body += fmt.Sprintf("**Stopped by**: freeze %s\n", inlineCode(data.StoppedByFreeze))
+		body += fmt.Sprintf("**Stopped by**: freeze %s\n", ui.CodeSpan(data.StoppedByFreeze))
 		body += "\nA freeze that stops schema changes in this environment took effect before the start requested earlier did, so the start was withdrawn. " +
 			"The schema change stays stopped. Start it again after the freeze ends or is lifted, or add `--override` and your reason to the start command if it can't wait.\n"
 		return body
 	}
-	body += "\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped; start it again to resume.\n"
+	body += "\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped. Start it again to resume.\n"
 	return body
 }
 
 // RenderCancelCommandAccepted renders the acknowledgement posted when a PR
 // comment cancel command records durable cancel intent.
 func RenderCancelCommandAccepted(data CancelCommandAcceptedData) string {
-	statusLine := "Cancel request accepted. SchemaBot will permanently cancel this schema change; status remains available from the PR progress comment or CLI."
+	statusLine := "Cancel request accepted. SchemaBot will permanently cancel this schema change. The PR progress comment and the CLI show its status."
 	if data.DatabaseType == storage.DatabaseTypePostgres {
 		statusLine = "Cancel request accepted. SchemaBot will permanently cancel this schema change. " +
-			"A step that cannot be interrupted finishes first, and no step after it starts; if it is the last step, the schema change completes instead. " +
+			"A step that cannot be interrupted finishes first, and no step after it starts. If it is the last step, the schema change completes instead. " +
 			"Status remains available from the PR progress comment or CLI."
 	}
 	if data.Status == apitypes.ControlStatusAlreadyRequested {
@@ -223,7 +240,7 @@ func RenderCancelCommandAccepted(data CancelCommandAcceptedData) string {
 // RenderStartCommandAccepted renders the acknowledgement posted when a PR
 // comment start command records durable start intent.
 func RenderStartCommandAccepted(data StartCommandAcceptedData) string {
-	statusLine := "Start request accepted. SchemaBot will resume this schema change; status remains available from the PR progress comment or CLI."
+	statusLine := "Start request accepted. SchemaBot will resume this schema change. The PR progress comment and the CLI show its status."
 	if data.Status == apitypes.ControlStatusAlreadyRequested {
 		statusLine = "Start was already requested. SchemaBot will keep the existing start request pending until the operator owner finishes it."
 	}
@@ -293,18 +310,18 @@ func startAlreadyHandledStatusLine(data StartCommandAlreadyHandledData) string {
 		retry := TenantCommand("schemabot start "+data.ApplyID, data.Environment, data.Tenant)
 		return fmt.Sprintf("%s The schema change is `%s`. To start it, comment `%s`.", handled, data.ApplyState, retry)
 	case data.Settled:
-		return fmt.Sprintf("%s The schema change is now `%s`; the PR progress comment shows how it ended.", handled, data.ApplyState)
+		return fmt.Sprintf("%s The schema change is now `%s`. The PR progress comment shows how it ended.", handled, data.ApplyState)
 	default:
-		return fmt.Sprintf("%s The schema change is now `%s`; the PR progress comment shows where it is.", handled, data.ApplyState)
+		return fmt.Sprintf("%s The schema change is now `%s`. The PR progress comment shows where it is.", handled, data.ApplyState)
 	}
 }
 
 // RenderReleaseCommandAccepted renders the acknowledgement posted when a PR
 // comment release command records a durable release latch for a paused rollout.
 func RenderReleaseCommandAccepted(data ReleaseCommandAcceptedData) string {
-	statusLine := "Release request accepted. SchemaBot will let the held deployments of this paused rollout proceed; status remains available from the PR progress comment or CLI."
+	statusLine := "Release request accepted. SchemaBot will let the held deployments of this paused rollout proceed. The PR progress comment and the CLI show its status."
 	if data.Status == apitypes.ControlStatusAlreadyRequested {
-		statusLine = "Release was already requested. SchemaBot keeps the existing release latch in place; the held deployments continue from where they were."
+		statusLine = "Release was already requested. SchemaBot keeps the existing release latch in place. The held deployments continue from where they were."
 	}
 
 	body := "## Release Request Accepted\n\n" +
@@ -357,14 +374,14 @@ func RenderReleaseCommandAlreadyHandled(data ReleaseCommandAlreadyHandledData) s
 func releaseAlreadyHandledStatusLine(data ReleaseCommandAlreadyHandledData) string {
 	switch {
 	case data.Released && data.Terminal:
-		return fmt.Sprintf("SchemaBot already handled this release command, and the rollout was released. The schema change is now `%s`; the PR progress comment shows how it ended.", data.ApplyState)
+		return fmt.Sprintf("SchemaBot already handled this release command, and the rollout was released. The schema change is now `%s`. The PR progress comment shows how it ended.", data.ApplyState)
 	case data.Released:
-		return "SchemaBot already handled this release command, and the rollout is released. Its held deployments continue on their own; the PR progress comment shows where they are."
+		return "SchemaBot already handled this release command, and the rollout is released. Its held deployments continue on their own. The PR progress comment shows where they are."
 	case data.Paused:
 		retry := TenantCommand("schemabot release "+data.ApplyID, data.Environment, data.Tenant)
 		return fmt.Sprintf("SchemaBot already handled this release command, and it did not take effect. The rollout is still paused. To try again, comment `%s`.", retry)
 	default:
-		return fmt.Sprintf("SchemaBot already handled this release command, and it did not take effect. The schema change is now `%s`, so release no longer applies to it; the PR progress comment shows where it is.", data.ApplyState)
+		return fmt.Sprintf("SchemaBot already handled this release command, and it did not take effect. The schema change is now `%s`, so release no longer applies to it. The PR progress comment shows where it is.", data.ApplyState)
 	}
 }
 
@@ -384,7 +401,7 @@ func RenderSkipRevertCommandAccepted(data SkipRevertCommandAcceptedData) string 
 	if data.RequestedBy != "" {
 		body += fmt.Sprintf("**Requested by**: @%s\n", data.RequestedBy)
 	}
-	body += "\nSkip-revert requested. SchemaBot will close the revert window, making this schema change permanent; status remains available from the PR progress comment or CLI.\n"
+	body += "\nSkip-revert requested. SchemaBot will close the revert window, making this schema change permanent. The PR progress comment and the CLI show its status.\n"
 	return body
 }
 
@@ -404,7 +421,7 @@ func RenderRevertCommandAccepted(data RevertCommandAcceptedData) string {
 	if data.RequestedBy != "" {
 		body += fmt.Sprintf("**Requested by**: @%s\n", data.RequestedBy)
 	}
-	body += "\nRevert requested. SchemaBot will undo this schema change; status remains available from the PR progress comment or CLI.\n"
+	body += "\nRevert requested. SchemaBot will undo this schema change. The PR progress comment and the CLI show its status.\n"
 	return body
 }
 
@@ -457,14 +474,14 @@ func revertWindowAlreadyHandledStatusLine(command string, data RevertWindowComma
 	handled := fmt.Sprintf("SchemaBot already handled this %s command, and the %s", command, command)
 	switch {
 	case data.Ran && data.Terminal:
-		return fmt.Sprintf("%s ran. The schema change is now `%s`; the PR progress comment shows how it ended.", handled, data.ApplyState)
+		return fmt.Sprintf("%s ran. The schema change is now `%s`. The PR progress comment shows how it ended.", handled, data.ApplyState)
 	case data.Ran:
 		return handled + " ran. The PR progress comment shows where the schema change is now."
 	case data.InRevertWindow:
 		retry := TenantCommand("schemabot "+command+" "+data.ApplyID, data.Environment, data.Tenant)
 		return fmt.Sprintf("%s did not take effect. The schema change is still in its revert window. To try again, comment `%s`.", handled, retry)
 	default:
-		return fmt.Sprintf("%s did not take effect. The schema change is now `%s`; the PR progress comment shows where it is.", handled, data.ApplyState)
+		return fmt.Sprintf("%s did not take effect. The schema change is now `%s`. The PR progress comment shows where it is.", handled, data.ApplyState)
 	}
 }
 
@@ -641,7 +658,7 @@ func IsFrozenByEarlierRelease(body string) bool {
 // RenderCutoverCommandAccepted renders the acknowledgement posted when a PR
 // comment cutover command records durable cutover intent.
 func RenderCutoverCommandAccepted(data CutoverCommandAcceptedData) string {
-	statusLine := "Cutover request accepted. SchemaBot will complete this schema change; status remains available from the PR progress comment or CLI."
+	statusLine := "Cutover request accepted. SchemaBot will complete this schema change. The PR progress comment and the CLI show its status."
 	if data.Status == apitypes.ControlStatusAlreadyInProgress {
 		statusLine = "Cutover is already in progress. SchemaBot will keep reporting progress from the existing apply."
 	}
@@ -695,14 +712,14 @@ func RenderCutoverCommandAlreadyHandled(data CutoverCommandAlreadyHandledData) s
 func cutoverAlreadyHandledStatusLine(data CutoverCommandAlreadyHandledData) string {
 	switch {
 	case data.CutoverRan && data.Terminal:
-		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover ran. The schema change is now `%s`; the PR progress comment shows how it ended.", data.ApplyState)
+		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover ran. The schema change is now `%s`. The PR progress comment shows how it ended.", data.ApplyState)
 	case data.CutoverRan:
 		return "SchemaBot already handled this cutover command, and the cutover ran. The PR progress comment shows where the schema change is now."
 	case data.WaitingForCutover:
 		retry := TenantCommand("schemabot cutover "+data.ApplyID, data.Environment, data.Tenant)
-		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover request failed. The schema change is still waiting for cutover; the PR progress comment shows what is still waiting. To try again, comment `%s`.", retry)
+		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover request failed. The schema change is still waiting for cutover. The PR progress comment shows what is still waiting. To try again, comment `%s`.", retry)
 	default:
-		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover request failed. The schema change is now `%s`; the PR progress comment shows whether the cutover ran.", data.ApplyState)
+		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover request failed. The schema change is now `%s`. The PR progress comment shows whether the cutover ran.", data.ApplyState)
 	}
 }
 

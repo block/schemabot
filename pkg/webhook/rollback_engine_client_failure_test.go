@@ -78,7 +78,7 @@ func TestRollbackCommandCoreEngineClientFailureIsRetryableAndSanitized(t *testin
 
 	body := requireComment(t, comments, "engine client failure comment")
 	assert.Contains(t, body, "SchemaBot could not connect to the schema change engine for this deployment. "+
-		"Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.")
+		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.")
 	assert.NotContains(t, body, "resolve DSN")
 	assertNoRollbackDSNFragment(t, body)
 }
@@ -101,8 +101,8 @@ func TestRollbackCommandCoreDeploymentNotConfiguredIsTerminal(t *testing.T) {
 	assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released after the terminal answer")
 
 	body := requireComment(t, comments, "deployment not configured comment")
-	assert.Contains(t, body, "no tern client configured for database &#34;orders&#34; "+
-		"(deployment=&#34;ghost&#34;, environment=&#34;staging&#34;) — add this database to the server config")
+	assert.Contains(t, body, "no tern client configured for database `orders` "+
+		"(deployment=`ghost`, environment=`staging`) — add this database to the server config")
 }
 
 // assertNoRollbackDSNFragment checks that no part of the fake DSN reached text

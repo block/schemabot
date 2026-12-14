@@ -274,6 +274,382 @@ func (ChangeType) EnumDescriptor() ([]byte, []int) {
 	return file_tern_proto_rawDescGZIP(), []int{2}
 }
 
+// PendingDropsCleanup is what a deployment's cleaner does with an expired copy.
+type PendingDropsCleanup int32
+
+const (
+	// The deployment does not report its cleanup.
+	PendingDropsCleanup_PENDING_DROPS_CLEANUP_UNSPECIFIED PendingDropsCleanup = 0
+	// The cleaner drops expired copies.
+	PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS PendingDropsCleanup = 1
+	// The cleaner runs in dry-run mode: it logs expired copies and keeps them.
+	PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN PendingDropsCleanup = 2
+	// This deployment does not reap the target. The quarantine belongs to the
+	// server, so another deployment's cleaner, or this one's for another target
+	// on the server, can still drop its copies.
+	PendingDropsCleanup_PENDING_DROPS_CLEANUP_OFF PendingDropsCleanup = 3
+)
+
+// Enum value maps for PendingDropsCleanup.
+var (
+	PendingDropsCleanup_name = map[int32]string{
+		0: "PENDING_DROPS_CLEANUP_UNSPECIFIED",
+		1: "PENDING_DROPS_CLEANUP_DROPS",
+		2: "PENDING_DROPS_CLEANUP_DRY_RUN",
+		3: "PENDING_DROPS_CLEANUP_OFF",
+	}
+	PendingDropsCleanup_value = map[string]int32{
+		"PENDING_DROPS_CLEANUP_UNSPECIFIED": 0,
+		"PENDING_DROPS_CLEANUP_DROPS":       1,
+		"PENDING_DROPS_CLEANUP_DRY_RUN":     2,
+		"PENDING_DROPS_CLEANUP_OFF":         3,
+	}
+)
+
+func (x PendingDropsCleanup) Enum() *PendingDropsCleanup {
+	p := new(PendingDropsCleanup)
+	*p = x
+	return p
+}
+
+func (x PendingDropsCleanup) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PendingDropsCleanup) Descriptor() protoreflect.EnumDescriptor {
+	return file_tern_proto_enumTypes[3].Descriptor()
+}
+
+func (PendingDropsCleanup) Type() protoreflect.EnumType {
+	return &file_tern_proto_enumTypes[3]
+}
+
+func (x PendingDropsCleanup) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PendingDropsCleanup.Descriptor instead.
+func (PendingDropsCleanup) EnumDescriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{3}
+}
+
+type RestorePendingDropRefusal int32
+
+const (
+	// The restore was not refused.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED RestorePendingDropRefusal = 0
+	// The target holds no copy of the drop.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND RestorePendingDropRefusal = 1
+	// The drop's copies are not the ones the check returned.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED RestorePendingDropRefusal = 2
+	// One schema holds two copies of the drop.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES RestorePendingDropRefusal = 3
+	// The schema a copy came from no longer exists.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING RestorePendingDropRefusal = 4
+	// A table already holds a copy's source name.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS RestorePendingDropRefusal = 5
+	// A cleanup pass held the cleanup lock for the whole wait.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING RestorePendingDropRefusal = 6
+)
+
+// Enum value maps for RestorePendingDropRefusal.
+var (
+	RestorePendingDropRefusal_name = map[int32]string{
+		0: "RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED",
+		1: "RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND",
+		2: "RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED",
+		3: "RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES",
+		4: "RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING",
+		5: "RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS",
+		6: "RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING",
+	}
+	RestorePendingDropRefusal_value = map[string]int32{
+		"RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED":           0,
+		"RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND":        1,
+		"RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED":          2,
+		"RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES":      3,
+		"RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING": 4,
+		"RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS":   5,
+		"RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING":       6,
+	}
+)
+
+func (x RestorePendingDropRefusal) Enum() *RestorePendingDropRefusal {
+	p := new(RestorePendingDropRefusal)
+	*p = x
+	return p
+}
+
+func (x RestorePendingDropRefusal) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RestorePendingDropRefusal) Descriptor() protoreflect.EnumDescriptor {
+	return file_tern_proto_enumTypes[4].Descriptor()
+}
+
+func (RestorePendingDropRefusal) Type() protoreflect.EnumType {
+	return &file_tern_proto_enumTypes[4]
+}
+
+func (x RestorePendingDropRefusal) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RestorePendingDropRefusal.Descriptor instead.
+func (RestorePendingDropRefusal) EnumDescriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{4}
+}
+
+type DropPendingDropRefusal int32
+
+const (
+	// The drop was not refused.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_UNSPECIFIED DropPendingDropRefusal = 0
+	// The quarantine holds no such copy.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND DropPendingDropRefusal = 1
+	// The quarantine log does not record the copy as the request's recorded
+	// copy of the drop.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED DropPendingDropRefusal = 2
+	// The copy's name carries no quarantine time, so it is never dropped
+	// automatically.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN DropPendingDropRefusal = 3
+	// The copy has not passed the deployment's retention, by the target's
+	// clock.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED DropPendingDropRefusal = 4
+	// The deployment's cleanup is off, or it does not report one.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF DropPendingDropRefusal = 5
+	// The deployment's cleanup is a dry run.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN DropPendingDropRefusal = 6
+	// A cleanup pass, restore, or other drop held the server's lock for the
+	// whole wait.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING DropPendingDropRefusal = 7
+	// The target reached a server other than expected_server_identity.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED DropPendingDropRefusal = 8
+)
+
+// Enum value maps for DropPendingDropRefusal.
+var (
+	DropPendingDropRefusal_name = map[int32]string{
+		0: "DROP_PENDING_DROP_REFUSAL_UNSPECIFIED",
+		1: "DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND",
+		2: "DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED",
+		3: "DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN",
+		4: "DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED",
+		5: "DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF",
+		6: "DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN",
+		7: "DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING",
+		8: "DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED",
+	}
+	DropPendingDropRefusal_value = map[string]int32{
+		"DROP_PENDING_DROP_REFUSAL_UNSPECIFIED":     0,
+		"DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND":  1,
+		"DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED":  2,
+		"DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN":     3,
+		"DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED":     4,
+		"DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF":     5,
+		"DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN": 6,
+		"DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING": 7,
+		"DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED":  8,
+	}
+)
+
+func (x DropPendingDropRefusal) Enum() *DropPendingDropRefusal {
+	p := new(DropPendingDropRefusal)
+	*p = x
+	return p
+}
+
+func (x DropPendingDropRefusal) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DropPendingDropRefusal) Descriptor() protoreflect.EnumDescriptor {
+	return file_tern_proto_enumTypes[5].Descriptor()
+}
+
+func (DropPendingDropRefusal) Type() protoreflect.EnumType {
+	return &file_tern_proto_enumTypes[5]
+}
+
+func (x DropPendingDropRefusal) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DropPendingDropRefusal.Descriptor instead.
+func (DropPendingDropRefusal) EnumDescriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{5}
+}
+
+type SettlePendingDropMode int32
+
+const (
+	// No mode; the settle is rejected.
+	SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_UNSPECIFIED SettlePendingDropMode = 0
+	// The read of a driver that takes over a live apply. It writes no fence,
+	// because the apply's replay still owns the move.
+	SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_RESUME SettlePendingDropMode = 1
+	// The read made before an apply settles, or after it did. It fences a
+	// move that has not run.
+	SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_FINAL SettlePendingDropMode = 2
+)
+
+// Enum value maps for SettlePendingDropMode.
+var (
+	SettlePendingDropMode_name = map[int32]string{
+		0: "SETTLE_PENDING_DROP_MODE_UNSPECIFIED",
+		1: "SETTLE_PENDING_DROP_MODE_RESUME",
+		2: "SETTLE_PENDING_DROP_MODE_FINAL",
+	}
+	SettlePendingDropMode_value = map[string]int32{
+		"SETTLE_PENDING_DROP_MODE_UNSPECIFIED": 0,
+		"SETTLE_PENDING_DROP_MODE_RESUME":      1,
+		"SETTLE_PENDING_DROP_MODE_FINAL":       2,
+	}
+)
+
+func (x SettlePendingDropMode) Enum() *SettlePendingDropMode {
+	p := new(SettlePendingDropMode)
+	*p = x
+	return p
+}
+
+func (x SettlePendingDropMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SettlePendingDropMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_tern_proto_enumTypes[6].Descriptor()
+}
+
+func (SettlePendingDropMode) Type() protoreflect.EnumType {
+	return &file_tern_proto_enumTypes[6]
+}
+
+func (x SettlePendingDropMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SettlePendingDropMode.Descriptor instead.
+func (SettlePendingDropMode) EnumDescriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{6}
+}
+
+type SettlePendingDropOutcome int32
+
+const (
+	// The settle was refused and concluded nothing.
+	SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED SettlePendingDropOutcome = 0
+	// The move landed. Its copy is now recorded.
+	SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_MOVED SettlePendingDropOutcome = 1
+	// The move's rename never ran.
+	SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_NEVER_MOVED SettlePendingDropOutcome = 2
+	// The move's copy and source table are both gone, removed outside
+	// SchemaBot.
+	SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_MISSING SettlePendingDropOutcome = 3
+)
+
+// Enum value maps for SettlePendingDropOutcome.
+var (
+	SettlePendingDropOutcome_name = map[int32]string{
+		0: "SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED",
+		1: "SETTLE_PENDING_DROP_OUTCOME_MOVED",
+		2: "SETTLE_PENDING_DROP_OUTCOME_NEVER_MOVED",
+		3: "SETTLE_PENDING_DROP_OUTCOME_MISSING",
+	}
+	SettlePendingDropOutcome_value = map[string]int32{
+		"SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED": 0,
+		"SETTLE_PENDING_DROP_OUTCOME_MOVED":       1,
+		"SETTLE_PENDING_DROP_OUTCOME_NEVER_MOVED": 2,
+		"SETTLE_PENDING_DROP_OUTCOME_MISSING":     3,
+	}
+)
+
+func (x SettlePendingDropOutcome) Enum() *SettlePendingDropOutcome {
+	p := new(SettlePendingDropOutcome)
+	*p = x
+	return p
+}
+
+func (x SettlePendingDropOutcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SettlePendingDropOutcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_tern_proto_enumTypes[7].Descriptor()
+}
+
+func (SettlePendingDropOutcome) Type() protoreflect.EnumType {
+	return &file_tern_proto_enumTypes[7]
+}
+
+func (x SettlePendingDropOutcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SettlePendingDropOutcome.Descriptor instead.
+func (SettlePendingDropOutcome) EnumDescriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{7}
+}
+
+type SettlePendingDropRefusal int32
+
+const (
+	// The settle was not refused.
+	SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED SettlePendingDropRefusal = 0
+	// There is no move left to settle: a restore or drop has acted on a copy
+	// of the drop, or the quarantine holds two copies of it.
+	SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED SettlePendingDropRefusal = 1
+	// A cleanup pass, restore, or drop held the server's lock for the whole
+	// wait.
+	SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING SettlePendingDropRefusal = 2
+	// The target reached a server other than expected_server_identity.
+	SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED SettlePendingDropRefusal = 3
+)
+
+// Enum value maps for SettlePendingDropRefusal.
+var (
+	SettlePendingDropRefusal_name = map[int32]string{
+		0: "SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED",
+		1: "SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED",
+		2: "SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING",
+		3: "SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED",
+	}
+	SettlePendingDropRefusal_value = map[string]int32{
+		"SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED":     0,
+		"SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED":  1,
+		"SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING": 2,
+		"SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED":  3,
+	}
+)
+
+func (x SettlePendingDropRefusal) Enum() *SettlePendingDropRefusal {
+	p := new(SettlePendingDropRefusal)
+	*p = x
+	return p
+}
+
+func (x SettlePendingDropRefusal) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SettlePendingDropRefusal) Descriptor() protoreflect.EnumDescriptor {
+	return file_tern_proto_enumTypes[8].Descriptor()
+}
+
+func (SettlePendingDropRefusal) Type() protoreflect.EnumType {
+	return &file_tern_proto_enumTypes[8]
+}
+
+func (x SettlePendingDropRefusal) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SettlePendingDropRefusal.Descriptor instead.
+func (SettlePendingDropRefusal) EnumDescriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{8}
+}
+
 type PullCatalogDetail int32
 
 const (
@@ -309,11 +685,11 @@ func (x PullCatalogDetail) String() string {
 }
 
 func (PullCatalogDetail) Descriptor() protoreflect.EnumDescriptor {
-	return file_tern_proto_enumTypes[3].Descriptor()
+	return file_tern_proto_enumTypes[9].Descriptor()
 }
 
 func (PullCatalogDetail) Type() protoreflect.EnumType {
-	return &file_tern_proto_enumTypes[3]
+	return &file_tern_proto_enumTypes[9]
 }
 
 func (x PullCatalogDetail) Number() protoreflect.EnumNumber {
@@ -322,7 +698,7 @@ func (x PullCatalogDetail) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PullCatalogDetail.Descriptor instead.
 func (PullCatalogDetail) EnumDescriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{3}
+	return file_tern_proto_rawDescGZIP(), []int{9}
 }
 
 // BootRemovalPolicy is what a boot of the answering deployment does to storage
@@ -372,11 +748,11 @@ func (x BootRemovalPolicy) String() string {
 }
 
 func (BootRemovalPolicy) Descriptor() protoreflect.EnumDescriptor {
-	return file_tern_proto_enumTypes[4].Descriptor()
+	return file_tern_proto_enumTypes[10].Descriptor()
 }
 
 func (BootRemovalPolicy) Type() protoreflect.EnumType {
-	return &file_tern_proto_enumTypes[4]
+	return &file_tern_proto_enumTypes[10]
 }
 
 func (x BootRemovalPolicy) Number() protoreflect.EnumNumber {
@@ -385,7 +761,7 @@ func (x BootRemovalPolicy) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BootRemovalPolicy.Descriptor instead.
 func (BootRemovalPolicy) EnumDescriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{4}
+	return file_tern_proto_rawDescGZIP(), []int{10}
 }
 
 // SchemaFiles contains the schema files for a namespace (e.g. schema name for MySQL, keyspace for Vitess).
@@ -753,6 +1129,932 @@ func (x *ResolveNamespacesResponse) GetScope() string {
 	return ""
 }
 
+// ListPendingDropsRequest selects the target whose server's pending drops
+// quarantine to list.
+type ListPendingDropsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database name from server-side config.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Database type from server-side config.
+	Type string `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
+	// Environment whose target to read.
+	Environment string `protobuf:"bytes,3,opt,name=environment,proto3" json:"environment,omitempty"`
+	// Opaque target a data plane resolves; empty for a local target.
+	Target        string `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListPendingDropsRequest) Reset() {
+	*x = ListPendingDropsRequest{}
+	mi := &file_tern_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListPendingDropsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListPendingDropsRequest) ProtoMessage() {}
+
+func (x *ListPendingDropsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListPendingDropsRequest.ProtoReflect.Descriptor instead.
+func (*ListPendingDropsRequest) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ListPendingDropsRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *ListPendingDropsRequest) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *ListPendingDropsRequest) GetEnvironment() string {
+	if x != nil {
+		return x.Environment
+	}
+	return ""
+}
+
+func (x *ListPendingDropsRequest) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
+}
+
+// ListPendingDropsResponse is the tables in a server's pending drops
+// quarantine and the policy that governs them.
+type ListPendingDropsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// copies lists the quarantined tables, newest first.
+	Copies []*PendingDropCopy `protobuf:"bytes,1,rep,name=copies,proto3" json:"copies,omitempty"`
+	// quarantine_enabled reports whether the deployment that executes against
+	// this target quarantines DROP TABLE. When it is false, a DROP TABLE runs as
+	// written and the copies listed predate the change.
+	QuarantineEnabled bool `protobuf:"varint,2,opt,name=quarantine_enabled,json=quarantineEnabled,proto3" json:"quarantine_enabled,omitempty"`
+	// retention_seconds is how long the deployment keeps a copy before its
+	// cleaner drops it. It is zero when the deployment does not report it.
+	RetentionSeconds int64 `protobuf:"varint,3,opt,name=retention_seconds,json=retentionSeconds,proto3" json:"retention_seconds,omitempty"`
+	// cleanup says what the deployment's cleaner does with a copy once its
+	// retention expires. Cleaners skip recorded copies.
+	Cleanup PendingDropsCleanup `protobuf:"varint,4,opt,name=cleanup,proto3,enum=tern.v1.PendingDropsCleanup" json:"cleanup,omitempty"`
+	// expiry says what the deployment does with a recorded copy once its
+	// retention expires: a control plane recorded it and expires it itself,
+	// whatever the cleaner's mode for this target.
+	Expiry        PendingDropsCleanup `protobuf:"varint,5,opt,name=expiry,proto3,enum=tern.v1.PendingDropsCleanup" json:"expiry,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListPendingDropsResponse) Reset() {
+	*x = ListPendingDropsResponse{}
+	mi := &file_tern_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListPendingDropsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListPendingDropsResponse) ProtoMessage() {}
+
+func (x *ListPendingDropsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListPendingDropsResponse.ProtoReflect.Descriptor instead.
+func (*ListPendingDropsResponse) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ListPendingDropsResponse) GetCopies() []*PendingDropCopy {
+	if x != nil {
+		return x.Copies
+	}
+	return nil
+}
+
+func (x *ListPendingDropsResponse) GetQuarantineEnabled() bool {
+	if x != nil {
+		return x.QuarantineEnabled
+	}
+	return false
+}
+
+func (x *ListPendingDropsResponse) GetRetentionSeconds() int64 {
+	if x != nil {
+		return x.RetentionSeconds
+	}
+	return 0
+}
+
+func (x *ListPendingDropsResponse) GetCleanup() PendingDropsCleanup {
+	if x != nil {
+		return x.Cleanup
+	}
+	return PendingDropsCleanup_PENDING_DROPS_CLEANUP_UNSPECIFIED
+}
+
+func (x *ListPendingDropsResponse) GetExpiry() PendingDropsCleanup {
+	if x != nil {
+		return x.Expiry
+	}
+	return PendingDropsCleanup_PENDING_DROPS_CLEANUP_UNSPECIFIED
+}
+
+// PendingDropCopy is one table in a server's pending drops quarantine.
+type PendingDropCopy struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// table is the copy's name in the pending drops database.
+	Table string `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
+	// quarantined_at is when the copy was made, read from its name, in RFC 3339
+	// UTC. It is empty for a name without a timestamp, which the cleaner never
+	// drops.
+	QuarantinedAt string `protobuf:"bytes,2,opt,name=quarantined_at,json=quarantinedAt,proto3" json:"quarantined_at,omitempty"`
+	// source_schema and source_table name the table the copy was made from, and
+	// apply_identifier the apply that made it, as the quarantine log records
+	// them. They are empty when the log has no record of the copy.
+	SourceSchema    string `protobuf:"bytes,3,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
+	SourceTable     string `protobuf:"bytes,4,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
+	ApplyIdentifier string `protobuf:"bytes,5,opt,name=apply_identifier,json=applyIdentifier,proto3" json:"apply_identifier,omitempty"`
+	// rows is the server's estimate of the copy's row count.
+	Rows int64 `protobuf:"varint,6,opt,name=rows,proto3" json:"rows,omitempty"`
+	// bytes is the space the copy's data and indexes take on disk.
+	Bytes int64 `protobuf:"varint,7,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	// drop_id is the copy's drop identifier, as the quarantine log records it.
+	// It is empty when the log has no record of the copy, or recorded it before
+	// drop identifiers existed.
+	DropId string `protobuf:"bytes,8,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// recorded is true when a control plane recorded the copy as one it
+	// expires itself, so the deployment's expiry, not its cleaner, drops it.
+	Recorded      bool `protobuf:"varint,9,opt,name=recorded,proto3" json:"recorded,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PendingDropCopy) Reset() {
+	*x = PendingDropCopy{}
+	mi := &file_tern_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PendingDropCopy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PendingDropCopy) ProtoMessage() {}
+
+func (x *PendingDropCopy) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PendingDropCopy.ProtoReflect.Descriptor instead.
+func (*PendingDropCopy) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *PendingDropCopy) GetTable() string {
+	if x != nil {
+		return x.Table
+	}
+	return ""
+}
+
+func (x *PendingDropCopy) GetQuarantinedAt() string {
+	if x != nil {
+		return x.QuarantinedAt
+	}
+	return ""
+}
+
+func (x *PendingDropCopy) GetSourceSchema() string {
+	if x != nil {
+		return x.SourceSchema
+	}
+	return ""
+}
+
+func (x *PendingDropCopy) GetSourceTable() string {
+	if x != nil {
+		return x.SourceTable
+	}
+	return ""
+}
+
+func (x *PendingDropCopy) GetApplyIdentifier() string {
+	if x != nil {
+		return x.ApplyIdentifier
+	}
+	return ""
+}
+
+func (x *PendingDropCopy) GetRows() int64 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+func (x *PendingDropCopy) GetBytes() int64 {
+	if x != nil {
+		return x.Bytes
+	}
+	return 0
+}
+
+func (x *PendingDropCopy) GetDropId() string {
+	if x != nil {
+		return x.DropId
+	}
+	return ""
+}
+
+func (x *PendingDropCopy) GetRecorded() bool {
+	if x != nil {
+		return x.Recorded
+	}
+	return false
+}
+
+// RestorePendingDropRequest names the copy to restore and the quarantine log
+// record the caller expects it to have.
+type RestorePendingDropRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database name from server-side config.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Database type from server-side config.
+	Type string `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
+	// Environment whose target to restore on.
+	Environment string `protobuf:"bytes,3,opt,name=environment,proto3" json:"environment,omitempty"`
+	// Opaque target a data plane resolves; empty for a local target.
+	Target string `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
+	// drop_id names the drop, as the quarantine log records it.
+	DropId string `protobuf:"bytes,5,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// check_only checks every copy the restore would rename, and renames none.
+	CheckOnly bool `protobuf:"varint,6,opt,name=check_only,json=checkOnly,proto3" json:"check_only,omitempty"`
+	// tables are the copies a check returned, which the restore renames. The
+	// restore is refused unless they are exactly the drop's copies on the
+	// target. Ignored with check_only.
+	Tables        []string `protobuf:"bytes,7,rep,name=tables,proto3" json:"tables,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RestorePendingDropRequest) Reset() {
+	*x = RestorePendingDropRequest{}
+	mi := &file_tern_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestorePendingDropRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestorePendingDropRequest) ProtoMessage() {}
+
+func (x *RestorePendingDropRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestorePendingDropRequest.ProtoReflect.Descriptor instead.
+func (*RestorePendingDropRequest) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *RestorePendingDropRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *RestorePendingDropRequest) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *RestorePendingDropRequest) GetEnvironment() string {
+	if x != nil {
+		return x.Environment
+	}
+	return ""
+}
+
+func (x *RestorePendingDropRequest) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
+}
+
+func (x *RestorePendingDropRequest) GetDropId() string {
+	if x != nil {
+		return x.DropId
+	}
+	return ""
+}
+
+func (x *RestorePendingDropRequest) GetCheckOnly() bool {
+	if x != nil {
+		return x.CheckOnly
+	}
+	return false
+}
+
+func (x *RestorePendingDropRequest) GetTables() []string {
+	if x != nil {
+		return x.Tables
+	}
+	return nil
+}
+
+type RestorePendingDropResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// refusal is set when nothing changed.
+	Refusal RestorePendingDropRefusal `protobuf:"varint,1,opt,name=refusal,proto3,enum=tern.v1.RestorePendingDropRefusal" json:"refusal,omitempty"`
+	// refused_copy is the copy the refusal is about, when it is about one.
+	RefusedCopy *PendingDropCopy `protobuf:"bytes,2,opt,name=refused_copy,json=refusedCopy,proto3" json:"refused_copy,omitempty"`
+	// copies are the drop's copies on the target as they were before any
+	// rename: the ones a check would rename, or the ones a restore renamed.
+	Copies []*PendingDropCopy `protobuf:"bytes,3,rep,name=copies,proto3" json:"copies,omitempty"`
+	// incomplete is true when a rename failed after the checks passed. The
+	// copies listed stay restored, and failed_table and the copies after it
+	// stay quarantined for a retry.
+	Incomplete  bool   `protobuf:"varint,4,opt,name=incomplete,proto3" json:"incomplete,omitempty"`
+	FailedTable string `protobuf:"bytes,5,opt,name=failed_table,json=failedTable,proto3" json:"failed_table,omitempty"`
+	// log_records_kept names the restored copies whose quarantine log records
+	// could not be marked restored. A later restore reads them as restored,
+	// and the cleaner deletes them after retention.
+	LogRecordsKept []string `protobuf:"bytes,6,rep,name=log_records_kept,json=logRecordsKept,proto3" json:"log_records_kept,omitempty"`
+	// server_identity names the server the target runs on, the same through
+	// every target that reaches it, so a caller restoring on several targets
+	// can tell when two of them share a server.
+	ServerIdentity string `protobuf:"bytes,7,opt,name=server_identity,json=serverIdentity,proto3" json:"server_identity,omitempty"`
+	// already_restored are the drop's copies an earlier restore already renamed
+	// back, so a retry after a lost response or a crash reports them instead
+	// of finding no copy.
+	AlreadyRestored []*PendingDropCopy `protobuf:"bytes,8,rep,name=already_restored,json=alreadyRestored,proto3" json:"already_restored,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *RestorePendingDropResponse) Reset() {
+	*x = RestorePendingDropResponse{}
+	mi := &file_tern_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestorePendingDropResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestorePendingDropResponse) ProtoMessage() {}
+
+func (x *RestorePendingDropResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestorePendingDropResponse.ProtoReflect.Descriptor instead.
+func (*RestorePendingDropResponse) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *RestorePendingDropResponse) GetRefusal() RestorePendingDropRefusal {
+	if x != nil {
+		return x.Refusal
+	}
+	return RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED
+}
+
+func (x *RestorePendingDropResponse) GetRefusedCopy() *PendingDropCopy {
+	if x != nil {
+		return x.RefusedCopy
+	}
+	return nil
+}
+
+func (x *RestorePendingDropResponse) GetCopies() []*PendingDropCopy {
+	if x != nil {
+		return x.Copies
+	}
+	return nil
+}
+
+func (x *RestorePendingDropResponse) GetIncomplete() bool {
+	if x != nil {
+		return x.Incomplete
+	}
+	return false
+}
+
+func (x *RestorePendingDropResponse) GetFailedTable() string {
+	if x != nil {
+		return x.FailedTable
+	}
+	return ""
+}
+
+func (x *RestorePendingDropResponse) GetLogRecordsKept() []string {
+	if x != nil {
+		return x.LogRecordsKept
+	}
+	return nil
+}
+
+func (x *RestorePendingDropResponse) GetServerIdentity() string {
+	if x != nil {
+		return x.ServerIdentity
+	}
+	return ""
+}
+
+func (x *RestorePendingDropResponse) GetAlreadyRestored() []*PendingDropCopy {
+	if x != nil {
+		return x.AlreadyRestored
+	}
+	return nil
+}
+
+// DropPendingDropRequest names one quarantined copy to drop and the record
+// the caller expects it to have.
+type DropPendingDropRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database name from server-side config.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Database type from server-side config.
+	Type string `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
+	// Environment whose target to drop on.
+	Environment string `protobuf:"bytes,3,opt,name=environment,proto3" json:"environment,omitempty"`
+	// Opaque target a data plane resolves; empty for a local target.
+	Target string `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
+	// source_schema is the schema the copy came from, as the move reported it.
+	SourceSchema string `protobuf:"bytes,5,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
+	// table is the copy's name in the pending drops database, unique on its
+	// server.
+	Table string `protobuf:"bytes,6,opt,name=table,proto3" json:"table,omitempty"`
+	// drop_id names the drop the caller expects the copy to belong to.
+	DropId string `protobuf:"bytes,7,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// expected_server_identity, when set, is the server_identity the caller
+	// expects the copy's server to have. The drop is refused with
+	// SERVER_CHANGED, changing nothing, when the target reaches another server.
+	ExpectedServerIdentity string `protobuf:"bytes,8,opt,name=expected_server_identity,json=expectedServerIdentity,proto3" json:"expected_server_identity,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *DropPendingDropRequest) Reset() {
+	*x = DropPendingDropRequest{}
+	mi := &file_tern_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DropPendingDropRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DropPendingDropRequest) ProtoMessage() {}
+
+func (x *DropPendingDropRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DropPendingDropRequest.ProtoReflect.Descriptor instead.
+func (*DropPendingDropRequest) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *DropPendingDropRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *DropPendingDropRequest) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *DropPendingDropRequest) GetEnvironment() string {
+	if x != nil {
+		return x.Environment
+	}
+	return ""
+}
+
+func (x *DropPendingDropRequest) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
+}
+
+func (x *DropPendingDropRequest) GetSourceSchema() string {
+	if x != nil {
+		return x.SourceSchema
+	}
+	return ""
+}
+
+func (x *DropPendingDropRequest) GetTable() string {
+	if x != nil {
+		return x.Table
+	}
+	return ""
+}
+
+func (x *DropPendingDropRequest) GetDropId() string {
+	if x != nil {
+		return x.DropId
+	}
+	return ""
+}
+
+func (x *DropPendingDropRequest) GetExpectedServerIdentity() string {
+	if x != nil {
+		return x.ExpectedServerIdentity
+	}
+	return ""
+}
+
+type DropPendingDropResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// refusal is set when nothing changed.
+	Refusal DropPendingDropRefusal `protobuf:"varint,1,opt,name=refusal,proto3,enum=tern.v1.DropPendingDropRefusal" json:"refusal,omitempty"`
+	// copy is the copy, as the quarantine log records it. It is set when the
+	// copy was dropped, already dropped, or refused for a reason about it.
+	Copy *PendingDropCopy `protobuf:"bytes,2,opt,name=copy,proto3" json:"copy,omitempty"`
+	// already_dropped is true when an earlier drop removed the copy, as a
+	// retry after a lost response or a crash finds.
+	AlreadyDropped bool `protobuf:"varint,3,opt,name=already_dropped,json=alreadyDropped,proto3" json:"already_dropped,omitempty"`
+	// log_record_kept is true when the copy was dropped and its quarantine log
+	// record could not be marked dropped.
+	LogRecordKept bool `protobuf:"varint,4,opt,name=log_record_kept,json=logRecordKept,proto3" json:"log_record_kept,omitempty"`
+	// server_identity names the server the target runs on.
+	ServerIdentity string `protobuf:"bytes,5,opt,name=server_identity,json=serverIdentity,proto3" json:"server_identity,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *DropPendingDropResponse) Reset() {
+	*x = DropPendingDropResponse{}
+	mi := &file_tern_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DropPendingDropResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DropPendingDropResponse) ProtoMessage() {}
+
+func (x *DropPendingDropResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DropPendingDropResponse.ProtoReflect.Descriptor instead.
+func (*DropPendingDropResponse) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *DropPendingDropResponse) GetRefusal() DropPendingDropRefusal {
+	if x != nil {
+		return x.Refusal
+	}
+	return DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_UNSPECIFIED
+}
+
+func (x *DropPendingDropResponse) GetCopy() *PendingDropCopy {
+	if x != nil {
+		return x.Copy
+	}
+	return nil
+}
+
+func (x *DropPendingDropResponse) GetAlreadyDropped() bool {
+	if x != nil {
+		return x.AlreadyDropped
+	}
+	return false
+}
+
+func (x *DropPendingDropResponse) GetLogRecordKept() bool {
+	if x != nil {
+		return x.LogRecordKept
+	}
+	return false
+}
+
+func (x *DropPendingDropResponse) GetServerIdentity() string {
+	if x != nil {
+		return x.ServerIdentity
+	}
+	return ""
+}
+
+// SettlePendingDropRequest names one table's move by the drop that made it.
+type SettlePendingDropRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database name from server-side config.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Database type from server-side config.
+	Type string `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
+	// Environment whose target to settle on.
+	Environment string `protobuf:"bytes,3,opt,name=environment,proto3" json:"environment,omitempty"`
+	// Opaque target a data plane resolves; empty for a local target.
+	Target string `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
+	// source_schema and source_table name the table the move took, as the move
+	// reported it. With no quarantine log record, the target cannot recover
+	// them from the drop ID, and the fence it writes needs them.
+	SourceSchema string `protobuf:"bytes,5,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
+	SourceTable  string `protobuf:"bytes,6,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
+	// operation_key names the operation that ran the move, which routes the
+	// settle on an engine that runs one target's operations on several
+	// servers.
+	OperationKey string `protobuf:"bytes,7,opt,name=operation_key,json=operationKey,proto3" json:"operation_key,omitempty"`
+	// drop_id names the drop the move belonged to.
+	DropId string `protobuf:"bytes,8,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// mode says what the settle may conclude about a move that has not run.
+	Mode SettlePendingDropMode `protobuf:"varint,9,opt,name=mode,proto3,enum=tern.v1.SettlePendingDropMode" json:"mode,omitempty"`
+	// expected_server_identity, when set, is the server_identity the caller
+	// expects the move's server to have. The settle is refused with
+	// SERVER_CHANGED, changing nothing, when the target reaches another server.
+	ExpectedServerIdentity string `protobuf:"bytes,10,opt,name=expected_server_identity,json=expectedServerIdentity,proto3" json:"expected_server_identity,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *SettlePendingDropRequest) Reset() {
+	*x = SettlePendingDropRequest{}
+	mi := &file_tern_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SettlePendingDropRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SettlePendingDropRequest) ProtoMessage() {}
+
+func (x *SettlePendingDropRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SettlePendingDropRequest.ProtoReflect.Descriptor instead.
+func (*SettlePendingDropRequest) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *SettlePendingDropRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *SettlePendingDropRequest) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *SettlePendingDropRequest) GetEnvironment() string {
+	if x != nil {
+		return x.Environment
+	}
+	return ""
+}
+
+func (x *SettlePendingDropRequest) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
+}
+
+func (x *SettlePendingDropRequest) GetSourceSchema() string {
+	if x != nil {
+		return x.SourceSchema
+	}
+	return ""
+}
+
+func (x *SettlePendingDropRequest) GetSourceTable() string {
+	if x != nil {
+		return x.SourceTable
+	}
+	return ""
+}
+
+func (x *SettlePendingDropRequest) GetOperationKey() string {
+	if x != nil {
+		return x.OperationKey
+	}
+	return ""
+}
+
+func (x *SettlePendingDropRequest) GetDropId() string {
+	if x != nil {
+		return x.DropId
+	}
+	return ""
+}
+
+func (x *SettlePendingDropRequest) GetMode() SettlePendingDropMode {
+	if x != nil {
+		return x.Mode
+	}
+	return SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_UNSPECIFIED
+}
+
+func (x *SettlePendingDropRequest) GetExpectedServerIdentity() string {
+	if x != nil {
+		return x.ExpectedServerIdentity
+	}
+	return ""
+}
+
+type SettlePendingDropResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// refusal is set when nothing changed.
+	Refusal SettlePendingDropRefusal `protobuf:"varint,1,opt,name=refusal,proto3,enum=tern.v1.SettlePendingDropRefusal" json:"refusal,omitempty"`
+	// refused_copy is the copy the refusal is about, when it is about one.
+	RefusedCopy *PendingDropCopy `protobuf:"bytes,2,opt,name=refused_copy,json=refusedCopy,proto3" json:"refused_copy,omitempty"`
+	// outcome is what the settle concluded. It is unset when refused.
+	Outcome SettlePendingDropOutcome `protobuf:"varint,3,opt,name=outcome,proto3,enum=tern.v1.SettlePendingDropOutcome" json:"outcome,omitempty"`
+	// copy is the copy a landed move made, as the quarantine log records it.
+	// It is set only for SETTLE_PENDING_DROP_OUTCOME_MOVED.
+	Copy *PendingDropCopy `protobuf:"bytes,4,opt,name=copy,proto3" json:"copy,omitempty"`
+	// fenced is true when this settle wrote or marked the fence that keeps the
+	// move from running later.
+	Fenced bool `protobuf:"varint,5,opt,name=fenced,proto3" json:"fenced,omitempty"`
+	// server_identity names the server the target runs on.
+	ServerIdentity string `protobuf:"bytes,6,opt,name=server_identity,json=serverIdentity,proto3" json:"server_identity,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SettlePendingDropResponse) Reset() {
+	*x = SettlePendingDropResponse{}
+	mi := &file_tern_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SettlePendingDropResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SettlePendingDropResponse) ProtoMessage() {}
+
+func (x *SettlePendingDropResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SettlePendingDropResponse.ProtoReflect.Descriptor instead.
+func (*SettlePendingDropResponse) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *SettlePendingDropResponse) GetRefusal() SettlePendingDropRefusal {
+	if x != nil {
+		return x.Refusal
+	}
+	return SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED
+}
+
+func (x *SettlePendingDropResponse) GetRefusedCopy() *PendingDropCopy {
+	if x != nil {
+		return x.RefusedCopy
+	}
+	return nil
+}
+
+func (x *SettlePendingDropResponse) GetOutcome() SettlePendingDropOutcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED
+}
+
+func (x *SettlePendingDropResponse) GetCopy() *PendingDropCopy {
+	if x != nil {
+		return x.Copy
+	}
+	return nil
+}
+
+func (x *SettlePendingDropResponse) GetFenced() bool {
+	if x != nil {
+		return x.Fenced
+	}
+	return false
+}
+
+func (x *SettlePendingDropResponse) GetServerIdentity() string {
+	if x != nil {
+		return x.ServerIdentity
+	}
+	return ""
+}
+
 // PullSchemaRequest requests a live schema export for a database route.
 type PullSchemaRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -796,7 +2098,7 @@ type PullSchemaRequest struct {
 
 func (x *PullSchemaRequest) Reset() {
 	*x = PullSchemaRequest{}
-	mi := &file_tern_proto_msgTypes[5]
+	mi := &file_tern_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -808,7 +2110,7 @@ func (x *PullSchemaRequest) String() string {
 func (*PullSchemaRequest) ProtoMessage() {}
 
 func (x *PullSchemaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[5]
+	mi := &file_tern_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -821,7 +2123,7 @@ func (x *PullSchemaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PullSchemaRequest.ProtoReflect.Descriptor instead.
 func (*PullSchemaRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{5}
+	return file_tern_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *PullSchemaRequest) GetDatabase() string {
@@ -926,7 +2228,7 @@ type PulledNamespace struct {
 
 func (x *PulledNamespace) Reset() {
 	*x = PulledNamespace{}
-	mi := &file_tern_proto_msgTypes[6]
+	mi := &file_tern_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -938,7 +2240,7 @@ func (x *PulledNamespace) String() string {
 func (*PulledNamespace) ProtoMessage() {}
 
 func (x *PulledNamespace) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[6]
+	mi := &file_tern_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -951,7 +2253,7 @@ func (x *PulledNamespace) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PulledNamespace.ProtoReflect.Descriptor instead.
 func (*PulledNamespace) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{6}
+	return file_tern_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *PulledNamespace) GetTables() map[string]string {
@@ -1025,7 +2327,7 @@ type UnmanagedObject struct {
 
 func (x *UnmanagedObject) Reset() {
 	*x = UnmanagedObject{}
-	mi := &file_tern_proto_msgTypes[7]
+	mi := &file_tern_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1037,7 +2339,7 @@ func (x *UnmanagedObject) String() string {
 func (*UnmanagedObject) ProtoMessage() {}
 
 func (x *UnmanagedObject) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[7]
+	mi := &file_tern_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1050,7 +2352,7 @@ func (x *UnmanagedObject) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnmanagedObject.ProtoReflect.Descriptor instead.
 func (*UnmanagedObject) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{7}
+	return file_tern_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *UnmanagedObject) GetKind() string {
@@ -1081,7 +2383,7 @@ type LeftOutIndex struct {
 
 func (x *LeftOutIndex) Reset() {
 	*x = LeftOutIndex{}
-	mi := &file_tern_proto_msgTypes[8]
+	mi := &file_tern_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1093,7 +2395,7 @@ func (x *LeftOutIndex) String() string {
 func (*LeftOutIndex) ProtoMessage() {}
 
 func (x *LeftOutIndex) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[8]
+	mi := &file_tern_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1106,7 +2408,7 @@ func (x *LeftOutIndex) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeftOutIndex.ProtoReflect.Descriptor instead.
 func (*LeftOutIndex) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{8}
+	return file_tern_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *LeftOutIndex) GetTable() string {
@@ -1144,7 +2446,7 @@ type SkippedTable struct {
 
 func (x *SkippedTable) Reset() {
 	*x = SkippedTable{}
-	mi := &file_tern_proto_msgTypes[9]
+	mi := &file_tern_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1156,7 +2458,7 @@ func (x *SkippedTable) String() string {
 func (*SkippedTable) ProtoMessage() {}
 
 func (x *SkippedTable) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[9]
+	mi := &file_tern_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1169,7 +2471,7 @@ func (x *SkippedTable) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkippedTable.ProtoReflect.Descriptor instead.
 func (*SkippedTable) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{9}
+	return file_tern_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SkippedTable) GetTable() string {
@@ -1197,7 +2499,7 @@ type NamespaceCatalog struct {
 
 func (x *NamespaceCatalog) Reset() {
 	*x = NamespaceCatalog{}
-	mi := &file_tern_proto_msgTypes[10]
+	mi := &file_tern_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1209,7 +2511,7 @@ func (x *NamespaceCatalog) String() string {
 func (*NamespaceCatalog) ProtoMessage() {}
 
 func (x *NamespaceCatalog) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[10]
+	mi := &file_tern_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1222,7 +2524,7 @@ func (x *NamespaceCatalog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NamespaceCatalog.ProtoReflect.Descriptor instead.
 func (*NamespaceCatalog) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{10}
+	return file_tern_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *NamespaceCatalog) GetName() string {
@@ -1270,7 +2572,7 @@ type TableCatalog struct {
 
 func (x *TableCatalog) Reset() {
 	*x = TableCatalog{}
-	mi := &file_tern_proto_msgTypes[11]
+	mi := &file_tern_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1282,7 +2584,7 @@ func (x *TableCatalog) String() string {
 func (*TableCatalog) ProtoMessage() {}
 
 func (x *TableCatalog) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[11]
+	mi := &file_tern_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1295,7 +2597,7 @@ func (x *TableCatalog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableCatalog.ProtoReflect.Descriptor instead.
 func (*TableCatalog) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{11}
+	return file_tern_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *TableCatalog) GetName() string {
@@ -1372,7 +2674,7 @@ type ColumnCatalog struct {
 
 func (x *ColumnCatalog) Reset() {
 	*x = ColumnCatalog{}
-	mi := &file_tern_proto_msgTypes[12]
+	mi := &file_tern_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1384,7 +2686,7 @@ func (x *ColumnCatalog) String() string {
 func (*ColumnCatalog) ProtoMessage() {}
 
 func (x *ColumnCatalog) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[12]
+	mi := &file_tern_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1397,7 +2699,7 @@ func (x *ColumnCatalog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnCatalog.ProtoReflect.Descriptor instead.
 func (*ColumnCatalog) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{12}
+	return file_tern_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ColumnCatalog) GetName() string {
@@ -1463,7 +2765,7 @@ type IndexCatalog struct {
 
 func (x *IndexCatalog) Reset() {
 	*x = IndexCatalog{}
-	mi := &file_tern_proto_msgTypes[13]
+	mi := &file_tern_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1475,7 +2777,7 @@ func (x *IndexCatalog) String() string {
 func (*IndexCatalog) ProtoMessage() {}
 
 func (x *IndexCatalog) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[13]
+	mi := &file_tern_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1488,7 +2790,7 @@ func (x *IndexCatalog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IndexCatalog.ProtoReflect.Descriptor instead.
 func (*IndexCatalog) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{13}
+	return file_tern_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *IndexCatalog) GetName() string {
@@ -1542,7 +2844,7 @@ type ForeignKeyCatalog struct {
 
 func (x *ForeignKeyCatalog) Reset() {
 	*x = ForeignKeyCatalog{}
-	mi := &file_tern_proto_msgTypes[14]
+	mi := &file_tern_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1554,7 +2856,7 @@ func (x *ForeignKeyCatalog) String() string {
 func (*ForeignKeyCatalog) ProtoMessage() {}
 
 func (x *ForeignKeyCatalog) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[14]
+	mi := &file_tern_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1567,7 +2869,7 @@ func (x *ForeignKeyCatalog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForeignKeyCatalog.ProtoReflect.Descriptor instead.
 func (*ForeignKeyCatalog) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{14}
+	return file_tern_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ForeignKeyCatalog) GetName() string {
@@ -1626,7 +2928,7 @@ type PullSchemaResponse struct {
 
 func (x *PullSchemaResponse) Reset() {
 	*x = PullSchemaResponse{}
-	mi := &file_tern_proto_msgTypes[15]
+	mi := &file_tern_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1638,7 +2940,7 @@ func (x *PullSchemaResponse) String() string {
 func (*PullSchemaResponse) ProtoMessage() {}
 
 func (x *PullSchemaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[15]
+	mi := &file_tern_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1651,7 +2953,7 @@ func (x *PullSchemaResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PullSchemaResponse.ProtoReflect.Descriptor instead.
 func (*PullSchemaResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{15}
+	return file_tern_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *PullSchemaResponse) GetDatabase() string {
@@ -1780,13 +3082,19 @@ type PlanRequest struct {
 	// a dispatch or a resume) leaves it off: it plans only the namespaces its
 	// source changed, so every other namespace would read as unmanaged.
 	ReportUnmanagedNamespaces bool `protobuf:"varint,19,opt,name=report_unmanaged_namespaces,json=reportUnmanagedNamespaces,proto3" json:"report_unmanaged_namespaces,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// The shards the caller asks this plan to be applied to ahead of the rest,
+	// as a canary rollout's first step. A shard named here is that shard of
+	// every namespace the plan changes it in. Empty plans every shard together.
+	// The data plane records the narrowing on the plan it stores, and refuses
+	// it when its engine cannot apply a plan to some shards first.
+	NarrowToShards []string `protobuf:"bytes,20,rep,name=narrow_to_shards,json=narrowToShards,proto3" json:"narrow_to_shards,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PlanRequest) Reset() {
 	*x = PlanRequest{}
-	mi := &file_tern_proto_msgTypes[16]
+	mi := &file_tern_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1798,7 +3106,7 @@ func (x *PlanRequest) String() string {
 func (*PlanRequest) ProtoMessage() {}
 
 func (x *PlanRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[16]
+	mi := &file_tern_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1811,7 +3119,7 @@ func (x *PlanRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanRequest.ProtoReflect.Descriptor instead.
 func (*PlanRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{16}
+	return file_tern_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *PlanRequest) GetDatabase() string {
@@ -1940,6 +3248,13 @@ func (x *PlanRequest) GetReportUnmanagedNamespaces() bool {
 	return false
 }
 
+func (x *PlanRequest) GetNarrowToShards() []string {
+	if x != nil {
+		return x.NarrowToShards
+	}
+	return nil
+}
+
 // DirectExecutionPolicy permits statements an engine deterministically refuses
 // to run verbatim as native DDL, bounded by the target table's size in rows
 // or in bytes. Engines that do not implement direct execution
@@ -1968,7 +3283,7 @@ type DirectExecutionPolicy struct {
 
 func (x *DirectExecutionPolicy) Reset() {
 	*x = DirectExecutionPolicy{}
-	mi := &file_tern_proto_msgTypes[17]
+	mi := &file_tern_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1980,7 +3295,7 @@ func (x *DirectExecutionPolicy) String() string {
 func (*DirectExecutionPolicy) ProtoMessage() {}
 
 func (x *DirectExecutionPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[17]
+	mi := &file_tern_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1993,7 +3308,7 @@ func (x *DirectExecutionPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DirectExecutionPolicy.ProtoReflect.Descriptor instead.
 func (*DirectExecutionPolicy) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{17}
+	return file_tern_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *DirectExecutionPolicy) GetEnabled() bool {
@@ -2083,7 +3398,7 @@ type TableChange struct {
 
 func (x *TableChange) Reset() {
 	*x = TableChange{}
-	mi := &file_tern_proto_msgTypes[18]
+	mi := &file_tern_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2095,7 +3410,7 @@ func (x *TableChange) String() string {
 func (*TableChange) ProtoMessage() {}
 
 func (x *TableChange) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[18]
+	mi := &file_tern_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2108,7 +3423,7 @@ func (x *TableChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableChange.ProtoReflect.Descriptor instead.
 func (*TableChange) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{18}
+	return file_tern_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *TableChange) GetTableName() string {
@@ -2254,7 +3569,7 @@ type CollationChange struct {
 
 func (x *CollationChange) Reset() {
 	*x = CollationChange{}
-	mi := &file_tern_proto_msgTypes[19]
+	mi := &file_tern_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2266,7 +3581,7 @@ func (x *CollationChange) String() string {
 func (*CollationChange) ProtoMessage() {}
 
 func (x *CollationChange) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[19]
+	mi := &file_tern_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2279,7 +3594,7 @@ func (x *CollationChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CollationChange.ProtoReflect.Descriptor instead.
 func (*CollationChange) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{19}
+	return file_tern_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *CollationChange) GetColumn() string {
@@ -2357,7 +3672,7 @@ type SchemaChange struct {
 
 func (x *SchemaChange) Reset() {
 	*x = SchemaChange{}
-	mi := &file_tern_proto_msgTypes[20]
+	mi := &file_tern_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2369,7 +3684,7 @@ func (x *SchemaChange) String() string {
 func (*SchemaChange) ProtoMessage() {}
 
 func (x *SchemaChange) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[20]
+	mi := &file_tern_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2382,7 +3697,7 @@ func (x *SchemaChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SchemaChange.ProtoReflect.Descriptor instead.
 func (*SchemaChange) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{20}
+	return file_tern_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *SchemaChange) GetNamespace() string {
@@ -2452,7 +3767,7 @@ type LintViolation struct {
 
 func (x *LintViolation) Reset() {
 	*x = LintViolation{}
-	mi := &file_tern_proto_msgTypes[21]
+	mi := &file_tern_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2464,7 +3779,7 @@ func (x *LintViolation) String() string {
 func (*LintViolation) ProtoMessage() {}
 
 func (x *LintViolation) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[21]
+	mi := &file_tern_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2477,7 +3792,7 @@ func (x *LintViolation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LintViolation.ProtoReflect.Descriptor instead.
 func (*LintViolation) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{21}
+	return file_tern_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *LintViolation) GetMessage() string {
@@ -2587,7 +3902,7 @@ type ExistingCopy struct {
 
 func (x *ExistingCopy) Reset() {
 	*x = ExistingCopy{}
-	mi := &file_tern_proto_msgTypes[22]
+	mi := &file_tern_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2599,7 +3914,7 @@ func (x *ExistingCopy) String() string {
 func (*ExistingCopy) ProtoMessage() {}
 
 func (x *ExistingCopy) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[22]
+	mi := &file_tern_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2612,7 +3927,7 @@ func (x *ExistingCopy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExistingCopy.ProtoReflect.Descriptor instead.
 func (*ExistingCopy) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{22}
+	return file_tern_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ExistingCopy) GetNamespace() string {
@@ -2676,7 +3991,7 @@ type ExemptTables struct {
 
 func (x *ExemptTables) Reset() {
 	*x = ExemptTables{}
-	mi := &file_tern_proto_msgTypes[23]
+	mi := &file_tern_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2688,7 +4003,7 @@ func (x *ExemptTables) String() string {
 func (*ExemptTables) ProtoMessage() {}
 
 func (x *ExemptTables) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[23]
+	mi := &file_tern_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2701,7 +4016,7 @@ func (x *ExemptTables) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExemptTables.ProtoReflect.Descriptor instead.
 func (*ExemptTables) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{23}
+	return file_tern_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ExemptTables) GetNamespace() string {
@@ -2736,16 +4051,21 @@ type ShardPlan struct {
 	// needs_change (field 3) was removed pre-release: a shard is changing iff
 	// changes is non-empty. No reserved marker — this proto has no released
 	// consumers, so reusing the field number is a safe, deliberate breaking change.
-	Shard         string         `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
-	Namespace     string         `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	Changes       []*TableChange `protobuf:"bytes,3,rep,name=changes,proto3" json:"changes,omitempty"`
+	Shard     string         `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
+	Namespace string         `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Changes   []*TableChange `protobuf:"bytes,3,rep,name=changes,proto3" json:"changes,omitempty"`
+	// placement names where this shard's copy runs, in the engine's own terms.
+	// Operations of one apply that share a placement copy one at a time. Empty
+	// places no limit. It is a scheduling hint read at plan time, never part of
+	// what the plan changes.
+	Placement     string `protobuf:"bytes,4,opt,name=placement,proto3" json:"placement,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ShardPlan) Reset() {
 	*x = ShardPlan{}
-	mi := &file_tern_proto_msgTypes[24]
+	mi := &file_tern_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2757,7 +4077,7 @@ func (x *ShardPlan) String() string {
 func (*ShardPlan) ProtoMessage() {}
 
 func (x *ShardPlan) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[24]
+	mi := &file_tern_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2770,7 +4090,7 @@ func (x *ShardPlan) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardPlan.ProtoReflect.Descriptor instead.
 func (*ShardPlan) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{24}
+	return file_tern_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ShardPlan) GetShard() string {
@@ -2792,6 +4112,13 @@ func (x *ShardPlan) GetChanges() []*TableChange {
 		return x.Changes
 	}
 	return nil
+}
+
+func (x *ShardPlan) GetPlacement() string {
+	if x != nil {
+		return x.Placement
+	}
+	return ""
 }
 
 // PlanResponse contains the generated schema change plan.
@@ -2822,13 +4149,18 @@ type PlanResponse struct {
 	// excludes something even when no schema directory matches it. A data
 	// plane that predates the field leaves it empty.
 	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether the engine that produced this plan can apply it to some of a
+	// namespace's shards before the rest, as a canary rollout does. A data plane
+	// that predates the field leaves it false, so a request to narrow the plan
+	// to some of its shards is refused rather than run on every shard.
+	AppliesShardSubsets bool `protobuf:"varint,11,opt,name=applies_shard_subsets,json=appliesShardSubsets,proto3" json:"applies_shard_subsets,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PlanResponse) Reset() {
 	*x = PlanResponse{}
-	mi := &file_tern_proto_msgTypes[25]
+	mi := &file_tern_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2840,7 +4172,7 @@ func (x *PlanResponse) String() string {
 func (*PlanResponse) ProtoMessage() {}
 
 func (x *PlanResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[25]
+	mi := &file_tern_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2853,7 +4185,7 @@ func (x *PlanResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanResponse.ProtoReflect.Descriptor instead.
 func (*PlanResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{25}
+	return file_tern_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *PlanResponse) GetPlanId() string {
@@ -2926,6 +4258,13 @@ func (x *PlanResponse) GetIgnoredManagedNamespaces() []string {
 	return nil
 }
 
+func (x *PlanResponse) GetAppliesShardSubsets() bool {
+	if x != nil {
+		return x.AppliesShardSubsets
+	}
+	return false
+}
+
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
 // PlanResponse but omits plan_id: PlanDiff never persists a plan, so its result
 // is not applyable. Used by the control plane to compare deployments at review
@@ -2960,13 +4299,18 @@ type PlanDiffResponse struct {
 	// other than the primary is not reported as excluding nothing. A data
 	// plane that predates the field leaves it empty.
 	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether the engine that produced this diff can apply it to some of a
+	// namespace's shards before the rest, the same capability PlanResponse
+	// reports, so a plan built from the diff states it as Plan would. A data
+	// plane that predates the field leaves it false.
+	AppliesShardSubsets bool `protobuf:"varint,11,opt,name=applies_shard_subsets,json=appliesShardSubsets,proto3" json:"applies_shard_subsets,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PlanDiffResponse) Reset() {
 	*x = PlanDiffResponse{}
-	mi := &file_tern_proto_msgTypes[26]
+	mi := &file_tern_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2978,7 +4322,7 @@ func (x *PlanDiffResponse) String() string {
 func (*PlanDiffResponse) ProtoMessage() {}
 
 func (x *PlanDiffResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[26]
+	mi := &file_tern_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2991,7 +4335,7 @@ func (x *PlanDiffResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanDiffResponse.ProtoReflect.Descriptor instead.
 func (*PlanDiffResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{26}
+	return file_tern_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *PlanDiffResponse) GetEngine() Engine {
@@ -3062,6 +4406,13 @@ func (x *PlanDiffResponse) GetIgnoredManagedNamespaces() []string {
 		return x.IgnoredManagedNamespaces
 	}
 	return nil
+}
+
+func (x *PlanDiffResponse) GetAppliesShardSubsets() bool {
+	if x != nil {
+		return x.AppliesShardSubsets
+	}
+	return false
 }
 
 // ApplyRequest requests execution of a previously generated plan.
@@ -3140,7 +4491,7 @@ type ApplyRequest struct {
 
 func (x *ApplyRequest) Reset() {
 	*x = ApplyRequest{}
-	mi := &file_tern_proto_msgTypes[27]
+	mi := &file_tern_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3152,7 +4503,7 @@ func (x *ApplyRequest) String() string {
 func (*ApplyRequest) ProtoMessage() {}
 
 func (x *ApplyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[27]
+	mi := &file_tern_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3165,7 +4516,7 @@ func (x *ApplyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyRequest.ProtoReflect.Descriptor instead.
 func (*ApplyRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{27}
+	return file_tern_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ApplyRequest) GetPlanId() string {
@@ -3322,7 +4673,7 @@ type ApplyConflict struct {
 
 func (x *ApplyConflict) Reset() {
 	*x = ApplyConflict{}
-	mi := &file_tern_proto_msgTypes[28]
+	mi := &file_tern_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3334,7 +4685,7 @@ func (x *ApplyConflict) String() string {
 func (*ApplyConflict) ProtoMessage() {}
 
 func (x *ApplyConflict) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[28]
+	mi := &file_tern_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3347,7 +4698,7 @@ func (x *ApplyConflict) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyConflict.ProtoReflect.Descriptor instead.
 func (*ApplyConflict) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{28}
+	return file_tern_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ApplyConflict) GetTable() string {
@@ -3430,7 +4781,7 @@ type ApplyResponse struct {
 
 func (x *ApplyResponse) Reset() {
 	*x = ApplyResponse{}
-	mi := &file_tern_proto_msgTypes[29]
+	mi := &file_tern_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3442,7 +4793,7 @@ func (x *ApplyResponse) String() string {
 func (*ApplyResponse) ProtoMessage() {}
 
 func (x *ApplyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[29]
+	mi := &file_tern_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3455,7 +4806,7 @@ func (x *ApplyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyResponse.ProtoReflect.Descriptor instead.
 func (*ApplyResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{29}
+	return file_tern_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ApplyResponse) GetAccepted() bool {
@@ -3526,7 +4877,7 @@ type ProgressRequest struct {
 
 func (x *ProgressRequest) Reset() {
 	*x = ProgressRequest{}
-	mi := &file_tern_proto_msgTypes[30]
+	mi := &file_tern_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3538,7 +4889,7 @@ func (x *ProgressRequest) String() string {
 func (*ProgressRequest) ProtoMessage() {}
 
 func (x *ProgressRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[30]
+	mi := &file_tern_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3551,7 +4902,7 @@ func (x *ProgressRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProgressRequest.ProtoReflect.Descriptor instead.
 func (*ProgressRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{30}
+	return file_tern_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *ProgressRequest) GetApplyId() string {
@@ -3591,7 +4942,7 @@ type BatchProgressRequest struct {
 
 func (x *BatchProgressRequest) Reset() {
 	*x = BatchProgressRequest{}
-	mi := &file_tern_proto_msgTypes[31]
+	mi := &file_tern_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3603,7 +4954,7 @@ func (x *BatchProgressRequest) String() string {
 func (*BatchProgressRequest) ProtoMessage() {}
 
 func (x *BatchProgressRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[31]
+	mi := &file_tern_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3616,7 +4967,7 @@ func (x *BatchProgressRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchProgressRequest.ProtoReflect.Descriptor instead.
 func (*BatchProgressRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{31}
+	return file_tern_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *BatchProgressRequest) GetApplyId() string {
@@ -3651,7 +5002,7 @@ type BatchProgressResponse struct {
 
 func (x *BatchProgressResponse) Reset() {
 	*x = BatchProgressResponse{}
-	mi := &file_tern_proto_msgTypes[32]
+	mi := &file_tern_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3663,7 +5014,7 @@ func (x *BatchProgressResponse) String() string {
 func (*BatchProgressResponse) ProtoMessage() {}
 
 func (x *BatchProgressResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[32]
+	mi := &file_tern_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3676,7 +5027,7 @@ func (x *BatchProgressResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchProgressResponse.ProtoReflect.Descriptor instead.
 func (*BatchProgressResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{32}
+	return file_tern_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *BatchProgressResponse) GetApplyId() string {
@@ -3711,7 +5062,7 @@ type OperationProgress struct {
 
 func (x *OperationProgress) Reset() {
 	*x = OperationProgress{}
-	mi := &file_tern_proto_msgTypes[33]
+	mi := &file_tern_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3723,7 +5074,7 @@ func (x *OperationProgress) String() string {
 func (*OperationProgress) ProtoMessage() {}
 
 func (x *OperationProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[33]
+	mi := &file_tern_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3736,7 +5087,7 @@ func (x *OperationProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationProgress.ProtoReflect.Descriptor instead.
 func (*OperationProgress) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{33}
+	return file_tern_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *OperationProgress) GetApplyOperationId() string {
@@ -3786,7 +5137,7 @@ type LogsRequest struct {
 
 func (x *LogsRequest) Reset() {
 	*x = LogsRequest{}
-	mi := &file_tern_proto_msgTypes[34]
+	mi := &file_tern_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3798,7 +5149,7 @@ func (x *LogsRequest) String() string {
 func (*LogsRequest) ProtoMessage() {}
 
 func (x *LogsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[34]
+	mi := &file_tern_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3811,7 +5162,7 @@ func (x *LogsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogsRequest.ProtoReflect.Descriptor instead.
 func (*LogsRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{34}
+	return file_tern_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *LogsRequest) GetApplyId() string {
@@ -3881,7 +5232,7 @@ type ApplyLog struct {
 
 func (x *ApplyLog) Reset() {
 	*x = ApplyLog{}
-	mi := &file_tern_proto_msgTypes[35]
+	mi := &file_tern_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3893,7 +5244,7 @@ func (x *ApplyLog) String() string {
 func (*ApplyLog) ProtoMessage() {}
 
 func (x *ApplyLog) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[35]
+	mi := &file_tern_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3906,7 +5257,7 @@ func (x *ApplyLog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyLog.ProtoReflect.Descriptor instead.
 func (*ApplyLog) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{35}
+	return file_tern_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ApplyLog) GetId() int64 {
@@ -3999,7 +5350,7 @@ type LogsResponse struct {
 
 func (x *LogsResponse) Reset() {
 	*x = LogsResponse{}
-	mi := &file_tern_proto_msgTypes[36]
+	mi := &file_tern_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4011,7 +5362,7 @@ func (x *LogsResponse) String() string {
 func (*LogsResponse) ProtoMessage() {}
 
 func (x *LogsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[36]
+	mi := &file_tern_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4024,7 +5375,7 @@ func (x *LogsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogsResponse.ProtoReflect.Descriptor instead.
 func (*LogsResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{36}
+	return file_tern_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *LogsResponse) GetApplyId() string {
@@ -4071,7 +5422,7 @@ type ShardProgress struct {
 
 func (x *ShardProgress) Reset() {
 	*x = ShardProgress{}
-	mi := &file_tern_proto_msgTypes[37]
+	mi := &file_tern_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4083,7 +5434,7 @@ func (x *ShardProgress) String() string {
 func (*ShardProgress) ProtoMessage() {}
 
 func (x *ShardProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[37]
+	mi := &file_tern_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4096,7 +5447,7 @@ func (x *ShardProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardProgress.ProtoReflect.Descriptor instead.
 func (*ShardProgress) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{37}
+	return file_tern_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *ShardProgress) GetShard() string {
@@ -4191,13 +5542,16 @@ type TableProgress struct {
 	// apply failed or was cancelled: the statement ran, but what it added to the
 	// table is gone.
 	ConstraintsRemoved bool `protobuf:"varint,21,opt,name=constraints_removed,json=constraintsRemoved,proto3" json:"constraints_removed,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// The tables this task's statement moved into the pending drops quarantine
+	// instead of dropping them. Empty for a statement that moved nothing.
+	MovedCopies   []*MovedCopy `protobuf:"bytes,22,rep,name=moved_copies,json=movedCopies,proto3" json:"moved_copies,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TableProgress) Reset() {
 	*x = TableProgress{}
-	mi := &file_tern_proto_msgTypes[38]
+	mi := &file_tern_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4209,7 +5563,7 @@ func (x *TableProgress) String() string {
 func (*TableProgress) ProtoMessage() {}
 
 func (x *TableProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[38]
+	mi := &file_tern_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4222,7 +5576,7 @@ func (x *TableProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableProgress.ProtoReflect.Descriptor instead.
 func (*TableProgress) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{38}
+	return file_tern_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *TableProgress) GetTaskId() string {
@@ -4372,6 +5726,105 @@ func (x *TableProgress) GetConstraintsRemoved() bool {
 	return false
 }
 
+func (x *TableProgress) GetMovedCopies() []*MovedCopy {
+	if x != nil {
+		return x.MovedCopies
+	}
+	return nil
+}
+
+// A table a DROP moved into the pending drops quarantine.
+type MovedCopy struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The schema and name the table had before the move.
+	SourceSchema string `protobuf:"bytes,1,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
+	SourceTable  string `protobuf:"bytes,2,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
+	// The schema and name the table has in the quarantine.
+	QuarantineSchema string `protobuf:"bytes,3,opt,name=quarantine_schema,json=quarantineSchema,proto3" json:"quarantine_schema,omitempty"`
+	QuarantineTable  string `protobuf:"bytes,4,opt,name=quarantine_table,json=quarantineTable,proto3" json:"quarantine_table,omitempty"`
+	// The drop the copy belongs to. Empty when the schema change names no apply
+	// to derive one from.
+	DropId string `protobuf:"bytes,5,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// When the copy was made, read from the timestamp its name carries, in RFC
+	// 3339 with milliseconds. Empty when the engine cannot tell, and from a data
+	// plane that predates the field.
+	QuarantinedAt string `protobuf:"bytes,6,opt,name=quarantined_at,json=quarantinedAt,proto3" json:"quarantined_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MovedCopy) Reset() {
+	*x = MovedCopy{}
+	mi := &file_tern_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MovedCopy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MovedCopy) ProtoMessage() {}
+
+func (x *MovedCopy) ProtoReflect() protoreflect.Message {
+	mi := &file_tern_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MovedCopy.ProtoReflect.Descriptor instead.
+func (*MovedCopy) Descriptor() ([]byte, []int) {
+	return file_tern_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *MovedCopy) GetSourceSchema() string {
+	if x != nil {
+		return x.SourceSchema
+	}
+	return ""
+}
+
+func (x *MovedCopy) GetSourceTable() string {
+	if x != nil {
+		return x.SourceTable
+	}
+	return ""
+}
+
+func (x *MovedCopy) GetQuarantineSchema() string {
+	if x != nil {
+		return x.QuarantineSchema
+	}
+	return ""
+}
+
+func (x *MovedCopy) GetQuarantineTable() string {
+	if x != nil {
+		return x.QuarantineTable
+	}
+	return ""
+}
+
+func (x *MovedCopy) GetDropId() string {
+	if x != nil {
+		return x.DropId
+	}
+	return ""
+}
+
+func (x *MovedCopy) GetQuarantinedAt() string {
+	if x != nil {
+		return x.QuarantinedAt
+	}
+	return ""
+}
+
 // SettledControlRequest reports the fate of a durable control request the
 // serving plane consumed. Accepting a control RPC only means the request was
 // queued, so the plane that accepted it learns here whether the operation
@@ -4395,7 +5848,7 @@ type SettledControlRequest struct {
 
 func (x *SettledControlRequest) Reset() {
 	*x = SettledControlRequest{}
-	mi := &file_tern_proto_msgTypes[39]
+	mi := &file_tern_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4407,7 +5860,7 @@ func (x *SettledControlRequest) String() string {
 func (*SettledControlRequest) ProtoMessage() {}
 
 func (x *SettledControlRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[39]
+	mi := &file_tern_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4420,7 +5873,7 @@ func (x *SettledControlRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SettledControlRequest.ProtoReflect.Descriptor instead.
 func (*SettledControlRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{39}
+	return file_tern_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *SettledControlRequest) GetOperation() string {
@@ -4483,13 +5936,35 @@ type ProgressResponse struct {
 	// run: no driver has claimed it and its apply has settled, so nothing will
 	// claim it again. The caller settles the operation rather than wait on it.
 	OperationNeverStarts bool `protobuf:"varint,14,opt,name=operation_never_starts,json=operationNeverStarts,proto3" json:"operation_never_starts,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Set by a data plane that reports moved_copies on its tables. A caller
+	// reads an empty moved_copies as "moved nothing" only when this is set: a
+	// data plane that predates the field leaves both unset.
+	ReportsMovedCopies bool `protobuf:"varint,15,opt,name=reports_moved_copies,json=reportsMovedCopies,proto3" json:"reports_moved_copies,omitempty"`
+	// Set only on positive evidence that every driver holding the apply or one
+	// of its drop tasks moves into the pending drops quarantine honoring the
+	// fence SettlePendingDrop writes: a move that finds its drop fenced renames
+	// nothing and fails its task. The evidence is that each lease holder's
+	// operator process has a live row saying it honors the fence, and no live
+	// operator says otherwise. It is unset for an apply with no drop task, an
+	// engine with no quarantine, an apply no driver holds, a lease holder whose
+	// process has no live row, an operator from a release that writes no row,
+	// and a data plane that predates the fence. While it is unset the caller
+	// fences nothing and waits for the data plane to report the task terminal
+	// instead.
+	//
+	// It is a snapshot of this poll. An operator that deregistered while a
+	// drive it abandoned still runs, or whose first heartbeat failed, has no
+	// row, so its leases leave the flag unset only while it holds them. A
+	// rollback to a release that ignores the fence after this poll is not seen
+	// until the next one, so a caller fences only on the poll it acts on.
+	MovesHonorPendingDropFence bool `protobuf:"varint,16,opt,name=moves_honor_pending_drop_fence,json=movesHonorPendingDropFence,proto3" json:"moves_honor_pending_drop_fence,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *ProgressResponse) Reset() {
 	*x = ProgressResponse{}
-	mi := &file_tern_proto_msgTypes[40]
+	mi := &file_tern_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4501,7 +5976,7 @@ func (x *ProgressResponse) String() string {
 func (*ProgressResponse) ProtoMessage() {}
 
 func (x *ProgressResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[40]
+	mi := &file_tern_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4514,7 +5989,7 @@ func (x *ProgressResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProgressResponse.ProtoReflect.Descriptor instead.
 func (*ProgressResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{40}
+	return file_tern_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *ProgressResponse) GetApplyId() string {
@@ -4608,6 +6083,20 @@ func (x *ProgressResponse) GetOperationNeverStarts() bool {
 	return false
 }
 
+func (x *ProgressResponse) GetReportsMovedCopies() bool {
+	if x != nil {
+		return x.ReportsMovedCopies
+	}
+	return false
+}
+
+func (x *ProgressResponse) GetMovesHonorPendingDropFence() bool {
+	if x != nil {
+		return x.MovesHonorPendingDropFence
+	}
+	return false
+}
+
 // CutoverRequest triggers the cutover phase.
 type CutoverRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -4646,7 +6135,7 @@ type CutoverRequest struct {
 
 func (x *CutoverRequest) Reset() {
 	*x = CutoverRequest{}
-	mi := &file_tern_proto_msgTypes[41]
+	mi := &file_tern_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4658,7 +6147,7 @@ func (x *CutoverRequest) String() string {
 func (*CutoverRequest) ProtoMessage() {}
 
 func (x *CutoverRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[41]
+	mi := &file_tern_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4671,7 +6160,7 @@ func (x *CutoverRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CutoverRequest.ProtoReflect.Descriptor instead.
 func (*CutoverRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{41}
+	return file_tern_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *CutoverRequest) GetApplyId() string {
@@ -4732,7 +6221,7 @@ type CutoverResponse struct {
 
 func (x *CutoverResponse) Reset() {
 	*x = CutoverResponse{}
-	mi := &file_tern_proto_msgTypes[42]
+	mi := &file_tern_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4744,7 +6233,7 @@ func (x *CutoverResponse) String() string {
 func (*CutoverResponse) ProtoMessage() {}
 
 func (x *CutoverResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[42]
+	mi := &file_tern_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4757,7 +6246,7 @@ func (x *CutoverResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CutoverResponse.ProtoReflect.Descriptor instead.
 func (*CutoverResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{42}
+	return file_tern_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *CutoverResponse) GetAccepted() bool {
@@ -4794,7 +6283,7 @@ type RevertRequest struct {
 
 func (x *RevertRequest) Reset() {
 	*x = RevertRequest{}
-	mi := &file_tern_proto_msgTypes[43]
+	mi := &file_tern_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4806,7 +6295,7 @@ func (x *RevertRequest) String() string {
 func (*RevertRequest) ProtoMessage() {}
 
 func (x *RevertRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[43]
+	mi := &file_tern_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4819,7 +6308,7 @@ func (x *RevertRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevertRequest.ProtoReflect.Descriptor instead.
 func (*RevertRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{43}
+	return file_tern_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *RevertRequest) GetApplyId() string {
@@ -4847,7 +6336,7 @@ type RevertResponse struct {
 
 func (x *RevertResponse) Reset() {
 	*x = RevertResponse{}
-	mi := &file_tern_proto_msgTypes[44]
+	mi := &file_tern_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4859,7 +6348,7 @@ func (x *RevertResponse) String() string {
 func (*RevertResponse) ProtoMessage() {}
 
 func (x *RevertResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[44]
+	mi := &file_tern_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4872,7 +6361,7 @@ func (x *RevertResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevertResponse.ProtoReflect.Descriptor instead.
 func (*RevertResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{44}
+	return file_tern_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *RevertResponse) GetAccepted() bool {
@@ -4902,7 +6391,7 @@ type SkipRevertRequest struct {
 
 func (x *SkipRevertRequest) Reset() {
 	*x = SkipRevertRequest{}
-	mi := &file_tern_proto_msgTypes[45]
+	mi := &file_tern_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4914,7 +6403,7 @@ func (x *SkipRevertRequest) String() string {
 func (*SkipRevertRequest) ProtoMessage() {}
 
 func (x *SkipRevertRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[45]
+	mi := &file_tern_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4927,7 +6416,7 @@ func (x *SkipRevertRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkipRevertRequest.ProtoReflect.Descriptor instead.
 func (*SkipRevertRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{45}
+	return file_tern_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *SkipRevertRequest) GetApplyId() string {
@@ -4955,7 +6444,7 @@ type SkipRevertResponse struct {
 
 func (x *SkipRevertResponse) Reset() {
 	*x = SkipRevertResponse{}
-	mi := &file_tern_proto_msgTypes[46]
+	mi := &file_tern_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4967,7 +6456,7 @@ func (x *SkipRevertResponse) String() string {
 func (*SkipRevertResponse) ProtoMessage() {}
 
 func (x *SkipRevertResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[46]
+	mi := &file_tern_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4980,7 +6469,7 @@ func (x *SkipRevertResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkipRevertResponse.ProtoReflect.Descriptor instead.
 func (*SkipRevertResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{46}
+	return file_tern_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *SkipRevertResponse) GetAccepted() bool {
@@ -5006,7 +6495,7 @@ type HealthRequest struct {
 
 func (x *HealthRequest) Reset() {
 	*x = HealthRequest{}
-	mi := &file_tern_proto_msgTypes[47]
+	mi := &file_tern_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5018,7 +6507,7 @@ func (x *HealthRequest) String() string {
 func (*HealthRequest) ProtoMessage() {}
 
 func (x *HealthRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[47]
+	mi := &file_tern_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5031,7 +6520,7 @@ func (x *HealthRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthRequest.ProtoReflect.Descriptor instead.
 func (*HealthRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{47}
+	return file_tern_proto_rawDescGZIP(), []int{57}
 }
 
 // HealthResponse is the health check response.
@@ -5044,7 +6533,7 @@ type HealthResponse struct {
 
 func (x *HealthResponse) Reset() {
 	*x = HealthResponse{}
-	mi := &file_tern_proto_msgTypes[48]
+	mi := &file_tern_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5056,7 +6545,7 @@ func (x *HealthResponse) String() string {
 func (*HealthResponse) ProtoMessage() {}
 
 func (x *HealthResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[48]
+	mi := &file_tern_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5069,7 +6558,7 @@ func (x *HealthResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthResponse.ProtoReflect.Descriptor instead.
 func (*HealthResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{48}
+	return file_tern_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *HealthResponse) GetStatus() string {
@@ -5088,7 +6577,7 @@ type DriverCapacityRequest struct {
 
 func (x *DriverCapacityRequest) Reset() {
 	*x = DriverCapacityRequest{}
-	mi := &file_tern_proto_msgTypes[49]
+	mi := &file_tern_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5100,7 +6589,7 @@ func (x *DriverCapacityRequest) String() string {
 func (*DriverCapacityRequest) ProtoMessage() {}
 
 func (x *DriverCapacityRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[49]
+	mi := &file_tern_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5113,7 +6602,7 @@ func (x *DriverCapacityRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DriverCapacityRequest.ProtoReflect.Descriptor instead.
 func (*DriverCapacityRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{49}
+	return file_tern_proto_rawDescGZIP(), []int{59}
 }
 
 // DriverCapacityResponse is the drivers a deployment's live servers
@@ -5141,7 +6630,7 @@ type DriverCapacityResponse struct {
 
 func (x *DriverCapacityResponse) Reset() {
 	*x = DriverCapacityResponse{}
-	mi := &file_tern_proto_msgTypes[50]
+	mi := &file_tern_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5153,7 +6642,7 @@ func (x *DriverCapacityResponse) String() string {
 func (*DriverCapacityResponse) ProtoMessage() {}
 
 func (x *DriverCapacityResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[50]
+	mi := &file_tern_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5166,7 +6655,7 @@ func (x *DriverCapacityResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DriverCapacityResponse.ProtoReflect.Descriptor instead.
 func (*DriverCapacityResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{50}
+	return file_tern_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *DriverCapacityResponse) GetLiveServers() int32 {
@@ -5215,7 +6704,7 @@ type StopRequest struct {
 
 func (x *StopRequest) Reset() {
 	*x = StopRequest{}
-	mi := &file_tern_proto_msgTypes[51]
+	mi := &file_tern_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5227,7 +6716,7 @@ func (x *StopRequest) String() string {
 func (*StopRequest) ProtoMessage() {}
 
 func (x *StopRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[51]
+	mi := &file_tern_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5240,7 +6729,7 @@ func (x *StopRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopRequest.ProtoReflect.Descriptor instead.
 func (*StopRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{51}
+	return file_tern_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *StopRequest) GetApplyId() string {
@@ -5282,7 +6771,7 @@ type StopResponse struct {
 
 func (x *StopResponse) Reset() {
 	*x = StopResponse{}
-	mi := &file_tern_proto_msgTypes[52]
+	mi := &file_tern_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5294,7 +6783,7 @@ func (x *StopResponse) String() string {
 func (*StopResponse) ProtoMessage() {}
 
 func (x *StopResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[52]
+	mi := &file_tern_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5307,7 +6796,7 @@ func (x *StopResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopResponse.ProtoReflect.Descriptor instead.
 func (*StopResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{52}
+	return file_tern_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *StopResponse) GetAccepted() bool {
@@ -5363,7 +6852,7 @@ type CancelRequest struct {
 
 func (x *CancelRequest) Reset() {
 	*x = CancelRequest{}
-	mi := &file_tern_proto_msgTypes[53]
+	mi := &file_tern_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5375,7 +6864,7 @@ func (x *CancelRequest) String() string {
 func (*CancelRequest) ProtoMessage() {}
 
 func (x *CancelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[53]
+	mi := &file_tern_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5388,7 +6877,7 @@ func (x *CancelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRequest.ProtoReflect.Descriptor instead.
 func (*CancelRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{53}
+	return file_tern_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *CancelRequest) GetApplyId() string {
@@ -5433,7 +6922,7 @@ type CancelResponse struct {
 
 func (x *CancelResponse) Reset() {
 	*x = CancelResponse{}
-	mi := &file_tern_proto_msgTypes[54]
+	mi := &file_tern_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5445,7 +6934,7 @@ func (x *CancelResponse) String() string {
 func (*CancelResponse) ProtoMessage() {}
 
 func (x *CancelResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[54]
+	mi := &file_tern_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5458,7 +6947,7 @@ func (x *CancelResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelResponse.ProtoReflect.Descriptor instead.
 func (*CancelResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{54}
+	return file_tern_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *CancelResponse) GetAccepted() bool {
@@ -5507,7 +6996,7 @@ type StartRequest struct {
 
 func (x *StartRequest) Reset() {
 	*x = StartRequest{}
-	mi := &file_tern_proto_msgTypes[55]
+	mi := &file_tern_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5519,7 +7008,7 @@ func (x *StartRequest) String() string {
 func (*StartRequest) ProtoMessage() {}
 
 func (x *StartRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[55]
+	mi := &file_tern_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5532,7 +7021,7 @@ func (x *StartRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartRequest.ProtoReflect.Descriptor instead.
 func (*StartRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{55}
+	return file_tern_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *StartRequest) GetApplyId() string {
@@ -5572,7 +7061,7 @@ type StartResponse struct {
 
 func (x *StartResponse) Reset() {
 	*x = StartResponse{}
-	mi := &file_tern_proto_msgTypes[56]
+	mi := &file_tern_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5584,7 +7073,7 @@ func (x *StartResponse) String() string {
 func (*StartResponse) ProtoMessage() {}
 
 func (x *StartResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[56]
+	mi := &file_tern_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5597,7 +7086,7 @@ func (x *StartResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartResponse.ProtoReflect.Descriptor instead.
 func (*StartResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{56}
+	return file_tern_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *StartResponse) GetAccepted() bool {
@@ -5663,7 +7152,7 @@ type StorageSchemaPlanRequest struct {
 
 func (x *StorageSchemaPlanRequest) Reset() {
 	*x = StorageSchemaPlanRequest{}
-	mi := &file_tern_proto_msgTypes[57]
+	mi := &file_tern_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5675,7 +7164,7 @@ func (x *StorageSchemaPlanRequest) String() string {
 func (*StorageSchemaPlanRequest) ProtoMessage() {}
 
 func (x *StorageSchemaPlanRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[57]
+	mi := &file_tern_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5688,7 +7177,7 @@ func (x *StorageSchemaPlanRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageSchemaPlanRequest.ProtoReflect.Descriptor instead.
 func (*StorageSchemaPlanRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{57}
+	return file_tern_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *StorageSchemaPlanRequest) GetAllowDestructive() bool {
@@ -5731,7 +7220,7 @@ type StorageSchemaStatement struct {
 
 func (x *StorageSchemaStatement) Reset() {
 	*x = StorageSchemaStatement{}
-	mi := &file_tern_proto_msgTypes[58]
+	mi := &file_tern_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5743,7 +7232,7 @@ func (x *StorageSchemaStatement) String() string {
 func (*StorageSchemaStatement) ProtoMessage() {}
 
 func (x *StorageSchemaStatement) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[58]
+	mi := &file_tern_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5756,7 +7245,7 @@ func (x *StorageSchemaStatement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageSchemaStatement.ProtoReflect.Descriptor instead.
 func (*StorageSchemaStatement) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{58}
+	return file_tern_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *StorageSchemaStatement) GetTable() string {
@@ -5846,7 +7335,7 @@ type StorageSchemaReport struct {
 
 func (x *StorageSchemaReport) Reset() {
 	*x = StorageSchemaReport{}
-	mi := &file_tern_proto_msgTypes[59]
+	mi := &file_tern_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5858,7 +7347,7 @@ func (x *StorageSchemaReport) String() string {
 func (*StorageSchemaReport) ProtoMessage() {}
 
 func (x *StorageSchemaReport) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[59]
+	mi := &file_tern_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5871,7 +7360,7 @@ func (x *StorageSchemaReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageSchemaReport.ProtoReflect.Descriptor instead.
 func (*StorageSchemaReport) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{59}
+	return file_tern_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *StorageSchemaReport) GetDialect() string {
@@ -5961,7 +7450,7 @@ type StorageSchemaPlanResponse struct {
 
 func (x *StorageSchemaPlanResponse) Reset() {
 	*x = StorageSchemaPlanResponse{}
-	mi := &file_tern_proto_msgTypes[60]
+	mi := &file_tern_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5973,7 +7462,7 @@ func (x *StorageSchemaPlanResponse) String() string {
 func (*StorageSchemaPlanResponse) ProtoMessage() {}
 
 func (x *StorageSchemaPlanResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[60]
+	mi := &file_tern_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5986,7 +7475,7 @@ func (x *StorageSchemaPlanResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageSchemaPlanResponse.ProtoReflect.Descriptor instead.
 func (*StorageSchemaPlanResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{60}
+	return file_tern_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *StorageSchemaPlanResponse) GetReport() *StorageSchemaReport {
@@ -6050,7 +7539,7 @@ type StorageSchemaApplyRequest struct {
 
 func (x *StorageSchemaApplyRequest) Reset() {
 	*x = StorageSchemaApplyRequest{}
-	mi := &file_tern_proto_msgTypes[61]
+	mi := &file_tern_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6062,7 +7551,7 @@ func (x *StorageSchemaApplyRequest) String() string {
 func (*StorageSchemaApplyRequest) ProtoMessage() {}
 
 func (x *StorageSchemaApplyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[61]
+	mi := &file_tern_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6075,7 +7564,7 @@ func (x *StorageSchemaApplyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageSchemaApplyRequest.ProtoReflect.Descriptor instead.
 func (*StorageSchemaApplyRequest) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{61}
+	return file_tern_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *StorageSchemaApplyRequest) GetAllowDestructive() bool {
@@ -6130,7 +7619,7 @@ type StorageSchemaApplyResponse struct {
 
 func (x *StorageSchemaApplyResponse) Reset() {
 	*x = StorageSchemaApplyResponse{}
-	mi := &file_tern_proto_msgTypes[62]
+	mi := &file_tern_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6142,7 +7631,7 @@ func (x *StorageSchemaApplyResponse) String() string {
 func (*StorageSchemaApplyResponse) ProtoMessage() {}
 
 func (x *StorageSchemaApplyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[62]
+	mi := &file_tern_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6155,7 +7644,7 @@ func (x *StorageSchemaApplyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageSchemaApplyResponse.ProtoReflect.Descriptor instead.
 func (*StorageSchemaApplyResponse) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{62}
+	return file_tern_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *StorageSchemaApplyResponse) GetPlanned() *StorageSchemaReport {
@@ -6193,7 +7682,7 @@ type PlanRefusal struct {
 
 func (x *PlanRefusal) Reset() {
 	*x = PlanRefusal{}
-	mi := &file_tern_proto_msgTypes[63]
+	mi := &file_tern_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6205,7 +7694,7 @@ func (x *PlanRefusal) String() string {
 func (*PlanRefusal) ProtoMessage() {}
 
 func (x *PlanRefusal) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[63]
+	mi := &file_tern_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6218,7 +7707,7 @@ func (x *PlanRefusal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanRefusal.ProtoReflect.Descriptor instead.
 func (*PlanRefusal) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{63}
+	return file_tern_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *PlanRefusal) GetProblems() []*PlanProblem {
@@ -6253,7 +7742,7 @@ type PlanProblem struct {
 
 func (x *PlanProblem) Reset() {
 	*x = PlanProblem{}
-	mi := &file_tern_proto_msgTypes[64]
+	mi := &file_tern_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6265,7 +7754,7 @@ func (x *PlanProblem) String() string {
 func (*PlanProblem) ProtoMessage() {}
 
 func (x *PlanProblem) ProtoReflect() protoreflect.Message {
-	mi := &file_tern_proto_msgTypes[64]
+	mi := &file_tern_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6278,7 +7767,7 @@ func (x *PlanProblem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanProblem.ProtoReflect.Descriptor instead.
 func (*PlanProblem) Descriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{64}
+	return file_tern_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *PlanProblem) GetFile() string {
@@ -6347,7 +7836,82 @@ const file_tern_proto_rawDesc = "" +
 	"\x05scope\x18\x02 \x01(\tR\x05scope\x1a:\n" +
 	"\fSchemasEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf4\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x83\x01\n" +
+	"\x17ListPendingDropsRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
+	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x16\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\"\x96\x02\n" +
+	"\x18ListPendingDropsResponse\x120\n" +
+	"\x06copies\x18\x01 \x03(\v2\x18.tern.v1.PendingDropCopyR\x06copies\x12-\n" +
+	"\x12quarantine_enabled\x18\x02 \x01(\bR\x11quarantineEnabled\x12+\n" +
+	"\x11retention_seconds\x18\x03 \x01(\x03R\x10retentionSeconds\x126\n" +
+	"\acleanup\x18\x04 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\acleanup\x124\n" +
+	"\x06expiry\x18\x05 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\x06expiry\"\xa0\x02\n" +
+	"\x0fPendingDropCopy\x12\x14\n" +
+	"\x05table\x18\x01 \x01(\tR\x05table\x12%\n" +
+	"\x0equarantined_at\x18\x02 \x01(\tR\rquarantinedAt\x12#\n" +
+	"\rsource_schema\x18\x03 \x01(\tR\fsourceSchema\x12!\n" +
+	"\fsource_table\x18\x04 \x01(\tR\vsourceTable\x12)\n" +
+	"\x10apply_identifier\x18\x05 \x01(\tR\x0fapplyIdentifier\x12\x12\n" +
+	"\x04rows\x18\x06 \x01(\x03R\x04rows\x12\x14\n" +
+	"\x05bytes\x18\a \x01(\x03R\x05bytes\x12\x17\n" +
+	"\adrop_id\x18\b \x01(\tR\x06dropId\x12\x1a\n" +
+	"\brecorded\x18\t \x01(\bR\brecorded\"\xd5\x01\n" +
+	"\x19RestorePendingDropRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
+	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x16\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\x12\x17\n" +
+	"\adrop_id\x18\x05 \x01(\tR\x06dropId\x12\x1d\n" +
+	"\n" +
+	"check_only\x18\x06 \x01(\bR\tcheckOnly\x12\x16\n" +
+	"\x06tables\x18\a \x03(\tR\x06tables\"\xa4\x03\n" +
+	"\x1aRestorePendingDropResponse\x12<\n" +
+	"\arefusal\x18\x01 \x01(\x0e2\".tern.v1.RestorePendingDropRefusalR\arefusal\x12;\n" +
+	"\frefused_copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\vrefusedCopy\x120\n" +
+	"\x06copies\x18\x03 \x03(\v2\x18.tern.v1.PendingDropCopyR\x06copies\x12\x1e\n" +
+	"\n" +
+	"incomplete\x18\x04 \x01(\bR\n" +
+	"incomplete\x12!\n" +
+	"\ffailed_table\x18\x05 \x01(\tR\vfailedTable\x12(\n" +
+	"\x10log_records_kept\x18\x06 \x03(\tR\x0elogRecordsKept\x12'\n" +
+	"\x0fserver_identity\x18\a \x01(\tR\x0eserverIdentity\x12C\n" +
+	"\x10already_restored\x18\b \x03(\v2\x18.tern.v1.PendingDropCopyR\x0falreadyRestored\"\x90\x02\n" +
+	"\x16DropPendingDropRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
+	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x16\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\x12#\n" +
+	"\rsource_schema\x18\x05 \x01(\tR\fsourceSchema\x12\x14\n" +
+	"\x05table\x18\x06 \x01(\tR\x05table\x12\x17\n" +
+	"\adrop_id\x18\a \x01(\tR\x06dropId\x128\n" +
+	"\x18expected_server_identity\x18\b \x01(\tR\x16expectedServerIdentity\"\xfc\x01\n" +
+	"\x17DropPendingDropResponse\x129\n" +
+	"\arefusal\x18\x01 \x01(\x0e2\x1f.tern.v1.DropPendingDropRefusalR\arefusal\x12,\n" +
+	"\x04copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12'\n" +
+	"\x0falready_dropped\x18\x03 \x01(\bR\x0ealreadyDropped\x12&\n" +
+	"\x0flog_record_kept\x18\x04 \x01(\bR\rlogRecordKept\x12'\n" +
+	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\"\xf8\x02\n" +
+	"\x18SettlePendingDropRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
+	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x16\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\x12#\n" +
+	"\rsource_schema\x18\x05 \x01(\tR\fsourceSchema\x12!\n" +
+	"\fsource_table\x18\x06 \x01(\tR\vsourceTable\x12#\n" +
+	"\roperation_key\x18\a \x01(\tR\foperationKey\x12\x17\n" +
+	"\adrop_id\x18\b \x01(\tR\x06dropId\x122\n" +
+	"\x04mode\x18\t \x01(\x0e2\x1e.tern.v1.SettlePendingDropModeR\x04mode\x128\n" +
+	"\x18expected_server_identity\x18\n" +
+	" \x01(\tR\x16expectedServerIdentity\"\xc1\x02\n" +
+	"\x19SettlePendingDropResponse\x12;\n" +
+	"\arefusal\x18\x01 \x01(\x0e2!.tern.v1.SettlePendingDropRefusalR\arefusal\x12;\n" +
+	"\frefused_copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\vrefusedCopy\x12;\n" +
+	"\aoutcome\x18\x03 \x01(\x0e2!.tern.v1.SettlePendingDropOutcomeR\aoutcome\x12,\n" +
+	"\x04copy\x18\x04 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12\x16\n" +
+	"\x06fenced\x18\x05 \x01(\bR\x06fenced\x12'\n" +
+	"\x0fserver_identity\x18\x06 \x01(\tR\x0eserverIdentity\"\xf4\x02\n" +
 	"\x11PullSchemaRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -6435,7 +7999,7 @@ const file_tern_proto_rawDesc = "" +
 	"tableCount\x1aW\n" +
 	"\x0fNamespacesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xf7\x06\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xa1\a\n" +
 	"\vPlanRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12H\n" +
@@ -6459,7 +8023,8 @@ const file_tern_proto_rawDesc = "" +
 	"dropTables\x12+\n" +
 	"\x11ignore_namespaces\x18\x11 \x03(\tR\x10ignoreNamespaces\x12/\n" +
 	"\x13selected_namespaces\x18\x12 \x03(\tR\x12selectedNamespaces\x12>\n" +
-	"\x1breport_unmanaged_namespaces\x18\x13 \x01(\bR\x19reportUnmanagedNamespaces\x1aT\n" +
+	"\x1breport_unmanaged_namespaces\x18\x13 \x01(\bR\x19reportUnmanagedNamespaces\x12(\n" +
+	"\x10narrow_to_shards\x18\x14 \x03(\tR\x0enarrowToShards\x1aT\n" +
 	"\x10SchemaFilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.tern.v1.SchemaFilesR\x05value:\x028\x01B\x14\n" +
@@ -6545,11 +8110,12 @@ const file_tern_proto_rawDesc = "" +
 	"\fExemptTables\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x16\n" +
 	"\x06tables\x18\x02 \x03(\tR\x06tables\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"o\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\x8d\x01\n" +
 	"\tShardPlan\x12\x14\n" +
 	"\x05shard\x18\x01 \x01(\tR\x05shard\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12.\n" +
-	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xf4\x03\n" +
+	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\x12\x1c\n" +
+	"\tplacement\x18\x04 \x01(\tR\tplacement\"\xa8\x04\n" +
 	"\fPlanResponse\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12'\n" +
 	"\x06engine\x18\x02 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
@@ -6561,7 +8127,8 @@ const file_tern_proto_rawDesc = "" +
 	"\rexempt_tables\x18\b \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x122\n" +
 	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\x12<\n" +
 	"\x1aignored_managed_namespaces\x18\n" +
-	" \x03(\tR\x18ignoredManagedNamespaces\"\x99\x04\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\x122\n" +
+	"\x15applies_shard_subsets\x18\v \x01(\bR\x13appliesShardSubsets\"\xcd\x04\n" +
 	"\x10PlanDiffResponse\x12'\n" +
 	"\x06engine\x18\x01 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
 	"\achanges\x18\x02 \x03(\v2\x15.tern.v1.SchemaChangeR\achanges\x12?\n" +
@@ -6573,7 +8140,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x15unmatched_drop_tables\x18\b \x03(\tR\x13unmatchedDropTables\x12:\n" +
 	"\rexempt_tables\x18\t \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x12<\n" +
 	"\x1aignored_managed_namespaces\x18\n" +
-	" \x03(\tR\x18ignoredManagedNamespaces\"\xd6\x06\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\x122\n" +
+	"\x15applies_shard_subsets\x18\v \x01(\bR\x13appliesShardSubsets\"\xd6\x06\n" +
 	"\fApplyRequest\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12<\n" +
 	"\aoptions\x18\x02 \x03(\v2\".tern.v1.ApplyRequest.OptionsEntryR\aoptions\x12I\n" +
@@ -6676,7 +8244,7 @@ const file_tern_proto_rawDesc = "" +
 	"\veta_seconds\x18\x05 \x01(\x03R\n" +
 	"etaSeconds\x12)\n" +
 	"\x10cutover_attempts\x18\x06 \x01(\x05R\x0fcutoverAttempts\x120\n" +
-	"\x14last_cutover_attempt\x18\a \x01(\tR\x12lastCutoverAttemptJ\x04\b\b\x10\tR\x11ready_to_complete\"\xcb\x06\n" +
+	"\x14last_cutover_attempt\x18\a \x01(\tR\x12lastCutoverAttemptJ\x04\b\b\x10\tR\x11ready_to_complete\"\x82\a\n" +
 	"\rTableProgress\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1d\n" +
@@ -6705,16 +8273,24 @@ const file_tern_proto_rawDesc = "" +
 	"\x0fthrottle_reason\x18\x12 \x01(\tR\x0ethrottleReason\x12,\n" +
 	"\x0festimated_bytes\x18\x13 \x01(\x03H\x00R\x0eestimatedBytes\x88\x01\x01\x12*\n" +
 	"\x0eestimated_rows\x18\x14 \x01(\x03H\x01R\restimatedRows\x88\x01\x01\x12/\n" +
-	"\x13constraints_removed\x18\x15 \x01(\bR\x12constraintsRemovedB\x12\n" +
+	"\x13constraints_removed\x18\x15 \x01(\bR\x12constraintsRemoved\x125\n" +
+	"\fmoved_copies\x18\x16 \x03(\v2\x12.tern.v1.MovedCopyR\vmovedCopiesB\x12\n" +
 	"\x10_estimated_bytesB\x11\n" +
-	"\x0f_estimated_rows\"\xb4\x01\n" +
+	"\x0f_estimated_rows\"\xeb\x01\n" +
+	"\tMovedCopy\x12#\n" +
+	"\rsource_schema\x18\x01 \x01(\tR\fsourceSchema\x12!\n" +
+	"\fsource_table\x18\x02 \x01(\tR\vsourceTable\x12+\n" +
+	"\x11quarantine_schema\x18\x03 \x01(\tR\x10quarantineSchema\x12)\n" +
+	"\x10quarantine_table\x18\x04 \x01(\tR\x0fquarantineTable\x12\x17\n" +
+	"\adrop_id\x18\x05 \x01(\tR\x06dropId\x12%\n" +
+	"\x0equarantined_at\x18\x06 \x01(\tR\rquarantinedAt\"\xb4\x01\n" +
 	"\x15SettledControlRequest\x12\x1c\n" +
 	"\toperation\x18\x01 \x01(\tR\toperation\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12#\n" +
 	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\x12\x1d\n" +
 	"\n" +
 	"settled_at\x18\x04 \x01(\tR\tsettledAt\x12!\n" +
-	"\frequested_by\x18\x05 \x01(\tR\vrequestedBy\"\xac\x05\n" +
+	"\frequested_by\x18\x05 \x01(\tR\vrequestedBy\"\xa2\x06\n" +
 	"\x10ProgressResponse\x12\x19\n" +
 	"\bapply_id\x18\x01 \x01(\tR\aapplyId\x12$\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x0e.tern.v1.StateR\x05state\x12'\n" +
@@ -6731,7 +8307,9 @@ const file_tern_proto_rawDesc = "" +
 	"\x12apply_operation_id\x18\f \x01(\tR\x10applyOperationId\x12/\n" +
 	"\vapply_state\x18\r \x01(\x0e2\x0e.tern.v1.StateR\n" +
 	"applyState\x124\n" +
-	"\x16operation_never_starts\x18\x0e \x01(\bR\x14operationNeverStarts\x1a;\n" +
+	"\x16operation_never_starts\x18\x0e \x01(\bR\x14operationNeverStarts\x120\n" +
+	"\x14reports_moved_copies\x18\x0f \x01(\bR\x12reportsMovedCopies\x12B\n" +
+	"\x1emoves_honor_pending_drop_fence\x18\x10 \x01(\bR\x1amovesHonorPendingDropFence\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\t\x10\n" +
@@ -6889,21 +8467,62 @@ const file_tern_proto_rawDesc = "" +
 	"\x17CHANGE_TYPE_CREATE_VIEW\x10\t\x12\x1a\n" +
 	"\x16CHANGE_TYPE_ALTER_TYPE\x10\n" +
 	"\x12\x1b\n" +
-	"\x17CHANGE_TYPE_CREATE_TYPE\x10\v*T\n" +
+	"\x17CHANGE_TYPE_CREATE_TYPE\x10\v*\x9f\x01\n" +
+	"\x13PendingDropsCleanup\x12%\n" +
+	"!PENDING_DROPS_CLEANUP_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bPENDING_DROPS_CLEANUP_DROPS\x10\x01\x12!\n" +
+	"\x1dPENDING_DROPS_CLEANUP_DRY_RUN\x10\x02\x12\x1d\n" +
+	"\x19PENDING_DROPS_CLEANUP_OFF\x10\x03*\xfc\x02\n" +
+	"\x19RestorePendingDropRefusal\x12,\n" +
+	"(RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED\x10\x00\x12/\n" +
+	"+RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND\x10\x01\x12-\n" +
+	")RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED\x10\x02\x121\n" +
+	"-RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES\x10\x03\x126\n" +
+	"2RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING\x10\x04\x124\n" +
+	"0RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS\x10\x05\x120\n" +
+	",RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\x06*\xac\x03\n" +
+	"\x16DropPendingDropRefusal\x12)\n" +
+	"%DROP_PENDING_DROP_REFUSAL_UNSPECIFIED\x10\x00\x12,\n" +
+	"(DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND\x10\x01\x12,\n" +
+	"(DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED\x10\x02\x12)\n" +
+	"%DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN\x10\x03\x12)\n" +
+	"%DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED\x10\x04\x12)\n" +
+	"%DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF\x10\x05\x12-\n" +
+	")DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN\x10\x06\x12-\n" +
+	")DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\a\x12,\n" +
+	"(DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED\x10\b*\x8a\x01\n" +
+	"\x15SettlePendingDropMode\x12(\n" +
+	"$SETTLE_PENDING_DROP_MODE_UNSPECIFIED\x10\x00\x12#\n" +
+	"\x1fSETTLE_PENDING_DROP_MODE_RESUME\x10\x01\x12\"\n" +
+	"\x1eSETTLE_PENDING_DROP_MODE_FINAL\x10\x02*\xc4\x01\n" +
+	"\x18SettlePendingDropOutcome\x12+\n" +
+	"'SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED\x10\x00\x12%\n" +
+	"!SETTLE_PENDING_DROP_OUTCOME_MOVED\x10\x01\x12+\n" +
+	"'SETTLE_PENDING_DROP_OUTCOME_NEVER_MOVED\x10\x02\x12'\n" +
+	"#SETTLE_PENDING_DROP_OUTCOME_MISSING\x10\x03*\xd8\x01\n" +
+	"\x18SettlePendingDropRefusal\x12+\n" +
+	"'SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED\x10\x00\x12.\n" +
+	"*SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED\x10\x01\x12/\n" +
+	"+SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\x02\x12.\n" +
+	"*SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED\x10\x03*T\n" +
 	"\x11PullCatalogDetail\x12\x1d\n" +
 	"\x19PULL_CATALOG_DETAIL_BASIC\x10\x00\x12 \n" +
 	"\x1cPULL_CATALOG_DETAIL_DETAILED\x10\x01*|\n" +
 	"\x11BootRemovalPolicy\x12#\n" +
 	"\x1fBOOT_REMOVAL_POLICY_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dBOOT_REMOVAL_POLICY_PRESERVES\x10\x01\x12\x1f\n" +
-	"\x1bBOOT_REMOVAL_POLICY_REMOVES\x10\x022\xbd\x0e\n" +
+	"\x1bBOOT_REMOVAL_POLICY_REMOVES\x10\x022\xb1\x12\n" +
 	"\x04Tern\x12a\n" +
 	"\n" +
 	"PullSchema\x12\x1a.tern.v1.PullSchemaRequest\x1a\x1b.tern.v1.PullSchemaResponse\"\x1a\x82\xd3\xe4\x93\x02\x14:\x01*\"\x0f/v1/pull-schema\x12H\n" +
 	"\x04Plan\x12\x14.tern.v1.PlanRequest\x1a\x15.tern.v1.PlanResponse\"\x13\x82\xd3\xe4\x93\x02\r:\x01*\"\b/v1/plan\x12U\n" +
 	"\bPlanDiff\x12\x14.tern.v1.PlanRequest\x1a\x19.tern.v1.PlanDiffResponse\"\x18\x82\xd3\xe4\x93\x02\x12:\x01*\"\r/v1/plan-diff\x12\x97\x01\n" +
 	"\x17CompareSchemaFileChange\x12'.tern.v1.CompareSchemaFileChangeRequest\x1a(.tern.v1.CompareSchemaFileChangeResponse\")\x82\xd3\xe4\x93\x02#:\x01*\"\x1e/v1/compare-schema-file-change\x12}\n" +
-	"\x11ResolveNamespaces\x12!.tern.v1.ResolveNamespacesRequest\x1a\".tern.v1.ResolveNamespacesResponse\"!\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/v1/resolve-namespaces\x12L\n" +
+	"\x11ResolveNamespaces\x12!.tern.v1.ResolveNamespacesRequest\x1a\".tern.v1.ResolveNamespacesResponse\"!\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/v1/resolve-namespaces\x12r\n" +
+	"\x10ListPendingDrops\x12 .tern.v1.ListPendingDropsRequest\x1a!.tern.v1.ListPendingDropsResponse\"\x19\x82\xd3\xe4\x93\x02\x13\x12\x11/v1/pending-drops\x12\x83\x01\n" +
+	"\x12RestorePendingDrop\x12\".tern.v1.RestorePendingDropRequest\x1a#.tern.v1.RestorePendingDropResponse\"$\x82\xd3\xe4\x93\x02\x1e:\x01*\"\x19/v1/pending-drops/restore\x12w\n" +
+	"\x0fDropPendingDrop\x12\x1f.tern.v1.DropPendingDropRequest\x1a .tern.v1.DropPendingDropResponse\"!\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/v1/pending-drops/drop\x12\x7f\n" +
+	"\x11SettlePendingDrop\x12!.tern.v1.SettlePendingDropRequest\x1a\".tern.v1.SettlePendingDropResponse\"#\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/v1/pending-drops/settle\x12L\n" +
 	"\x05Apply\x12\x15.tern.v1.ApplyRequest\x1a\x16.tern.v1.ApplyResponse\"\x14\x82\xd3\xe4\x93\x02\x0e:\x01*\"\t/v1/apply\x12X\n" +
 	"\bProgress\x12\x18.tern.v1.ProgressRequest\x1a\x19.tern.v1.ProgressResponse\"\x17\x82\xd3\xe4\x93\x02\x11:\x01*\"\f/v1/progress\x12m\n" +
 	"\rBatchProgress\x12\x1d.tern.v1.BatchProgressRequest\x1a\x1e.tern.v1.BatchProgressResponse\"\x1d\x82\xd3\xe4\x93\x02\x17:\x01*\"\x12/v1/batch-progress\x12H\n" +
@@ -6935,210 +8554,249 @@ func file_tern_proto_rawDescGZIP() []byte {
 	return file_tern_proto_rawDescData
 }
 
-var file_tern_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_tern_proto_msgTypes = make([]protoimpl.MessageInfo, 82)
+var file_tern_proto_enumTypes = make([]protoimpl.EnumInfo, 11)
+var file_tern_proto_msgTypes = make([]protoimpl.MessageInfo, 92)
 var file_tern_proto_goTypes = []any{
 	(Engine)(0),                             // 0: tern.v1.Engine
 	(State)(0),                              // 1: tern.v1.State
 	(ChangeType)(0),                         // 2: tern.v1.ChangeType
-	(PullCatalogDetail)(0),                  // 3: tern.v1.PullCatalogDetail
-	(BootRemovalPolicy)(0),                  // 4: tern.v1.BootRemovalPolicy
-	(*SchemaFiles)(nil),                     // 5: tern.v1.SchemaFiles
-	(*CompareSchemaFileChangeRequest)(nil),  // 6: tern.v1.CompareSchemaFileChangeRequest
-	(*CompareSchemaFileChangeResponse)(nil), // 7: tern.v1.CompareSchemaFileChangeResponse
-	(*ResolveNamespacesRequest)(nil),        // 8: tern.v1.ResolveNamespacesRequest
-	(*ResolveNamespacesResponse)(nil),       // 9: tern.v1.ResolveNamespacesResponse
-	(*PullSchemaRequest)(nil),               // 10: tern.v1.PullSchemaRequest
-	(*PulledNamespace)(nil),                 // 11: tern.v1.PulledNamespace
-	(*UnmanagedObject)(nil),                 // 12: tern.v1.UnmanagedObject
-	(*LeftOutIndex)(nil),                    // 13: tern.v1.LeftOutIndex
-	(*SkippedTable)(nil),                    // 14: tern.v1.SkippedTable
-	(*NamespaceCatalog)(nil),                // 15: tern.v1.NamespaceCatalog
-	(*TableCatalog)(nil),                    // 16: tern.v1.TableCatalog
-	(*ColumnCatalog)(nil),                   // 17: tern.v1.ColumnCatalog
-	(*IndexCatalog)(nil),                    // 18: tern.v1.IndexCatalog
-	(*ForeignKeyCatalog)(nil),               // 19: tern.v1.ForeignKeyCatalog
-	(*PullSchemaResponse)(nil),              // 20: tern.v1.PullSchemaResponse
-	(*PlanRequest)(nil),                     // 21: tern.v1.PlanRequest
-	(*DirectExecutionPolicy)(nil),           // 22: tern.v1.DirectExecutionPolicy
-	(*TableChange)(nil),                     // 23: tern.v1.TableChange
-	(*CollationChange)(nil),                 // 24: tern.v1.CollationChange
-	(*SchemaChange)(nil),                    // 25: tern.v1.SchemaChange
-	(*LintViolation)(nil),                   // 26: tern.v1.LintViolation
-	(*ExistingCopy)(nil),                    // 27: tern.v1.ExistingCopy
-	(*ExemptTables)(nil),                    // 28: tern.v1.ExemptTables
-	(*ShardPlan)(nil),                       // 29: tern.v1.ShardPlan
-	(*PlanResponse)(nil),                    // 30: tern.v1.PlanResponse
-	(*PlanDiffResponse)(nil),                // 31: tern.v1.PlanDiffResponse
-	(*ApplyRequest)(nil),                    // 32: tern.v1.ApplyRequest
-	(*ApplyConflict)(nil),                   // 33: tern.v1.ApplyConflict
-	(*ApplyResponse)(nil),                   // 34: tern.v1.ApplyResponse
-	(*ProgressRequest)(nil),                 // 35: tern.v1.ProgressRequest
-	(*BatchProgressRequest)(nil),            // 36: tern.v1.BatchProgressRequest
-	(*BatchProgressResponse)(nil),           // 37: tern.v1.BatchProgressResponse
-	(*OperationProgress)(nil),               // 38: tern.v1.OperationProgress
-	(*LogsRequest)(nil),                     // 39: tern.v1.LogsRequest
-	(*ApplyLog)(nil),                        // 40: tern.v1.ApplyLog
-	(*LogsResponse)(nil),                    // 41: tern.v1.LogsResponse
-	(*ShardProgress)(nil),                   // 42: tern.v1.ShardProgress
-	(*TableProgress)(nil),                   // 43: tern.v1.TableProgress
-	(*SettledControlRequest)(nil),           // 44: tern.v1.SettledControlRequest
-	(*ProgressResponse)(nil),                // 45: tern.v1.ProgressResponse
-	(*CutoverRequest)(nil),                  // 46: tern.v1.CutoverRequest
-	(*CutoverResponse)(nil),                 // 47: tern.v1.CutoverResponse
-	(*RevertRequest)(nil),                   // 48: tern.v1.RevertRequest
-	(*RevertResponse)(nil),                  // 49: tern.v1.RevertResponse
-	(*SkipRevertRequest)(nil),               // 50: tern.v1.SkipRevertRequest
-	(*SkipRevertResponse)(nil),              // 51: tern.v1.SkipRevertResponse
-	(*HealthRequest)(nil),                   // 52: tern.v1.HealthRequest
-	(*HealthResponse)(nil),                  // 53: tern.v1.HealthResponse
-	(*DriverCapacityRequest)(nil),           // 54: tern.v1.DriverCapacityRequest
-	(*DriverCapacityResponse)(nil),          // 55: tern.v1.DriverCapacityResponse
-	(*StopRequest)(nil),                     // 56: tern.v1.StopRequest
-	(*StopResponse)(nil),                    // 57: tern.v1.StopResponse
-	(*CancelRequest)(nil),                   // 58: tern.v1.CancelRequest
-	(*CancelResponse)(nil),                  // 59: tern.v1.CancelResponse
-	(*StartRequest)(nil),                    // 60: tern.v1.StartRequest
-	(*StartResponse)(nil),                   // 61: tern.v1.StartResponse
-	(*StorageSchemaPlanRequest)(nil),        // 62: tern.v1.StorageSchemaPlanRequest
-	(*StorageSchemaStatement)(nil),          // 63: tern.v1.StorageSchemaStatement
-	(*StorageSchemaReport)(nil),             // 64: tern.v1.StorageSchemaReport
-	(*StorageSchemaPlanResponse)(nil),       // 65: tern.v1.StorageSchemaPlanResponse
-	(*StorageSchemaApplyRequest)(nil),       // 66: tern.v1.StorageSchemaApplyRequest
-	(*StorageSchemaApplyResponse)(nil),      // 67: tern.v1.StorageSchemaApplyResponse
-	(*PlanRefusal)(nil),                     // 68: tern.v1.PlanRefusal
-	(*PlanProblem)(nil),                     // 69: tern.v1.PlanProblem
-	nil,                                     // 70: tern.v1.SchemaFiles.FilesEntry
-	nil,                                     // 71: tern.v1.ResolveNamespacesResponse.SchemasEntry
-	nil,                                     // 72: tern.v1.PulledNamespace.TablesEntry
-	nil,                                     // 73: tern.v1.PulledNamespace.ArtifactsEntry
-	nil,                                     // 74: tern.v1.PulledNamespace.TableCatalogEntry
-	nil,                                     // 75: tern.v1.PulledNamespace.EnumTypesEntry
-	nil,                                     // 76: tern.v1.PullSchemaResponse.NamespacesEntry
-	nil,                                     // 77: tern.v1.PlanRequest.SchemaFilesEntry
-	nil,                                     // 78: tern.v1.TableChange.MetadataEntry
-	nil,                                     // 79: tern.v1.SchemaChange.MetadataEntry
-	nil,                                     // 80: tern.v1.SchemaChange.OriginalFilesEntry
-	nil,                                     // 81: tern.v1.LintViolation.ContextEntry
-	nil,                                     // 82: tern.v1.ApplyRequest.OptionsEntry
-	nil,                                     // 83: tern.v1.ApplyRequest.SchemaFilesEntry
-	nil,                                     // 84: tern.v1.ProgressResponse.MetadataEntry
-	nil,                                     // 85: tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
-	nil,                                     // 86: tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
+	(PendingDropsCleanup)(0),                // 3: tern.v1.PendingDropsCleanup
+	(RestorePendingDropRefusal)(0),          // 4: tern.v1.RestorePendingDropRefusal
+	(DropPendingDropRefusal)(0),             // 5: tern.v1.DropPendingDropRefusal
+	(SettlePendingDropMode)(0),              // 6: tern.v1.SettlePendingDropMode
+	(SettlePendingDropOutcome)(0),           // 7: tern.v1.SettlePendingDropOutcome
+	(SettlePendingDropRefusal)(0),           // 8: tern.v1.SettlePendingDropRefusal
+	(PullCatalogDetail)(0),                  // 9: tern.v1.PullCatalogDetail
+	(BootRemovalPolicy)(0),                  // 10: tern.v1.BootRemovalPolicy
+	(*SchemaFiles)(nil),                     // 11: tern.v1.SchemaFiles
+	(*CompareSchemaFileChangeRequest)(nil),  // 12: tern.v1.CompareSchemaFileChangeRequest
+	(*CompareSchemaFileChangeResponse)(nil), // 13: tern.v1.CompareSchemaFileChangeResponse
+	(*ResolveNamespacesRequest)(nil),        // 14: tern.v1.ResolveNamespacesRequest
+	(*ResolveNamespacesResponse)(nil),       // 15: tern.v1.ResolveNamespacesResponse
+	(*ListPendingDropsRequest)(nil),         // 16: tern.v1.ListPendingDropsRequest
+	(*ListPendingDropsResponse)(nil),        // 17: tern.v1.ListPendingDropsResponse
+	(*PendingDropCopy)(nil),                 // 18: tern.v1.PendingDropCopy
+	(*RestorePendingDropRequest)(nil),       // 19: tern.v1.RestorePendingDropRequest
+	(*RestorePendingDropResponse)(nil),      // 20: tern.v1.RestorePendingDropResponse
+	(*DropPendingDropRequest)(nil),          // 21: tern.v1.DropPendingDropRequest
+	(*DropPendingDropResponse)(nil),         // 22: tern.v1.DropPendingDropResponse
+	(*SettlePendingDropRequest)(nil),        // 23: tern.v1.SettlePendingDropRequest
+	(*SettlePendingDropResponse)(nil),       // 24: tern.v1.SettlePendingDropResponse
+	(*PullSchemaRequest)(nil),               // 25: tern.v1.PullSchemaRequest
+	(*PulledNamespace)(nil),                 // 26: tern.v1.PulledNamespace
+	(*UnmanagedObject)(nil),                 // 27: tern.v1.UnmanagedObject
+	(*LeftOutIndex)(nil),                    // 28: tern.v1.LeftOutIndex
+	(*SkippedTable)(nil),                    // 29: tern.v1.SkippedTable
+	(*NamespaceCatalog)(nil),                // 30: tern.v1.NamespaceCatalog
+	(*TableCatalog)(nil),                    // 31: tern.v1.TableCatalog
+	(*ColumnCatalog)(nil),                   // 32: tern.v1.ColumnCatalog
+	(*IndexCatalog)(nil),                    // 33: tern.v1.IndexCatalog
+	(*ForeignKeyCatalog)(nil),               // 34: tern.v1.ForeignKeyCatalog
+	(*PullSchemaResponse)(nil),              // 35: tern.v1.PullSchemaResponse
+	(*PlanRequest)(nil),                     // 36: tern.v1.PlanRequest
+	(*DirectExecutionPolicy)(nil),           // 37: tern.v1.DirectExecutionPolicy
+	(*TableChange)(nil),                     // 38: tern.v1.TableChange
+	(*CollationChange)(nil),                 // 39: tern.v1.CollationChange
+	(*SchemaChange)(nil),                    // 40: tern.v1.SchemaChange
+	(*LintViolation)(nil),                   // 41: tern.v1.LintViolation
+	(*ExistingCopy)(nil),                    // 42: tern.v1.ExistingCopy
+	(*ExemptTables)(nil),                    // 43: tern.v1.ExemptTables
+	(*ShardPlan)(nil),                       // 44: tern.v1.ShardPlan
+	(*PlanResponse)(nil),                    // 45: tern.v1.PlanResponse
+	(*PlanDiffResponse)(nil),                // 46: tern.v1.PlanDiffResponse
+	(*ApplyRequest)(nil),                    // 47: tern.v1.ApplyRequest
+	(*ApplyConflict)(nil),                   // 48: tern.v1.ApplyConflict
+	(*ApplyResponse)(nil),                   // 49: tern.v1.ApplyResponse
+	(*ProgressRequest)(nil),                 // 50: tern.v1.ProgressRequest
+	(*BatchProgressRequest)(nil),            // 51: tern.v1.BatchProgressRequest
+	(*BatchProgressResponse)(nil),           // 52: tern.v1.BatchProgressResponse
+	(*OperationProgress)(nil),               // 53: tern.v1.OperationProgress
+	(*LogsRequest)(nil),                     // 54: tern.v1.LogsRequest
+	(*ApplyLog)(nil),                        // 55: tern.v1.ApplyLog
+	(*LogsResponse)(nil),                    // 56: tern.v1.LogsResponse
+	(*ShardProgress)(nil),                   // 57: tern.v1.ShardProgress
+	(*TableProgress)(nil),                   // 58: tern.v1.TableProgress
+	(*MovedCopy)(nil),                       // 59: tern.v1.MovedCopy
+	(*SettledControlRequest)(nil),           // 60: tern.v1.SettledControlRequest
+	(*ProgressResponse)(nil),                // 61: tern.v1.ProgressResponse
+	(*CutoverRequest)(nil),                  // 62: tern.v1.CutoverRequest
+	(*CutoverResponse)(nil),                 // 63: tern.v1.CutoverResponse
+	(*RevertRequest)(nil),                   // 64: tern.v1.RevertRequest
+	(*RevertResponse)(nil),                  // 65: tern.v1.RevertResponse
+	(*SkipRevertRequest)(nil),               // 66: tern.v1.SkipRevertRequest
+	(*SkipRevertResponse)(nil),              // 67: tern.v1.SkipRevertResponse
+	(*HealthRequest)(nil),                   // 68: tern.v1.HealthRequest
+	(*HealthResponse)(nil),                  // 69: tern.v1.HealthResponse
+	(*DriverCapacityRequest)(nil),           // 70: tern.v1.DriverCapacityRequest
+	(*DriverCapacityResponse)(nil),          // 71: tern.v1.DriverCapacityResponse
+	(*StopRequest)(nil),                     // 72: tern.v1.StopRequest
+	(*StopResponse)(nil),                    // 73: tern.v1.StopResponse
+	(*CancelRequest)(nil),                   // 74: tern.v1.CancelRequest
+	(*CancelResponse)(nil),                  // 75: tern.v1.CancelResponse
+	(*StartRequest)(nil),                    // 76: tern.v1.StartRequest
+	(*StartResponse)(nil),                   // 77: tern.v1.StartResponse
+	(*StorageSchemaPlanRequest)(nil),        // 78: tern.v1.StorageSchemaPlanRequest
+	(*StorageSchemaStatement)(nil),          // 79: tern.v1.StorageSchemaStatement
+	(*StorageSchemaReport)(nil),             // 80: tern.v1.StorageSchemaReport
+	(*StorageSchemaPlanResponse)(nil),       // 81: tern.v1.StorageSchemaPlanResponse
+	(*StorageSchemaApplyRequest)(nil),       // 82: tern.v1.StorageSchemaApplyRequest
+	(*StorageSchemaApplyResponse)(nil),      // 83: tern.v1.StorageSchemaApplyResponse
+	(*PlanRefusal)(nil),                     // 84: tern.v1.PlanRefusal
+	(*PlanProblem)(nil),                     // 85: tern.v1.PlanProblem
+	nil,                                     // 86: tern.v1.SchemaFiles.FilesEntry
+	nil,                                     // 87: tern.v1.ResolveNamespacesResponse.SchemasEntry
+	nil,                                     // 88: tern.v1.PulledNamespace.TablesEntry
+	nil,                                     // 89: tern.v1.PulledNamespace.ArtifactsEntry
+	nil,                                     // 90: tern.v1.PulledNamespace.TableCatalogEntry
+	nil,                                     // 91: tern.v1.PulledNamespace.EnumTypesEntry
+	nil,                                     // 92: tern.v1.PullSchemaResponse.NamespacesEntry
+	nil,                                     // 93: tern.v1.PlanRequest.SchemaFilesEntry
+	nil,                                     // 94: tern.v1.TableChange.MetadataEntry
+	nil,                                     // 95: tern.v1.SchemaChange.MetadataEntry
+	nil,                                     // 96: tern.v1.SchemaChange.OriginalFilesEntry
+	nil,                                     // 97: tern.v1.LintViolation.ContextEntry
+	nil,                                     // 98: tern.v1.ApplyRequest.OptionsEntry
+	nil,                                     // 99: tern.v1.ApplyRequest.SchemaFilesEntry
+	nil,                                     // 100: tern.v1.ProgressResponse.MetadataEntry
+	nil,                                     // 101: tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
+	nil,                                     // 102: tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
 }
 var file_tern_proto_depIdxs = []int32{
-	70, // 0: tern.v1.SchemaFiles.files:type_name -> tern.v1.SchemaFiles.FilesEntry
-	71, // 1: tern.v1.ResolveNamespacesResponse.schemas:type_name -> tern.v1.ResolveNamespacesResponse.SchemasEntry
-	3,  // 2: tern.v1.PullSchemaRequest.catalog_detail:type_name -> tern.v1.PullCatalogDetail
-	72, // 3: tern.v1.PulledNamespace.tables:type_name -> tern.v1.PulledNamespace.TablesEntry
-	73, // 4: tern.v1.PulledNamespace.artifacts:type_name -> tern.v1.PulledNamespace.ArtifactsEntry
-	15, // 5: tern.v1.PulledNamespace.namespace_catalog:type_name -> tern.v1.NamespaceCatalog
-	74, // 6: tern.v1.PulledNamespace.table_catalog:type_name -> tern.v1.PulledNamespace.TableCatalogEntry
-	14, // 7: tern.v1.PulledNamespace.skipped_tables:type_name -> tern.v1.SkippedTable
-	75, // 8: tern.v1.PulledNamespace.enum_types:type_name -> tern.v1.PulledNamespace.EnumTypesEntry
-	13, // 9: tern.v1.PulledNamespace.left_out_indexes:type_name -> tern.v1.LeftOutIndex
-	12, // 10: tern.v1.PulledNamespace.unmanaged_objects:type_name -> tern.v1.UnmanagedObject
-	17, // 11: tern.v1.TableCatalog.columns:type_name -> tern.v1.ColumnCatalog
-	18, // 12: tern.v1.TableCatalog.indexes:type_name -> tern.v1.IndexCatalog
-	19, // 13: tern.v1.TableCatalog.foreign_keys:type_name -> tern.v1.ForeignKeyCatalog
-	76, // 14: tern.v1.PullSchemaResponse.namespaces:type_name -> tern.v1.PullSchemaResponse.NamespacesEntry
-	77, // 15: tern.v1.PlanRequest.schema_files:type_name -> tern.v1.PlanRequest.SchemaFilesEntry
-	22, // 16: tern.v1.PlanRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
-	2,  // 17: tern.v1.TableChange.change_type:type_name -> tern.v1.ChangeType
-	78, // 18: tern.v1.TableChange.metadata:type_name -> tern.v1.TableChange.MetadataEntry
-	24, // 19: tern.v1.TableChange.collation_changes:type_name -> tern.v1.CollationChange
-	23, // 20: tern.v1.SchemaChange.table_changes:type_name -> tern.v1.TableChange
-	79, // 21: tern.v1.SchemaChange.metadata:type_name -> tern.v1.SchemaChange.MetadataEntry
-	80, // 22: tern.v1.SchemaChange.original_files:type_name -> tern.v1.SchemaChange.OriginalFilesEntry
-	14, // 23: tern.v1.SchemaChange.rollback_blockers:type_name -> tern.v1.SkippedTable
-	81, // 24: tern.v1.LintViolation.context:type_name -> tern.v1.LintViolation.ContextEntry
-	23, // 25: tern.v1.ShardPlan.changes:type_name -> tern.v1.TableChange
-	0,  // 26: tern.v1.PlanResponse.engine:type_name -> tern.v1.Engine
-	25, // 27: tern.v1.PlanResponse.changes:type_name -> tern.v1.SchemaChange
-	26, // 28: tern.v1.PlanResponse.lint_violations:type_name -> tern.v1.LintViolation
-	29, // 29: tern.v1.PlanResponse.shards:type_name -> tern.v1.ShardPlan
-	27, // 30: tern.v1.PlanResponse.existing_copies:type_name -> tern.v1.ExistingCopy
-	28, // 31: tern.v1.PlanResponse.exempt_tables:type_name -> tern.v1.ExemptTables
-	0,  // 32: tern.v1.PlanDiffResponse.engine:type_name -> tern.v1.Engine
-	25, // 33: tern.v1.PlanDiffResponse.changes:type_name -> tern.v1.SchemaChange
-	26, // 34: tern.v1.PlanDiffResponse.lint_violations:type_name -> tern.v1.LintViolation
-	29, // 35: tern.v1.PlanDiffResponse.shards:type_name -> tern.v1.ShardPlan
-	27, // 36: tern.v1.PlanDiffResponse.existing_copies:type_name -> tern.v1.ExistingCopy
-	28, // 37: tern.v1.PlanDiffResponse.exempt_tables:type_name -> tern.v1.ExemptTables
-	82, // 38: tern.v1.ApplyRequest.options:type_name -> tern.v1.ApplyRequest.OptionsEntry
-	83, // 39: tern.v1.ApplyRequest.schema_files:type_name -> tern.v1.ApplyRequest.SchemaFilesEntry
-	23, // 40: tern.v1.ApplyRequest.ddl_changes:type_name -> tern.v1.TableChange
-	22, // 41: tern.v1.ApplyRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
-	23, // 42: tern.v1.ApplyRequest.plan_ddl_changes:type_name -> tern.v1.TableChange
-	33, // 43: tern.v1.ApplyResponse.conflict:type_name -> tern.v1.ApplyConflict
-	38, // 44: tern.v1.BatchProgressResponse.operations:type_name -> tern.v1.OperationProgress
-	45, // 45: tern.v1.OperationProgress.progress:type_name -> tern.v1.ProgressResponse
-	40, // 46: tern.v1.LogsResponse.logs:type_name -> tern.v1.ApplyLog
-	42, // 47: tern.v1.TableProgress.shards:type_name -> tern.v1.ShardProgress
-	2,  // 48: tern.v1.TableProgress.change_type:type_name -> tern.v1.ChangeType
-	1,  // 49: tern.v1.ProgressResponse.state:type_name -> tern.v1.State
-	0,  // 50: tern.v1.ProgressResponse.engine:type_name -> tern.v1.Engine
-	43, // 51: tern.v1.ProgressResponse.tables:type_name -> tern.v1.TableProgress
-	84, // 52: tern.v1.ProgressResponse.metadata:type_name -> tern.v1.ProgressResponse.MetadataEntry
-	44, // 53: tern.v1.ProgressResponse.settled_control_requests:type_name -> tern.v1.SettledControlRequest
-	1,  // 54: tern.v1.ProgressResponse.apply_state:type_name -> tern.v1.State
-	85, // 55: tern.v1.StorageSchemaPlanRequest.schema_files:type_name -> tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
-	63, // 56: tern.v1.StorageSchemaReport.outstanding:type_name -> tern.v1.StorageSchemaStatement
-	63, // 57: tern.v1.StorageSchemaReport.destructive:type_name -> tern.v1.StorageSchemaStatement
-	63, // 58: tern.v1.StorageSchemaReport.manual:type_name -> tern.v1.StorageSchemaStatement
-	4,  // 59: tern.v1.StorageSchemaReport.boot_removal_policy:type_name -> tern.v1.BootRemovalPolicy
-	64, // 60: tern.v1.StorageSchemaPlanResponse.report:type_name -> tern.v1.StorageSchemaReport
-	86, // 61: tern.v1.StorageSchemaApplyRequest.schema_files:type_name -> tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
-	64, // 62: tern.v1.StorageSchemaApplyResponse.planned:type_name -> tern.v1.StorageSchemaReport
-	64, // 63: tern.v1.StorageSchemaApplyResponse.remaining:type_name -> tern.v1.StorageSchemaReport
-	69, // 64: tern.v1.PlanRefusal.problems:type_name -> tern.v1.PlanProblem
-	16, // 65: tern.v1.PulledNamespace.TableCatalogEntry.value:type_name -> tern.v1.TableCatalog
-	11, // 66: tern.v1.PullSchemaResponse.NamespacesEntry.value:type_name -> tern.v1.PulledNamespace
-	5,  // 67: tern.v1.PlanRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
-	5,  // 68: tern.v1.ApplyRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
-	10, // 69: tern.v1.Tern.PullSchema:input_type -> tern.v1.PullSchemaRequest
-	21, // 70: tern.v1.Tern.Plan:input_type -> tern.v1.PlanRequest
-	21, // 71: tern.v1.Tern.PlanDiff:input_type -> tern.v1.PlanRequest
-	6,  // 72: tern.v1.Tern.CompareSchemaFileChange:input_type -> tern.v1.CompareSchemaFileChangeRequest
-	8,  // 73: tern.v1.Tern.ResolveNamespaces:input_type -> tern.v1.ResolveNamespacesRequest
-	32, // 74: tern.v1.Tern.Apply:input_type -> tern.v1.ApplyRequest
-	35, // 75: tern.v1.Tern.Progress:input_type -> tern.v1.ProgressRequest
-	36, // 76: tern.v1.Tern.BatchProgress:input_type -> tern.v1.BatchProgressRequest
-	39, // 77: tern.v1.Tern.Logs:input_type -> tern.v1.LogsRequest
-	46, // 78: tern.v1.Tern.Cutover:input_type -> tern.v1.CutoverRequest
-	48, // 79: tern.v1.Tern.Revert:input_type -> tern.v1.RevertRequest
-	50, // 80: tern.v1.Tern.SkipRevert:input_type -> tern.v1.SkipRevertRequest
-	52, // 81: tern.v1.Tern.Health:input_type -> tern.v1.HealthRequest
-	54, // 82: tern.v1.Tern.DriverCapacity:input_type -> tern.v1.DriverCapacityRequest
-	56, // 83: tern.v1.Tern.Stop:input_type -> tern.v1.StopRequest
-	58, // 84: tern.v1.Tern.Cancel:input_type -> tern.v1.CancelRequest
-	60, // 85: tern.v1.Tern.Start:input_type -> tern.v1.StartRequest
-	62, // 86: tern.v1.Tern.StorageSchemaPlan:input_type -> tern.v1.StorageSchemaPlanRequest
-	66, // 87: tern.v1.Tern.StorageSchemaApply:input_type -> tern.v1.StorageSchemaApplyRequest
-	20, // 88: tern.v1.Tern.PullSchema:output_type -> tern.v1.PullSchemaResponse
-	30, // 89: tern.v1.Tern.Plan:output_type -> tern.v1.PlanResponse
-	31, // 90: tern.v1.Tern.PlanDiff:output_type -> tern.v1.PlanDiffResponse
-	7,  // 91: tern.v1.Tern.CompareSchemaFileChange:output_type -> tern.v1.CompareSchemaFileChangeResponse
-	9,  // 92: tern.v1.Tern.ResolveNamespaces:output_type -> tern.v1.ResolveNamespacesResponse
-	34, // 93: tern.v1.Tern.Apply:output_type -> tern.v1.ApplyResponse
-	45, // 94: tern.v1.Tern.Progress:output_type -> tern.v1.ProgressResponse
-	37, // 95: tern.v1.Tern.BatchProgress:output_type -> tern.v1.BatchProgressResponse
-	41, // 96: tern.v1.Tern.Logs:output_type -> tern.v1.LogsResponse
-	47, // 97: tern.v1.Tern.Cutover:output_type -> tern.v1.CutoverResponse
-	49, // 98: tern.v1.Tern.Revert:output_type -> tern.v1.RevertResponse
-	51, // 99: tern.v1.Tern.SkipRevert:output_type -> tern.v1.SkipRevertResponse
-	53, // 100: tern.v1.Tern.Health:output_type -> tern.v1.HealthResponse
-	55, // 101: tern.v1.Tern.DriverCapacity:output_type -> tern.v1.DriverCapacityResponse
-	57, // 102: tern.v1.Tern.Stop:output_type -> tern.v1.StopResponse
-	59, // 103: tern.v1.Tern.Cancel:output_type -> tern.v1.CancelResponse
-	61, // 104: tern.v1.Tern.Start:output_type -> tern.v1.StartResponse
-	65, // 105: tern.v1.Tern.StorageSchemaPlan:output_type -> tern.v1.StorageSchemaPlanResponse
-	67, // 106: tern.v1.Tern.StorageSchemaApply:output_type -> tern.v1.StorageSchemaApplyResponse
-	88, // [88:107] is the sub-list for method output_type
-	69, // [69:88] is the sub-list for method input_type
-	69, // [69:69] is the sub-list for extension type_name
-	69, // [69:69] is the sub-list for extension extendee
-	0,  // [0:69] is the sub-list for field type_name
+	86,  // 0: tern.v1.SchemaFiles.files:type_name -> tern.v1.SchemaFiles.FilesEntry
+	87,  // 1: tern.v1.ResolveNamespacesResponse.schemas:type_name -> tern.v1.ResolveNamespacesResponse.SchemasEntry
+	18,  // 2: tern.v1.ListPendingDropsResponse.copies:type_name -> tern.v1.PendingDropCopy
+	3,   // 3: tern.v1.ListPendingDropsResponse.cleanup:type_name -> tern.v1.PendingDropsCleanup
+	3,   // 4: tern.v1.ListPendingDropsResponse.expiry:type_name -> tern.v1.PendingDropsCleanup
+	4,   // 5: tern.v1.RestorePendingDropResponse.refusal:type_name -> tern.v1.RestorePendingDropRefusal
+	18,  // 6: tern.v1.RestorePendingDropResponse.refused_copy:type_name -> tern.v1.PendingDropCopy
+	18,  // 7: tern.v1.RestorePendingDropResponse.copies:type_name -> tern.v1.PendingDropCopy
+	18,  // 8: tern.v1.RestorePendingDropResponse.already_restored:type_name -> tern.v1.PendingDropCopy
+	5,   // 9: tern.v1.DropPendingDropResponse.refusal:type_name -> tern.v1.DropPendingDropRefusal
+	18,  // 10: tern.v1.DropPendingDropResponse.copy:type_name -> tern.v1.PendingDropCopy
+	6,   // 11: tern.v1.SettlePendingDropRequest.mode:type_name -> tern.v1.SettlePendingDropMode
+	8,   // 12: tern.v1.SettlePendingDropResponse.refusal:type_name -> tern.v1.SettlePendingDropRefusal
+	18,  // 13: tern.v1.SettlePendingDropResponse.refused_copy:type_name -> tern.v1.PendingDropCopy
+	7,   // 14: tern.v1.SettlePendingDropResponse.outcome:type_name -> tern.v1.SettlePendingDropOutcome
+	18,  // 15: tern.v1.SettlePendingDropResponse.copy:type_name -> tern.v1.PendingDropCopy
+	9,   // 16: tern.v1.PullSchemaRequest.catalog_detail:type_name -> tern.v1.PullCatalogDetail
+	88,  // 17: tern.v1.PulledNamespace.tables:type_name -> tern.v1.PulledNamespace.TablesEntry
+	89,  // 18: tern.v1.PulledNamespace.artifacts:type_name -> tern.v1.PulledNamespace.ArtifactsEntry
+	30,  // 19: tern.v1.PulledNamespace.namespace_catalog:type_name -> tern.v1.NamespaceCatalog
+	90,  // 20: tern.v1.PulledNamespace.table_catalog:type_name -> tern.v1.PulledNamespace.TableCatalogEntry
+	29,  // 21: tern.v1.PulledNamespace.skipped_tables:type_name -> tern.v1.SkippedTable
+	91,  // 22: tern.v1.PulledNamespace.enum_types:type_name -> tern.v1.PulledNamespace.EnumTypesEntry
+	28,  // 23: tern.v1.PulledNamespace.left_out_indexes:type_name -> tern.v1.LeftOutIndex
+	27,  // 24: tern.v1.PulledNamespace.unmanaged_objects:type_name -> tern.v1.UnmanagedObject
+	32,  // 25: tern.v1.TableCatalog.columns:type_name -> tern.v1.ColumnCatalog
+	33,  // 26: tern.v1.TableCatalog.indexes:type_name -> tern.v1.IndexCatalog
+	34,  // 27: tern.v1.TableCatalog.foreign_keys:type_name -> tern.v1.ForeignKeyCatalog
+	92,  // 28: tern.v1.PullSchemaResponse.namespaces:type_name -> tern.v1.PullSchemaResponse.NamespacesEntry
+	93,  // 29: tern.v1.PlanRequest.schema_files:type_name -> tern.v1.PlanRequest.SchemaFilesEntry
+	37,  // 30: tern.v1.PlanRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
+	2,   // 31: tern.v1.TableChange.change_type:type_name -> tern.v1.ChangeType
+	94,  // 32: tern.v1.TableChange.metadata:type_name -> tern.v1.TableChange.MetadataEntry
+	39,  // 33: tern.v1.TableChange.collation_changes:type_name -> tern.v1.CollationChange
+	38,  // 34: tern.v1.SchemaChange.table_changes:type_name -> tern.v1.TableChange
+	95,  // 35: tern.v1.SchemaChange.metadata:type_name -> tern.v1.SchemaChange.MetadataEntry
+	96,  // 36: tern.v1.SchemaChange.original_files:type_name -> tern.v1.SchemaChange.OriginalFilesEntry
+	29,  // 37: tern.v1.SchemaChange.rollback_blockers:type_name -> tern.v1.SkippedTable
+	97,  // 38: tern.v1.LintViolation.context:type_name -> tern.v1.LintViolation.ContextEntry
+	38,  // 39: tern.v1.ShardPlan.changes:type_name -> tern.v1.TableChange
+	0,   // 40: tern.v1.PlanResponse.engine:type_name -> tern.v1.Engine
+	40,  // 41: tern.v1.PlanResponse.changes:type_name -> tern.v1.SchemaChange
+	41,  // 42: tern.v1.PlanResponse.lint_violations:type_name -> tern.v1.LintViolation
+	44,  // 43: tern.v1.PlanResponse.shards:type_name -> tern.v1.ShardPlan
+	42,  // 44: tern.v1.PlanResponse.existing_copies:type_name -> tern.v1.ExistingCopy
+	43,  // 45: tern.v1.PlanResponse.exempt_tables:type_name -> tern.v1.ExemptTables
+	0,   // 46: tern.v1.PlanDiffResponse.engine:type_name -> tern.v1.Engine
+	40,  // 47: tern.v1.PlanDiffResponse.changes:type_name -> tern.v1.SchemaChange
+	41,  // 48: tern.v1.PlanDiffResponse.lint_violations:type_name -> tern.v1.LintViolation
+	44,  // 49: tern.v1.PlanDiffResponse.shards:type_name -> tern.v1.ShardPlan
+	42,  // 50: tern.v1.PlanDiffResponse.existing_copies:type_name -> tern.v1.ExistingCopy
+	43,  // 51: tern.v1.PlanDiffResponse.exempt_tables:type_name -> tern.v1.ExemptTables
+	98,  // 52: tern.v1.ApplyRequest.options:type_name -> tern.v1.ApplyRequest.OptionsEntry
+	99,  // 53: tern.v1.ApplyRequest.schema_files:type_name -> tern.v1.ApplyRequest.SchemaFilesEntry
+	38,  // 54: tern.v1.ApplyRequest.ddl_changes:type_name -> tern.v1.TableChange
+	37,  // 55: tern.v1.ApplyRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
+	38,  // 56: tern.v1.ApplyRequest.plan_ddl_changes:type_name -> tern.v1.TableChange
+	48,  // 57: tern.v1.ApplyResponse.conflict:type_name -> tern.v1.ApplyConflict
+	53,  // 58: tern.v1.BatchProgressResponse.operations:type_name -> tern.v1.OperationProgress
+	61,  // 59: tern.v1.OperationProgress.progress:type_name -> tern.v1.ProgressResponse
+	55,  // 60: tern.v1.LogsResponse.logs:type_name -> tern.v1.ApplyLog
+	57,  // 61: tern.v1.TableProgress.shards:type_name -> tern.v1.ShardProgress
+	2,   // 62: tern.v1.TableProgress.change_type:type_name -> tern.v1.ChangeType
+	59,  // 63: tern.v1.TableProgress.moved_copies:type_name -> tern.v1.MovedCopy
+	1,   // 64: tern.v1.ProgressResponse.state:type_name -> tern.v1.State
+	0,   // 65: tern.v1.ProgressResponse.engine:type_name -> tern.v1.Engine
+	58,  // 66: tern.v1.ProgressResponse.tables:type_name -> tern.v1.TableProgress
+	100, // 67: tern.v1.ProgressResponse.metadata:type_name -> tern.v1.ProgressResponse.MetadataEntry
+	60,  // 68: tern.v1.ProgressResponse.settled_control_requests:type_name -> tern.v1.SettledControlRequest
+	1,   // 69: tern.v1.ProgressResponse.apply_state:type_name -> tern.v1.State
+	101, // 70: tern.v1.StorageSchemaPlanRequest.schema_files:type_name -> tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
+	79,  // 71: tern.v1.StorageSchemaReport.outstanding:type_name -> tern.v1.StorageSchemaStatement
+	79,  // 72: tern.v1.StorageSchemaReport.destructive:type_name -> tern.v1.StorageSchemaStatement
+	79,  // 73: tern.v1.StorageSchemaReport.manual:type_name -> tern.v1.StorageSchemaStatement
+	10,  // 74: tern.v1.StorageSchemaReport.boot_removal_policy:type_name -> tern.v1.BootRemovalPolicy
+	80,  // 75: tern.v1.StorageSchemaPlanResponse.report:type_name -> tern.v1.StorageSchemaReport
+	102, // 76: tern.v1.StorageSchemaApplyRequest.schema_files:type_name -> tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
+	80,  // 77: tern.v1.StorageSchemaApplyResponse.planned:type_name -> tern.v1.StorageSchemaReport
+	80,  // 78: tern.v1.StorageSchemaApplyResponse.remaining:type_name -> tern.v1.StorageSchemaReport
+	85,  // 79: tern.v1.PlanRefusal.problems:type_name -> tern.v1.PlanProblem
+	31,  // 80: tern.v1.PulledNamespace.TableCatalogEntry.value:type_name -> tern.v1.TableCatalog
+	26,  // 81: tern.v1.PullSchemaResponse.NamespacesEntry.value:type_name -> tern.v1.PulledNamespace
+	11,  // 82: tern.v1.PlanRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
+	11,  // 83: tern.v1.ApplyRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
+	25,  // 84: tern.v1.Tern.PullSchema:input_type -> tern.v1.PullSchemaRequest
+	36,  // 85: tern.v1.Tern.Plan:input_type -> tern.v1.PlanRequest
+	36,  // 86: tern.v1.Tern.PlanDiff:input_type -> tern.v1.PlanRequest
+	12,  // 87: tern.v1.Tern.CompareSchemaFileChange:input_type -> tern.v1.CompareSchemaFileChangeRequest
+	14,  // 88: tern.v1.Tern.ResolveNamespaces:input_type -> tern.v1.ResolveNamespacesRequest
+	16,  // 89: tern.v1.Tern.ListPendingDrops:input_type -> tern.v1.ListPendingDropsRequest
+	19,  // 90: tern.v1.Tern.RestorePendingDrop:input_type -> tern.v1.RestorePendingDropRequest
+	21,  // 91: tern.v1.Tern.DropPendingDrop:input_type -> tern.v1.DropPendingDropRequest
+	23,  // 92: tern.v1.Tern.SettlePendingDrop:input_type -> tern.v1.SettlePendingDropRequest
+	47,  // 93: tern.v1.Tern.Apply:input_type -> tern.v1.ApplyRequest
+	50,  // 94: tern.v1.Tern.Progress:input_type -> tern.v1.ProgressRequest
+	51,  // 95: tern.v1.Tern.BatchProgress:input_type -> tern.v1.BatchProgressRequest
+	54,  // 96: tern.v1.Tern.Logs:input_type -> tern.v1.LogsRequest
+	62,  // 97: tern.v1.Tern.Cutover:input_type -> tern.v1.CutoverRequest
+	64,  // 98: tern.v1.Tern.Revert:input_type -> tern.v1.RevertRequest
+	66,  // 99: tern.v1.Tern.SkipRevert:input_type -> tern.v1.SkipRevertRequest
+	68,  // 100: tern.v1.Tern.Health:input_type -> tern.v1.HealthRequest
+	70,  // 101: tern.v1.Tern.DriverCapacity:input_type -> tern.v1.DriverCapacityRequest
+	72,  // 102: tern.v1.Tern.Stop:input_type -> tern.v1.StopRequest
+	74,  // 103: tern.v1.Tern.Cancel:input_type -> tern.v1.CancelRequest
+	76,  // 104: tern.v1.Tern.Start:input_type -> tern.v1.StartRequest
+	78,  // 105: tern.v1.Tern.StorageSchemaPlan:input_type -> tern.v1.StorageSchemaPlanRequest
+	82,  // 106: tern.v1.Tern.StorageSchemaApply:input_type -> tern.v1.StorageSchemaApplyRequest
+	35,  // 107: tern.v1.Tern.PullSchema:output_type -> tern.v1.PullSchemaResponse
+	45,  // 108: tern.v1.Tern.Plan:output_type -> tern.v1.PlanResponse
+	46,  // 109: tern.v1.Tern.PlanDiff:output_type -> tern.v1.PlanDiffResponse
+	13,  // 110: tern.v1.Tern.CompareSchemaFileChange:output_type -> tern.v1.CompareSchemaFileChangeResponse
+	15,  // 111: tern.v1.Tern.ResolveNamespaces:output_type -> tern.v1.ResolveNamespacesResponse
+	17,  // 112: tern.v1.Tern.ListPendingDrops:output_type -> tern.v1.ListPendingDropsResponse
+	20,  // 113: tern.v1.Tern.RestorePendingDrop:output_type -> tern.v1.RestorePendingDropResponse
+	22,  // 114: tern.v1.Tern.DropPendingDrop:output_type -> tern.v1.DropPendingDropResponse
+	24,  // 115: tern.v1.Tern.SettlePendingDrop:output_type -> tern.v1.SettlePendingDropResponse
+	49,  // 116: tern.v1.Tern.Apply:output_type -> tern.v1.ApplyResponse
+	61,  // 117: tern.v1.Tern.Progress:output_type -> tern.v1.ProgressResponse
+	52,  // 118: tern.v1.Tern.BatchProgress:output_type -> tern.v1.BatchProgressResponse
+	56,  // 119: tern.v1.Tern.Logs:output_type -> tern.v1.LogsResponse
+	63,  // 120: tern.v1.Tern.Cutover:output_type -> tern.v1.CutoverResponse
+	65,  // 121: tern.v1.Tern.Revert:output_type -> tern.v1.RevertResponse
+	67,  // 122: tern.v1.Tern.SkipRevert:output_type -> tern.v1.SkipRevertResponse
+	69,  // 123: tern.v1.Tern.Health:output_type -> tern.v1.HealthResponse
+	71,  // 124: tern.v1.Tern.DriverCapacity:output_type -> tern.v1.DriverCapacityResponse
+	73,  // 125: tern.v1.Tern.Stop:output_type -> tern.v1.StopResponse
+	75,  // 126: tern.v1.Tern.Cancel:output_type -> tern.v1.CancelResponse
+	77,  // 127: tern.v1.Tern.Start:output_type -> tern.v1.StartResponse
+	81,  // 128: tern.v1.Tern.StorageSchemaPlan:output_type -> tern.v1.StorageSchemaPlanResponse
+	83,  // 129: tern.v1.Tern.StorageSchemaApply:output_type -> tern.v1.StorageSchemaApplyResponse
+	107, // [107:130] is the sub-list for method output_type
+	84,  // [84:107] is the sub-list for method input_type
+	84,  // [84:84] is the sub-list for extension type_name
+	84,  // [84:84] is the sub-list for extension extendee
+	0,   // [0:84] is the sub-list for field type_name
 }
 
 func init() { file_tern_proto_init() }
@@ -7146,17 +8804,17 @@ func file_tern_proto_init() {
 	if File_tern_proto != nil {
 		return
 	}
-	file_tern_proto_msgTypes[16].OneofWrappers = []any{}
-	file_tern_proto_msgTypes[18].OneofWrappers = []any{}
-	file_tern_proto_msgTypes[35].OneofWrappers = []any{}
-	file_tern_proto_msgTypes[38].OneofWrappers = []any{}
+	file_tern_proto_msgTypes[25].OneofWrappers = []any{}
+	file_tern_proto_msgTypes[27].OneofWrappers = []any{}
+	file_tern_proto_msgTypes[44].OneofWrappers = []any{}
+	file_tern_proto_msgTypes[47].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_tern_proto_rawDesc), len(file_tern_proto_rawDesc)),
-			NumEnums:      5,
-			NumMessages:   82,
+			NumEnums:      11,
+			NumMessages:   92,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

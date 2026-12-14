@@ -7,6 +7,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // rolloutTableSize is one table's size estimate on every member whose plan
@@ -57,13 +58,15 @@ func FormatRolloutTableSizes(noun presentation.Noun, sizes []*apitypes.PlanMembe
 	return b.String()
 }
 
-// plainName renders a member name as written: a terminal has no code span.
-func plainName(name string) string { return name }
+// plainName renders a member name as plain text, since a terminal has no code
+// span. The name is the server's, so its control runes are removed.
+func plainName(name string) string { return ui.TerminalSafeLine(name) }
 
 // rolloutTableSizes groups every member's sizes into one entry per table, in
 // the order the tables first appear in rollout order. A table is named with
 // its namespace only when the sizes span more than one namespace, so a shared
-// table name stays unambiguous.
+// table name stays unambiguous. The names are the server's, so their control
+// runes are removed.
 func rolloutTableSizes(sizes []*apitypes.PlanMemberTableSizeResponse) []rolloutTableSize {
 	namespaces := make(map[string]struct{})
 	for _, s := range sizes {
@@ -82,9 +85,9 @@ func rolloutTableSizes(sizes []*apitypes.PlanMemberTableSizeResponse) []rolloutT
 		key := tableKey{s.Namespace, s.Table}
 		i, seen := at[key]
 		if !seen {
-			name := s.Table
+			name := ui.TerminalSafeLine(s.Table)
 			if qualify {
-				name = s.Namespace + "." + s.Table
+				name = ui.TerminalSafeLine(s.Namespace) + "." + name
 			}
 			i = len(tables)
 			at[key] = i

@@ -396,7 +396,8 @@ func NewLocalClient(cfg LocalConfig, stor storage.Storage, logger *slog.Logger) 
 		postgresEngine: postgres.NewForTarget(cfg.PostgresNativeSafeTableSizeLimitBytes, cfg.PostgresConcurrentIndexMaxDuration, cfg.Database, &engine.Credentials{
 			DSN:      cfg.TargetDSN,
 			Metadata: maps.Clone(cfg.Metadata),
-		}).WithTableOwner(cfg.TableOwner).WithValidateMaxDuration(cfg.PostgresValidateMaxDuration),
+		}).WithTableOwner(cfg.TableOwner).WithValidateMaxDuration(cfg.PostgresValidateMaxDuration).
+			WithPendingDrops(!pendingDropsDisabled(cfg.Metadata)),
 		customEngine:      customEngine,
 		psClientFunc:      psClientFunc,
 		logger:            logger,
@@ -713,9 +714,78 @@ func (c *LocalClient) remapsPostgresNamespaces() bool {
 	return c.config.Type == storage.DatabaseTypePostgres && len(c.config.SchemaOverrides) > 0
 }
 
+// applyRequestWithCanonicalSchemas returns req naming, for each physical
+// schema this target names differently from the schema repository, the
+// repository's name for it (engine.ApplyRequest.CanonicalSchemas), so
+// identifiers the engine derives agree with every other target of the apply.
+// A target names a schema differently through its schema overrides, or
+// through a MySQL target DSN that names its database, which then runs the
+// request's namespace. A target that names its schemas as the repository
+// does gets req back unchanged. The request is copied rather than written
+// through, as the caller keeps it.
+func (c *LocalClient) applyRequestWithCanonicalSchemas(req *engine.ApplyRequest) (*engine.ApplyRequest, error) {
+	canonical := make(map[string]string, len(c.config.SchemaOverrides)+1)
+	for name, physical := range c.config.SchemaOverrides {
+		canonical[physical] = name
+	}
+	bound, namespace, err := c.dsnBoundNamespace(req)
+	if err != nil {
+		return nil, err
+	}
+	if bound != "" && bound != namespace {
+		canonical[bound] = namespace
+	}
+	if len(canonical) == 0 {
+		return req, nil
+	}
+	named := *req
+	named.CanonicalSchemas = canonical
+	return &named, nil
+}
+
+// dsnBoundNamespace returns, for a MySQL target whose DSN names its database,
+// that database and the namespace the request runs in it, as the request's
+// changes name it. It returns empty names for any other target, and for a
+// request whose changes name no namespace. Such a target runs every change in
+// the DSN's database, so changes that name more than one namespace are an
+// error.
+func (c *LocalClient) dsnBoundNamespace(req *engine.ApplyRequest) (string, string, error) {
+	if !usesPerNamespaceCredentials(c.config.Type) {
+		return "", "", nil
+	}
+	database, err := mysqlDSNDatabase(c.config.TargetDSN)
+	if err != nil {
+		return "", "", fmt.Errorf("inspect MySQL target DSN for the repository's schema names: %w", err)
+	}
+	if database == "" {
+		return "", "", nil
+	}
+	namespace := ""
+	for _, change := range req.Changes {
+		if change.Namespace == "" || change.Namespace == namespace {
+			continue
+		}
+		if namespace != "" {
+			return "", "", fmt.Errorf("target DSN names database %q, but the changes span namespaces %q and %q", database, namespace, change.Namespace)
+		}
+		namespace = change.Namespace
+	}
+	if namespace == "" {
+		c.logger.Debug("LocalClient: changes name no namespace, so the target DSN's database is the repository's name for it",
+			"database", c.config.Database, "dsn_database", database)
+		return "", "", nil
+	}
+	return database, namespace, nil
+}
+
 func (c *LocalClient) applyWithEngine(ctx context.Context, eng engine.Engine, req *engine.ApplyRequest) (*engine.ApplyResult, error) {
 	ctx = withDriveWorkOwner(ctx)
 	req = applyRequestWithStatedDirectExecution(req)
+	named, err := c.applyRequestWithCanonicalSchemas(req)
+	if err != nil {
+		return nil, fmt.Errorf("name the repository's schemas for apply %s: %w", req.ApplyIdentifier, err)
+	}
+	req = named
 	if !c.remapsPostgresNamespaces() {
 		c.observeOperationDispatch(ctx)
 		return eng.Apply(ctx, req)
@@ -1819,6 +1889,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 	if c.getEngine() == nil {
 		return nil, fmt.Errorf("no engine available for database type %q", c.config.Type)
 	}
+	if err := c.refuseUnsupportedShardNarrowing(req); err != nil {
+		return nil, err
+	}
 
 	// Convert schema files from proto to engine type.
 	schemaFiles, err := c.normalizeSchemaFiles(protoToSchemaFiles(req.SchemaFiles))
@@ -1893,9 +1966,15 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			// A plan with nothing to run can still carry a finding, such as
 			// an enum label the file dropped that stays on the type.
 			LintViolations: protoLintViolations(result.LintViolations),
+			// Stated on every plan, so the control plane reads the engine's
+			// answer rather than a data plane's silence.
+			AppliesShardSubsets: engine.AppliesShardSubsets(c.getEngine()),
 		}, nil
 	}
 
+	if err := c.refuseShardNarrowingOutsideChanges(req, allShardPlans); err != nil {
+		return nil, err
+	}
 	plan := &storage.Plan{
 		PlanIdentifier: result.PlanID,
 		Database:       c.config.Database,
@@ -1910,7 +1989,11 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		Namespaces:     namespaces,
 		Shards:         allShardPlans,
 		HeadSHA:        req.HeadSha,
-		CreatedAt:      time.Now(),
+		// Recorded on the row the data plane stores, so a control plane that
+		// finds this row under the plan's identifier reads the same narrowing
+		// it asked for.
+		NarrowedToShards: storage.NormalizeShardNarrowing(req.GetNarrowToShards()),
+		CreatedAt:        time.Now(),
 	}
 	plan.RecordIgnoreTables(req.GetIgnoreTables())
 	plan.RecordDropTables(req.GetDropTables())
@@ -1944,7 +2027,69 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		ExemptTables:             protoExemptTables(result.ExemptTables),
 		UnmatchedDropTables:      result.UnmatchedDropTables,
 		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
+		AppliesShardSubsets:      engine.AppliesShardSubsets(c.getEngine()),
 	}, nil
+}
+
+// refuseDispatchOutsideShardNarrowing refuses a dispatch of a plan narrowed
+// to some shards unless it runs one of those shards. A whole-target dispatch
+// would run every shard, a namespace finalizer is held back until every shard
+// has the change, and any other shard is one the narrowing leaves for later.
+func refuseDispatchOutsideShardNarrowing(plan *storage.Plan, scope dispatchScope) error {
+	narrowed := plan.NarrowedToShards
+	if len(narrowed) == 0 {
+		return nil
+	}
+	switch {
+	case scope.finalizer:
+		return fmt.Errorf("plan %s is narrowed to shards %s, so its namespace finalizer waits until every shard has the change; refusing the finalizer dispatch", plan.PlanIdentifier, strings.Join(narrowed, ", "))
+	case scope.shard == "":
+		return fmt.Errorf("plan %s is narrowed to shards %s, so it runs one shard at a time; refusing a dispatch that would run the whole target", plan.PlanIdentifier, strings.Join(narrowed, ", "))
+	case !slices.Contains(narrowed, scope.shard):
+		return fmt.Errorf("plan %s is narrowed to shards %s, not shard %s; refusing to run a shard the plan leaves for later", plan.PlanIdentifier, strings.Join(narrowed, ", "), scope.shard)
+	}
+	return nil
+}
+
+// refuseShardNarrowingOutsideChanges refuses, before the plan row is stored,
+// a narrowing that names a shard the plan does not change or every shard it
+// does. The control plane holds the plan to the same rule, but a data plane
+// sharing its storage would already have stored the row by then.
+func (c *LocalClient) refuseShardNarrowingOutsideChanges(req *ternv1.PlanRequest, shards []storage.ShardPlan) error {
+	narrowing := storage.NormalizeShardNarrowing(req.GetNarrowToShards())
+	if len(narrowing) == 0 {
+		return nil
+	}
+	unchanged, namesEvery := storage.ShardsOutsideChanges(shards, narrowing)
+	var cause error
+	switch {
+	case len(unchanged) > 0:
+		cause = fmt.Errorf("this plan does not change shards %s; name only shards the plan changes", strings.Join(unchanged, ", "))
+	case namesEvery:
+		cause = fmt.Errorf("this plan changes only shards %s, so narrowing it to them leaves no shard for later; plan it without naming shards", strings.Join(narrowing, ", "))
+	default:
+		return nil
+	}
+	c.logger.Warn("plan refused: its shard narrowing falls outside the shards it changes; no plan row is stored",
+		"database", c.config.Database, "database_type", c.config.Type, "environment", req.GetEnvironment(),
+		"repository", req.GetRepository(), "pull_request", req.GetPullRequest(),
+		"narrow_to_shards", narrowing, "unchanged_shards", unchanged, "error", cause)
+	return &engine.PlanRefusedError{Err: cause}
+}
+
+// refuseUnsupportedShardNarrowing refuses a plan narrowed to some of its
+// shards when this data plane's engine cannot apply a plan that way. The
+// control plane checks the engine's answer on the response as well, since a
+// data plane that predates the narrowing plans every shard without refusing.
+func (c *LocalClient) refuseUnsupportedShardNarrowing(req *ternv1.PlanRequest) error {
+	shards := req.GetNarrowToShards()
+	if len(shards) == 0 || engine.AppliesShardSubsets(c.getEngine()) {
+		return nil
+	}
+	c.logger.Warn("plan refused: it is narrowed to some shards, and this engine applies a plan to every shard it changes together",
+		"database", c.config.Database, "database_type", c.config.Type, "environment", req.GetEnvironment(),
+		"repository", req.GetRepository(), "pull_request", req.GetPullRequest(), "narrow_to_shards", shards)
+	return &engine.PlanRefusedError{Err: fmt.Errorf("the %s engine cannot apply a schema change to shards %s before the rest of the shards", c.config.Type, strings.Join(shards, ", "))}
 }
 
 // ResolveNamespaces reports the schema each requested namespace addresses on
@@ -2145,6 +2290,9 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		Changes:        changes,
 		LintViolations: violations,
 		Shards:         protoShards,
+		// A plan built from this diff states the engine's capability as Plan
+		// does, so it never reads as one that can only apply every shard.
+		AppliesShardSubsets: engine.AppliesShardSubsets(c.getEngine()),
 		// A member's diff can become the plan an apply runs on that member, so
 		// it discloses the copies that apply would continue or destroy exactly
 		// as Plan does. It claims to have reported them only when the engine
@@ -2247,7 +2395,7 @@ func (c *LocalClient) planResultToProtoChanges(result *engine.PlanResult) (chang
 		// A SchemaChange with an empty shard targets the whole namespace
 		// (non-sharded engines) and contributes no shard rows.
 		if sc.Sharded() {
-			protoSP := &ternv1.ShardPlan{Shard: sc.ShardName(), Namespace: ns}
+			protoSP := &ternv1.ShardPlan{Shard: sc.ShardName(), Namespace: ns, Placement: strings.TrimSpace(sc.Shard.Placement)}
 			for _, t := range sc.TableChanges {
 				protoSP.Changes = append(protoSP.Changes, protoTableChangeFromEngine(t, ns))
 			}
@@ -3095,7 +3243,7 @@ func (c *LocalClient) namespacesFromEngineChanges(changes []engine.SchemaChange,
 		// it has changes). A SchemaChange with an empty shard targets the whole
 		// namespace (non-sharded engines) and contributes no shard rows.
 		if sc.Sharded() {
-			sp := storage.ShardPlan{Shard: sc.ShardName(), Namespace: ns}
+			sp := storage.ShardPlan{Shard: sc.ShardName(), Namespace: ns, Placement: strings.TrimSpace(sc.Shard.Placement)}
 			for _, tc := range sc.TableChanges {
 				sp.Changes = append(sp.Changes, storageTableChangeFromEngine(tc, ns))
 			}
@@ -3305,7 +3453,7 @@ func rejectUnsafeDDLChangesWithoutOptIn(planIdentifier string, changes []storage
 	}
 	for _, change := range changes {
 		if change.RequiresUnsafeOptIn() {
-			return fmt.Errorf("stored plan %s contains unsafe change for table %q: %s; retry with allow_unsafe=true", planIdentifier, change.Table, change.UnsafeOptInReason())
+			return fmt.Errorf("stored plan %s contains unsafe change for table %q: %s. Retry with allow_unsafe=true", planIdentifier, change.Table, change.UnsafeOptInReason())
 		}
 	}
 	return nil
@@ -3328,7 +3476,7 @@ func rejectUnsafeVSchemaChangesWithoutOptIn(plan *storage.Plan, applyOpts storag
 		return nil
 	}
 	change := changes[0]
-	return fmt.Errorf("stored plan %s contains an unsafe VSchema change in namespace %q: %s; retry with allow_unsafe=true", plan.PlanIdentifier, change.Namespace, change.Reason)
+	return fmt.Errorf("stored plan %s contains an unsafe VSchema change in namespace %q: %s. Retry with allow_unsafe=true", plan.PlanIdentifier, change.Namespace, change.Reason)
 }
 
 // existingIdempotentApply returns the apply previously created for
@@ -3899,6 +4047,7 @@ func (c *LocalClient) attachDispatchOperation(ctx context.Context, req *ternv1.A
 	applyOpts.Target = plan.Target
 	applyOpts.DirectExecution = DirectExecutionPolicyFromProto(req.GetDirectExecution())
 	applyOpts.OperationKeysLeadWithTarget = scope.memberTarget != ""
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	if err := rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, applyOpts); err != nil {
 		return &ternv1.ApplyResponse{
 			Accepted:     false,
@@ -4274,6 +4423,9 @@ func (c *LocalClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ter
 	// orders-001's deployment-scoped finalizer even before a sibling target
 	// attaches, and every later attach is held to the same key shape.
 	applyOpts.OperationKeysLeadWithTarget = scope.memberTarget != ""
+	// The apply records the plan's shard narrowing, so its success is never
+	// read as every shard having the change.
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	if err := rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, applyOpts); err != nil {
 		return &ternv1.ApplyResponse{
 			Accepted:     false,
@@ -4318,6 +4470,10 @@ func (c *LocalClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ter
 	}
 	if app := req.GetOptions()[changeEventAppOption]; app != "" {
 		applyOpts.ChangeEventApp = app
+		apply.SetOptions(applyOpts)
+	}
+	if origin := req.GetOptions()[originApplyIdentifierOption]; origin != "" {
+		applyOpts.OriginApplyIdentifier = origin
 		apply.SetOptions(applyOpts)
 	}
 
@@ -4574,11 +4730,14 @@ func (c *LocalClient) Progress(ctx context.Context, req *ternv1.ProgressRequest)
 // them once for all the operations it answers.
 func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressReads, applyOperationID string) (*ternv1.ProgressResponse, error) {
 	apply := reads.apply
-	tasks := reads.tasks
 	scopedOp, err := reads.scopeOperation(ctx, c, applyOperationID)
 	if err != nil {
 		return nil, err
 	}
+	if err := reads.tasksNoOlderThanVerdict(ctx, c, scopedOp); err != nil {
+		return nil, err
+	}
+	tasks := reads.tasks
 	if scopedOp != nil {
 		tasks = tasksForOperation(tasks, scopedOp.ID)
 		if len(tasks) == 0 {
@@ -4753,6 +4912,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		tp.Throttled = t.Throttled
 		tp.ThrottleReason = t.ThrottleReason
 		tp.ConstraintsRemoved = t.ConstraintsRemoved
+		tp.MovedCopies = ternconv.MovedCopiesToProto(t.MovedCopies)
 		// For Spirit the stored figure is the runner-wide remaining-copy
 		// estimate stamped on every still-copying table (see
 		// buildSpiritTableProgress), so in a multi-table apply each table
@@ -4839,7 +4999,11 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		Tables:       tables,
 		Summary:      summary,
 		ErrorMessage: errorMessage,
+		// Every task row carries its copies, so an empty list on a table
+		// means its statement moved nothing.
+		ReportsMovedCopies: true,
 	}
+	resp.MovesHonorPendingDropFence = c.movesHonorPendingDropFence(ctx, reads, tasks)
 	if scopedOp != nil {
 		resp.ApplyOperationId = applyOperationID
 		resp.ApplyState = storageStateToProto(apply.State)
@@ -5326,6 +5490,105 @@ func dsnLogAttrs(dsn string) []any {
 // forever, so an embedder that never states the intent must not inherit it.
 func pendingDropsDisabled(metadata map[string]string) bool {
 	return metadata["pending_drops"] != "true"
+}
+
+// movesHonorPendingDropFence reports whether every driver that can move the
+// apply's dropped tables now honors a settle's fence. It needs positive
+// evidence: the tasks include a drop on an engine with a quarantine, a driver
+// holds the apply or a drop task's operation, every lease holder runs in an
+// operator process whose live row says its drivers honor the fence, and no
+// live operator says they do not. An operator from a release that writes no
+// row, a lease holder whose process has no live row, an apply no driver
+// holds, and a failed read all answer false. False only makes the caller wait
+// for the task to end instead of fencing it.
+//
+// True is a snapshot of this poll. An operator that deregistered while a
+// drive it abandoned still runs, or whose first heartbeat failed, has no
+// row, so its drivers answer false only while they hold a lease this poll
+// reads. A rollback to a release that ignores the fence after this poll is
+// not seen until the next one, so a caller fences only on the poll it acts
+// on.
+func (c *LocalClient) movesHonorPendingDropFence(ctx context.Context, reads *progressReads, tasks []*storage.Task) bool {
+	apply := reads.apply
+	if _, ok := c.getEngine().(engine.PendingDropQuarantine); !ok {
+		c.logger.Debug("the target's engine has no pending drops quarantine, so progress reports that moves do not honor the fence", apply.LogAttrs()...)
+		return false
+	}
+	drops := dropTasks(tasks)
+	if len(drops) == 0 {
+		c.logger.Debug("the apply has no drop task, so progress reports that moves do not honor the pending drops fence", apply.LogAttrs()...)
+		return false
+	}
+	owners, err := c.dropLeaseOwners(ctx, reads, drops)
+	if err != nil {
+		c.logger.Warn("could not read the operations of the apply's drop tasks, so progress reports that moves do not honor the pending drops fence; a settle waits for the task to end instead of fencing it",
+			append(apply.LogAttrs(), "error", err)...)
+		return false
+	}
+	if len(owners) == 0 {
+		c.logger.Debug("no driver holds the apply or its drop tasks, so progress reports that moves do not honor the pending drops fence", apply.LogAttrs()...)
+		return false
+	}
+	live, err := c.storage.DriverPools().ListLive(ctx)
+	if err != nil {
+		c.logger.Warn("could not read the live operators, so progress reports that moves do not honor the pending drops fence; a settle waits for the task to end instead of fencing it",
+			append(apply.LogAttrs(), "error", err)...)
+		return false
+	}
+	honoring := make(map[string]bool, len(live))
+	for _, server := range live {
+		if !server.MovesHonorPendingDropFence {
+			c.logger.Debug("a live operator predates the pending drops fence, so progress reports that moves do not honor it",
+				append(apply.LogAttrs(), "server_id", server.ServerID)...)
+			return false
+		}
+		if process := storage.LeaseOwnerProcessOf(server.ServerID); process != "" {
+			honoring[process] = true
+		}
+	}
+	for _, owner := range owners {
+		if !honoring[storage.LeaseOwnerProcessOf(owner)] {
+			c.logger.Debug("a driver holding the apply runs in a process with no live operator row that honors the pending drops fence, so progress reports that moves do not honor it",
+				append(apply.LogAttrs(), "lease_owner", owner)...)
+			return false
+		}
+	}
+	return true
+}
+
+// dropTasks returns the tasks that drop a table.
+func dropTasks(tasks []*storage.Task) []*storage.Task {
+	var drops []*storage.Task
+	for _, task := range tasks {
+		if ddl.OpToStatementType(task.DDLAction) == ddl.StatementDropTable {
+			drops = append(drops, task)
+		}
+	}
+	return drops
+}
+
+// dropLeaseOwners returns the lease owners of the apply and of each drop
+// task's operation: every driver that can be running one of those drops now.
+func (c *LocalClient) dropLeaseOwners(ctx context.Context, reads *progressReads, drops []*storage.Task) ([]string, error) {
+	var owners []string
+	if reads.apply.LeaseOwner != "" {
+		owners = append(owners, reads.apply.LeaseOwner)
+	}
+	seen := make(map[int64]bool)
+	for _, task := range drops {
+		if task.ApplyOperationID == nil || seen[*task.ApplyOperationID] {
+			continue
+		}
+		seen[*task.ApplyOperationID] = true
+		op, err := reads.operation(ctx, c, *task.ApplyOperationID)
+		if err != nil {
+			return nil, fmt.Errorf("read apply operation %d of drop task %s: %w", *task.ApplyOperationID, task.TaskIdentifier, err)
+		}
+		if op != nil && op.LeaseOwner != "" {
+			owners = append(owners, op.LeaseOwner)
+		}
+	}
+	return owners, nil
 }
 
 // operationNeverStarts reports whether op will never run: no driver has ever

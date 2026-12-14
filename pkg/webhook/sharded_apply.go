@@ -485,6 +485,7 @@ func shardStatusesByKeyspace(applyState string, groups []shardWorkGroup, release
 			EndedBy:          s.EndedBy,
 			Landed:           s.Landed,
 			CompetesForSlot:  s.Presentation.CompetesForSlot(),
+			Presentation:     s.Presentation,
 		})
 	}
 	return out
@@ -526,6 +527,8 @@ func shardedTableStatusesByKeyspace(ops []*storage.ApplyOperation, tasksByOp map
 			RowsTotal:           sp.RowsTotal,
 			ChecksumRowsChecked: sp.ChecksumRowsChecked,
 			ChecksumRowsTotal:   sp.ChecksumRowsTotal,
+			Throttled:           sp.Throttled,
+			ThrottleReason:      sp.ThrottleReason,
 		})
 	}
 	out := make(map[string][]templates.ShardedTableStatus, len(order))

@@ -41,10 +41,10 @@ type CommentObserver struct {
 	// ran an apply, for the engine-logs fold on a failed apply's summary.
 	// Nil where no reader was wired; see EngineLogReader.
 	engineLogs EngineLogReader
-	// operationsAtOnce is how many of an apply's operations this server's
-	// drivers run at once, stated on a running rollout's counts. Zero leaves
-	// it unstated.
-	operationsAtOnce int
+	// operationsAtOnce is how many of an apply's operations run at once,
+	// stated on a running rollout's counts. Nil, or a zero result, leaves it
+	// unstated.
+	operationsAtOnce OperationsAtOnceFunc
 	// plans remembers the plan rows this apply's members run, so the progress
 	// comment reads each once for the observer's life, not once per render.
 	plans planIdentities
@@ -338,10 +338,11 @@ type CommentObserverConfig struct {
 	// engine-logs fold off the summary.
 	EngineLogs EngineLogReader
 
-	// OperationsAtOnce is how many of an apply's operations the server's
-	// drivers run at once (max_drivers_per_apply), which a running sharded or
-	// multi-target comment states beside its counts. Zero leaves it unstated.
-	OperationsAtOnce int
+	// OperationsAtOnce is how many of an apply's operations run at once: the
+	// server's max_drivers_per_apply, lowered where a remote deployment runs
+	// fewer of its operations at once. A running sharded or multi-target
+	// comment states it beside its counts. Nil leaves it unstated.
+	OperationsAtOnce OperationsAtOnceFunc
 
 	// shardedPlans is the sharded plan cache shared with every other
 	// comment render in the process. Nil gives the observer a cache of its own.
@@ -1038,7 +1039,7 @@ func (o *CommentObserver) statusCommentFromOps(apply *storage.Apply, ops []*stor
 			"apply_id", o.applyID, "error", opsErr)
 		body = formatProgressComment(apply, tasks, shardsByTable, o.tenant, updateCadence)
 	} else {
-		body = formatApplyStatusComment(apply, ops, o.resolveReleased(apply, ops), tasks, o.resolveDisplay(apply, ops), shardsByTable, o.resolveShardedPlan(apply, ops), o.tenant, o.cliName, o.resolveStoppedByFreeze(apply), o.operationsAtOnce, updateCadence)
+		body = formatApplyStatusComment(apply, ops, o.resolveReleased(apply, ops), tasks, o.resolveDisplay(apply, ops), shardsByTable, o.resolveShardedPlan(apply, ops), o.tenant, o.cliName, o.resolveStoppedByFreeze(apply), o.resolveOperationsAtOnce(apply, ops), updateCadence)
 	}
 	return body + controlRejectionSection(context.Background(), o.stor, o.logger, apply, body)
 }
@@ -2754,4 +2755,17 @@ func (o *CommentObserver) markSummaryPosted(apply *storage.Apply, editedCommentS
 	if err := o.stor.ApplyComments().Upsert(o.contextWithApplyLease(ctx, apply), marker); err != nil {
 		o.logError(apply, "observer: failed to upsert summary marker", "error", err, "comment_state", state.Comment.Summary)
 	}
+}
+
+// OperationsAtOnceFunc reports how many of an apply's operations run at once,
+// given its operation rows.
+type OperationsAtOnceFunc func(apply *storage.Apply, ops []*storage.ApplyOperation) int
+
+// resolveOperationsAtOnce is how many of the apply's operations run at once,
+// or 0 when the observer was given no way to tell.
+func (o *CommentObserver) resolveOperationsAtOnce(apply *storage.Apply, ops []*storage.ApplyOperation) int {
+	if o.operationsAtOnce == nil {
+		return 0
+	}
+	return o.operationsAtOnce(apply, ops)
 }

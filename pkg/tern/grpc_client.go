@@ -249,7 +249,7 @@ const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 // Only RPCs that are safe to re-send are retried, in two budgets:
 //
 // Caller-facing reads (PullSchema, Plan, PlanDiff, CompareSchemaFileChange,
-// ResolveNamespaces) get a long budget: a
+// ResolveNamespaces, ListPendingDrops) get a long budget: a
 // human or review workflow is waiting on the response, and a data-plane pod
 // restart or mesh drain lasts seconds — well past a sub-second budget — so
 // these ride out up to roughly fifteen seconds before surfacing UNAVAILABLE.
@@ -279,7 +279,8 @@ const retryServiceConfig = `{
 			{"service": "tern.v1.Tern", "method": "Plan"},
 			{"service": "tern.v1.Tern", "method": "PlanDiff"},
 			{"service": "tern.v1.Tern", "method": "CompareSchemaFileChange"},
-			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"}
+			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"},
+			{"service": "tern.v1.Tern", "method": "ListPendingDrops"}
 		],
 		"retryPolicy": {
 			"maxAttempts": 5,
@@ -705,8 +706,18 @@ func (c *GRPCClient) logApplyStateTransition(ctx context.Context, apply *storage
 
 func (c *GRPCClient) logTaskStateTransition(ctx context.Context, applyID int64, task *storage.Task, message, oldState string) {
 	taskID := task.ID
-	c.logApplyEvent(ctx, applyID, &taskID, storage.LogLevelInfo, storage.LogEventStateTransition,
+	level := storage.LogLevelInfo
+	if taskFailedOrRetrying(task) {
+		level = storage.LogLevelWarn
+	}
+	c.logApplyEvent(ctx, applyID, &taskID, level, storage.LogEventStateTransition,
 		message, oldState, task.State)
+}
+
+// taskFailedOrRetrying reports whether a task's state is a failure, whether it
+// stopped there or SchemaBot retries it.
+func taskFailedOrRetrying(task *storage.Task) bool {
+	return state.IsState(task.State, state.Task.Failed, state.Task.FailedRetryable)
 }
 
 // remoteTaskStateChangeMessage names the table and, on a sharded target, the
@@ -714,10 +725,16 @@ func (c *GRPCClient) logTaskStateTransition(ctx context.Context, applyID int64, 
 // the apply's log. The old and new states are carried on the log entry itself
 // and rendered beside the message, so the message does not repeat them.
 func remoteTaskStateChangeMessage(task *storage.Task) string {
-	if task.Shard == "" {
-		return fmt.Sprintf("Remote task %s changed state", task.TableName)
+	message := fmt.Sprintf("Remote task %s changed state", task.TableName)
+	if task.Shard != "" {
+		message = fmt.Sprintf("Remote task %s on shard %s changed state", task.TableName, task.Shard)
 	}
-	return fmt.Sprintf("Remote task %s on shard %s changed state", task.TableName, task.Shard)
+	// A task that fails or waits to retry says why, so an operator reading
+	// the apply's log learns the cause without the data plane's server logs.
+	if taskFailedOrRetrying(task) && task.ErrorMessage != "" {
+		message += ": " + task.ErrorMessage
+	}
+	return message
 }
 
 // logApplyWarning records a warning that changes no state, so the entry
@@ -3253,6 +3270,7 @@ func (c *GRPCClient) dispatchRemoteVSchemaOnly(ctx context.Context, apply *stora
 		driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
 		options := driveOptions.Map()
 		c.setChangeEventApp(options, apply.Database)
+		options[originApplyIdentifierOption] = apply.ApplyIdentifier
 		target := options["target"]
 		if target == "" {
 			target = apply.Database
@@ -4234,6 +4252,7 @@ func (c *GRPCClient) dispatchRemoteApply(ctx context.Context, apply *storage.App
 	driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
 	options := driveOptions.Map()
 	c.setChangeEventApp(options, apply.Database)
+	options[originApplyIdentifierOption] = apply.ApplyIdentifier
 	target := options["target"]
 	if target == "" {
 		target = apply.Database
@@ -4489,29 +4508,54 @@ func explainApplySizeRefusal(err error) error {
 // over the limit anyway is still refused when it is sent (explainApplySizeRefusal).
 const ApplyDispatchReserveBytes = 64 << 10 // 64 KiB
 
-// ApplyRequestSize is the encoded size of the request that dispatches plan as
-// one apply, built the way the dispatch builds it: the plan's schema files, all
-// of its changes, and the fields the plan itself decides. It leaves out what a
-// dispatch adds when it is sent (see ApplyDispatchReserveBytes). A dispatch of
-// part of the plan, such as one shard's operation, carries fewer changes and is
-// no larger; a rollout's table step also restates the plan's changes, which
+// ApplyRequestSize is the encoded size of the largest request that dispatches
+// plan, built the way the dispatch builds it: the plan's schema files, the
+// changes the dispatch carries, and the fields the plan itself decides. It
+// leaves out what a dispatch adds when it is sent (see
+// ApplyDispatchReserveBytes).
+//
+// A dispatch of the whole plan carries every change the plan's namespaces
+// record. A sharded plan is dispatched one shard and table at a time instead,
+// and each of those carries that shard's own change, which can be longer than
+// the change the namespace records when the shards' schemas differ. So the
+// size is the larger of the whole-plan request and the largest one-shard
+// request. A rollout's table step also restates the plan's changes, which
 // this does not count.
 func ApplyRequestSize(plan *storage.Plan) int {
 	target := plan.Target
 	if target == "" {
 		target = plan.Database
 	}
-	return proto.Size(&ternv1.ApplyRequest{
+	// Every field of an apply request encodes on its own, so a request's size
+	// is the size of everything but its changes plus the size of its changes.
+	withoutChanges := proto.Size(&ternv1.ApplyRequest{
 		PlanId:       plan.PlanIdentifier,
 		Database:     plan.Database,
 		Type:         plan.DatabaseType,
-		DdlChanges:   planToProtoTableChanges(plan),
 		SchemaFiles:  schemaFilesToProto(plan.SchemaFiles),
 		Environment:  plan.Environment,
 		Target:       target,
 		IgnoreTables: plan.IgnoreTables(),
 		DropTables:   plan.DropTables(),
 	})
+	largestChanges := proto.Size(&ternv1.ApplyRequest{DdlChanges: planToProtoTableChanges(plan)})
+	for _, shard := range plan.Shards {
+		for _, change := range shard.Changes {
+			namespace := change.Namespace
+			if namespace == "" {
+				namespace = shard.Namespace
+			}
+			size := proto.Size(&ternv1.ApplyRequest{DdlChanges: []*ternv1.TableChange{{
+				TableName:  change.Table,
+				Ddl:        change.DDL,
+				ChangeType: ternconv.OpToChangeType(change.Operation),
+				Namespace:  namespace,
+				Metadata:   change.Metadata,
+			}}})
+			largestChanges = max(largestChanges, size)
+		}
+	}
+	return withoutChanges + largestChanges
 }
 
 func isTerminalRemoteProgressError(err error) bool {
@@ -5331,6 +5375,13 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 		// omits the field, which must not clear a mark already mirrored.
 		if remoteTask.ConstraintsRemoved {
 			storedTask.ConstraintsRemoved = true
+		}
+		// The data plane records a task's copies once they land and never
+		// removes one, so its list is the whole record. An empty list keeps
+		// the mirrored copies: a data plane running an older proto omits the
+		// field, and a copy already mirrored must never be forgotten.
+		if remoteCopies := ternconv.MovedCopiesFromProto(remoteTask.MovedCopies); len(remoteCopies) > 0 {
+			storedTask.MovedCopies = remoteCopies
 		}
 		if state.IsState(storedTask.State, state.Task.Completed) && storedTask.ProgressPercent != 100 {
 			storedTask.ProgressPercent = 100

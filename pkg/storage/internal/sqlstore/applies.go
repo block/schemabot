@@ -901,6 +901,9 @@ func applyTargetForUpdate(ctx context.Context, db queryRower, apply *storage.App
 
 // Create stores a new apply and returns its ID.
 func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, error) {
+	if err := refusePendingDropRecording(apply, "create apply"); err != nil {
+		return 0, err
+	}
 	if len(apply.TakesOverApplyIDs) > 0 {
 		return 0, fmt.Errorf("create apply %s: taking over stopped applies is recorded only by the create paths that write rows in one transaction", apply.ApplyIdentifier)
 	}
@@ -955,12 +958,12 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 		INSERT INTO applies (
 			apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
-			state, error_message, options, attempt
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			state, error_message, options, attempt, expected_pending_plan_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt,
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID),
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -1004,6 +1007,9 @@ type applyCreateWriter func(ctx context.Context, tx *rebindTx, apply *storage.Ap
 // reader observes a partially-populated apply.
 func (s *applyStore) CreateWithTasksAndOperations(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, operations []*storage.ApplyOperation) (int64, error) {
 	const opName = "create apply with tasks"
+	if err := refusePendingDropRecording(apply, opName); err != nil {
+		return 0, err
+	}
 	deployments := []string{apply.Deployment}
 	for _, op := range operations {
 		deployments = append(deployments, op.Deployment)
@@ -1011,6 +1017,16 @@ func (s *applyStore) CreateWithTasksAndOperations(ctx context.Context, apply *st
 	return s.createWithRows(ctx, apply, opName, deployments, func(ctx context.Context, tx *rebindTx, apply *storage.Apply, applyID int64) error {
 		return insertApplyTasksAndOperations(ctx, tx, s.identity, s.classifier, apply, applyID, tasks, operations)
 	})
+}
+
+// refusePendingDropRecording fails a create path that writes no pending drops
+// when the caller asked for them, so an admission built on the wrong path
+// errors instead of admitting an apply whose drops nothing tracks.
+func refusePendingDropRecording(apply *storage.Apply, opName string) error {
+	if apply.RecordsPendingDrops {
+		return fmt.Errorf("%s %s: pending drops are recorded only by CreateWithGroupedOperations", opName, apply.ApplyIdentifier)
+	}
+	return nil
 }
 
 // CreateWithGroupedOperations stores an apply with per-operation task groups in one transaction.
@@ -1023,7 +1039,13 @@ func (s *applyStore) CreateWithGroupedOperations(ctx context.Context, apply *sto
 		}
 	}
 	return s.createWithRows(ctx, apply, opName, deployments, func(ctx context.Context, tx *rebindTx, apply *storage.Apply, applyID int64) error {
-		return insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups)
+		if err := insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups); err != nil {
+			return err
+		}
+		if !apply.RecordsPendingDrops {
+			return nil
+		}
+		return insertPendingDrops(ctx, tx, s.identity, apply, applyID, groups)
 	})
 }
 
@@ -1254,12 +1276,12 @@ func (s *applyStore) createWithRowsOnce(ctx context.Context, apply *storage.Appl
 		INSERT INTO applies (
 			apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
-			state, error_message, options, attempt
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			state, error_message, options, attempt, expected_pending_plan_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt,
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID),
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -1626,6 +1648,28 @@ func (s *applyStore) GetByLock(ctx context.Context, lockID int64) ([]*storage.Ap
 	`, lockID)
 	if err != nil {
 		return nil, fmt.Errorf("query applies for lock %d: %w", lockID, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	return scanApplies(rows)
+}
+
+// GetByLockAndPendingPlan returns the applies created on a lock against a
+// pending plan pin. It reads through idx_lock_id: a lock row holds only the
+// applies one pull request made while it held the lock, so the pin is
+// filtered from a handful of rows rather than needing an index of its own.
+func (s *applyStore) GetByLockAndPendingPlan(ctx context.Context, lockID int64, pendingPlanID string) ([]*storage.Apply, error) {
+	if pendingPlanID == "" {
+		return nil, fmt.Errorf("query applies for lock %d by pending plan: pending plan ID is required", lockID)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+applyColumns+`
+		FROM applies
+		WHERE lock_id = ? AND expected_pending_plan_id = ?
+		ORDER BY created_at DESC, id DESC
+	`, lockID, pendingPlanID)
+	if err != nil {
+		return nil, fmt.Errorf("query applies for lock %d created against pending plan %s: %w", lockID, pendingPlanID, err)
 	}
 	defer utils.CloseAndLog(rows)
 
@@ -3291,6 +3335,55 @@ func (s *applyStore) WithTargetHeld(ctx context.Context, database, dbType, envir
 	return fn(ctx)
 }
 
+// UnsettledWorkOnTarget returns an apply of the target whose work can still
+// change it: one that has not settled, or a settled one with an operation that
+// has not settled.
+func (s *applyStore) UnsettledWorkOnTarget(ctx context.Context, database, dbType, environment string) (*storage.UnsettledWork, error) {
+	database = storage.CanonicalKey(database)
+	dbType = storage.CanonicalKey(dbType)
+	environment = storage.CanonicalKey(environment)
+	if !hasApplyTarget(database, dbType, environment) {
+		return nil, fmt.Errorf("apply target %s/%s/%s is incomplete: database, type, and environment are all required to read its unsettled work", database, dbType, environment)
+	}
+	settled := settledApplyStates()
+
+	var work storage.UnsettledWork
+	err := s.db.QueryRowContext(ctx, `
+		SELECT apply_identifier, state FROM applies
+		WHERE database_name = ? AND database_type = ? AND environment = ?
+		AND state NOT IN (`+placeholders(len(settled))+`)
+		ORDER BY created_at, id
+		LIMIT 1`,
+		append([]any{database, dbType, environment}, stringArgs(settled)...)...).Scan(&work.ApplyIdentifier, &work.ApplyState)
+	switch {
+	case err == nil:
+		return &work, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, fmt.Errorf("read unsettled applies of %s/%s/%s: %w", database, dbType, environment, err)
+	}
+
+	args := []any{database, dbType, environment}
+	args = append(args, stringArgs(settled)...)
+	args = append(args, stringArgs(settled)...)
+	err = s.db.QueryRowContext(ctx, `
+		SELECT a.apply_identifier, a.state, o.deployment, o.state
+		FROM applies a
+		JOIN apply_operations o ON o.apply_id = a.id
+		WHERE a.database_name = ? AND a.database_type = ? AND a.environment = ?
+		AND a.state IN (`+placeholders(len(settled))+`)
+		AND o.state NOT IN (`+placeholders(len(settled))+`)
+		ORDER BY a.created_at, a.id, o.id
+		LIMIT 1`, args...).Scan(&work.ApplyIdentifier, &work.ApplyState, &work.OperationDeployment, &work.OperationState)
+	switch {
+	case err == nil:
+		return &work, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("read unsettled operations of settled applies of %s/%s/%s: %w", database, dbType, environment, err)
+	}
+}
+
 // checkTargetUnclaimed reports whether any active apply other than this one
 // owns the target, as ErrActiveApplyExists.
 func (s *applyStore) checkTargetUnclaimed(ctx context.Context, conn *rebindConn, apply *storage.Apply, database, dbType, environment, deployment string) error {
@@ -3551,6 +3644,13 @@ func (s *applyStore) expireRetryable(ctx context.Context, endedOperationStopType
 	// sequential drive resolves the tables queued behind a failed one. Marking
 	// it failed instead would misattribute the failure to a table that did no
 	// work.
+	// The DROP TABLE tasks these writes end record the copies they moved here,
+	// as Update records them, so expiry never leaves a task ended without its
+	// copies (OW-12).
+	endingDropTasks, err := openDropTaskIDs(ctx, tx, fmt.Sprintf("apply_id IN (%s)", placeholders(len(applyIDs))), applyIDs...)
+	if err != nil {
+		return nil, fmt.Errorf("expire retryable applies: %w", err)
+	}
 	cancelArgs := []any{state.Task.Cancelled, state.Task.Pending}
 	cancelArgs = append(cancelArgs, applyIDs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
@@ -3572,6 +3672,9 @@ func (s *applyStore) expireRetryable(ctx context.Context, endedOperationStopType
 	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(applyIDs))), taskArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("expire retryable tasks: %w", err)
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, endingDropTasks); err != nil {
+		return nil, fmt.Errorf("expire retryable applies: %w", err)
 	}
 
 	// Terminalize the apply's retryable operation rows alongside the apply: once
@@ -3792,6 +3895,10 @@ func (s *applyStore) expireRetryableOperations(ctx context.Context, limit int) (
 	// anything else still open is failed. A sibling's tasks are never reached,
 	// because every task under a multi-operation apply carries the operation it
 	// belongs to.
+	endingDropTasks, err := openDropTaskIDs(ctx, tx, fmt.Sprintf("apply_operation_id IN (%s)", placeholders(len(operationIDs))), operationIDs...)
+	if err != nil {
+		return nil, fmt.Errorf("expire retryable operations: %w", err)
+	}
 	cancelArgs := []any{state.Task.Cancelled, state.Task.Pending}
 	cancelArgs = append(cancelArgs, operationIDs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
@@ -3813,6 +3920,9 @@ func (s *applyStore) expireRetryableOperations(ctx context.Context, limit int) (
 	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(operationIDs))), taskArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("expire tasks of retryable operations: %w", err)
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, endingDropTasks); err != nil {
+		return nil, fmt.Errorf("expire retryable operations: %w", err)
 	}
 
 	opArgs := []any{state.ApplyOperation.Failed, state.ApplyOperation.FailedRetryable}

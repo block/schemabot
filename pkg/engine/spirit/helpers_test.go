@@ -43,7 +43,7 @@ func TestNamespaceForTable(t *testing.T) {
 	t.Run("multi-namespace with no declaration refuses naming every namespace", func(t *testing.T) {
 		for range 50 {
 			ns, err := namespaceForTable("dropped_table", declaredIn, sf, "shop")
-			require.EqualError(t, err, `DROP TABLE "dropped_table" cannot be placed: namespaces [billing users] all diff against database "shop". Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN`)
+			require.EqualError(t, err, `DROP TABLE "dropped_table" cannot be placed: namespaces [billing users] all diff against database "shop". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
 			assert.Empty(t, ns)
 		}
 	})

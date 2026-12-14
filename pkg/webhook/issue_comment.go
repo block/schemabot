@@ -60,6 +60,7 @@ const (
 	issueCommentGateDeferCutover        issueCommentGateBlockReason = "defer-cutover flag unsupported for command"
 	issueCommentGateDatabase            issueCommentGateBlockReason = "database flag unsupported for command"
 	issueCommentGateTarget              issueCommentGateBlockReason = "target flag unsupported for command"
+	issueCommentGateShard               issueCommentGateBlockReason = "shard flag unsupported for command"
 	issueCommentGateOverride            issueCommentGateBlockReason = "override flag unsupported for command"
 	issueCommentGateOverrideReason      issueCommentGateBlockReason = "override reason invalid"
 )
@@ -108,6 +109,9 @@ func (h *Handler) issueCommentGateBlock(repo string, result CommandResult, parse
 	}
 	if !commandSupportsTargetFlag(result.Action) && parser.HasTargetFlag(commentBody) {
 		return issueCommentGateTarget
+	}
+	if !commandSupportsShardFlag(result.Action) && parser.HasShardFlag(commentBody) {
+		return issueCommentGateShard
 	}
 	if !commandSupportsOverrideFlag(result.Action) && parser.HasOverrideFlag(commentBody) {
 		return issueCommentGateOverride
@@ -314,7 +318,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 	// exactly one deployment: participants defer to the leader on an aggregate
 	// repo, and the respond_to_unscoped policy picks one responder otherwise.
 	if gateReason == issueCommentGateMissingEnvironment {
-		if result.Action == action.Plan && result.Target == "" {
+		if result.Action == action.Plan && result.Target == "" && len(result.Shards) == 0 {
 			// Plan without -e: run for all configured environments. The same
 			// acknowledgment split as scoped commands applies: repos without an
 			// aggregate role and -t-scoped plans acknowledge at dispatch, while
@@ -368,6 +372,13 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			// A target is a member of one environment's rollout, so a
 			// narrowed command never fans out across environments.
 			h.postComment(repo, pr, installationID, templates.RenderTargetMissingEnv(result.Action, result.Target))
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing environment flag"})
+			return
+		}
+		if len(result.Shards) > 0 {
+			// Shards belong to one environment's target, so a command
+			// narrowed to them never fans out across environments.
+			h.postComment(repo, pr, installationID, templates.RenderShardMissingEnv(result.Action, result.Shards))
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing environment flag"})
 			return
 		}
@@ -492,6 +503,19 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		return
 	}
 
+	if gateReason == issueCommentGateShard {
+		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
+			h.logger.Info("skipping unsupported shard flag reply for unscoped fan-out; the leader posts it once",
+				"repo", repo, "pr", pr, "action", result.Action)
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
+			return
+		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
+		h.postComment(repo, pr, installationID, templates.RenderUnsupportedShardFlag(result.Action))
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
+		return
+	}
+
 	if gateReason == issueCommentGateOverride || gateReason == issueCommentGateOverrideReason {
 		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
 			h.logger.Info("skipping override flag reply for unscoped fan-out; the leader posts it once",
@@ -555,7 +579,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 
 	switch result.Action {
 	case action.Plan:
-		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
+		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Shards, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
 	case action.Help:
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})
@@ -1404,7 +1428,7 @@ var errDurableCommandNotDriven = errors.New("this release does not drive the com
 func gateBlocksAFlagThisReleaseDoesNotSupport(reason issueCommentGateBlockReason) bool {
 	switch reason {
 	case issueCommentGateAutoConfirm, issueCommentGateDeferCutover, issueCommentGateDatabase,
-		issueCommentGateTarget, issueCommentGateOverride:
+		issueCommentGateTarget, issueCommentGateShard, issueCommentGateOverride:
 		return true
 	default:
 		return false
