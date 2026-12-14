@@ -1793,6 +1793,47 @@ func TestRenderMultiDeploymentApplySummaryComment_SoleMultiTargetCountsTableChan
 	assert.Contains(t, out, "**`users`**: ✅ Complete (3 targets)")
 }
 
+// A rollout runs `orders` then `refunds` table by table. testapp-001 changes
+// both; testapp-002 reaches `orders` with a different DDL, and testapp-003
+// reaches `refunds` with one. The body gives each DDL its own line, since
+// they are different operations, but the summary's "Apply details" label
+// counts tables, as the status comment's headline does, so the two comments
+// for one apply agree.
+func TestRenderMultiDeploymentApplySummaryComment_TableStepsCountTablesWhenTargetsDiverge(t *testing.T) {
+	const (
+		addIndex      = "ALTER TABLE `orders` ADD INDEX `idx_note`(`note`)"
+		addRefundNote = "ALTER TABLE `refunds` ADD COLUMN `note` text"
+	)
+	done := func(name, ddl string) TableProgressData {
+		return TableProgressData{TableName: name, DDL: ddl, Status: state.Task.Completed, RowsCopied: 1000, RowsTotal: 1000}
+	}
+	detail := func(database string, tables ...TableProgressData) *ApplyStatusCommentData {
+		return &ApplyStatusCommentData{Database: database, State: state.Apply.Completed, ApplyID: "apply-123", Environment: "production", Engine: storage.EngineSpirit, Tables: tables}
+	}
+	data := MultiDeploymentApplyData{
+		Model: presentation.Derive([]presentation.Operation{
+			steppedTarget("testapp-001", so.Completed, 1),
+			steppedTarget("testapp-002", so.Completed, 1),
+			steppedTarget("testapp-001", so.Completed, 2),
+			steppedTarget("testapp-003", so.Completed, 2),
+		}),
+		ApplyID: "apply-123", Environment: "production",
+		Details: []*ApplyStatusCommentData{
+			detail("testapp_001", done("orders", addNote), done("refunds", addRefundNote)),
+			detail("testapp_002", done("orders", addIndex)),
+			detail("testapp_003", done("refunds", addRefundNote+", ADD INDEX `idx_note`(`note`)")),
+		},
+	}
+
+	status := RenderMultiDeploymentApplyComment(data)
+	assert.Contains(t, status, "\n✅ 2 tables done on 3 targets\n", "%s", status)
+
+	summary := RenderMultiDeploymentApplySummaryComment(data)
+	assert.Contains(t, summary, "<details><summary>Apply details (2 tables done on 3 targets)</summary>\n\n", "%s", summary)
+	assert.Equal(t, 2, strings.Count(summary, "**`orders`**: ✅ Complete (1 target)"), "each DDL on `orders` keeps its own line:\n%s", summary)
+	assert.Equal(t, 2, strings.Count(summary, "**`refunds`**: ✅ Complete (1 target)"), "each DDL on `refunds` keeps its own line:\n%s", summary)
+}
+
 // A deployment whose every target already had the change ran nothing, so the
 // comment leaves it out. The deployment left is the only one the rollout
 // changes, and its status is stated once, as for an apply of one deployment.
