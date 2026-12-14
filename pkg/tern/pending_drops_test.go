@@ -213,7 +213,8 @@ func (e *quarantineEngine) SettlePendingDrop(_ context.Context, req *engine.Sett
 func (e *quarantineEngine) PrunePendingDropRecords(_ context.Context, req *engine.PrunePendingDropRecordsRequest) (*engine.PrunePendingDropRecordsResult, error) {
 	e.pruned = req
 	if e.err != nil {
-		return nil, e.err
+		// A prune that fails part-way returns the records it finished.
+		return e.pruneResult, e.err
 	}
 	if e.pruneResult != nil {
 		return e.pruneResult, nil

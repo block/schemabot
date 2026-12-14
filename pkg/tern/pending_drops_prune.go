@@ -19,9 +19,11 @@ import (
 // the records stay in its quarantine log.
 var ErrPendingDropPruneUnimplemented = errors.New("data plane predates pruning pending drop records")
 
-// errPruneRequestInvalid is a prune that names no record, too many, or a
-// record without its table or drop, so it is rejected before it is routed.
-var errPruneRequestInvalid = errors.New("invalid prune request")
+// ErrInvalidPendingDropPruneRequest marks a prune that names no record, too
+// many, or a record without its table or drop. It is rejected before it is
+// routed, and a remote data plane's INVALID_ARGUMENT is wrapped in it, so a
+// caller can tell a request to fix from a failure to retry.
+var ErrInvalidPendingDropPruneRequest = errors.New("invalid prune pending drop records request")
 
 // PendingDropRecordPruner deletes the quarantine log records of copies the
 // caller has finished with, on the server a database's target runs on.
@@ -49,16 +51,16 @@ func PrunePendingDropRecordsWith(ctx context.Context, client Client, req *ternv1
 func validatePruneRecords(records []*ternv1.PendingDropRecord) error {
 	switch {
 	case len(records) == 0:
-		return fmt.Errorf("%w: at least one record is required", errPruneRequestInvalid)
+		return fmt.Errorf("%w: at least one record is required", ErrInvalidPendingDropPruneRequest)
 	case len(records) > engine.MaxPrunePendingDropRecords:
-		return fmt.Errorf("%w: %d records named, at most %d are allowed", errPruneRequestInvalid, len(records), engine.MaxPrunePendingDropRecords)
+		return fmt.Errorf("%w: %d records named, at most %d are allowed", ErrInvalidPendingDropPruneRequest, len(records), engine.MaxPrunePendingDropRecords)
 	}
 	for i, record := range records {
 		switch {
 		case record.GetTable() == "":
-			return fmt.Errorf("%w: record %d names no table", errPruneRequestInvalid, i)
+			return fmt.Errorf("%w: record %d names no table", ErrInvalidPendingDropPruneRequest, i)
 		case record.GetDropId() == "":
-			return fmt.Errorf("%w: record %d, %s, names no drop", errPruneRequestInvalid, i, record.GetTable())
+			return fmt.Errorf("%w: record %d, %s, names no drop", ErrInvalidPendingDropPruneRequest, i, record.GetTable())
 		}
 	}
 	return nil
@@ -144,6 +146,9 @@ func keptReasonOf(err error) (ternv1.PendingDropPruneKeptReason, bool) {
 // metadata reports it, never a value the caller sends. An engine with no
 // quarantine fails with ErrPendingDropsUnsupported.
 func (c *LocalClient) PrunePendingDropRecords(ctx context.Context, req *ternv1.PrunePendingDropRecordsRequest) (*ternv1.PrunePendingDropRecordsResponse, error) {
+	if err := validatePruneRecords(req.GetRecords()); err != nil {
+		return nil, fmt.Errorf("prune pending drop records for database %s: %w", c.config.Database, err)
+	}
 	quarantine, err := c.pendingDropQuarantine("prune pending drop records")
 	if err != nil {
 		return nil, err
@@ -170,7 +175,7 @@ func (c *LocalClient) PrunePendingDropRecords(ctx context.Context, req *ternv1.P
 		return &ternv1.PrunePendingDropRecordsResponse{Refusal: refusal, ServerIdentity: serverIdentity}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("prune %d pending drop records for database %s: %w", len(records), c.config.Database, err)
+		return nil, c.prunePartFailed(req, records, result, err)
 	}
 	if len(result.Records) != len(records) {
 		// The response reports every record the request named, so one the
@@ -179,9 +184,42 @@ func (c *LocalClient) PrunePendingDropRecords(ctx context.Context, req *ternv1.P
 	}
 	pruned, err := prunedRecordsProto(result.Records)
 	if err != nil {
+		c.logger.Warn("pruned pending drop records but cannot report every outcome: the prune's deletions stand and the caller sees it fail",
+			"database", c.config.Database, "environment", req.GetEnvironment(), "records", len(records), "error", err)
 		return nil, fmt.Errorf("prune %d pending drop records for database %s: %w", len(records), c.config.Database, err)
 	}
 	return &ternv1.PrunePendingDropRecordsResponse{Records: pruned, ServerIdentity: serverIdentity}, nil
+}
+
+// prunePartFailed logs and returns a prune that failed part-way. The records
+// the engine finished with keep their outcomes, and the first record it did
+// not finish is the one it failed on, so the error and the log name that
+// record: a caller can leave it out of its next prune instead of failing on
+// it again and again, and the records after it are untouched.
+func (c *LocalClient) prunePartFailed(req *ternv1.PrunePendingDropRecordsRequest, records []engine.PendingDropRecord, result *engine.PrunePendingDropRecordsResult, err error) error {
+	var finished []engine.PrunedPendingDropRecord
+	if result != nil {
+		finished = result.Records
+	}
+	var deleted, kept int
+	for _, r := range finished {
+		if r.Outcome == engine.PendingDropPruneKept {
+			kept++
+		} else {
+			deleted++
+		}
+	}
+	attrs := []any{"database", c.config.Database, "environment", req.GetEnvironment(), "records", len(records),
+		"finished", len(finished), "deleted_or_gone", deleted, "kept", kept, "error", err}
+	if len(finished) >= len(records) {
+		c.logger.Warn("prune of pending drop records failed after the engine reported every record: the reported outcomes stand", attrs...)
+		return fmt.Errorf("prune %d pending drop records for database %s: %w", len(records), c.config.Database, err)
+	}
+	failed := records[len(finished)]
+	attrs = append(attrs, "failed_table", failed.Table, "failed_drop_id", failed.DropID)
+	c.logger.Warn("prune of pending drop records failed part-way: the finished records' outcomes stand, the failed record and those after it are untouched", attrs...)
+	return fmt.Errorf("prune %d pending drop records for database %s: finished %d, failed on record %s of drop %s: %w",
+		len(records), c.config.Database, len(finished), failed.Table, failed.DropID, err)
 }
 
 // PrunePendingDropRecords prunes on the server the request's target resolves
@@ -191,6 +229,11 @@ func (c *LocalClient) PrunePendingDropRecords(ctx context.Context, req *ternv1.P
 func (r *TargetRouter) PrunePendingDropRecords(ctx context.Context, req *ternv1.PrunePendingDropRecordsRequest) (*ternv1.PrunePendingDropRecordsResponse, error) {
 	if req == nil {
 		return nil, fmt.Errorf("prune pending drop records request is required")
+	}
+	if err := validatePruneRecords(req.GetRecords()); err != nil {
+		r.logger.Warn("refused to route a pending drop records prune: the request does not name the records it may prune",
+			"database", req.GetDatabase(), "environment", req.GetEnvironment(), "target", req.GetTarget(), "records", len(req.GetRecords()), "error", err)
+		return nil, fmt.Errorf("prune pending drop records for database %s: %w", req.GetDatabase(), err)
 	}
 	var response *ternv1.PrunePendingDropRecordsResponse
 	err := r.routeReadWithAuthRetry(ctx, "prune_pending_drop_records", targetOrDatabase(req.Target, req.Database), req.Type, req.Environment, req.Database,
@@ -213,6 +256,8 @@ func (c *GRPCClient) PrunePendingDropRecords(ctx context.Context, req *ternv1.Pr
 		return nil, fmt.Errorf("remote data plane predates pruning pending drop records for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropPruneUnimplemented, err)
 	case codes.FailedPrecondition:
 		return nil, fmt.Errorf("remote data plane has no pending drops quarantine for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropsUnsupported, err)
+	case codes.InvalidArgument:
+		return nil, fmt.Errorf("remote data plane rejected the prune of %d pending drop records for database %s target %s: %w: %w", len(req.GetRecords()), req.GetDatabase(), req.GetTarget(), ErrInvalidPendingDropPruneRequest, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("prune %d pending drop records for database %s target %s: %w", len(req.GetRecords()), req.GetDatabase(), req.GetTarget(), err)
@@ -233,7 +278,7 @@ func (s *Server) PrunePendingDropRecords(ctx context.Context, req *ternv1.PruneP
 		switch {
 		case errors.Is(err, ErrPendingDropsUnsupported):
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		case errors.Is(err, errPruneRequestInvalid):
+		case errors.Is(err, ErrInvalidPendingDropPruneRequest):
 			// The validation names only what the caller sent.
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
