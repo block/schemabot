@@ -66,17 +66,28 @@ func (s *rollbackRedriveLocks) AcquireIfPendingPlanID(ctx context.Context, lock 
 //     mark is written, which leaves the row as an attempt that stopped before
 //     its post leaves it.
 //   - afterPostingMark, when set, runs once after a posting mark succeeds.
+//   - beforeInjectedErr, when set, runs once just before recordPlanErr or
+//     postingMarkErr is returned.
 type rollbackRedriveEvents struct {
 	storage.WebhookEventStore
-	afterRecordPlan  func(ctx context.Context)
-	recordPlanErr    error
-	postingMarkErr   error
-	afterPostingMark func(ctx context.Context)
+	afterRecordPlan   func(ctx context.Context)
+	recordPlanErr     error
+	postingMarkErr    error
+	afterPostingMark  func(ctx context.Context)
+	beforeInjectedErr func(ctx context.Context)
+}
+
+func (s *rollbackRedriveEvents) runBeforeInjectedErr(ctx context.Context) {
+	if hook := s.beforeInjectedErr; hook != nil {
+		s.beforeInjectedErr = nil
+		hook(ctx)
+	}
 }
 
 func (s *rollbackRedriveEvents) RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan storage.WebhookCommandPlan) error {
 	if err := s.recordPlanErr; err != nil {
 		s.recordPlanErr = nil
+		s.runBeforeInjectedErr(ctx)
 		return err
 	}
 	if err := s.WebhookEventStore.RecordCommandPlan(ctx, id, leaseToken, plan); err != nil {
@@ -95,6 +106,7 @@ func (s *rollbackRedriveEvents) MarkCommandCommentPosting(ctx context.Context, i
 	}
 	if err := s.postingMarkErr; err != nil {
 		s.postingMarkErr = nil
+		s.runBeforeInjectedErr(ctx)
 		return err
 	}
 	if hook := s.afterPostingMark; hook != nil {
@@ -669,6 +681,52 @@ func TestE2ERollbackFailedPostAfterRollbackConfirmKeepsThePin(t *testing.T) {
 			assert.False(t, retry)
 			awaitCommentContaining(t, f.result, "## Rollback Already")
 			assert.Equal(t, rollbackApply.ID, requireSingleRollbackApply(t, f.svc, f.dbName).ID, "a later confirm still finds the running rollback")
+		})
+	}
+}
+
+// An operator confirms the rollback while the attempt fails to record its
+// plan on the delivery, or fails to mark its plan comment as being posted.
+// Either way the comment is never posted, but rollback-confirm already stored
+// its apply from the pinned plan, so the attempt keeps the pin and the lock the
+// apply runs under, tells the PR nothing about a withdrawn plan, and completes
+// without a retry.
+func TestE2ERollbackFailedRecordAfterRollbackConfirmKeepsThePin(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		dbName string
+		inject func(e *rollbackRedriveEvents, err error)
+	}{
+		{name: "recording the plan fails", dbName: "webhook_rb_record_failed_confirmed",
+			inject: func(e *rollbackRedriveEvents, err error) { e.recordPlanErr = err }},
+		{name: "marking the comment as posting fails", dbName: "webhook_rb_mark_failed_confirmed",
+			inject: func(e *rollbackRedriveEvents, err error) { e.postingMarkErr = err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRollbackRedriveFixture(t, tc.dbName)
+			tc.inject(f.events, errors.New("storage unavailable"))
+			var pinned string
+			confirm := CommandResult{Action: action.RollbackConfirm, Environment: "staging", AllowUnsafe: true}
+			f.events.beforeInjectedErr = func(context.Context) {
+				lock := f.lock(t)
+				require.NotNil(t, lock)
+				pinned = lock.PendingPlanID
+				retry, err := f.h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", confirm)
+				assert.NoError(t, err)
+				assert.False(t, retry)
+			}
+
+			retry, err := f.rollback(t, f.claim(t))
+			require.NoError(t, err, "the failed write is not a failure to retry once the rollback runs")
+			assert.False(t, retry)
+
+			requireSingleRollbackApply(t, f.svc, f.dbName)
+			lock := f.lock(t)
+			require.NotNil(t, lock, "the lock the rollback apply runs under stays held")
+			assert.NotEmpty(t, pinned)
+			assert.Equal(t, pinned, lock.PendingPlanID, "the pin the apply ran from stays")
+			assert.Zero(t, f.postedPlanComments(), "the plan comment never posted")
+			assert.Zero(t, f.postedCommentsContaining("no longer the pending rollback"), "nothing tells the PR the plan was withdrawn")
 		})
 	}
 }

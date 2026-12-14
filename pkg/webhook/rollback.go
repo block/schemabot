@@ -405,18 +405,19 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	// every unsafe change, so --allow-unsafe on the confirm is consent to
 	// changes the operator was shown. A pin whose comment never landed would let
 	// that consent cover changes nobody saw, so the pin does not outlive a
-	// failed post.
+	// failed post, unless a rollback-confirm already started an apply from the
+	// plan (ST-2).
 	//
 	// A durable delivery records the pin before posting, so an attempt that
 	// stops after this point is resumed from the record instead of planned
 	// again. Without the record a later attempt cannot find this pin, so it is
-	// withdrawn when the record cannot be written.
+	// withdrawn when the record cannot be written, with the same exception.
 	if result.Delivery != nil {
 		if err := h.webhookEventStore().RecordCommandPlan(ctx, result.Delivery.ID, result.Delivery.LeaseToken, storage.WebhookCommandPlan{
 			PlanID:    planResp.PlanID,
 			LockOwner: lockOwner,
 		}); err != nil {
-			h.logger.Error("failed to record the pinned rollback plan on the delivery; withdrawing the pin, which no later attempt could find",
+			h.logger.Error("failed to record the pinned rollback plan on the delivery, which no later attempt could find; the pin is withdrawn unless an apply already ran from the plan",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID, "error", err)...)
 			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, lock, lockAcquiredByCommand)
 			return rollbackPlanNotShownOutcome(
@@ -438,7 +439,8 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 // replaced is never shown as the pending rollback. A post that fails, or a
 // record that cannot be written for another reason, withdraws the pin, since
 // its comment never reached the PR, unless the attempt has lost the
-// delivery: the attempt holding it resumes from the recorded pin.
+// delivery, where the attempt holding it resumes from the recorded pin, or a
+// rollback-confirm already started an apply from the plan, which keeps it.
 func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, apply *storage.Apply, pinned *storage.Lock, acquiredByCommand bool, planID, body string) (bool, error) {
 	delivery := result.Delivery
 	if delivery != nil {
@@ -451,7 +453,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 					append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
 				return true, fmt.Errorf("rollback command mark plan %s comment posting on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
 			}
-			h.logger.Error("failed to record that the rollback plan comment is being posted; withdrawing the pin so rollback-confirm cannot run a plan that was never shown",
+			h.logger.Error("failed to record that the rollback plan comment is being posted; the pin is withdrawn unless an apply already ran from the plan, so rollback-confirm cannot run a plan that was never shown",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
 			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
 			return rollbackPlanNotShownOutcome(
@@ -484,7 +486,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
 			return true, fmt.Errorf("rollback command post plan comment %s#%d database %s plan %s: %w", repo, pr, apply.Database, planID, err)
 		}
-		h.logger.Error("failed to post the rollback plan comment the pinned rollback is confirmed against; withdrawing the pin so rollback-confirm cannot run a plan that was never shown",
+		h.logger.Error("failed to post the rollback plan comment the pinned rollback is confirmed against; the pin is withdrawn unless an apply already ran from the plan, so rollback-confirm cannot run a plan that was never shown",
 			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "error", err)...)
 		withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
 		return rollbackPlanNotShownOutcome(
@@ -522,9 +524,9 @@ func rollbackAttemptDisplaced(ctx context.Context, err error) bool {
 // deliveryDisplaced reports whether this attempt has proven it no
 // longer holds the delivery, by its cancelled context or by a heartbeat that
 // finds the lease gone. A heartbeat that fails for another reason proves
-// nothing, so it reports false and the caller withdraws the pin: a pin
-// whose comment may not have posted must not stay where a confirm command
-// could run it.
+// nothing, so it reports false and the caller withdraws the pin unless an
+// apply already ran from its plan: a pin whose comment may not have posted
+// must not stay where a confirm command could run it.
 func (h *Handler) deliveryDisplaced(ctx context.Context, delivery *storage.WebhookEvent) bool {
 	if ctx.Err() != nil {
 		return true
@@ -538,7 +540,7 @@ func (h *Handler) deliveryDisplaced(ctx context.Context, delivery *storage.Webho
 	if isWebhookEventLeaseGone(err) {
 		return true
 	}
-	h.logger.Warn("could not confirm the delivery's lease after a failed plan comment post; withdrawing the pin",
+	h.logger.Warn("could not confirm the delivery's lease after a failed plan comment post; the pin is withdrawn unless an apply already ran from the plan",
 		"delivery_id", delivery.DeliveryID, "error", err)
 	return false
 }
@@ -705,7 +707,9 @@ func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *st
 	}
 	if !withdrawn {
 		h.logger.Info("kept the lock after a failed rollback plan comment because its pending intent changed", attrs...)
+		return nil
 	}
+	h.logger.Info("withdrew the rollback pin after a failed plan comment, so rollback-confirm cannot run a plan that was never shown", attrs...)
 	return nil
 }
 
