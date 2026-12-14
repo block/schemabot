@@ -111,3 +111,8 @@ func TestPrunedRecordsSayTheSameThing(t *testing.T) {
 	_, err = prunedRecords([]pendingdrops.PrunedRecord{{Record: pendingdrops.PruneRecord{Table: "d"}}})
 	require.ErrorContains(t, err, "unknown prune outcome")
 }
+
+// The engine's documented prune cap is the one the quarantine enforces.
+func TestPruneCapMatchesTheQuarantines(t *testing.T) {
+	assert.Equal(t, engine.MaxPrunePendingDropRecords, pendingdrops.MaxPruneRecords)
+}

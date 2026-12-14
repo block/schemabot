@@ -250,3 +250,40 @@ func TestPruneRefusals(t *testing.T) {
 		}
 	})
 }
+
+// A record that changes between the prune's read and its guarded delete
+// matches no row. The prune reads it again and keeps a record that changed,
+// for its reason, and reports one that went away as gone, instead of
+// reporting either as deleted while the log may still hold it.
+func TestPruneReportsADeleteThatMatchedNoRow(t *testing.T) {
+	db := setupCleanerTest(t)
+	changedID, changed := quarantineRecordedCopy(t, db, "prune_changed", "orders", dayAgo())
+	removeCopy(t, db, changed)
+	setRecord(t, db, changed, statusRestoring, true)
+	goneID, gone := quarantineRecordedCopy(t, db, "prune_vanished", "orders", dayAgo())
+	removeCopy(t, db, gone)
+	_, err := db.ExecContext(t.Context(), "DELETE FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?", gone)
+	require.NoError(t, err)
+
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(conn)
+	session, err := newLockedSession(t.Context(), db, conn, slog.Default())
+	require.NoError(t, err)
+
+	changedRecord := PruneRecord{Table: changed, DropID: changedID}
+	read := &pruneRecordRow{table: changed, dropID: changedID, status: statusQuarantined, recorded: true}
+	pruned, err := prunedNothing(t.Context(), session, slog.Default(), changedRecord, read, nil)
+	require.NoError(t, err)
+	assert.Equal(t, PruneKept, pruned.Outcome)
+	require.ErrorIs(t, pruned.Reason, ErrRecordChanged)
+	assert.Contains(t, pruned.Reason.Error(), "read "+statusQuarantined)
+	assert.True(t, logHasRecord(t, db, changed), "the changed record stays in the log")
+
+	goneRecord := PruneRecord{Table: gone, DropID: goneID}
+	read = &pruneRecordRow{table: gone, dropID: goneID, status: statusQuarantined, recorded: true}
+	pruned, err = prunedNothing(t.Context(), session, slog.Default(), goneRecord, read, nil)
+	require.NoError(t, err)
+	assert.Equal(t, PruneAlreadyGone, pruned.Outcome)
+	assert.NoError(t, pruned.Reason)
+}

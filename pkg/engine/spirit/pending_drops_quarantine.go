@@ -330,7 +330,8 @@ func cleanupMode(cleanup engine.PendingDropsCleanup) pendingdrops.CleanupMode {
 	}
 }
 
-// dropRefusals maps each refusal pendingdrops.Drop returns to the engine
+// dropRefusals maps each refusal pendingdrops.Drop and pendingdrops.Prune
+// return, and each reason Prune gives for a kept record, to the engine
 // refusal that says the same thing.
 var dropRefusals = []struct {
 	cause, refusal error

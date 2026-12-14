@@ -59,7 +59,11 @@ type PendingDropQuarantine interface {
 	// is gone, and keeps any other, saying why. A prune the deployment's
 	// cleanup does not allow, or that meets the lock held, changes nothing
 	// and returns a *PendingDropRefusedError. It returns a result whenever it
-	// reached the server, with an error too when it refused.
+	// reached the server, with an error too when it refused. A prune that
+	// fails part-way returns the records it finished with the error, in
+	// request order: their outcomes are final, and the records after them
+	// are untouched and safe to name again. A request names at most
+	// MaxPrunePendingDropRecords records.
 	PrunePendingDropRecords(ctx context.Context, req *PrunePendingDropRecordsRequest) (*PrunePendingDropRecordsResult, error)
 }
 
@@ -291,8 +295,14 @@ type PendingDropRecord struct {
 	DropID string
 }
 
+// MaxPrunePendingDropRecords is the most records one prune may name, so one
+// call holds the server's cleanup lock for a bounded time. A caller with more
+// records splits them across calls.
+const MaxPrunePendingDropRecords = 500
+
 // PrunePendingDropRecordsRequest names the records of copies the caller has
-// finished with, and the policy of the deployment that governs them.
+// finished with, and the policy of the deployment that governs them. It
+// names at most MaxPrunePendingDropRecords records.
 type PrunePendingDropRecordsRequest struct {
 	Credentials *Credentials
 	// Database and Environment are the database and environment the prune
@@ -330,7 +340,8 @@ type PrunedPendingDropRecord struct {
 }
 
 // PrunePendingDropRecordsResult reports each record in the order the
-// request named them.
+// request named them. With an error that is not a refusal, it holds only the
+// records the prune finished with before it failed.
 type PrunePendingDropRecordsResult struct {
 	// ServerIdentity names the server the prune reached.
 	ServerIdentity string
