@@ -841,12 +841,18 @@ func rolloutAttentionSummary(attention []*apitypes.PlanMemberAttentionResponse) 
 
 // rolloutRefusalSummary names each refused rollout member with why, on one
 // line: the narrowed apply that runs it, or, for a change its engine refuses,
-// that no apply runs it.
+// that no apply runs it. A target that would not print as sent gets no
+// command, as in blockRolloutApplyRefused.
 func rolloutRefusalSummary(refused []*apitypes.PlanMemberRefusalResponse, environment, schemaDir string) string {
 	entries := make([]string, 0, len(refused))
 	for _, r := range refused {
 		if r.Reason == apitypes.PlanMemberBlocked {
 			entries = append(entries, fmt.Sprintf("%s (%s. No apply runs it, so change the schema files)", r.Member, r.Detail))
+			continue
+		}
+		if !ui.PrintsAsSent(r.Target) {
+			slog.Debug("leaving a target with a control character out of the refusal's commands", "member", ui.TerminalSafeLine(r.Member))
+			entries = append(entries, fmt.Sprintf("%s (%s. Its target name has control characters, so no command is suggested. Fix the name in the deployment config)", r.Member, r.Detail))
 			continue
 		}
 		entries = append(entries, fmt.Sprintf("%s (%s. Run it with: %s)", r.Member, r.Detail, cliname.Command(narrowedApplyRerun(r, environment, schemaDir)...)))
@@ -880,7 +886,7 @@ func blockRolloutApplyRefused(planResult *apitypes.PlanResponse, rollout *apityp
 		if r.Reason == apitypes.PlanMemberBlocked {
 			continue
 		}
-		if ui.TerminalSafeLine(r.Target) != r.Target {
+		if !ui.PrintsAsSent(r.Target) {
 			slog.Debug("leaving a target with a control character out of rerun hints", "member", ui.TerminalSafeLine(r.Member))
 			continue
 		}

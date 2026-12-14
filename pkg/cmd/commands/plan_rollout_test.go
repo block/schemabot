@@ -967,31 +967,58 @@ func TestApplyCmd_SuggestedCommandsQuoteTheirArguments(t *testing.T) {
 		assert.Contains(t, out, "apply -s '"+schemaDir+"' -e production --target 'payments 002' --allow-unsafe", "%s", out)
 	})
 
-	// A target whose name carries a control rune would print as a name the
-	// server never sent, so its rerun is left out while the other member's
-	// rerun still prints exactly.
-	t.Run("narrowed rerun for a target with a control rune", func(t *testing.T) {
-		server, _ := rolloutPlanServer(t, &apitypes.PlanResponse{
+	// A target whose name carries a control rune, a line break included, would
+	// print as a name the server never sent, so no command names it, in the
+	// terminal or in the JSON error. The refusal says why there is no command
+	// and what to fix, and the other member's rerun still prints exactly.
+	escTarget := &apitypes.PlanMemberRefusalResponse{Member: "prod/payments-002", Target: "payments\x1b[2J-002", Reason: apitypes.PlanMemberNeedsTarget, Detail: "drops a table", AllowUnsafe: true}
+	newlineTarget := &apitypes.PlanMemberRefusalResponse{Member: "prod/payments-003", Target: "payments\n003", Reason: apitypes.PlanMemberNeedsTarget, Detail: "drops a table", AllowUnsafe: true}
+	cleanTarget := &apitypes.PlanMemberRefusalResponse{Member: "prod/payments-004", Target: "payments-004", Reason: apitypes.PlanMemberNeedsTarget, Detail: "drops a table", AllowUnsafe: true}
+	refusedRollout := func(refused ...*apitypes.PlanMemberRefusalResponse) *apitypes.PlanResponse {
+		return &apitypes.PlanResponse{
 			PlanID: "plan-orders-1",
 			Engine: "mysql",
 			Rollout: &apitypes.PlanRolloutResponse{
-				Members:     3,
+				Members:     4,
 				Independent: true,
 				Groups: []*apitypes.PlanMemberGroupResponse{
 					{Members: paymentsTargets(1, 1), Primary: true, Changes: []*apitypes.SchemaChangeResponse{}},
-					{Members: paymentsTargets(2, 3), Changes: drop},
+					{Members: paymentsTargets(2, 4), Changes: drop},
 				},
-				Refused: []*apitypes.PlanMemberRefusalResponse{
-					{Member: "prod/payments-002", Target: "payments\x1b[2J-002", Reason: apitypes.PlanMemberNeedsTarget, Detail: "drops a table", AllowUnsafe: true},
-					{Member: "prod/payments-003", Target: "payments-003", Reason: apitypes.PlanMemberNeedsTarget, Detail: "drops a table", AllowUnsafe: true},
-				},
+				Refused: refused,
 			},
-		})
+		}
+	}
+
+	t.Run("narrowed reruns when some targets have control runes", func(t *testing.T) {
+		server, _ := rolloutPlanServer(t, refusedRollout(escTarget, newlineTarget, cleanTarget))
 		cmd := ApplyCmd{SchemaDir: schemaDir, Environment: "production", NoLock: true, AutoApprove: true}
 		out := stripAnsi(captureStdout(func() { _ = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) }))
-		assert.Contains(t, out, "apply -s '"+schemaDir+"' -e production --target payments-003 --allow-unsafe", "%s", out)
-		assert.Contains(t, out, "prod/payments-002", "%s", out)
+		assert.Contains(t, out, "No command is suggested for 2 targets, because their target names have control characters. Fix the names in the deployment config before applying them.", "%s", out)
+		assert.Contains(t, out, "apply -s '"+schemaDir+"' -e production --target payments-004 --allow-unsafe", "%s", out)
 		assert.Equal(t, 1, strings.Count(out, "--target"), "%s", out)
+	})
+
+	t.Run("no narrowed rerun when every target has control runes", func(t *testing.T) {
+		server, _ := rolloutPlanServer(t, refusedRollout(escTarget))
+		cmd := ApplyCmd{SchemaDir: schemaDir, Environment: "production", NoLock: true, AutoApprove: true}
+		out := stripAnsi(captureStdout(func() { _ = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) }))
+		assert.Contains(t, out, "No command is suggested for 1 target, because its target name has control characters. Fix the name in the deployment config before applying it.", "%s", out)
+		assert.NotContains(t, out, "--target", "%s", out)
+		assert.NotContains(t, out, "Apply each", "%s", out)
+	})
+
+	t.Run("JSON error names no target with control runes", func(t *testing.T) {
+		server, _ := rolloutPlanServer(t, refusedRollout(escTarget, newlineTarget, cleanTarget))
+		cmd := ApplyCmd{SchemaDir: schemaDir, Environment: "production", NoLock: true, AutoApprove: true, Output: OutputFormatJSON}
+		var runErr error
+		captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) })
+		require.Error(t, runErr)
+		withheld := "(drops a table. Its target name has control characters, so no command is suggested. Fix the name in the deployment config)"
+		assert.Equal(t, "an apply of the whole rollout cannot run the plan of 3 of 4 rollout members: "+
+			"prod/payments-002 "+withheld+"; prod/payments-003 "+withheld+"; "+
+			"prod/payments-004 (drops a table. Run it with: "+cliname.Name()+" apply -s '"+schemaDir+"' -e production --target payments-004 --allow-unsafe)",
+			runErr.Error())
 	})
 
 	t.Run("unsafe retry", func(t *testing.T) {

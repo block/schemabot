@@ -650,8 +650,10 @@ operator could not paste back as the server sent it is left out of the command i
 `TestTerminalOutputDropsControlRunesFromServerText` (`pkg/cmd/commands/terminal_safe_output_test.go`)
 rendering the human-readable surfaces they list from a response whose every string field carries
 control runes and a line break, and failing when one gets through; the suggested commands leaving
-out such a value (`renderFlag` in `pkg/cmd/cliname/route.go` for a routing flag,
-`blockRolloutApplyRefused` in `pkg/cmd/commands/apply.go` for a rollout member's target); and
+out such a value through `PrintsAsSent` (`pkg/ui/link.go`): `renderFlag` in
+`pkg/cmd/cliname/route.go` for a routing flag, and `blockRolloutApplyRefused` and
+`rolloutRefusalSummary` in `pkg/cmd/commands/apply.go` for a rollout member's target in the
+terminal and the JSON error; and
 `TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
 lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
