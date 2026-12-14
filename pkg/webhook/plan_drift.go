@@ -70,10 +70,10 @@ func plannedPrimaryMember(planResp *apitypes.PlanResponse) routing.ExecutionTarg
 // comparison is against exactly what was reviewed. primaryMember is the
 // deployment and target that plan was created against.
 func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, primaryPlan *ternv1.PlanResponse, planResp *apitypes.PlanResponse, repo string, pr int) (reviewDriftOutcome, *templates.DeploymentDriftData) {
-	if planResp.NarrowedTo != "" {
-		h.logger.Info("skipping review-time drift rollup: the plan was narrowed to one rollout member",
+	if planNarrowed(planResp) {
+		h.logger.Info("skipping review-time drift rollup: the plan was narrowed to one rollout member or to some shards",
 			"repo", repo, "pr", pr, "database", planReq.Database, "environment", planReq.Environment,
-			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		return reviewDriftOutcome{state: driftNotEvaluated}, nil
 	}
 	primaryMember := plannedPrimaryMember(planResp)

@@ -852,7 +852,7 @@ The targets of one environment are each planned against their own live schema, s
 
 ## Environment Order
 
-Environment availability and promotion order are server-owned. Repository `schemabot.yaml` files identify the database and type; they do not list or opt into environments. SchemaBot resolves the environments for a database from server config:
+Environment availability and promotion order are server-owned. Repository `schemabot.yaml` files identify the database and type; they do not add environments or opt into them. The only environment names they carry are in `agents.apply.environments`, which tells a coding agent where it may apply and changes nothing on the server. SchemaBot resolves the environments for a database from server config:
 
 ```yaml
 environment_order:
@@ -1067,6 +1067,8 @@ max_drivers_per_apply: 2
 The cap applies only to *starting* new operations — a first start, a resume after a stop, and a deferred deploy are all capped. Recovering an operation whose driver crashed, and consuming a stop or cancel request, are never capped: an apply already at its cap must still be able to recover and to be controlled, or the cap becomes the thing that wedges the apply it is bounding.
 
 **A deployment on a remote data plane is also held to its own cap.** That data plane runs at most its own `max_drivers_per_apply` operations of one apply at once, so an operation sent past that number only waits there while it holds a driver here. SchemaBot reads each remote deployment's `max_drivers_per_apply` when the operator starts and every minute after, and starts at most the lower of the two caps' worth of one apply's operations on that deployment, for its copies and its cutovers alike. The server's own cap still bounds the whole apply across every deployment. A deployment that can't be read keeps the cap it last reported, and one that has never reported, such as a deployment on an older SchemaBot, is bounded by the server's cap alone. To run more of one apply at once on a deployment, raise `max_drivers_per_apply` on both planes. The plan and progress comments and the CLI's progress state the lower cap, so "16 at a time" names the limit the queued operations actually wait behind.
+
+**An engine can also hold an apply to one table copy per host.** An engine that knows which host serves each shard reports it in the shard's plan, and an apply then starts one table copy per host at a time, so tables whose shards share a host take turns instead of contending for its buffer pool and disk. Under the cap, every host with tables to change runs a copy. Each target of a [multi-target environment](#multi-target-environment) is scheduled against its own hosts. A table waiting for its cutover has finished copying and frees its host. A table whose driver crashed holds its host until it is recovered, because its copy may still be running. The host is read at plan time, so a shard that moves before its copy starts is scheduled by where it was planned. Like the cap, this is a steady-state bound: drivers that claim in the same instant can each start a copy on one host, and both run to completion. An engine that reports no host is bounded by the cap alone, and none of the engines that ship with SchemaBot reports one yet.
 
 **The cap is a steady-state bound, not a hard admission limit.** Each claim evaluates the count independently, so drivers polling in the same instant can all read the same pre-claim value and admit together — a pod restart or rolling deploy, where every driver's first poll lands at once, is the shape that produces it. The transient ceiling is the number of drivers claiming in that window; once those leases commit, the next claim counts them and the cap binds again. Size against the steady-state number, and do not treat the cap as a guarantee that an apply can never briefly exceed it.
 
@@ -1377,9 +1379,10 @@ installation, App, remaining quota, reserve, and reset time.
 
 ## Pending Drops
 
-For MySQL databases executed by the Spirit engine, `DROP TABLE` statements can
-be quarantined instead of executed: the table is renamed into a
-`_pending_drops` database on the target server with a timestamp prefix, and the
+For MySQL and PostgreSQL databases, `DROP TABLE` statements can be quarantined
+instead of executed. On MySQL the table is renamed into a `_pending_drops`
+database on the target server with a timestamp prefix; on PostgreSQL it is
+moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. The
 data stays recoverable until a background cleaner permanently drops it after
 the retention period. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
@@ -1406,11 +1409,11 @@ deployment owns cleanup for the same targets.
 it would drop without dropping them, which is useful when previewing a retention
 change.
 
-The cleaner only runs against local-mode MySQL databases (environments with a
-`dsn`). For databases routed to a remote deployment over gRPC, the control-plane
-process has no target DSN and cannot clean that target. Cleanup runs only if the
-remote deployment is also a SchemaBot server with the target configured as
-local-mode MySQL and `cleanup_enabled: true`.
+The cleaner only runs against local-mode MySQL and PostgreSQL databases
+(environments with a `dsn`). For databases routed to a remote deployment over
+gRPC, the control-plane process has no target DSN and cannot clean that target.
+Cleanup runs only if the remote deployment is also a SchemaBot server with the
+target configured in local mode and `cleanup_enabled: true`.
 
 ## Direct Execution
 

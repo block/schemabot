@@ -3344,6 +3344,67 @@ schemabot plan -e staging
 </details>
 
 <details>
+<summary><a name="plan-narrowed-to-some-shards"></a><strong>Plan Narrowed To Some Shards</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp` | **Shards**: `-80`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+CREATE TABLE `users` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `email` varchar(255) NOT NULL,
+    `created_at` timestamp DEFAULT current_timestamp(),
+    PRIMARY KEY(`id`),
+    INDEX `idx_email`(`email`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint NOT NULL,
+    `total_cents` bigint NOT NULL,
+    `status` varchar(50) NOT NULL DEFAULT 'pending',
+    PRIMARY KEY(`id`),
+    INDEX `idx_user_id`(`user_id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
+```
+
+📊 **Table sizes**:
+- `products`: ~1.1 GB
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
+2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
+
+📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production --shard=-80
+```
+This apply changes only the shards named above. To finish the change on every other shard, comment `schemabot apply -e production` after it completes.
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-converging"></a><strong>Rollout Plans (Converging)</strong></summary>
 
 
@@ -4347,7 +4408,7 @@ schemabot apply -e staging --allow-unsafe
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -4379,7 +4440,7 @@ That command wasn't recognized. Available commands:
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -4994,7 +5055,7 @@ That command wasn't recognized. Available commands:
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -15241,6 +15302,128 @@ Retry-After: 1
   "error_code": "rate_limited",
   "retry_after_seconds": 1
 }
+```
+</details>
+
+
+## Pending Drops (CLI)
+
+<details>
+<summary><a name="one-target"></a><strong>One Target</strong></summary>
+
+```
+
+Pending drops on the server for orders (staging): 2 quarantined tables
+The quarantine belongs to the server, so it can hold other databases' tables.
+
+  20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+  20260108123000000__line_items_new
+    Source:      not recorded
+    Quarantined: 7 days ago
+    Expires:     due now (2026-01-15 12:30 UTC). The cleaner drops it on its next pass.
+    Size:        ~0 rows, ~16.4 KB
+
+
+```
+</details>
+
+<details>
+<summary><a name="targets-that-share-a-server"></a><strong>Targets That Share A Server</strong></summary>
+
+```
+
+Pending drops on the servers for orders (staging)
+The quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.
+
+Target default/orders-eu: 1 quarantined table
+
+  20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+Target default/orders-us: 1 quarantined table
+
+  20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+
+```
+</details>
+
+<details>
+<summary><a name="nothing-quarantined-quarantine-off"></a><strong>Nothing Quarantined, Quarantine Off</strong></summary>
+
+```
+
+No quarantined tables on the server for orders (staging).
+Pending drops is off, so DROP TABLE runs as written.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-on-one-target"></a><strong>Restore On One Target</strong></summary>
+
+```
+
+Restored orders.refunds.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-that-left-targets-holding-a-copy"></a><strong>Restore That Left Targets Holding A Copy</strong></summary>
+
+```
+
+Restored orders.refunds on 2 of 3 targets.
+Not restored:
+  default/orders-002   20261208143022456_refunds   the target could not be reached
+No copy left on default/orders-004, so nothing was restored there.
+Run the same command again to restore the rest.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-run-again"></a><strong>Restore Run Again</strong></summary>
+
+```
+
+Restored orders.refunds on the last target. All 3 targets are restored.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-that-renamed-nothing"></a><strong>Restore That Renamed Nothing</strong></summary>
+
+```
+
+Did not restore refunds in orders on any of the 2 targets checked.
+Not restored:
+  default/orders-001   20261208143022123_refunds   the target could not be reached
+  default/orders-002                               its copy left the quarantine after the check
+Run the same command again to restore the rest.
 ```
 </details>
 

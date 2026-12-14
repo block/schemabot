@@ -2,12 +2,11 @@ package pendingdrops
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
@@ -18,10 +17,13 @@ import (
 	"github.com/block/schemabot/pkg/postgresconn"
 )
 
-const (
-	lockNamePrefix = "schemabot_pending_drops_"
-	lockHashLen    = 16
-)
+// serverLockName is the cleanup lock, one name for the whole server. The
+// pending drops database belongs to the server, not to any one SchemaBot
+// database, and a cleaner for one database drops every expired copy in it, so
+// every cleaner and every restore on the server takes this one lock. A MySQL
+// named lock is held across the whole server, so the name needs no server in
+// it.
+const serverLockName = "schemabot_pending_drops"
 
 // Target is one database the cleaner inspects. The DSN must be resolved
 // (no secret references) and reachable from this process.
@@ -145,7 +147,7 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	}
 	defer utils.CloseAndLog(conn)
 
-	lockName := targetLockName(target)
+	lockName := serverLockName
 	acquired, err := target.Locker.Acquire(ctx, conn, lockName, 0)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
@@ -165,13 +167,14 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	if target.Postgres {
 		return c.cleanPostgresTarget(ctx, target, conn)
 	}
-	return c.cleanMySQLTarget(ctx, target, conn)
+	return c.cleanMySQLTarget(ctx, target, db, conn)
 }
 
 // cleanMySQLTarget drops the expired quarantined tables in a MySQL target's
 // _pending_drops database and prunes its quarantine log, on a connection
-// that holds the cleanup lock.
-func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, conn *sql.Conn) error {
+// that holds the cleanup lock. The log's upgrade runs on db, the pool, since a
+// statement it kills on cancel needs a second connection to kill it from.
+func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, db *sql.DB, conn *sql.Conn) error {
 	exists, err := pendingDropsDatabaseExists(ctx, conn)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
@@ -191,18 +194,37 @@ func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, conn *sql
 		return fmt.Errorf("list %s tables on %s/%s: %w", Database, target.Database, target.Environment, err)
 	}
 
+	// The quarantine log records which apply moved each table here; it is
+	// not a quarantined table and is never dropped. It also marks the copies
+	// a control plane records, which no cleaner drops, so a log that cannot
+	// be read stops the pass before any drop. The log is read whether or not
+	// the listing shows it, since the listing hides a table the account
+	// cannot access, and a log hidden that way still marks copies.
+	hasLog := slices.Contains(tables, LogTable)
+	recorded, logHasMark, err := recordedCopies(ctx, conn, c.logger)
+	if err != nil {
+		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
+		return fmt.Errorf("read the recorded copies in %s.%s on %s/%s before dropping anything: %w", Database, LogTable, target.Database, target.Environment, err)
+	}
+
 	now := c.nowFunc()
 	cutoff := now.Add(-c.retention)
-	var dropped, wouldDrop, kept, skipped int
+	var dropped, wouldDrop, kept, skipped, skippedRecorded int
 	var dropErr error
-	hasLog := false
 	remaining := make([]string, 0, len(tables))
 
 	for _, tableName := range tables {
 		if tableName == LogTable {
-			// The quarantine log records which apply moved each table here;
-			// it is not a quarantined table and is never dropped.
-			hasLog = true
+			continue
+		}
+		if isRecorded(recorded, tableName) {
+			c.logger.Debug("pending drops cleanup: a control plane records this copy and expires it, so the cleaner leaves it",
+				"database", target.Database,
+				"environment", target.Environment,
+				"table", tableName,
+			)
+			remaining = append(remaining, tableName)
+			skippedRecorded++
 			continue
 		}
 		quarantinedAt, ok := ParseTimestamp(tableName)
@@ -259,7 +281,17 @@ func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, conn *sql
 		dropped++
 	}
 
-	prunedRecords, logErr := c.pruneQuarantineLog(ctx, conn, target, hasLog, remaining, cutoff)
+	prunedRecords, logErr := c.pruneQuarantineLog(ctx, conn, target, hasLog, logHasMark, remaining, recorded, cutoff)
+
+	// A log no apply has written since drop identifiers existed still names
+	// its copies by table only, so the pass gives each record an identifier,
+	// which is what a restore takes. It runs after the prune, so a record
+	// whose copy is gone is not identified first. A dry run changes nothing
+	// on the target.
+	var upgradeErr error
+	if hasLog && !c.dryRun {
+		upgradeErr = upgradeLog(ctx, poolSession{db: db, logger: c.logger}, c.logger)
+	}
 
 	attrs := []any{
 		"database", target.Database,
@@ -267,6 +299,7 @@ func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, conn *sql
 		"dry_run", c.dryRun,
 		"kept", kept,
 		"skipped_unparseable", skipped,
+		"skipped_recorded", skippedRecorded,
 	}
 	if c.dryRun {
 		attrs = append(attrs, "would_drop", wouldDrop, "would_prune_log_records", prunedRecords)
@@ -280,6 +313,9 @@ func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, conn *sql
 	var errs []error
 	if dropErr != nil {
 		errs = append(errs, fmt.Errorf("drop expired pending drops tables on %s/%s: %w", target.Database, target.Environment, dropErr))
+	}
+	if upgradeErr != nil {
+		errs = append(errs, fmt.Errorf("give the %s.%s records on %s/%s drop identifiers: %w", Database, LogTable, target.Database, target.Environment, upgradeErr))
 	}
 	if logErr != nil {
 		errs = append(errs, fmt.Errorf("prune %s.%s on %s/%s: %w", Database, LogTable, target.Database, target.Environment, logErr))
@@ -330,13 +366,18 @@ func (c *Cleaner) releaseCleanupLock(ctx context.Context, target Target, conn *s
 // pruneQuarantineLog deletes the quarantine log records of copies past
 // retention that no longer exist: copies this or an earlier pass dropped, and
 // copies whose RENAME never landed. remaining lists the pending drops tables
-// still present after this pass. A dry run reports how many records it would
-// delete and deletes none, and a target with no log has nothing to prune.
-func (c *Cleaner) pruneQuarantineLog(ctx context.Context, conn *sql.Conn, target Target, hasLog bool, remaining []string, cutoff time.Time) (int, error) {
+// still present after this pass, and recorded the copies a control plane
+// records, whose records stay for the driver that expires them. When the log
+// has the recorded mark, each delete also requires the record to be
+// unrecorded, so a record marked after the pass read the log is never
+// deleted, and when it has the status, not a fence, which a settle may have
+// written since. A dry run reports how many records it would delete and deletes
+// none, and a target with no log has nothing to prune.
+func (c *Cleaner) pruneQuarantineLog(ctx context.Context, conn *sql.Conn, target Target, hasLog, logHasMark bool, remaining []string, recorded map[string]struct{}, cutoff time.Time) (int, error) {
 	if !hasLog {
 		return 0, nil
 	}
-	expired, err := expiredLogRecords(ctx, conn, remaining, cutoff)
+	expired, logHasStatus, err := expiredLogRecords(ctx, conn, remaining, recorded, cutoff)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
 		return 0, err
@@ -352,9 +393,16 @@ func (c *Cleaner) pruneQuarantineLog(ctx context.Context, conn *sql.Conn, target
 		return len(expired), nil
 	}
 	deleteSQL := "DELETE FROM `" + Database + "`.`" + LogTable + "` WHERE quarantine_table = ?"
+	if logHasMark {
+		deleteSQL += " AND `" + recordedColumn + "` = 0"
+	}
+	if logHasStatus {
+		deleteSQL += " AND `" + statusColumn + "` <> '" + statusFenced + "'"
+	}
 	pruned := 0
 	for _, name := range expired {
-		if _, err := conn.ExecContext(ctx, deleteSQL, name); err != nil {
+		result, err := conn.ExecContext(ctx, deleteSQL, name)
+		if err != nil {
 			c.logger.Error("pending drops cleanup: could not delete the quarantine log record of a copy that is gone; it is deleted on a later pass",
 				"database", target.Database,
 				"environment", target.Environment,
@@ -364,14 +412,21 @@ func (c *Cleaner) pruneQuarantineLog(ctx context.Context, conn *sql.Conn, target
 			metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "log_error")
 			return pruned, fmt.Errorf("delete log record of %s: %w", name, err)
 		}
+		deleted, err := result.RowsAffected()
+		if err != nil {
+			return pruned, fmt.Errorf("count the deleted log record of %s: %w", name, err)
+		}
+		if deleted == 0 {
+			c.logger.Info("pending drops cleanup: deleted no quarantine log record for a copy that is gone, because a control plane recorded it after this pass read the log or the record was already deleted",
+				"database", target.Database,
+				"environment", target.Environment,
+				"quarantine_table", name,
+			)
+			continue
+		}
 		pruned++
 	}
 	return pruned, nil
-}
-
-func targetLockName(target Target) string {
-	sum := sha256.Sum256([]byte(target.Database + "\x00" + target.Environment))
-	return lockNamePrefix + hex.EncodeToString(sum[:])[:lockHashLen]
 }
 
 func pendingDropsDatabaseExists(ctx context.Context, conn *sql.Conn) (bool, error) {

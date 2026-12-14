@@ -219,6 +219,27 @@ func TestDeferredCutoverCapacityRefusalAheadOfApplyCreation(t *testing.T) {
 	assert.Nil(t, applies.apply, "the check stores nothing")
 }
 
+// A plan narrowed to two of its three shards keeps two drivers waiting at its
+// deferred cutover, not three, so the check ahead of apply creation counts
+// only the named shards' operations, as apply creation does.
+func TestDeferredCutoverCapacityRefusalCountsOnlyTheNarrowedShards(t *testing.T) {
+	plan := threeShardQueueApplyTestPlan()
+	plan.NarrowedToShards = []string{"-40", "40-80"}
+	svc, _ := newQueueApplyTestService(plan, ampleDataPlane(), &capturingApplyStore{})
+	svc.config.MaxDriversPerApply = 3
+	seedLiveServers(t, svc, 1)
+
+	refused, err := svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
+	require.NoError(t, err)
+	require.NotNil(t, refused)
+	assert.Equal(t, DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Operations: 2, Drivers: 1, LiveServers: 1}, *refused)
+
+	seedLiveServers(t, svc, 2, 2)
+	refused, err = svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
+	require.NoError(t, err)
+	assert.Nil(t, refused, "two drivers that can wait fit the two named shards")
+}
+
 // The check ahead of apply creation returns an error only when it cannot read
 // what it needs. A failed read of the driver pools is that error; a plan that is
 // not stored is left to apply creation, which says so in its own words.

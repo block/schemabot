@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
@@ -147,6 +148,14 @@ func (h *Handler) replanChangedShownPlan(ctx context.Context, repo string, pr in
 		}
 		return posting
 	}
+	if !slices.Equal(shown.NarrowedToShards, current.NarrowedToShards) {
+		h.logger.Info("merge gate posting the re-planned sibling PR's plan comment: its plan comment for the environment shows a plan narrowed to some shards",
+			append(attrs, "shown_narrowed_to_shards", shown.NarrowedToShards)...)
+		posting.cause = &templates.PausedApplyCauseData{
+			Heading: fmt.Sprintf("This PR's plan at %s covered only %s; this plan covers every shard", planTime(shown), ui.ShardList(shown.NarrowedToShards)),
+		}
+		return posting
+	}
 	shownMembers, err := h.service.MemberPlansForReviewRound(ctx, shown, environment)
 	if err != nil {
 		h.logger.Error("merge gate posting the re-planned sibling PR's plan comment because the other targets' plans of the plan it shows could not be read",
@@ -220,8 +229,8 @@ func lastShownPlanOfTarget(plans []*storage.Plan, current *storage.Plan) *storag
 // showsTheSameTargetAs reports whether plan is an earlier primary plan whose
 // comment began posting, made for the same PR's database and environment as
 // current, and either for the same rollout member and narrowed the same way,
-// or narrowed to any one member: a narrowed plan's comment replaces the
-// environment's comment too, so it can be the one the PR shows.
+// or narrowed to any one member or to any shards: a narrowed plan's comment
+// replaces the environment's comment too, so it can be the one the PR shows.
 func showsTheSameTargetAs(plan, current *storage.Plan) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
 		plan.PostingAt != nil &&
@@ -230,7 +239,7 @@ func showsTheSameTargetAs(plan, current *storage.Plan) bool {
 		plan.Database == current.Database &&
 		plan.DatabaseType == current.DatabaseType &&
 		plan.Environment == current.Environment &&
-		(plan.NarrowedTo != "" || sameRolloutMember(plan, current))
+		(storedPlanNarrowed(plan) || sameRolloutMember(plan, current))
 }
 
 // sameRolloutMember reports whether two plans were made for the same rollout
@@ -238,7 +247,8 @@ func showsTheSameTargetAs(plan, current *storage.Plan) bool {
 func sameRolloutMember(plan, current *storage.Plan) bool {
 	return plan.Deployment == current.Deployment &&
 		plan.Target == current.Target &&
-		plan.NarrowedTo == current.NarrowedTo
+		plan.NarrowedTo == current.NarrowedTo &&
+		slices.Equal(plan.NarrowedToShards, current.NarrowedToShards)
 }
 
 // newerPlanBeganPosting reports whether a primary plan of plan's PR, database

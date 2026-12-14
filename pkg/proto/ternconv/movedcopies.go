@@ -1,0 +1,73 @@
+package ternconv
+
+import (
+	"log/slog"
+	"time"
+
+	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+)
+
+// movedCopyTimeFormat is RFC 3339 with milliseconds, the precision a copy's
+// name records.
+const movedCopyTimeFormat = "2006-01-02T15:04:05.000Z07:00"
+
+// MovedCopiesToProto converts the copies a task's statement moved into the
+// pending drops quarantine to their wire form. It returns nil for no copies.
+func MovedCopiesToProto(copies []engine.MovedCopy) []*ternv1.MovedCopy {
+	if len(copies) == 0 {
+		return nil
+	}
+	out := make([]*ternv1.MovedCopy, 0, len(copies))
+	for _, c := range copies {
+		moved := &ternv1.MovedCopy{
+			SourceSchema:     c.SourceSchema,
+			SourceTable:      c.SourceTable,
+			QuarantineSchema: c.QuarantineSchema,
+			QuarantineTable:  c.QuarantineTable,
+			DropId:           c.DropID,
+		}
+		if !c.QuarantinedAt.IsZero() {
+			moved.QuarantinedAt = c.QuarantinedAt.UTC().Format(movedCopyTimeFormat)
+		}
+		out = append(out, moved)
+	}
+	return out
+}
+
+// MovedCopiesFromProto converts moved copies from their wire form. It returns
+// nil for no copies. A quarantine time that is missing or does not parse
+// leaves the copy's time zero, as an engine that cannot tell reports it: the
+// copy itself is still recorded, and its pending drop has no time until a
+// target reports one.
+func MovedCopiesFromProto(copies []*ternv1.MovedCopy) []engine.MovedCopy {
+	if len(copies) == 0 {
+		return nil
+	}
+	out := make([]engine.MovedCopy, 0, len(copies))
+	for _, c := range copies {
+		moved := engine.MovedCopy{
+			SourceSchema:     c.GetSourceSchema(),
+			SourceTable:      c.GetSourceTable(),
+			QuarantineSchema: c.GetQuarantineSchema(),
+			QuarantineTable:  c.GetQuarantineTable(),
+			DropID:           c.GetDropId(),
+		}
+		if raw := c.GetQuarantinedAt(); raw != "" {
+			quarantinedAt, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				slog.Warn("moved copy reported an unreadable quarantine time; recording the copy without one",
+					"source_schema", moved.SourceSchema,
+					"source_table", moved.SourceTable,
+					"quarantine_table", moved.QuarantineTable,
+					"drop_id", moved.DropID,
+					"quarantined_at", raw,
+					"error", err)
+			} else {
+				moved.QuarantinedAt = quarantinedAt.UTC()
+			}
+		}
+		out = append(out, moved)
+	}
+	return out
+}

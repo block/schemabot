@@ -88,6 +88,10 @@ var markedErrorTypes = map[string]authoredErrorCase{
 		contains:         "split schema file core/orders.sql",
 		quotesRepository: true,
 	},
+	"ShardNarrowingError": {
+		err:      &ShardNarrowingError{Reason: "This plan of `payments` does not change shard `c0-`. Name only shards the plan changes."},
+		contains: "does not change shard `c0-`",
+	},
 	"RemotePlanRefusalError": {
 		err: &RemotePlanRefusalError{Err: fmt.Errorf("plan app/staging: %w",
 			grpcstatus.Error(grpccodes.FailedPrecondition, "drop_tables entries were written in the last 24h"))},
@@ -141,6 +145,7 @@ var unmarkedErrorTypes = map[string]string{
 	"terminalControlError":            "answers a control request",
 	"RepoGitHubAppNotConfiguredError": "answers a webhook delivery or a webhook operator request, which names it in a message of its own",
 	"controlOperationHTTPError":       "answers a control request",
+	"pendingDropRestoreRefusal":       "answers a pending drop restore",
 	"configError":                     "stops server startup on a bad config",
 }
 

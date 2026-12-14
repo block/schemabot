@@ -212,7 +212,10 @@ func parsePlansPullRequest(r *http.Request) (int, error) {
 }
 
 // planSummaryFromStorage derives the list-row view of a stored plan: its
-// provenance plus change counts, without the plan content.
+// provenance plus change counts, without the plan content. A plan narrowed to
+// some shards is counted from the work its apply runs, the same narrowed
+// content PlanContentFromStorage returns, so the counts never name a change
+// the plan beside them leaves out.
 func planSummaryFromStorage(plan *storage.Plan) *apitypes.PlanSummaryResponse {
 	summary := &apitypes.PlanSummaryResponse{
 		PlanID:       plan.PlanIdentifier,
@@ -224,6 +227,10 @@ func planSummaryFromStorage(plan *storage.Plan) *apitypes.PlanSummaryResponse {
 		PullRequest:  plan.PullRequest,
 		HeadSHA:      plan.HeadSHA,
 		CreatedAt:    plan.CreatedAt,
+	}
+	if len(plan.NarrowedToShards) > 0 {
+		countNarrowedPlanChanges(summary, PlanContentFromStorage(plan))
+		return summary
 	}
 	for _, namespace := range sortedPlanNamespaces(plan.Namespaces) {
 		nsData := plan.Namespaces[namespace]
@@ -258,6 +265,30 @@ func planSummaryFromStorage(plan *storage.Plan) *apitypes.PlanSummaryResponse {
 	return summary
 }
 
+// countNarrowedPlanChanges counts a shard-narrowed plan's changes from its
+// narrowed content. That content carries no VSchema or finalize work, since a
+// narrowed apply holds it back, so neither count is set.
+func countNarrowedPlanChanges(summary *apitypes.PlanSummaryResponse, content *apitypes.PlanResponse) {
+	for _, change := range content.Changes {
+		for _, table := range change.TableChanges {
+			if summary.ChangeCounts == nil {
+				summary.ChangeCounts = map[string]int{}
+			}
+			operation := table.ChangeType
+			if operation == "" {
+				operation = "other"
+			}
+			summary.ChangeCounts[operation]++
+			if table.IsUnsafe {
+				summary.UnsafeCount++
+			}
+			if table.EngineBlocked() {
+				summary.BlockedCount++
+			}
+		}
+	}
+}
+
 // storedPlanResponseFromStorage builds the full single-plan response: the
 // summary plus the stored plan content.
 func storedPlanResponseFromStorage(plan *storage.Plan) *apitypes.StoredPlanResponse {
@@ -281,17 +312,18 @@ func storedPlanResponseFromStorage(plan *storage.Plan) *apitypes.StoredPlanRespo
 // whenever that deployment addresses a named one.
 func PlanContentFromStorage(plan *storage.Plan) *apitypes.PlanResponse {
 	resp := &apitypes.PlanResponse{
-		PlanID:       plan.PlanIdentifier,
-		Database:     plan.Database,
-		DatabaseType: plan.DatabaseType,
-		Environment:  plan.Environment,
-		Deployment:   plan.Deployment,
-		Target:       plan.Target,
-		NarrowedTo:   plan.NarrowedTo,
-		Engine:       storage.EngineForType(plan.DatabaseType),
-		Changes:      []*apitypes.SchemaChangeResponse{},
-		LintResults:  []*apitypes.LintViolationResponse{},
-		Errors:       []string{},
+		PlanID:           plan.PlanIdentifier,
+		Database:         plan.Database,
+		DatabaseType:     plan.DatabaseType,
+		Environment:      plan.Environment,
+		Deployment:       plan.Deployment,
+		Target:           plan.Target,
+		NarrowedTo:       plan.NarrowedTo,
+		NarrowedToShards: plan.NarrowedToShards,
+		Engine:           storage.EngineForType(plan.DatabaseType),
+		Changes:          []*apitypes.SchemaChangeResponse{},
+		LintResults:      []*apitypes.LintViolationResponse{},
+		Errors:           []string{},
 	}
 	for _, namespace := range sortedPlanNamespaces(plan.Namespaces) {
 		nsData := plan.Namespaces[namespace]
@@ -343,6 +375,7 @@ func PlanContentFromStorage(plan *storage.Plan) *apitypes.PlanResponse {
 		}
 		resp.Shards = append(resp.Shards, apiShard)
 	}
+	resp.KeepNarrowedShards()
 	return resp
 }
 

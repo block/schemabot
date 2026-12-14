@@ -870,6 +870,7 @@ type exactProgressStorage struct {
 	controlRequests storage.ControlRequestStore
 	applyOperations storage.ApplyOperationStore
 	plans           storage.PlanStore
+	driverPools     storage.DriverPoolStore
 }
 
 // Applies serves the fixture's apply store; a fixture with none has no apply
@@ -897,6 +898,100 @@ func (s *exactProgressStorage) ControlRequests() storage.ControlRequestStore {
 func (s *exactProgressStorage) ApplyOperations() storage.ApplyOperationStore {
 	return s.applyOperations
 }
+
+// DriverPools serves the fixture's live operators; a fixture with none has no
+// live operator.
+func (s *exactProgressStorage) DriverPools() storage.DriverPoolStore {
+	if s.driverPools != nil {
+		return s.driverPools
+	}
+	return &liveOperators{}
+}
+
+// liveOperators is a driver pool store whose live operators are fixed.
+type liveOperators struct {
+	storage.DriverPoolStore
+	live []*storage.DriverPool
+	err  error
+}
+
+func (l *liveOperators) ListLive(context.Context) ([]*storage.DriverPool, error) {
+	return l.live, l.err
+}
+
+// A data plane reports that its moves honor the pending drops fence only on
+// positive evidence: the apply drops a table on an engine with a quarantine,
+// every driver holding the apply or a drop task's operation runs in an
+// operator process whose live row says it honors the fence, and no live
+// operator says otherwise. A lease holder from a release that writes no
+// operator row, an apply no driver holds, an apply with no drop, an engine
+// with no quarantine, and a failed read all answer false, which makes a
+// settle wait for the task to end instead of fencing it.
+func TestProgressReportsTheFenceOnlyOnPositiveEvidence(t *testing.T) {
+	current := &storage.DriverPool{ServerID: "host-a/1/operator-new", Drivers: 4, MovesHonorPendingDropFence: true}
+	other := &storage.DriverPool{ServerID: "host-c/1/operator-new", Drivers: 4, MovesHonorPendingDropFence: true}
+	older := &storage.DriverPool{ServerID: "host-b/1/operator-old", Drivers: 4}
+	honoring := &liveOperators{live: []*storage.DriverPool{current, other}}
+	const opID = int64(7)
+	for _, tc := range []struct {
+		name       string
+		applyOwner string
+		opOwner    string
+		action     string
+		noEngine   bool
+		pools      *liveOperators
+		want       bool
+	}{
+		{name: "the apply's driver runs in an operator that honors the fence", applyOwner: "host-a/1/driver-2", action: "drop", pools: honoring, want: true},
+		{name: "the drop's operation is held by an operator that honors the fence", opOwner: "host-c/1/driver-1", action: "drop", pools: honoring, want: true},
+		{name: "an older operator is still live", applyOwner: "host-a/1/driver-2", action: "drop", pools: &liveOperators{live: []*storage.DriverPool{current, older}}},
+		{name: "the apply's driver runs in a process with no operator row", applyOwner: "host-z/9/driver-1", action: "drop", pools: honoring},
+		{name: "the drop's operation is held by a process with no operator row", applyOwner: "host-a/1/driver-2", opOwner: "host-z/9/driver-1", action: "drop", pools: honoring},
+		{name: "no driver holds the apply or its drop", action: "drop", pools: honoring},
+		{name: "the apply drops nothing", applyOwner: "host-a/1/driver-2", action: "alter", pools: honoring},
+		{name: "the engine has no quarantine", applyOwner: "host-a/1/driver-2", action: "drop", noEngine: true, pools: honoring},
+		{name: "no live operator", applyOwner: "host-a/1/driver-2", action: "drop", pools: &liveOperators{}},
+		{name: "the live operators cannot be read", applyOwner: "host-a/1/driver-2", action: "drop", pools: &liveOperators{err: errors.New("storage unavailable")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := &storage.Apply{ID: 46, ApplyIdentifier: "apply-fence", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+				State: state.Apply.Running, LeaseOwner: tc.applyOwner}
+			task := &storage.Task{
+				ID: 14, ApplyID: apply.ID, TaskIdentifier: "task-fence", Database: "testdb",
+				DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+				Namespace: "testdb", TableName: "orders", DDLAction: tc.action, State: state.Task.Running,
+			}
+			ops := &exactProgressApplyOperationStore{}
+			if tc.opOwner != "" {
+				id := opID
+				task.ApplyOperationID = &id
+				ops.ops = []*storage.ApplyOperation{{ID: opID, ApplyID: apply.ID, State: state.ApplyOperation.Running, LeaseOwner: tc.opOwner}}
+			}
+			dataPlane := &LocalClient{
+				config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+				storage: &exactProgressStorage{
+					applies:         &exactProgressApplyStore{apply: apply},
+					tasks:           &exactProgressTaskStore{tasks: []*storage.Task{task}},
+					applyOperations: ops,
+					driverPools:     tc.pools,
+				},
+				logger: slog.Default(),
+			}
+			if !tc.noEngine {
+				dataPlane.spiritEngine = namedQuarantineEngine{&quarantineEngine{}}
+			}
+			served, err := dataPlane.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: apply.ApplyIdentifier, Environment: "staging"})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, served.MovesHonorPendingDropFence)
+		})
+	}
+}
+
+// namedQuarantineEngine is a quarantine engine that names itself, as the
+// progress answer reads its engine's name.
+type namedQuarantineEngine struct{ *quarantineEngine }
+
+func (namedQuarantineEngine) Name() string { return storage.EngineSpirit }
 
 type exactProgressApplyOperationStore struct {
 	storage.ApplyOperationStore
@@ -6469,6 +6564,34 @@ func TestNewLocalClientConfiguresPostgresTableSizeLimit(t *testing.T) {
 	assert.Equal(t, int64(4<<30), eng.TableSizeLimit())
 }
 
+// A PostgreSQL drop is quarantined only when the server states the opt-in in
+// the pending_drops metadata key, as a MySQL drop is: the key absent or false
+// drops the table, so an embedder that never opted in never leaves quarantine
+// schemas on its targets.
+func TestNewLocalClientQuarantinesPostgresDropsOnlyWhenPendingDropsIsOn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		metadata map[string]string
+		want     bool
+	}{
+		"key absent":  {metadata: nil, want: false},
+		"turned off":  {metadata: map[string]string{"pending_drops": "false"}, want: false},
+		"turned on":   {metadata: map[string]string{"pending_drops": "true"}, want: true},
+		"other value": {metadata: map[string]string{"pending_drops": "yes"}, want: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := NewLocalClient(LocalConfig{
+				Database: "orders",
+				Type:     storage.DatabaseTypePostgres,
+				Metadata: tc.metadata,
+			}, nil, slog.Default())
+			require.NoError(t, err)
+			eng, ok := c.getEngine().(*postgresengine.Engine)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, eng.PendingDrops())
+		})
+	}
+}
+
 // The configured concurrent index bound reaches the PostgreSQL engine the
 // local client builds, so a configured value governs every concurrent build
 // instead of silently reverting to the default.
@@ -6926,4 +7049,126 @@ func TestLocalClient_ProgressCarriesPerTableErrorMessage(t *testing.T) {
 // paths default in different packages, so the defaults are held equal here.
 func TestPlanetScaleDefaultAPIURLsAgree(t *testing.T) {
 	assert.Equal(t, inventory.DefaultPlanetScaleAPIURL, psclient.DefaultBaseURL)
+}
+
+// finishingTaskStore serves the tasks as they were before the drive finished
+// them on the first read, and as the drive left them on every read after,
+// standing in for a DROP that records its copy and finishes between a
+// progress read of the tasks and its read of the verdict.
+type finishingTaskStore struct {
+	storage.TaskStore
+	before []*storage.Task
+	after  []*storage.Task
+	reads  int
+}
+
+func (s *finishingTaskStore) GetByApplyID(context.Context, int64) ([]*storage.Task, error) {
+	s.reads++
+	if s.reads == 1 {
+		return s.before, nil
+	}
+	return s.after, nil
+}
+
+// A DROP can record the copy it moved and finish after Progress reads the
+// tasks but before it reads the verdict. The answer overlays a terminal
+// verdict, and a caller stops polling on it, so it must carry each task as
+// the drive left it, copy included, not as the first read found it. The same
+// holds for an answer scoped to one operation, in Progress and BatchProgress.
+func TestLocalClient_ProgressServesFinalTasksUnderATerminalVerdict(t *testing.T) {
+	ordersCopy := engine.MovedCopy{
+		SourceSchema: "testdb", SourceTable: "orders",
+		QuarantineSchema: "_pending_drops", QuarantineTable: "_orders_20261212", DropID: "drop-orders",
+	}
+	operationID := int64(3)
+	newTask := func(taskState string, copies []engine.MovedCopy) *storage.Task {
+		return &storage.Task{
+			ID: 15, ApplyID: 47, ApplyOperationID: &operationID, TaskIdentifier: "task-drop-orders",
+			Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+			Namespace: "testdb", TableName: "orders", DDLAction: "drop", State: taskState,
+			MovedCopies: copies,
+		}
+	}
+	operation := &storage.ApplyOperation{ID: 3, ApplyID: 47, State: state.Apply.Completed}
+	newClient := func() (*LocalClient, *finishingTaskStore) {
+		apply := &storage.Apply{
+			ID: 47, ApplyIdentifier: "apply-drop-finishes", DatabaseType: storage.DatabaseTypeMySQL,
+			Engine: storage.EngineSpirit, State: state.Apply.Completed,
+		}
+		tasks := &finishingTaskStore{
+			before: []*storage.Task{newTask(state.Task.Running, nil)},
+			after:  []*storage.Task{newTask(state.Task.Completed, []engine.MovedCopy{ordersCopy})},
+		}
+		return &LocalClient{
+			config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+			storage: &exactProgressStorage{
+				applies:         &exactProgressApplyStore{apply: apply},
+				tasks:           tasks,
+				applyOperations: &exactProgressApplyOperationStore{ops: []*storage.ApplyOperation{operation}},
+			},
+			logger: slog.Default(),
+		}, tasks
+	}
+	requireFinalTask := func(t *testing.T, progress *ternv1.ProgressResponse) {
+		t.Helper()
+		require.Len(t, progress.Tables, 1)
+		assert.Equal(t, ternv1.State_STATE_COMPLETED, progress.State)
+		assert.Equal(t, state.Task.Completed, progress.Tables[0].Status, "the task reads as the drive left it")
+		require.Len(t, progress.Tables[0].MovedCopies, 1, "the copy the DROP recorded before the verdict travels with it")
+		served := progress.Tables[0].MovedCopies[0]
+		assert.Equal(t, ordersCopy.QuarantineTable, served.GetQuarantineTable())
+		assert.Equal(t, ordersCopy.DropID, served.GetDropId())
+	}
+
+	t.Run("whole apply", func(t *testing.T) {
+		client, tasks := newClient()
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+		assert.Equal(t, 2, tasks.reads, "the tasks are read again once, after the verdict")
+	})
+	t.Run("one operation", func(t *testing.T) {
+		client, _ := newClient()
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationId: "3"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+	})
+	t.Run("batch", func(t *testing.T) {
+		client, _ := newClient()
+		batch, err := client.BatchProgress(t.Context(), &ternv1.BatchProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationIds: []string{"3"}})
+		require.NoError(t, err)
+		require.Len(t, batch.Operations, 1)
+		requireFinalTask(t, batch.Operations[0].Progress)
+	})
+	t.Run("batch with a running operation first", func(t *testing.T) {
+		client, tasks := newClient()
+		runningOp := int64(4)
+		running := newTask(state.Task.Running, nil)
+		running.ID, running.ApplyOperationID, running.TaskIdentifier, running.TableName = 16, &runningOp, "task-alter-users", "users"
+		running.DDLAction = "alter"
+		tasks.before = append(tasks.before, running)
+		tasks.after = append(tasks.after, running)
+		client.storage.(*exactProgressStorage).applyOperations = &exactProgressApplyOperationStore{ops: []*storage.ApplyOperation{
+			operation, {ID: runningOp, ApplyID: 47, State: state.Apply.Running},
+		}}
+
+		batch, err := client.BatchProgress(t.Context(), &ternv1.BatchProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationIds: []string{"4", "3"}})
+
+		require.NoError(t, err)
+		require.Len(t, batch.Operations, 2)
+		first := batch.Operations[0].Progress
+		require.Len(t, first.Tables, 1)
+		assert.Equal(t, "users", first.Tables[0].TableName, "the running operation serves only its own task")
+		assert.Equal(t, state.Task.Running, first.Tables[0].Status)
+		requireFinalTask(t, batch.Operations[1].Progress)
+		assert.Equal(t, 2, tasks.reads, "the completed operation's entry reads the tasks again, once")
+	})
+	t.Run("every task already terminal", func(t *testing.T) {
+		client, tasks := newClient()
+		tasks.before = tasks.after
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+		assert.Equal(t, 1, tasks.reads, "a terminal row is already final, so the tasks are read once")
+	})
 }

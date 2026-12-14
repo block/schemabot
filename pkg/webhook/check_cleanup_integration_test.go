@@ -423,6 +423,7 @@ func TestE2EStaleCheckCleanupTwoDatabasesTypeChangedWaitsForBothPlans(t *testing
 	client := gh.NewClient(nil)
 	client.BaseURL, _ = url.Parse(server.URL + "/")
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
+	servePRWithoutSchemaFiles(t, mux)
 	// The second fold looks up the aggregate the first one published.
 	serveParticipantCheckRunsEmpty(t, mux, "newsha222")
 
@@ -543,6 +544,7 @@ func newFakeGitHubWithHead(t *testing.T, headSHA string) (*gh.Client, chan check
 	t.Cleanup(server.Close)
 	client := gh.NewClient(nil)
 	client.BaseURL, _ = url.Parse(server.URL + "/")
+	servePRWithoutSchemaFiles(t, mux)
 	return client, setupFakeGitHubHeadAndCheckRuns(t, mux, headSHA)
 }
 
@@ -885,6 +887,7 @@ func TestE2EStaleCheckCleanupWithNothingPlannedPublishesAggregate(t *testing.T) 
 	client := gh.NewClient(nil)
 	client.BaseURL, _ = url.Parse(server.URL + "/")
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
+	servePRWithoutSchemaFiles(t, mux)
 
 	h := newE2EHandler(t, svc, client)
 	h.cleanupStaleChecks("octocat/hello-world", 1, "newsha222", 0, checkDatabaseKeysForConfigs(nil))

@@ -613,7 +613,8 @@ Reason values:
 | `not_freeze_approver` | Freeze override approval denied: caller is not in `freeze.groups`; `write_groups` do not approve. |
 
 Operation names mirror the mutating endpoints (`plan`, `apply`, control
-operations, `lock_acquire`/`lock_release`/`lock_force_release`, and the
+operations, `lock_acquire`/`lock_release`/`lock_force_release`,
+`restore_pending_drop`, and the
 admin-only `checks_*`, `settings_set`, and the freeze writes `freeze_create`/`freeze_lift`/`freeze_override_approve`). Unrecognized
 operation, status, or reason values are recorded as `unknown` to keep
 cardinality bounded. `database` and `environment` use the `unknown` sentinel

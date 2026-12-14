@@ -222,6 +222,7 @@ When applying, users can pass options that control execution:
 | `--skip-revert` | Skip the revert window that normally opens after cutover (Vitess only), finalizing the change immediately. |
 | `--allow-unsafe` | Permit destructive changes (see [Unsafe Changes](#unsafe-changes) below). |
 | `--target <target>` | Plan and apply one target of the environment's rollout only (see [Apply to one target of a rollout](cli.md#apply-to-one-target-of-a-rollout)). `plan` takes it too. |
+| `--shard=<shards>` | Plan and apply some shards of the environment's one target first, as a comma-separated list such as `--shard=-80,80-c0`, on an engine that can (see [Apply to some shards first](cli.md#apply-to-some-shards-first)). `plan` takes it too. |
 
 ### Unsafe Changes
 
@@ -251,10 +252,12 @@ that no longer matches, and PostgreSQL rejects a value that does not fit the new
 SchemaBot adds no check of its own on any engine, so review a narrowing change against the
 data the column already holds before applying it.
 
-For MySQL/Spirit databases, an applied `DROP TABLE` can additionally be
-quarantined instead of executed: the table is renamed into a `_pending_drops`
-database and stays recoverable until a background cleaner drops it after the
-retention period. The quarantine is opt-in per deployment and off by default.
+For MySQL and PostgreSQL databases, an applied `DROP TABLE` can additionally
+be quarantined instead of executed: the table is renamed into a
+`_pending_drops` database on MySQL, or moved into a quarantine schema of its
+own on PostgreSQL, and stays recoverable until a background cleaner drops it
+after the retention period. The quarantine is opt-in per deployment and off by
+default.
 See [Pending Drops](pending-drops.md).
 
 `HasErrors()` on the plan result checks if any lint warning has error severity. The CLI, webhook check runs, and PR comments all use this to gate applies and surface warnings to reviewers.
