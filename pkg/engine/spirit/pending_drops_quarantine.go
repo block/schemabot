@@ -174,13 +174,13 @@ func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendin
 	}
 	defer utils.CloseAndLog(db)
 	result, err := pendingdrops.Settle(ctx, db, e.logger, pendingdrops.SettleRequest{
-		Database:     req.Database,
-		Environment:  req.Environment,
-		SourceSchema: req.SourceSchema,
-		SourceTable:  req.SourceTable,
-		DropID:       req.DropID,
-		Mode:         mode,
-
+		Database:               req.Database,
+		Environment:            req.Environment,
+		SourceSchema:           req.SourceSchema,
+		SourceTable:            req.SourceTable,
+		DropID:                 req.DropID,
+		Mode:                   mode,
+		Record:                 req.Record,
 		ExpectedServerIdentity: req.ExpectedServerIdentity,
 	})
 	out := &engine.SettlePendingDropResult{ServerIdentity: serverIdentity}

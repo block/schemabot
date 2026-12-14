@@ -360,6 +360,22 @@ waiting. A move that names no apply, as when a cancelled schema change's
 copied table is preserved, takes the lock too, but writes no log row and checks
 no fence.
 
+A `DROP` task that closes without a progress poll to report it, such as one a
+cancel, a stop, a failure, or a resume after a restart closes, one a later
+apply's conflict check finds stale, or one whose drive adopts the engine's
+terminal outcome, reads what became of its move under the same lock. A read
+that cannot reach the target keeps the task open. A task whose move landed
+records the copy it made, so the copy is never lost track of. The read changes
+nothing on the target: what the settle writes there waits until the task's own
+write has landed, so a writer whose write is refused, such as a driver whose
+lease another has taken, leaves the target as it found it. Once the write has
+landed, a task the apply cancelled or failed fences a move that has not run,
+so it can never land after the apply ended, and a move that landed in the
+meantime has its copy recorded on the task. A stopped task fences nothing, so
+its move still runs when the apply starts again. The copy is marked `recorded`
+only when the control plane that admitted the apply expires recorded copies
+itself; otherwise the copy stays with the cleaners.
+
 The cleaner reads the quarantine log before it drops anything, so its database
 account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on
 the whole `_pending_drops` database. An account granted only the quarantined

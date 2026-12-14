@@ -147,15 +147,15 @@ func (c *LocalClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettleP
 		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceSchema(), req.GetSourceTable(), c.config.Database, err)
 	}
 	result, err := quarantine.SettlePendingDrop(ctx, &engine.SettlePendingDropRequest{
-		Credentials:  c.credentials(),
-		Database:     c.config.Database,
-		Environment:  req.GetEnvironment(),
-		SourceSchema: req.GetSourceSchema(),
-		SourceTable:  req.GetSourceTable(),
-		OperationKey: req.GetOperationKey(),
-		DropID:       req.GetDropId(),
-		Mode:         mode,
-
+		Credentials:            c.credentials(),
+		Database:               c.config.Database,
+		Environment:            req.GetEnvironment(),
+		SourceSchema:           req.GetSourceSchema(),
+		SourceTable:            req.GetSourceTable(),
+		OperationKey:           req.GetOperationKey(),
+		DropID:                 req.GetDropId(),
+		Mode:                   mode,
+		Record:                 req.GetRecord(),
 		ExpectedServerIdentity: req.GetExpectedServerIdentity(),
 	})
 	var serverIdentity string

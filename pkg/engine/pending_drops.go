@@ -274,6 +274,10 @@ type SettlePendingDropRequest struct {
 	OperationKey string
 	DropID       string
 	Mode         PendingDropSettleMode
+	// Record marks the quarantine log record of a move that landed recorded,
+	// so every cleaner leaves its copy to the caller. Only a caller whose
+	// plane expires recorded copies sets it.
+	Record bool
 	// ExpectedServerIdentity, when set, is the server identity the caller
 	// expects the move's server to have. The settle is refused with
 	// ErrPendingDropServerChanged, changing nothing, when the target reaches

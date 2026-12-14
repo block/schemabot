@@ -82,6 +82,11 @@ type SettleRequest struct {
 	SourceTable  string
 	DropID       string
 	Mode         SettleMode
+	// Record marks the record of a move that landed recorded, so every
+	// cleaner leaves its copy to the caller. Only a caller whose plane expires
+	// recorded copies sets it: a marked copy that nothing expires stays in the
+	// quarantine forever.
+	Record bool
 	// ExpectedServerIdentity, when set, is the server identity the caller
 	// expects the move's server to have. The settle is refused with
 	// ErrServerChanged, changing nothing, when it reaches another server.
@@ -109,8 +114,9 @@ type settleRecord struct {
 
 // Settle reads what became of one table's move, under the server's cleanup
 // lock, the one every cleaner, restore and drop on the server takes. A move
-// that landed has its record marked recorded, so every cleaner leaves its copy
-// to the control plane that now holds a row for it. In final mode, a move
+// that landed has its record marked recorded when the request asks, so every
+// cleaner leaves its copy to the control plane that now holds a row for it.
+// In final mode, a move
 // that has not run is fenced: its records are marked fenced, or one fenced
 // record is written when the log has none. A fence covers only a move that
 // starts after it and reads the log.
@@ -302,9 +308,14 @@ func landedCopy(ctx context.Context, q rowQuerier, req SettleRequest, records []
 	return &record, nil
 }
 
-// settleLanded marks the record of a landed move recorded, so every cleaner
-// leaves its copy to the control plane.
+// settleLanded marks the record of a landed move recorded when the request
+// asks, so every cleaner leaves its copy to the control plane.
 func settleLanded(ctx context.Context, session *lockedSession, logger *slog.Logger, req SettleRequest, record settleRecord) (*SettleResult, error) {
+	if !req.Record {
+		logger.Info("pending drops: settled a move that landed; its copy is left to the cleaners, since the caller does not expire recorded copies",
+			append(settleAttrs(req), "quarantine_table", record.copied.Table, "apply_id", record.copied.ApplyIdentifier)...)
+		return &SettleResult{Outcome: SettleMoved, Copy: record.copied}, nil
+	}
 	result, err := session.execResult(ctx,
 		"UPDATE %n.%n SET `"+recordedColumn+"` = 1 WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %? AND "+statusColumn+" = %?",
 		Database, LogTable, record.copied.Table, req.DropID, statusQuarantined)

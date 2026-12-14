@@ -600,7 +600,7 @@ func (c *LocalClient) resumeApplySequential(ctx context.Context, apply *storage.
 			// DDL.
 			logger.Error("resume aborting task: the re-plan no longer includes the task's reviewed DDL",
 				"task_id", task.TaskIdentifier, "table", task.TableName, "state", task.State, "error", err)
-			if verdictAction := c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, err.Error())); verdictAction != taskFailed {
+			if verdictAction := c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, err.Error())); verdictAction != taskFailed {
 				return nil
 			}
 			failedTask = task
@@ -1065,6 +1065,10 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 			if err := c.persistTaskStateTransition(ctx, task, apply.ID, state.Task.Completed,
 				fmt.Sprintf("Task %s already completed (live schema matches the reviewed target)", task.TaskIdentifier)); err != nil {
 				return nil, fmt.Errorf("persist completed state for task %s whose table left the resume re-plan diff: %w", task.TaskIdentifier, err)
+			}
+			if err := resumeCopies.afterWrite(ctx, task); err != nil {
+				c.logger.Error("completed a DROP task whose table left the resume re-plan diff but could not finish its settle on the target",
+					append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
 			}
 			completedCount++
 		} else {
