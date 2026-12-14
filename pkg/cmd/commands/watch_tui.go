@@ -255,6 +255,12 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.changeGateAnswer = nil
 		}
 		m.state = msg.state
+		if !state.IsState(m.state, state.Apply.WaitingForCutover) {
+			// The apply has moved past the state the request was made in, so
+			// the polled state now tells whether a cutover is underway. A later
+			// return to waiting is a new cutover for Enter to ask for.
+			m.cutoverTriggered = false
+		}
 		if !state.IsState(m.state, state.Apply.Pending) {
 			m.pastPending = true
 		}
@@ -327,12 +333,15 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case cutoverResultMsg:
 		if lines, ok := m.changeGateLines("cutover", msg.err); ok {
-			// The gate answered before the cutover began, so Enter can ask
-			// for it again; any other error may mean it is underway.
 			m.changeGateAnswer = lines
-			m.cutoverTriggered = false
 		} else if msg.err != nil {
 			m.errorMsg = controlErrorText(msg.err)
+		}
+		if msg.err != nil {
+			// After any error the polled state says whether the cutover began,
+			// and Enter can ask for it again, which the server answers as
+			// already in progress when it did.
+			m.cutoverTriggered = false
 		}
 		// Continue polling - next tick will fetch updated state
 
@@ -378,8 +387,9 @@ func controlErrorText(err error) string {
 	return ui.TerminalSafeInline(err.Error())
 }
 
-// cuttingOver reports whether a cutover is underway or was requested from this
-// watcher. During cutover the watcher ignores every key but q.
+// cuttingOver reports whether a cutover is underway, or was requested from this
+// watcher and no poll has shown the apply leave waiting for cutover yet. During
+// cutover the watcher ignores every key but q.
 func (m WatchModel) cuttingOver() bool {
 	return state.IsState(m.state, state.Apply.CuttingOver) || m.cutoverTriggered
 }

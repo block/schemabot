@@ -657,10 +657,17 @@ func WatchApplyProgressAfterCutover(ctx context.Context, endpoint, applyID, envi
 	return watchAfterCutover(newProgressPoller(ctx, endpoint, applyID, environment))
 }
 
+// watchAfterCutover follows an apply whose cutover was just requested until it
+// ends. It also returns when the apply is waiting for an operator again, as it
+// does between the deployments of a rollout that runs one cutover per command,
+// and says which command comes next. It does so only once the cutover request
+// has completed, since the first polls can still show the state the request
+// was made in. A request the apply refused ends the watch with an error.
 func watchAfterCutover(poller *progressPoller) error {
 	applyID := poller.applyID
 	maxTableNameLen := 0
 	headerPrinted := false
+	previousState := ""
 
 	for {
 		result, err := poller.next(printProgressRetry)
@@ -676,24 +683,92 @@ func watchAfterCutover(poller *progressPoller) error {
 		// Get tables for display
 		tables := result.Tables
 		if len(tables) > 0 && !headerPrinted {
-			// Calculate max table name length for alignment
-			for _, tbl := range tables {
-				if name := ui.TerminalSafeLine(tbl.TableName); len(name) > maxTableNameLen {
-					maxTableNameLen = len(name)
-				}
-			}
+			maxTableNameLen = longestTableName(tables)
 			headerPrinted = true
 		}
 
 		if state.IsTerminalApplyState(curState) {
 			return finishAfterCutover(result, tables, maxTableNameLen, applyID)
 		}
+		if ended, err := reportWaitAfterCutover(poller, result, previousState); ended {
+			return err
+		}
+		previousState = curState
 
-		// Still processing - just wait (don't show waiting instructions since cutover was already triggered)
+		// Still processing, so wait without repeating the cutover instructions.
 		if err := poller.pause(pollInterval); err != nil {
 			return err
 		}
 	}
+}
+
+// longestTableName is the display width that aligns the tables' names, which
+// come from the schema files and so lose any control runes.
+func longestTableName(tables []*apitypes.TableProgressResponse) int {
+	longest := 0
+	for _, tbl := range tables {
+		longest = max(longest, len(ui.TerminalSafeLine(tbl.TableName)))
+	}
+	return longest
+}
+
+// reportWaitAfterCutover prints what the followed apply waits for when it waits
+// on an operator, and reports whether the watch ends there, with the error that
+// ends it when the cutover did not run. The revert window does not end the
+// watch, so its commands print once, when the apply enters it.
+func reportWaitAfterCutover(poller *progressPoller, result *apitypes.ProgressResponse, previousState string) (bool, error) {
+	switch {
+	case state.IsState(result.State, state.Apply.WaitingForDeploy):
+		fmt.Print("\nThis schema change is waiting for its next deploy.\n" +
+			templates.FormatNextCommand("To deploy it", controlCommandFor("start", poller, result)))
+		return true, nil
+	case state.IsState(result.State, state.Apply.WaitingForCutover):
+		return reportReturnToCutoverWait(poller, result)
+	case state.IsState(result.State, state.Apply.RevertWindow) && !state.IsState(previousState, state.Apply.RevertWindow):
+		fmt.Print(revertWindowText(poller, result))
+	}
+	return false, nil
+}
+
+// reportReturnToCutoverWait ends the watch of an apply that is waiting for
+// cutover according to how the cutover request made for this watch settled.
+// The cutover is done only when the request completed. A failed request means
+// the cutover did not run, and the apply was put back to waiting. A request
+// that is pending, or absent from the response, says nothing yet: the first
+// polls can still show the state the request was made in, and a response
+// without the request is one the server could not list it for.
+func reportReturnToCutoverWait(poller *progressPoller, result *apitypes.ProgressResponse) (bool, error) {
+	request := result.ControlRequest(string(storage.ControlOperationCutover))
+	if request == nil {
+		return false, nil
+	}
+	switch request.Status {
+	case string(storage.ControlRequestCompleted):
+		fmt.Print("\nThis cutover is done. The schema change is waiting for its next cutover.\n" +
+			templates.FormatNextCommand("To run the next cutover", controlCommandFor("cutover", poller, result)))
+		return true, nil
+	case string(storage.ControlRequestFailed):
+		return true, cutoverDidNotRun(request.ErrorMessage, controlCommandFor("cutover", poller, result))
+	}
+	return false, nil
+}
+
+// cutoverDidNotRun is the error of a cutover the apply refused. The reason is
+// the server's own wording of why, so its control runes are removed.
+func cutoverDidNotRun(reason, retryCommand string) error {
+	text := "cutover did not run"
+	if reason = strings.TrimRight(ui.TerminalSafeLine(reason), ". "); reason != "" {
+		text += ": " + reason
+	}
+	return authored(fmt.Sprintf("%s. To try again, run '%s'", text, retryCommand), errors.New(text))
+}
+
+// revertWindowText tells the operator that the apply is in its revert window
+// and how to end it early, either way.
+func revertWindowText(poller *progressPoller, result *apitypes.ProgressResponse) string {
+	return "\nThe revert window is open. The watch continues until it closes.\n" +
+		templates.FormatNextCommand("To undo the schema change", controlCommandFor("revert", poller, result)) +
+		templates.FormatNextCommand("To keep the schema change and close the window now", controlCommandFor("skip-revert", poller, result))
 }
 
 // finishAfterCutover renders the outcome of an apply that reached a terminal

@@ -24,6 +24,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 const scriptedApplyID = "apply-a1b2c3d4e5f6"
@@ -33,6 +34,13 @@ const scriptedApplyID = "apply-a1b2c3d4e5f6"
 type pollStep struct {
 	state string
 	err   error
+
+	// cutoverRequest is the status of the apply's latest cutover request, or
+	// empty when the apply has none.
+	cutoverRequest string
+
+	// cutoverError is the reason recorded on the cutover request.
+	cutoverError string
 }
 
 // scriptedPoller answers each progress fetch with the next scripted step and
@@ -52,14 +60,20 @@ func scriptedPoller(t *testing.T, steps ...pollStep) (*progressPoller, *[]time.D
 			if step.err != nil {
 				return nil, step.err
 			}
-			return &apitypes.ProgressResponse{
+			progress := &apitypes.ProgressResponse{
 				ApplyID:     scriptedApplyID,
 				Environment: "staging",
 				State:       step.state,
 				Tables: []*apitypes.TableProgressResponse{
 					{TableName: "orders", Status: step.state},
 				},
-			}, nil
+			}
+			if step.cutoverRequest != "" {
+				progress.ControlRequests = []apitypes.ControlRequestOutcome{
+					{Operation: string(storage.ControlOperationCutover), Status: step.cutoverRequest, ErrorMessage: step.cutoverError},
+				}
+			}
+			return progress, nil
 		},
 		sleep: func(d time.Duration) { waits = append(waits, d) },
 	}

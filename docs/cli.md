@@ -905,7 +905,8 @@ Press **Esc** to detach while copying; the apply keeps running and the
 command exits 130, the status that tells a script the watch ended without an
 outcome. **s** requests a stop for this MySQL example. At deferred cutover,
 **Enter** requests the swap. During cutover, the watcher asks you to wait and
-disables Esc/stop.
+disables Esc/stop. When a rollout then waits for its next cutover, the keys
+work again and **Enter** requests it.
 
 For progress bar colors, phase labels, and keyboard controls, see the
 [progress display reference](#progress-display-reference).
@@ -954,6 +955,14 @@ $ schemabot cutover apply-example-73 -e staging
 
 Keep watching until the state is `Completed`; acceptance alone does not mean
 the swap has finished.
+
+When a rollout runs one cutover per command, the watch ends once that
+deployment's cutover is done and the apply is waiting for the next one. It
+prints the command that runs the next cutover. If the apply refused the
+cutover, the command fails, says why the cutover did not run, and names the
+command to try again. In a PlanetScale revert window,
+it prints the `revert` and `skip-revert` commands once and keeps watching until
+the window closes.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
