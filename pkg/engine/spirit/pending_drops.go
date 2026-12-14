@@ -350,6 +350,15 @@ func (e *Engine) recordMovedCopy(table pendingdrops.QuarantinedTable) {
 		QuarantineTable:  table.QuarantineTable,
 		DropID:           dropID,
 	}
+	if quarantinedAt, ok := pendingdrops.ParseTimestamp(table.QuarantineTable); ok {
+		moved.QuarantinedAt = quarantinedAt
+	} else {
+		e.logger.Warn("moved copy name carries no quarantine time; its pending drop is recorded without one",
+			"database", table.SchemaName,
+			"table", table.TableName,
+			"quarantine_table", table.QuarantineTable,
+		)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	rm := e.runningSchemaChange

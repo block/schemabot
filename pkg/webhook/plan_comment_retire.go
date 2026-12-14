@@ -716,7 +716,7 @@ func planRenderedByPlanComment(plan *storage.Plan, comment *storage.PlanComment)
 	return storage.CanonicalKey(plan.Database) == storage.CanonicalKey(comment.DatabaseName) &&
 		storage.CanonicalKey(plan.DatabaseType) == storage.CanonicalKey(comment.DatabaseType) &&
 		plan.HeadSHA == comment.HeadSHA &&
-		planCommentCoversStoredEnvironment(comment, plan.Environment)
+		planCommentScopeCovers(comment.EnvironmentScope, plan.Environment)
 }
 
 // applyTargetsPlanCommentScope reports whether the apply targets the
@@ -724,7 +724,7 @@ func planRenderedByPlanComment(plan *storage.Plan, comment *storage.PlanComment)
 func applyTargetsPlanCommentScope(apply *storage.Apply, comment *storage.PlanComment) bool {
 	return storage.CanonicalKey(apply.Database) == storage.CanonicalKey(comment.DatabaseName) &&
 		storage.CanonicalKey(apply.DatabaseType) == storage.CanonicalKey(comment.DatabaseType) &&
-		planCommentCoversStoredEnvironment(comment, apply.Environment)
+		planCommentScopeCovers(comment.EnvironmentScope, apply.Environment)
 }
 
 // newerPlanCommentShownAtApply reports whether a comment recorded after
@@ -734,7 +734,7 @@ func applyTargetsPlanCommentScope(apply *storage.Apply, comment *storage.PlanCom
 // minimized nor deleted by then; a comment retired since still counts.
 func newerPlanCommentShownAtApply(comments []*storage.PlanComment, prior *storage.PlanComment, apply *storage.Apply) bool {
 	for _, c := range comments {
-		if c.ID <= prior.ID || !planCommentCoversStoredEnvironment(c, apply.Environment) {
+		if c.ID <= prior.ID || !planCommentScopeCovers(c.EnvironmentScope, apply.Environment) {
 			continue
 		}
 		if c.CreatedAt.Before(apply.CreatedAt) && planCommentStillShownAt(c, apply.CreatedAt) {
@@ -754,14 +754,6 @@ func planCommentStillShownAt(comment *storage.PlanComment, t time.Time) bool {
 		}
 	}
 	return true
-}
-
-// planCommentCoversStoredEnvironment reports whether the comment renders the
-// plan for an environment read from storage. Applies and plans store their
-// environment folded to lower case while the comment keeps the configured
-// casing, so both sides are folded before planCommentScopeCovers compares them.
-func planCommentCoversStoredEnvironment(comment *storage.PlanComment, environment string) bool {
-	return planCommentScopeCovers(storage.CanonicalKey(comment.EnvironmentScope), storage.CanonicalKey(environment))
 }
 
 // minimizeSupersededPlanComment collapses a superseded plan comment in the PR

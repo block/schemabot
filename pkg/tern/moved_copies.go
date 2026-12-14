@@ -196,6 +196,7 @@ func (q *quarantineCopies) read(ctx context.Context, quarantine engine.PendingDr
 			QuarantineSchema: drop.QuarantineSchema,
 			QuarantineTable:  drop.Table,
 			DropID:           drop.DropID,
+			QuarantinedAt:    drop.QuarantinedAt,
 		})
 	}
 	return nil
