@@ -122,14 +122,17 @@ func (c *GRPCClient) sendRemoteCutoverSetShare(ctx context.Context, apply *stora
 	}
 	resp, err := c.client.Cutover(ctx, req)
 	if err != nil {
-		if isAmbiguousRemoteCallError(err) {
+		if isCutoverOutcomeUnknownError(err) {
 			// The data plane records a cutover durably on receipt and answers
 			// a re-send of the command with the request it already holds or
-			// the outcome it settled, so a call that ended without an answer
+			// the outcome it settled, so a call that ended without a verdict
 			// leaves the request pending for the next drive tick to re-send.
-			logger.WarnContext(ctx, "remote cutover call ended without an answer; the cutover request stays pending and the next drive re-sends it",
-				"requested_by", controlRequestCaller(controlReq), "drive_operation_id", operationID, "remote_apply_id", remoteID, "error", err)
-			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: outcome unknown, request left pending: %w", apply.ApplyIdentifier, remoteID, err)
+			return c.holdUnansweredRemoteCutover(ctx, unansweredRemoteCutover{
+				apply: apply, request: controlReq, operationID: operationID, remoteID: remoteID,
+				fail: func(reason string) error {
+					return c.failRemoteCutoverSetShare(ctx, apply, controlReq, logger, ids, operationID, remoteID, reason)
+				},
+			}, err)
 		}
 		return c.failRemoteCutoverSetShare(ctx, apply, controlReq, logger, ids, operationID, remoteID, fmt.Sprintf("remote cutover failed: %v", err))
 	}

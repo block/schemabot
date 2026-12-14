@@ -8959,7 +8959,7 @@ func TestGRPCClient_ResumeApplyCutoverErrorFailsPendingRequest(t *testing.T) {
 	// A cutover RPC failure leaves a visible failed control request so the
 	// operator does not retry indefinitely without a new operator request.
 	server := &capturingTernServer{
-		cutoverErr: status.Error(codes.Unavailable, "remote cutover unavailable"),
+		cutoverErr: status.Error(codes.FailedPrecondition, "remote cutover unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
@@ -9035,7 +9035,7 @@ func TestGRPCClient_ProcessPendingCutoverNotAcceptedRestoresApplyState(t *testin
 		{
 			name: "call fails with data plane unavailable",
 			configure: func(server *capturingTernServer, _ *GRPCClient) {
-				server.cutoverErr = status.Error(codes.Unavailable, "remote cutover unavailable")
+				server.cutoverErr = status.Error(codes.FailedPrecondition, "remote cutover unavailable")
 			},
 			wantErr:        "remote cutover unavailable",
 			wantRequestErr: "remote cutover failed",
@@ -9093,7 +9093,7 @@ func TestGRPCClient_ProcessPendingCutoverNotAcceptedRestoresApplyState(t *testin
 // the apply wedged behind a failed request.
 func TestGRPCClient_ProcessPendingCutoverRestoreFailureKeepsRequestPending(t *testing.T) {
 	server := &capturingTernServer{
-		cutoverErr: status.Error(codes.Unavailable, "remote cutover unavailable"),
+		cutoverErr: status.Error(codes.FailedPrecondition, "remote cutover unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
