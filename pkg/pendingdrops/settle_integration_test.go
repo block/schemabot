@@ -3,6 +3,7 @@
 package pendingdrops
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -220,31 +221,28 @@ func queueMoveRename(t *testing.T, db *sql.DB, schema, table, name string) (*sql
 }
 
 // A settle whose probe of the source waits behind a rename that never lands
-// gives up after the cleanup lock's wait, instead of holding the server's
-// lock for the server's default lock wait, and a restore, drop or cleaner can
-// take the lock as soon as it returns.
-func TestSettleBoundsItsWaitBehindAQueuedRename(t *testing.T) {
-	original := restoreLockWait
-	restoreLockWait = time.Second
-	t.Cleanup(func() { restoreLockWait = original })
+// ends when its caller gives up: the settle kills the session holding the
+// server's cleanup lock instead of leaving it waiting, so a restore, drop or
+// cleaner can take the lock as soon as the settle returns.
+func TestACancelledSettleFreesTheCleanupLock(t *testing.T) {
 	db := setupCleanerTest(t)
 	const schema, table = "0settle_stuck", "settle_orders"
 	dropID, name := writeMoveIntent(t, db, schema, table)
 	tx, _ := queueMoveRename(t, db, schema, table, name)
 	defer func() { require.NoError(t, tx.Rollback()) }()
 
-	started := time.Now()
-	result, err := Settle(t.Context(), db, slog.Default(), settleRequest(schema, table, dropID, SettleFinal))
-	require.ErrorContains(t, err, "Lock wait timeout exceeded")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	result, err := Settle(ctx, db, slog.Default(), settleRequest(schema, table, dropID, SettleFinal))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Nil(t, result)
-	assert.Less(t, time.Since(started), cleanerTestDeadline, "the settle gives up after its bounded wait")
 
 	conn, err := db.Conn(t.Context())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(conn)
 	acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, serverLockName, time.Second)
 	require.NoError(t, err)
-	assert.True(t, acquired, "the settle left the cleanup lock free")
+	assert.True(t, acquired, "the cancelled settle left the cleanup lock free")
 	_, err = namedlock.MySQL{}.Release(t.Context(), conn, serverLockName)
 	require.NoError(t, err)
 }
