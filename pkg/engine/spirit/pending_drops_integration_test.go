@@ -1481,3 +1481,53 @@ func TestFindRecordedCopy_ReturnsTheExistenceCheckFailure(t *testing.T) {
 	assert.Contains(t, err.Error(), "check recorded pending drops table `20260101000000000_unchecked_copy` exists")
 	assert.False(t, found)
 }
+
+// A control plane settles each table's move through the engine. The move
+// that landed comes back as moved with its copy, now recorded; a move of a
+// table the drop never reached comes back as never moved, fenced by a final
+// settle so it can never land afterwards.
+func TestEngine_SettlePendingDrop_ReportsWhatBecameOfEachMove(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+
+	for _, table := range []string{"settle_moved", "settle_unmoved"} {
+		_, err := db.ExecContext(t.Context(), "CREATE TABLE `"+table+"` (id INT PRIMARY KEY AUTO_INCREMENT)")
+		require.NoError(t, err, "create %s", table)
+	}
+	host, username, password, database, err := parseDSN(dsn)
+	require.NoError(t, err, "parse DSN")
+	eng := engineForApply(t, dsn, "apply-settle")
+	require.NoError(t, eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `settle_moved`"))
+	recorded, err := pendingdrops.RecordedQuarantines(t.Context(), db, "apply-settle", database, "settle_moved")
+	require.NoError(t, err)
+	require.Len(t, recorded, 1)
+
+	settle := func(table string) *engine.SettlePendingDropResult {
+		t.Helper()
+		result, err := eng.SettlePendingDrop(t.Context(), &engine.SettlePendingDropRequest{
+			Credentials:  &engine.Credentials{DSN: dsn},
+			Database:     database,
+			Environment:  "staging",
+			SourceSchema: database,
+			SourceTable:  table,
+			DropID:       engine.PendingDropID("apply-settle", database, table),
+			Mode:         engine.PendingDropSettleFinal,
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, result.ServerIdentity)
+		return result
+	}
+
+	moved := settle("settle_moved")
+	assert.Equal(t, engine.PendingDropSettleMoved, moved.Outcome)
+	assert.False(t, moved.Fenced)
+	assert.Equal(t, recorded[0].QuarantineTable, moved.Copy.Table)
+	assert.Equal(t, database, moved.Copy.SourceSchema)
+	assert.Equal(t, "settle_moved", moved.Copy.SourceTable)
+
+	unmoved := settle("settle_unmoved")
+	assert.Equal(t, engine.PendingDropSettleNeverMoved, unmoved.Outcome)
+	assert.True(t, unmoved.Fenced)
+	assert.Zero(t, unmoved.Copy)
+}
