@@ -121,6 +121,7 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 		QuarantineEnabled: listed.GetQuarantineEnabled(),
 		RetentionSeconds:  listed.GetRetentionSeconds(),
 		Cleanup:           pendingDropsCleanupName(listed.GetCleanup()),
+		Expiry:            pendingDropsCleanupName(listed.GetExpiry()),
 		Copies:            make([]apitypes.PendingDropCopy, 0, len(listed.GetCopies())),
 	}
 	for _, copied := range listed.GetCopies() {
@@ -140,6 +141,7 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 			ApplyID:       copied.GetApplyIdentifier(),
 			Rows:          copied.GetRows(),
 			Bytes:         copied.GetBytes(),
+			Recorded:      copied.GetRecorded(),
 		})
 	}
 	return out, nil

@@ -44,7 +44,10 @@ type PendingDropQuarantine interface {
 	// same server lock, and concludes that it landed, never ran, or lost its
 	// copy outside SchemaBot. A landed move's copy is marked recorded, so
 	// every cleaner leaves it to the caller. In final mode a move that has
-	// not run is fenced, so it can never land afterwards. A settle with no
+	// not run is fenced. A fence covers only a move that starts after it
+	// and reads the fence; a rename the server already has queued can still
+	// land, so the caller settles again before it treats the move as never
+	// run for good. A settle with no
 	// move left to settle, or that meets the lock held, changes nothing and
 	// returns a *PendingDropRefusedError. It returns a result whenever it
 	// reached the server, with an error too when it refused.
@@ -81,6 +84,9 @@ type PendingDrop struct {
 	// Rows and Bytes are the engine's estimates of the table's size.
 	Rows  int64
 	Bytes int64
+	// Recorded is true when a control plane recorded the table as a copy it
+	// expires itself, so the deployment's expiry, not its cleaner, drops it.
+	Recorded bool
 }
 
 // MovedCopy is one table a schema change moved into its target's quarantine
@@ -173,6 +179,9 @@ type DropPendingDropRequest struct {
 	// does with one past it. Only PendingDropsCleanupDrops drops.
 	Retention time.Duration
 	Cleanup   PendingDropsCleanup
+	// ExpectedServerIdentity, when set, is the server the caller expects the
+	// copy to be on. The drop refuses, changing nothing, on any other server.
+	ExpectedServerIdentity string
 }
 
 // DropPendingDropResult is what a drop removed.
@@ -210,6 +219,9 @@ var (
 	// ErrPendingDropCopyPresent is a record a prune keeps because its copy
 	// is still in the quarantine and nothing has finished with it.
 	ErrPendingDropCopyPresent = errors.New("the copy is still in the quarantine")
+	// ErrPendingDropServerChanged is a target that reached a server other
+	// than the one the caller expects to hold the copy.
+	ErrPendingDropServerChanged = errors.New("the target reached a server other than the expected one")
 )
 
 // PendingDropSettleMode says what a settle may conclude about a move that
