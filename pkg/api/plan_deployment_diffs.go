@@ -447,6 +447,11 @@ func (s *Service) planDeploymentDiff(ctx context.Context, req PlanRequest, targe
 // the approved apply reached it. Only a remote data plane is held to the limit,
 // as for the primary. The member's plan identifier is minted only when it is
 // stored, so it is measured under a freshly minted one of the same length.
+//
+// A member whose plan has no work is not measured, because no apply request
+// is ever built from that plan. Planned on its own, the member is settled at
+// apply creation without one. Otherwise it runs the primary's plan, which the
+// primary's own check measured.
 func (s *Service) refuseMemberOversizedApplyRequest(req PlanRequest, target routing.ExecutionTarget, schemaFiles map[string]*ternv1.SchemaFiles, resp *ternv1.PlanDiffResponse, directExecution *storage.DirectExecutionPolicy) error {
 	client, err := s.TernClient(target.Deployment, req.Environment)
 	if err != nil {
@@ -463,7 +468,19 @@ func (s *Service) refuseMemberOversizedApplyRequest(req PlanRequest, target rout
 		Target:          target.Target,
 		DirectExecution: resolvedDirectExecution(directExecution),
 	}
-	return s.refuseOversizedApplyRequest(memberReq, engine.NewPlanID(), resp.Changes, resp.Shards, route)
+	plan, err := measuredPlanRow(memberReq, engine.NewPlanID(), resp.Changes, resp.Shards, route)
+	if err != nil {
+		return err
+	}
+	if !plan.HasWork() {
+		s.logger.Debug("rollout member's plan has no work, so its apply request size is not checked",
+			"database", req.Database,
+			"environment", req.Environment,
+			"deployment", target.Deployment,
+			"target", target.Target)
+		return nil
+	}
+	return s.refuseOversizedPlan(memberReq, plan, route)
 }
 
 // refuseMemberWithheldDrops holds a rollout member's diff to the refusal the

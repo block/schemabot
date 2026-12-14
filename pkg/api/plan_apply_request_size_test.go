@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -65,9 +66,9 @@ func TestExecutePlan_RefusesPlanWhoseApplyRequestIsOverTheLimit(t *testing.T) {
 		assert.False(t, quotesRepository, "SchemaBot wrote the refusal")
 		assert.Equal(t, fmt.Sprintf(
 			"An apply of this plan would be refused: its schema files and changes come to %d bytes, and the data plane accepts at most %d bytes per apply request, %d of them kept for what the apply adds when it is sent. "+
-				"Every apply carries the schema files of every namespace it plans, not only the ones that changed. "+
 				"This release of SchemaBot has no setting that raises the limit, so these schema changes cannot be applied until a release raises it. "+
-				"Tell whoever runs SchemaBot that this database has outgrown the limit.",
+				"Tell whoever runs SchemaBot that this database has outgrown the limit. "+
+				"Every apply carries the schema files of every namespace it plans, not only the ones that changed.",
 			size, fits-1, tern.ApplyDispatchReserveBytes), text, "the refusal ends in the remedy")
 		refusal, refused := schemaRefusalText(err)
 		require.True(t, refused, "the API answers it as a refused schema")
@@ -145,4 +146,87 @@ func TestPlanDeploymentDiffs_RefusesMemberWhoseApplyRequestIsOverTheLimit(t *tes
 		require.NoError(t, member.Err, "a local apply is never sent over gRPC")
 		require.Len(t, member.Changes, 1)
 	})
+}
+
+// At the real limit, the detail the CLI and the pull request show for a
+// member refused for size is clamped to one line, and it still ends with what
+// to do about it.
+func TestPlanDeploymentDiffs_MemberSizeRefusalDetailKeepsItsNextStep(t *testing.T) {
+	const ddl = "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	us := &mockTernClient{isRemote: true, planDiffResp: alterUsersDiff(ddl)}
+	svc := twoDeploymentService(t, &mockTernClient{isRemote: true}, us)
+	req := planDiffReq(t)
+	req.SchemaFiles["testapp"].Files["big.sql"] = strings.Repeat(" ", tern.DefaultMaxRecvMsgBytes)
+	primaryPlan := &ternv1.PlanResponse{PlanId: "plan_eu", Engine: ternv1.Engine_ENGINE_SPIRIT, Changes: alterUsersDiff(ddl).Changes}
+
+	results, err := svc.PlanDeploymentDiffs(t.Context(), req, primaryPlan, productionMember("eu"), productionTargets(t, svc))
+	require.NoError(t, err)
+	require.Error(t, results[1].Err)
+	detail, ok := MemberRefusalDetail(results[1].Err)
+	require.True(t, ok)
+	assert.Contains(t, detail, "Tell whoever runs SchemaBot that this database has outgrown the limit.")
+}
+
+// A member whose live schema already matches the desired one has no change to
+// dispatch, so its apply is settled without an apply request and the size of
+// its schema files is not a reason to refuse it.
+func TestPlanDeploymentDiffs_MemberWithNothingToRunIsNotMeasured(t *testing.T) {
+	us := &mockTernClient{isRemote: true, planDiffResp: &ternv1.PlanDiffResponse{Engine: ternv1.Engine_ENGINE_SPIRIT}}
+	svc := twoDeploymentService(t, &mockTernClient{isRemote: true}, us)
+	svc.maxApplyRequestBytes = tern.ApplyDispatchReserveBytes + 1
+	primaryPlan := &ternv1.PlanResponse{PlanId: "plan_eu", Engine: ternv1.Engine_ENGINE_SPIRIT, Changes: alterUsersDiff("ALTER TABLE `users` ADD COLUMN `email` varchar(255)").Changes}
+
+	results, err := svc.PlanDeploymentDiffs(t.Context(), planDiffReq(t), primaryPlan, productionMember("eu"), productionTargets(t, svc))
+	require.NoError(t, err)
+	require.NoError(t, results[1].Err, "a member with nothing to run dispatches no apply request")
+}
+
+type memberPlanCaptureStore struct {
+	mockPlanStore
+	created []*storage.Plan
+}
+
+func (c *memberPlanCaptureStore) Create(_ context.Context, p *storage.Plan) (int64, error) {
+	c.created = append(c.created, p)
+	return 1, nil
+}
+
+type memberPlanCaptureStorage struct {
+	mockStorage
+	plans *memberPlanCaptureStore
+}
+
+func (c *memberPlanCaptureStorage) Plans() storage.PlanStore { return c.plans }
+
+// A member is refused exactly when the plan persistMemberPlans stores for it
+// would produce an apply request over the limit: one byte under the stored
+// plan's request size plus the reserve refuses, the size itself does not.
+func TestPlanDeploymentDiffs_MemberLimitIsTheStoredPlansRequestSize(t *testing.T) {
+	const ddl = "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	us := &mockTernClient{isRemote: true, planDiffResp: alterUsersDiff(ddl)}
+	svc := twoDeploymentService(t, &mockTernClient{isRemote: true}, us)
+	captured := &memberPlanCaptureStorage{plans: &memberPlanCaptureStore{}}
+	svc.storage = captured
+	req := planDiffReq(t)
+	targets := productionTargets(t, svc)
+	primaryPlan := &ternv1.PlanResponse{PlanId: "plan_eu", Engine: ternv1.Engine_ENGINE_SPIRIT, Changes: alterUsersDiff(ddl).Changes}
+
+	diffs, err := svc.PlanDeploymentDiffs(t.Context(), req, primaryPlan, productionMember("eu"), targets)
+	require.NoError(t, err)
+	require.NoError(t, diffs[1].Err)
+	rollup, err := RollupDeploymentDiffs(diffs, targets, PlanIndependent)
+	require.NoError(t, err)
+	require.NoError(t, svc.persistMemberPlans(t.Context(), req, PlanIndependent, "plan_eu", diffs, &rollup))
+	require.Len(t, captured.plans.created, 1)
+	stored := tern.ApplyRequestSize(captured.plans.created[0])
+
+	for limit, wantRefused := range map[int]bool{
+		stored + tern.ApplyDispatchReserveBytes - 1: true,
+		stored + tern.ApplyDispatchReserveBytes:     false,
+	} {
+		svc.maxApplyRequestBytes = limit
+		got, err := svc.PlanDeploymentDiffs(t.Context(), req, primaryPlan, productionMember("eu"), targets)
+		require.NoError(t, err)
+		assert.Equal(t, wantRefused, got[1].Err != nil, "limit %d, stored request %d bytes", limit, stored)
+	}
 }
