@@ -266,8 +266,9 @@ func TestLocalClient_CancelReclaimsStoppedApplyArtifacts(t *testing.T) {
 
 	logs, err := stor.ApplyLogs().GetByApply(ctx, apply.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, countLogMessagesContaining(logs, "Reclaimed 2 tables left by the cancelled schema change"),
-		"the schema change's log must say what the cancel dropped")
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		"Reclaimed 2 tables left by the cancelled schema change: testdb."+spiritutils.NewTableName("abandoned_users")+", testdb."+spiritutils.CheckpointTableName("abandoned_users")),
+		"the schema change's log must name each table the cancel dropped")
 }
 
 // A cancel cannot tell an abandoned copy from one another apply is actively
@@ -510,7 +511,7 @@ func TestLocalClient_CancelReportsAReleaseThatStoppedPartWay(t *testing.T) {
 
 	logs, err := stor.ApplyLogs().GetByApply(ctx, apply.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, countLogMessagesContaining(logs, "Reclaimed 1 table left by the cancelled schema change"),
+	assert.Equal(t, 1, countLogMessagesContaining(logs, "Reclaimed 1 table left by the cancelled schema change: testdb."+spiritutils.NewTableName(table)),
 		"the schema change's log must say what the cancel dropped")
 	assert.Equal(t, 1, countLogMessagesContaining(logs, "stopped in testdb because the release failed"),
 		"the schema change's log must say where the release stopped")
