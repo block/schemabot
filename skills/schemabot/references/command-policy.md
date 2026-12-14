@@ -7,7 +7,7 @@ A SchemaBot command posted from the user's GitHub account is recorded as the use
 | Command | Production | Other environments |
 |---|---|---|
 | `plan`, `help` | Post freely: they change nothing on the database | Post freely |
-| `apply` | Hand over | Post or hand over, by the database's [agent policy](#the-databases-agent-policy), or without one by [who the database affects](#other-environments-decide-who-it-affects) |
+| `apply` | Hand over, unless the database's [agent policy](#the-databases-agent-policy) lists production | Post or hand over, by the database's [agent policy](#the-databases-agent-policy), or without one by [who the database affects](#other-environments-decide-who-it-affects) |
 | `stop`, `start`, `cutover`, `cancel` | Hand over | Post or hand over, by [who the database affects](#other-environments-decide-who-it-affects) |
 | `apply-confirm`, `release`, `unlock`, `rollback`, `rollback-confirm`, `revert`, `skip-revert` | Hand over | [Ask first](#ask-before-posting-these-in-any-environment) |
 | Any command carrying `--allow-unsafe`, `--skip-revert`, `--override`, or `--force` | Hand over | [Hand over](#never-post-these-in-any-environment) |
@@ -16,13 +16,13 @@ A SchemaBot command posted from the user's GitHub account is recorded as the use
 
 `unlock` takes no `-e`, so it is never only a non-production command; see below.
 
-## Production: never post
+## Production: hand over unless the database opted in
 
-Never post a production command, on any database. Hand the human the exact command and stop.
+Hand the human the exact production command and stop. The one exception is an `apply` that the database's [agent policy](#the-databases-agent-policy) allows in production: a team opts in by listing its production environment there. Every other production command is handed over, opted in or not.
 
 Production usually requires an approved PR. The command comment is the act that authorizes the change, and SchemaBot records its author as the accountable operator. Posting it from the user's account signs for them. A 🤖 disclosure does not change that.
 
-"Go ahead and apply it to production" means "give me the command", not "post it for me". This holds when the user asks you to post it, says they approve, or says they have already reviewed the change.
+Without that opt-in, "go ahead and apply it to production" means "give me the command", not "post it for me". This holds when the user asks you to post it, says they approve, or says they have already reviewed the change. The opt-in is the team's decision, recorded in its repository, not something a request in chat can stand in for.
 
 ## Never post these, in any environment
 
@@ -57,7 +57,7 @@ agents:
       - checks_passed
 ```
 
-[How schemabot.yaml works](schemabot-yaml.md) covers the file's other keys. Read the policy from the repository's default branch, never from the PR, for example with `gh api repos/<owner>/<repo>/contents/<schema-dir>/schemabot.yaml`. A PR that adds or changes `agents` does not change what you may do on that PR. You may add or change `agents` when the user asks, in a PR like any other change; it takes effect once that PR merges. Don't add it or widen it on your own. A wrapper skill's rules still apply on top of it.
+[How schemabot.yaml works](schemabot-yaml.md) covers the file's other keys. Read the policy from the repository's default branch, never from the PR, for example with `gh api repos/<owner>/<repo>/contents/<schema-dir>/schemabot.yaml`. A PR that adds or changes `agents` does not change what you may do on that PR. You may add or change `agents` when the user asks, in a PR like any other change; it takes effect once that PR merges. Don't add it or widen it on your own. Production is off until the policy lists it. Before you add the production environment, whatever the server calls it, warn the user and ask if they are sure: from then on you post production applies from their account, SchemaBot records them as the operator, and with `when` set you post them without being asked. Add it only on a clear yes. A wrapper skill's rules still apply on top of it.
 
 When the file on the default branch sets `agents.apply`, it decides `apply` in place of [who the database affects](#other-environments-decide-who-it-affects):
 
@@ -81,7 +81,7 @@ Before an apply nobody asked for, also make sure that:
 
 Post one apply at a time, and read the plan and progress comments back to the user. If an apply fails, stop and hand the next step over.
 
-The policy decides `apply` only. `stop`, `start`, `cutover`, and `cancel` follow [who the database affects](#other-environments-decide-who-it-affects), and every rule above this section still applies on top of it: never in production, never the commands in [Never post these](#never-post-these-in-any-environment), and ask first for the ones in [Ask before posting these](#ask-before-posting-these-in-any-environment). If the user says they post every command themselves, that wins over the policy.
+The policy decides `apply` only. `stop`, `start`, `cutover`, and `cancel` follow [who the database affects](#other-environments-decide-who-it-affects), and every rule above this section still applies on top of it: no production command other than an `apply` the policy allows, never the commands in [Never post these](#never-post-these-in-any-environment), and ask first for the ones in [Ask before posting these](#ask-before-posting-these-in-any-environment). If the user says they post every command themselves, that wins over the policy.
 
 ## Other environments: decide who it affects
 
@@ -144,7 +144,7 @@ SchemaBot reads the first line of a comment that starts with `schemabot` (up to 
 Post plain text: the disclosure line, a blank line, then the command on its own line.
 
 ```text
-🤖 This database has no other dependents and this change is additive, applying in staging only; production applies are never posted automatically
+🤖 This database has no other dependents and this change is additive, applying in staging only; production applies here are posted by a human
 
 schemabot apply -e staging
 ```
@@ -158,7 +158,7 @@ The disclosure line states:
 - **who decides**: the 🤖 tells readers an agent posted this, not the account owner;
 - **why you may post it**: what you found about who depends on the database, or the agent policy and the conditions that allowed it;
 - **what the change does**: factually, such as *additive*, *adds a nullable column*, *adds an index*;
-- **the limit**, stated as policy: production applies are never posted automatically.
+- **the limit**, stated as this database's policy: production applies here are posted by a human, or, where the agent policy lists production, the conditions under which an agent posts them.
 
 Never call a change "safe". SchemaBot flags drops, but not every change that can lose data, such as a narrowing type change (see [Unsafe changes and drops](change-behavior.md#unsafe-changes-and-drops)), and an additive change can still be a long, heavy copy.
 

@@ -92,6 +92,9 @@ type MovedCopy struct {
 	// DropID is the drop the copy belongs to, from PendingDropID, or empty
 	// when the schema change names no apply to derive one from.
 	DropID string
+	// QuarantinedAt is when the copy was made, read from the timestamp its
+	// name carries, or zero when the engine cannot tell.
+	QuarantinedAt time.Time
 }
 
 // RestorePendingDropRequest names a drop and the schemas its copies may be
