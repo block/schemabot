@@ -20,7 +20,7 @@ Your team may load its own skill alongside this one, for the facts that differ p
 
 Read [Agent command policy](references/command-policy.md) before you post or hand over any `schemabot` command. In short:
 
-1. **Production: never post.** Hand the exact command to the human. The comment is the authorization, and SchemaBot records its author as the operator.
+1. **Production: hand over unless the database opted in.** Hand the exact command to the human. The one exception is an `apply` the database's `agents.apply` policy allows in production. The comment is the authorization, and SchemaBot records its author as the operator.
 2. **Never post `--allow-unsafe`, `--skip-revert`, `--override`, or `unlock --force`**, in any environment.
 3. **Ask first** before `apply-confirm`, `release`, `unlock`, `rollback`, `rollback-confirm`, `revert`, or `skip-revert`, and before closing a PR.
 4. **Other environments: follow the database's agent policy, or find out who else uses the database.** If its schemabot.yaml on the default branch sets `agents.apply`, post `apply` only where and when that allows. Without one, hand the command over if the database is shared, critical, or you can't tell. Otherwise say what you are about to do, then post it.
