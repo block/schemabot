@@ -72,6 +72,9 @@ type PendingDrop struct {
 	// Rows and Bytes are the engine's estimates of the table's size.
 	Rows  int64
 	Bytes int64
+	// Recorded is true when a control plane recorded the table as a copy it
+	// expires itself, so the deployment's expiry, not its cleaner, drops it.
+	Recorded bool
 }
 
 // MovedCopy is one table a schema change moved into its target's quarantine
@@ -164,6 +167,9 @@ type DropPendingDropRequest struct {
 	// does with one past it. Only PendingDropsCleanupDrops drops.
 	Retention time.Duration
 	Cleanup   PendingDropsCleanup
+	// ExpectedServerIdentity, when set, is the server the caller expects the
+	// copy to be on. The drop refuses, changing nothing, on any other server.
+	ExpectedServerIdentity string
 }
 
 // DropPendingDropResult is what a drop removed.
@@ -198,6 +204,9 @@ var (
 	// ErrPendingDropCleanupDryRun is a deployment that logs expired copies
 	// and keeps them.
 	ErrPendingDropCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
+	// ErrPendingDropServerChanged is a target that reached a server other
+	// than the one the caller expects to hold the copy.
+	ErrPendingDropServerChanged = errors.New("the target reached a server other than the expected one")
 )
 
 // PendingDropSettleMode says what a settle may conclude about a move that

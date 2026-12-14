@@ -137,6 +137,8 @@ func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDro
 		DropID:       req.DropID,
 		Retention:    req.Retention,
 		Cleanup:      cleanupMode(req.Cleanup),
+
+		ExpectedServerIdentity: req.ExpectedServerIdentity,
 	})
 	out := &engine.DropPendingDropResult{ServerIdentity: serverIdentity}
 	if result != nil {
@@ -275,6 +277,7 @@ var dropRefusals = []struct {
 	{pendingdrops.ErrCleanupOff, engine.ErrPendingDropCleanupOff},
 	{pendingdrops.ErrCleanupDryRun, engine.ErrPendingDropCleanupDryRun},
 	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning},
+	{pendingdrops.ErrServerChanged, engine.ErrPendingDropServerChanged},
 }
 
 // dropRefusal returns a refusal as the engine refusal that says the same
@@ -370,5 +373,6 @@ func pendingDrop(copied pendingdrops.Copy) engine.PendingDrop {
 		ApplyIdentifier:  copied.ApplyIdentifier,
 		Rows:             copied.Rows,
 		Bytes:            copied.Bytes,
+		Recorded:         copied.Recorded,
 	}
 }
