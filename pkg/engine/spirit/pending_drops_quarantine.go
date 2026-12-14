@@ -347,6 +347,7 @@ var dropRefusals = []struct {
 	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning},
 	{pendingdrops.ErrCopyStillPresent, engine.ErrPendingDropCopyPresent},
 	{pendingdrops.ErrServerChanged, engine.ErrPendingDropServerChanged},
+	{pendingdrops.ErrCopyRestored, engine.ErrPendingDropRestored},
 }
 
 // dropRefusal returns a refusal as the engine refusal that says the same

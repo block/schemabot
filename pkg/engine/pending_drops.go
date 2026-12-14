@@ -229,6 +229,9 @@ var (
 	// ErrPendingDropServerChanged is a target that reached a server other
 	// than the one the caller expects to hold the copy.
 	ErrPendingDropServerChanged = errors.New("the target reached a server other than the expected one")
+	// ErrPendingDropRestored is a copy a restore renamed back to its source,
+	// as the quarantine records.
+	ErrPendingDropRestored = errors.New("a restore renamed the copy back to its source")
 )
 
 // PendingDropSettleMode says what a settle may conclude about a move that

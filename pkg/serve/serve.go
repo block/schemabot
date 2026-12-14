@@ -1342,6 +1342,7 @@ func (s *Server) Start(ctx context.Context) {
 	s.svc.StartFreezeMonitor(ctx)
 	s.svc.StartOperatorStuckPendingMonitor(ctx)
 	s.svc.StartPendingDropsCleaner(ctx)
+	s.svc.StartPendingDropsDriver(ctx)
 }
 
 // startTargetProbe launches the startup target probe on its own goroutine
@@ -1410,6 +1411,7 @@ func (s *Server) Close() error {
 	s.stopTargetProbe()
 	s.webhook.stopQuotaProbes()
 	s.svc.StopPendingDropsCleaner()
+	s.svc.StopPendingDropsDriver()
 	if s.webhook.stopMergeGateProcessor != nil {
 		s.webhook.stopMergeGateProcessor()
 	}

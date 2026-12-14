@@ -383,6 +383,31 @@ tables is refused that read (MySQL error 1142), even on a target that has no
 log yet. The pass then stops before it drops anything and counts a
 `log_error`, and the copies stay until the account can read the log.
 
+### Copies a control plane expires
+
+A copy a control plane records as a pending drop is expired by that control
+plane, not by a cleaner. Every 15 minutes a driver on a control plane with the
+quarantine enabled reads storage for copies that are due: past their
+deployment's retention, or not yet told it. The retention is the one the
+deployment reported on its last answer, so after a deployment lowers its
+retention a copy still waits out the old, longer one before its next call.
+It claims one drop at a time under
+the drop's lease and asks each due copy's target to drop it. The target checks
+the age again by its own clock, so a control plane whose clock runs ahead
+drops nothing early.
+
+Each answer is recorded on the copy. A dropped copy is recorded `dropped`. A
+copy a restore renamed back to its source is recorded `restored`, and is never
+expired. A copy the target no longer holds for any other reason is recorded
+`missing`. Any other answer keeps
+the copy and records why, along with the retention the deployment reported.
+The copy then waits before it is due again: about one poll after a refusal
+that may soon pass, such as `NOT_EXPIRED`. It waits six hours after one that
+only an operator can change, such as cleanup being off or a copy whose age is
+unknown. A restore holds the database's apply target while it checks and
+renames the copies, and the driver drops each copy under that same hold, so a
+copy is never dropped while a restore is working on it.
+
 ## Configuration
 
 ```yaml
