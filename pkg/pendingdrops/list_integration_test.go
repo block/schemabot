@@ -33,13 +33,15 @@ func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
 	recordQuarantine(t, db, "apply-c", "never_arrived", now)
 	unrecorded := createQuarantinedTable(t, db, "_users_new", now.Add(-2*time.Hour))
 	createUnparseableQuarantineTable(t, db, "hand_made")
+	_, err = db.ExecContext(t.Context(), "UPDATE `"+Database+"`.`"+LogTable+"` SET `"+recordedColumn+"` = 1 WHERE quarantine_table = ?", newer)
+	require.NoError(t, err, "a control plane records the newer copy")
 
 	copies, err = List(t.Context(), db)
 	require.NoError(t, err)
 	require.Len(t, copies, 4)
 
-	assert.Equal(t, Copy{Table: newer, DropID: recordedDropID(t, db, newer), QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-b"},
-		withoutSize(copies[0]))
+	assert.Equal(t, Copy{Table: newer, DropID: recordedDropID(t, db, newer), QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-b", Recorded: true},
+		withoutSize(copies[0]), "a copy a control plane recorded says so")
 	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, copies[0].DropID, "a recorded copy carries its drop identifier")
 	assert.Equal(t, Copy{Table: unrecorded, QuarantinedAt: now.Add(-2 * time.Hour)}, withoutSize(copies[1]),
 		"a copy the log has no record of is still listed, with no source")

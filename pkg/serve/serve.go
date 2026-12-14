@@ -1619,6 +1619,11 @@ func serverEngineMetadata(config *api.ServerConfig, resolved map[string]string, 
 	// decided from where the target came from. A resolved target's own
 	// metadata never states it.
 	metadata[tern.PendingDropsCleanupMetadataKey] = cleanup
+	// What this deployment does with an expired copy a control plane
+	// recorded, which every target it executes against shares: a resolved
+	// target's recorded copies are dropped through this data plane even
+	// though its cleaner never reaps them.
+	metadata[tern.PendingDropsExpiryMetadataKey] = config.PendingDropsExpiry()
 	// Server-level spirit overrides are defaults; a database's own metadata
 	// entry for the same key wins.
 	for key, value := range spiritMetadata {
