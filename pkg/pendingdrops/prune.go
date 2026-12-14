@@ -103,7 +103,9 @@ type pruneRecordRow struct {
 // server lock throughout, the one every move, restore, drop, settle and
 // cleaner on the server takes, so no rename in flight loses its record. It
 // refuses as a whole, changing nothing, when the deployment's cleanup is not
-// drops or the lock is held.
+// drops or the lock is held. When it fails part-way, it returns the records
+// it finished with the error: their outcomes are final, and the records
+// after them are untouched and safe to name again.
 func Prune(ctx context.Context, db *sql.DB, logger *slog.Logger, req PruneRequest) (*PruneResult, error) {
 	if err := validatePruneRequest(req); err != nil {
 		return nil, err
@@ -242,13 +244,41 @@ func pruneOne(ctx context.Context, session *lockedSession, logger *slog.Logger, 
 	}
 	// The status read above guards the delete, so a record the lock holder
 	// itself changed since is not deleted on a stale read.
-	if err := session.exec(ctx,
+	deleted, err := session.execResult(ctx,
 		"DELETE FROM %n.%n WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %? AND "+statusColumn+" = %? AND `"+recordedColumn+"` = 1",
-		Database, LogTable, row.table, record.DropID, row.status); err != nil {
+		Database, LogTable, row.table, record.DropID, row.status)
+	if err != nil {
 		return PrunedRecord{}, fmt.Errorf("delete the %s.%s record of %s: %w", Database, LogTable, row.table, err)
+	}
+	rows, err := deleted.RowsAffected()
+	if err != nil {
+		return PrunedRecord{}, fmt.Errorf("count the %s.%s records of %s the prune deleted: %w", Database, LogTable, row.table, err)
+	}
+	if rows == 0 {
+		return prunedNothing(ctx, session, logger, record, row, attrs)
 	}
 	logger.Info("pending drops: pruned a quarantine log record", append(attrs, "status", row.status)...)
 	return PrunedRecord{Record: record, Outcome: PruneDeleted}, nil
+}
+
+// prunedNothing reports a record whose guarded delete matched no row: the
+// record changed between the read and the delete. It reads the record again,
+// so a record that is gone reads as gone and one that changed is kept for
+// its reason, never reported as deleted while it stays in the log.
+func prunedNothing(ctx context.Context, session *lockedSession, logger *slog.Logger, record PruneRecord, read *pruneRecordRow, attrs []any) (PrunedRecord, error) {
+	row, err := readPruneRecord(ctx, session, record)
+	if err != nil {
+		return PrunedRecord{}, err
+	}
+	if row == nil {
+		logger.Info("pending drops: the quarantine log record to prune went away before its delete", attrs...)
+		return PrunedRecord{Record: record, Outcome: PruneAlreadyGone}, nil
+	}
+	reason := fmt.Errorf("the record of %s.%s read %s and recorded, and changed before the prune deleted it: %w",
+		Database, read.table, read.status, ErrRecordChanged)
+	logger.Warn("pending drops: kept a quarantine log record a prune named, because it changed before its delete",
+		append(attrs, "read_status", read.status, "status", row.status)...)
+	return PrunedRecord{Record: record, Outcome: PruneKept, Reason: reason}, nil
 }
 
 // readPruneRecord reads the log's record of the copy, or nil when it has

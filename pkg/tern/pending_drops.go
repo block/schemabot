@@ -84,6 +84,7 @@ func (c *LocalClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPend
 		QuarantineEnabled: !pendingDropsDisabled(c.config.Metadata),
 		RetentionSeconds:  int64(c.pendingDropsRetention().Seconds()),
 		Cleanup:           c.pendingDropsCleanup(),
+		Expiry:            c.pendingDropsExpiry(),
 		Copies:            make([]*ternv1.PendingDropCopy, 0, len(copies)),
 	}
 	for _, copied := range copies {
@@ -95,6 +96,7 @@ func (c *LocalClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPend
 		"copies", len(copies),
 		"quarantine_enabled", resp.QuarantineEnabled,
 		"cleanup", resp.Cleanup.String(),
+		"expiry", resp.Expiry.String(),
 	)
 	return resp, nil
 }
@@ -171,6 +173,7 @@ func pendingDropCopyProto(copied engine.PendingDrop) *ternv1.PendingDropCopy {
 		ApplyIdentifier: copied.ApplyIdentifier,
 		Rows:            copied.Rows,
 		Bytes:           copied.Bytes,
+		Recorded:        copied.Recorded,
 	}
 	if !copied.QuarantinedAt.IsZero() {
 		out.QuarantinedAt = copied.QuarantinedAt.UTC().Format(time.RFC3339Nano)

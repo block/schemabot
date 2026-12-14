@@ -3,6 +3,7 @@ package sqlstore
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/block/schemabot/pkg/engine"
 )
@@ -16,6 +17,38 @@ type movedCopyRecord struct {
 	QuarantineSchema string `json:"quarantine_schema"`
 	QuarantineTable  string `json:"quarantine_table"`
 	DropID           string `json:"drop_id,omitempty"`
+	// QuarantinedAt is unset for a copy whose engine could not tell when it
+	// was made, and in rows written before the field existed.
+	QuarantinedAt *time.Time `json:"quarantined_at,omitempty"`
+}
+
+func movedCopyRecordOf(c engine.MovedCopy) movedCopyRecord {
+	record := movedCopyRecord{
+		SourceSchema:     c.SourceSchema,
+		SourceTable:      c.SourceTable,
+		QuarantineSchema: c.QuarantineSchema,
+		QuarantineTable:  c.QuarantineTable,
+		DropID:           c.DropID,
+	}
+	if !c.QuarantinedAt.IsZero() {
+		at := c.QuarantinedAt.UTC()
+		record.QuarantinedAt = &at
+	}
+	return record
+}
+
+func (r movedCopyRecord) movedCopy() engine.MovedCopy {
+	moved := engine.MovedCopy{
+		SourceSchema:     r.SourceSchema,
+		SourceTable:      r.SourceTable,
+		QuarantineSchema: r.QuarantineSchema,
+		QuarantineTable:  r.QuarantineTable,
+		DropID:           r.DropID,
+	}
+	if r.QuarantinedAt != nil {
+		moved.QuarantinedAt = r.QuarantinedAt.UTC()
+	}
+	return moved
 }
 
 // encodeMovedCopies renders a task's moved copies for tasks.moved_copies. No
@@ -26,7 +59,7 @@ func encodeMovedCopies(copies []engine.MovedCopy) (any, error) {
 	}
 	records := make([]movedCopyRecord, len(copies))
 	for i, c := range copies {
-		records[i] = movedCopyRecord(c)
+		records[i] = movedCopyRecordOf(c)
 	}
 	encoded, err := json.Marshal(records)
 	if err != nil {
@@ -50,7 +83,7 @@ func decodeMovedCopies(stored []byte) ([]engine.MovedCopy, error) {
 	}
 	copies := make([]engine.MovedCopy, len(records))
 	for i, r := range records {
-		copies[i] = engine.MovedCopy(r)
+		copies[i] = r.movedCopy()
 	}
 	return copies, nil
 }

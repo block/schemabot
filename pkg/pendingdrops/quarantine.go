@@ -32,7 +32,10 @@ var moveLockWait = 5 * time.Minute
 // When applyIdentifier names an apply, the intent is recorded first, as
 // RecordQuarantines records it, and a move a settle has fenced renames
 // nothing: it is refused with ErrMoveFenced. With no apply, the tables are
-// renamed with no record and no fence to honor.
+// renamed with no record and no fence to honor. The intent is written before
+// the RENAME, not after it returns: a RENAME a stopped schema change abandoned
+// can still land on the server, and a record written only on success would
+// leave that copy unexplained.
 //
 // It returns moved with each table's drop identifier as recorded, also when
 // the rename fails after the intent was recorded, so the caller can tell

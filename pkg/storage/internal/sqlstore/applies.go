@@ -958,12 +958,12 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 		INSERT INTO applies (
 			apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
-			state, error_message, options, attempt
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			state, error_message, options, attempt, expected_pending_plan_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt,
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID),
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -1276,12 +1276,12 @@ func (s *applyStore) createWithRowsOnce(ctx context.Context, apply *storage.Appl
 		INSERT INTO applies (
 			apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
-			state, error_message, options, attempt
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			state, error_message, options, attempt, expected_pending_plan_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt,
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID),
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -1648,6 +1648,28 @@ func (s *applyStore) GetByLock(ctx context.Context, lockID int64) ([]*storage.Ap
 	`, lockID)
 	if err != nil {
 		return nil, fmt.Errorf("query applies for lock %d: %w", lockID, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	return scanApplies(rows)
+}
+
+// GetByLockAndPendingPlan returns the applies created on a lock against a
+// pending plan pin. It reads through idx_lock_id: a lock row holds only the
+// applies one pull request made while it held the lock, so the pin is
+// filtered from a handful of rows rather than needing an index of its own.
+func (s *applyStore) GetByLockAndPendingPlan(ctx context.Context, lockID int64, pendingPlanID string) ([]*storage.Apply, error) {
+	if pendingPlanID == "" {
+		return nil, fmt.Errorf("query applies for lock %d by pending plan: pending plan ID is required", lockID)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+applyColumns+`
+		FROM applies
+		WHERE lock_id = ? AND expected_pending_plan_id = ?
+		ORDER BY created_at DESC, id DESC
+	`, lockID, pendingPlanID)
+	if err != nil {
+		return nil, fmt.Errorf("query applies for lock %d created against pending plan %s: %w", lockID, pendingPlanID, err)
 	}
 	defer utils.CloseAndLog(rows)
 
@@ -3622,6 +3644,13 @@ func (s *applyStore) expireRetryable(ctx context.Context, endedOperationStopType
 	// sequential drive resolves the tables queued behind a failed one. Marking
 	// it failed instead would misattribute the failure to a table that did no
 	// work.
+	// The DROP TABLE tasks these writes end record the copies they moved here,
+	// as Update records them, so expiry never leaves a task ended without its
+	// copies (OW-12).
+	endingDropTasks, err := openDropTaskIDs(ctx, tx, fmt.Sprintf("apply_id IN (%s)", placeholders(len(applyIDs))), applyIDs...)
+	if err != nil {
+		return nil, fmt.Errorf("expire retryable applies: %w", err)
+	}
 	cancelArgs := []any{state.Task.Cancelled, state.Task.Pending}
 	cancelArgs = append(cancelArgs, applyIDs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
@@ -3643,6 +3672,9 @@ func (s *applyStore) expireRetryable(ctx context.Context, endedOperationStopType
 	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(applyIDs))), taskArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("expire retryable tasks: %w", err)
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, endingDropTasks); err != nil {
+		return nil, fmt.Errorf("expire retryable applies: %w", err)
 	}
 
 	// Terminalize the apply's retryable operation rows alongside the apply: once
@@ -3863,6 +3895,10 @@ func (s *applyStore) expireRetryableOperations(ctx context.Context, limit int) (
 	// anything else still open is failed. A sibling's tasks are never reached,
 	// because every task under a multi-operation apply carries the operation it
 	// belongs to.
+	endingDropTasks, err := openDropTaskIDs(ctx, tx, fmt.Sprintf("apply_operation_id IN (%s)", placeholders(len(operationIDs))), operationIDs...)
+	if err != nil {
+		return nil, fmt.Errorf("expire retryable operations: %w", err)
+	}
 	cancelArgs := []any{state.Task.Cancelled, state.Task.Pending}
 	cancelArgs = append(cancelArgs, operationIDs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
@@ -3884,6 +3920,9 @@ func (s *applyStore) expireRetryableOperations(ctx context.Context, limit int) (
 	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(operationIDs))), taskArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("expire tasks of retryable operations: %w", err)
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, endingDropTasks); err != nil {
+		return nil, fmt.Errorf("expire retryable operations: %w", err)
 	}
 
 	opArgs := []any{state.ApplyOperation.Failed, state.ApplyOperation.FailedRetryable}

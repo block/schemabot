@@ -19,9 +19,33 @@ import (
 // upgraded, so the caller leaves the move unsettled meanwhile.
 var ErrPendingDropSettleUnimplemented = errors.New("data plane predates settling pending drops")
 
+// ErrInvalidPendingDropSettleRequest marks a settle request that does not
+// name one move, or does not say whether it may fence. The caller wrote the
+// input, so it is answered InvalidArgument with its reason, apart from a data
+// plane fault.
+var ErrInvalidPendingDropSettleRequest = errors.New("invalid settle pending drop request")
+
 // errSettleModeUnspecified is a settle that does not say whether it may
 // fence, so it is rejected rather than guessed.
 var errSettleModeUnspecified = errors.New("settle mode is not resume or final")
+
+// validateSettlePendingDropRequest rejects a request that does not name the
+// move's source schema and table, its drop, and a mode, before any target is
+// opened.
+func validateSettlePendingDropRequest(req *ternv1.SettlePendingDropRequest) error {
+	switch {
+	case req.GetSourceSchema() == "":
+		return fmt.Errorf("%w: source_schema is required", ErrInvalidPendingDropSettleRequest)
+	case req.GetSourceTable() == "":
+		return fmt.Errorf("%w: source_table is required for source schema %s", ErrInvalidPendingDropSettleRequest, req.GetSourceSchema())
+	case req.GetDropId() == "":
+		return fmt.Errorf("%w: drop_id is required for %s.%s", ErrInvalidPendingDropSettleRequest, req.GetSourceSchema(), req.GetSourceTable())
+	}
+	if _, err := engineSettleMode(req.GetMode()); err != nil {
+		return fmt.Errorf("%w: mode must be resume or final for %s.%s: %w", ErrInvalidPendingDropSettleRequest, req.GetSourceSchema(), req.GetSourceTable(), err)
+	}
+	return nil
+}
 
 // PendingDropSettler settles one table's move into the pending drops
 // quarantine of the server a database's target runs on.
@@ -32,11 +56,11 @@ type PendingDropSettler interface {
 // SettlePendingDropWith settles through client, and fails with
 // ErrPendingDropsUnsupported when client cannot settle.
 func SettlePendingDropWith(ctx context.Context, client Client, req *ternv1.SettlePendingDropRequest) (*ternv1.SettlePendingDropResponse, error) {
-	// The mode is checked before the request is routed, so a settle that
-	// does not say what it may conclude is rejected as such whatever the
-	// target.
-	if _, err := engineSettleMode(req.GetMode()); err != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceSchema(), req.GetSourceTable(), req.GetDatabase(), err)
+	// The request is checked before it is routed, so a settle that does not
+	// name one move, or say what it may conclude, is rejected as such
+	// whatever the target.
+	if err := validateSettlePendingDropRequest(req); err != nil {
+		return nil, fmt.Errorf("settle a move for database %s: %w", req.GetDatabase(), err)
 	}
 	settler, ok := client.(PendingDropSettler)
 	if !ok {
@@ -53,6 +77,7 @@ var settleRefusals = []struct {
 }{
 	{engine.ErrPendingDropRecordChanged, ternv1.SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED},
 	{engine.ErrPendingDropCleanupRunning, ternv1.SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING},
+	{engine.ErrPendingDropServerChanged, ternv1.SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED},
 }
 
 // settleRefusalOf returns the refusal err reports and the copy it is about,
@@ -103,9 +128,16 @@ func settleOutcomeProto(outcome engine.PendingDropSettleOutcome) (ternv1.SettleP
 
 // SettlePendingDrop reads what became of one table's move on the server this
 // client executes against, through its engine. A refusal is the response's,
-// not an error. An engine with no quarantine fails with
-// ErrPendingDropsUnsupported.
+// not an error. A request that does not name one move fails with
+// ErrInvalidPendingDropSettleRequest before the target is opened, and an
+// engine with no quarantine fails with ErrPendingDropsUnsupported.
 func (c *LocalClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePendingDropRequest) (*ternv1.SettlePendingDropResponse, error) {
+	if err := validateSettlePendingDropRequest(req); err != nil {
+		c.logger.Warn("refused to settle a pending drop: the request does not name one move",
+			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
+			"source_schema", req.GetSourceSchema(), "source_table", req.GetSourceTable(), "mode", req.GetMode().String(), "error", err)
+		return nil, fmt.Errorf("settle a move for database %s: %w", c.config.Database, err)
+	}
 	quarantine, err := c.pendingDropQuarantine("settle pending drop")
 	if err != nil {
 		return nil, err
@@ -123,6 +155,8 @@ func (c *LocalClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettleP
 		OperationKey: req.GetOperationKey(),
 		DropID:       req.GetDropId(),
 		Mode:         mode,
+
+		ExpectedServerIdentity: req.GetExpectedServerIdentity(),
 	})
 	var serverIdentity string
 	if result != nil {
@@ -157,6 +191,11 @@ func (r *TargetRouter) SettlePendingDrop(ctx context.Context, req *ternv1.Settle
 	if req == nil {
 		return nil, fmt.Errorf("settle pending drop request is required")
 	}
+	if err := validateSettlePendingDropRequest(req); err != nil {
+		r.logger.Warn("refused to route a pending drop settle: the request does not name one move",
+			"database", req.GetDatabase(), "environment", req.GetEnvironment(), "target", req.GetTarget(), "error", err)
+		return nil, fmt.Errorf("settle a move for database %s: %w", req.GetDatabase(), err)
+	}
 	var response *ternv1.SettlePendingDropResponse
 	err := r.routeReadWithAuthRetry(ctx, "settle_pending_drop", targetOrDatabase(req.Target, req.Database), req.Type, req.Environment, req.Database,
 		func(gen *targetClientGeneration, resolved *inventory.Target) error {
@@ -178,6 +217,8 @@ func (c *GRPCClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePe
 		return nil, fmt.Errorf("remote data plane predates settling pending drops for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropSettleUnimplemented, err)
 	case codes.FailedPrecondition:
 		return nil, fmt.Errorf("remote data plane has no pending drops quarantine for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropsUnsupported, err)
+	case codes.InvalidArgument:
+		return nil, fmt.Errorf("remote data plane rejected the settle of %s.%s for database %s target %s: %w: %w", req.GetSourceSchema(), req.GetSourceTable(), req.GetDatabase(), req.GetTarget(), ErrInvalidPendingDropSettleRequest, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("settle the move of %s.%s for database %s target %s: %w", req.GetSourceSchema(), req.GetSourceTable(), req.GetDatabase(), req.GetTarget(), err)
@@ -187,8 +228,8 @@ func (c *GRPCClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePe
 
 // SettlePendingDrop answers for the target the request names. UNIMPLEMENTED
 // is left to mean a data plane that predates the RPC, so a target whose
-// engine has no quarantine answers FAILED_PRECONDITION, and a request with no
-// mode answers INVALID_ARGUMENT.
+// engine has no quarantine answers FAILED_PRECONDITION, and a request that
+// does not name one move, or names no mode, answers INVALID_ARGUMENT.
 func (s *Server) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePendingDropRequest) (*ternv1.SettlePendingDropResponse, error) {
 	resp, err := SettlePendingDropWith(ctx, s.client, req)
 	if err != nil {
@@ -199,8 +240,10 @@ func (s *Server) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePendin
 		switch {
 		case errors.Is(err, ErrPendingDropsUnsupported):
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		case errors.Is(err, errSettleModeUnspecified):
-			return nil, status.Error(codes.InvalidArgument, "settle pending drop: mode must be resume or final")
+		case errors.Is(err, ErrInvalidPendingDropSettleRequest):
+			// The caller wrote the input this reason is about, and it names
+			// no infrastructure, so it goes back as it is.
+			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		// The raw error can name the server's address, account, or driver
 		// internals, so the caller is told only where to look.
