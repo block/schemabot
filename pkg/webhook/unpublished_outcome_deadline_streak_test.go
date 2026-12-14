@@ -20,8 +20,9 @@ import (
 )
 
 // streakTestDeadline is the refresh deadline the streak tests run under. A row
-// whose GitHub read never answers waits this long, and a row that does answer
-// finishes well inside it.
+// whose GitHub read never answers waits this long. A row that answers, or fails
+// fast, goes only to the local test server and must finish well inside it, or
+// it would count as a row that reached the deadline.
 const streakTestDeadline = 250 * time.Millisecond
 
 // perPRCheckStore holds one completed stored check per pull request number and
@@ -63,9 +64,22 @@ func (s *streakOutcomeStorage) Checks() storage.CheckStore {
 	return s.checks
 }
 
-// streakFixture is a handler with one owed outcome per entry of hangs, applied
-// to pull request 1, 2, and so on. GitHub never answers the read of the head
-// of a pull request whose entry is true, and answers every other one.
+// streakRow is how GitHub treats the read of one owed outcome's pull request.
+type streakRow int
+
+const (
+	// rowHangs is a read GitHub accepts and never answers.
+	rowHangs streakRow = iota
+	// rowAnswers is a read GitHub answers, so the outcome publishes.
+	rowAnswers
+	// rowFails is a read GitHub refuses at once, so the publish fails well
+	// before the deadline.
+	rowFails
+)
+
+// streakFixture is a handler with one owed outcome per entry of rows, applied
+// to pull request 1, 2, and so on, with GitHub treating each read as its entry
+// says.
 type streakFixture struct {
 	handler *Handler
 	applies *pagedApplyStore
@@ -75,14 +89,14 @@ type streakFixture struct {
 	seen map[int]bool
 }
 
-func newStreakFixture(t *testing.T, hangs []bool) *streakFixture {
+func newStreakFixture(t *testing.T, rows []streakRow) *streakFixture {
 	t.Helper()
 	f := &streakFixture{
 		applies: &pagedApplyStore{},
 		checks:  &perPRCheckStore{rows: map[int]*storage.Check{}},
 		seen:    map[int]bool{},
 	}
-	for i := range hangs {
+	for i := range rows {
 		pr := i + 1
 		apply := &storage.Apply{
 			ID: int64(pr), ApplyIdentifier: "apply-streak-" + strconv.Itoa(pr), Database: "orders",
@@ -107,9 +121,14 @@ func newStreakFixture(t *testing.T, hangs []bool) *streakFixture {
 		f.mu.Lock()
 		f.seen[pr] = true
 		f.mu.Unlock()
-		if hangs[pr-1] {
+		switch rows[pr-1] {
+		case rowHangs:
 			<-r.Context().Done()
 			return
+		case rowFails:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case rowAnswers:
 		}
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 			"head": map[string]any{"sha": "abc123", "ref": "feature-branch"},
@@ -129,10 +148,15 @@ func newStreakFixture(t *testing.T, hangs []bool) *streakFixture {
 // GitHub about, in order.
 func (f *streakFixture) pass(t *testing.T) []int {
 	t.Helper()
+	return f.passWith(t, t.Context())
+}
+
+func (f *streakFixture) passWith(t *testing.T, ctx context.Context) []int {
+	t.Helper()
 	f.mu.Lock()
 	f.seen = map[int]bool{}
 	f.mu.Unlock()
-	f.handler.reconcileUnpublishedTerminalApplyChecks(t.Context())
+	f.handler.reconcileUnpublishedTerminalApplyChecks(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Sorted(maps.Keys(f.seen))
@@ -145,7 +169,7 @@ func (f *streakFixture) pass(t *testing.T) []int {
 // the first row the previous one left out, and once it has been through the
 // last row the pass after that starts over.
 func TestUnpublishedOutcomePassStopsWhenGitHubNeverAnswers(t *testing.T) {
-	f := newStreakFixture(t, []bool{true, true, true, true, true})
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs, rowHangs, rowHangs})
 
 	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "the pass stops after the streak limit's worth of rows")
 	assert.Equal(t, []int{4, 5}, f.pass(t), "the next pass starts at the first row the last one left out")
@@ -158,10 +182,48 @@ func TestUnpublishedOutcomePassStopsWhenGitHubNeverAnswers(t *testing.T) {
 // run of rows that reached their deadline, so the pass goes on past it. The
 // stop comes only after the streak limit's worth of such rows in a row.
 func TestUnpublishedOutcomePassStreakResetsWhenARowPublishes(t *testing.T) {
-	f := newStreakFixture(t, []bool{true, true, false, true, true, true, true})
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowAnswers, rowHangs, rowHangs, rowHangs, rowHangs})
 
 	assert.Equal(t, []int{1, 2, 3, 4, 5, 6}, f.pass(t), "the published row resets the streak, so the pass stops only after row 6")
 	assert.Equal(t, []int{3}, f.checks.cleared, "the row GitHub answered is no longer owed")
 	assert.Equal(t, []int{7}, f.pass(t), "the next pass starts at the row after the last one attempted")
 	assert.Equal(t, []int64{0, 6}, f.applies.cursors)
+}
+
+// A row that fails fast, rather than reaching its deadline, also ends the run
+// of rows that reached it. The failed row stays owed, and the pass stops only
+// after the streak limit's worth of deadline rows in a row.
+func TestUnpublishedOutcomePassStreakResetsWhenARowFailsFast(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowFails, rowHangs, rowHangs, rowHangs, rowHangs})
+
+	assert.Equal(t, []int{1, 2, 3, 4, 5, 6}, f.pass(t), "the failed row resets the streak, so the pass stops only after row 6")
+	assert.Empty(t, f.checks.cleared, "the failed row stays owed like the rows that reached the deadline")
+	assert.Equal(t, []int64{0}, f.applies.cursors)
+}
+
+// The streak limit's worth of deadline rows ends on the last row of a short
+// page. The pass has nothing left to stop before, so it ends as any short page
+// does, and the next pass starts over from the first row.
+func TestUnpublishedOutcomePassStreakOnTheLastRowEndsThePassNormally(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs})
+
+	assert.Equal(t, []int{1, 2, 3}, f.pass(t))
+	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "a short page resets the cursor, so the next pass starts over")
+	assert.Equal(t, []int64{0, 0}, f.applies.cursors)
+	assert.Empty(t, f.checks.cleared)
+}
+
+// The caller ends the pass, as a shutdown does. Each row's publish ends
+// because of the caller rather than the refresh deadline, so none counts
+// toward the streak: the pass does not park the cursor as if GitHub had
+// stopped answering, and every row stays owed.
+func TestUnpublishedOutcomePassCancelledByTheCallerIsNotAStreak(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs, rowHangs})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	f.passWith(t, ctx)
+	assert.Equal(t, []int64{0}, f.applies.cursors)
+	assert.Zero(t, f.handler.unpublishedOutcomeCursor.Load(), "the short page resets the cursor; a stop would have parked it at row 3")
+	assert.Empty(t, f.checks.cleared)
 }

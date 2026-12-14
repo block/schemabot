@@ -1243,7 +1243,7 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		// The next pass reads the rows after this one, so the rows left out here
 		// are the first it publishes.
 		h.unpublishedOutcomeCursor.Store(apply.ID)
-		h.logger.Warn("unpublished terminal check reconciliation stopped this pass because GitHub is not answering; the remaining stored check outcomes stay owed a publish and the next pass publishes them first",
+		h.logger.Warn("unpublished terminal check reconciliation stopped this pass after consecutive publishes reached the refresh deadline; the remaining stored check outcomes stay owed a publish and the next pass publishes them first",
 			append(apply.LogAttrs(),
 				"consecutive_deadlines", deadlineStreak,
 				"deadline", h.terminalCheckRefreshDeadline(),
