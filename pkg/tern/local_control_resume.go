@@ -975,6 +975,7 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 	now := time.Now()
 	var activeTasks []*storage.Task
 	var completedCount int64
+	resumeCopies := c.quarantineCopiesFor(apply)
 	for _, task := range tasks {
 		if state.IsState(task.State, state.Task.Completed) {
 			continue
@@ -1038,6 +1039,11 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 				c.keepAcceptedWorkTaskActive(task)
 				activeTasks = append(activeTasks, task)
 				continue
+			}
+			// A DROP that settles here is not replayed, so the copy its earlier
+			// attempt moved is read from the quarantine before the task closes.
+			if err := resumeCopies.recordOn(ctx, task, state.Task.Completed); err != nil {
+				return nil, err
 			}
 			// The re-plan diffs the reviewed target (plan.SchemaFiles) against
 			// this shard's live schema. A table dropping out of that diff means

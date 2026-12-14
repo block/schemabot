@@ -176,7 +176,11 @@ type CLIConfig struct {
 	// DropTables lists live tables no schema file declares that the plan
 	// should drop, each by its exact name.
 	DropTables []string `yaml:"drop_tables"`
-	SchemaDir  string   `yaml:"-"` // Set by LoadCLIConfig, not from YAML
+	// Agents is the database's agent policy. The CLI does not act on it; it
+	// is declared and validated so plan and apply read a file that carries
+	// it, and refuse one an agent could misread, as the server does.
+	Agents    *schema.Agents `yaml:"agents,omitempty"`
+	SchemaDir string         `yaml:"-"` // Set by LoadCLIConfig, not from YAML
 }
 
 // PlanExclusions returns the config's declared exclusions, and its drop_tables,
@@ -222,6 +226,9 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	if _, err := engine.NewDroppedTables(cfg.DropTables); err != nil {
+		return nil, fmt.Errorf("schemabot.yaml: %w", err)
+	}
+	if err := schema.ValidateAgents(cfg.Agents); err != nil {
 		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	// Schema files are in the same directory as schemabot.yaml

@@ -848,6 +848,7 @@ func shardedTableFacts(t ShardedTableStatus) presentation.TableFacts {
 		PlannedShards:  t.PlannedShards,
 		Throttled:      t.Throttled,
 		ThrottleReason: t.ThrottleReason,
+		ThrottleGroups: memberThrottleGroups(t.Shards),
 
 		RowsTotalPlanned: t.RowsTotalPlanned,
 	}

@@ -4729,11 +4729,14 @@ func (c *LocalClient) Progress(ctx context.Context, req *ternv1.ProgressRequest)
 // them once for all the operations it answers.
 func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressReads, applyOperationID string) (*ternv1.ProgressResponse, error) {
 	apply := reads.apply
-	tasks := reads.tasks
 	scopedOp, err := reads.scopeOperation(ctx, c, applyOperationID)
 	if err != nil {
 		return nil, err
 	}
+	if err := reads.tasksNoOlderThanVerdict(ctx, c, scopedOp); err != nil {
+		return nil, err
+	}
+	tasks := reads.tasks
 	if scopedOp != nil {
 		tasks = tasksForOperation(tasks, scopedOp.ID)
 		if len(tasks) == 0 {
@@ -4908,6 +4911,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		tp.Throttled = t.Throttled
 		tp.ThrottleReason = t.ThrottleReason
 		tp.ConstraintsRemoved = t.ConstraintsRemoved
+		tp.MovedCopies = ternconv.MovedCopiesToProto(t.MovedCopies)
 		// For Spirit the stored figure is the runner-wide remaining-copy
 		// estimate stamped on every still-copying table (see
 		// buildSpiritTableProgress), so in a multi-table apply each table
@@ -4994,6 +4998,9 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		Tables:       tables,
 		Summary:      summary,
 		ErrorMessage: errorMessage,
+		// Every task row carries its copies, so an empty list on a table
+		// means its statement moved nothing.
+		ReportsMovedCopies: true,
 	}
 	if scopedOp != nil {
 		resp.ApplyOperationId = applyOperationID

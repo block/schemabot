@@ -180,13 +180,14 @@ func pendingDrops(copies []pendingdrops.Copy) []engine.PendingDrop {
 
 func pendingDrop(copied pendingdrops.Copy) engine.PendingDrop {
 	return engine.PendingDrop{
-		Table:           copied.Table,
-		DropID:          copied.DropID,
-		QuarantinedAt:   copied.QuarantinedAt,
-		SourceSchema:    copied.SourceSchema,
-		SourceTable:     copied.SourceTable,
-		ApplyIdentifier: copied.ApplyIdentifier,
-		Rows:            copied.Rows,
-		Bytes:           copied.Bytes,
+		QuarantineSchema: pendingdrops.Database,
+		Table:            copied.Table,
+		DropID:           copied.DropID,
+		QuarantinedAt:    copied.QuarantinedAt,
+		SourceSchema:     copied.SourceSchema,
+		SourceTable:      copied.SourceTable,
+		ApplyIdentifier:  copied.ApplyIdentifier,
+		Rows:             copied.Rows,
+		Bytes:            copied.Bytes,
 	}
 }
