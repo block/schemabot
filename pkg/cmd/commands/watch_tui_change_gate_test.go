@@ -1,7 +1,6 @@
 package commands
 
 import (
-	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -121,22 +120,6 @@ func TestWatchModel_ChangeGateUnavailableCutoverCanBeRetried(t *testing.T) {
 
 	assert.False(t, m.cutoverTriggered)
 	assert.Contains(t, m.View().Content, "could not check the freezes, so nothing started")
-}
-
-// Any other cutover error may mean the cutover is underway, so the watcher
-// keeps its cutover lock as before.
-func TestWatchModel_OtherCutoverErrorKeepsTheCutoverLock(t *testing.T) {
-	original := callCutoverAPI
-	t.Cleanup(func() { callCutoverAPI = original })
-	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
-		return nil, errors.New("connection reset")
-	}
-
-	m := pressEnter(t, waitingWatchModel(state.Apply.WaitingForCutover))
-
-	assert.True(t, m.cutoverTriggered)
-	assert.Empty(t, m.changeGateAnswer)
-	assert.Equal(t, "connection reset", m.errorMsg)
 }
 
 // Once the apply leaves the state the refusal was given in, the refusal no

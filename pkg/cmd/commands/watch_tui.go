@@ -29,6 +29,9 @@ type WatchModel struct {
 	allowControlActions bool
 	deployTriggered     bool
 	cutoverTriggered    bool
+	// cutoverRequestedFor names the rollout member whose cutover was next when
+	// Enter asked for one, empty when the apply named none.
+	cutoverRequestedFor string
 	skipRevertTriggered bool
 	skipRevertAt        time.Time // When skip-revert was triggered (for timeout)
 	stopTriggered       bool
@@ -277,6 +280,11 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.buildWork = msg.buildWork
 		m.stepsTotal = msg.stepsTotal
+		if m.cutoverTriggered && m.requestedCutoverTookEffect() {
+			// From here the polled state says whether a cutover is underway,
+			// and a later wait for one is the next cutover for Enter to ask for.
+			m.cutoverTriggered = false
+		}
 		if m.cancelConfirming && (!m.stopKeyAvailable() || m.stopCommand() != presentation.StopCommandCancel) {
 			// The apply moved past the point a cancel acts on, so the
 			// question no longer applies and a late y must not send one.
@@ -326,14 +334,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case cutoverResultMsg:
-		if lines, ok := m.changeGateLines("cutover", msg.err); ok {
-			// The gate answered before the cutover began, so Enter can ask
-			// for it again; any other error may mean it is underway.
-			m.changeGateAnswer = lines
-			m.cutoverTriggered = false
-		} else if msg.err != nil {
-			m.errorMsg = controlErrorText(msg.err)
-		}
+		m = m.withCutoverResult(msg)
 		// Continue polling - next tick will fetch updated state
 
 	case deployResultMsg:
@@ -378,10 +379,52 @@ func controlErrorText(err error) string {
 	return ui.TerminalSafeInline(err.Error())
 }
 
-// cuttingOver reports whether a cutover is underway or was requested from this
-// watcher. During cutover the watcher ignores every key but q.
+// withCutoverResult records the server's answer to the cutover Enter asked for.
+// After any refusal the polled state says whether a cutover is underway, so
+// Enter can ask again, and the server refuses a second cutover while one is in
+// flight.
+func (m WatchModel) withCutoverResult(msg cutoverResultMsg) WatchModel {
+	if msg.err == nil {
+		return m
+	}
+	m.cutoverTriggered = false
+	if lines, ok := m.changeGateLines("cutover", msg.err); ok {
+		m.changeGateAnswer = lines
+		return m
+	}
+	m.errorMsg = controlErrorText(msg.err)
+	return m
+}
+
+// cuttingOver reports whether a cutover is underway, or was requested from this
+// watcher and no poll has shown it take effect yet. During cutover the watcher
+// ignores every key but q.
 func (m WatchModel) cuttingOver() bool {
 	return state.IsState(m.state, state.Apply.CuttingOver) || m.cutoverTriggered
+}
+
+// requestedCutoverTookEffect reports whether the latest poll shows that the
+// cutover this watcher asked for has started or finished. Polls taken before
+// the drive picks the request up still read waiting_for_cutover with the same
+// member next, so they leave the request standing. The apply leaving
+// waiting_for_cutover (cutting over, in its revert window, ended) shows the
+// cutover started. A different member next shows a cutover that finished
+// between two polls.
+func (m WatchModel) requestedCutoverTookEffect() bool {
+	if !state.IsState(m.state, state.Apply.WaitingForCutover) {
+		return true
+	}
+	return m.nextCutoverMember() != m.cutoverRequestedFor
+}
+
+// nextCutoverMember names the rollout member whose cutover runs next, empty
+// when none is ready for its cutover.
+func (m WatchModel) nextCutoverMember() string {
+	model := presentation.Derive(presentation.ResumeClaimed(m.state, templates.ProgressOperationsForPresentation(m.operations, m.tables, m.released)))
+	if model.NextAction.Kind != presentation.NextActionCutover {
+		return ""
+	}
+	return model.NextAction.Name
 }
 
 // stopKeyAvailable reports whether the apply is in a state the s or c key
@@ -408,6 +451,7 @@ func (m WatchModel) handleEnterKey() (tea.Model, tea.Cmd) {
 	// Trigger cutover if waiting and not already triggered
 	if state.IsState(m.state, state.Apply.WaitingForCutover) && m.allowControlActions && !m.cutoverTriggered {
 		m.cutoverTriggered = true
+		m.cutoverRequestedFor = m.nextCutoverMember()
 		m.changeGateAnswer = nil
 		return m, m.triggerCutover()
 	}
