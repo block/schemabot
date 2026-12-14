@@ -158,6 +158,14 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
+	// An earlier attempt at this delivery already pinned a plan and recorded
+	// it for apply-confirm. Planning again would pin a second plan over
+	// whatever the lock holds now, which may be an operator's unlock or a
+	// newer command's pin, so the attempt resumes from what was recorded.
+	if result.Delivery != nil && result.Delivery.CommandProgress != nil {
+		return h.resumeApplyCommand(ctx, client, repo, pr, installationID, requestedBy, schemaResult, result)
+	}
+
 	sharedSchemaPeers, blocked, gateErr := h.enforceSharedSchemaIgnoreLists(ctx, client, repo, pr, installationID, environment, requestedBy, action.Apply, schemaResult, result.SuppressRetryComments)
 	if gateErr != nil {
 		return true, fmt.Errorf("apply command shared schema ignore_tables check %s#%d: %w", repo, pr, gateErr)
@@ -374,6 +382,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// A --target apply plans, and then applies, only the rollout member it
 		// names; the other targets are neither planned nor ordered against it.
 		Target: result.Target,
+		// A --shard apply plans every shard but applies only those it names;
+		// the plan records them, and apply creation reads them from there.
+		Shards: result.Shards,
 	}
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
@@ -479,15 +490,15 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	case !primaryTargetConverged:
 		h.logger.Debug("apply: only the primary target's own plan runs",
 			"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planResp.PlanID)
-	case planResp.NarrowedTo != "":
+	case planNarrowed(planResp):
 		// The named target already has the change. Its empty plan says nothing
 		// about the other targets, so it records no stored check state.
 		h.logger.Info("apply: the target the apply was narrowed to has no changes; posting its plan without updating stored check state",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		commentData := h.commandPlanCommentData(schemaResult, planResp, nil, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
-		commentData.Target = result.Target
+		narrowPlanComment(&commentData, planResp, result.Target)
 		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		return false, nil
 	default:
@@ -527,7 +538,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	if planResp.HasBlockedChanges() {
 		commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
-		commentData.Target = narrowedTarget(planResp, result.Target)
+		narrowPlanComment(&commentData, planResp, result.Target)
 		h.logger.Info("apply rejected: plan contains engine-blocked changes",
 			"repo", repo, "pr", pr, "database", database, "environment", environment)
 		h.postComment(repo, pr, installationID, templates.RenderBlockedChangesApplyRejected(commentData))
@@ -659,7 +670,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// disclosure coaches is no longer open.
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)
 	commentData.IsLocked = true
 	commentData.LockOwner = lockOwner
@@ -719,18 +730,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		commentData.PausedApplyCause = &templates.PausedApplyCauseData{
 			Heading: "The plan this apply would be checked against could not be read",
 		}
-		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
-		headSHA, checkRunErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
-		if errors.Is(checkRunErr, errPRClosed) {
-			return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result.SuppressRetryComments)
-		}
-		if checkRunErr != nil {
-			h.logger.Error("failed to create apply plan check run", "repo", repo, "pr", pr, "error", checkRunErr)
-		}
-		if headSHA != "" {
-			h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
-		}
-		return false, nil
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "plan unreadable for the DDL comparison")
 	}
 
 	// The plan the operator agreed to is the one the PR showed, not the one
@@ -817,6 +818,16 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	if headSHA != "" {
 		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
 	}
+
+	// From here the delivery announces and runs the apply. A durable delivery
+	// records the plan first, so an attempt that stops before the apply is
+	// stored is resumed as a pending confirmation of this plan rather than
+	// planned and run again; the check state stored above already blocks merge
+	// on it.
+	if err := h.recordAutomaticApplyPlan(ctx, repo, pr, database, dbType, environment, planResp.PlanID, result.Delivery); err != nil {
+		return true, err
+	}
+
 	// This comment is what discloses the other targets' plans an automatic
 	// apply runs without a confirmation, so that work dispatches only once it
 	// lands. A failed post releases the lock and stays retryable, as a pending
@@ -825,30 +836,59 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// The comment's ID and data ride into executeApply so a change gate that
 	// refuses the apply can edit the footer this comment posts, which promises
 	// an apply that then never starts.
+	// On a durable delivery the post is marked first, under the delivery's
+	// lease, so an attempt another driver displaced announces nothing. The
+	// mark comes before the plan's own posting record, so a displaced attempt
+	// never writes or clears that record under the attempt that holds the
+	// delivery.
 	var autoComment *autoApplyComment
 	shownAttrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planResp.PlanID}
+	if markErr := h.markAutomaticApplyCommentPosting(ctx, result.Delivery); markErr != nil {
+		if isWebhookEventLeaseGone(markErr) {
+			h.logger.Warn("automatic apply not announced or run: another driver owns the delivery and asks for apply-confirm instead; the pin stays",
+				append(shownAttrs, "error", markErr)...)
+			return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
+		}
+		h.logger.Error("automatic apply not announced or run: could not record on the delivery that its comment was posting; releasing the lock",
+			append(shownAttrs, "error", markErr)...)
+		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply comment posting mark failure")
+		h.clearDeliveryCommandPlan(ctx, result.Delivery, shownAttrs)
+		return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
+	}
+	var commentID int64
+	var postErr error
 	if runsMemberWork {
-		commentID, postErr := h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
+		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
 			return h.postCommentReportingID(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		}, shownAttrs...)
-		if postErr != nil {
-			h.logger.Error("failed to post the comment disclosing the other targets' plans, so nothing was dispatched; releasing the lock",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
-				"environment", environment, "plan_id", planResp.PlanID, "error", postErr)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply disclosure post failure")
-			return true, fmt.Errorf("apply command disclosure of the other targets' plans %s#%d: %w", repo, pr, postErr)
-		}
-		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
-	} else if commentID, postErr := h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
-		if id := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); id != 0 {
-			return id, nil
-		}
-		return 0, errCommentNotPosted
-	}, shownAttrs...); postErr == nil {
-		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
 	} else {
+		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
+			if id := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); id != 0 {
+				return id, nil
+			}
+			return 0, errCommentNotPosted
+		}, shownAttrs...)
+	}
+	switch {
+	case postErr != nil && runsMemberWork:
+		h.logger.Error("failed to post the comment disclosing the other targets' plans, so nothing was dispatched; releasing the lock",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+			"environment", environment, "plan_id", planResp.PlanID, "error", postErr)
+		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply disclosure post failure")
+		h.clearDeliveryCommandPlan(ctx, result.Delivery, shownAttrs)
+		return true, fmt.Errorf("apply command disclosure of the other targets' plans %s#%d: %w", repo, pr, postErr)
+	case postErr != nil:
 		h.logger.Warn("automatic apply proceeds without its plan comment",
 			append(shownAttrs, "error", postErr)...)
+	default:
+		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
+	}
+
+	// The apply runs only once the delivery records that it is handed over,
+	// so a re-drive that finds no apply stored against this pin knows the
+	// apply never started and asks for apply-confirm instead of running it.
+	if err := h.handOverDeliveryToApply(ctx, repo, pr, database, dbType, environment, planResp.PlanID, result.Delivery, commentID); err != nil {
+		return true, err
 	}
 
 	// Check 2 (DDL drift) happens inside executeApply after re-plan
@@ -856,19 +896,6 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	return false, nil
 }
 
-// postPendingConfirmation posts the plan comment a pending confirmation is meant
-// to be confirmed against, and releases the confirmation when the comment does
-// not land. The lock is acquired before this comment exists and already records
-// what the comment discloses about an unfinished copy, so a post that fails
-// would leave consent behind for a disclosure nobody was shown. A confirmation
-// whose comment never appeared is also one no operator can act on: they were
-// told nothing to confirm, and the lock would sit until someone unlocked it by
-// hand.
-//
-// The release is keyed on this plan's intent, so a lock that has since changed
-// hands or been re-pinned is preserved. Callers stay retryable — the re-drive
-// re-plans from the top, reacquires the lock, and asks again — and do not post a
-// command error, because posting is the operation that just failed.
 // stopApplyOnClosedPR answers an apply whose check state store found the PR
 // closed. The closed-PR gate passed earlier in the command, so the PR closed
 // while the apply was being planned. Nothing has run yet: the lock this plan
@@ -893,22 +920,6 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 		return true, fmt.Errorf("apply command %s#%d: PR reopened after its check state store was refused", repo, pr)
 	}
 	return false, nil
-}
-
-func (h *Handler) postPendingConfirmation(
-	ctx context.Context, repo string, pr int, installationID int64,
-	database, dbType, environment, planID, body, reason string,
-) error {
-	if _, err := h.publishPlans(ctx, []string{planID}, nil, func() (int64, error) {
-		return h.postCommentReportingID(repo, pr, installationID, body)
-	}, "repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "reason", reason); err != nil {
-		h.logger.Error("failed to post the comment the pending confirmation is confirmed against, so the confirmation was released rather than left recording consent for a disclosure that was never shown",
-			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
-			"environment", environment, "plan_id", planID, "reason", reason, "error", err)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, reason)
-		return err
-	}
-	return nil
 }
 
 // handleApplyConfirmCommand handles the "schemabot apply-confirm -e <env>" PR comment command.
@@ -1349,6 +1360,7 @@ func applyLockIntentChangedRefusal(commandName, database, environment, requested
 func applyCommandOptionsOf(result CommandResult) templates.ApplyCommandOptions {
 	return templates.ApplyCommandOptions{
 		Target:       result.Target,
+		Shards:       result.Shards,
 		Tenant:       result.Tenant,
 		AllowUnsafe:  result.AllowUnsafe,
 		DeferCutover: result.DeferCutover,
@@ -2045,6 +2057,8 @@ func activeApplyLeavesWork(active *storage.Apply) string {
 		return "reverting"
 	case storage.ParseApplyOptions(active.Options).NarrowedTo != "":
 		return "narrowed to one target"
+	case len(storage.ParseApplyOptions(active.Options).NarrowedToShards) > 0:
+		return "narrowed to some shards"
 	}
 	return ""
 }
@@ -2083,6 +2097,11 @@ func (h *Handler) activeApplyAppliesLatestCommit(ctx context.Context, environmen
 	if plan.NarrowedTo != "" {
 		h.logger.Debug("active apply's plan was narrowed to one target, leaving the others to a later apply; the comment offers the apply again",
 			append(active.LogAttrs(), "head_sha", headSHA, "narrowed_to", plan.NarrowedTo)...)
+		return false
+	}
+	if len(plan.NarrowedToShards) > 0 {
+		h.logger.Debug("active apply's plan was narrowed to some shards, leaving the others to a later apply; the comment offers the apply again",
+			append(active.LogAttrs(), "head_sha", headSHA, "narrowed_to_shards", plan.NarrowedToShards)...)
 		return false
 	}
 	return plan.HeadSHA != "" && plan.HeadSHA == headSHA

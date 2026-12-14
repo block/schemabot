@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // memberNamesInlineLimit caps how many member names a group heading names
@@ -41,7 +42,8 @@ func RolloutNoun(rollout *apitypes.PlanRolloutResponse) presentation.Noun {
 
 // WriteRolloutAttention writes the members an apply cannot run on as
 // planned, ahead of the plans, so they are read before the plans that do not
-// cover them.
+// cover them. The member and what it needs are the server's, so both stay on
+// the member's line without their control runes.
 func WriteRolloutAttention(noun presentation.Noun, attention []*apitypes.PlanMemberAttentionResponse) {
 	if len(attention) == 0 {
 		return
@@ -52,7 +54,7 @@ func WriteRolloutAttention(noun presentation.Noun, attention []*apitypes.PlanMem
 	}
 	fmt.Printf("%s%s %d %s %s attention before an apply can run on %s:%s\n", ANSIYellow(), glyph.Attention, len(attention), word, verb, pronoun, ANSIReset())
 	for _, a := range attention {
-		fmt.Printf("  • %s — %s\n", a.Member, a.Detail)
+		fmt.Printf("  • %s — %s\n", ui.TerminalSafeLine(a.Member), ui.TerminalSafeInline(a.Detail))
 	}
 	fmt.Println()
 }
@@ -66,7 +68,11 @@ func WriteRolloutAttention(noun presentation.Noun, attention []*apitypes.PlanMem
 // One blank line separates the heading from what follows. A plan that opens
 // on a namespace header brings that line itself, so opensOnNamespaceHeader
 // leaves it to the header rather than stacking a second one above it.
+//
+// The member names are the server's, so their control runes are removed
+// before they are measured against the line.
 func FormatRolloutGroupHeading(noun presentation.Noun, members []string, total int, opensOnNamespaceHeader bool) string {
+	members = terminalSafeEach(members, ui.TerminalSafeLine)
 	var b strings.Builder
 	if heading, ok := inlineGroupHeading(noun, members); ok {
 		fmt.Fprintf(&b, "%s%s%s\n", ANSIBold(), heading, ANSIReset())
@@ -143,12 +149,14 @@ func wrapNames(names []string, more, indent int) []string {
 // its own plan and its own consent. reruns holds one command per refused
 // member that a narrowed apply runs, as its words without the binary name, one
 // shell-escaped word per element. Past
-// memberNamesInlineLimit the rest are counted rather than spelled out.
+// memberNamesInlineLimit the rest are counted rather than spelled out. The
+// member, its detail and the target a rerun names are the server's, so each
+// is printed without its control runes.
 func WriteRolloutApplyRefused(noun presentation.Noun, refused []*apitypes.PlanMemberRefusalResponse, reruns [][]string) {
 	fmt.Printf("%s Apply blocked: an apply of the whole rollout cannot run the plan of %d %s\n\n", glyph.Refused, len(refused), noun.Label(len(refused)))
 	shown := min(len(refused), memberNamesInlineLimit)
 	for _, r := range refused[:shown] {
-		fmt.Printf("  • %s — %s\n", r.Member, r.Detail)
+		fmt.Printf("  • %s — %s\n", ui.TerminalSafeLine(r.Member), ui.TerminalSafeInline(r.Detail))
 	}
 	if rest := len(refused) - shown; rest > 0 {
 		fmt.Printf("  and %d more\n", rest)
@@ -175,7 +183,7 @@ func WriteRolloutApplyRefused(noun presentation.Noun, refused []*apitypes.PlanMe
 	fmt.Println()
 	shownReruns := min(len(reruns), memberNamesInlineLimit)
 	for _, rerun := range reruns[:shownReruns] {
-		fmt.Printf("  %s\n", cliname.Command(rerun...))
+		fmt.Printf("  %s\n", ui.TerminalSafeLine(cliname.Command(rerun...)))
 	}
 	if rest := len(reruns) - shownReruns; rest > 0 {
 		fmt.Printf("  and the same for %d more %s\n", rest, noun.Label(rest))

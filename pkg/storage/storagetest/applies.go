@@ -90,6 +90,113 @@ func TestApplies(t *testing.T, h Harness) {
 		require.NoError(t, err)
 	})
 
+	// An apply created against a lock's pending plan pin records that pin, so
+	// a later attempt of the command that pinned the plan can ask whether it
+	// already created its apply. Each create path records it; the lookup
+	// finds only applies made on that lock against that pin, and never an
+	// apply created without an expected pin.
+	t.Run("GetByLockAndPendingPlan_FindsAppliesCreatedAgainstThePin", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		const owner = "org/repo#124"
+		acquire := func(database, pin, observed string) *storage.Lock {
+			t.Helper()
+			require.NoError(t, store.Locks().AcquireIfPendingPlanID(ctx, &storage.Lock{
+				DatabaseName:  database,
+				DatabaseType:  storage.DatabaseTypeMySQL,
+				Repository:    "org/repo",
+				PullRequest:   124,
+				Owner:         owner,
+				PendingPlanID: pin,
+			}, observed))
+			lock, err := store.Locks().Get(ctx, database, storage.DatabaseTypeMySQL)
+			require.NoError(t, err)
+			require.NotNil(t, lock)
+			return lock
+		}
+		pinnedApply := func(id, database, environment, pin string) *storage.Apply {
+			return &storage.Apply{
+				ApplyIdentifier:       id,
+				ExpectedLockOwner:     owner,
+				ExpectedPendingPlanID: pin,
+				PlanID:                30,
+				Database:              database,
+				DatabaseType:          storage.DatabaseTypeMySQL,
+				Repository:            "org/repo",
+				PullRequest:           124,
+				Environment:           environment,
+				Deployment:            "default",
+				Engine:                storage.EngineSpirit,
+				State:                 state.Apply.Pending,
+			}
+		}
+		identifiers := func(applies []*storage.Apply) []string {
+			ids := make([]string, 0, len(applies))
+			for _, apply := range applies {
+				ids = append(ids, apply.ApplyIdentifier)
+			}
+			return ids
+		}
+
+		ordersLock := acquire("pin_lookup_orders", "plan-p1", "")
+		_, err := store.Applies().Create(ctx, pinnedApply("apply_pin_p1", "pin_lookup_orders", "staging", "plan-p1"))
+		require.NoError(t, err)
+		_, err = store.Applies().Create(ctx, &storage.Apply{
+			ApplyIdentifier: "apply_no_pin",
+			LockID:          ordersLock.ID,
+			PlanID:          31,
+			Database:        "pin_lookup_orders",
+			DatabaseType:    storage.DatabaseTypeMySQL,
+			Repository:      "org/repo",
+			PullRequest:     124,
+			Environment:     "sandbox",
+			Deployment:      "default",
+			Engine:          storage.EngineSpirit,
+			State:           state.Apply.Pending,
+		})
+		require.NoError(t, err)
+
+		acquire("pin_lookup_orders", "plan-p2", "plan-p1")
+		_, err = store.Applies().CreateWithTasks(ctx, pinnedApply("apply_pin_p2", "pin_lookup_orders", "production", "plan-p2"), nil)
+		require.NoError(t, err)
+
+		usersLock := acquire("pin_lookup_users", "plan-p1", "")
+		require.NotEqual(t, ordersLock.ID, usersLock.ID)
+		_, err = store.Applies().Create(ctx, pinnedApply("apply_users_p1", "pin_lookup_users", "staging", "plan-p1"))
+		require.NoError(t, err)
+
+		found, err := store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_pin_p1"}, identifiers(found),
+			"the lock's apply against plan-p1, not its unpinned apply, its plan-p2 apply, or another lock's plan-p1 apply")
+		require.Len(t, found, 1)
+		assert.Equal(t, ordersLock.ID, found[0].LockID)
+		assert.Equal(t, "pin_lookup_orders", found[0].Database)
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p2")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_pin_p2"}, identifiers(found), "CreateWithTasks records the pin too")
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, usersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_users_p1"}, identifiers(found))
+
+		// A second apply against the same pin comes back first, so a caller
+		// that takes the first row takes the newest.
+		_, err = store.Applies().Create(ctx, pinnedApply("apply_users_p1_again", "pin_lookup_users", "production", "plan-p1"))
+		require.NoError(t, err)
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, usersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_users_p1_again", "apply_users_p1"}, identifiers(found), "newest first")
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p3")
+		require.NoError(t, err)
+		assert.Empty(t, found, "no apply was created against a pin the lock never held")
+
+		_, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "")
+		require.Error(t, err, "no apply records an empty pin, so the lookup refuses one")
+	})
+
 	t.Run("IdentityKeys_AreCaseInsensitive", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -2402,6 +2509,62 @@ func TestApplies(t *testing.T, h Harness) {
 		require.Error(t, store.Applies().WithTargetHeld(ctx, "apply_held_target_db", storage.DatabaseTypeVitess, "staging", nil))
 	})
 
+	// Work that changes a target outside any apply asks first whether an apply
+	// can still change it. A settled apply cannot; a stopped one can be started
+	// again, and a settled parent whose operation is still under way can be
+	// reopened by that operation's drive. Other targets do not count.
+	t.Run("UnsettledWorkOnTarget", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "unsettled_work_db", storage.DatabaseTypeMySQL)
+		unsettled := func() *storage.UnsettledWork {
+			work, err := store.Applies().UnsettledWorkOnTarget(ctx, "Unsettled_Work_DB", "MySQL", "Staging")
+			require.NoError(t, err)
+			return work
+		}
+
+		CreateApplyWithStateEnvDeployment(t, store, lock, "apply_unsettled_completed", 941, state.Apply.Completed, "staging", "default")
+		CreateApplyWithStateEnvDeployment(t, store, lock, "apply_unsettled_other_env", 942, state.Apply.Running, "production", "default")
+		assert.Nil(t, unsettled(), "a settled apply and an apply in another environment leave the target settled")
+
+		stopped := CreateApplyWithStateEnvDeployment(t, store, lock, "apply_unsettled_stopped", 943, state.Apply.Stopped, "staging", "default")
+		assert.Equal(t, &storage.UnsettledWork{ApplyIdentifier: "apply_unsettled_stopped", ApplyState: state.Apply.Stopped}, unsettled(),
+			"a stopped apply can be started again")
+		stopped.State = state.Apply.Cancelled
+		require.NoError(t, store.Applies().Update(ctx, stopped))
+		assert.Nil(t, unsettled())
+
+		failed := &storage.Apply{
+			ApplyIdentifier: "apply_unsettled_failed_rollout",
+			LockID:          lock.ID,
+			Database:        "unsettled_work_db",
+			DatabaseType:    storage.DatabaseTypeMySQL,
+			Environment:     "staging",
+			Deployment:      "default",
+			State:           state.Apply.Failed,
+		}
+		_, err := store.Applies().CreateWithGroupedOperations(ctx, failed, []*storage.ApplyOperationWithTasks{
+			{
+				Operation: &storage.ApplyOperation{Deployment: "eu", OperationKey: "eu", State: state.ApplyOperation.Failed},
+				Tasks:     []*storage.Task{newTask(failed, "task_apply_unsettled_eu", "users", time.Now())},
+			},
+			{
+				Operation: &storage.ApplyOperation{Deployment: "us", OperationKey: "us", State: state.ApplyOperation.Running},
+				Tasks:     []*storage.Task{newTask(failed, "task_apply_unsettled_us", "users", time.Now())},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, &storage.UnsettledWork{
+			ApplyIdentifier:     "apply_unsettled_failed_rollout",
+			ApplyState:          state.Apply.Failed,
+			OperationDeployment: "us",
+			OperationState:      state.ApplyOperation.Running,
+		}, unsettled(), "a failed parent still holds the target while an operation runs")
+
+		_, err = store.Applies().UnsettledWorkOnTarget(ctx, "unsettled_work_db", storage.DatabaseTypeMySQL, "")
+		require.Error(t, err, "a target without an environment cannot be read")
+	})
+
 	dbErrorTests := map[string]func(t *testing.T, store storage.ApplyStore) error{
 		"WithExclusiveTarget_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			return store.WithExclusiveTarget(t.Context(), &storage.Apply{
@@ -2449,6 +2612,10 @@ func TestApplies(t *testing.T, h Harness) {
 		},
 		"GetByLock_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			_, err := store.GetByLock(t.Context(), 1)
+			return err
+		},
+		"GetByLockAndPendingPlan_DBError": func(t *testing.T, store storage.ApplyStore) error {
+			_, err := store.GetByLockAndPendingPlan(t.Context(), 1, "plan-p1")
 			return err
 		},
 		"GetByDatabase_DBError": func(t *testing.T, store storage.ApplyStore) error {

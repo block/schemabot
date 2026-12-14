@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
@@ -26,6 +27,36 @@ func ShardCounts(applyState string, ops []ProgressOperation, tables []TableProgr
 		return counts
 	}
 	return presentation.WithLimit(counts, len(statuses), operations, competing, atOnce)
+}
+
+// PartlyRetryingState is the state label of a sharded apply that is retrying
+// while other shards still work, such as "Running · 3 shards waiting to
+// retry", or "" when the apply's own state label stands. See
+// presentation.PartlyRetryingLabel.
+func PartlyRetryingState(applyState string, ops []ProgressOperation, tables []TableProgress, released bool) string {
+	if !state.IsState(applyState, state.Apply.FailedRetryable) {
+		return ""
+	}
+	statuses, _, _, sharded := shardStatuses(applyState, ops, tables, released)
+	if !sharded {
+		return ""
+	}
+	shards := make([]presentation.PresentationState, len(statuses))
+	for i, s := range statuses {
+		shards[i] = s.Presentation
+	}
+	return presentation.PartlyRetryingLabel(applyState, shards)
+}
+
+// PartlyRetryingStatusLabel is PartlyRetryingState for an apply's progress
+// response, for a surface such as the status list that holds only the apply's
+// stored state.
+func PartlyRetryingStatusLabel(result *apitypes.ProgressResponse) string {
+	data := ParseProgressResponse(result)
+	if !data.Sharded {
+		return ""
+	}
+	return PartlyRetryingState(data.State, data.Operations, data.Tables, data.Released)
 }
 
 // ShardedStoppedAtCutoverNote explains the work of a sharded apply that

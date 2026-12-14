@@ -322,7 +322,9 @@ terminated visibly rather than retried forever or dropped in silence. *Enforced:
 webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` and
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
 (`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
-(`resumeRollbackCommand`, `pkg/webhook/rollback.go`).
+(`resumeRollbackCommand`, `pkg/webhook/rollback.go`; `resumeApplyCommand`,
+`resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
+`ApplyStore.GetByLockAndPendingPlan`).
 
 ### AV-8: Untrusted text never reaches operator surfaces raw
 
@@ -336,6 +338,10 @@ to a fixed line, since a Check Run has to carry some summary, while a comment si
 error block rather than rendering an empty quote.
 Text bound for a table cell is additionally flattened to one line with the cell separator
 neutralized, so it cannot break the layout around it.
+On the operator's terminal, text the server sent, including names and statements from the schema
+files it planned, reaches the CLI's human-readable output with its control and bidi-format
+characters removed, and a value that belongs on one line, such as a name, is held to it; only a
+statement, a diff or a message keeps its line breaks.
 
 Sanitizing is a property of the rendering boundary rather than of each call site, which is what
 makes it hold: the callers that pass an error through to a comment do not individually decide to
@@ -363,7 +369,14 @@ refusals, and throttle reasons
 summary sanitizer and its markup escaper (`pkg/webhook/check_publisher.go`); the drift summary
 clamp (`pkg/webhook/plan_drift.go`); the log-text sanitizer applied to every line, level, and
 group heading in the failed-summary log fold (`pkg/webhook/templates/failure_logs.go`); the
-request body limit (`pkg/webhook/handler.go`).
+request body limit (`pkg/webhook/handler.go`). On the terminal: the cleaners `TerminalSafe`,
+`TerminalSafeLine` and `TerminalSafeInline` (`pkg/ui/link.go`), applied at each site where the CLI
+prints the server's text, with `TestHumanOutputDropsTerminalEscapesFromServerText` and
+`TestTerminalOutputDropsControlRunesFromServerText` (`pkg/cmd/commands/terminal_safe_output_test.go`)
+rendering the human-readable surfaces they list from a response whose every string field carries
+control runes and a line break, and failing when one gets through; and
+`TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
+lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
 ### AV-9: SchemaBot never destroys its own storage to start
 
@@ -684,7 +697,10 @@ owns keeps blocking (MG-6), and an environment listed again reads as missing, ne
 *Enforced:* aggregate creation on head-commit events
 (`pkg/webhook/check_suite.go`, `pkg/webhook/pull_request.go`); verified per-environment
 scope and pending contributions for missing local results (`pkg/webhook/aggregate_scope.go`,
-`pkg/webhook/check_publisher.go`); config discovery, the command
+`pkg/webhook/check_publisher.go`), which a deployment serving every environment verifies before
+its aggregate passes, on a re-fold too, or when it has no stored result (`aggregateWouldPass`
+and `withProvenUnscopedScope` in `pkg/webhook/check_publisher.go`, `verifiedAggregateScope` in
+`pkg/webhook/aggregate_scope.go`); config discovery, the command
 path's choice of discovery over a passing refresh, and the aggregate leader's expected-participant
 match, which all read the schema paths a PR vacates as well as those it changes
 (`FindConfigsForPRFiles` in `pkg/github/config.go`, `prHasCurrentSchemaBotFiles` in
@@ -895,9 +911,10 @@ refusing member work the apply's operation shape cannot carry, rather than settl
 done (`rejectMemberWorkOutsideShape` in `pkg/api/plan_handlers.go`); the failing
 aggregate published from that round when the stored check state cannot be written
 (`failClosedOnUnstoredRollout` in `pkg/webhook/apply_member_work.go`, and `pkg/webhook/plan.go`);
-the refusal to record a plan narrowed to one member (`upsertPlanCheckRecord`); an apply narrowed to
-one member blocking the check before it dispatches (`storeNarrowedApplyCheck` in
-`pkg/webhook/apply_check_records.go`) and when it completes (`completedNarrowedApply` in
+the refusal to record a plan narrowed to one member or to some shards (`upsertPlanCheckRecord`); an
+apply narrowed to one member or to some shards blocking the check before it dispatches (`storeNarrowedApplyCheck` in
+`pkg/webhook/apply_check_records.go`, and over HTTP a pull request's plan narrowed to shards refused by
+`refuseHTTPApplyOfPullRequestShardNarrowing` in `pkg/api/plan_shard_narrowing.go`) and when it completes (`completedNarrowedApply` in
 `updateCheckRecordForApplyResult`, `pkg/webhook/check_records.go`); an environment whose
 namespace placement refuses its plan stored as a failing check on every plan command
 (`storeNamespacePlacementCheck` in `pkg/webhook/check_records.go`, called by the single- and
@@ -1478,7 +1495,10 @@ default, not a substitute for the direct endpoint.
 *Breaks if violated:* two pods converge the same storage schema, and later drive the same apply,
 each believing it holds the lock. *Enforced:* the session affinity probe
 (`Postgres.VerifySessionAffinity`, `pkg/namedlock/postgres_affinity.go`), refused at bootstrap
-(`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`); the release-answer
+(`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`), and the engine's own check
+while the bootstrap plans and applies storage, refused the same way (`pooledStorageError`, same file);
+for the pending drops cleanup lock, on every pass, which then skips that target (`cleanTarget`,
+`pkg/pendingdrops/cleaner.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
 lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
@@ -1542,6 +1562,24 @@ lock or under another holder's. *Enforced:* `refuseNamedLockNotHeld` in `createS
 (`pkg/api/plan_handlers.go`), and `pinRecordedLock` and `verifyExpectedLockIntent` in
 `pkg/storage/internal/sqlstore/applies.go`, which lock the recorded row inside the transaction that
 inserts the apply.
+
+### OW-12: A pending drop has one plane and one driver
+
+A table an apply drops is recorded as a pending drop only by the plane that admits the apply, in
+the transaction that creates it, so the drop and the apply exist together or not at all and a
+plane that runs a dispatched operation never records the drop. The same plane records each copy
+a task moved in the write that records the task's end, so a task never reads as finished without
+its copies, and that write changes only a copy no driver has settled. A driver changes a pending
+drop's copies only while it holds the drop's lease, proven under the drop's row lock, and a driver
+whose lease another has taken changes nothing. *Enforced:* `createStoredApply`
+(`pkg/api/plan_handlers.go`), which alone sets `RecordsPendingDrops`; `insertPendingDrops` in
+`CreateWithGroupedOperations`, the only create path that accepts `RecordsPendingDrops`
+(`pkg/storage/internal/sqlstore/applies.go`); `recordPendingDropCopies`, which every write that ends a task runs in
+that write's transaction: the task `Update`, retryable expiry and ended-operation settlement through
+`recordCopiesOfEndedTasks`, and the stranded-task reapers through `settleTask`
+(`pkg/storage/internal/sqlstore/pending_drop_copies.go`, `tasks.go`, `applies.go`,
+`ended_operation_applies.go`); and
+`ClaimNext` and `underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
 
 ## Control operations (CO)
 
@@ -2048,8 +2086,12 @@ on is collapsed at most, so the PR keeps the plan its author saw before the appl
 resolves toward keeping the comment: when a record SchemaBot needs cannot be read, it leaves the
 comment as it is, and when recorded times cannot order the comment, the apply and a newer comment,
 it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned`, called
-from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through
-(`pkg/webhook/plan_comment_retire.go`), and the scenarios in
+from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through, and called
+again by `deleteUnactionedPlanComment` after it marks the comment deleted and before it deletes
+it, so an apply stored since the sweep first read the PR's applies is found
+(`pkg/webhook/plan_comment_retire.go`). An apply that found the comment before the mark and is
+stored only after that second read is not found, so the sweep narrows that window but does not
+close it. The scenarios are in
 `pkg/webhook/plan_comment_retire_integration_test.go`.
 
 ### UX-12: A previewed message says one thing per sentence
@@ -2295,7 +2337,15 @@ written, so a delivery that runs late carries neither its confirmation nor its o
 pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
 (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
-`LockStore.ClearPendingPlanID`). On the data plane, apply admission requires the opt-in for the
+`LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
+the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
+posts that comment again from storage only when storage holds every statement and unsafe change
+apply-confirm would run, releasing the pin and answering that the plan is out of date otherwise
+(`storedPendingConfirmationComment`). A re-drive that cannot post that comment keeps its pin and
+its record across retries rather than planning again, so a delivery that exhausts its retries
+leaves the pin for `unlock` (`postRecordedPendingConfirmation`). A
+re-driven automatic apply with no apply stored against its pin asks for apply-confirm on that
+pin's plan rather than running it (`resumeUnconfirmedApply`, `pkg/webhook/apply_redrive.go`). On the data plane, apply admission requires the opt-in for the
 applying deployment's own re-planned unsafe verdicts, stamped onto the materialized plan and the
 dispatch scope, a shard dispatch attaching or creating from a stored plan row re-planned against
 its own shard and stamped with that shard's verdict, and a shard dispatch this deployment cannot
@@ -2371,18 +2421,22 @@ without explicit approval (RV-3). Whether the dropped data is *also* recoverable
 depends on the engine and the configuration, so read this entry as two separate guarantees.
 
 On Vitess the drop rides Vitess's native table lifecycle, which holds dropped tables before
-purging them. On MySQL the Spirit quarantine is **opt-in and off by default**: unless pending
-drops is enabled in server config, a `DROP TABLE` executes and the data is gone, which is
-exactly why the consent gate rather than the recovery window is the protection you can count
+purging them. On MySQL and PostgreSQL the quarantine is **opt-in and off by default**: unless
+pending drops is enabled in server config, a `DROP TABLE` executes and the data is gone, which
+is exactly why the consent gate rather than the recovery window is the protection you can count
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
-rename into `_pending_drops` carrying a UTC timestamp prefix, a table without a valid timestamp
-prefix is never auto-dropped because its age cannot be established, and cleanup passes are
-serialized per target under an advisory lock.
+move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
+MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
+never auto-dropped because its age cannot be established, and cleanup passes on one cleanup
+target are serialized under an advisory lock (held per server on MySQL, per database on
+PostgreSQL).
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
-lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)) on Spirit,
-gated on `PendingDropsEnabled()` (`pkg/api/config.go`); the table lifecycle native to Vitess
-online DDL on PlanetScale.
+lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on
+`PendingDropsEnabled()` (`pkg/api/config.go`), on Spirit and on the PostgreSQL engine
+(`quarantineTable` in `pkg/engine/postgres/table_drop.go`, reaped by `cleanPostgresTarget` in
+`pkg/pendingdrops/cleaner_postgres.go`); the table lifecycle native to Vitess online DDL on
+PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error
 

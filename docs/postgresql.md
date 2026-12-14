@@ -1167,7 +1167,10 @@ This happens when:
 
 **The drop is destructive.** It runs only after you approve it with
 `--allow-unsafe`, as a MySQL table drop does. The drop is plain `DROP TABLE`,
-without `CASCADE`, and it cannot be undone.
+without `CASCADE`, and it cannot be undone. On a deployment with
+[pending drops](pending-drops.md#postgresql) turned on, the apply instead moves
+the table into a quarantine schema of its own, where it keeps its rows and its
+disk space until the retention period ends and can be moved back until then.
 
 **Only the reviewed table is dropped.** The plan records the table's
 definition. The apply locks the table, compares it with that record, and drops
@@ -1396,9 +1399,6 @@ use `postgres.validate_max_duration`.
 
 PostgreSQL targets do not support:
 
-- **Pending drops**, the quarantine that renames a dropped table instead of
-  destroying it. Enabling the server's `pending_drops` block does not change
-  PostgreSQL plans.
 - **Deferred cutover** (`--defer-cutover`). PostgreSQL DDL has no table swap
   to defer, so the apply is rejected before it is queued.
 - **`stop`, `start`, `cutover`, `revert`, or `skip-revert`.**
@@ -2104,4 +2104,9 @@ A declined operation is refused at one of two layers:
 | `engine.CancelledResumeStateReclaimer.ReclaimCancelledResumeState` | Not applicable; not implemented | Each statement runs in this process against the target directly; nothing is set up in a remote service ahead of the work that owns its teardown, so a cancel that lands between drives finds no stored resume state naming work to reclaim. | [`pkg/engine/engine.go`](../pkg/engine/engine.go), [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.ControlResumeValidator.ValidateControlResumeState` | Not applicable; not implemented | Control requests use `ResumeState.MigrationContext` only as the in-memory apply key and have no opaque, operation-specific remote state to validate. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go), [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go) |
 | `engine.ShardKeyedPlanning.PlansEachShard` | Not applicable; not implemented | A PostgreSQL target is not sharded, so its tasks carry no shard and the plan never needs to speak for one. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
+| `engine.ShardSubsetApply.AppliesShardSubsets` | Not applicable; not implemented | A PostgreSQL target is not sharded, so there is no subset of shards to apply a plan to first. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
 | `engine.TargetDrainer.DrainTargetContext` | Not applicable; not implemented | The PostgreSQL engine tracks its in-flight work as a whole, so a drive waits for all of it through `DrainContext`. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
+| `engine.PendingDropQuarantine.ListPendingDrops` | Not applicable; not implemented | With pending drops on, a PostgreSQL drop moves the table into a quarantine schema of its own, and the quarantine log on the target is the record. Listing a PostgreSQL database's pending drops through SchemaBot is refused as unsupported. See [Pending drops](pending-drops.md#postgresql). | [`pkg/engine/pending_drops.go`](../pkg/engine/pending_drops.go) |
+| `engine.PendingDropQuarantine.RestorePendingDrop` | Not applicable; not implemented | A quarantined PostgreSQL table is restored by hand, by moving it back out of its quarantine schema. A restore by drop ID leaves PostgreSQL servers out of its search, so it answers that no quarantined table has that ID. See [Pending drops](pending-drops.md#postgresql). | [`pkg/engine/pending_drops.go`](../pkg/engine/pending_drops.go) |
+| `engine.PendingDropQuarantine.DropPendingDrop` | Not applicable; not implemented | The pending drops cleaner drops an expired PostgreSQL quarantine schema itself. A request to drop one copy through SchemaBot is refused as unsupported. | [`pkg/engine/pending_drops.go`](../pkg/engine/pending_drops.go) |
+| `engine.PendingDropQuarantine.SettlePendingDrop` | Not applicable; not implemented | A PostgreSQL drop's move into its quarantine schema is not settled through SchemaBot. A request to settle one is refused as unsupported. | [`pkg/engine/pending_drops.go`](../pkg/engine/pending_drops.go) |

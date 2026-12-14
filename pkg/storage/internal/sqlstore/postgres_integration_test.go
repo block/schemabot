@@ -90,6 +90,7 @@ func TestPostgresStorageParity(t *testing.T) {
 	t.Run("ApplyCommentMutationsStampUpdatedAt", func(t *testing.T) { testPostgresApplyCommentMutationsStampUpdatedAt(t, h) })
 	t.Run("ApplyCommentClaimConversionRestartsStaleWindow", func(t *testing.T) { testPostgresApplyCommentClaimConversionRestartsStaleWindow(t, h) })
 	t.Run("ApplyCommentProgressAuthorityStaleTakeover", func(t *testing.T) { testPostgresApplyCommentProgressAuthorityStaleTakeover(t, h) })
+	t.Run("PendingDropStaleLeaseIsTakenOver", func(t *testing.T) { testPostgresPendingDropStaleLeaseIsTakenOver(t, h) })
 	t.Run("ApplyUpdateRefusesReopenAcrossSnapshotRace", func(t *testing.T) { testPostgresApplyUpdateRefusesReopenAcrossSnapshotRace(t, h) })
 	t.Run("AttachSeesSuccessorAdmittedWhileWaiting", func(t *testing.T) { testPostgresAttachSeesSuccessorAdmittedWhileWaiting(t, h) })
 	t.Run("LeaseFencedWritesFailClosedAgainstConcurrentSteal", func(t *testing.T) {
@@ -481,6 +482,19 @@ func backdatePostgresProgressObserverHeartbeat(t *testing.T, db *sql.DB, applyID
 	require.NoError(t, err)
 }
 
+// testPostgresPendingDropStaleLeaseIsTakenOver verifies on PostgreSQL that a
+// driver that stopped heartbeating gives its pending drop up to the next claim.
+func testPostgresPendingDropStaleLeaseIsTakenOver(t *testing.T, h postgresHarness) {
+	storagetest.TestStalePendingDropLeaseIsTakenOver(t, h.NewStorage(t), func(t *testing.T, pendingDropID int64) {
+		t.Helper()
+		_, err := h.db.ExecContext(t.Context(), `
+			UPDATE pending_drops SET lease_heartbeat = now() - make_interval(secs => $1)
+			WHERE id = $2
+		`, int64(storage.ApplyLeaseStaleAfter.Seconds())+1, pendingDropID)
+		require.NoError(t, err)
+	})
+}
+
 // testPostgresApplyCommentProgressAuthorityStaleTakeover verifies the
 // crashed-holder handover of the progress-comment authority on PostgreSQL: a
 // recorded owner whose heartbeat is older than the stale window transfers to
@@ -724,7 +738,7 @@ func testPostgresMarkDeletedPreservesStamp(t *testing.T, h postgresHarness) {
 
 	comment := storagetest.InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha1", 100)
 
-	require.NoError(t, store.PlanComments().MarkDeleted(ctx, comment.ID))
+	require.True(t, storagetest.MarkPlanCommentDeleted(t, store, comment.ID), "the first mark stamps the row")
 
 	var deletedAt *time.Time
 	require.NoError(t, h.db.QueryRowContext(ctx,
@@ -739,7 +753,7 @@ func testPostgresMarkDeletedPreservesStamp(t *testing.T, h postgresHarness) {
 		`SELECT deleted_at FROM plan_comments WHERE id = $1`, comment.ID).Scan(&backdated))
 	require.NotNil(t, backdated)
 
-	require.NoError(t, store.PlanComments().MarkDeleted(ctx, comment.ID))
+	assert.False(t, storagetest.MarkPlanCommentDeleted(t, store, comment.ID), "a repeat mark stamps nothing")
 
 	var afterRepeat *time.Time
 	require.NoError(t, h.db.QueryRowContext(ctx,

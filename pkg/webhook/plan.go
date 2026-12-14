@@ -28,7 +28,7 @@ import (
 
 // handlePlanCommand handles the "schemabot plan -e <env>" command. A non-empty
 // target narrows the plan to that one rollout member of the environment.
-func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
+func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target string, shards []string, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
 	ctx, cancel, client, err := h.commandBootstrap(context.Background(), repo, installationID)
 	if err != nil {
 		h.logger.Error("plan: failed to bootstrap command", "error", err)
@@ -168,6 +168,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		DropTables:        schemaResult.DropTables,
 		SourceTrusted:     true,
 		Target:            target,
+		Shards:            shards,
 	}
 
 	// The databases sharing this one's schema must agree on who owns each
@@ -198,13 +199,14 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan refused by namespace placement"})
 		return
 	}
-	if narrowedPlanFailureLeavesEnvironmentCheck(err, target) {
-		// A plan narrowed to one target speaks for that target only, so its
-		// failure (an unknown target included) answers on the comment and leaves
-		// the environment's check as its last plan of every target recorded it.
-		api.PlanFailureLog(h.logger, err)("plan narrowed to one target failed; leaving the environment's check unchanged",
+	if narrowedPlanFailureLeavesEnvironmentCheck(err, target, shards) {
+		// A plan narrowed to one target or to some shards speaks for those
+		// alone, so its failure (an unknown target or a refused narrowing
+		// included) answers on the comment and leaves the environment's check
+		// as its last plan of everything recorded it.
+		api.PlanFailureLog(h.logger, err)("narrowed plan failed; leaving the environment's check unchanged",
 			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
-			"deployment", deployment, "environment", environment, "target", target, "error", err)
+			"deployment", deployment, "environment", environment, "target", target, "shards", shards, "error", err)
 		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, schemaResult.Type, err)
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan failed"})
 		return
@@ -231,7 +233,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 
 	h.annotatePlanRunningApply(ctx, planReq, planResp)
-	if planResp.NarrowedTo != "" {
+	if planNarrowed(planResp) {
 		h.postNarrowedPlan(ctx, client, w, repo, pr, installationID, schemaResult, planResp, environment, databaseName, target, tenant, requestedBy)
 		return
 	}
@@ -310,22 +312,24 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 }
 
 // postNarrowedPlan posts the comment for a plan narrowed to one rollout member
-// with --target. The plan covers that member alone, so it says nothing about
+// with --target, or to some shards with --shard. The plan covers that member
+// or those shards alone, so it says nothing about
 // whether the environment as a whole matches the PR: it records no stored
 // check state and does not recompute the aggregate, leaving the check exactly
 // where the last rollout-wide plan or apply put it (MG-12). Review-time drift
 // is not rolled up either, because the rollup compares every deployment to the
 // rollout's primary member and this plan is not of the primary.
 func (h *Handler) postNarrowedPlan(ctx context.Context, client *ghclient.InstallationClient, w http.ResponseWriter, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, databaseName, target, tenant, requestedBy string) {
-	h.logger.Info("plan narrowed to one target; stored check state and the aggregate check are left unchanged",
+	h.logger.Info("narrowed plan posted; stored check state and the aggregate check are left unchanged",
 		"repo", repo, "pr", pr, "database", schemaResult.Database, "environment", environment,
-		"target", target, "narrowed_to", planResp.NarrowedTo, "plan_id", planResp.PlanID, "head_sha", schemaResult.HeadSHA)
+		"target", target, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards,
+		"plan_id", planResp.PlanID, "head_sha", schemaResult.HeadSHA)
 	commentData := h.planCommentData(schemaResult, planResp, nil, environment, tenant, requestedBy)
 	commentData.BaseSchema = h.planBaseSchema(ctx, client, repo, pr, schemaResult, environment)
 	commentData.ScopedDatabase = databaseName
-	commentData.Target = target
+	narrowPlanComment(&commentData, planResp, target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, nil, repo, pr, environment)
-	h.annotatePlanFreezes(ctx, &commentData, planResp, schemaResult.Database, environment, true, repo, pr)
+	h.annotatePlanFreezes(ctx, &commentData, planResp, schemaResult.Database, environment, planResp.NarrowedTo != "", repo, pr)
 	if commentData.OffersApply() {
 		commentData.ApplyAuthorization = h.applyAuthorizationForPlanComment(ctx, client, repo, pr, schemaResult.Database, requestedBy)
 	}
@@ -397,12 +401,13 @@ func planRefusedBySourcePolicy(err error) bool {
 }
 
 // narrowedPlanFailureLeavesEnvironmentCheck reports whether a failed plan was
-// narrowed to one target and failed for that target alone, so the
-// environment's check stays as its last plan of every target recorded it. A
+// narrowed to one target or to some shards and failed for those alone, so the
+// environment's check stays as its last plan of everything recorded it. A
 // source policy refusal is not such a failure: the policy refuses the pull
-// request's source for the database, whichever target the plan named.
-func narrowedPlanFailureLeavesEnvironmentCheck(err error, target string) bool {
-	if err == nil || target == "" {
+// request's source for the database, whichever target or shards the plan
+// named.
+func narrowedPlanFailureLeavesEnvironmentCheck(err error, target string, shards []string) bool {
+	if err == nil || (target == "" && len(shards) == 0) {
 		return false
 	}
 	return !planRefusedBySourcePolicy(err)

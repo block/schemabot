@@ -975,6 +975,7 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 	now := time.Now()
 	var activeTasks []*storage.Task
 	var completedCount int64
+	resumeCopies := c.quarantineCopiesFor(apply)
 	for _, task := range tasks {
 		if state.IsState(task.State, state.Task.Completed) {
 			continue
@@ -1038,6 +1039,11 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 				c.keepAcceptedWorkTaskActive(task)
 				activeTasks = append(activeTasks, task)
 				continue
+			}
+			// A DROP that settles here is not replayed, so the copy its earlier
+			// attempt moved is read from the quarantine before the task closes.
+			if err := resumeCopies.recordOn(ctx, task, state.Task.Completed); err != nil {
+				return nil, err
 			}
 			// The re-plan diffs the reviewed target (plan.SchemaFiles) against
 			// this shard's live schema. A table dropping out of that diff means
@@ -1692,17 +1698,18 @@ func (c *LocalClient) launchAtomicResume(ctx context.Context, apply *storage.App
 	// engine keys per-table progress on the same namespace/table pairs the
 	// tasks carry.
 	result, err := c.applyWithEngine(ctx, eng, &engine.ApplyRequest{
-		ApplyIdentifier: apply.ApplyIdentifier,
-		Database:        apply.Database,
-		PlanID:          plan.PlanIdentifier,
-		Changes:         changes,
-		TargetShards:    taskTargetShards(tasks),
-		SchemaFiles:     plan.SchemaFiles,
-		IgnoreTables:    plan.IgnoreTables(),
-		Options:         options,
-		ResumeState:     resumeState,
-		Credentials:     creds,
-		Logger:          c.logger.With(apply.IdentityLogAttrs()...),
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		Database:              apply.Database,
+		PlanID:                plan.PlanIdentifier,
+		Changes:               changes,
+		TargetShards:          taskTargetShards(tasks),
+		SchemaFiles:           plan.SchemaFiles,
+		IgnoreTables:          plan.IgnoreTables(),
+		Options:               options,
+		ResumeState:           resumeState,
+		Credentials:           creds,
+		Logger:                c.logger.With(apply.IdentityLogAttrs()...),
 		OnStateChange: func(rs *engine.ResumeState) error {
 			if rs == nil {
 				c.logger.Debug("OnStateChange: nil resume state", "apply_id", apply.ApplyIdentifier)
@@ -2532,17 +2539,18 @@ func (c *LocalClient) driveGroupFinalizer(ctx context.Context, apply *storage.Ap
 		"database", apply.Database,
 	)
 	result, err := c.applyWithEngine(ctx, eng, &engine.ApplyRequest{
-		ApplyIdentifier: apply.ApplyIdentifier,
-		Database:        apply.Database,
-		PlanID:          plan.PlanIdentifier,
-		Changes:         changes,
-		SchemaFiles:     plan.SchemaFiles,
-		IgnoreTables:    plan.IgnoreTables(),
-		Options:         apply.GetOptions().Map(),
-		ResumeState:     resumeState,
-		Credentials:     creds,
-		Logger:          c.logger.With(apply.IdentityLogAttrs()...),
-		OnStateChange:   saveResume,
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		Database:              apply.Database,
+		PlanID:                plan.PlanIdentifier,
+		Changes:               changes,
+		SchemaFiles:           plan.SchemaFiles,
+		IgnoreTables:          plan.IgnoreTables(),
+		Options:               apply.GetOptions().Map(),
+		ResumeState:           resumeState,
+		Credentials:           creds,
+		Logger:                c.logger.With(apply.IdentityLogAttrs()...),
+		OnStateChange:         saveResume,
 	})
 	if err != nil {
 		return settleApplyError(fmt.Errorf("group_finalizer %s (apply %s): %w", work, apply.ApplyIdentifier, err))

@@ -178,7 +178,10 @@ type nativeApply struct {
 	database string
 	// droppedTable is the definition the plan recorded for a table the
 	// statement drops whole, which pg-sprite checks under the table's lock.
-	droppedTable               string
+	droppedTable string
+	// quarantineDrop moves the table droppedTable names into a quarantine
+	// schema of its own, where it stays recoverable, instead of dropping it.
+	quarantineDrop             bool
 	concurrentIndexMaxDuration time.Duration
 	// validateMaxDuration bounds the scan of a statement that validates a
 	// constraint; it is set only for such a statement.
@@ -353,6 +356,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 	}
 	conn := targetConn{dsn: req.Credentials.DSN, caCertPath: caPath}
 	change.applyIdentifier = req.ApplyIdentifier
+	change.quarantineDrop = change.droppedTable != "" && e.pendingDrops
 	e.wg.Go(func() {
 		defer close(done)
 		defer cancelApply()
@@ -661,21 +665,6 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	change.enterSingleTransactionStep = func() { e.markSingleTransactionStep(key) }
 	ctx, cancel := context.WithTimeout(ctx, ceiling)
 	defer cancel()
-	// Every terminal result carries the executor's final position: the
-	// executor finishes its tracker before it returns, so the read is
-	// memory-only and a failed create reports the step that failed, not the
-	// sequence's first step. The error branch is an invariant guard, not an
-	// expected outcome — a tracker still reporting a live build here means
-	// the executor returned without finishing it, and the terminal result
-	// then carries the tracker's last-known position instead of a fresh
-	// read the reserved session can no longer answer.
-	publish := func(result *engine.ProgressResult) {
-		if err := executorProgressMetadata(ctx, tracker, result); err != nil {
-			logger.Warn("PostgreSQL apply terminal progress reports the last-known executor position",
-				"namespace", change.namespace, "table", change.table, "task_id", key, "error", err)
-		}
-		e.publishProgress(key, result, logger)
-	}
 	execute := e.execute
 	if execute == nil {
 		execute = func(ctx context.Context, conn targetConn, change nativeApply, tableSizeLimit int64, tracker *progress.Tracker, logger *slog.Logger) error {
@@ -683,6 +672,29 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		}
 	}
 	err := execute(ctx, conn, change, e.tableSizeLimit, tracker, logger)
+	// Every terminal result carries the executor's final position: the
+	// executor finishes its tracker before it returns, so the read is
+	// memory-only and a failed create reports the step that failed, not the
+	// sequence's first step. The error branch is an invariant guard, not an
+	// expected outcome — a tracker still reporting a live build here means
+	// the executor returned without finishing it, and the terminal result
+	// then carries the tracker's last-known position instead of a fresh
+	// read the reserved session can no longer answer. A failure that is the
+	// executor finding a pooler is marked as one, so a caller that reads only
+	// the progress result can still tell it from the schema change failing.
+	// The mark is read from the executor's error once, before publish exists,
+	// so no result can be published without it.
+	pooledTarget := IsPooledTargetRefusal(err)
+	publish := func(result *engine.ProgressResult) {
+		if result.State == engine.StateFailed && pooledTarget {
+			result.NoSessionAffinity = true
+		}
+		if err := executorProgressMetadata(ctx, tracker, result); err != nil {
+			logger.Warn("PostgreSQL apply terminal progress reports the last-known executor position",
+				"namespace", change.namespace, "table", change.table, "task_id", key, "error", err)
+		}
+		e.publishProgress(key, result, logger)
+	}
 	if err == nil {
 		publish(progressResult(engine.StateCompleted, "completed", started, change, ""))
 		return
@@ -2340,6 +2352,13 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "dropped-table-has-dependents",
 			cause:  fmt.Sprintf("a view or other object depends on table %s", quotedTable(table)),
 			remedy: "drop or change the objects that depend on the table, then apply again"}, true
+	case executor.CodeQuarantineSchemaExists:
+		// quarantineTable tries the next name on this code, so an apply
+		// never ends on it; this arm keeps the switch total. Nothing was
+		// moved, and a new attempt chooses a new name.
+		return &refusal{reason: "quarantine-schema-exists",
+			cause:  fmt.Sprintf("the quarantine schema for table %s already exists", quotedTable(table)),
+			remedy: "apply again, so the quarantine chooses a new schema name"}, true
 	case executor.CodeAdoptedIndexDrift, executor.CodeValidatedConstraintDrift,
 		executor.CodeRenamedIndexDrift, executor.CodeDroppedIndexDrift:
 		// The index or constraint the planned statement names changed after
@@ -2379,6 +2398,14 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// enumTypeRefusal decides on the typed error first and names the
 		// type; this arm keeps the switch total.
 		return enumTypeCreateMismatchRefusal(table), true
+	case executor.CodeSequenceCreateMismatch:
+		// The CREATE SEQUENCE did not create the sequence, parameters and
+		// owner the engine checked, and rolled back with nothing created.
+		// SchemaBot does not run a standalone CREATE SEQUENCE through the
+		// engine; this arm keeps the switch total.
+		return &refusal{reason: "engine-invariant-violation",
+			cause:  fmt.Sprintf("creating sequence %s did not produce the sequence, parameters and owner the engine checked, so nothing was created", quotedTable(table)),
+			remedy: invariantViolationRemedy}, true
 	case executor.CodeEnumLabelExists, executor.CodeEnumNeighborMissing:
 		// The enum type gained the label the ADD VALUE adds, or lost the
 		// label it is placed next to, after planning, and nothing was added.

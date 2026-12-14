@@ -13,9 +13,19 @@ import (
 // that made it, so it is refused before the target is touched.
 func TestRecordQuarantinesRequiresAnApplyIdentifier(t *testing.T) {
 	moved := []QuarantinedTable{{SchemaName: "app", TableName: "orders", QuarantineSchema: Database, QuarantineTable: TableName("app", "orders", time.Now())}}
-	err := RecordQuarantines(t.Context(), nil, slog.Default(), "", moved, time.Now())
+	_, err := RecordQuarantines(t.Context(), nil, slog.Default(), "", moved, time.Now())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "apply identifier is required")
+}
+
+// A record without a drop identifier names a copy no one can restore by ID,
+// so it is refused before the target is touched.
+func TestRecordQuarantinesRequiresADropIdentifier(t *testing.T) {
+	moved := []QuarantinedTable{{SchemaName: "app", TableName: "orders", QuarantineSchema: Database, QuarantineTable: TableName("app", "orders", time.Now())}}
+	_, err := RecordQuarantines(t.Context(), nil, slog.Default(), "apply-a", moved, time.Now())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "drop identifier is required")
+	assert.Contains(t, err.Error(), "app.orders")
 }
 
 // A server with lower_case_table_names set lists a quarantined copy under its
@@ -33,5 +43,5 @@ func TestPrunableLogRecordsMatchesCopiesCaseInsensitively(t *testing.T) {
 	remaining := []string{TableName("app", "orders", old)}
 
 	assert.Equal(t, []string{goneExpired},
-		prunableLogRecords([]string{liveMixedCase, goneExpired, goneFresh}, remaining, cutoff))
+		prunableLogRecords([]string{liveMixedCase, goneExpired, goneFresh}, remaining, cutoff, ParseTimestamp))
 }

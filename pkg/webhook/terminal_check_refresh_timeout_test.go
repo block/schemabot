@@ -338,6 +338,11 @@ func newTerminalRefreshTimeoutFixture(t *testing.T, repo, database string, wrap 
 			State: new("open"),
 		})
 	})
+	// A fold about to pass first lists the PR's files to confirm no expected
+	// result is missing; the PR changes none.
+	mux.HandleFunc(fmt.Sprintf("GET /repos/%s/pulls/%d/files", repo, terminalRefreshTimeoutPR), func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]any{})
+	})
 	mux.HandleFunc("POST /repos/"+repo+"/check-runs", func(w http.ResponseWriter, r *http.Request) {
 		f.publishes.Add(1)
 		if f.checkRunWritesFail.Load() {
