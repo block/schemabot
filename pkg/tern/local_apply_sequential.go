@@ -897,6 +897,13 @@ type atomicPollState struct {
 	// finalizes. A failed or refused attempt leaves it unset.
 	revertSkipped bool
 
+	// unstoredRevertSkipAt is when the engine accepted a skip-revert whose
+	// revert_skipped_at write has not landed yet. A non-zero value makes every
+	// progress tick retry that write with this timestamp until it succeeds, so a
+	// driver that claims the apply later reads the skip from storage instead of
+	// asking the engine for it again.
+	unstoredRevertSkipAt time.Time
+
 	// revertTriggered is set once this drive has seen that the engine accepted
 	// an operator revert, either by carrying the revert out itself or by
 	// reading the completed durable revert request. It is a shortcut over that
