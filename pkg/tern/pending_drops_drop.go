@@ -19,6 +19,25 @@ import (
 // stay in the quarantine.
 var ErrPendingDropDropUnimplemented = errors.New("data plane predates dropping pending drops")
 
+// ErrInvalidPendingDropDropRequest marks a drop request that does not name one
+// copy. The caller wrote the input, so it is answered InvalidArgument with its
+// reason, apart from a data plane fault.
+var ErrInvalidPendingDropDropRequest = errors.New("invalid drop pending drop request")
+
+// validateDropPendingDropRequest rejects a request that does not name the
+// copy, its source schema, and its drop, before any target is opened.
+func validateDropPendingDropRequest(req *ternv1.DropPendingDropRequest) error {
+	switch {
+	case req.GetTable() == "":
+		return fmt.Errorf("%w: table is required", ErrInvalidPendingDropDropRequest)
+	case req.GetSourceSchema() == "":
+		return fmt.Errorf("%w: source_schema is required for table %s", ErrInvalidPendingDropDropRequest, req.GetTable())
+	case req.GetDropId() == "":
+		return fmt.Errorf("%w: drop_id is required for table %s", ErrInvalidPendingDropDropRequest, req.GetTable())
+	}
+	return nil
+}
+
 // PendingDropDropper drops an expired copy from the pending drops quarantine
 // of the server a database's target runs on.
 type PendingDropDropper interface {
@@ -48,6 +67,7 @@ var dropRefusals = []struct {
 	{engine.ErrPendingDropCleanupOff, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF},
 	{engine.ErrPendingDropCleanupDryRun, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN},
 	{engine.ErrPendingDropCleanupRunning, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING},
+	{engine.ErrPendingDropServerChanged, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED},
 }
 
 // dropRefusalOf returns the refusal err reports and the copy it is about, or
@@ -88,9 +108,17 @@ func engineCleanup(cleanup ternv1.PendingDropsCleanup) engine.PendingDropsCleanu
 // this client executes against, through its engine, under this deployment's
 // own pending drops policy: the retention and expiry its metadata reports,
 // never values the caller sends. Expiry, not the cleaner's mode for this
-// target, decides, because cleaners skip the recorded copies a drop names. An engine with no quarantine fails with
-// ErrPendingDropsUnsupported.
+// target, decides, because cleaners skip the recorded copies a drop names.
+// The client cannot see a control plane's leases, so the caller must hold the
+// drop's lease for the whole call. A request that names no copy fails with
+// ErrInvalidPendingDropDropRequest before the target is opened, and an engine
+// with no quarantine fails with ErrPendingDropsUnsupported.
 func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendingDropRequest) (*ternv1.DropPendingDropResponse, error) {
+	if err := validateDropPendingDropRequest(req); err != nil {
+		c.logger.Warn("refused to drop a pending drop: the request does not name one copy",
+			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(), "quarantine_table", req.GetTable(), "error", err)
+		return nil, err
+	}
 	quarantine, err := c.pendingDropQuarantine("drop pending drop")
 	if err != nil {
 		return nil, err
@@ -113,6 +141,8 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 		DropID:       req.GetDropId(),
 		Retention:    retention,
 		Cleanup:      engineCleanup(cleanup),
+
+		ExpectedServerIdentity: req.GetExpectedServerIdentity(),
 	})
 	var serverIdentity string
 	if result != nil {
@@ -143,6 +173,11 @@ func (r *TargetRouter) DropPendingDrop(ctx context.Context, req *ternv1.DropPend
 	if req == nil {
 		return nil, fmt.Errorf("drop pending drop request is required")
 	}
+	if err := validateDropPendingDropRequest(req); err != nil {
+		r.logger.Warn("refused to route a pending drop drop: the request does not name one copy",
+			"database", req.GetDatabase(), "environment", req.GetEnvironment(), "target", req.GetTarget(), "error", err)
+		return nil, err
+	}
 	var response *ternv1.DropPendingDropResponse
 	err := r.routeReadWithAuthRetry(ctx, "drop_pending_drop", targetOrDatabase(req.Target, req.Database), req.Type, req.Environment, req.Database,
 		func(gen *targetClientGeneration, resolved *inventory.Target) error {
@@ -164,6 +199,8 @@ func (c *GRPCClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendin
 		return nil, fmt.Errorf("remote data plane predates dropping pending drops for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropDropUnimplemented, err)
 	case codes.FailedPrecondition:
 		return nil, fmt.Errorf("remote data plane has no pending drops quarantine for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropsUnsupported, err)
+	case codes.InvalidArgument:
+		return nil, fmt.Errorf("remote data plane rejected the drop of %s for database %s target %s: %w: %w", req.GetTable(), req.GetDatabase(), req.GetTarget(), ErrInvalidPendingDropDropRequest, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("drop pending drop %s for database %s target %s: %w", req.GetTable(), req.GetDatabase(), req.GetTarget(), err)
@@ -182,6 +219,11 @@ func (s *Server) DropPendingDrop(ctx context.Context, req *ternv1.DropPendingDro
 			"drop_id", req.GetDropId(), "quarantine_table", req.GetTable(), "error", err)
 		if errors.Is(err, ErrPendingDropsUnsupported) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		// The caller wrote the input this reason is about, and it names no
+		// infrastructure, so it goes back as it is.
+		if errors.Is(err, ErrInvalidPendingDropDropRequest) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		// The raw error can name the server's address, account, or driver
 		// internals, so the caller is told only where to look.

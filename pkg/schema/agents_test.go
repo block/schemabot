@@ -43,6 +43,15 @@ func TestValidateAgentsAcceptsApplyWithoutWhen(t *testing.T) {
 	assert.Nil(t, agents.Apply.When)
 }
 
+// Production is the team's to opt in to: a policy that lists it is valid, and
+// the agent skill, not SchemaBot, decides how to treat it.
+func TestValidateAgentsAcceptsProduction(t *testing.T) {
+	agents := decodeAgents(t, "agents:\n  apply:\n    environments:\n      - staging\n      - production\n    when:\n      - approved\n      - checks_passed\n")
+
+	require.NoError(t, ValidateAgents(agents))
+	assert.Equal(t, []string{"staging", "production"}, agents.Apply.Environments)
+}
+
 func TestValidateAgentsAcceptsNoPolicy(t *testing.T) {
 	assert.NoError(t, ValidateAgents(nil))
 }
@@ -73,14 +82,6 @@ func TestValidateAgentsRejectsAPolicyAnAgentCouldMisread(t *testing.T) {
 		"padded environment": {
 			yaml: "agents:\n  apply:\n    environments:\n      - \" staging\"\n",
 			want: `agents.apply.environments entry " staging" has spaces around it`,
-		},
-		"production": {
-			yaml: "agents:\n  apply:\n    environments:\n      - staging\n      - production\n",
-			want: `agents.apply.environments lists "production". An agent never posts a production apply, so remove it`,
-		},
-		"production in another case": {
-			yaml: "agents:\n  apply:\n    environments:\n      - Production\n",
-			want: `agents.apply.environments lists "Production". An agent never posts a production apply`,
 		},
 		"repeated environment": {
 			yaml: "agents:\n  apply:\n    environments:\n      - staging\n      - staging\n",

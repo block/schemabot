@@ -925,8 +925,9 @@ type WebhookEventStore interface {
 	RecordQuotaWaitNote(ctx context.Context, id int64, leaseToken string) (bool, error)
 
 	// RecordCommandPlan records the plan a PR comment command pinned on a
-	// lock while driving this delivery, and clears any comment progress, since
-	// a newly recorded plan has no comment yet. The caller records it after
+	// lock while driving this delivery, and clears any comment progress and
+	// hand-over mark, since a newly recorded plan has no comment yet and has
+	// not been handed over to an apply. The caller records it after
 	// pinning and before posting the plan comment. FindNext and
 	// GetByDeliveryID return what was recorded as the event's
 	// CommandProgress, so a later attempt at the delivery can compare it with
@@ -940,12 +941,12 @@ type WebhookEventStore interface {
 	// the record on the row.
 	RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan WebhookCommandPlan) error
 
-	// ClearCommandPlan clears the plan and comment progress recorded on this
-	// delivery, so a later attempt finds no record and starts the command
-	// afresh. A command calls it when the recorded plan stops describing what
-	// a later attempt should resume, such as when it moves on to running the
-	// apply. It is guarded by the lease token like RecordCommandPlan and
-	// returns the same errors.
+	// ClearCommandPlan clears the plan, comment progress, and hand-over mark
+	// recorded on this delivery, so a later attempt finds no record and starts
+	// the command afresh. A command calls it when the recorded plan stops
+	// describing what a later attempt should resume, such as when it moves on
+	// to running the apply. It is guarded by the lease token like
+	// RecordCommandPlan and returns the same errors.
 	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkCommandCommentPosting records that the command is about to post
@@ -959,13 +960,27 @@ type WebhookEventStore interface {
 	// recorded for the delivery's current receipt, leaving the row unchanged
 	// in both cases, and ErrWebhookEventNotFound when the row is gone. The
 	// record precedes the post, so it means a post was attempted, not that a
-	// comment reached the PR.
-	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error
+	// comment reached the PR. The same write records kind, what the comment
+	// asks of the operator, so a later attempt can tell which comment it may
+	// find on the PR. A kind that is not Valid is refused. It also clears the
+	// posted mark and comment ID an earlier post left, since those describe a
+	// different comment than the one about to be posted.
+	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string, kind WebhookCommandCommentKind) error
 
 	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
 	// command posted. It is guarded like MarkCommandCommentPosting and
 	// returns the same errors.
 	MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error
+
+	// MarkCommandHandedOver records that the command is about to hand its
+	// recorded plan over to run as an apply. The caller creates the apply
+	// only after it returns nil, so like MarkCommandCommentPosting the lease
+	// token guard stops a displaced attempt from creating it, and it returns
+	// the same errors. The record precedes the apply, so it means an apply
+	// may have been created against the recorded pin, not that one was;
+	// ApplyStore.GetByLockAndPendingPlan tells which. RecordCommandPlan,
+	// ClearCommandPlan, and a Redeliver reopen clear it.
+	MarkCommandHandedOver(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the
 	// delivery can never succeed for its head, so no retry, reconciler
@@ -1374,6 +1389,15 @@ type ApplyStore interface {
 
 	// GetByLock returns applies for a lock (0-2: staging + production).
 	GetByLock(ctx context.Context, lockID int64) ([]*Apply, error)
+
+	// GetByLockAndPendingPlan returns the applies created on a lock against
+	// the pending plan pin pendingPlanID, newest first: the applies whose
+	// create verified the lock still pinned that plan. It answers whether a
+	// command that pinned the plan already created its apply. An apply
+	// created without an expected pin, or by a release that did not record
+	// it, is never returned. An empty pendingPlanID is refused, since no
+	// apply records an empty pin.
+	GetByLockAndPendingPlan(ctx context.Context, lockID int64, pendingPlanID string) ([]*Apply, error)
 
 	// GetByDatabase returns applies for a specific database and environment.
 	// Used for checking active schema changes before starting a new one.
@@ -2359,9 +2383,20 @@ type PlanCommentStore interface {
 	// succeeded. An already-minimized row is not an error.
 	MarkMinimized(ctx context.Context, id int64) error
 
-	// MarkDeleted stamps deleted_at after the GitHub delete call succeeded.
-	// An already-deleted row is not an error.
-	MarkDeleted(ctx context.Context, id int64) error
+	// MarkDeleted stamps deleted_at. The sweep stamps it before it calls the
+	// GitHub delete, so every reader that lists unretired comments stops
+	// treating the comment as shown while the delete is in flight. It reports
+	// whether this call stamped the row: a row already marked, by another
+	// sweep or an earlier delete, or a missing row, reports false and is not
+	// an error, so only the sweep that stamped the row goes on to delete it
+	// or clear the mark.
+	MarkDeleted(ctx context.Context, id int64) (bool, error)
+
+	// UnmarkDeleted clears deleted_at on a comment whose GitHub delete did not
+	// happen, so the comment is listed as unretired again and a later sweep
+	// retries it. Only the sweep whose MarkDeleted stamped the row calls it.
+	// A row that is not marked deleted is not an error.
+	UnmarkDeleted(ctx context.Context, id int64) error
 }
 
 // ApplyOperationStore manages per-(apply, deployment, operation_key) child rows

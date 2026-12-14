@@ -99,9 +99,10 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 	// landed the source table still exists and is quarantined again under a
 	// new destination; if it landed the recorded copy exists and the replay
 	// skips the table. A new destination is added to the record rather than
-	// replacing it, because the abandoned RENAME can still be queued on the
-	// server when the replay records its own, and then lands at the older
-	// destination while the replay's RENAME finds no table.
+	// replacing it, so a retry never loses the destination of a RENAME that
+	// may yet land. A move holds the cleanup lock until its RENAME ends, so
+	// the replay's record waits for an abandoned RENAME on the same server to
+	// finish, and the earlier destination stays recorded in case it landed.
 	moved, err := pendingdrops.Destinations(tables, time.Now())
 	if err != nil {
 		return fmt.Errorf("quarantine DROP TABLE targets: %w", err)
@@ -349,6 +350,15 @@ func (e *Engine) recordMovedCopy(table pendingdrops.QuarantinedTable) {
 		QuarantineSchema: table.QuarantineSchema,
 		QuarantineTable:  table.QuarantineTable,
 		DropID:           dropID,
+	}
+	if quarantinedAt, ok := pendingdrops.ParseTimestamp(table.QuarantineTable); ok {
+		moved.QuarantinedAt = quarantinedAt
+	} else {
+		e.logger.Warn("moved copy name carries no quarantine time; its pending drop is recorded without one",
+			"database", table.SchemaName,
+			"table", table.TableName,
+			"quarantine_table", table.QuarantineTable,
+		)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()

@@ -10,6 +10,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
@@ -70,6 +73,15 @@ func TestGRPCClientDropPendingDrop(t *testing.T) {
 		require.ErrorIs(t, err, ErrPendingDropsUnsupported)
 		assert.NotErrorIs(t, err, ErrPendingDropDropUnimplemented)
 	})
+	t.Run("a request that names no copy is the caller's to fix", func(t *testing.T) {
+		answering := &pendingDropDroppingClient{err: fmt.Errorf("%w: drop_id is required for table 20261208143022123_users", ErrInvalidPendingDropDropRequest)}
+		client := newRetryTestClient(t, NewServer(answering, logger))
+		_, err := client.DropPendingDrop(t.Context(), req)
+		require.ErrorIs(t, err, ErrInvalidPendingDropDropRequest)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		assert.ErrorContains(t, err, "drop_id is required")
+		assert.NotContains(t, err.Error(), "see data plane logs")
+	})
 	t.Run("a data plane that predates the RPC", func(t *testing.T) {
 		client := newRetryTestClient(t, &ternv1.UnimplementedTernServer{})
 		_, err := client.DropPendingDrop(t.Context(), req)
@@ -114,7 +126,7 @@ func TestLocalClientDropPendingDropRefusesEnginesWithoutAQuarantine(t *testing.T
 	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
-			_, err := client.DropPendingDrop(t.Context(), &ternv1.DropPendingDropRequest{Database: "shop"})
+			_, err := client.DropPendingDrop(t.Context(), &ternv1.DropPendingDropRequest{Database: "shop", SourceSchema: "shop_eu", Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"})
 			require.ErrorIs(t, err, ErrPendingDropsUnsupported)
 		})
 	}
@@ -150,6 +162,35 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 		assert.Equal(t, "server-1", resp.GetServerIdentity())
 		assert.Equal(t, "refunds", resp.GetCopy().GetSourceTable())
 		assert.Equal(t, int64(72*60*60), resp.GetRetentionSeconds(), "the answer says when this deployment drops a copy")
+	})
+	t.Run("the server the caller expects reaches the engine", func(t *testing.T) {
+		client, eng := newClient(map[string]string{
+			PendingDropsRetentionMetadataKey: "72h0m0s",
+			PendingDropsExpiryMetadataKey:    PendingDropsCleanupDrops,
+		})
+		pinned := proto.Clone(req).(*ternv1.DropPendingDropRequest)
+		pinned.ExpectedServerIdentity = "server-1"
+		_, err := client.DropPendingDrop(t.Context(), pinned)
+		require.NoError(t, err)
+		require.NotNil(t, eng.dropped)
+		assert.Equal(t, "server-1", eng.dropped.ExpectedServerIdentity)
+	})
+	t.Run("a request that names no copy never reaches the engine", func(t *testing.T) {
+		for name, mutate := range map[string]func(*ternv1.DropPendingDropRequest){
+			"no table":         func(r *ternv1.DropPendingDropRequest) { r.Table = "" },
+			"no source schema": func(r *ternv1.DropPendingDropRequest) { r.SourceSchema = "" },
+			"no drop id":       func(r *ternv1.DropPendingDropRequest) { r.DropId = "" },
+		} {
+			client, eng := newClient(map[string]string{
+				PendingDropsRetentionMetadataKey: "72h0m0s",
+				PendingDropsExpiryMetadataKey:    PendingDropsCleanupDrops,
+			})
+			bad := proto.Clone(req).(*ternv1.DropPendingDropRequest)
+			mutate(bad)
+			_, err := client.DropPendingDrop(t.Context(), bad)
+			require.ErrorIs(t, err, ErrInvalidPendingDropDropRequest, name)
+			assert.Nil(t, eng.dropped, "%s: the engine is never asked", name)
+		}
 	})
 	t.Run("a target this deployment's cleaner skips drops under the deployment's expiry", func(t *testing.T) {
 		client, eng := newClient(map[string]string{

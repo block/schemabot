@@ -137,6 +137,8 @@ func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDro
 		DropID:       req.DropID,
 		Retention:    req.Retention,
 		Cleanup:      cleanupMode(req.Cleanup),
+
+		ExpectedServerIdentity: req.ExpectedServerIdentity,
 	})
 	out := &engine.DropPendingDropResult{ServerIdentity: serverIdentity}
 	if result != nil {
@@ -172,13 +174,14 @@ func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendin
 	}
 	defer utils.CloseAndLog(db)
 	result, err := pendingdrops.Settle(ctx, db, e.logger, pendingdrops.SettleRequest{
-		Database:     req.Database,
-		Environment:  req.Environment,
-		SourceSchema: req.SourceSchema,
-		SourceTable:  req.SourceTable,
-		DropID:       req.DropID,
-		Mode:         mode,
-		Record:       req.Record,
+		Database:               req.Database,
+		Environment:            req.Environment,
+		SourceSchema:           req.SourceSchema,
+		SourceTable:            req.SourceTable,
+		DropID:                 req.DropID,
+		Mode:                   mode,
+		Record:                 req.Record,
+		ExpectedServerIdentity: req.ExpectedServerIdentity,
 	})
 	out := &engine.SettlePendingDropResult{ServerIdentity: serverIdentity}
 	if err != nil {
@@ -329,7 +332,8 @@ func cleanupMode(cleanup engine.PendingDropsCleanup) pendingdrops.CleanupMode {
 	}
 }
 
-// dropRefusals maps each refusal pendingdrops.Drop returns to the engine
+// dropRefusals maps each refusal pendingdrops.Drop and pendingdrops.Prune
+// return, and each reason Prune gives for a kept record, to the engine
 // refusal that says the same thing.
 var dropRefusals = []struct {
 	cause, refusal error
@@ -340,7 +344,9 @@ var dropRefusals = []struct {
 	{pendingdrops.ErrCopyNotExpired, engine.ErrPendingDropNotExpired},
 	{pendingdrops.ErrCleanupOff, engine.ErrPendingDropCleanupOff},
 	{pendingdrops.ErrCleanupDryRun, engine.ErrPendingDropCleanupDryRun},
-	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning}, {pendingdrops.ErrCopyStillPresent, engine.ErrPendingDropCopyPresent},
+	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning},
+	{pendingdrops.ErrCopyStillPresent, engine.ErrPendingDropCopyPresent},
+	{pendingdrops.ErrServerChanged, engine.ErrPendingDropServerChanged},
 }
 
 // dropRefusal returns a refusal as the engine refusal that says the same
@@ -436,5 +442,6 @@ func pendingDrop(copied pendingdrops.Copy) engine.PendingDrop {
 		ApplyIdentifier:  copied.ApplyIdentifier,
 		Rows:             copied.Rows,
 		Bytes:            copied.Bytes,
+		Recorded:         copied.Recorded,
 	}
 }

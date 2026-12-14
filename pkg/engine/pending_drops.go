@@ -44,7 +44,10 @@ type PendingDropQuarantine interface {
 	// same server lock, and concludes that it landed, never ran, or lost its
 	// copy outside SchemaBot. A landed move's copy is marked recorded, so
 	// every cleaner leaves it to the caller. In final mode a move that has
-	// not run is fenced, so it can never land afterwards. A settle with no
+	// not run is fenced. A fence covers only a move that starts after it
+	// and reads the fence; a rename the server already has queued can still
+	// land, so the caller settles again before it treats the move as never
+	// run for good. A settle with no
 	// move left to settle, or that meets the lock held, changes nothing and
 	// returns a *PendingDropRefusedError. It returns a result whenever it
 	// reached the server, with an error too when it refused.
@@ -56,7 +59,11 @@ type PendingDropQuarantine interface {
 	// is gone, and keeps any other, saying why. A prune the deployment's
 	// cleanup does not allow, or that meets the lock held, changes nothing
 	// and returns a *PendingDropRefusedError. It returns a result whenever it
-	// reached the server, with an error too when it refused.
+	// reached the server, with an error too when it refused. A prune that
+	// fails part-way returns the records it finished with the error, in
+	// request order: their outcomes are final, and the records after them
+	// are untouched and safe to name again. A request names at most
+	// MaxPrunePendingDropRecords records.
 	PrunePendingDropRecords(ctx context.Context, req *PrunePendingDropRecordsRequest) (*PrunePendingDropRecordsResult, error)
 }
 
@@ -81,6 +88,9 @@ type PendingDrop struct {
 	// Rows and Bytes are the engine's estimates of the table's size.
 	Rows  int64
 	Bytes int64
+	// Recorded is true when a control plane recorded the table as a copy it
+	// expires itself, so the deployment's expiry, not its cleaner, drops it.
+	Recorded bool
 }
 
 // MovedCopy is one table a schema change moved into its target's quarantine
@@ -95,6 +105,9 @@ type MovedCopy struct {
 	// DropID is the drop the copy belongs to, from PendingDropID, or empty
 	// when the schema change names no apply to derive one from.
 	DropID string
+	// QuarantinedAt is when the copy was made, read from the timestamp its
+	// name carries, or zero when the engine cannot tell.
+	QuarantinedAt time.Time
 }
 
 // RestorePendingDropRequest names a drop and the schemas its copies may be
@@ -173,6 +186,9 @@ type DropPendingDropRequest struct {
 	// does with one past it. Only PendingDropsCleanupDrops drops.
 	Retention time.Duration
 	Cleanup   PendingDropsCleanup
+	// ExpectedServerIdentity, when set, is the server the caller expects the
+	// copy to be on. The drop refuses, changing nothing, on any other server.
+	ExpectedServerIdentity string
 }
 
 // DropPendingDropResult is what a drop removed.
@@ -210,6 +226,9 @@ var (
 	// ErrPendingDropCopyPresent is a record a prune keeps because its copy
 	// is still in the quarantine and nothing has finished with it.
 	ErrPendingDropCopyPresent = errors.New("the copy is still in the quarantine")
+	// ErrPendingDropServerChanged is a target that reached a server other
+	// than the one the caller expects to hold the copy.
+	ErrPendingDropServerChanged = errors.New("the target reached a server other than the expected one")
 )
 
 // PendingDropSettleMode says what a settle may conclude about a move that
@@ -259,6 +278,11 @@ type SettlePendingDropRequest struct {
 	// so every cleaner leaves its copy to the caller. Only a caller whose
 	// plane expires recorded copies sets it.
 	Record bool
+	// ExpectedServerIdentity, when set, is the server identity the caller
+	// expects the move's server to have. The settle is refused with
+	// ErrPendingDropServerChanged, changing nothing, when the target reaches
+	// another server.
+	ExpectedServerIdentity string
 }
 
 // SettlePendingDropResult is what a settle concluded.
@@ -268,8 +292,8 @@ type SettlePendingDropResult struct {
 	Outcome        PendingDropSettleOutcome
 	// Copy is the copy a landed move made. It is zero for any other outcome.
 	Copy PendingDrop
-	// Fenced reports that this settle wrote the fence that keeps the move
-	// from running later.
+	// Fenced reports that this settle wrote or marked the fence. A fence
+	// covers only a move that starts after it and reads the fence.
 	Fenced bool
 }
 
@@ -280,12 +304,14 @@ type PendingDropRecord struct {
 	DropID string
 }
 
-// MaxPendingDropPruneRecords is the most records one prune names, so one
-// call holds the server's lock for a bounded time.
-const MaxPendingDropPruneRecords = 500
+// MaxPrunePendingDropRecords is the most records one prune may name, so one
+// call holds the server's cleanup lock for a bounded time. A caller with more
+// records splits them across calls.
+const MaxPrunePendingDropRecords = 500
 
 // PrunePendingDropRecordsRequest names the records of copies the caller has
-// finished with, and the policy of the deployment that governs them.
+// finished with, and the policy of the deployment that governs them. It
+// names at most MaxPrunePendingDropRecords records.
 type PrunePendingDropRecordsRequest struct {
 	Credentials *Credentials
 	// Database and Environment are the database and environment the prune
@@ -323,7 +349,8 @@ type PrunedPendingDropRecord struct {
 }
 
 // PrunePendingDropRecordsResult reports each record in the order the
-// request named them.
+// request named them. With an error that is not a refusal, it holds only the
+// records the prune finished with before it failed.
 type PrunePendingDropRecordsResult struct {
 	// ServerIdentity names the server the prune reached.
 	ServerIdentity string

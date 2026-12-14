@@ -96,6 +96,7 @@ func TestApplyOutcomePublishTokenClearsOnlyWhenTheCheckRunShowsIt(t *testing.T) 
 	t.Run("a fold that writes the aggregate clears the token", func(t *testing.T) {
 		h, mux, store, apply, writes := newOutcomeTokenFixture(t, nonAggregateConfig(), "staging")
 		serveHeadSHA(t, mux, "abc123")
+		servePRWithoutSchemaFiles(t, mux)
 
 		h.publishOutcomeForTest(t, apply)
 
