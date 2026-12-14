@@ -4408,7 +4408,7 @@ schemabot apply -e staging --allow-unsafe
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--drop-hidden-tables <names>` one-time MySQL cleanup (plan and apply with `-d` and `-e`), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -4440,7 +4440,7 @@ That command wasn't recognized. Available commands:
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--drop-hidden-tables <names>` one-time MySQL cleanup (plan and apply with `-d` and `-e`), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -5055,7 +5055,7 @@ That command wasn't recognized. Available commands:
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--drop-hidden-tables <names>` one-time MySQL cleanup (plan and apply with `-d` and `-e`), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->

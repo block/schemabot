@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
@@ -896,45 +897,12 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 			fmt.Errorf("validate schema environments: %w", err))
 	}
 
-	prNumber := int32(pr)
-	planReq := api.PlanRequest{
-		Database:          schemaResult.Database,
-		Environment:       req.Environment,
-		Type:              schemaResult.Type,
-		SchemaFiles:       schemaResult.SchemaFiles,
-		Repository:        repo,
-		PullRequest:       &prNumber,
-		HeadSHA:           &schemaResult.HeadSHA,
-		SchemaPath:        schemaResult.SchemaPath,
-		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-		IgnoreTables:      schemaResult.IgnoreTables,
-		DropTables:        schemaResult.DropTables,
-		SourceTrusted:     true,
-	}
-
-	// The databases sharing this one's schema must agree on who owns each
-	// table before it plans, exactly as a PR plan requires.
-	if _, err := h.verifySharedSchemaIgnoreLists(prCtx, client, repo, pr, req.Environment, action.Plan, schemaResult, nil); err != nil {
-		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
-			fmt.Errorf("verify shared schema ignore lists: %w", err))
-	}
-	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(prCtx, planReq, repo, pr)
+	planned, err := h.planMergeGateTarget(prCtx, client, schemaResult, check)
 	if err != nil {
-		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
-			fmt.Errorf("re-plan against changed schema: %w", err))
+		return h.blockCheckForFailedRefresh(prCtx, client, req, check, err)
 	}
 
-	// Roll up every deployment's diff against the refreshed plan so drift on a
-	// non-primary deployment fails the check closed, exactly as at review time.
-	drift, driftPreview := h.reviewTimeDrift(prCtx, planReq, planProto, planResp, repo, pr)
-	drift.planOrder = planOrder
-	if drift.admissionErr != nil {
-		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
-			fmt.Errorf("admit re-planned rollout: %w", drift.admissionErr))
-	}
-
-	sha, _, write, err := h.upsertPlanCheckRecord(prCtx, client, repo, pr, schemaResult, planResp, req.Environment, drift, mergeGateNote(req))
+	sha, _, write, err := h.upsertPlanCheckRecord(prCtx, client, repo, pr, schemaResult, planned.response, req.Environment, planned.drift, mergeGateNote(req))
 	if err != nil {
 		if errors.Is(err, errPlanCheckHeadStale) {
 			// A racing synchronize replaced the PR head mid-refresh; its own
@@ -983,15 +951,63 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		return nil
 	}
 	h.updateAggregateCheck(prCtx, client, repo, pr, sha)
-	h.postPlanCommentWhenReplanChanged(prCtx, client, req, schemaResult, planReq, planResp, drift, driftPreview)
+	h.postPlanCommentWhenReplanChanged(prCtx, client, req, schemaResult, planned.request, planned.response, planned.drift, planned.preview)
 
 	h.logger.Info("merge gate re-planned sibling PR against the changed schema",
 		"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", sha,
 		"environment", req.Environment, "database_type", req.DatabaseType,
 		"database", req.DatabaseName, "requested_by", req.RequestedBy,
-		"has_changes", planResp.HasChanges())
+		"has_changes", planned.response.HasChanges())
 	metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeRefreshed)
 	return nil
+}
+
+type mergeGateTargetPlan struct {
+	request  api.PlanRequest
+	response *apitypes.PlanResponse
+	drift    reviewDriftOutcome
+	preview  *templates.DeploymentDriftData
+}
+
+// planMergeGateTarget plans the current declarative schema across the environment.
+func (h *Handler) planMergeGateTarget(ctx context.Context, client *ghclient.InstallationClient, schemaResult *ghclient.SchemaRequestResult, check *storage.Check) (mergeGateTargetPlan, error) {
+	repo, pr := check.Repository, check.PullRequest
+	prNumber := int32(pr)
+	planReq := api.PlanRequest{
+		Database:          schemaResult.Database,
+		Environment:       check.Environment,
+		Type:              schemaResult.Type,
+		SchemaFiles:       schemaResult.SchemaFiles,
+		Repository:        repo,
+		PullRequest:       &prNumber,
+		HeadSHA:           &schemaResult.HeadSHA,
+		SchemaPath:        schemaResult.SchemaPath,
+		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
+		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
+		IgnoreTables:      schemaResult.IgnoreTables,
+		DropTables:        schemaResult.DropTables,
+		SourceTrusted:     true,
+	}
+
+	// The databases sharing this one's schema must agree on who owns each
+	// table before it plans, exactly as a PR plan requires.
+	if _, err := h.verifySharedSchemaIgnoreLists(ctx, client, repo, pr, check.Environment, action.Plan, schemaResult, nil); err != nil {
+		return mergeGateTargetPlan{}, fmt.Errorf("verify shared schema ignore lists: %w", err)
+	}
+	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+	if err != nil {
+		return mergeGateTargetPlan{}, fmt.Errorf("re-plan against changed schema: %w", err)
+	}
+
+	// Roll up every deployment's diff against the refreshed plan so drift on a
+	// non-primary deployment fails the check closed, exactly as at review time.
+	drift, driftPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
+	drift.planOrder = planOrder
+	if drift.admissionErr != nil {
+		return mergeGateTargetPlan{}, fmt.Errorf("admit re-planned rollout: %w", drift.admissionErr)
+	}
+
+	return mergeGateTargetPlan{request: planReq, response: planResp, drift: drift, preview: driftPreview}, nil
 }
 
 // blockCheckForFailedRefresh fails a sibling PR's stored check state closed

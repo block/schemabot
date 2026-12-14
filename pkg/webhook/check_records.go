@@ -42,9 +42,12 @@ const (
 // could not be confirmed to match). summary explains why for the check's Change
 // column and logs.
 type reviewDriftOutcome struct {
-	admissionErr error
-	state        reviewDriftState
-	summary      string
+	hiddenDropErr error
+	// verifiedApply is the completed mixed apply whose check this plan may settle.
+	verifiedApply *storage.Apply
+	admissionErr  error
+	state         reviewDriftState
+	summary       string
 	// work is how many rollout members still need the change, read from the
 	// same rollup. The primary plan speaks only for the primary, so a
 	// primary already at the desired schema says nothing about members planned
@@ -283,6 +286,9 @@ var errPlanCheckHeadStale = errors.New("plan head is no longer the PR's current 
 // No per-database GitHub Check Run is created — only the aggregate is visible on the PR.
 // Returns the commit SHA used for the plan. Failures are non-fatal.
 func (h *Handler) storePlanCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, drift reviewDriftOutcome) (string, error) {
+	if len(planResp.HiddenTableDrops) > 0 {
+		return "", nil
+	}
 	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planResp, environment, drift, "")
 	return headSHA, err
 }
@@ -627,9 +633,15 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 		PlanRefused:            planOnlyRefused(refused, len(planResp.Errors) > 0, driftBlocked),
 	}
 	var stored bool
-	if driftBlocked && len(drift.preserve) > 0 {
+	switch {
+	case drift.verifiedApply != nil:
+		check.PlannedThroughRequestID = drift.planOrder.ThroughRequestID
+		stored, err = h.service.Storage().Checks().CompleteForApply(ctx, check, drift.verifiedApply)
+		// Ownership-preserving completion can keep a newer reconciliation block.
+		headSHA = check.HeadSHA
+	case driftBlocked && len(drift.preserve) > 0:
 		stored, err = h.service.Storage().Checks().UpsertGuardBlock(ctx, check, drift.preserve)
-	} else {
+	default:
 		stored, err = h.service.Storage().Checks().UpsertPlanResult(ctx, check, drift.planDriftState(), drift.planOrder)
 	}
 	if errors.Is(err, storage.ErrCheckPlannedThroughNewerRequest) {
@@ -1010,7 +1022,20 @@ func checkHeldByApply(check *storage.Check, apply *storage.Apply) bool {
 	return check.Status == checkStatusInProgress && check.ApplyID == apply.ID
 }
 
+// A mixed apply can report failure from the ordinary lifecycle. The durable
+// declarative refresh owns its successful completion.
+func applyLifecycleWritesCheck(apply *storage.Apply) bool {
+	opts := apply.GetOptions()
+	if !opts.HiddenTableCleanup {
+		return true
+	}
+	return opts.HiddenTableCleanupOwnsCheck && !state.IsState(apply.State, state.Apply.Completed)
+}
+
 func (h *Handler) storeApplyResult(ctx context.Context, repo string, pr int, apply *storage.Apply, write applyResultWrite) (bool, error) {
+	if !applyLifecycleWritesCheck(apply) {
+		return false, nil
+	}
 	markActionRequired := h.service.Storage().Checks().MarkActionRequiredForApply
 	if write == applyResultWhileHeld {
 		markActionRequired = h.service.Storage().Checks().MarkActionRequiredForHeldApply

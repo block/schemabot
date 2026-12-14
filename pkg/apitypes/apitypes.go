@@ -1066,6 +1066,8 @@ type PlanRequest struct {
 	// name. The stored plan records the list, so every re-plan of the plan
 	// proposes the same drops.
 	DropTables []string `json:"drop_tables,omitempty"`
+	// DropHiddenTables is the one-time command list for this plan.
+	DropHiddenTables []string `json:"drop_hidden_tables,omitempty"`
 	// GroupedExecution reports whether an apply of this plan will hand the
 	// engine every ALTER at once or one table at a time. Engines predicting what
 	// an apply will do to unfinished work already on the target need the
@@ -1153,6 +1155,9 @@ type ControlRequest struct {
 
 // PlanResponse is the HTTP response for POST /api/plan.
 type PlanResponse struct {
+	// HiddenTableDrops identifies the command list and where each name matched.
+	HiddenTableDrops []HiddenTableDrop `json:"hidden_table_drops,omitempty"`
+
 	PlanID       string `json:"plan_id"`
 	Database     string `json:"database,omitempty"`
 	DatabaseType string `json:"database_type,omitempty"`

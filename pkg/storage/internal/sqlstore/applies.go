@@ -1042,6 +1042,9 @@ func (s *applyStore) CreateWithGroupedOperations(ctx context.Context, apply *sto
 		if err := insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups); err != nil {
 			return err
 		}
+		if err := s.claimCheckForNewApply(ctx, tx, apply, applyID); err != nil {
+			return err
+		}
 		if !apply.RecordsPendingDrops {
 			return nil
 		}

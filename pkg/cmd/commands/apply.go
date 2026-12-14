@@ -43,6 +43,8 @@ type ApplyCmd struct {
 	NoLock       bool          `help:"Don't hold a database lock during the operation" name:"no-lock"`
 	Output       OutputFormat  `short:"o" help:"Output format" default:"interactive" enum:"interactive,log,json"`
 	LogHeartbeat time.Duration `help:"Interval between progress heartbeats in log mode" default:"10s" name:"log-heartbeat"`
+
+	DropHiddenTables hiddenTableDropList `name:"drop-hidden-tables" help:"Drop these exact hidden MySQL tables once (comma-separated names beginning with _)"`
 }
 
 // Run executes the apply command.
@@ -111,7 +113,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 			// The apply refuses the members its rollout lists as needing
 			// attention or as refused, and shows every member's plan before
 			// it prompts.
-			storage.GroupsEngineExecution(cfg.Type, cmd.DeferCutover), client.PlanNarrowing{Target: cmd.Target, Shards: cmd.Shards}, true)
+			storage.GroupsEngineExecution(cfg.Type, cmd.DeferCutover), client.PlanNarrowing{Target: cmd.Target, Shards: cmd.Shards, DropHiddenTables: cmd.DropHiddenTables}, true)
 		return planErr
 	})
 	if err != nil {
@@ -138,6 +140,13 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// Check for errors
 	if len(planResult.Errors) > 0 {
 		return planErrorsRefusal("plan", planResult.Errors, cmd.Output)
+	}
+
+	if unmatched := planResult.UnmatchedHiddenTables(); len(unmatched) > 0 {
+		if cmd.Output != OutputFormatJSON {
+			OutputPlanResult(planResult, cfg.Database, cmd.Environment, cmd.SchemaDir, true)
+		}
+		return fmt.Errorf("--drop-hidden-tables entries absent across the selected scope: %s", ui.TerminalSafeLine(strings.Join(unmatched, ", ")))
 	}
 
 	// An apply runs on every member of a rollout, and one the server could
@@ -225,7 +234,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	// Check for unsafe changes
-	if len(planResult.RolloutUnsafeChanges()) > 0 && !cmd.AllowUnsafe {
+	if !cmd.AllowUnsafe && (len(planResult.RolloutUnsafeChanges()) > 0 || len(cmd.DropHiddenTables) > 0) {
 		return blockUnsafeApply(planResult, cfg.Database, cmd.Environment, cfg.SchemaDir, cmd.Target, cmd.Override, cmd.Output)
 	}
 
@@ -755,6 +764,9 @@ func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, 
 			shards[i] = initShellArg(ui.TerminalSafeLine(shard))
 		}
 		retry = append(retry, "--shard="+strings.Join(shards, ","))
+	}
+	if names := apitypes.HiddenTableDropNames(planResult.HiddenTableDrops); len(names) > 0 {
+		retry = append(retry, "--drop-hidden-tables", initShellArg(ui.TerminalSafeLine(strings.Join(names, ","))))
 	}
 	retry = append(retry, "--allow-unsafe")
 	switch {

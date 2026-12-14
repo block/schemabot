@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
@@ -58,6 +59,9 @@ type CommandSpec struct {
 	// `--shard=-80`.
 	SupportsShards bool
 
+	// SupportsHiddenTableDrops enables the one-time MySQL cleanup list.
+	SupportsHiddenTableDrops bool
+
 	// SupportsOverride means `--override "<reason>"` is recognized: the
 	// command asks for a freeze override when a freeze refuses it. Rollback,
 	// revert and the pinned rollback skip the freeze gate, so they never take
@@ -80,10 +84,10 @@ type CommandSpec struct {
 // the start of "apply-confirm".
 var commandSpecs = []CommandSpec{
 	{Name: action.Help},
-	{Name: action.Plan, RequiresEnv: true, SupportsDB: true, SupportsTarget: true, SupportsShards: true},
+	{Name: action.Plan, RequiresEnv: true, SupportsDB: true, SupportsTarget: true, SupportsShards: true, SupportsHiddenTableDrops: true},
 	{Name: action.Apply, RequiresEnv: true, SupportsDB: true,
 		SupportsSkipRevert: true, SupportsDeferCutover: true,
-		SupportsAllowUnsafe: true, SupportsTarget: true, SupportsShards: true, SupportsOverride: true},
+		SupportsAllowUnsafe: true, SupportsTarget: true, SupportsShards: true, SupportsOverride: true, SupportsHiddenTableDrops: true},
 	{Name: action.ApplyConfirm, RequiresEnv: true, SupportsDB: true,
 		SupportsSkipRevert: true, SupportsDeferCutover: true, SupportsAllowUnsafe: true, SupportsOverride: true},
 	{Name: action.Unlock, SupportsDB: true, SupportsForce: true},
@@ -225,7 +229,8 @@ type CommandResult struct {
 	// Shards are the --shard values, in the order typed: the shards of the
 	// environment's one target a plan or apply is narrowed to. The server
 	// checks each one against the plan.
-	Shards []string
+	Shards           []string
+	DropHiddenTables []string
 	// Override is the raw --override value, a reason for a freeze override;
 	// OverrideGiven reports the flag was present, so a blank one can be
 	// refused. The dispatcher validates it (api.ValidateOverrideReason).
@@ -354,7 +359,8 @@ var valueFlags = map[string]string{
 	"--tenant": "-t",
 	"--target": "--target",
 	// The value may be quoted; see splitCommandWords.
-	overrideFlag: overrideFlag,
+	overrideFlag:        overrideFlag,
+	hiddenTableDropFlag: hiddenTableDropFlag,
 }
 
 // firstDirective returns the first line that opens with `schemabot` and is
@@ -394,8 +400,10 @@ const overrideFlag = "--override"
 // `--shard=-80,80-c0`; after a space it would read as a flag.
 const shardFlag = "--shard"
 
+const hiddenTableDropFlag = "--drop-hidden-tables"
+
 // splitCommandWords splits the text after `schemabot` into words exactly as
-// strings.Fields does, except that the value of --override may be wrapped in
+// strings.Fields does, except that --override and --drop-hidden-tables may be wrapped in
 // double or straight single quotes, as `--override "fix the index"` or
 // `--override="fix the index"`, and then comes out as one word, unquoted.
 // bound marks the index of each such value, quoted or after `=`, so a reason
@@ -412,9 +420,9 @@ func splitCommandWords(s string) (words []string, bound map[int]bool, badQuote b
 		word, lower := rest[:end], strings.ToLower(rest[:end])
 		rest = rest[end:]
 		switch {
-		case lower == overrideFlag:
+		case lower == overrideFlag || lower == hiddenTableDropFlag:
 			words = append(words, word)
-			if value, after, ok, bad := cutQuoted(strings.TrimLeftFunc(rest, unicode.IsSpace)); ok {
+			if value, after, ok, bad := cutPlanFlagValue(lower, strings.TrimLeftFunc(rest, unicode.IsSpace)); ok {
 				bound[len(words)] = true
 				words, rest, badQuote = append(words, value), after, badQuote || bad
 			}
@@ -422,10 +430,10 @@ func splitCommandWords(s string) (words []string, bound map[int]bool, badQuote b
 			words = append(words, word[:len(shardFlag)])
 			bound[len(words)] = true
 			words = append(words, word[len(shardFlag)+1:])
-		case strings.HasPrefix(lower, overrideFlag+"="):
-			words = append(words, word[:len(overrideFlag)])
-			value := word[len(overrideFlag)+1:]
-			if quoted, after, ok, bad := cutQuoted(value + rest); ok {
+		case strings.HasPrefix(lower, overrideFlag+"=") || strings.HasPrefix(lower, hiddenTableDropFlag+"="):
+			flag, value, _ := strings.Cut(word, "=")
+			words = append(words, flag)
+			if quoted, after, ok, bad := cutPlanFlagValue(strings.ToLower(flag), value+rest); ok {
 				value, rest, badQuote = quoted, after, badQuote || bad
 			}
 			bound[len(words)] = true
@@ -584,6 +592,10 @@ func (p *CommandParser) parseDirective(words []string, bound map[int]bool) direc
 	// rejected here.
 	if target, given := d.values["--target"]; given && target == "" {
 		malformed = true
+	}
+	if value, given := d.values[hiddenTableDropFlag]; given {
+		_, err := engine.NormalizeHiddenTableDrops(strings.Split(value, ","))
+		malformed = malformed || err != nil || !spec.SupportsHiddenTableDrops || d.values["-d"] == "" || d.values["-e"] == ""
 	}
 	if malformed {
 		d.kind = lineMalformed
@@ -861,6 +873,9 @@ func (p *CommandParser) applySpec(spec CommandSpec, d directive, tenant string, 
 	// Shard names, like target names, are matched exactly by the server.
 	if spec.SupportsShards {
 		result.Shards = d.shards
+	}
+	if value, given := d.values[hiddenTableDropFlag]; given {
+		result.DropHiddenTables, _ = engine.NormalizeHiddenTableDrops(strings.Split(value, ","))
 	}
 	if spec.SupportsOverride {
 		result.Override, result.OverrideGiven = d.values[overrideFlag]

@@ -411,6 +411,7 @@ type PlanCommentData struct {
 	// drop, so the comment says so rather than reading as if the table were
 	// seen and kept.
 	UnmatchedDropTables []string
+	HiddenTableDrops    []apitypes.HiddenTableDrop
 
 	// RollbackBlockers lists, per namespace, the live tables that kept the
 	// plan from saving the namespace's current schema, so an apply of the
@@ -990,6 +991,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// A branch missing newer base-branch schema changes is shown first, since
 	// it says the plan below may not be the change the PR means to make.
 	writeBaseSchema(&sb, data.BaseSchema)
+	writeHiddenTableDrops(&sb, data.HiddenTableDrops)
 	// Why this comment replaced the PR's earlier one comes next, so a reader
 	// learns why the statements differ before reading them.
 	if data.PlanChangedCause != nil {
@@ -1147,11 +1149,12 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		// --allow-unsafe: an apply that consented to unsafe changes asks for
 		// that consent again in the words every other apply instruction uses.
 		rerun := ApplyCommand(data.Environment, data.ScopedDatabase, ApplyCommandOptions{
-			Target:       data.Target,
-			Shards:       data.Shards,
-			Tenant:       data.Tenant,
-			DeferCutover: data.DeferCutover && !data.NoCutoverToDefer,
-			SkipRevert:   data.SkipRevert,
+			Target:           data.Target,
+			Shards:           data.Shards,
+			DropHiddenTables: apitypes.HiddenTableDropNames(data.HiddenTableDrops),
+			Tenant:           data.Tenant,
+			DeferCutover:     data.DeferCutover && !data.NoCutoverToDefer,
+			SkipRevert:       data.SkipRevert,
 		})
 		sb.WriteString("**Not applied** — a change gate refused this apply, and SchemaBot could not post why.\n\n")
 		sb.WriteString("Commenting the apply again retries it. If the gate still refuses it, SchemaBot posts why. If the gate now allows it, **the apply starts**.\n\n")
@@ -1175,9 +1178,13 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			// The same sentence on every paused comment, whatever paused it.
 			// The cause is a disclosure above, so the footer is only ever the
 			// decision the reader is being asked for.
-			if data.reasksUnsafeConsent() {
+			switch {
+			case len(data.HiddenTableDrops) > 0 && !data.AllowUnsafe:
+				sb.WriteString("**Confirmation required** — review the plan above, then confirm manually with `--allow-unsafe`:\n")
+				fmt.Fprintf(&sb, "```\n%s\n```\n", applyConfirmCmd)
+			case data.reasksUnsafeConsent():
 				writeUnsafeReconsentConfirmation(&sb, data, applyConfirmCmd)
-			} else {
+			default:
 				sb.WriteString("**Confirmation required** — review the plan above, then confirm manually:\n")
 				fmt.Fprintf(&sb, "```\n%s\n```\n", applyConfirmCmd)
 			}
@@ -1189,14 +1196,18 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			// happy path; the operator can still unlock from the CLI if needed.
 			sb.WriteString("**Applying now**\n")
 		}
+	case hasUnmatchedHiddenTables(data.HiddenTableDrops):
+		// The plan already discloses the names that prevent applying.
 	case data.MemberApplyRefusal != "":
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)
 	case data.applyFailsOnRefusedChange():
-		writeRefusedChangeReplan(&sb, "this plan", AppendTenantFlag(appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards), data.Tenant))
+		replan := appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards)
+		writeRefusedChangeReplan(&sb, "this plan", AppendTenantFlag(appendHiddenDropFlag(replan, apitypes.HiddenTableDropNames(data.HiddenTableDrops)), data.Tenant))
 	case data.waitingOnRunningApply():
 		writeWaitingOnRunningApply(&sb, data, false)
 	default:
 		applyCmd := appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards)
+		applyCmd = appendHiddenDropFlag(applyCmd, apitypes.HiddenTableDropNames(data.HiddenTableDrops))
 		if data.Tenant != "" {
 			applyCmd += fmt.Sprintf(" --tenant %s", data.Tenant)
 		}
@@ -1215,7 +1226,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 // a comment that offers an apply shows who can run it, so the handler checks
 // the reader's authorization only then.
 func (d PlanCommentData) OffersApply() bool {
-	return environmentHasWork(&d) && !d.IsLocked && !d.applyFailsOnRefusedChange() && !d.waitingOnRunningApply()
+	return !hasUnmatchedHiddenTables(d.HiddenTableDrops) && environmentHasWork(&d) && !d.IsLocked && !d.applyFailsOnRefusedChange() && !d.waitingOnRunningApply()
 }
 
 // OffersApply reports whether the comment offers `schemabot apply` for any
@@ -6176,6 +6187,8 @@ type ApplyCommandOptions struct {
 	AllowUnsafe  bool
 	DeferCutover bool
 	SkipRevert   bool
+
+	DropHiddenTables []string
 }
 
 // ApplyCommand renders a pasteable apply command for one environment, carrying
@@ -6217,6 +6230,7 @@ func writeRerunCommand(sb *strings.Builder, lead, consent, command, gap string) 
 // them.
 func scopedApplyCommand(baseCommand, environment, database string, opts ApplyCommandOptions) string {
 	command := appendDatabaseFlag(fmt.Sprintf("%s -e %s", baseCommand, environment), database)
+	command = appendHiddenDropFlag(command, opts.DropHiddenTables)
 	command = AppendTenantFlag(appendNarrowingFlags(command, opts.Target, opts.Shards), opts.Tenant)
 	if opts.AllowUnsafe {
 		command += " --allow-unsafe"

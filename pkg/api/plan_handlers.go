@@ -80,7 +80,8 @@ type PlanRequest struct {
 	// name. Like IgnoreTables the tables are on the target, not in the
 	// repository, so the data plane applies the list, and the stored plan
 	// records it so every re-plan of the plan proposes the same drops.
-	DropTables []string `json:"drop_tables,omitempty"`
+	DropTables       []string `json:"drop_tables,omitempty"`
+	DropHiddenTables []string `json:"drop_hidden_tables,omitempty"`
 
 	// SourceTrusted is set by the GitHub webhook path after SchemaBot has
 	// discovered the PR source itself. It is deliberately not JSON-decodable:
@@ -716,6 +717,9 @@ type ApplyRequest struct {
 	// change the primary plan does not carry: no other caller confirms them.
 	// Direct API callers cannot assert it through JSON.
 	ConfirmedMemberWork bool `json:"-"`
+	// RepositoryDropTables is the trusted PR configuration before adding the
+	// command's one-time drops. A drop listed in both still gates the PR.
+	RepositoryDropTables []string `json:"-"`
 }
 
 // handlePlan handles POST /api/plan requests.
@@ -954,6 +958,11 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		s.logger.Warn("plan request has empty schema files", "warning", warning, "database", req.Database)
 	}
 
+	var err error
+	req, err = req.withHiddenTableDrops()
+	if err != nil {
+		return nil, nil, err
+	}
 	resolvedTarget, narrowedTo, err := s.planMember(req)
 	if err != nil {
 		span.RecordError(err)
@@ -1108,7 +1117,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		ternReq.HeadSha = *req.HeadSHA
 	}
 
-	s.logger.Info("ExecutePlan: calling client.Plan",
+	s.logger.Info("ExecutePlan: planning on target",
 		"database", req.Database,
 		"type", resolvedTarget.DatabaseType,
 		"deployment", deployment,
@@ -1165,7 +1174,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	if err != nil {
 		return nil, nil, err
 	}
-	resp, err := client.Plan(ctx, ternReq)
+	resp, err := planWithHiddenDropSupport(ctx, client, ternReq, req.DropHiddenTables)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, "plan failed")
@@ -1232,6 +1241,14 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		return nil, nil, err
 	}
 
+	hiddenDrops, err := hiddenTableDropReport(req.DropHiddenTables, []DeploymentPlanDiff{{
+		Deployment: deployment, Target: resolvedTarget.Target, Engine: resp.Engine,
+		Changes: resp.Changes, Shards: resp.Shards, UnmatchedDropTables: resp.UnmatchedDropTables,
+	}}, req.Shards)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	s.normalizeExecutionVerdicts(resp, req.Database, deployment)
 
 	route := storedPlanRoute{
@@ -1264,6 +1281,8 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	}
 
 	planResp := planResponseFromProto(resp)
+	planResp.HiddenTableDrops = hiddenDrops
+	planResp.UnmatchedDropTables = withoutHiddenDropNames(planResp.UnmatchedDropTables, req.DropHiddenTables)
 	// Record the rollout member this plan was created against (the primary, or
 	// for a narrowed plan the member it names) so the review-time drift rollup
 	// can verify the baseline still maps to that member at rollup time. Both halves are needed: one deployment can address several
@@ -1659,7 +1678,16 @@ func planRow(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaCha
 		CreatedAt:             time.Now(),
 	}
 	storedPlan.RecordIgnoreTables(req.IgnoreTables)
+	if len(req.DropHiddenTables) > 0 && len(storedPlan.Namespaces) == 0 {
+		for namespace := range req.SchemaFiles {
+			storedPlan.Namespaces[namespace] = &storage.NamespacePlanData{}
+		}
+		if len(storedPlan.Namespaces) == 0 {
+			storedPlan.Namespaces["default"] = &storage.NamespacePlanData{}
+		}
+	}
 	storedPlan.RecordDropTables(req.DropTables)
+	storedPlan.RecordHiddenTableDrops(req.DropHiddenTables)
 	return storedPlan, nil
 }
 
@@ -2871,6 +2899,7 @@ func (s *Service) createStoredApply(
 ) (*storage.Apply, int64, error) {
 	now := time.Now()
 	applyOpts := storage.ApplyOptionsFromMap(options)
+	applyOpts.HiddenTableCleanup = len(plan.HiddenTableDrops()) > 0
 	// The apply runs under the policy its plan's execution verdicts were
 	// judged under, never under one the caller named in its options.
 	// Recording it here is what lets the drive that eventually runs the
@@ -2905,6 +2934,11 @@ func (s *Service) createStoredApply(
 	targets, narrowedTo, err := s.applyTargets(plan, req)
 	if err != nil {
 		return nil, 0, err
+	}
+	if applyOpts.HiddenTableCleanup {
+		if err := s.validateHiddenDropApplyScope(ctx, plan, req, targets, narrowedTo); err != nil {
+			return nil, 0, err
+		}
 	}
 	if err := refuseApplyRolloutUnrenderedByCaller(plan, req, targets, narrowedTo); err != nil {
 		return nil, 0, err
@@ -2984,7 +3018,6 @@ func (s *Service) createStoredApply(
 		InstallationID:        req.InstallationID,
 		Engine:                storage.EngineForType(plan.DatabaseType),
 		State:                 state.Apply.Pending,
-		Options:               storage.MarshalApplyOptions(applyOpts),
 		CreatedAt:             now,
 		UpdatedAt:             now,
 	}
@@ -3027,6 +3060,9 @@ func (s *Service) createStoredApply(
 	// caller was shown only the primary plan's disclosure, so for it a
 	// member's unsafe change runs only when the primary plan carries the same
 	// change.
+	if err := validateHiddenDropApply(plan, members, applyOpts.AllowUnsafe); err != nil {
+		return nil, 0, err
+	}
 	names := applyMemberDisplayNames(members)
 	for i, member := range members {
 		if err := rejectUnapplyableMemberPlan(member, names[i], plan, applyOpts); err != nil {
@@ -3064,6 +3100,10 @@ func (s *Service) createStoredApply(
 			"operation_group_count", len(groups))
 	}
 	logRolloutShape(s.logger, plan, req.Environment, members, groups, shardedFanout)
+	if err := req.prepareHiddenDropCheckClaim(apply, plan, groups, &applyOpts); err != nil {
+		return nil, 0, err
+	}
+	apply.Options = storage.MarshalApplyOptions(applyOpts)
 	if applyOpts.DeferCutover {
 		refused, err := s.deferredCutoverCapacityRefusal(ctx, plan, req.Environment, applyIdentifier, caller, groups)
 		if err != nil {
@@ -3305,11 +3345,17 @@ func (s *Service) applyTargets(plan *storage.Plan, req ApplyRequest) (targets []
 	}}
 	resolved, err := s.config.ResolveDatabaseTargets(plan.Database, req.Environment)
 	if err != nil {
+		if len(plan.HiddenTableDrops()) > 0 {
+			return nil, "", err
+		}
 		s.logger.Debug("createStoredApply: using plan's stored target; config did not resolve database targets",
 			"database", plan.Database, "environment", req.Environment, "error", err)
 		return targets, "", nil
 	}
 	if len(resolved) <= 1 {
+		if len(plan.HiddenTableDrops()) > 0 {
+			return resolved, "", nil
+		}
 		return targets, "", nil
 	}
 	if !planIsForMember(plan, resolved[0]) {
@@ -3465,7 +3511,7 @@ func rejectUnconfirmedMemberDirectExecution(member applyMember, applyPlan *stora
 	if member.Plan == applyPlan {
 		return nil
 	}
-	if table := firstDirectExecutionTable(member.Plan); table != "" {
+	if table := firstDirectExecutionTableExcept(member.Plan, applyPlan.HiddenTableDrops()); table != "" {
 		return &MemberWorkRefusedError{Err: fmt.Errorf("rollout member %s: plan %s runs table %q as direct-execution DDL, and an apply of the whole rollout from plan %s runs another target's direct-execution DDL only from a pull request apply-confirm on the comment that discloses it under that target; plan and apply the member with its target to run its own plan",
 			member.MemberID(), member.Plan.PlanIdentifier, table, applyPlan.PlanIdentifier)}
 	}
@@ -3475,9 +3521,9 @@ func rejectUnconfirmedMemberDirectExecution(member applyMember, applyPlan *stora
 // firstDirectExecutionTable returns the table of the first change the plan
 // routes to direct execution, across namespace-level and per-shard changes, or
 // "" when it routes none.
-func firstDirectExecutionTable(plan *storage.Plan) string {
+func firstDirectExecutionTableExcept(plan *storage.Plan, hiddenDrops []string) string {
 	for _, change := range plan.FlatDDLChanges() {
-		if change.DirectExecution() {
+		if change.DirectExecution() && !isRequestedHiddenDrop(hiddenDrops, change) {
 			return change.Table
 		}
 	}
@@ -3596,6 +3642,9 @@ func (c undisclosedUnsafeChange) description() string {
 func firstUndisclosedMemberUnsafeChange(primary, member *storage.Plan) (undisclosedUnsafeChange, bool) {
 	disclosed := primary.UnsafeDDLChanges()
 	for _, change := range member.UnsafeDDLChanges() {
+		if isRequestedHiddenDrop(primary.HiddenTableDrops(), change) {
+			continue
+		}
 		if slices.ContainsFunc(disclosed, func(named storage.TableChange) bool {
 			return sameUnsafeTableChange(member.DatabaseType, named, change)
 		}) {
@@ -4397,7 +4446,7 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 	// here, as a rollout member's plan is. Asking the data plane to plan it
 	// again would store whatever the target looked like by then, before
 	// SchemaBot could check it, so a plan it refused would still be stored.
-	resp := rollbackPlanFromDiff(checked)
+	resp := planResponseForDiff(checked)
 	if len(leftAlone) > 0 {
 		resp.ExemptTables = withoutRollbackScopeExemptions(resp.ExemptTables, leftAlone)
 	}
@@ -4509,10 +4558,10 @@ type rollbackPlannedChanges interface {
 	GetShards() []*ternv1.ShardPlan
 }
 
-// rollbackPlanFromDiff is the plan a rollback stores: the diff SchemaBot
+// planResponseForDiff is the plan a rollback stores: the diff SchemaBot
 // checked, under a newly minted identifier, with everything the diff
 // discloses.
-func rollbackPlanFromDiff(diff *ternv1.PlanDiffResponse) *ternv1.PlanResponse {
+func planResponseForDiff(diff *ternv1.PlanDiffResponse) *ternv1.PlanResponse {
 	return &ternv1.PlanResponse{
 		PlanId:                   engine.NewPlanID(),
 		Engine:                   diff.GetEngine(),

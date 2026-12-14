@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
+	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -79,28 +80,21 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 		return nil
 	}
 
-	stored := false
-	if state.IsState(apply.State, state.Apply.Completed) {
-		stored, err = h.updateHeldCheckRecordForApplyResult(ctx, apply.Repository, apply.PullRequest, apply)
-		if err != nil {
-			return fmt.Errorf("store outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
-		}
-	} else {
-		// Merge gate requests come only from completed applies. Any other
-		// terminal outcome is left to the apply's own terminal refresh and
-		// stale reconciliation; this path only folds what they stored.
-		h.logger.Warn("merge gate request's apply did not complete; folding the stored check state without storing the apply's outcome",
-			apply.LogAttrs()...)
+	opts := apply.GetOptions()
+	if opts.HiddenTableCleanup && !opts.HiddenTableCleanupOwnsCheck {
+		return h.safeRefreshPRPlanForTarget(ctx, req, check, true, false, newDefaultTipMemo())
 	}
 
-	installationID := apply.InstallationID
-	if installationID == 0 {
-		installationID, err = h.resolveRepoWebhookInstallation(ctx, apply.Repository)
-		if err != nil {
-			return fmt.Errorf("resolve installation to publish outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
-		}
+	stored, err := h.storeOriginatingApplyOutcome(ctx, mixedApplyVerification{request: req, check: check, apply: apply})
+	if err != nil {
+		return fmt.Errorf("store outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
 	}
-	prCtx, cancel, client, err := h.commandBootstrap(ctx, apply.Repository, installationID)
+
+	return h.publishStoredOriginatingApplyOutcome(ctx, apply, stored)
+}
+
+func (h *Handler) publishStoredOriginatingApplyOutcome(ctx context.Context, apply *storage.Apply, stored bool) error {
+	prCtx, cancel, client, err := h.bootstrapOriginatingApply(ctx, apply)
 	defer cancel()
 	if err != nil {
 		return fmt.Errorf("bootstrap GitHub client to publish outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
@@ -117,7 +111,7 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 	// Reload on every attempt, not only when this one stored the outcome: an
 	// earlier attempt may have stored it and then failed to fold, and the
 	// re-plan below decides from the row as it stands now.
-	check, err = h.service.Storage().Checks().Get(prCtx, apply.Repository, apply.PullRequest, apply.Environment, apply.DatabaseType, apply.Database)
+	check, err := h.service.Storage().Checks().Get(prCtx, apply.Repository, apply.PullRequest, apply.Environment, apply.DatabaseType, apply.Database)
 	if err != nil {
 		return fmt.Errorf("reload stored check state for apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
 	}
@@ -142,8 +136,43 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 	h.logger.Info("merge gate published the apply's outcome on every environment's aggregate Check Run of the originating PR",
 		append(apply.LogAttrs(), "head_sha", sha, "stored_outcome", stored)...)
 
-	h.replanAfterTerminalApply(apply, check, prInfo)
+	if !apply.GetOptions().HiddenTableCleanupOwnsCheck {
+		h.replanAfterTerminalApply(apply, check, prInfo)
+	}
 	return nil
+}
+
+// storeOriginatingApplyOutcome settles a check after its apply completes.
+func (h *Handler) storeOriginatingApplyOutcome(ctx context.Context, outcome mixedApplyVerification) (bool, error) {
+	apply := outcome.apply
+	if !state.IsState(apply.State, state.Apply.Completed) {
+		// Other terminal outcomes are handled by the apply lifecycle or stale reconciliation.
+		return false, nil
+	}
+	if !apply.GetOptions().HiddenTableCleanupOwnsCheck {
+		return h.updateHeldCheckRecordForApplyResult(ctx, apply.Repository, apply.PullRequest, apply)
+	}
+	if !checkHeldByApply(outcome.check, apply) {
+		return false, nil
+	}
+	prCtx, cancel, client, err := h.bootstrapOriginatingApply(ctx, apply)
+	defer cancel()
+	if err != nil {
+		return false, err
+	}
+	return false, h.verifyCompletedMixedApply(prCtx, client, outcome)
+}
+
+func (h *Handler) bootstrapOriginatingApply(ctx context.Context, apply *storage.Apply) (context.Context, context.CancelFunc, *ghclient.InstallationClient, error) {
+	installationID := apply.InstallationID
+	if installationID == 0 {
+		resolvedID, err := h.resolveRepoWebhookInstallation(ctx, apply.Repository)
+		if err != nil {
+			return ctx, func() {}, nil, fmt.Errorf("resolve GitHub installation: %w", err)
+		}
+		installationID = resolvedID
+	}
+	return h.commandBootstrap(ctx, apply.Repository, installationID)
 }
 
 // aggregateFoldNeedsAnotherPass reports whether a fold that returned no error

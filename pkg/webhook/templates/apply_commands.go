@@ -8,6 +8,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ui"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/state"
@@ -224,6 +225,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 	writePlanAttribution(&sb, data)
 	sb.WriteString("\n")
 	writePlanFreezes(&sb, data.Environment, data.Freezes)
+	writeHiddenTableDrops(&sb, data.HiddenTableDrops)
 
 	// Count and show changes, every target's when the apply runs them.
 	summary := data
@@ -258,7 +260,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 	if data.Tenant != "" {
 		applyCmd += fmt.Sprintf(" --tenant %s", data.Tenant)
 	}
-	writeUnsafeChangesRejection(&sb, data, "Apply rejected", applyCmd, true)
+	writeUnsafeChangesRejection(&sb, data, "Apply rejected", appendHiddenDropFlag(applyCmd, apitypes.HiddenTableDropNames(data.HiddenTableDrops)), true)
 
 	return appendAgentHint(offerSupportChannel(sb.String()), data.AgentHint)
 }
