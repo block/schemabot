@@ -202,7 +202,7 @@ func TestCLI_Status_AfterReachesPastTheCap(t *testing.T) {
 	assert.Equal(t, 1, statusApplyRowCount(nextOut))
 	assert.Contains(t, nextStripped, "apply-status-cap-0001")
 	assert.NotContains(t, nextStripped, "--after")
-	assert.NotContains(t, nextStripped, "active schema change", "a continued page lists only finished applies")
+	assert.NotContains(t, nextStripped, "active appl", "a continued page lists only finished applies")
 }
 
 type statusApplySeed struct {

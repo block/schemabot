@@ -331,7 +331,7 @@ func TestStatusCmdAfterPagesOnlyFinishedApplies(t *testing.T) {
 	output := captureOutput(t, func() {
 		require.NoError(t, (&StatusCmd{Environment: "staging", Limit: 2, After: "apply-3"}).Run(&Globals{Endpoint: server.URL}))
 	})
-	assert.NotContains(t, output, "active schema change")
+	assert.NotContains(t, output, "active appl")
 	assert.Contains(t, output, "Recent applies")
 	assert.Contains(t, output, "apply-1")
 
