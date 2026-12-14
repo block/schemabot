@@ -1704,44 +1704,98 @@ func TestApplies(t *testing.T, h Harness) {
 		}
 	})
 
-	// A single-operation drive finishes its schema change on region-a and
+	// A single-operation drive completes its schema change on region-a and
 	// records the outcome on the apply. The operation row settles in the same
 	// write, so a follow-up apply on region-a is admitted at once instead of
-	// being refused while the drive is still returning.
-	t.Run("Update_SettlesTheDrivenOperationWithItsApply", func(t *testing.T) {
+	// being refused while the drive is still returning. The sequential drive
+	// writes the apply directly and the grouped drive through the projection;
+	// both settle the operation.
+	t.Run("Update_SettlesTheDrivenOperationWithItsCompletedApply", func(t *testing.T) {
 		for _, tc := range []struct {
-			outcome string
-			message string
+			name     string
+			complete func(ctx context.Context, store storage.Storage, apply *storage.Apply)
 		}{
-			{outcome: state.Apply.Completed},
-			{outcome: state.Apply.Failed, message: "copy of orders failed"},
-			{outcome: state.Apply.Cancelled},
+			{name: "direct", complete: func(ctx context.Context, store storage.Storage, apply *storage.Apply) {
+				apply.State = state.Apply.Completed
+				require.NoError(t, store.Applies().Update(ctx, apply))
+			}},
+			{name: "projection", complete: func(ctx context.Context, store storage.Storage, apply *storage.Apply) {
+				now := time.Now()
+				swapped, err := store.Applies().UpdateDerivedState(ctx, apply.ID, apply.State, state.Apply.Completed, "", apply.StartedAt, &now)
+				require.NoError(t, err)
+				require.True(t, swapped)
+			}},
 		} {
-			t.Run(tc.outcome, func(t *testing.T) {
+			t.Run(tc.name, func(t *testing.T) {
 				ctx := t.Context()
 				store := h.NewStorage(t)
 				lock := CreateLock(t, store, "apply_settles_op_db", storage.DatabaseTypeMySQL)
 				apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_settles_op", 9320)
 
-				apply.State = tc.outcome
-				apply.ErrorMessage = tc.message
-				require.NoError(t, store.Applies().Update(driveCtx, apply))
+				tc.complete(driveCtx, store, apply)
 
 				settled, err := store.ApplyOperations().Get(ctx, op.ID)
 				require.NoError(t, err)
 				require.NotNil(t, settled)
-				assert.Equal(t, tc.outcome, settled.State, "the operation settles with its apply")
-				assert.Equal(t, tc.message, settled.ErrorMessage, "the operation records the apply's failure")
+				assert.Equal(t, state.ApplyOperation.Completed, settled.State, "the operation settles with its apply")
 				assert.NotNil(t, settled.CompletedAt, "a settled operation records when it finished")
 				assert.Equal(t, op.LeaseToken, settled.LeaseToken, "the drive still holds the operation it settled")
 
 				require.NoError(t, createApplyOnDeployment(t, store, lock, "apply_settles_op_follow_up", 9321, "region-a"),
-					"a follow-up apply on the deployment is admitted once the apply is settled")
+					"a follow-up apply on the deployment is admitted once the apply is completed")
 
-				require.NoError(t, store.ApplyOperations().MarkTerminal(driveCtx, op.ID, tc.outcome),
+				require.NoError(t, store.ApplyOperations().MarkCompleted(driveCtx, op.ID),
 					"the drive's own later write of the outcome stays idempotent")
 			})
 		}
+	})
+
+	// A failed or cancelled apply can be recorded while its engine is still
+	// being halted, so its operation stays in progress, and its deployment
+	// reserved, until the drive records the operation's own outcome.
+	t.Run("Update_KeepsTheDrivenOperationOfAnApplyThatDidNotComplete", func(t *testing.T) {
+		for _, outcome := range []string{state.Apply.Failed, state.Apply.Cancelled, state.Apply.Stopped} {
+			t.Run(outcome, func(t *testing.T) {
+				ctx := t.Context()
+				store := h.NewStorage(t)
+				lock := CreateLock(t, store, "apply_keeps_op_db", storage.DatabaseTypeMySQL)
+				apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_keeps_op", 9325)
+
+				apply.State = outcome
+				apply.ErrorMessage = "copy of orders failed"
+				require.NoError(t, store.Applies().Update(driveCtx, apply))
+
+				untouched, err := store.ApplyOperations().Get(ctx, op.ID)
+				require.NoError(t, err)
+				require.NotNil(t, untouched)
+				assert.Equal(t, state.ApplyOperation.Running, untouched.State, "the operation waits for the drive to record its outcome")
+				assert.Nil(t, untouched.CompletedAt)
+				if outcome != state.Apply.Stopped {
+					require.ErrorIs(t, createApplyOnDeployment(t, store, lock, "apply_keeps_op_follow_up", 9326, "region-a"), storage.ErrActiveApplyExists,
+						"the deployment stays reserved until the operation settles")
+				}
+			})
+		}
+	})
+
+	// A rollout member holds only its operation lease. Its projection of the
+	// parent leaves the operation row to the member's own outcome write.
+	t.Run("UpdateDerivedState_LeavesARolloutMembersOperation", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "apply_member_op_db", storage.DatabaseTypeMySQL)
+		apply, op, _ := createDrivenSingleOperationApply(t, store, lock, "apply_member_op", 9327)
+		memberCtx := storage.WithOperationLease(ctx, storage.OperationLease{ApplyID: apply.ID, OperationID: op.ID, Owner: op.LeaseOwner, Token: op.LeaseToken})
+
+		now := time.Now()
+		swapped, err := store.Applies().UpdateDerivedState(memberCtx, apply.ID, apply.State, state.Apply.Completed, "", apply.StartedAt, &now)
+		require.NoError(t, err)
+		require.True(t, swapped)
+
+		untouched, err := store.ApplyOperations().Get(ctx, op.ID)
+		require.NoError(t, err)
+		require.NotNil(t, untouched)
+		assert.Equal(t, state.ApplyOperation.Running, untouched.State, "a member's projection leaves its operation to the member's own write")
 	})
 
 	// A drive that lost its operation lease records the apply's outcome. The
@@ -1769,24 +1823,6 @@ func TestApplies(t *testing.T, h Harness) {
 		assert.Nil(t, untouched.CompletedAt)
 		require.ErrorIs(t, createApplyOnDeployment(t, store, lock, "apply_lost_op_lease_follow_up", 9323, "region-a"), storage.ErrActiveApplyExists,
 			"the unsettled operation keeps its deployment reserved")
-	})
-
-	// A drive that records stopped keeps its operation resumable: only a
-	// settled outcome settles the operation with the apply.
-	t.Run("Update_LeavesTheDrivenOperationOfAStoppedApply", func(t *testing.T) {
-		ctx := t.Context()
-		store := h.NewStorage(t)
-		lock := CreateLock(t, store, "apply_stopped_op_db", storage.DatabaseTypeMySQL)
-		apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_stopped_op", 9324)
-
-		apply.State = state.Apply.Stopped
-		require.NoError(t, store.Applies().Update(driveCtx, apply))
-
-		untouched, err := store.ApplyOperations().Get(ctx, op.ID)
-		require.NoError(t, err)
-		require.NotNil(t, untouched)
-		assert.Equal(t, state.ApplyOperation.Running, untouched.State, "a stopped apply leaves its operation for the drive to record")
-		assert.Nil(t, untouched.CompletedAt)
 	})
 
 	// A driver claims a rollout's operation and then loses it, so the operation
@@ -2878,6 +2914,11 @@ func createDrivenSingleOperationApply(t *testing.T, store storage.Storage, lock 
 	claimed, err := store.Applies().ClaimApplyByID(ctx, apply.ID, "driver-a")
 	require.NoError(t, err)
 	require.NotNil(t, claimed, "a pending apply with an operation row must be claimable")
+
+	stored, err := store.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	claimed.State = stored.State
 
 	driveCtx := storage.WithApplyLease(ctx, claimed.Lease())
 	driveCtx = storage.WithOperationLease(driveCtx, storage.OperationLease{ApplyID: apply.ID, OperationID: op.ID, Owner: op.LeaseOwner, Token: op.LeaseToken})
