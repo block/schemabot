@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -212,6 +213,30 @@ func prPlanChanged(shown, current *storage.Plan) bool {
 	return memberWorkDifference(shown, current) != workUnchanged
 }
 
+// prRoundOtherTargetsChanged reports whether a target other than the primary
+// has a plan in the apply's round that differs from its plan in the round the
+// PR showed, including a target only one of the two rounds planned with work.
+// prPlanChanged compares the primary target, so a rollout whose only change is
+// on another target still pauses. When one did change, it returns every
+// changed target of the round, the primary included, for the comment to name.
+func (h *Handler) prRoundOtherTargetsChanged(ctx context.Context, shown, current *storage.Plan, environment string) ([]changedRoundTarget, error) {
+	shownMembers, err := h.service.MemberPlansForReviewRound(ctx, shown, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", shown.PlanIdentifier, err)
+	}
+	currentMembers, err := h.service.MemberPlansForReviewRound(ctx, current, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", current.PlanIdentifier, err)
+	}
+	changed := changedRoundTargets(roundWithPrimary(shown, shownMembers), roundWithPrimary(current, currentMembers))
+	for _, target := range changed {
+		if target.is != current && target.was != shown {
+			return changed, nil
+		}
+	}
+	return nil, nil
+}
+
 // narrowedApplyWork returns shown and current as the work an apply of current
 // runs. An apply narrowed to some shards runs only those shards' own changes,
 // which are what it builds its operations from, and holds back the namespace
@@ -366,6 +391,100 @@ func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChang
 		})
 	}
 	return notShown
+}
+
+// roundUnsafeChangesNotShown is unsafeChangesNotShown over a whole rollout
+// round: the unsafe changes current's primary target would run that shown's did
+// not have, then those of each other target, found by comparing the plan each
+// target has in current's round with the plan it has in shown's round. When any
+// other target has such a change, every change names its target, the primary's
+// included. A comparison that cannot be made returns an error and no changes,
+// so the caller leaves the opt-in out: the primary target is not the one shown's
+// plan reviewed, a round cannot be read, shown's round planned each target on
+// its own while current's runs the primary's plan on every target, so a change
+// shown only for the primary would now run on targets it was never shown for,
+// or a target that now has an unsafe change had no plan in shown's round to hold
+// it against, which returns an *unplannedUnsafeTargetsError naming them.
+func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current *storage.Plan, environment string) ([]templates.UnsafeChangeData, error) {
+	if primaryTargetChanged(shown, current) {
+		return nil, fmt.Errorf("plan %s was made for target %s, not the target of plan %s",
+			shown.PlanIdentifier, memberIDOf(shown), current.PlanIdentifier)
+	}
+	shownMembers, err := h.service.MemberPlansForReviewRound(ctx, shown, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", shown.PlanIdentifier, err)
+	}
+	currentMembers, err := h.service.MemberPlansForReviewRound(ctx, current, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", current.PlanIdentifier, err)
+	}
+	if len(shownMembers) > 0 && len(currentMembers) == 0 {
+		return nil, fmt.Errorf("round %s planned each target on its own, but round %s runs the primary target's plan on every target",
+			shown.PlanIdentifier, current.PlanIdentifier)
+	}
+	primaryChanges := unsafeChangesNotShown(shown, current)
+	round := roundWithPrimary(current, currentMembers)
+	var memberChanges []templates.UnsafeChangeData
+	var unplanned []string
+	for _, member := range slices.Sorted(maps.Keys(currentMembers)) {
+		plan := currentMembers[member]
+		was, paired := shownMembers[member]
+		if !paired {
+			was = &storage.Plan{}
+		}
+		changes := unsafeChangesNotShown(was, plan)
+		if len(changes) == 0 {
+			continue
+		}
+		name := roundMemberName(plan, round)
+		if !paired {
+			unplanned = append(unplanned, name)
+			continue
+		}
+		for i := range changes {
+			changes[i].Targets = []string{name}
+		}
+		memberChanges = append(memberChanges, changes...)
+	}
+	if len(unplanned) > 0 {
+		return nil, &unplannedUnsafeTargetsError{round: shown.PlanIdentifier, targets: unplanned}
+	}
+	if len(memberChanges) > 0 {
+		// An entry with no target reads as a change every target carries, so
+		// once another target is named the primary's changes are named too.
+		primary := roundMemberName(current, round)
+		for i := range primaryChanges {
+			primaryChanges[i].Targets = []string{primary}
+		}
+	}
+	return append(primaryChanges, memberChanges...), nil
+}
+
+// unplannedUnsafeTargetsError names the targets that now have unsafe changes
+// but had no plan in the round --allow-unsafe was given against, so nothing
+// there showed them.
+type unplannedUnsafeTargetsError struct {
+	round   string
+	targets []string
+}
+
+func (e *unplannedUnsafeTargetsError) Error() string {
+	return fmt.Sprintf("targets %s have unsafe changes but no plan in round %s to compare them with", strings.Join(e.targets, ", "), e.round)
+}
+
+// unsafeConsentUnplannedTargets returns the targets an unplannedUnsafeTargetsError
+// names, or nil for any other error.
+func unsafeConsentUnplannedTargets(err error) []string {
+	var unplanned *unplannedUnsafeTargetsError
+	if errors.As(err, &unplanned) {
+		return unplanned.targets
+	}
+	return nil
+}
+
+// memberIDOf is the identity a plan's target has within its rollout round.
+func memberIDOf(plan *storage.Plan) string {
+	return routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}.MemberID()
 }
 
 // shardStatementEntries names each shard whose own statements differ between
