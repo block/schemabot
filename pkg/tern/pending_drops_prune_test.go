@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/inventory"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -110,11 +111,38 @@ func TestGRPCClientPrunePendingDropRecords(t *testing.T) {
 			answering := &pendingDropPruningClient{resp: &ternv1.PrunePendingDropRecordsResponse{}}
 			client := newRetryTestClient(t, NewServer(answering, logger))
 			_, err := client.PrunePendingDropRecords(t.Context(), malformed)
-			require.Error(t, err)
+			require.ErrorIs(t, err, ErrInvalidPendingDropPruneRequest)
 			assert.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
 			assert.Zero(t, answering.calls)
 		})
 	}
+	t.Run("a request the data plane rejects is one to fix, not to retry", func(t *testing.T) {
+		answering := &pendingDropPruningClient{err: fmt.Errorf("%w: at most 100 records are allowed", ErrInvalidPendingDropPruneRequest)}
+		client := newRetryTestClient(t, NewServer(answering, logger))
+		_, err := client.PrunePendingDropRecords(t.Context(), req)
+		require.ErrorIs(t, err, ErrInvalidPendingDropPruneRequest)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+		assert.ErrorContains(t, err, "at most 100 records are allowed")
+	})
+}
+
+// A malformed prune is rejected before the router resolves its target, so the
+// caller learns the request is wrong even when the target is unknown too.
+func TestTargetRouterRejectsAMalformedPruneBeforeRouting(t *testing.T) {
+	var resolved int
+	router, err := NewTargetRouter(TargetRouterConfig{
+		Resolver: targetRouterResolverFunc(func(context.Context, inventory.Request) (*inventory.Target, error) {
+			resolved++
+			return nil, errors.New("no target named shop-eu")
+		}),
+		Storage: &branchReconcileStorage{applies: &branchReconcileApplyStore{}, operations: &branchReconcileOperationStore{}},
+		Logger:  slog.New(slog.DiscardHandler),
+	})
+	require.NoError(t, err)
+	_, err = router.PrunePendingDropRecords(t.Context(), pruneRequestFor(&ternv1.PendingDropRecord{Table: "20261208143022123_users"}))
+	require.ErrorIs(t, err, ErrInvalidPendingDropPruneRequest)
+	assert.NotContains(t, err.Error(), "no target named")
+	assert.Zero(t, resolved)
 }
 
 // Every refusal and every reason a record is kept has a value the response
@@ -224,6 +252,22 @@ func TestLocalClientPrunesUnderItsOwnExpiry(t *testing.T) {
 		}}
 		_, err := client.PrunePendingDropRecords(t.Context(), req)
 		require.ErrorContains(t, err, "kept for a reason the response cannot report")
+	})
+	t.Run("a prune that fails part-way names the record it failed on", func(t *testing.T) {
+		client, eng := newClient(map[string]string{PendingDropsExpiryMetadataKey: PendingDropsCleanupDrops})
+		eng.pruneResult = &engine.PrunePendingDropRecordsResult{Records: []engine.PrunedPendingDropRecord{
+			{Record: refunds, Outcome: engine.PendingDropPruneDeleted},
+		}}
+		eng.err = errors.New("lost the connection")
+		_, err := client.PrunePendingDropRecords(t.Context(), req)
+		require.ErrorContains(t, err, "finished 1, failed on record 20261203140509456_orders of drop drop-3e9b0c7d21a4f586")
+		assert.ErrorContains(t, err, "lost the connection")
+	})
+	t.Run("a malformed request never reaches the engine", func(t *testing.T) {
+		client, eng := newClient(map[string]string{PendingDropsExpiryMetadataKey: PendingDropsCleanupDrops})
+		_, err := client.PrunePendingDropRecords(t.Context(), pruneRequestFor(&ternv1.PendingDropRecord{DropId: "drop-3e9b0c7d21a4f586"}))
+		require.ErrorIs(t, err, ErrInvalidPendingDropPruneRequest)
+		assert.Nil(t, eng.pruned)
 	})
 	t.Run("a record the engine left out fails the prune", func(t *testing.T) {
 		client, eng := newClient(map[string]string{PendingDropsExpiryMetadataKey: PendingDropsCleanupDrops})

@@ -187,7 +187,7 @@ func (c *LocalClient) failApplyWithTasks(ctx context.Context, apply *storage.App
 		if state.IsTerminalTaskState(task.State) {
 			continue
 		}
-		if err := c.markTaskFailed(ctx, task, taskVerdictMessage(task, errMsg)); err != nil {
+		if err := c.markTaskFailed(ctx, apply, task, taskVerdictMessage(task, errMsg)); err != nil {
 			return c.refusedTaskVerdict(ctx, apply, task, "failed", errMsg, err)
 		}
 	}

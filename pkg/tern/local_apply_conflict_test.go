@@ -496,10 +496,9 @@ func TestConflictCheckKeepsStaleTaskWhenSettlementWriteFails(t *testing.T) {
 func TestConflictCheckSettlesAStaleDropsMove(t *testing.T) {
 	reports := map[string]struct {
 		report *engine.ProgressResult
-		mode   engine.PendingDropSettleMode
 	}{
-		"own-process terminal report": {&engine.ProgressResult{State: engine.StateCompleted, Message: "Complete"}, engine.PendingDropSettleResume},
-		"abandoned in-flight work":    {&engine.ProgressResult{State: engine.StatePending, Message: "No active schema change"}, engine.PendingDropSettleFinal},
+		"own-process terminal report": {&engine.ProgressResult{State: engine.StateCompleted, Message: "Complete"}},
+		"abandoned in-flight work":    {&engine.ProgressResult{State: engine.StatePending, Message: "No active schema change"}},
 	}
 	for name, tc := range reports {
 		for _, readFails := range []bool{false, true} {
@@ -533,10 +532,56 @@ func TestConflictCheckSettlesAStaleDropsMove(t *testing.T) {
 					return
 				}
 				assert.True(t, resolved)
-				assert.Equal(t, tc.mode, eng.settled(t, "users").Mode)
+				assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume}, eng.modesOf("users"),
+					"a landed move is only read")
 				assert.Equal(t, []engine.MovedCopy{movedCopyOf(copied)}, running.MovedCopies)
 			})
 		}
+	}
+}
+
+// The conflict check fails an abandoned DROP whose move never ran and fences
+// that move only once the failure has landed. When a drive claims the
+// operation between the lease read and the write, the absence guard refuses
+// the write, and the check leaves the target as it found it, so the new
+// drive's move is not fenced.
+func TestConflictCheckFencesAnAbandonedDropOnlyAfterItsFailureLands(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("write refused=%t", refused), func(t *testing.T) {
+			running := &storage.Task{
+				ID: 15, ApplyID: 151, TaskIdentifier: "task-abandoned-drop", Database: "testdb",
+				DatabaseType: storage.DatabaseTypeMySQL, Namespace: "testdb", TableName: "users",
+				DDLAction: "drop", State: state.Task.Running,
+			}
+			client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+			client.config.TargetDSN = "root@tcp(127.0.0.1:3306)/"
+			client.config.Metadata = map[string]string{"pending_drops": "true"}
+			stor := client.storage.(*exactProgressStorage)
+			if refused {
+				stor.tasks = &updateFailingTaskStore{
+					exactProgressTaskStore: stor.tasks.(*exactProgressTaskStore),
+					updateErr:              storage.ErrOperationLeaseActive,
+				}
+			}
+			apply := staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")
+			stor.applies = &mockApplyStore{apply: apply}
+			eng := &quarantineSettlingEngine{
+				controlCaptureEngine: &controlCaptureEngine{progressResult: &engine.ProgressResult{State: engine.StatePending, Message: "No active schema change"}},
+			}
+			client.spiritEngine = eng
+
+			resolved := client.tryResolveStaleTask(t.Context(), running, apply, "testdb", newConflictScanMemo())
+			if refused {
+				assert.False(t, resolved)
+				assert.Equal(t, state.Task.Running, running.State)
+				assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume}, eng.modesOf("users"),
+					"a refused write leaves the move unfenced for the drive that claimed it")
+				return
+			}
+			assert.True(t, resolved)
+			assert.Equal(t, state.Task.Failed, running.State)
+			assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal}, eng.modesOf("users"))
+		})
 	}
 }
 

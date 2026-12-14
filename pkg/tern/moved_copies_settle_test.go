@@ -51,7 +51,19 @@ func (e *quarantineSettlingEngine) PrunePendingDropRecords(context.Context, *eng
 	return nil, errors.New("prune is not used by these tests")
 }
 
-// settled returns the settle of table, failing the test when there is none.
+// modesOf returns the mode of each settle of table, in order.
+func (e *quarantineSettlingEngine) modesOf(table string) []engine.PendingDropSettleMode {
+	var modes []engine.PendingDropSettleMode
+	for _, req := range e.settles {
+		if req.SourceTable == table {
+			modes = append(modes, req.Mode)
+		}
+	}
+	return modes
+}
+
+// settled returns the first settle of table, failing the test when there is
+// none.
 func (e *quarantineSettlingEngine) settled(t *testing.T, table string) *engine.SettlePendingDropRequest {
 	t.Helper()
 	for _, req := range e.settles {
@@ -126,8 +138,8 @@ func (f *settleCopiesFixture) tasks() []*storage.Task {
 // A cancel records its tasks with no final snapshot, so a DROP whose RENAME
 // landed after the last poll takes its copy from the target, read under the
 // server lock by the drop ID the move derived. A cancel ends the apply's moves
-// for good, so each settle is final and a move that never ran is fenced. A
-// task that never started reads nothing.
+// for good, so a move that never ran is fenced, once its task's cancel has
+// landed. A task that never started reads nothing.
 func TestMarkTasksWithState_RecordsTheCopyALandedDropMoved(t *testing.T) {
 	f := newSettleCopiesFixture()
 
@@ -140,13 +152,59 @@ func TestMarkTasksWithState_RecordsTheCopyALandedDropMoved(t *testing.T) {
 		"the DROP that landed records the copy this apply moved")
 	assert.Empty(t, f.sessions.MovedCopies, "a move that never ran records no copy")
 	assert.Empty(t, f.queued.MovedCopies, "a DROP that never started moved nothing")
-	require.Len(t, f.eng.settles, 2, "only the started DROPs are settled")
+	require.Len(t, f.eng.settles, 3, "only the started DROPs are settled")
 	orders := f.eng.settled(t, "orders")
-	assert.Equal(t, engine.PendingDropSettleFinal, orders.Mode)
+	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume}, f.eng.modesOf("orders"),
+		"a landed move is only read: there is nothing to fence")
 	assert.Equal(t, engine.PendingDropID(f.apply.ApplyIdentifier, "testdb", "orders"), orders.DropID)
 	assert.Equal(t, "testdb", orders.SourceSchema)
 	assert.Equal(t, "testdb", orders.Database)
-	assert.Equal(t, engine.PendingDropSettleFinal, f.eng.settled(t, "sessions").Mode)
+	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal}, f.eng.modesOf("sessions"),
+		"a move that never ran is read, then fenced after the cancel lands")
+}
+
+// A writer whose task write is refused, such as a driver whose lease another
+// has taken, changes nothing on the target: the move is only read before the
+// write, and the fence waits for the write to land.
+func TestMarkTasksWithState_RefusedWriteLeavesNoFence(t *testing.T) {
+	f := newSettleCopiesFixture()
+	f.client.storage.(*controlTestStorage).tasks = &refusingControlTaskStore{err: storage.ErrApplyLeaseLost}
+
+	_, _, _, err := f.client.markTasksWithState(t.Context(), []*storage.Task{f.sessions}, f.apply.ID,
+		StatementIndex[engine.TableProgress]{}, nil, state.Task.Cancelled)
+
+	require.ErrorIs(t, err, storage.ErrApplyLeaseLost)
+	assert.Equal(t, state.Task.Running, f.sessions.State)
+	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume}, f.eng.modesOf("sessions"),
+		"the move is read but never fenced")
+}
+
+// A move that lands between its task's read and the task's settled write is
+// found by the fence's settle, which records its copy on the settled task.
+func TestQuarantineCopiesRecordsACopyThatLandsAfterTheRead(t *testing.T) {
+	f := newSettleCopiesFixture()
+	landed := f.eng.results["orders"]
+	delete(f.eng.results, "orders")
+	copies := f.client.quarantineCopiesFor(f.apply)
+
+	require.NoError(t, copies.recordOn(t.Context(), f.orders, state.Task.Failed))
+	require.Empty(t, f.orders.MovedCopies)
+	require.NoError(t, f.client.persistTaskStateTransition(t.Context(), f.orders, 0, state.Task.Failed, ""))
+	f.eng.results["orders"] = landed
+	require.NoError(t, copies.afterWrite(t.Context(), f.orders))
+
+	assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal}, f.eng.modesOf("orders"))
+}
+
+// refusingControlTaskStore refuses every task write.
+type refusingControlTaskStore struct {
+	storage.TaskStore
+	err error
+}
+
+func (s *refusingControlTaskStore) Update(context.Context, *storage.Task) error {
+	return s.err
 }
 
 // A target whose moves cannot be read keeps every started DROP task open, so
@@ -227,9 +285,18 @@ func TestQuarantineCopiesMarksTheCopyOnlyForAPlaneThatExpiresIt(t *testing.T) {
 			f := newSettleCopiesFixture()
 			f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: mark})
 
-			require.NoError(t, f.client.quarantineCopiesFor(f.apply).recordOn(t.Context(), f.orders, state.Task.Completed))
+			copies := f.client.quarantineCopiesFor(f.apply)
+			require.NoError(t, copies.recordOn(t.Context(), f.orders, state.Task.Completed))
+			assert.False(t, f.eng.settled(t, "orders").Record, "the read before the task's write marks nothing")
+			require.NoError(t, copies.afterWrite(t.Context(), f.orders))
 
-			assert.Equal(t, mark, f.eng.settled(t, "orders").Record)
+			if !mark {
+				assert.Len(t, f.eng.settles, 1, "a copy the plane does not expire is left to the cleaners")
+				return
+			}
+			require.Len(t, f.eng.settles, 2)
+			assert.True(t, f.eng.settles[1].Record, "the copy is marked once the task's write landed")
+			assert.Equal(t, engine.PendingDropSettleResume, f.eng.settles[1].Mode)
 		})
 	}
 }
@@ -248,25 +315,44 @@ func TestQuarantineCopiesSettlesInTheDatabaseTheDSNBinds(t *testing.T) {
 	assert.Equal(t, engine.PendingDropID(f.apply.ApplyIdentifier, "testdb", "orders"), orders.DropID)
 }
 
-// A drive that fails a started DROP task settles its move first, finally,
-// since no poll follows: the landed copy is recorded on the failed task. A
-// settle that cannot read the target keeps the task open.
+// A drive that fails a started DROP task settles its move, since no poll
+// follows: the landed copy is recorded on the failed task, and a move that
+// never ran is fenced once the failure has landed. A read that cannot reach
+// the target keeps the task open, and a refused failure leaves no fence.
 func TestMarkTaskFailedSettlesTheDropsMove(t *testing.T) {
 	t.Run("the landed copy is recorded", func(t *testing.T) {
 		f := newSettleCopiesFixture()
 
-		require.NoError(t, f.client.markTaskFailed(t.Context(), f.orders, "engine failed"))
+		require.NoError(t, f.client.markTaskFailed(t.Context(), f.apply, f.orders, "engine failed"))
 
-		assert.Equal(t, engine.PendingDropSettleFinal, f.eng.settled(t, "orders").Mode)
+		assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume}, f.eng.modesOf("orders"))
 		assert.Equal(t, state.Task.Failed, f.orders.State)
 		assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+	})
+	t.Run("a move that never ran is fenced after the failure lands", func(t *testing.T) {
+		f := newSettleCopiesFixture()
+
+		require.NoError(t, f.client.markTaskFailed(t.Context(), f.apply, f.sessions, "engine failed"))
+
+		assert.Equal(t, state.Task.Failed, f.sessions.State)
+		assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal}, f.eng.modesOf("sessions"))
+	})
+	t.Run("a refused failure leaves no fence", func(t *testing.T) {
+		f := newSettleCopiesFixture()
+		f.client.storage.(*controlTestStorage).tasks = &refusingControlTaskStore{err: storage.ErrApplyLeaseLost}
+
+		err := f.client.markTaskFailed(t.Context(), f.apply, f.sessions, "engine failed")
+		require.ErrorIs(t, err, storage.ErrApplyLeaseLost)
+		assert.Equal(t, state.Task.Running, f.sessions.State)
+		assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume}, f.eng.modesOf("sessions"))
 	})
 	t.Run("a failed read keeps the task open", func(t *testing.T) {
 		f := newSettleCopiesFixture()
 		f.eng.settleErr = errors.New("target unreachable")
 
-		err := f.client.markTaskFailed(t.Context(), f.orders, "engine failed")
+		err := f.client.markTaskFailed(t.Context(), f.apply, f.orders, "engine failed")
 		require.ErrorContains(t, err, "target unreachable")
+		require.ErrorIs(t, err, errDropSettleUnread, "the drive tells an unreadable target from a refused write")
 		assert.Equal(t, state.Task.Running, f.orders.State, "the task is left as it arrived")
 		assert.Empty(t, f.orders.ErrorMessage)
 		assert.Empty(t, f.orders.MovedCopies)
@@ -284,4 +370,44 @@ func TestSettleModeFor(t *testing.T) {
 	} {
 		assert.Equal(t, want, settleModeFor(settlesTo), settlesTo)
 	}
+}
+
+// A drive that adopts the engine's terminal outcome closes its DROP tasks
+// without another poll. A DROP takes the copy the engine's report names for
+// its table, or reads it from the target when the report names none, and a
+// cancelled move that never ran is fenced once its task's cancel has landed.
+func TestAdoptEngineTerminalTruthSettlesTheDropsMoves(t *testing.T) {
+	t.Run("the target is read for copies the report does not name", func(t *testing.T) {
+		f := newSettleCopiesFixture()
+		progress := &engine.ProgressResult{State: engine.StateCancelled}
+
+		require.NoError(t, f.client.adoptEngineTerminalTruth(t.Context(), f.apply, []*storage.Task{f.orders, f.sessions},
+			progress, state.Apply.Cancelled, state.Task.Cancelled, "operator"))
+
+		assert.Equal(t, state.Task.Cancelled, f.orders.State)
+		assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+		assert.Equal(t, state.Task.Cancelled, f.sessions.State)
+		assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal}, f.eng.modesOf("sessions"))
+	})
+	t.Run("a copy the report names is recorded without a read", func(t *testing.T) {
+		f := newSettleCopiesFixture()
+		progress := &engine.ProgressResult{State: engine.StateCompleted, MovedCopies: []engine.MovedCopy{f.ordersCopy}}
+
+		require.NoError(t, f.client.adoptEngineTerminalTruth(t.Context(), f.apply, []*storage.Task{f.orders},
+			progress, state.Apply.Completed, state.Task.Completed, "operator"))
+
+		assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+		assert.Empty(t, f.eng.settles)
+	})
+	t.Run("a failed read keeps the task and the apply as stored", func(t *testing.T) {
+		f := newSettleCopiesFixture()
+		f.eng.settleErr = errors.New("target unreachable")
+
+		err := f.client.adoptEngineTerminalTruth(t.Context(), f.apply, []*storage.Task{f.orders},
+			&engine.ProgressResult{State: engine.StateCancelled}, state.Apply.Cancelled, state.Task.Cancelled, "operator")
+
+		require.ErrorContains(t, err, "target unreachable")
+		assert.Equal(t, state.Task.Running, f.orders.State)
+		assert.Equal(t, state.Apply.Running, f.apply.State)
+	})
 }
