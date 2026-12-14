@@ -665,6 +665,13 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	change.enterSingleTransactionStep = func() { e.markSingleTransactionStep(key) }
 	ctx, cancel := context.WithTimeout(ctx, ceiling)
 	defer cancel()
+	execute := e.execute
+	if execute == nil {
+		execute = func(ctx context.Context, conn targetConn, change nativeApply, tableSizeLimit int64, tracker *progress.Tracker, logger *slog.Logger) error {
+			return executeOptimistic(ctx, conn, change, tableSizeLimit, tracker, logger, e.tableOwner)
+		}
+	}
+	err := execute(ctx, conn, change, e.tableSizeLimit, tracker, logger)
 	// Every terminal result carries the executor's final position: the
 	// executor finishes its tracker before it returns, so the read is
 	// memory-only and a failed create reports the step that failed, not the
@@ -675,9 +682,11 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	// read the reserved session can no longer answer. A failure that is the
 	// executor finding a pooler is marked as one, so a caller that reads only
 	// the progress result can still tell it from the schema change failing.
-	var err error
+	// The mark is read from the executor's error once, before publish exists,
+	// so no result can be published without it.
+	pooledTarget := IsPooledTargetRefusal(err)
 	publish := func(result *engine.ProgressResult) {
-		if result.State == engine.StateFailed && IsPooledTargetRefusal(err) {
+		if result.State == engine.StateFailed && pooledTarget {
 			result.NoSessionAffinity = true
 		}
 		if err := executorProgressMetadata(ctx, tracker, result); err != nil {
@@ -686,13 +695,6 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		}
 		e.publishProgress(key, result, logger)
 	}
-	execute := e.execute
-	if execute == nil {
-		execute = func(ctx context.Context, conn targetConn, change nativeApply, tableSizeLimit int64, tracker *progress.Tracker, logger *slog.Logger) error {
-			return executeOptimistic(ctx, conn, change, tableSizeLimit, tracker, logger, e.tableOwner)
-		}
-	}
-	err = execute(ctx, conn, change, e.tableSizeLimit, tracker, logger)
 	if err == nil {
 		publish(progressResult(engine.StateCompleted, "completed", started, change, ""))
 		return

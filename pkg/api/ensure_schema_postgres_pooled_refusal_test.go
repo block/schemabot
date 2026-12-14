@@ -40,6 +40,40 @@ func TestPooledStorageErrorReadsAsTheStorageRefusal(t *testing.T) {
 		"a pooler that refuses a startup parameter is a different fault")
 }
 
+// pooledPlanEngine fails every plan with err, as the engine does when its
+// plan finds a transaction-mode pooler in front of the target.
+type pooledPlanEngine struct {
+	engine.Engine
+	err error
+}
+
+func (e *pooledPlanEngine) Plan(context.Context, *engine.PlanRequest) (*engine.PlanResult, error) {
+	return nil, e.err
+}
+
+// A pooler the engine finds while it plans the storage schema stops startup
+// with the storage refusal, which startup does not retry, whichever of the
+// two checks found it. Any other plan failure keeps its own error, which
+// startup retries.
+func TestPlanStorageSchemaRefusesAPooledStorageDatabase(t *testing.T) {
+	for _, sentinel := range []error{dbconn.ErrNoSessionAffinity, dbconn.ErrSessionSettingsDiscarded} {
+		t.Run(sentinel.Error(), func(t *testing.T) {
+			eng := &pooledPlanEngine{err: fmt.Errorf("plan PostgreSQL database %q: %w", "schemabot", sentinel)}
+			_, err := planStorageSchema(t.Context(), eng, "schemabot", &engine.PlanRequest{Database: "schemabot"})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, namedlock.ErrNoSessionAffinity)
+			assert.ErrorIs(t, err, sentinel)
+			assert.Contains(t, err.Error(), `refusing to bootstrap storage database "schemabot"`)
+		})
+	}
+
+	eng := &pooledPlanEngine{err: fmt.Errorf("plan: %w", dbconn.ErrStartupParameterRefused)}
+	_, err := planStorageSchema(t.Context(), eng, "schemabot", &engine.PlanRequest{Database: "schemabot"})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, namedlock.ErrNoSessionAffinity)
+	assert.Contains(t, err.Error(), `plan storage schema on database "schemabot"`)
+}
+
 // pooledProgressEngine accepts every run and then reports it failed because
 // its connection did not keep one session, as the engine does when its
 // executor finds a pooler after the plan passed.
@@ -63,7 +97,7 @@ func (e *pooledProgressEngine) Progress(context.Context, *engine.ProgressRequest
 // bootstrap as a progress result, not as an error from a call. The apply step
 // keeps that classification in the error it returns, so the bootstrap gives
 // the same storage refusal it gives for a pooler found any other way.
-func TestApplyStorageConvergenceRunKeepsAPoolerFoundDuringTheRun(t *testing.T) {
+func TestApplyStorageConvergenceRunsRefuseAPoolerFoundDuringARun(t *testing.T) {
 	runs := storageConvergenceRuns([]engine.SchemaChange{{
 		Namespace: "schemabot",
 		TableChanges: []engine.TableChange{{
@@ -73,13 +107,11 @@ func TestApplyStorageConvergenceRunKeepsAPoolerFoundDuringTheRun(t *testing.T) {
 	}})
 	require.Len(t, runs, 1)
 
-	err := applyStorageConvergenceRun(t.Context(), &pooledProgressEngine{}, closedPortDSN, runs[0],
+	err := applyStorageConvergenceRuns(t.Context(), &pooledProgressEngine{}, closedPortDSN, "schemabot", runs,
 		ensureSchemaOptions{convergenceTimeout: time.Minute}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.Error(t, err)
-	assert.ErrorIs(t, err, engine.ErrNoSessionAffinity)
-	require.True(t, postgresengine.IsPooledTargetRefusal(err))
-
-	refusal := pooledStorageError("schemabot", err)
-	assert.ErrorIs(t, refusal, namedlock.ErrNoSessionAffinity)
-	assert.Contains(t, refusal.Error(), "direct session endpoint")
+	assert.ErrorIs(t, err, namedlock.ErrNoSessionAffinity)
+	assert.ErrorIs(t, err, engine.ErrNoSessionAffinity, "the engine's finding stays in the chain for the logs")
+	assert.Contains(t, err.Error(), `refusing to bootstrap storage database "schemabot"`)
+	assert.Contains(t, err.Error(), "direct session endpoint")
 }
