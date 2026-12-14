@@ -2416,8 +2416,9 @@ is exactly why the consent gate rather than the recovery window is the protectio
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
 move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
 MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
-never auto-dropped because its age cannot be established, and cleanup passes are serialized per
-server under an advisory lock.
+never auto-dropped because its age cannot be established, and cleanup passes on one cleanup
+target are serialized under an advisory lock (held per server on MySQL, per database on
+PostgreSQL).
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on

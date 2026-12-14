@@ -266,21 +266,27 @@ plan: DROP TABLE app.users  record in _pending_drops.schemabot_quarantine_log,
    schema `_pending_drops_<YYYYMMDDHHmmSSmmm>_<table>`, capped at PostgreSQL's
    63-byte name limit (a longer name is shortened and ends in `_<hash>`), and
    moves the table into it. The table keeps its name, rows, owner, indexes,
-   constraints, triggers, policies, and the sequences its columns own. The
-   move is metadata-only.
+   triggers, policies, the sequences its columns own, and every constraint
+   except its foreign keys to other tables: those are dropped, as a plain
+   drop would, so the quarantined copy no longer constrains the live schema.
+   The move is metadata-only.
 2. **Record** — before the move, SchemaBot writes a row to
    `_pending_drops.schemabot_quarantine_log` on the target, naming the
    quarantine schema, the source schema and table, and the apply. The
    `_pending_drops` schema holds only this log.
 3. **Cleanup** — the cleaner drops a quarantine schema whose timestamp is
-   older than the retention period, as described in
-   [Cleanup coordination](#cleanup-coordination).
+   older than the retention period and that the quarantine log records, as
+   described in [Cleanup coordination](#cleanup-coordination). An expired
+   schema with no log record was not made by SchemaBot, so the cleaner logs
+   it, counts it in `cleanup_skipped_total`, and never drops it.
 
 Plan and pull skip every schema whose name starts with `_`, so neither the log
 nor a quarantine schema ever appears in a plan.
 
-To restore a table within the retention period, find its schema in the log,
-move the table back, and drop the empty schema:
+`schemabot pending-drops` does not list or restore PostgreSQL copies yet; it
+answers that the engine does not support it. To restore a table within the
+retention period, find its schema in the log, move the table back, and drop
+the empty schema:
 
 ```sql
 SELECT quarantine_schema, quarantined_at
@@ -293,8 +299,11 @@ DROP SCHEMA "_pending_drops_20260610143022123_users";
 ```
 
 As on MySQL, a log row can name a schema that does not exist when the move
-never landed, so check the schema is there before restoring. Restore the
-table's `.sql` file in the schema repository too. The apply log does not record
+never landed, so check the schema is there before restoring. The restored
+table has no foreign keys to other tables, and rows they referenced may have
+been deleted since, so recreate each foreign key from the table's `.sql` file
+and let PostgreSQL validate it before relying on it. Restore the table's
+`.sql` file in the schema repository too. The apply log does not record
 PostgreSQL quarantines; the quarantine log on the target is the record.
 
 PostgreSQL limitations:
@@ -374,7 +383,7 @@ See [Configuration](configuration.md#pending-drops) for field semantics.
 | `schemabot.drop_table.already_absent_total` | DROP TABLE targets that were already absent when the apply reached them, by database and environment. Expected after a stopped apply resumes, because the DROP phase replays from its first statement. Outside that, the schema files and the target have diverged. |
 | `schemabot.pending_drops.tables_moved_total` | Tables quarantined instead of dropped, by database and environment. |
 | `schemabot.pending_drops.cleanup_dropped_total` | Expired quarantined tables (or PostgreSQL quarantine schemas) permanently dropped by the cleaner. |
-| `schemabot.pending_drops.cleanup_skipped_total` | Quarantined tables, or PostgreSQL quarantine schemas, skipped because their names carry no valid timestamp prefix. A sustained nonzero rate means tables are accumulating that an operator must inspect and remove manually. |
+| `schemabot.pending_drops.cleanup_skipped_total` | Quarantined tables, or PostgreSQL quarantine schemas, skipped because their names carry no valid timestamp prefix, or, for a PostgreSQL schema, because it is expired but the quarantine log has no record of it. A sustained nonzero rate means tables are accumulating that an operator must inspect and remove manually. |
 | `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the cleanup advisory lock. |
 | `schemabot.pending_drops.cleanup_errors_total` | Cleanup failures by reason (`dsn_resolution_error`, `locker_missing`, `target_error`, `drop_error`, or `log_error`, a quarantine log read or prune that failed). Failed work retries on the next pass, but `locker_missing` is a producer wiring bug that fails every pass until fixed. |
 
