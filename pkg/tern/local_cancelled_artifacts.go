@@ -29,9 +29,9 @@ import (
 )
 
 // cancelledArtifactReleaseTimeout bounds the exclusive hold the release takes on
-// the apply's target. The work under it is a schema lookup, a rename of the copy
-// into quarantine and a drop of the metadata tables, all of which can wait on a
-// metadata lock held by unrelated traffic. The budget is generous enough for that
+// the apply's target. The work under it is a schema lookup and a drop of the
+// copy and of its metadata tables, all of which can wait on a metadata lock
+// held by unrelated traffic. The budget is generous enough for that
 // wait and short enough that a target blocked on something else does not hold
 // every apply queued behind it: the hold is what other applies wait on, so an
 // unbounded one turns a stuck cancel into a stalled target.
@@ -643,9 +643,12 @@ func heldConstraintMessage(constraint engine.EngineConstraint, outcome, heldBeca
 		constraint.Name, constraint.Table, outcome, heldBecause, constraint.Effect, constraint.Removal)
 }
 
-// releasedArtifactsMessage describes a release for the apply log.
+// releasedArtifactsMessage describes a release for the apply log, naming each
+// table it dropped: when a release stops part-way, the log tells the operator
+// that the entries before the failure name what was reclaimed.
 func releasedArtifactsMessage(result *engine.ReleaseArtifactsResult) string {
-	return fmt.Sprintf("Reclaimed %s left by the cancelled schema change", pluralizeTables(len(result.Discarded)))
+	return fmt.Sprintf("Reclaimed %s left by the cancelled schema change: %s",
+		pluralizeTables(len(result.Discarded)), strings.Join(result.Discarded, ", "))
 }
 
 // retainedArtifactsMessage names what the release deliberately left behind and

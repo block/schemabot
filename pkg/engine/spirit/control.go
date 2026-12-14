@@ -390,15 +390,27 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 	}, nil
 }
 
+// cancelledArtifactReleaseCeiling bounds the drops a cancel that reached a
+// running schema change makes. Each DROP can wait on a metadata lock that
+// unrelated traffic holds on the shadow table, and the cancel runs detached
+// from its caller's context, so without a deadline that wait would leave the
+// cancel unresolved for as long as the lock is held. It matches the budget a
+// cancel with no runner alive gets for the same drops.
+const cancelledArtifactReleaseCeiling = 10 * time.Minute
+
 // dropCancelledArtifacts releases the artifacts of a schema change cancelled
 // while this instance was still running it, using the connection details the
 // runner holds. It disposes of them through the same policy as a cancel that
 // arrives with no runner alive, so how a copy is disposed of never depends on
-// whether the instance that made it happened to survive.
+// whether the instance that made it happened to survive. The release is bounded
+// by the engine's cancelled artifact release timeout; a drop still waiting when
+// it ends is killed on the server, and the error says what was dropped first.
 func (e *Engine) dropCancelledArtifacts(ctx context.Context, rm *runningSchemaChange) error {
 	if rm == nil || rm.host == "" {
 		return fmt.Errorf("cancelled schema change cleanup missing connection details")
 	}
+	ctx, cancel := context.WithTimeout(ctx, e.cancelledArtifactReleaseTimeout)
+	defer cancel()
 	cfg := mysql.NewConfig()
 	cfg.User = rm.username
 	cfg.Passwd = rm.password
@@ -423,7 +435,11 @@ func (e *Engine) dropCancelledArtifacts(ctx context.Context, rm *runningSchemaCh
 			"tables", rm.tables,
 			"discarded", result.Discarded,
 			"retained", result.Retained,
+			"timeout", e.cancelledArtifactReleaseTimeout,
 			"error", err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("release the cancelled schema change's artifacts in database %s within %s: %w", rm.database, e.cancelledArtifactReleaseTimeout, err)
+		}
 		return err
 	}
 	return nil
