@@ -1519,6 +1519,32 @@ func TestHandleLogsReportsTruncatedWindow(t *testing.T) {
 	assert.Equal(t, "entry 12", response.Logs[2].Message)
 }
 
+// A caller asking for more entries than one read returns gets the server's
+// largest window, the same one a data-plane source gets, and the truncation
+// marker still says that older entries exist. The read from storage stays
+// bounded whatever limit the caller sends.
+func TestHandleLogsNarrowsAnOversizedWindowToTheServerMaximum(t *testing.T) {
+	apply := &storage.Apply{ID: 16, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	logStore := &windowedApplyLogStore{available: 5000}
+	service := New(&mockStorageWithApplyStores{
+		applies:   &staticApplyStore{apply: apply},
+		applyLogs: logStore,
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&limit=5000", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, tern.MaxLogsLimit, logStore.lastLimit, "the read is the largest window plus the probe entry")
+	var response apitypes.LogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.True(t, response.Truncated)
+	require.Len(t, response.Logs, tern.MaxLogsLimit-1)
+	assert.Equal(t, fmt.Sprintf("entry %d", 5000-tern.MaxLogsLimit+2), response.Logs[0].Message)
+	assert.Equal(t, "entry 5000", response.Logs[len(response.Logs)-1].Message)
+}
+
 // Logs for an apply ID the server never stored are a typed not_found error
 // that names the ID, so a --json caller can branch on the code and an
 // operator sees which ID to check.

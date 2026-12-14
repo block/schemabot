@@ -2956,10 +2956,12 @@ logged. Its state and history are unchanged. See
 
 The database-independent route, `GET /api/logs?apply_id=apply-example-73`,
 returns the same shape. The default window is the latest 50 entries, returned
-oldest first. Set `limit` to request a larger window. When `truncated` is true,
-older entries exist; increasing the limit reads further back. There is no
-pagination cursor. Remote deployment logs cap the window at 999 entries per
-source, so increasing the limit cannot always recover the whole lifecycle.
+oldest first. Set `limit` to request a larger window, up to 999 entries. A
+larger `limit` is served as 999, for SchemaBot's own log and for each remote
+deployment source alike. When `truncated` is true, older entries exist.
+Increasing the limit reads further back, up to 999 entries. There is no
+pagination cursor, so the whole lifecycle of an apply with more entries than
+that cannot be read through this endpoint.
 
 An `apply_id` the server never stored answers `404` with `error_code`
 `not_found` and a message that names the ID. `schemabot logs <apply_id>`
