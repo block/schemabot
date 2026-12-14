@@ -454,7 +454,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		require.NoError(t, err)
 
 		copies := []engine.MovedCopy{
-			{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010203", DropID: "drop_orders"},
+			{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010203", DropID: "drop_orders", QuarantinedAt: now},
 			{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010305"},
 		}
 		got, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
@@ -468,7 +468,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		recorded, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
 		require.NoError(t, err)
 		require.NotNil(t, recorded)
-		assert.Equal(t, copies, recorded.MovedCopies)
+		assertMovedCopies(t, copies, recorded.MovedCopies)
 
 		recorded.MovedCopies = nil
 		recorded.State = state.Task.Failed
@@ -477,7 +477,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		require.NoError(t, err)
 		require.NotNil(t, kept)
 		assert.Equal(t, state.Task.Failed, kept.State)
-		assert.Equal(t, copies, kept.MovedCopies, "a write without copies keeps the ones recorded")
+		assertMovedCopies(t, copies, kept.MovedCopies)
 
 		gotUntouched, err := store.Tasks().Get(ctx, untouched.TaskIdentifier)
 		require.NoError(t, err)
@@ -1243,4 +1243,22 @@ func createSet(t *testing.T, store storage.Storage, apply *storage.Apply, identi
 func referencingSet(i int) string {
 	return fmt.Sprintf(`CREATE TYPE app.note_kind_%d AS ENUM ('new');
 CREATE TABLE app.notes_%d (id bigint PRIMARY KEY, kind app.note_kind_%d, refund_id bigint REFERENCES app.refunds (id));`, i, i, i)
+}
+
+// assertMovedCopies checks that got holds the copies in want, in order. A
+// copy's time is compared within a millisecond, the precision its name
+// records, since a stored time need not round-trip exactly.
+func assertMovedCopies(t *testing.T, want, got []engine.MovedCopy) {
+	t.Helper()
+	require.Len(t, got, len(want))
+	for i := range want {
+		w, g := want[i], got[i]
+		assert.Equal(t, [5]string{w.SourceSchema, w.SourceTable, w.QuarantineSchema, w.QuarantineTable, w.DropID},
+			[5]string{g.SourceSchema, g.SourceTable, g.QuarantineSchema, g.QuarantineTable, g.DropID}, "copy %d", i)
+		if w.QuarantinedAt.IsZero() {
+			assert.True(t, g.QuarantinedAt.IsZero(), "copy %d has no quarantine time, got %s", i, g.QuarantinedAt)
+			continue
+		}
+		assert.WithinDuration(t, w.QuarantinedAt, g.QuarantinedAt, time.Millisecond, "copy %d", i)
+	}
 }

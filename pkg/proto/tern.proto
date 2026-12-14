@@ -1658,6 +1658,10 @@ message MovedCopy {
   // The drop the copy belongs to. Empty when the schema change names no apply
   // to derive one from.
   string drop_id = 5;
+  // When the copy was made, read from the timestamp its name carries, in RFC
+  // 3339 with milliseconds. Empty when the engine cannot tell, and from a data
+  // plane that predates the field.
+  string quarantined_at = 6;
 }
 
 // SettledControlRequest reports the fate of a durable control request the
