@@ -348,6 +348,11 @@ type Service struct {
 	pendingDropsCancel context.CancelFunc
 	pendingDropsWg     sync.WaitGroup
 
+	// Pending drops driver loop management.
+	pendingDropDriverMu     sync.Mutex
+	pendingDropDriverCancel context.CancelFunc
+	pendingDropDriverWg     sync.WaitGroup
+
 	// OnApplyRecovered is called after the operator claims an apply and before
 	// ResumeApply starts the engine/poller. Set by the webhook handler to attach
 	// an observer for PR comments.

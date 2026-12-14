@@ -2491,6 +2491,13 @@ type ApplyOptions struct {
 	// empty when this server admitted the apply itself.
 	OriginApplyIdentifier string `json:"origin_apply_identifier,omitempty"`
 
+	// MarkPendingDropCopies says the plane that admitted the apply records
+	// each copy the apply moves into pending drops and expires it, so the
+	// copy's quarantine log record is marked recorded and every cleaner leaves
+	// it alone. Unset, the copy stays with the cleaners: a marked copy that no
+	// plane expires would stay in the quarantine forever.
+	MarkPendingDropCopies bool `json:"mark_pending_drop_copies,omitempty"`
+
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
 	AllowUnsafe bool `json:"allow_unsafe,omitempty"`
 

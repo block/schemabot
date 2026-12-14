@@ -45,6 +45,9 @@ var (
 	// ErrServerChanged means the target reached a server other than the one
 	// the caller expects to hold the copy or the move.
 	ErrServerChanged = errors.New("the target reached a server other than the expected one")
+	// ErrCopyRestored means the copy is gone because a restore renamed it
+	// back to its source, as the quarantine log records.
+	ErrCopyRestored = errors.New("a restore renamed the copy back to its source")
 )
 
 // CleanupMode is what a deployment does with a copy once its retention
@@ -299,9 +302,13 @@ func readDropRecord(ctx context.Context, q rowQuerier, logger *slog.Logger, req 
 }
 
 // copyGone answers a drop whose copy is no longer in the pending drops
-// database: a retry of a drop that landed when the record says so, and a
-// refusal otherwise.
+// database: a retry of a drop that landed when the record says so, a refusal
+// that names the restore when one renamed the copy back, and a refusal
+// otherwise.
 func copyGone(ctx context.Context, session *lockedSession, logger *slog.Logger, req DropRequest, record *dropRecord) (*DropResult, error) {
+	if restoreLanded(req, record) {
+		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCopyRestored})
+	}
 	if !dropLanded(req, record) {
 		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCopyNotFound})
 	}
@@ -326,6 +333,16 @@ func dropLanded(req DropRequest, record *dropRecord) bool {
 		return false
 	}
 	return record.status == statusDropping || record.status == statusDropped
+}
+
+// restoreLanded reports whether the record says a restore renamed the copy
+// back. A record still restoring with its copy gone is one whose rename
+// landed and whose mark after it did not.
+func restoreLanded(req DropRequest, record *dropRecord) bool {
+	if record == nil || !recordMatches(req, record) {
+		return false
+	}
+	return record.status == statusRestoring || record.status == statusRestored
 }
 
 // recordMatches reports whether the record names the caller's drop and the
