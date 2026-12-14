@@ -224,10 +224,10 @@ cleaner never drops it, and the cleaner deletes a row on its own once that
 row's copy is gone and past retention. A copy with no log row has no ID, so no
 restore can name it. A row marked `recorded` names a copy a SchemaBot control
 plane tracks and expires itself, so no cleaner that knows the mark drops that
-copy or deletes its row. A cleaner from a release before the mark ignores it,
-so every deployment that cleans the server must run a release that reads the
-mark before any control plane marks a row. A log the cleaner cannot read stops
-its pass before it drops anything.
+copy or deletes its row. A cleaner from a release before the mark ignores it
+and treats a marked copy like any other, dropping it once its own retention
+has passed, as it did before the mark existed. No upgrade order is needed. A
+log the cleaner cannot read stops its pass before it drops anything.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty
@@ -374,7 +374,10 @@ so it can never land after the apply ended, and a move that landed in the
 meantime has its copy recorded on the task. A stopped task fences nothing, so
 its move still runs when the apply starts again. The copy is marked `recorded`
 only when the control plane that admitted the apply expires recorded copies
-itself; otherwise the copy stays with the cleaners.
+itself, which it does when its own `pending_drops.enabled` is true, and the
+data plane that moved the copy drops expired copies or logs them in a dry run.
+Otherwise the copy stays with the cleaners. A control plane from a release that
+does not send the mark leaves every copy with the cleaners.
 
 The cleaner reads the quarantine log before it drops anything, so its database
 account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on

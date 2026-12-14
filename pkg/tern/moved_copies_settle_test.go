@@ -127,7 +127,7 @@ func newSettleCopiesFixture() *settleCopiesFixture {
 	}
 	f.client = newMySQLControlTestClient(apply, []*storage.Task{f.orders, f.sessions, f.queued}, f.eng.controlCaptureEngine)
 	f.client.spiritEngine = f.eng
-	f.client.config.Metadata = map[string]string{"pending_drops": "true"}
+	f.client.config.Metadata = map[string]string{"pending_drops": "true", PendingDropsExpiryMetadataKey: PendingDropsCleanupDrops}
 	return f
 }
 
@@ -336,6 +336,42 @@ func TestQuarantineCopiesMarksTheCopyOnlyForAPlaneThatExpiresIt(t *testing.T) {
 			require.Len(t, f.eng.settles, 2)
 			assert.True(t, f.eng.settles[1].Record, "the copy is marked once the task's write landed")
 			assert.Equal(t, engine.PendingDropSettleResume, f.eng.settles[1].Mode)
+		})
+	}
+}
+
+// A data plane whose expiry policy drops no expired copy refuses every drop a
+// control plane's driver asks of it, and the cleaners skip a marked copy, so it
+// leaves the copy unmarked for the cleaners even when the apply asks for the
+// mark. One that drops expired copies, or only logs them, marks it.
+func TestQuarantineCopiesMarksTheCopyOnlyWhereTheDataPlaneExpiresIt(t *testing.T) {
+	for _, tc := range []struct {
+		expiry string
+		marks  bool
+	}{
+		{expiry: PendingDropsCleanupDrops, marks: true},
+		{expiry: PendingDropsCleanupDryRun, marks: true},
+		{expiry: PendingDropsCleanupOff, marks: false},
+		{expiry: "", marks: false},
+	} {
+		t.Run(fmt.Sprintf("expiry=%q", tc.expiry), func(t *testing.T) {
+			f := newSettleCopiesFixture()
+			f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: true})
+			delete(f.client.config.Metadata, PendingDropsExpiryMetadataKey)
+			if tc.expiry != "" {
+				f.client.config.Metadata[PendingDropsExpiryMetadataKey] = tc.expiry
+			}
+
+			copies := f.client.quarantineCopiesFor(f.apply)
+			require.NoError(t, copies.recordOn(t.Context(), f.orders, state.Task.Completed))
+			require.NoError(t, copies.afterWrite(t.Context(), f.orders))
+
+			if !tc.marks {
+				assert.Len(t, f.eng.settles, 1, "the copy is left unmarked, with the cleaners")
+				return
+			}
+			require.Len(t, f.eng.settles, 2)
+			assert.True(t, f.eng.settles[1].Record, "the copy is marked once the task's write landed")
 		})
 	}
 }

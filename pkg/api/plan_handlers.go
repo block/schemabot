@@ -2945,6 +2945,11 @@ func (s *Service) createStoredApply(
 	if req.freezeOverride != nil {
 		applyOpts.FreezeOverride = req.freezeOverride.Identifier
 	}
+	// This plane records every copy the apply moves into pending drops, and
+	// its drivers expire those copies when its quarantine is on, so it asks
+	// the target to mark them and keep the cleaners off them. The value comes
+	// from this server's configuration alone, never from the caller's options.
+	applyOpts.MarkPendingDropCopies = s.config.PendingDropsEnabled()
 
 	// Attribute the apply to the authenticated caller when the request carried a
 	// real identity (API auth enabled); see resolveCaller.

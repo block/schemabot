@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 
 	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -172,7 +173,7 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	case engine.PendingDropSettleMoved:
 		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
 		c.logger.Info("recorded the copy a DROP moved on its task, which settles without a poll", attrs...)
-		if q.apply.GetOptions().MarkPendingDropCopies {
+		if q.marksCopies() {
 			q.owe(task, owedSettle{settlesTo: settlesTo})
 		}
 	case engine.PendingDropSettleNeverMoved:
@@ -231,10 +232,30 @@ func (q *quarantineCopies) afterWrite(ctx context.Context, task *storage.Task) e
 			return nil
 		}
 	}
-	if !q.apply.GetOptions().MarkPendingDropCopies {
+	if !q.marksCopies() {
 		return nil
 	}
 	return q.markRecorded(ctx, quarantine, task, owed.settlesTo)
+}
+
+// marksCopies reports whether this settle marks the copies it records as
+// recorded. The control plane that admitted the apply asks for it when its
+// drivers expire recorded copies, but a driver's drop runs under this data
+// plane's expiry policy. A data plane that drops none, or does not say,
+// refuses every one of those drops, and the cleaners skip a marked copy, so
+// it leaves the copy unmarked for the cleaners rather than strand it.
+func (q *quarantineCopies) marksCopies() bool {
+	if q.apply == nil || !q.apply.GetOptions().MarkPendingDropCopies {
+		return false
+	}
+	switch expiry := q.c.pendingDropsExpiry(); expiry {
+	case ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS, ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN:
+		return true
+	default:
+		q.c.logger.Info("the control plane expires the copies this apply moves, but this data plane drops no expired copy, so they stay unmarked and the cleaners expire them",
+			append(q.apply.LogAttrs(), "expiry", expiry.String())...)
+		return false
+	}
 }
 
 // fence settles the move of a task that ended its apply's move for good, in
