@@ -962,7 +962,9 @@ type WebhookEventStore interface {
 	// record precedes the post, so it means a post was attempted, not that a
 	// comment reached the PR. The same write records kind, what the comment
 	// asks of the operator, so a later attempt can tell which comment it may
-	// find on the PR. A kind that is not Valid is refused.
+	// find on the PR. A kind that is not Valid is refused. It also clears the
+	// posted mark and comment ID an earlier post left, since those describe a
+	// different comment than the one about to be posted.
 	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string, kind WebhookCommandCommentKind) error
 
 	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
