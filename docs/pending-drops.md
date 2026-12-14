@@ -386,7 +386,7 @@ log yet. The pass then stops before it drops anything and counts a
 ### Copies a control plane expires
 
 A copy a control plane records as a pending drop is expired by that control
-plane, not by a cleaner. Every 15 minutes a driver on a control plane with the
+plane, not by a cleaner. Every minute a driver on a control plane with the
 quarantine enabled reads storage for copies that are due: past their
 deployment's retention, or not yet told it. The retention is the one the
 deployment reported on its last answer, so after a deployment lowers its
@@ -401,7 +401,7 @@ copy a restore renamed back to its source is recorded `restored`, and is never
 expired. A copy the target no longer holds for any other reason is recorded
 `missing`. Any other answer keeps
 the copy and records why, along with the retention the deployment reported.
-The copy then waits before it is due again: about one poll after a refusal
+The copy then waits before it is due again: five minutes after a refusal
 that may soon pass, such as `NOT_EXPIRED`. It waits six hours after one that
 only an operator can change, such as cleanup being off or a copy whose age is
 unknown. A restore holds the database's apply target while it checks and
@@ -414,9 +414,17 @@ copy is never dropped while a restore is working on it.
 pending_drops:
   enabled: true          # default: false (the quarantine is opt-in)
   cleanup_enabled: true  # default: true when enabled is true
-  retention: 168h        # default: 168h (7 days)
+  retention: 168h        # default: 168h (7 days); minimum: 1m
   dry_run: false         # default: false
 ```
+
+`retention` must be at least `1m`, the interval at which control planes look
+for expired copies. A shorter value fails config validation at startup. The
+minimum is there so a test can watch a copy expire within minutes: a recorded
+copy is dropped within about a minute of its retention, while a copy only the
+cleaner reaps waits for the cleaner's next pass, every six hours. Keep a
+deployment's retention long enough for an operator to notice a wrong drop and
+restore the table.
 
 `enabled: true` is the whole opt-in: it turns on both the quarantine and this
 process's cleaner. Leaving the block out entirely executes `DROP TABLE`

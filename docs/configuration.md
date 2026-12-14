@@ -1394,9 +1394,15 @@ TABLE` executes as written.
 pending_drops:
   enabled: true          # default: false (the quarantine is opt-in)
   cleanup_enabled: true  # default: true when enabled is true
-  retention: 168h        # default: 168h (7 days)
+  retention: 168h        # default: 168h (7 days); minimum: 1m
   dry_run: false         # default: false — set true to log instead of dropping
 ```
+
+`retention` must be at least `1m`, the interval at which control planes look
+for expired copies; a shorter value fails config validation at startup. Use a
+retention that short to watch a copy expire in a test. See
+[Pending Drops](pending-drops.md#configuration) for how soon each kind of copy
+is dropped.
 
 Set `enabled: true` only on a deployment whose cleaner can reach its own
 targets: the quarantine leaves tables on the target server that only the

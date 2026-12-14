@@ -194,7 +194,7 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 		state   storage.PendingDropTargetState
 		outcome string
 		// backsOff is an outcome that only an operator can change, so the
-		// copy waits the long backoff rather than one poll.
+		// copy waits the long backoff rather than the short retry.
 		backsOff bool
 	}{
 		{name: "not expired by the target's clock", answer: &ternv1.DropPendingDropResponse{
@@ -239,7 +239,7 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 			assert.False(t, kept.ExpiryDue(time.Now()), "the outcome makes the copy wait")
 			if tc.backsOff {
 				assert.False(t, kept.ExpiryDue(time.Now().Add(storage.PendingDropRetryAfter+time.Minute)),
-					"an outcome only an operator can change is not retried after one poll")
+					"an outcome only an operator can change is not retried after the short retry")
 				assert.True(t, kept.ExpiryDue(time.Now().Add(storage.PendingDropBackoff+time.Minute)),
 					"the copy is due again after the backoff")
 			}
