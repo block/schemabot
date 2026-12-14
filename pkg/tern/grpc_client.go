@@ -249,7 +249,7 @@ const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 // Only RPCs that are safe to re-send are retried, in two budgets:
 //
 // Caller-facing reads (PullSchema, Plan, PlanDiff, CompareSchemaFileChange,
-// ResolveNamespaces) get a long budget: a
+// ResolveNamespaces, ListPendingDrops) get a long budget: a
 // human or review workflow is waiting on the response, and a data-plane pod
 // restart or mesh drain lasts seconds — well past a sub-second budget — so
 // these ride out up to roughly fifteen seconds before surfacing UNAVAILABLE.
@@ -279,7 +279,8 @@ const retryServiceConfig = `{
 			{"service": "tern.v1.Tern", "method": "Plan"},
 			{"service": "tern.v1.Tern", "method": "PlanDiff"},
 			{"service": "tern.v1.Tern", "method": "CompareSchemaFileChange"},
-			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"}
+			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"},
+			{"service": "tern.v1.Tern", "method": "ListPendingDrops"}
 		],
 		"retryPolicy": {
 			"maxAttempts": 5,
@@ -3269,6 +3270,7 @@ func (c *GRPCClient) dispatchRemoteVSchemaOnly(ctx context.Context, apply *stora
 		driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
 		options := driveOptions.Map()
 		c.setChangeEventApp(options, apply.Database)
+		options[originApplyIdentifierOption] = apply.ApplyIdentifier
 		target := options["target"]
 		if target == "" {
 			target = apply.Database
@@ -4250,6 +4252,7 @@ func (c *GRPCClient) dispatchRemoteApply(ctx context.Context, apply *storage.App
 	driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
 	options := driveOptions.Map()
 	c.setChangeEventApp(options, apply.Database)
+	options[originApplyIdentifierOption] = apply.ApplyIdentifier
 	target := options["target"]
 	if target == "" {
 		target = apply.Database
@@ -5347,6 +5350,13 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 		// omits the field, which must not clear a mark already mirrored.
 		if remoteTask.ConstraintsRemoved {
 			storedTask.ConstraintsRemoved = true
+		}
+		// The data plane records a task's copies once they land and never
+		// removes one, so its list is the whole record. An empty list keeps
+		// the mirrored copies: a data plane running an older proto omits the
+		// field, and a copy already mirrored must never be forgotten.
+		if remoteCopies := ternconv.MovedCopiesFromProto(remoteTask.MovedCopies); len(remoteCopies) > 0 {
+			storedTask.MovedCopies = remoteCopies
 		}
 		if state.IsState(storedTask.State, state.Task.Completed) && storedTask.ProgressPercent != 100 {
 			storedTask.ProgressPercent = 100

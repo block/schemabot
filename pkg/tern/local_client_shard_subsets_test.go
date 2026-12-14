@@ -70,3 +70,108 @@ func TestPlanStatesWhetherTheEngineAppliesShardSubsets(t *testing.T) {
 		})
 	}
 }
+
+// A data plane whose engine applies every shard together refuses a plan
+// narrowed to some shards before planning, so the refusal names the engine's
+// limit rather than a plan that would run on every shard.
+func TestPlanNarrowedToShardsIsRefusedByAnEngineThatAppliesEveryShardTogether(t *testing.T) {
+	store := &fakePlanStore{createErr: assert.AnError}
+	client := exemptTablesClient(store, exemptTablesEngine{changes: []engine.SchemaChange{{Namespace: "app", TableChanges: alterUsersEmail()}}})
+
+	_, err := client.Plan(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles(), NarrowToShards: []string{"-80"}})
+	require.Error(t, err)
+	assert.True(t, engine.IsPlanRefused(err), "the narrowing is refused as a plan refusal: %v", err)
+	assert.Contains(t, err.Error(), "the postgres engine cannot apply a schema change to shards -80 before the rest of the shards")
+	assert.Nil(t, store.created, "a refused plan is not stored")
+}
+
+// The data plane stores the plan before the control plane does, so the row it
+// stores records the narrowing the control plane asked for, sorted and without
+// repeats; the control plane then finds the same narrowing on the row.
+func TestPlanNarrowedToShardsRecordsTheNarrowingOnTheStoredPlan(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 4}
+	client := exemptTablesClient(store, exemptTablesEngine{})
+	client.postgresEngine = shardSubsetEngine{
+		exemptTablesEngine: exemptTablesEngine{changes: shardedAlterUsersEmail("-80", "80-c0", "c0-")},
+		applies:            true,
+	}
+
+	resp, err := client.Plan(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles(), NarrowToShards: []string{"c0-", "-80", "c0-"}})
+	require.NoError(t, err)
+	assert.True(t, resp.GetAppliesShardSubsets())
+	require.NotNil(t, store.created)
+	assert.Equal(t, []string{"-80", "c0-"}, store.created.NarrowedToShards)
+}
+
+// shardedAlterUsersEmail is the users email column added on each named shard
+// of namespace app.
+func shardedAlterUsersEmail(shards ...string) []engine.SchemaChange {
+	changes := make([]engine.SchemaChange, 0, len(shards))
+	for _, shard := range shards {
+		changes = append(changes, engine.SchemaChange{Namespace: "app", Shard: engine.Shard{Name: shard}, TableChanges: alterUsersEmail()})
+	}
+	return changes
+}
+
+// A data plane that shares the control plane's storage judges the narrowing
+// against the shards the plan changes before it stores the row, so a plan the
+// control plane would refuse never leaves a row an apply could find.
+func TestPlanNarrowedOutsideTheChangingShardsIsRefusedBeforeItIsStored(t *testing.T) {
+	cases := map[string]struct {
+		narrowTo []string
+		want     string
+	}{
+		"a shard the plan does not change": {
+			narrowTo: []string{"-80", "c0-"},
+			want:     "this plan does not change shards c0-; name only shards the plan changes",
+		},
+		"every shard the plan changes": {
+			narrowTo: []string{"80-c0", "-80"},
+			want:     "this plan changes only shards -80, 80-c0, so narrowing it to them leaves no shard for later; plan it without naming shards",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 5}
+			client := exemptTablesClient(store, exemptTablesEngine{})
+			client.postgresEngine = shardSubsetEngine{
+				exemptTablesEngine: exemptTablesEngine{changes: shardedAlterUsersEmail("-80", "80-c0")},
+				applies:            true,
+			}
+
+			_, err := client.Plan(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles(), NarrowToShards: tc.narrowTo})
+			require.Error(t, err)
+			assert.True(t, engine.IsPlanRefused(err), "the narrowing is refused as a plan refusal: %v", err)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.Nil(t, store.created, "a refused plan is not stored")
+		})
+	}
+}
+
+// A plan narrowed to some shards is dispatched one named shard at a time. A
+// dispatch of any other shard, of the whole target, or of the namespace
+// finalizer would run work the narrowing leaves for later, so the data plane
+// refuses it whatever the control plane sent.
+func TestRefuseDispatchOutsideShardNarrowing(t *testing.T) {
+	plan := &storage.Plan{PlanIdentifier: "plan-canary", NarrowedToShards: []string{"-80"}}
+	cases := map[string]struct {
+		scope dispatchScope
+		want  string
+	}{
+		"a named shard":    {scope: dispatchScope{shard: "-80"}},
+		"another shard":    {scope: dispatchScope{shard: "80-"}, want: "plan plan-canary is narrowed to shards -80, not shard 80-; refusing to run a shard the plan leaves for later"},
+		"the whole target": {scope: dispatchScope{}, want: "plan plan-canary is narrowed to shards -80, so it runs one shard at a time; refusing a dispatch that would run the whole target"},
+		"the finalizer":    {scope: dispatchScope{finalizer: true, finalizerNamespace: "app"}, want: "plan plan-canary is narrowed to shards -80, so its namespace finalizer waits until every shard has the change; refusing the finalizer dispatch"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := refuseDispatchOutsideShardNarrowing(plan, tc.scope)
+			if tc.want == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, tc.want)
+		})
+	}
+	assert.NoError(t, refuseDispatchOutsideShardNarrowing(&storage.Plan{PlanIdentifier: "plan-every-shard"}, dispatchScope{}), "a plan of every shard runs any dispatch")
+}

@@ -91,17 +91,18 @@ func (c *LocalClient) executeGroupedApply(ctx context.Context, apply *storage.Ap
 	// Grouped mode: all DDLs in one engine call. Use the apply identifier so all
 	// table work shares one context for progress tracking.
 	result, err := c.applyWithEngine(ctx, eng, &engine.ApplyRequest{
-		ApplyIdentifier: apply.ApplyIdentifier,
-		Database:        apply.Database,
-		PlanID:          plan.PlanIdentifier,
-		Changes:         changes,
-		TargetShards:    taskTargetShards(tasks),
-		SchemaFiles:     plan.SchemaFiles,
-		IgnoreTables:    plan.IgnoreTables(),
-		Options:         options,
-		ResumeState:     &engine.ResumeState{MigrationContext: apply.ApplyIdentifier},
-		Credentials:     creds,
-		Logger:          logger,
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		Database:              apply.Database,
+		PlanID:                plan.PlanIdentifier,
+		Changes:               changes,
+		TargetShards:          taskTargetShards(tasks),
+		SchemaFiles:           plan.SchemaFiles,
+		IgnoreTables:          plan.IgnoreTables(),
+		Options:               options,
+		ResumeState:           &engine.ResumeState{MigrationContext: apply.ApplyIdentifier},
+		Credentials:           creds,
+		Logger:                logger,
 		OnEvent: func(event engine.ApplyEvent) {
 			oldState := apply.State
 			newState := deriveApplyPhase(event)
@@ -1531,9 +1532,10 @@ func (c *LocalClient) settleLostEngineWorkForTasks(ctx context.Context, apply *s
 	if err != nil {
 		return settled, fmt.Errorf("verify target schema for apply %s: %w", apply.ApplyIdentifier, err)
 	}
+	copies := c.quarantineCopiesFor(apply)
 	for _, task := range unverified {
 		verdict, _ := replanVerdictForTask(replanDDL, c.enginePlansEachShard(), task)
-		if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState); err != nil {
+		if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState, copies); err != nil {
 			return settled, err
 		}
 		settled.add(task)
@@ -2022,6 +2024,7 @@ func (c *LocalClient) syncAtomicTaskProgress(ctx context.Context, logger *slog.L
 			c.unrecognizedStatuses.observeTaskStatus(ctx, logger, task, tp.State)
 		}
 		c.refreshTaskDisplayFromEngine(ctx, logger, task, tp, poll)
+		recordTaskMovedCopies(logger, task, result.MovedCopies, true)
 		if err := c.advanceTaskFromEngineProgress(ctx, task, tp, poll); err != nil {
 			logger.Warn("failed to persist task progress", append(task.LogAttrs(), "error", err)...)
 			writeErrs = append(writeErrs, err)

@@ -68,6 +68,30 @@ func TestShowsTheSameChangeAs(t *testing.T) {
 	assert.False(t, publicationUnrecorded(earlier(nil)))
 }
 
+// An apply narrowed to some shards is compared with the plan the PR showed
+// for those shards. The PR's plan of every shard shows them, so it counts, and
+// so does a plan narrowed to the same shards or to more of them. A plan
+// narrowed to other shards does not show the apply's work, and a plan narrowed
+// to some shards does not show the work of an apply of every shard.
+func TestShowsTheSameChangeAsComparesTheShardsTheApplyRuns(t *testing.T) {
+	plan := func(id int64, shards ...string) *storage.Plan {
+		postingAt := time.Date(2026, 11, 30, 1, 40, 59, 0, time.UTC)
+		return &storage.Plan{
+			ID: id, PlanIdentifier: fmt.Sprintf("plan_%d", id), HeadSHA: "abc123",
+			Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+			Deployment: "default", Target: "orders-primary",
+			NarrowedToShards: shards, PostingAt: &postingAt,
+		}
+	}
+	narrowed := plan(20, "-80")
+
+	assert.True(t, showsTheSameChangeAs(plan(10), narrowed), "the plan of every shard shows shard -80")
+	assert.True(t, showsTheSameChangeAs(plan(10, "-80"), narrowed), "a plan narrowed the same way")
+	assert.True(t, showsTheSameChangeAs(plan(10, "-80", "80-"), narrowed), "a plan narrowed to more shards shows -80 too")
+	assert.False(t, showsTheSameChangeAs(plan(10, "80-"), narrowed), "a plan of shard 80- does not show -80")
+	assert.False(t, showsTheSameChangeAs(plan(10, "-80"), plan(20)), "a plan of shard -80 does not show every shard")
+}
+
 // Two plans of one head can post their comments in the other order from the
 // one they were made in. The PR shows the plan whose comment posted last, so
 // that is the one an automatic apply compares with, whichever was made last.
@@ -340,4 +364,37 @@ func TestUnsafeChangesNotShownMatchesEveryPartOfTheChange(t *testing.T) {
 		require.Len(t, notShown, 1, "the same finding in another namespace is new")
 		assert.Equal(t, "other", notShown[0].VSchemaNamespace)
 	})
+}
+
+// An automatic apply narrowed to shard -80 is compared with the PR's plan by
+// the work it runs on -80 alone. A change that appeared on shard 80-, which
+// the apply leaves for later, neither pauses it nor asks again for
+// --allow-unsafe, while a change on -80 still does.
+func TestNarrowedApplyIsComparedByItsNamedShards(t *testing.T) {
+	addIndex := storage.TableChange{Table: "orders", Namespace: "shop", Operation: "alter", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"}
+	dropLegacy := storage.TableChange{Table: "legacy", Namespace: "shop", Operation: "drop", DDL: "DROP TABLE `legacy`", IsUnsafe: true, UnsafeReason: "DROP TABLE legacy"}
+	plan := func(narrowedTo []string, low, high []storage.TableChange) *storage.Plan {
+		return &storage.Plan{
+			NarrowedToShards: narrowedTo,
+			Namespaces:       map[string]*storage.NamespacePlanData{"shop": {Tables: high, Finalize: true}},
+			Shards: []storage.ShardPlan{
+				{Namespace: "shop", Shard: "-80", Changes: low},
+				{Namespace: "shop", Shard: "80-", Changes: high},
+			},
+		}
+	}
+	shown := plan(nil, []storage.TableChange{addIndex}, []storage.TableChange{addIndex})
+
+	laterShardChanged := plan([]string{"-80"}, []storage.TableChange{addIndex}, []storage.TableChange{addIndex, dropLegacy})
+	assert.False(t, prPlanChanged(shown, laterShardChanged), "a change on a shard the apply leaves for later does not pause it")
+	assert.Empty(t, unsafeChangesNotShown(shown, laterShardChanged), "an unsafe change on a shard the apply leaves for later asks for no consent")
+
+	namedShardChanged := plan([]string{"-80"}, []storage.TableChange{addIndex, dropLegacy}, []storage.TableChange{addIndex})
+	assert.True(t, prPlanChanged(shown, namedShardChanged), "a change on the named shard pauses the apply")
+	notShown := unsafeChangesNotShown(shown, namedShardChanged)
+	require.Len(t, notShown, 1)
+	assert.Equal(t, "legacy", notShown[0].Table)
+
+	assert.True(t, prPlanChanged(shown, plan(nil, []storage.TableChange{addIndex}, []storage.TableChange{addIndex, dropLegacy})),
+		"an apply of every shard is still compared on every shard")
 }

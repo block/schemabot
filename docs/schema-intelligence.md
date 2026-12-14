@@ -1234,7 +1234,16 @@ CLI and the PR comment name the coverage, as in the example below. A shard
 that failed or stopped before it reported adds nothing. A shard sets `copies_no_rows: true` when every
 change it runs on the table copies no rows (a `CREATE TABLE`, a `DROP TABLE`,
 or an instant `ALTER`), so a running shard reads as applying rather than as a
-table copy. `estimated_bytes` is the table's planned size
+table copy. A shard the engine's throttler is holding back sets
+`throttled: true` and its own `throttle_reason`. The table's `throttled` and
+`throttle_reason` name only its first throttled shard, so the shards say which
+ones are held back. The CLI and the PR comment count them on the shards line
+(`· 31 throttled`), end each listed shard's line with `throttled`, and add one
+note per signal under the table with the reading of its slowest shard
+(`Throttled on 28 shards: commit-latency 112.4ms >= 100ms`). When the
+held-back shards name different signals, each shard's line names its own
+(`throttled: commit-latency`).
+`estimated_bytes` is the table's planned size
 across all its shards, and `planned_shards` the number of shards the plan
 recorded it spanning. A shard whose wave has not started reports its
 operation's state and no rows. A table on its keyspace's only shard keeps its
@@ -2377,7 +2386,9 @@ together: one deployment can address several targets, so read the pair. A plan
 made for one member with a target selector (`schemabot plan --target`) carries
 that member's `deployment/target` as `narrowed_to`; it says nothing about the
 environment's other members and is applied to that member alone. A plan of the
-whole rollout omits the field. Because a plan is
+whole rollout omits the field. Likewise, a plan of a sharded target made for
+some of its shards first carries those shards, sorted, as `narrowed_to_shards`;
+it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. Because a plan is
 stamped with the commit it was computed from, a caller can join it back to the
 repository to inspect the proposed change at that commit. To establish what
 actually ran, inspect the apply's task DDL and outcome through progress.

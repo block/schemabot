@@ -30,10 +30,10 @@ type TargetThrottle struct {
 // Its reason names each distinct signal of the held-back targets once, in the
 // order the targets are listed, with the first target's observation of it,
 // joined the way an engine joins signals that throttle at once, so
-// ThrottleNote explains every one. A table held back on one target therefore
+// ThrottleNotes explains every one. A table held back on one target therefore
 // reads with that target's own reason. At most maxThrottleSignals signals are
 // named, and each part is bounded before it is joined, so the joined reason is
-// never cut inside a signal, which would leave ThrottleNote without its tip.
+// never cut inside a signal, which would leave ThrottleNotes without its tip.
 func ThrottleAcrossTargets(targets []TargetThrottle) (throttled bool, reason string) {
 	var signals, parts []string
 	for _, t := range targets {

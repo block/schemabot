@@ -3,6 +3,7 @@ package templates
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -847,15 +848,20 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 // Table-specific throttle reasons remain beside each affected table.
 func FormatThrottleReference(tables []TableProgress) string {
 	for _, table := range tables {
-		if !table.Throttled || ui.ThrottleTip(table.ThrottleReason) == "" {
+		if !state.IsState(table.Status, state.Task.Running, state.Task.Checksumming) {
 			continue
 		}
-		if !state.IsState(table.Status, state.Task.Running, state.Task.Checksumming) {
+		if !notesNameDocs(presentation.ThrottleNotes(tableFacts(table))) {
 			continue
 		}
 		return "  " + DocsLine(ui.MySQLThrottleDocURL) + "\n\n"
 	}
 	return ""
+}
+
+// notesNameDocs reports whether any of a table's notes points at a docs page.
+func notesNameDocs(notes []presentation.TableDetail) bool {
+	return slices.ContainsFunc(notes, func(d presentation.TableDetail) bool { return d.DocsURL != "" })
 }
 
 // DocsLine points a terminal surface at one documentation page, the way a PR
@@ -913,6 +919,7 @@ func tableFacts(t TableProgress) presentation.TableFacts {
 	if t.AcrossTargets {
 		return f
 	}
+	f.ThrottleGroups = shardThrottleGroups(t.Shards)
 	return f.WithShardCoverage(len(t.Shards), shardsReporting(t))
 }
 
@@ -928,9 +935,9 @@ func writeTableDetail(b *strings.Builder, d presentation.TableDetail) {
 }
 
 // writeThrottleTooltip explains the header's "(throttled)" annotation with the
-// engine's reason (presentation.ThrottleNote).
+// engine's reasons (presentation.ThrottleNotes).
 func writeThrottleTooltip(b *strings.Builder, t TableProgress) {
-	if note, ok := presentation.ThrottleNote(tableFacts(t)); ok {
+	for _, note := range presentation.ThrottleNotes(tableFacts(t)) {
 		writeTableDetail(b, note)
 	}
 }
