@@ -43,7 +43,7 @@ var (
 	// them.
 	ErrCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
 	// ErrServerChanged means the target reached a server other than the one
-	// the caller expects to hold the copy.
+	// the caller expects to hold the copy or the move.
 	ErrServerChanged = errors.New("the target reached a server other than the expected one")
 )
 
@@ -144,7 +144,7 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 		return nil, fmt.Errorf("drop %s.%s after waiting %s for the cleanup lock %s: %w", Database, req.Table, restoreLockWait, lockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	defer releaseDropLock(ctx, logger, conn, locker, lockName, req)
-	if err := checkDropServer(ctx, conn, req); err != nil {
+	if err := checkServer(ctx, conn, req.ExpectedServerIdentity, fmt.Sprintf("drop %s.%s", Database, req.Table)); err != nil {
 		return nil, err
 	}
 	session, err := newLockedSession(ctx, db, conn, logger)
@@ -216,19 +216,19 @@ func validateDropRetention(req DropRequest) error {
 	return nil
 }
 
-// checkDropServer refuses a drop whose caller expects another server than the
-// one conn reached. conn holds the cleanup lock and the drop runs on it, so
-// the check names the server the drop would change.
-func checkDropServer(ctx context.Context, conn rowQuerier, req DropRequest) error {
-	if req.ExpectedServerIdentity == "" {
+// checkServer refuses an operation whose caller expects another server than
+// the one conn reached. It runs under the cleanup lock, before anything is
+// read or changed, and expected names no server when it is empty.
+func checkServer(ctx context.Context, conn rowQuerier, expected, operation string) error {
+	if expected == "" {
 		return nil
 	}
 	var identity string
 	if err := conn.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&identity); err != nil {
-		return fmt.Errorf("read the server identity to drop %s.%s: %w", Database, req.Table, err)
+		return fmt.Errorf("read the server identity to %s: %w", operation, err)
 	}
-	if identity != req.ExpectedServerIdentity {
-		return fmt.Errorf("drop %s.%s: expected server %s, reached %s: %w", Database, req.Table, req.ExpectedServerIdentity, identity, &RefusedError{Reason: ErrServerChanged})
+	if identity != expected {
+		return fmt.Errorf("%s: expected server %s, reached %s: %w", operation, expected, identity, &RefusedError{Reason: ErrServerChanged})
 	}
 	return nil
 }

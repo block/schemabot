@@ -274,6 +274,11 @@ type SettlePendingDropRequest struct {
 	OperationKey string
 	DropID       string
 	Mode         PendingDropSettleMode
+	// ExpectedServerIdentity, when set, is the server identity the caller
+	// expects the move's server to have. The settle is refused with
+	// ErrPendingDropServerChanged, changing nothing, when the target reaches
+	// another server.
+	ExpectedServerIdentity string
 }
 
 // SettlePendingDropResult is what a settle concluded.

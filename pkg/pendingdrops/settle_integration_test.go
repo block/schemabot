@@ -168,6 +168,33 @@ func TestSettleWritesAFenceForAMoveThatHasNotStarted(t *testing.T) {
 	assert.Len(t, moveRecords(t, db, "settle_unstarted", "settle_orders", dropID), 1, "a second final settle writes no second fence")
 }
 
+// A caller that pins the server it expects settles only there. A target that
+// reaches another server is refused before anything is read or written, so
+// no fence lands on it, and the server it expected is the one that fences.
+func TestSettleRefusesAnotherServerThanExpected(t *testing.T) {
+	db := setupCleanerTest(t)
+	createRestoreSchema(t, db, "settle_pinned")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE `settle_pinned`.`settle_orders` (id INT PRIMARY KEY)")
+	require.NoError(t, err)
+	dropID := engine.PendingDropID("apply-drop", "settle_pinned", "settle_orders")
+	identity, err := ServerIdentity(t.Context(), db)
+	require.NoError(t, err)
+
+	req := settleRequest("settle_pinned", "settle_orders", dropID, SettleFinal)
+	req.ExpectedServerIdentity = "00000000-0000-0000-0000-000000000000"
+	result, err := Settle(t.Context(), db, slog.Default(), req)
+	require.ErrorIs(t, err, ErrServerChanged)
+	assert.Nil(t, result)
+	assert.False(t, tableExists(t, db, Database, LogTable), "a refused settle writes no fence")
+
+	req.ExpectedServerIdentity = identity
+	result, err = Settle(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.Equal(t, SettleNeverMoved, result.Outcome)
+	assert.True(t, result.Fenced)
+	assert.Len(t, moveRecords(t, db, "settle_pinned", "settle_orders", dropID), 1, "the expected server fences the move")
+}
+
 // A move whose copy and source table are both gone was removed outside
 // SchemaBot, and settles as missing without fencing.
 func TestSettleReportsACopyRemovedOutsideSchemaBotMissing(t *testing.T) {

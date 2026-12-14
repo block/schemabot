@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn"
@@ -117,6 +118,28 @@ func (s *lockedSession) killOnCancel(ctx context.Context) (stop func()) {
 			<-killed
 		}
 	}
+}
+
+// withLockWait runs fn with the session's metadata lock wait bounded to wait,
+// rounded up to MySQL's one-second minimum, and puts the server's default
+// back afterwards, so no later statement on the session or the connection's
+// next user inherits the bound. A failed reset is logged rather than
+// returned: fn's statement has already run, and the bound ends when the
+// connection closes.
+func (s *lockedSession) withLockWait(ctx context.Context, wait time.Duration, fn func() error) error {
+	seconds := max(1, int(math.Ceil(wait.Seconds())))
+	if err := s.exec(ctx, "SET SESSION lock_wait_timeout = %?", seconds); err != nil {
+		return fmt.Errorf("bound the metadata lock wait of the session that holds the pending drops cleanup lock to %ds: %w", seconds, err)
+	}
+	defer func() {
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
+		defer cancel()
+		if _, err := s.conn.ExecContext(resetCtx, "SET SESSION lock_wait_timeout = DEFAULT"); err != nil {
+			s.logger.Warn("pending drops: could not reset the metadata lock wait of the session that holds the cleanup lock; it keeps the bound until the connection closes",
+				"pid", s.connID, "lock_wait_seconds", seconds, "error", err)
+		}
+	}()
+	return fn()
 }
 
 // exec runs a statement on the locked session, formatted the way
