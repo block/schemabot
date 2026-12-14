@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/spirit/pkg/utils"
@@ -540,15 +541,49 @@ func (s *lockStore) ReleaseIfPendingPlanID(ctx context.Context, database, dbType
 	return rowsAffected > 0, nil
 }
 
+// ReleaseUnconsumedRollbackPin releases a lock only while its owner and its
+// rollback pin still match and no apply was stored from the pinned plan. The
+// decision is made under the lock row's lock, so a rollback-confirm that stores
+// its apply from the plan either commits first and makes this refuse with
+// ErrRollbackPlanAlreadyApplied, or waits and then finds the lock gone. A
+// mismatched owner or pin is a no-op, as for ReleaseIfPendingPlanID.
+func (s *lockStore) ReleaseUnconsumedRollbackPin(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error) {
+	op := fmt.Sprintf("release unconsumed rollback pin %s on lock %s/%s owner=%s", pendingPlanID, database, dbType, owner)
+	return s.withdrawUnconsumedRollbackPin(ctx, op, database, dbType, owner, pendingPlanID,
+		func(ctx context.Context, tx *rebindTx, lockID int64) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM locks WHERE id = ?`, lockID); err != nil {
+				return fmt.Errorf("delete lock row %d: %w", lockID, err)
+			}
+			return nil
+		})
+}
+
 // ClearPendingPlanID withdraws the pending plan the caller observed while
 // keeping the owner's hold. Like ReleaseIfPendingPlanID it is conditional on
-// both owner and pending plan in one statement, so a same-owner command that
-// pinned a newer intent in between is left alone. The WHERE clause requires a
+// both owner and pending plan, so a same-owner command that pinned a newer
+// intent in between is left alone. A rollback pin is also refused with
+// ErrRollbackPlanAlreadyApplied once an apply was stored from its plan, decided
+// under the lock row's lock as in ReleaseUnconsumedRollbackPin. Any other
+// pending plan is cleared in one statement whose WHERE clause requires a
 // non-empty pending plan that differs from the cleared value, so a matched row
 // always changes and RowsAffected is unambiguous.
 func (s *lockStore) ClearPendingPlanID(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error) {
 	if pendingPlanID == "" {
 		return false, nil
+	}
+	if strings.HasPrefix(pendingPlanID, storage.RollbackPendingPlanPrefix) {
+		op := fmt.Sprintf("clear unconsumed rollback pin %s on lock %s/%s owner=%s", pendingPlanID, database, dbType, owner)
+		return s.withdrawUnconsumedRollbackPin(ctx, op, database, dbType, owner, pendingPlanID,
+			func(ctx context.Context, tx *rebindTx, lockID int64) error {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE locks
+					SET pending_plan_id = '', disclosed_copy_discard = ?, disclosed_copies = NULL, updated_at = NOW()
+					WHERE id = ?
+				`, false, lockID); err != nil {
+					return fmt.Errorf("clear pending plan on lock row %d: %w", lockID, err)
+				}
+				return nil
+			})
 	}
 	database = storage.CanonicalKey(database)
 	dbType = storage.CanonicalKey(dbType)
@@ -565,6 +600,69 @@ func (s *lockStore) ClearPendingPlanID(ctx context.Context, database, dbType, ow
 		return false, fmt.Errorf("read rows affected clearing pending plan %s on lock %s/%s owner=%s: %w", pendingPlanID, database, dbType, owner, err)
 	}
 	return rowsAffected > 0, nil
+}
+
+// withdrawUnconsumedRollbackPin runs write on the lock row that holds
+// pendingPlanID under owner, only while no apply was stored from the rollback
+// plan the pin names. It reports false, without writing, when no row matches
+// the owner and pin, and returns ErrRollbackPlanAlreadyApplied, wrapping the
+// apply that consumed the plan, when one exists.
+//
+// The row is locked by its database key, the way an apply create's lock intent
+// check reaches it, before the applies are read. A create that locked the row
+// first has committed its apply by the time this transaction is granted the
+// lock; one that waits for this transaction finds the pin gone and stores
+// nothing. The transaction reads committed, so the applies read after the lock
+// is granted include every apply committed while it waited. Further conditions
+// on the withdrawal belong in the row predicate and the checks below it.
+func (s *lockStore) withdrawUnconsumedRollbackPin(ctx context.Context, op, database, dbType, owner, pendingPlanID string,
+	write func(ctx context.Context, tx *rebindTx, lockID int64) error) (bool, error) {
+	database = storage.CanonicalKey(database)
+	dbType = storage.CanonicalKey(dbType)
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin %s: %w", op, err)
+	}
+	defer rollbackTx(ctx, tx, op)
+
+	var lockID int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM locks
+		WHERE database_name = ? AND database_type = ? AND `+s.dialect.BinaryEquals("owner")+` AND `+s.dialect.BinaryEquals("pending_plan_id")+`
+		FOR UPDATE
+	`, database, dbType, owner, pendingPlanID).Scan(&lockID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock row for %s: %w", op, err)
+	}
+
+	planIdentifier := strings.TrimPrefix(pendingPlanID, storage.RollbackPendingPlanPrefix)
+	var consumer string
+	err = tx.QueryRowContext(ctx, `
+		SELECT a.apply_identifier
+		FROM applies a
+		JOIN plans p ON p.id = a.plan_id
+		WHERE p.plan_identifier = ?
+		ORDER BY a.id
+		LIMIT 1
+	`, planIdentifier).Scan(&consumer)
+	if err == nil {
+		return false, fmt.Errorf("%s: rollback plan %s already ran as apply %s: %w", op, planIdentifier, consumer, storage.ErrRollbackPlanAlreadyApplied)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("read applies from rollback plan for %s: %w", op, err)
+	}
+
+	if err := write(ctx, tx, lockID); err != nil {
+		return false, fmt.Errorf("%s: %w", op, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit %s: %w", op, err)
+	}
+	return true, nil
 }
 
 // ForceRelease releases a lock regardless of owner (admin override).
