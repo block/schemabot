@@ -142,6 +142,7 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	if len(task.MovedCopies) > 0 {
 		c.logger.Debug("DROP task settling without a poll already records its copies",
 			append(task.LogAttrs(), "settles_to", settlesTo, "copies", len(task.MovedCopies))...)
+		q.oweMark(task, settlesTo)
 		return nil
 	}
 	if state.IsState(task.State, state.Task.Pending) {
@@ -173,9 +174,7 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	case engine.PendingDropSettleMoved:
 		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
 		c.logger.Info("recorded the copy a DROP moved on its task, which settles without a poll", attrs...)
-		if q.marksCopies() {
-			q.owe(task, owedSettle{settlesTo: settlesTo})
-		}
+		q.oweMark(task, settlesTo)
 	case engine.PendingDropSettleNeverMoved:
 		if state.IsState(settlesTo, state.Task.Completed) {
 			c.logger.Warn("DROP task settling completed without a poll has no copy from this apply; the target says its move never ran, so the task records none", attrs...)
@@ -194,6 +193,55 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 		return err
 	}
 	return nil
+}
+
+// oweMark records that the copies a task names are marked once its write
+// lands, when that write ends the task. The control plane records a task's
+// copies only once the task ends, so a copy marked earlier, by a stop, would
+// have no record while the cleaners skip it, and nothing would expire it.
+// Whether the apply marks at all is read after the write; see marksCopies.
+func (q *quarantineCopies) oweMark(task *storage.Task, settlesTo string) {
+	if !state.IsTerminalTaskState(settlesTo) {
+		q.c.logger.Debug("DROP task's settle does not end it, so its copies stay unmarked until it ends",
+			append(task.LogAttrs(), "settles_to", settlesTo)...)
+		return
+	}
+	if _, ok := q.c.getEngine().(engine.PendingDropQuarantine); !ok {
+		q.c.logger.Debug("DROP task names copies but the engine has no quarantine to mark them in",
+			append(task.LogAttrs(), "settles_to", settlesTo)...)
+		return
+	}
+	q.owe(task, owedSettle{settlesTo: settlesTo})
+}
+
+// markPolledCopies marks the copies a progress poll reported on a DROP task
+// once the poll's write has ended the task, as afterWrite does for a task that
+// settles without a poll. The task names its copies by then, so a copy is
+// never marked while no task names it. prevState is the task's state before
+// the write: a task that had already ended was marked when it ended, and a
+// later poll that repeats its state marks nothing. A copy that cannot be
+// marked stays unmarked, with the cleaners.
+func (c *LocalClient) markPolledCopies(ctx context.Context, apply *storage.Apply, task *storage.Task, prevState string) {
+	if ddl.OpToStatementType(task.DDLAction) != ddl.StatementDropTable {
+		c.logger.Debug("task is not a DROP, so its poll moved no copy to mark", task.LogAttrs()...)
+		return
+	}
+	if state.IsTerminalTaskState(prevState) {
+		c.logger.Debug("DROP task had already ended before this poll, so its copies were marked when it ended",
+			append(task.LogAttrs(), "prev_state", prevState)...)
+		return
+	}
+	if len(task.MovedCopies) == 0 {
+		c.logger.Debug("DROP task's poll reported no copies, so there is nothing to mark",
+			append(task.LogAttrs(), "task_state", task.State)...)
+		return
+	}
+	q := c.quarantineCopiesFor(apply)
+	q.oweMark(task, task.State)
+	if err := q.afterWrite(ctx, task); err != nil {
+		c.logger.Warn("DROP task ended with its copies recorded, but they could not be marked; they stay unmarked, and the cleaners expire them",
+			append(task.LogAttrs(), "task_state", task.State, "error", err)...)
+	}
 }
 
 // owe records that the task's write must be followed by afterWrite.
@@ -231,6 +279,9 @@ func (q *quarantineCopies) afterWrite(ctx context.Context, task *storage.Task) e
 		if !landed {
 			return nil
 		}
+	}
+	if err := q.loadApply(ctx, task); err != nil {
+		return err
 	}
 	if !q.marksCopies() {
 		return nil

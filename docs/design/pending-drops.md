@@ -575,7 +575,10 @@ deployment's retention. The cleaner keeps expiring the rest by the time in
 their names, as it does today. A control plane asks for the mark when its own
 quarantine is on, and the data plane that moves the copy sets it only when its
 own expiry policy would act on a driver's drop, so a marked copy always has a
-driver that can expire it. An absent mark is never read as one, so a control
+driver that can expire it. It sets the mark when the task that moved the copy
+ends, whether a progress poll or a settle ends it, because the control plane
+records the copy only from an ended task; a stopped apply's copy stays unmarked
+until the apply ends. An absent mark is never read as one, so a control
 plane from before the mark leaves every copy with the cleaners. No deployment
 has to upgrade first: a cleaner from before the mark treats a marked copy like
 any other and drops it once its own retention passes, which is what every

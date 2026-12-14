@@ -1489,6 +1489,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 						append(attrs, "error", err)...)
 					continue
 				}
+				c.markPolledCopies(ctx, apply, task, prevState)
 				logger.Info("task finished",
 					"task_id", task.TaskIdentifier,
 					"table", task.TableName,

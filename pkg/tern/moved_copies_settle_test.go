@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -504,4 +506,77 @@ func TestAdoptEngineTerminalTruthSettlesTheDropsMoves(t *testing.T) {
 		assert.Equal(t, state.Task.Running, f.orders.State)
 		assert.Equal(t, state.Apply.Running, f.apply.State)
 	})
+}
+
+// recordedSettles counts the settles of table that marked its copy recorded.
+func (e *quarantineSettlingEngine) recordedSettles(table string) int {
+	n := 0
+	for _, req := range e.settles {
+		if req.SourceTable == table && req.Record {
+			n++
+		}
+	}
+	return n
+}
+
+// A DROP whose grouped poll reports its copy as the apply completes is marked
+// once the poll's write ends the task, when the apply asks for the mark. A
+// later poll that repeats the completed state marks nothing again, and an apply
+// that does not ask leaves the copy to the cleaners.
+func TestGroupedPollMarksTheCopyOfADropItEnds(t *testing.T) {
+	for _, mark := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mark=%t", mark), func(t *testing.T) {
+			f := newSettleCopiesFixture()
+			f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: mark})
+			result := &engine.ProgressResult{State: engine.StateCompleted, MovedCopies: []engine.MovedCopy{f.ordersCopy}}
+
+			for range 2 {
+				require.NoError(t, f.client.syncAtomicTaskProgress(t.Context(), slog.Default(),
+					[]*storage.Task{f.orders}, result, state.Task.Completed, time.Now(), settledTaskSet{}))
+			}
+
+			assert.Equal(t, state.Task.Completed, f.orders.State)
+			assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+			if !mark {
+				assert.Empty(t, f.eng.settles, "a copy the plane does not expire is left to the cleaners")
+				return
+			}
+			assert.Equal(t, 1, f.eng.recordedSettles("orders"), "the copy is marked once, when its task ends")
+		})
+	}
+}
+
+// A poll that leaves a DROP task running marks nothing, even when it already
+// names the copy: the control plane records the copy only once the task ends.
+func TestGroupedPollMarksNothingWhileTheDropRuns(t *testing.T) {
+	f := newSettleCopiesFixture()
+	f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: true})
+	result := &engine.ProgressResult{State: engine.StateRunning, MovedCopies: []engine.MovedCopy{f.ordersCopy}}
+
+	require.NoError(t, f.client.syncAtomicTaskProgress(t.Context(), slog.Default(),
+		[]*storage.Task{f.orders}, result, state.Task.Running, time.Now(), settledTaskSet{}))
+
+	assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+	assert.Empty(t, f.eng.settles)
+}
+
+// A stop leaves the copy a landed DROP moved unmarked, since the control plane
+// records it only once the task ends. The cancel that later ends the task
+// marks the copy the task already names.
+func TestQuarantineCopiesMarksTheCopyOnlyWhenTheTaskEnds(t *testing.T) {
+	f := newSettleCopiesFixture()
+	f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: true})
+
+	stop := f.client.quarantineCopiesFor(f.apply)
+	require.NoError(t, stop.recordOn(t.Context(), f.orders, state.Task.Stopped))
+	require.NoError(t, f.client.persistTaskStateTransition(t.Context(), f.orders, 0, state.Task.Stopped, ""))
+	require.NoError(t, stop.afterWrite(t.Context(), f.orders))
+	assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+	assert.Zero(t, f.eng.recordedSettles("orders"), "a stop does not end the task, so the copy stays unmarked")
+
+	cancel := f.client.quarantineCopiesFor(f.apply)
+	require.NoError(t, cancel.recordOn(t.Context(), f.orders, state.Task.Cancelled))
+	require.NoError(t, f.client.persistTaskStateTransition(t.Context(), f.orders, 0, state.Task.Cancelled, ""))
+	require.NoError(t, cancel.afterWrite(t.Context(), f.orders))
+	assert.Equal(t, 1, f.eng.recordedSettles("orders"), "the cancel that ends the task marks the copy it names")
 }
