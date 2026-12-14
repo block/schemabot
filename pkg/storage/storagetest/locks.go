@@ -843,16 +843,16 @@ func TestLocks(t *testing.T, h Harness) {
 		const owner = "org/repo#123"
 		type withdrawal struct {
 			name string
-			run  func(store storage.Storage, database, pin string) (bool, error)
+			run  func(store storage.Storage, database, owner, pin string) (bool, error)
 			// releasesLock is true when a successful withdrawal deletes the
 			// lock, and false when the owner keeps it with the pin cleared.
 			releasesLock bool
 		}
 		for _, w := range []withdrawal{
-			{name: "ClearPendingPlanID", releasesLock: false, run: func(store storage.Storage, database, pin string) (bool, error) {
+			{name: "ClearPendingPlanID", releasesLock: false, run: func(store storage.Storage, database, owner, pin string) (bool, error) {
 				return store.Locks().ClearPendingPlanID(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
 			}},
-			{name: "ReleaseUnconsumedRollbackPin", releasesLock: true, run: func(store storage.Storage, database, pin string) (bool, error) {
+			{name: "ReleaseUnconsumedRollbackPin", releasesLock: true, run: func(store storage.Storage, database, owner, pin string) (bool, error) {
 				return store.Locks().ReleaseUnconsumedRollbackPin(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
 			}},
 		} {
@@ -887,7 +887,7 @@ func TestLocks(t *testing.T, h Harness) {
 
 				// No apply was stored from the plan: the withdrawal goes through.
 				pin, _ := pinRollback("withdraw_unconsumed_db", "unconsumed_plan")
-				withdrawn, err := w.run(store, "withdraw_unconsumed_db", pin)
+				withdrawn, err := w.run(store, "withdraw_unconsumed_db", owner, pin)
 				require.NoError(t, err)
 				assert.True(t, withdrawn)
 				stored, err := store.Locks().Get(ctx, "withdraw_unconsumed_db", storage.DatabaseTypeMySQL)
@@ -925,7 +925,7 @@ func TestLocks(t *testing.T, h Harness) {
 					apply.State = applyState
 					require.NoError(t, store.Applies().Update(ctx, apply))
 
-					withdrawn, err = w.run(store, "withdraw_consumed_db", pin)
+					withdrawn, err = w.run(store, "withdraw_consumed_db", owner, pin)
 					require.ErrorIs(t, err, storage.ErrRollbackPlanAlreadyApplied, "apply state %s", applyState)
 					assert.Contains(t, err.Error(), "apply_from_consumed_plan")
 					assert.False(t, withdrawn)
@@ -939,10 +939,22 @@ func TestLocks(t *testing.T, h Harness) {
 				// A caller whose observed pin no longer matches is a no-op, as
 				// for every pin-conditional write, whether or not its plan ran.
 				for _, stale := range []string{storage.RollbackPendingPlanPrefix + "stale_plan", storage.RollbackPendingPlanPrefix + "unconsumed_plan"} {
-					withdrawn, err = w.run(store, "withdraw_consumed_db", stale)
+					withdrawn, err = w.run(store, "withdraw_consumed_db", owner, stale)
 					require.NoError(t, err, "stale pin %s", stale)
 					assert.False(t, withdrawn, "stale pin %s", stale)
 				}
+
+				// Another owner's withdrawal of an unconsumed pin is a no-op too:
+				// the owner keeps its lock and its pin.
+				pin, _ = pinRollback("withdraw_wrong_owner_db", "wrong_owner_plan")
+				withdrawn, err = w.run(store, "withdraw_wrong_owner_db", "org/repo#999", pin)
+				require.NoError(t, err)
+				assert.False(t, withdrawn)
+				stored, err = store.Locks().Get(ctx, "withdraw_wrong_owner_db", storage.DatabaseTypeMySQL)
+				require.NoError(t, err)
+				require.NotNil(t, stored, "the owner keeps the lock")
+				assert.Equal(t, owner, stored.Owner)
+				assert.Equal(t, pin, stored.PendingPlanID, "the pin stays")
 			})
 		}
 	})

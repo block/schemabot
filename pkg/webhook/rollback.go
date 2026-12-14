@@ -416,7 +416,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 			PlanID:    planResp.PlanID,
 			LockOwner: lockOwner,
 		}); err != nil {
-			h.logger.Error("failed to record the pinned rollback plan on the delivery; withdrawing the pin, which no later attempt could find",
+			h.logger.Error("failed to record the pinned rollback plan on the delivery, which no later attempt could find; the pin is withdrawn unless an apply already ran from the plan",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID, "error", err)...)
 			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, lock, lockAcquiredByCommand)
 			return rollbackPlanNotShownOutcome(
@@ -451,7 +451,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 					append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
 				return true, fmt.Errorf("rollback command mark plan %s comment posting on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
 			}
-			h.logger.Error("failed to record that the rollback plan comment is being posted; withdrawing the pin so rollback-confirm cannot run a plan that was never shown",
+			h.logger.Error("failed to record that the rollback plan comment is being posted; the pin is withdrawn unless an apply already ran from the plan, so rollback-confirm cannot run a plan that was never shown",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
 			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
 			return rollbackPlanNotShownOutcome(
@@ -484,7 +484,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
 			return true, fmt.Errorf("rollback command post plan comment %s#%d database %s plan %s: %w", repo, pr, apply.Database, planID, err)
 		}
-		h.logger.Error("failed to post the rollback plan comment the pinned rollback is confirmed against; withdrawing the pin so rollback-confirm cannot run a plan that was never shown",
+		h.logger.Error("failed to post the rollback plan comment the pinned rollback is confirmed against; the pin is withdrawn unless an apply already ran from the plan, so rollback-confirm cannot run a plan that was never shown",
 			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "error", err)...)
 		withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
 		return rollbackPlanNotShownOutcome(
