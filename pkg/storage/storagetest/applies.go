@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1748,6 +1749,25 @@ func TestApplies(t *testing.T, h Harness) {
 					"the drive's own later write of the outcome stays idempotent")
 			})
 		}
+	})
+
+	// The operation is stored with its own completed state whatever spelling
+	// of completed the projection was given, so it reads as settled.
+	t.Run("UpdateDerivedState_SettlesTheOperationAsCompletedWhateverTheSpelling", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "apply_settles_spelling_db", storage.DatabaseTypeMySQL)
+		apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_settles_spelling", 9328)
+
+		now := time.Now()
+		swapped, err := store.Applies().UpdateDerivedState(driveCtx, apply.ID, apply.State, strings.ToUpper(state.Apply.Completed), "", apply.StartedAt, &now)
+		require.NoError(t, err)
+		require.True(t, swapped)
+
+		settled, err := store.ApplyOperations().Get(ctx, op.ID)
+		require.NoError(t, err)
+		require.NotNil(t, settled)
+		assert.Equal(t, state.ApplyOperation.Completed, settled.State, "the operation is stored with its own completed state")
 	})
 
 	// A failed or cancelled apply can be recorded while its engine is still
