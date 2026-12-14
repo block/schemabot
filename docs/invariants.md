@@ -322,7 +322,8 @@ terminated visibly rather than retried forever or dropped in silence. *Enforced:
 webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` and
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
 (`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
-(`resumeRollbackCommand`, `pkg/webhook/rollback.go`).
+(`resumeRollbackCommand`, `pkg/webhook/rollback.go`; `resumeApplyCommand`,
+`pkg/webhook/apply_redrive.go`).
 
 ### AV-8: Untrusted text never reaches operator surfaces raw
 
@@ -695,7 +696,10 @@ owns keeps blocking (MG-6), and an environment listed again reads as missing, ne
 *Enforced:* aggregate creation on head-commit events
 (`pkg/webhook/check_suite.go`, `pkg/webhook/pull_request.go`); verified per-environment
 scope and pending contributions for missing local results (`pkg/webhook/aggregate_scope.go`,
-`pkg/webhook/check_publisher.go`); config discovery, the command
+`pkg/webhook/check_publisher.go`), which a deployment serving every environment verifies before
+its aggregate passes, on a re-fold too, or when it has no stored result (`aggregateWouldPass`
+and `withProvenUnscopedScope` in `pkg/webhook/check_publisher.go`, `verifiedAggregateScope` in
+`pkg/webhook/aggregate_scope.go`); config discovery, the command
 path's choice of discovery over a passing refresh, and the aggregate leader's expected-participant
 match, which all read the schema paths a PR vacates as well as those it changes
 (`FindConfigsForPRFiles` in `pkg/github/config.go`, `prHasCurrentSchemaBotFiles` in
@@ -1561,13 +1565,19 @@ inserts the apply.
 
 A table an apply drops is recorded as a pending drop only by the plane that admits the apply, in
 the transaction that creates it, so the drop and the apply exist together or not at all and a
-plane that runs a dispatched operation never records the drop. A driver changes a pending
+plane that runs a dispatched operation never records the drop. The same plane records each copy
+a task moved in the write that records the task's end, so a task never reads as finished without
+its copies, and that write changes only a copy no driver has settled. A driver changes a pending
 drop's copies only while it holds the drop's lease, proven under the drop's row lock, and a driver
 whose lease another has taken changes nothing. *Enforced:* `createStoredApply`
 (`pkg/api/plan_handlers.go`), which alone sets `RecordsPendingDrops`; `insertPendingDrops` in
 `CreateWithGroupedOperations`, the only create path that accepts `RecordsPendingDrops`
-(`pkg/storage/internal/sqlstore/applies.go`); and `ClaimNext` and
-`underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
+(`pkg/storage/internal/sqlstore/applies.go`); `recordPendingDropCopies`, which every write that ends a task runs in
+that write's transaction: the task `Update`, retryable expiry and ended-operation settlement through
+`recordCopiesOfEndedTasks`, and the stranded-task reapers through `settleTask`
+(`pkg/storage/internal/sqlstore/pending_drop_copies.go`, `tasks.go`, `applies.go`,
+`ended_operation_applies.go`); and
+`ClaimNext` and `underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
 
 ## Control operations (CO)
 
@@ -2321,7 +2331,10 @@ written, so a delivery that runs late carries neither its confirmation nor its o
 pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
 (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
-`LockStore.ClearPendingPlanID`). On the data plane, apply admission requires the opt-in for the
+`LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
+the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
+posts that comment again from storage only when storage holds every statement and unsafe change
+apply-confirm would run, releasing the pin otherwise (`storedPendingConfirmationComment`). On the data plane, apply admission requires the opt-in for the
 applying deployment's own re-planned unsafe verdicts, stamped onto the materialized plan and the
 dispatch scope, a shard dispatch attaching or creating from a stored plan row re-planned against
 its own shard and stamped with that shard's verdict, and a shard dispatch this deployment cannot

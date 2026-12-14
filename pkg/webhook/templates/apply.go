@@ -170,6 +170,10 @@ type ShardProgressData struct {
 	// ahead with no total reported, so a queued target says how much it will
 	// copy.
 	PlannedRows *int64
+	// Throttled reports that the engine's throttler is pausing this shard,
+	// and ThrottleReason names the signal, as the CLI's shard line does.
+	Throttled      bool
+	ThrottleReason string
 }
 
 // part is the shard or target as the shared part listing reads it.
@@ -177,7 +181,10 @@ func (m ShardProgressData) part() presentation.Part {
 	return presentation.Part{
 		Name: m.Shard, Status: m.Status, PercentComplete: m.PercentComplete, RowsCopied: m.RowsCopied, RowsTotal: m.RowsTotal,
 		ChecksumRowsChecked: m.ChecksumRowsChecked, ChecksumRowsTotal: m.ChecksumRowsTotal,
-		PlannedRows: m.PlannedRows,
+		PlannedRows: m.PlannedRows, Throttled: m.Throttled,
+		// The reason is the engine's text, so it is escaped for the PR
+		// comment as the table's throttle note escapes it.
+		ThrottleReason: engineReasonMarkdown(strings.Join(strings.Fields(m.ThrottleReason), " ")),
 	}
 }
 
@@ -1363,15 +1370,18 @@ func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []Shar
 	if !presentation.ListsEachPart(len(members)) {
 		return
 	}
+	groups := memberThrottleGroups(members)
+	mixed := presentation.MixedThrottleSignals(groups)
 	part := func(i int) presentation.Part {
 		p := members[i].part()
 		p.RunningLabel = runningWord
-		return p
+		return presentation.MarkThrottleSignal(p, mixed)
 	}
 	c := presentation.CountParts(len(members), func(i int) string { return members[i].Status })
 	c.PendingLabel = pendingWord
 	c.RunningLabel = runningWord
-	fmt.Fprintf(sb, "- %s: %d (%s)\n", ui.CapitalizeFirst(noun.Plural), len(members), strings.Join(c.Phrases(), ", "))
+	c.Throttled = presentation.CountThrottled(groups)
+	fmt.Fprintf(sb, "- %s: %d (%s)\n", ui.CapitalizeFirst(noun.Plural), len(members), c.Summary())
 	if !budget.listsMembers() {
 		return
 	}
@@ -1383,6 +1393,20 @@ func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []Shar
 		p := part(line.Part)
 		fmt.Fprintf(sb, "  - %s %s: %s\n", presentation.PartGlyph(p.Status), ui.CodeSpan(p.Name), presentation.PartDetail(p, pendingWord))
 	}
+}
+
+// memberThrottleGroups groups the members the throttler holds back by the
+// signal each names (presentation.GroupThrottledParts). The groups carry the
+// engine's own reasons, which the table's notes escape as they render them
+// (writeTableDetails).
+func memberThrottleGroups(members []ShardProgressData) []presentation.ThrottleGroup {
+	return presentation.GroupThrottledParts(len(members), func(i int) presentation.Part {
+		m := members[i]
+		return presentation.Part{
+			Status: m.Status, PercentComplete: m.PercentComplete, Throttled: m.Throttled,
+			ThrottleReason: strings.Join(strings.Fields(m.ThrottleReason), " "),
+		}
+	})
 }
 
 // renderInFlightTable writes a table the engine is working on as every surface
@@ -1422,6 +1446,7 @@ func tableFacts(table TableProgressData, work apitypes.BuildWork) presentation.T
 		ChecksumRowsTotal:   table.ChecksumRowsTotal,
 		Throttled:           table.Throttled,
 		ThrottleReason:      table.ThrottleReason,
+		ThrottleGroups:      memberThrottleGroups(table.Shards),
 		BuildWork:           work,
 		PlannedShards:       table.PlannedShards,
 	}.WithShardCoverage(len(table.Shards), reporting)
@@ -2283,6 +2308,8 @@ func shardProgressFromResponse(shards []*apitypes.ShardProgressResponse) []Shard
 			RowsTotal:           sh.RowsTotal,
 			ChecksumRowsChecked: sh.ChecksumRowsChecked,
 			ChecksumRowsTotal:   sh.ChecksumRowsTotal,
+			Throttled:           sh.Throttled,
+			ThrottleReason:      sh.ThrottleReason,
 		})
 	}
 	return out

@@ -527,6 +527,8 @@ func shardedTableStatusesByKeyspace(ops []*storage.ApplyOperation, tasksByOp map
 			RowsTotal:           sp.RowsTotal,
 			ChecksumRowsChecked: sp.ChecksumRowsChecked,
 			ChecksumRowsTotal:   sp.ChecksumRowsTotal,
+			Throttled:           sp.Throttled,
+			ThrottleReason:      sp.ThrottleReason,
 		})
 	}
 	out := make(map[string][]templates.ShardedTableStatus, len(order))

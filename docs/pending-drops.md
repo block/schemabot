@@ -68,7 +68,10 @@ plan: DROP TABLE `users`   RENAME TABLE `app`.`users`
    two schemas, say) uses progressively more hash characters until it is
    unique, so every table gets its own copy.
    The rename is atomic and metadata-only, so it completes immediately
-   regardless of table size. The apply log records the quarantine table name.
+   regardless of table size. The apply log records the quarantine table name,
+   and the DROP's task records the copy: its source table, its quarantine
+   table, and its drop ID. A resumed DROP phase that finds the copy already in
+   place records it the same way.
 3. **Retention** — the table sits in `_pending_drops` with its data intact.
    Nothing reads or writes it.
 4. **Cleanup** — a background cleaner in the SchemaBot server periodically
@@ -217,7 +220,12 @@ already quarantined instead of reporting the drop as lost. Leave the log in
 place: it is SchemaBot's durable record of which apply made each copy, the
 cleaner never drops it, and the cleaner deletes a row on its own once that
 row's copy is gone and past retention. A copy with no log row has no ID, so no
-restore can name it.
+restore can name it. A row marked `recorded` names a copy a SchemaBot control
+plane tracks and expires itself, so no cleaner that knows the mark drops that
+copy or deletes its row. A cleaner from a release before the mark ignores it,
+so every deployment that cleans the server must run a release that reads the
+mark before any control plane marks a row. A log the cleaner cannot read stops
+its pass before it drops anything.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty
@@ -327,6 +335,13 @@ that object.
 
 A failed target or a failed `DROP` is logged, counted, and retried on the next
 pass; one bad target never blocks cleanup for the others.
+
+The cleaner reads the quarantine log before it drops anything, so its database
+account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on
+the whole `_pending_drops` database. An account granted only the quarantined
+tables is refused that read (MySQL error 1142), even on a target that has no
+log yet. The pass then stops before it drops anything and counts a
+`log_error`, and the copies stay until the account can read the log.
 
 ## Configuration
 

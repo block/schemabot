@@ -1434,6 +1434,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 			if tp != nil {
 				applyEngineTableDisplayFields(task, tp)
 			}
+			recordTaskMovedCopies(logger, task, result.MovedCopies, false)
 
 			if result.State.IsTerminal() {
 				if retryableFailure {
@@ -1713,7 +1714,7 @@ func (c *LocalClient) settleLostEngineWork(ctx context.Context, apply *storage.A
 		return taskContinue, fmt.Errorf("verify target schema for task %s table %s: %w", task.TaskIdentifier, task.TableName, err)
 	}
 	verdict, _ := replanVerdictForTask(replanDDL, c.enginePlansEachShard(), task)
-	if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState); err != nil {
+	if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState, c.quarantineCopiesFor(apply)); err != nil {
 		return taskAbort, err
 	}
 	if verdict == replanChangeLanded {
@@ -1751,11 +1752,17 @@ func (c *LocalClient) settleLostRevertPhaseTask(ctx context.Context, apply *stor
 // broken. A re-plan that cannot speak for the task's scope settles nothing, so
 // that task rests retryable too: completion is the one direction a schema read
 // must never be guessed in, since it reports the change as made.
-func (c *LocalClient) settleLostVerifiedTask(ctx context.Context, apply *storage.Apply, task *storage.Task, verdict replanVerdict, engineState engine.State) error {
+func (c *LocalClient) settleLostVerifiedTask(ctx context.Context, apply *storage.Apply, task *storage.Task, verdict replanVerdict, engineState engine.State, copies *quarantineCopies) error {
 	previous := *task
 	var targetState, logMessage string
 	switch verdict {
 	case replanChangeLanded:
+		// A landed DROP is gone from the target, and no poll will report the
+		// copy it moved, so the copy is read from the quarantine first.
+		if err := copies.recordOn(ctx, task, state.Task.Completed); err != nil {
+			*task = previous
+			return fmt.Errorf("settle lost task %s whose change landed: %w", task.TaskIdentifier, err)
+		}
 		now := time.Now()
 		task.ProgressPercent = 100
 		task.CompletedAt = &now
@@ -1990,7 +1997,7 @@ func (c *LocalClient) cancelTasksQueuedBehindSiblingFailure(ctx context.Context,
 	if !ok {
 		return fmt.Errorf("cancel tasks of apply %s queued behind a failed sibling: the drive holds no operation lease", apply.ApplyIdentifier)
 	}
-	if _, _, _, err := c.markTasksWithState(ctx, tasksForOperation(tasks, opLease.OperationID), apply.ID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled); err != nil {
+	if _, _, _, err := c.markTasksWithState(ctx, tasksForOperation(tasks, opLease.OperationID), apply.ID, StatementIndex[engine.TableProgress]{}, nil, state.Task.Cancelled); err != nil {
 		// A refused write leaves the operation's tasks partly settled; the
 		// error keeps the operation row claimable so the next drive finishes.
 		return fmt.Errorf("%w: cancel tasks of apply %s operation %d queued behind a failed sibling: %w", ErrTaskVerdictRefused, apply.ApplyIdentifier, opLease.OperationID, err)

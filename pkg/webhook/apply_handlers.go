@@ -158,6 +158,14 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
+	// An earlier attempt at this delivery already pinned a plan and recorded
+	// it for apply-confirm. Planning again would pin a second plan over
+	// whatever the lock holds now, which may be an operator's unlock or a
+	// newer command's pin, so the attempt resumes from what was recorded.
+	if result.Delivery != nil && result.Delivery.CommandProgress != nil {
+		return h.resumeApplyCommand(ctx, client, repo, pr, installationID, requestedBy, schemaResult, result)
+	}
+
 	sharedSchemaPeers, blocked, gateErr := h.enforceSharedSchemaIgnoreLists(ctx, client, repo, pr, installationID, environment, requestedBy, action.Apply, schemaResult, result.SuppressRetryComments)
 	if gateErr != nil {
 		return true, fmt.Errorf("apply command shared schema ignore_tables check %s#%d: %w", repo, pr, gateErr)
@@ -722,18 +730,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		commentData.PausedApplyCause = &templates.PausedApplyCauseData{
 			Heading: "The plan this apply would be checked against could not be read",
 		}
-		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
-		headSHA, checkRunErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
-		if errors.Is(checkRunErr, errPRClosed) {
-			return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result.SuppressRetryComments)
-		}
-		if checkRunErr != nil {
-			h.logger.Error("failed to create apply plan check run", "repo", repo, "pr", pr, "error", checkRunErr)
-		}
-		if headSHA != "" {
-			h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
-		}
-		return false, nil
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "plan unreadable for the DDL comparison")
 	}
 
 	// The plan the operator agreed to is the one the PR showed, not the one
@@ -795,6 +793,13 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Info("automatic apply has no earlier plan of this head to compare against; its own comment discloses the plan",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"plan_id", planResp.PlanID, "head_sha", storedPlan.HeadSHA)
+	}
+
+	// From here the delivery runs the apply rather than waiting for
+	// apply-confirm, so a later attempt must plan from the top as this one
+	// did, never resume from a recorded confirmation.
+	if err := h.handOverDeliveryToApply(ctx, repo, pr, database, dbType, environment, planResp.PlanID, result.Delivery); err != nil {
+		return true, err
 	}
 
 	// Store the check record before anything runs: the merge gate must block on
@@ -859,19 +864,6 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	return false, nil
 }
 
-// postPendingConfirmation posts the plan comment a pending confirmation is meant
-// to be confirmed against, and releases the confirmation when the comment does
-// not land. The lock is acquired before this comment exists and already records
-// what the comment discloses about an unfinished copy, so a post that fails
-// would leave consent behind for a disclosure nobody was shown. A confirmation
-// whose comment never appeared is also one no operator can act on: they were
-// told nothing to confirm, and the lock would sit until someone unlocked it by
-// hand.
-//
-// The release is keyed on this plan's intent, so a lock that has since changed
-// hands or been re-pinned is preserved. Callers stay retryable — the re-drive
-// re-plans from the top, reacquires the lock, and asks again — and do not post a
-// command error, because posting is the operation that just failed.
 // stopApplyOnClosedPR answers an apply whose check state store found the PR
 // closed. The closed-PR gate passed earlier in the command, so the PR closed
 // while the apply was being planned. Nothing has run yet: the lock this plan
@@ -896,22 +888,6 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 		return true, fmt.Errorf("apply command %s#%d: PR reopened after its check state store was refused", repo, pr)
 	}
 	return false, nil
-}
-
-func (h *Handler) postPendingConfirmation(
-	ctx context.Context, repo string, pr int, installationID int64,
-	database, dbType, environment, planID, body, reason string,
-) error {
-	if _, err := h.publishPlans(ctx, []string{planID}, func() (int64, error) {
-		return h.postCommentReportingID(repo, pr, installationID, body)
-	}, "repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "reason", reason); err != nil {
-		h.logger.Error("failed to post the comment the pending confirmation is confirmed against, so the confirmation was released rather than left recording consent for a disclosure that was never shown",
-			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
-			"environment", environment, "plan_id", planID, "reason", reason, "error", err)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, reason)
-		return err
-	}
-	return nil
 }
 
 // handleApplyConfirmCommand handles the "schemabot apply-confirm -e <env>" PR comment command.

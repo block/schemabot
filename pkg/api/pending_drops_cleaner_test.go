@@ -254,6 +254,27 @@ func TestStartPendingDropsCleanerReportsWhyItDeclined(t *testing.T) {
 	}
 }
 
+// A deployment's expiry is what it does with an expired copy a control plane
+// recorded, the same for every target it executes against, so a target its
+// cleaner never reaps still has its recorded copies dropped.
+func TestPendingDropsExpiry(t *testing.T) {
+	enabled, disabled := true, false
+	for name, tc := range map[string]struct {
+		config PendingDropsConfig
+		want   string
+	}{
+		"drops":          {config: PendingDropsConfig{Enabled: &enabled}, want: tern.PendingDropsCleanupDrops},
+		"dry run":        {config: PendingDropsConfig{Enabled: &enabled, DryRun: true}, want: tern.PendingDropsCleanupDryRun},
+		"cleanup off":    {config: PendingDropsConfig{Enabled: &enabled, CleanupEnabled: &disabled}, want: tern.PendingDropsCleanupOff},
+		"quarantine off": {config: PendingDropsConfig{}, want: tern.PendingDropsCleanupOff},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := &ServerConfig{PendingDrops: tc.config}
+			assert.Equal(t, tc.want, config.PendingDropsExpiry())
+		})
+	}
+}
+
 // A data plane tells the list what its cleaner does with a target's expired
 // copies, by the same conditions that start the cleaner and pick its targets.
 func TestPendingDropsCleanupFor(t *testing.T) {
