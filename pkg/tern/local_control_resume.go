@@ -2566,7 +2566,7 @@ func (c *LocalClient) driveGroupFinalizer(ctx context.Context, apply *storage.Ap
 		// a retryable error pauses the row under the accepted-work policy and a
 		// permanent one fails it for good; a cancelled drive records nothing, as
 		// settleFailure decides.
-		finalState, err := c.driveFinalizerToTerminal(ctx, eng, apply, creds, result.ResumeState, persistResume, c.finalizerOutageAllowanceEnds(op, driveStart))
+		finalState, err := c.driveFinalizerToTerminal(ctx, eng, apply, op, creds, result.ResumeState, persistResume, c.finalizerOutageAllowanceEnds(op, driveStart))
 		if err != nil {
 			return settleFailure(fmt.Errorf("await group_finalizer %s (apply %s): %w", work, apply.ApplyIdentifier, err), c.shouldRetryAcceptedWorkError(err), false)
 		}
@@ -2805,8 +2805,13 @@ func finalizerVSchemaApplied(s engine.State) bool {
 // drive keeps polling at the capped wait, so the outage costs the finalizer no
 // recovery attempt. Once the allowance has run out, or as soon as one failure
 // in the run is of any other kind, the budget ends the drive as before. A zero
-// outageAllowanceEnds grants no allowance.
-func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.Engine, apply *storage.Apply, creds *engine.Credentials, resumeState *engine.ResumeState, persistResume func(*engine.ResumeState), outageAllowanceEnds time.Time) (engine.State, error) {
+// outageAllowanceEnds grants no allowance. Past the budget the drive logs every
+// maxConsecutiveProgressPollErrors-th failed poll rather than each one, and it
+// logs when the endpoint answers again.
+func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.Engine, apply *storage.Apply, op *storage.ApplyOperation, creds *engine.Credentials, resumeState *engine.ResumeState, persistResume func(*engine.ResumeState), outageAllowanceEnds time.Time) (engine.State, error) {
+	// A sharded apply has one finalizer per namespace, so every line names
+	// the operation as well as the apply.
+	logAttrs := slices.Clip(append(apply.LogAttrs(), "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "operation_key", op.OperationKey))
 	consecutiveErrors := 0
 	// failuresAreOutage reports that every failure in the current run is a
 	// transport or rate-limit error.
@@ -2829,19 +2834,28 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 				failuresAreOutage = false
 			}
 			nextPollWait = c.progressPollWait(consecutiveErrors)
-			c.logger.Warn("group_finalizer: transient progress error",
-				append(apply.LogAttrs(), "error", err, "consecutive_errors", consecutiveErrors, "next_poll_in", nextPollWait)...)
+			if consecutiveErrors <= maxConsecutiveProgressPollErrors || consecutiveErrors%maxConsecutiveProgressPollErrors == 0 {
+				c.logger.Warn("group_finalizer: transient progress error",
+					append(logAttrs, "error", err, "consecutive_errors", consecutiveErrors, "next_poll_in", nextPollWait)...)
+			}
 			if consecutiveErrors >= maxConsecutiveProgressPollErrors {
-				allowanceCoversRun := failuresAreOutage && time.Now().Before(outageAllowanceEnds)
-				if !allowanceCoversRun {
-					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors: %w", consecutiveErrors, err)
+				if !failuresAreOutage {
+					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, not all of them connection or rate-limit errors: %w", consecutiveErrors, err)
+				}
+				if !time.Now().Before(outageAllowanceEnds) {
+					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, and the progress outage allowance ended at %s: %w",
+						consecutiveErrors, outageAllowanceEnds.UTC().Format(time.RFC3339), err)
 				}
 				if consecutiveErrors == maxConsecutiveProgressPollErrors {
-					c.logger.Warn("group_finalizer: progress endpoint is unreachable; the drive keeps polling without spending a recovery attempt until the outage allowance runs out",
-						append(apply.LogAttrs(), "error", err, "consecutive_errors", consecutiveErrors, "outage_allowance_ends", outageAllowanceEnds)...)
+					c.logger.Warn("group_finalizer: progress endpoint is unreachable. The drive keeps polling without spending a recovery attempt until the outage allowance runs out, and a pending stop or cancel waits for it",
+						append(logAttrs, "error", err, "consecutive_errors", consecutiveErrors, "outage_allowance_ends", outageAllowanceEnds)...)
 				}
 			}
 		} else {
+			if consecutiveErrors >= maxConsecutiveProgressPollErrors {
+				c.logger.Info("group_finalizer: progress endpoint answered again. The drive follows the deploy without having spent a recovery attempt",
+					append(logAttrs, "failed_polls", consecutiveErrors)...)
+			}
 			consecutiveErrors = 0
 			failuresAreOutage = true
 			nextPollWait = c.progressPollWait(0)

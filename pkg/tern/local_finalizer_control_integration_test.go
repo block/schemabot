@@ -40,6 +40,9 @@ type finalizerControlEngine struct {
 	progressState engine.State
 	// progressErr, when set, is the error every Progress call returns.
 	progressErr error
+	// progressErrs holds the error each Progress call returns, in call order,
+	// before progressErr and progressState are consulted.
+	progressErrs []error
 }
 
 func (e *finalizerControlEngine) Name() string { return "finalizer-control" }
@@ -69,6 +72,11 @@ func (e *finalizerControlEngine) Apply(ctx context.Context, req *engine.ApplyReq
 func (e *finalizerControlEngine) Progress(context.Context, *engine.ProgressRequest) (*engine.ProgressResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if len(e.progressErrs) > 0 {
+		err := e.progressErrs[0]
+		e.progressErrs = e.progressErrs[1:]
+		return nil, err
+	}
 	if e.progressErr != nil {
 		return nil, e.progressErr
 	}
@@ -1081,4 +1089,68 @@ func TestLocalClient_FinalizerProgressOutageDispositionFollowsDatabaseType(t *te
 			assert.Contains(t, op.ErrorMessage, "connection reset")
 		})
 	}
+}
+
+// The progress outage allowance runs from the finalizer's stored start time,
+// which the claim keeps. A finalizer that started five minutes ago rides out
+// an outage longer than one poll budget and completes. One that started two
+// hours ago, past the allowance, pauses after one poll budget, and so does its
+// re-drive through the operator's claim, which does not restart the hour.
+func TestLocalClient_FinalizerOutageAllowanceRunsFromTheStoredStartTime(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	connectionReset := fmt.Errorf("get deploy request: connection reset")
+	startedAgo := func(t *testing.T, f *finalizerControlFixture, ago time.Duration) {
+		t.Helper()
+		_, err := f.leaseDB.ExecContext(t.Context(), `UPDATE apply_operations SET started_at = UTC_TIMESTAMP() - INTERVAL ? SECOND WHERE id = ?`,
+			int(ago.Seconds()), f.finalizerID)
+		require.NoError(t, err)
+	}
+	newFixture := func(t *testing.T) *finalizerControlFixture {
+		t.Helper()
+		f := newFinalizerControlFixtureWith(t, state.ApplyOperation.Running, finalizerControlOptions{databaseType: storage.DatabaseTypeVitess})
+		f.client.taskPollIntervalOverride = time.Millisecond
+		f.eng.applyResult = &engine.ApplyResult{Accepted: true, ResumeState: &engine.ResumeState{MigrationContext: "deploy-ns-0"}}
+		return f
+	}
+
+	t.Run("started inside the allowance rides out the outage", func(t *testing.T) {
+		f := newFixture(t)
+		startedAgo(t, f, 5*time.Minute)
+		for range 2 * maxConsecutiveProgressPollErrors {
+			f.eng.progressErrs = append(f.eng.progressErrs, connectionReset)
+		}
+		ctx, cancel := context.WithTimeout(f.opCtx, 30*time.Second)
+		defer cancel()
+
+		require.NoError(t, f.client.ResumeApplyOperation(ctx, f.apply, f.finalizerID))
+
+		op := f.finalizerOperation(t)
+		assert.Equal(t, state.ApplyOperation.Completed, op.State, "the outage outlasted one poll budget without pausing the finalizer")
+		assert.Zero(t, op.Attempt)
+	})
+
+	t.Run("started past the allowance pauses, and so does its re-drive", func(t *testing.T) {
+		f := newFixture(t)
+		startedAgo(t, f, 2*time.Hour)
+		f.eng.progressErr = connectionReset
+		ctx, cancel := context.WithTimeout(f.opCtx, 30*time.Second)
+		defer cancel()
+
+		require.NoError(t, f.client.ResumeApplyOperation(ctx, f.apply, f.finalizerID), "a stored pause is the drive's outcome")
+		paused := f.finalizerOperation(t)
+		require.Equal(t, state.ApplyOperation.FailedRetryable, paused.State)
+		assert.Contains(t, paused.ErrorMessage, "the progress outage allowance ended at")
+
+		redriveCtx, cancelRedrive := context.WithTimeout(f.redispatch(t), 30*time.Second)
+		defer cancelRedrive()
+		require.NoError(t, f.client.ResumeApplyOperation(redriveCtx, f.apply, f.finalizerID), "the re-drive pauses within its deadline rather than polling for a fresh hour")
+
+		redriven := f.finalizerOperation(t)
+		assert.Equal(t, state.ApplyOperation.FailedRetryable, redriven.State)
+		assert.Contains(t, redriven.ErrorMessage, "the progress outage allowance ended at")
+		require.NotNil(t, redriven.StartedAt)
+		assert.WithinDuration(t, time.Now().Add(-2*time.Hour), *redriven.StartedAt, time.Minute, "the claim keeps the finalizer's first start")
+	})
 }

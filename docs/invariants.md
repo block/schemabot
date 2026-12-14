@@ -258,7 +258,8 @@ as an error instead of writing (`storedTerminalApply`, `pkg/tern/local_apply_fai
 resume's refusal to record a failure over an outcome it already stored (the no-remaining-work
 branches of `resumeApplyWithTasks` and `launchAtomicResume` return a `postTerminalReconcileError`
 that `handleGroupedResumeFailure` passes through, `pkg/tern/local_control_resume.go`), the
-progress-poll error budget in the grouped drive and the resume's handling of a failed reattach to
+progress-poll error budget in the grouped drive and the group_finalizer drive's outage allowance
+(`driveFinalizerToTerminal`, `pkg/tern/local_control_resume.go`), the resume's handling of a failed reattach to
 accepted engine work, whose pause disposition is `shouldPauseAcceptedWork`
 (`pkg/tern/local_apply_sequential.go`), the remote progress error
 limit (`pkg/tern/grpc_client.go`), and the PlanetScale engine's re-read of a deploy request whose

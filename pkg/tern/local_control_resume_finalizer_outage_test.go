@@ -3,6 +3,7 @@ package tern
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -228,6 +229,7 @@ func TestGroupFinalizer_ProgressOutageSpendsNoAttemptUntilTheAllowanceRunsOut(t 
 		assert.Equal(t, storage.MaxRecoveryAttempts, f.op.Attempt)
 		assert.Equal(t, firstPause+storage.MaxRecoveryAttempts*(outageTestOperatorPollInterval+outageTestFailedPollRun), time.Since(f.start),
 			"after the allowance every re-drive spends an attempt on one run of failed polls")
+		assert.Contains(t, f.op.ErrorMessage, "the progress outage allowance ended at", "the pause says the allowance was spent")
 		assert.Empty(t, f.ops.revivals, "no write moves a failed finalizer (ST-2)")
 	})
 }
@@ -252,6 +254,7 @@ func TestGroupFinalizer_NonTransportProgressErrorsSpendTheBudgetAtOnce(t *testin
 		budget := outageTestFailedPollRun + storage.MaxRecoveryAttempts*(outageTestOperatorPollInterval+outageTestFailedPollRun)
 		assert.Equal(t, budget, time.Since(f.start))
 		assert.Less(t, budget, finalizerProgressOutageAllowance)
+		assert.Contains(t, f.op.ErrorMessage, "not all of them connection or rate-limit errors", "the pause says why no allowance applied")
 		assert.Empty(t, f.ops.revivals, "no write moves a failed finalizer (ST-2)")
 	})
 }
@@ -302,5 +305,101 @@ func TestGroupFinalizer_ProgressOutageInsideTheAllowanceCompletesWithoutSpending
 		for _, poll := range f.eng.polls {
 			assert.Equal(t, state.ApplyOperation.Running, poll.state)
 		}
+	})
+}
+
+// A poll that answers ends the run, and with it the mark a non-transport
+// error left on that run. A later outage inside the allowance therefore gets
+// the allowance again: the drive follows the deploy to completion without a
+// pause or a spent attempt.
+func TestGroupFinalizer_AnsweredPollRestoresTheAllowanceForTheNextRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const outagePolls = 2 * maxConsecutiveProgressPollErrors
+		polls := 0
+		f := newFinalizerOutageFixture(func(elapsed time.Duration) (*engine.ProgressResult, error) {
+			polls++
+			switch {
+			case polls == 1:
+				return nil, errors.New("get deploy request: decode response: unexpected end of JSON input")
+			case polls == 2:
+				return &engine.ProgressResult{State: engine.StateRunning}, nil
+			case polls <= 2+outagePolls:
+				return connectionRefused(elapsed)
+			default:
+				return &engine.ProgressResult{State: engine.StateCompleted}, nil
+			}
+		})
+
+		f.driveUntilSettled(t)
+
+		assert.Equal(t, state.ApplyOperation.Completed, f.op.State)
+		assert.Zero(t, f.op.Attempt, "the outage after the answered poll spends no attempt")
+		assert.Len(t, f.eng.polls, 3+outagePolls, "one drive followed the deploy through both runs")
+	})
+}
+
+// A drive whose context is cancelled while it rides out an outage, as the
+// operation heartbeat does when this driver loses the lease, records nothing:
+// the row stays running with no attempt spent and no error, so the driver
+// that holds the lease now takes it over.
+func TestGroupFinalizer_DriveCancelledInsideTheAllowanceRecordsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const cancelAfter = 20 * time.Minute
+		f := newFinalizerOutageFixture(connectionRefused)
+		f.op.State = state.ApplyOperation.Running
+		ctx, cancel := context.WithTimeout(t.Context(), cancelAfter)
+		defer cancel()
+
+		err := f.client.driveGroupFinalizer(ctx, f.apply, f.op)
+
+		require.ErrorIs(t, err, context.DeadlineExceeded, "a cancelled drive returns its context's error")
+		require.Greater(t, len(f.eng.polls), maxConsecutiveProgressPollErrors, "the drive was inside the allowance when it was cancelled")
+		assert.Equal(t, state.ApplyOperation.Running, f.op.State)
+		assert.Zero(t, f.op.Attempt)
+		assert.Empty(t, f.op.ErrorMessage)
+		assert.Empty(t, f.ops.revivals)
+	})
+}
+
+// Past the poll budget the drive warns on every tenth failed poll rather than
+// each one, and says once when the endpoint answers again, so an hour-long
+// outage leaves a readable log with its first and last failures.
+func TestGroupFinalizer_ProgressOutageLogsEveryTenthFailureAndTheRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const outage = 30 * time.Minute
+		f := newFinalizerOutageFixture(func(elapsed time.Duration) (*engine.ProgressResult, error) {
+			if elapsed < outage {
+				return connectionRefused(elapsed)
+			}
+			return &engine.ProgressResult{State: engine.StateCompleted}, nil
+		})
+		var records []capturedLog
+		f.client.logger = slog.New(captureHandler{records: &records})
+
+		f.driveUntilSettled(t)
+
+		failed := len(f.eng.polls) - 1
+		require.Greater(t, failed, 3*maxConsecutiveProgressPollErrors, "the outage outlasts several poll budgets")
+		var warned []int64
+		var recoveries []capturedLog
+		for _, rec := range records {
+			switch rec.msg {
+			case "group_finalizer: transient progress error":
+				warned = append(warned, rec.attrs["consecutive_errors"].(int64))
+			case "group_finalizer: progress endpoint answered again. The drive follows the deploy without having spent a recovery attempt":
+				recoveries = append(recoveries, rec)
+			}
+		}
+		var want []int64
+		for n := 1; n <= failed; n++ {
+			if n <= maxConsecutiveProgressPollErrors || n%maxConsecutiveProgressPollErrors == 0 {
+				want = append(want, int64(n))
+			}
+		}
+		assert.Equal(t, want, warned)
+		require.Len(t, recoveries, 1)
+		assert.Equal(t, slog.LevelInfo, recoveries[0].level)
+		assert.Equal(t, int64(failed), recoveries[0].attrs["failed_polls"])
+		assert.Equal(t, f.op.ID, recoveries[0].attrs["apply_operation_id"])
 	})
 }

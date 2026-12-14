@@ -49,13 +49,19 @@ func finalizerPollClient(logger *slog.Logger, pollInterval time.Duration) *Local
 	}
 }
 
+// finalizerPollTestOp is the group_finalizer operation the poll tests drive.
+var finalizerPollTestOp = &storage.ApplyOperation{
+	ID: 7, Deployment: "appdb-ns-0", OperationKey: "ns_0/group_finalizer",
+	OperationKind: storage.ApplyOperationKindGroupFinalizer, State: state.ApplyOperation.Running,
+}
+
 func driveFinalizerPoll(t *testing.T, eng engine.Engine, persist func(*engine.ResumeState)) (engine.State, error) {
 	t.Helper()
 	client := finalizerPollClient(slog.Default(), time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	apply := &storage.Apply{ApplyIdentifier: "apply-finalizer-poll", Database: "appdb"}
-	return client.driveFinalizerToTerminal(ctx, eng, apply, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, persist, time.Time{})
+	return client.driveFinalizerToTerminal(ctx, eng, apply, finalizerPollTestOp, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, persist, time.Time{})
 }
 
 // A finalizer polling a deploy whose progress never answers must stop after the
@@ -90,7 +96,7 @@ func TestDriveFinalizerToTerminal_PacesPollsFromTheClientsPollInterval(t *testin
 		apply := &storage.Apply{ApplyIdentifier: "apply-finalizer-poll", Database: "appdb"}
 
 		start := time.Now()
-		_, err := client.driveFinalizerToTerminal(t.Context(), eng, apply, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {}, time.Time{})
+		_, err := client.driveFinalizerToTerminal(t.Context(), eng, apply, finalizerPollTestOp, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {}, time.Time{})
 
 		require.Error(t, err)
 		require.Equal(t, maxConsecutiveProgressPollErrors, eng.calls)
@@ -110,7 +116,7 @@ func TestDriveFinalizerToTerminal_FailedPollWarningsCarryApplyIdentityAndErrorCo
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	_, err := client.driveFinalizerToTerminal(ctx, eng, driveLoggerTestApply(state.Apply.Running), nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {}, time.Time{})
+	_, err := client.driveFinalizerToTerminal(ctx, eng, driveLoggerTestApply(state.Apply.Running), finalizerPollTestOp, nil, &engine.ResumeState{MigrationContext: "deploy-1"}, func(*engine.ResumeState) {}, time.Time{})
 	require.Error(t, err)
 
 	var warnings []capturedLog
@@ -124,6 +130,9 @@ func TestDriveFinalizerToTerminal_FailedPollWarningsCarryApplyIdentityAndErrorCo
 		assert.Equal(t, slog.LevelWarn, line.level)
 		assertLogCarriesApplyIdentity(t, line)
 		assert.Equal(t, state.Apply.Running, line.attrs["state"])
+		assert.Equal(t, finalizerPollTestOp.ID, line.attrs["apply_operation_id"], "a sharded apply has one finalizer per namespace, so the line names the operation")
+		assert.Equal(t, finalizerPollTestOp.Deployment, line.attrs["operation_deployment"])
+		assert.Equal(t, finalizerPollTestOp.OperationKey, line.attrs["operation_key"])
 		assert.Equal(t, int64(i+1), line.attrs["consecutive_errors"])
 		loggedErr, ok := line.attrs["error"].(error)
 		require.True(t, ok, "the warning carries the poll error")

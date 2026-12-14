@@ -230,10 +230,13 @@ can watch how much budget the worst-hit operation has burned.
 The count is never reset: an operation that recovered at its third attempt
 and fails again hours later has seven attempts left.
 
-Each attempt is short when the data plane does not answer at all. A drive
+Each attempt is short when the data plane refuses connections at once. A drive
 gives up after 10 failed progress polls in a row, with the wait between polls
 backing off to 8 seconds, so one attempt lasts under a minute and the whole
-budget about 10 minutes. That is too short for a provider outage when the work
+budget about 10 minutes. These times assume each poll fails at once: the
+8-second cap bounds the wait between polls, not the poll itself, and a request
+to an endpoint that hangs can take up to its HTTP timeout, so a hung endpoint
+stretches every figure in this section. That is too short for a provider outage when the work
 keeps running without SchemaBot, as a VSchema deploy does. So a namespace's
 group finalizer, the step that publishes its VSchema once the shard work has
 landed, gets an **outage allowance** of 1 hour from when the finalizer first
@@ -241,9 +244,16 @@ started. While every failed poll in a row is a connection or rate-limit error
 and the hour has not run out, the finalizer keeps polling at the 8-second wait:
 it stays `running` and spends no attempt. Any other kind of poll error gets no
 allowance. Once the hour has run out, the finalizer pauses and spends its
-budget as above, so a finalizer whose provider stays down fails for good
-about 70 minutes after it started. A re-drive never restarts the hour, and a
-`failed` finalizer is never picked up again.
+budget as above, so a finalizer whose provider stays down and refuses
+connections fails for good about 70 minutes after it started. The hour runs
+from the finalizer's start, not the outage's, so an outage that begins 50
+minutes into the deploy gets 10 minutes of it. A re-drive never restarts the
+hour, and a `failed` finalizer is never picked up again.
+
+While the finalizer rides out an outage it does not read control requests, so
+a stop or cancel issued then waits until the VSchema deploy can be observed
+again or the allowance runs out, and the finalizer's warning says so. Each
+waiting finalizer also holds one driver for that time.
 
 In a rollout, an operation that is retrying a failure holds every member after
 it in the rollout order until the retry resolves. Members before it are not held, and
