@@ -944,7 +944,11 @@ func applyStorageConvergenceRun(ctx context.Context, eng engine.Engine, dsn stri
 			// and the underlying message so a failed bootstrap is triageable from
 			// the message line alone, including how much of it had already run.
 			logger.Error("storage schema change failed; SchemaBot storage will not initialize",
-				append(run.logAttrs(), "ddl_count", run.totalDDL, "error", progress.ErrorMessage)...)
+				append(run.logAttrs(), "ddl_count", run.totalDDL, "error", progress.ErrorMessage, "no_session_affinity", progress.NoSessionAffinity)...)
+			if progress.NoSessionAffinity {
+				return fmt.Errorf("storage schema change to %s failed (run %d of %d, %d change(s) planned): %s: %w",
+					run.target(), run.position, run.runCount, run.totalDDL, progress.ErrorMessage, engine.ErrNoSessionAffinity)
+			}
 			return fmt.Errorf("storage schema change to %s failed (run %d of %d, %d change(s) planned): %s",
 				run.target(), run.position, run.runCount, run.totalDDL, progress.ErrorMessage)
 		}

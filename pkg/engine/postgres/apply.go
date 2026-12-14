@@ -665,21 +665,6 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	change.enterSingleTransactionStep = func() { e.markSingleTransactionStep(key) }
 	ctx, cancel := context.WithTimeout(ctx, ceiling)
 	defer cancel()
-	// Every terminal result carries the executor's final position: the
-	// executor finishes its tracker before it returns, so the read is
-	// memory-only and a failed create reports the step that failed, not the
-	// sequence's first step. The error branch is an invariant guard, not an
-	// expected outcome — a tracker still reporting a live build here means
-	// the executor returned without finishing it, and the terminal result
-	// then carries the tracker's last-known position instead of a fresh
-	// read the reserved session can no longer answer.
-	publish := func(result *engine.ProgressResult) {
-		if err := executorProgressMetadata(ctx, tracker, result); err != nil {
-			logger.Warn("PostgreSQL apply terminal progress reports the last-known executor position",
-				"namespace", change.namespace, "table", change.table, "task_id", key, "error", err)
-		}
-		e.publishProgress(key, result, logger)
-	}
 	execute := e.execute
 	if execute == nil {
 		execute = func(ctx context.Context, conn targetConn, change nativeApply, tableSizeLimit int64, tracker *progress.Tracker, logger *slog.Logger) error {
@@ -687,6 +672,29 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		}
 	}
 	err := execute(ctx, conn, change, e.tableSizeLimit, tracker, logger)
+	// Every terminal result carries the executor's final position: the
+	// executor finishes its tracker before it returns, so the read is
+	// memory-only and a failed create reports the step that failed, not the
+	// sequence's first step. The error branch is an invariant guard, not an
+	// expected outcome — a tracker still reporting a live build here means
+	// the executor returned without finishing it, and the terminal result
+	// then carries the tracker's last-known position instead of a fresh
+	// read the reserved session can no longer answer. A failure that is the
+	// executor finding a pooler is marked as one, so a caller that reads only
+	// the progress result can still tell it from the schema change failing.
+	// The mark is read from the executor's error once, before publish exists,
+	// so no result can be published without it.
+	pooledTarget := IsPooledTargetRefusal(err)
+	publish := func(result *engine.ProgressResult) {
+		if result.State == engine.StateFailed && pooledTarget {
+			result.NoSessionAffinity = true
+		}
+		if err := executorProgressMetadata(ctx, tracker, result); err != nil {
+			logger.Warn("PostgreSQL apply terminal progress reports the last-known executor position",
+				"namespace", change.namespace, "table", change.table, "task_id", key, "error", err)
+		}
+		e.publishProgress(key, result, logger)
+	}
 	if err == nil {
 		publish(progressResult(engine.StateCompleted, "completed", started, change, ""))
 		return
