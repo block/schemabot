@@ -91,6 +91,30 @@ func TestDropRemovesAnExpiredRecordedCopy(t *testing.T) {
 	assert.Equal(t, name, retry.Copy.Table)
 }
 
+// A caller that pins the server it expects drops only there. A target that
+// reaches another server is refused before anything changes, and the server
+// it expected is the one that drops.
+func TestDropRefusesAnotherServerThanExpected(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, name := quarantineRecordedCopy(t, db, "drop_pinned", "drop_users", dayAgo())
+	identity, err := ServerIdentity(t.Context(), db)
+	require.NoError(t, err)
+
+	req := dropRequest("drop_pinned", name, dropID)
+	req.ExpectedServerIdentity = "00000000-0000-0000-0000-000000000000"
+	result, err := Drop(t.Context(), db, slog.Default(), req)
+	require.ErrorIs(t, err, ErrServerChanged)
+	assert.Nil(t, result)
+	assert.True(t, tableExists(t, db, Database, name), "the copy stays")
+	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name), "its record is unchanged")
+
+	req.ExpectedServerIdentity = identity
+	result, err = Drop(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.Equal(t, name, result.Copy.Table)
+	assert.False(t, tableExists(t, db, Database, name))
+}
+
 // A crash can fall between a drop's statements. A record that says dropping
 // with its copy gone is a drop that landed, which a retry marks dropped. One
 // that says dropping with its copy present is a drop that never ran, which a

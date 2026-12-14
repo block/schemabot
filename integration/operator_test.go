@@ -660,7 +660,11 @@ func TestOperator_ProjectsApplyLeftBehindItsSettledOperations(t *testing.T) {
 func TestOperator_StopReconciliationDrivesTaskStop(t *testing.T) {
 	ctx := t.Context()
 	appDBName, appDSN := createTestDB(t, "stop_reconcile_drive_")
-	ts := startTestServer(t, appDBName, appDSN)
+	// The operator starts only once the apply, its pending operation, the task,
+	// and the stop request all exist. A running operator would claim the pending
+	// apply as soon as it is written and fail its operation closed for having no
+	// tasks, before the stop request this test is about is ever recorded.
+	ts := startTestServerWithoutOperator(t, appDBName, appDSN)
 
 	now := time.Now()
 	applyID, err := ts.Storage.Applies().Create(ctx, &storage.Apply{
@@ -708,6 +712,7 @@ func TestOperator_StopReconciliationDrivesTaskStop(t *testing.T) {
 		RequestedBy: "test",
 	})
 	require.NoError(t, err)
+	startTestOperator(t, ts.Service)
 
 	// The operator drives the data-plane stop, settling the task to stopped
 	// before terminalizing the operation and apply rows. Wait for the full
