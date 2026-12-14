@@ -287,12 +287,12 @@ findings, each with output examples.
 
 ```console
 $ schemabot status -e staging
-1 active schema change
+1 active apply
 
   APPLY ID          DATABASE  ENV      STATE    STARTED         SOURCE
   apply-example-73  shop      staging  Running  10 minutes ago  https://github.com/acme/store/pull/42
 
-Recent schema changes
+Recent applies
 3 total: 2 Completed · 1 Failed
 
   APPLY ID          DATABASE  ENV      STATE      STARTED      SOURCE

@@ -53,14 +53,14 @@ func TestCLI_Status_DefaultLimitShowsTwentyMostRecent(t *testing.T) {
 	stripped := stripANSI(out)
 
 	assert.Equal(t, 21, statusApplyRowCount(out), "the running apply plus twenty finished ones")
-	assert.Contains(t, stripped, "1 active schema change\n")
+	assert.Contains(t, stripped, "1 active apply\n")
 	assert.Contains(t, stripped, "apply-status-default-running")
 	assert.Contains(t, stripped, "apply-status-default-21")
 	assert.Contains(t, stripped, "apply-status-default-02")
 	assert.NotContains(t, stripped, "apply-status-default-01")
-	assert.Less(t, strings.Index(stripped, "apply-status-default-running"), strings.Index(stripped, "Recent schema changes"),
+	assert.Less(t, strings.Index(stripped, "apply-status-default-running"), strings.Index(stripped, "Recent applies"),
 		"the running apply is listed above the finished ones")
-	assert.Contains(t, stripped, "Showing the 20 most recent schema changes. Use --limit N to show more.")
+	assert.Contains(t, stripped, "Showing the 20 most recent applies. Use --limit N to show more.")
 }
 
 // TestCLI_Status_LimitShowsRequestedRecentApplies verifies that --limit changes
@@ -81,12 +81,12 @@ func TestCLI_Status_LimitShowsRequestedRecentApplies(t *testing.T) {
 	stripped := stripANSI(out)
 
 	assert.Equal(t, 3, statusApplyRowCount(out))
-	assert.Contains(t, stripped, "No active schema changes")
+	assert.Contains(t, stripped, "No active applies")
 	assert.Contains(t, stripped, "apply-status-limit-05")
 	assert.Contains(t, stripped, "apply-status-limit-04")
 	assert.Contains(t, stripped, "apply-status-limit-03")
 	assert.NotContains(t, stripped, "apply-status-limit-02")
-	assert.Contains(t, stripped, "Showing the 3 most recent schema changes. Use --limit N to show more.")
+	assert.Contains(t, stripped, "Showing the 3 most recent applies. Use --limit N to show more.")
 }
 
 // TestCLI_Status_FailedShowsOnlyFailedApplies verifies that --failed switches
@@ -120,7 +120,7 @@ func TestCLI_Status_FailedShowsOnlyFailedApplies(t *testing.T) {
 	stripped := stripANSI(out)
 
 	assert.Equal(t, 2, statusFollowUpCommandCount(out))
-	assert.Contains(t, stripped, "Recent failed schema changes")
+	assert.Contains(t, stripped, "Recent failed applies")
 	assert.Contains(t, stripped, "status_failed_permanent staging: Failed (github:tester) [")
 	assert.Contains(t, stripped, "syntax error near column definition")
 	assert.Contains(t, stripped, "schemabot status apply-status-failed-permanent")
@@ -195,7 +195,7 @@ func TestCLI_Status_AfterReachesPastTheCap(t *testing.T) {
 	assert.Contains(t, stripped, "apply-status-cap-1001")
 	assert.NotContains(t, stripped, "apply-status-cap-0001")
 	assert.NotContains(t, stripped, "Use --limit N to show more.")
-	assert.Contains(t, stripped, "Showing the 1000 most recent schema changes. Add --after apply-status-cap-0002 for the next 1000.")
+	assert.Contains(t, stripped, "Showing the 1000 most recent applies. Add --after apply-status-cap-0002 for the next 1000.")
 
 	nextOut := runCLI(t, binPath, "status", "--endpoint", endpoint, "--limit", "2000", "--after", "apply-status-cap-0002")
 	nextStripped := stripANSI(nextOut)
