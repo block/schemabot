@@ -17,8 +17,8 @@ func pinPendingDropsNow(t *testing.T) {
 	t.Cleanup(func() { ui.NowFunc = original })
 }
 
-// An operator reads each copy's source, the apply that made it, when the
-// cleaner drops it and how much it holds.
+// An operator reads each copy's source, the apply that made it, when it
+// expires and how much it holds.
 func TestWritePendingDropsListsEachCopy(t *testing.T) {
 	pinPendingDropsNow(t)
 	out := captureStdout(t, func() {
@@ -26,11 +26,12 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 			Database: "shop", Environment: "staging",
 			Targets: []apitypes.PendingDropsTarget{{
 				QuarantineEnabled: true,
-				Cleanup:           apitypes.PendingDropsCleanupDrops,
+				Cleanup:           apitypes.PendingDropsCleanupOff,
+				Expiry:            apitypes.PendingDropsCleanupDrops,
 				Copies: []apitypes.PendingDropCopy{
 					{
 						Table: "20261208143022123_users", DropID: "drop-3e9b0c7d21a4f586", QuarantinedAt: "2026-12-08T14:30:22.123Z", ExpiresAt: "2026-12-15T14:30:22Z",
-						SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 1200, Bytes: 2 << 20,
+						SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 1200, Bytes: 2 << 20, Recorded: true,
 					},
 					{Table: "20261201090000000__orders_new", QuarantinedAt: "2026-12-01T09:00:00Z", ExpiresAt: "2026-12-08T09:00:00Z"},
 					{Table: "hand_made"},
@@ -41,29 +42,28 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 	assert.Contains(t, out, "Pending drops on the server for shop (staging): 3 quarantined tables\nThe quarantine belongs to the server, so it can hold other databases' tables.\n")
 	assert.Contains(t, out, "  20261208143022123_users\n    ID:          drop-3e9b0c7d21a4f586\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
 	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded\n")
-	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). The cleaner drops it on its next pass.\n")
-	assert.Contains(t, out, "  hand_made\n    Source:      not recorded\n    Quarantined: unknown\n    Expires:     never. The name has no timestamp, so the cleaner leaves it for you to drop.\n")
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). Nothing drops this copy, so drop it by hand when you no longer need it.\n")
+	assert.Contains(t, out, "  hand_made\n    Source:      not recorded\n    Quarantined: unknown\n    Expires:     never. The name has no timestamp, so SchemaBot leaves it for you to drop.\n")
 	assert.NotContains(t, out, "RENAME TABLE", "the list never asks for a hand-run rename")
 	assert.NotContains(t, out, "Target ", "a single target is not labelled")
 }
 
-// A copy past its retention says what the deployment's cleaner will do with
-// it, since a dry-run or absent cleaner keeps it.
+// An expired copy no control plane recorded says what becomes of it: an older
+// release's cleaner drops it or keeps it in dry run, and on a current release
+// nothing drops it, so the operator is told to.
 func TestDueCleanupNote(t *testing.T) {
 	for cleanup, want := range map[string]string{
 		apitypes.PendingDropsCleanupDrops:  ". The cleaner drops it on its next pass.",
 		apitypes.PendingDropsCleanupDryRun: ". This deployment's cleanup runs in dry-run mode, so it keeps the table.",
-		apitypes.PendingDropsCleanupOff:    ". This deployment does not drop it.",
+		apitypes.PendingDropsCleanupOff:    ". Nothing drops this copy, so drop it by hand when you no longer need it.",
 		"":                                 "",
 	} {
 		assert.Equal(t, want, dueCleanupNote(cleanup), cleanup)
 	}
 }
 
-// Cleaners skip a copy a control plane recorded, so a recorded copy past its
-// retention reports the deployment's expiry, not its cleaner's mode. A target
-// whose cleaner is off for this deployment still drops a recorded copy when
-// its expiry drops.
+// A recorded copy past its retention reports the deployment's expiry, which
+// drops it, while a copy no control plane recorded reports that nothing does.
 func TestWritePendingDropsReportsTheExpiryOfARecordedCopy(t *testing.T) {
 	pinPendingDropsNow(t)
 	out := captureStdout(t, func() {
@@ -84,8 +84,8 @@ func TestWritePendingDropsReportsTheExpiryOfARecordedCopy(t *testing.T) {
 		})
 	})
 	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). This deployment drops it with the rest of its drop.\n")
-	assert.Contains(t, out, "    Expires:     due now (2026-12-08 08:00 UTC). This deployment does not drop it.\n",
-		"a copy no control plane recorded still reports the cleaner's mode")
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 08:00 UTC). Nothing drops this copy, so drop it by hand when you no longer need it.\n",
+		"a copy no control plane recorded reports the cleanup mode")
 }
 
 // A recorded copy past its retention says what the deployment's expiry will do

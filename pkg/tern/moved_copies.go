@@ -198,7 +198,7 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 // oweMark records that the copies a task names are marked once its write
 // lands, when that write ends the task. The control plane records a task's
 // copies only once the task ends, so a copy marked earlier, by a stop, would
-// have no record while the cleaners skip it, and nothing would expire it.
+// have no record, and nothing would expire it.
 // Whether the apply marks at all is read after the write; see marksCopies.
 func (q *quarantineCopies) oweMark(task *storage.Task, settlesTo string) {
 	if !state.IsTerminalTaskState(settlesTo) {
@@ -220,7 +220,7 @@ func (q *quarantineCopies) oweMark(task *storage.Task, settlesTo string) {
 // never marked while no task names it. prevState is the task's state before
 // the write: a task that had already ended was marked when it ended, and a
 // later poll that repeats its state marks nothing. A copy that cannot be
-// marked stays unmarked, with the cleaners.
+// marked stays unmarked, and nothing expires it.
 func (c *LocalClient) markPolledCopies(ctx context.Context, apply *storage.Apply, task *storage.Task, prevState string) {
 	if ddl.OpToStatementType(task.DDLAction) != ddl.StatementDropTable {
 		c.logger.Debug("task is not a DROP, so its poll moved no copy to mark", task.LogAttrs()...)
@@ -239,7 +239,7 @@ func (c *LocalClient) markPolledCopies(ctx context.Context, apply *storage.Apply
 	q := c.quarantineCopiesFor(apply)
 	q.oweMark(task, task.State)
 	if err := q.afterWrite(ctx, task); err != nil {
-		c.logger.Warn("DROP task ended with its copies recorded, but they could not be marked; they stay unmarked, and the cleaners expire them",
+		c.logger.Warn("DROP task ended with its copies recorded, but they could not be marked, so nothing expires them",
 			append(task.LogAttrs(), "task_state", task.State, "error", err)...)
 	}
 }
@@ -293,8 +293,8 @@ func (q *quarantineCopies) afterWrite(ctx context.Context, task *storage.Task) e
 // recorded. The control plane that admitted the apply asks for it when its
 // drivers expire recorded copies, but a driver's drop runs under this data
 // plane's expiry policy. A data plane that drops none, or does not say,
-// refuses every one of those drops, and the cleaners skip a marked copy, so
-// it leaves the copy unmarked for the cleaners rather than strand it.
+// refuses every one of those drops, so it leaves the copy unmarked, where the
+// cleaner of an older release that reaches the server can still drop it.
 func (q *quarantineCopies) marksCopies() bool {
 	if q.apply == nil || !q.apply.GetOptions().MarkPendingDropCopies {
 		return false
@@ -303,7 +303,7 @@ func (q *quarantineCopies) marksCopies() bool {
 	case ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS, ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN:
 		return true
 	default:
-		q.c.logger.Info("the control plane expires the copies this apply moves, but this data plane drops no expired copy, so they stay unmarked and the cleaners expire them",
+		q.c.logger.Info("the control plane expires the copies this apply moves, but this data plane drops no expired copy, so they stay unmarked",
 			append(q.apply.LogAttrs(), "expiry", expiry.String())...)
 		return false
 	}
@@ -326,7 +326,7 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
 			task.MovedCopies = nil
-			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled; the copy stays unmarked, with the cleaners: %w",
+			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled; the copy stays unmarked and nothing expires it: %w",
 				result.Copy.QuarantineSchema, result.Copy.Table, task.TaskIdentifier, err)
 		}
 		c.logger.Warn("a DROP's move landed between its task's read and its settled write; recorded the copy on the settled task", attrs...)
@@ -348,7 +348,7 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 func (q *quarantineCopies) markRecorded(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task, settledTo string) error {
 	result, err := q.settle(ctx, quarantine, task, engine.PendingDropSettleResume, true)
 	if err != nil {
-		return fmt.Errorf("DROP task %s on table %s settled to %s but the copy it records could not be marked recorded and stays with the cleaners: %w",
+		return fmt.Errorf("DROP task %s on table %s settled to %s but the copy it records could not be marked recorded, so nothing expires it: %w",
 			task.TaskIdentifier, task.TableName, settledTo, err)
 	}
 	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settled_to", settledTo)

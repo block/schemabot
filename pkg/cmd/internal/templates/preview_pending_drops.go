@@ -37,6 +37,7 @@ func previewPendingDropCopies() []apitypes.PendingDropCopy {
 			ApplyID:       "apply_7f3c9a21",
 			Rows:          48200,
 			Bytes:         9_400_000,
+			Recorded:      true,
 		},
 		{
 			Table:         pendingDropPreviewName(expired, "_line_items_new"),
@@ -60,7 +61,8 @@ func previewPendingDropsOneTargetOutput() {
 		Targets: []apitypes.PendingDropsTarget{{
 			QuarantineEnabled: true,
 			RetentionSeconds:  int64((7 * 24 * time.Hour).Seconds()),
-			Cleanup:           apitypes.PendingDropsCleanupDrops,
+			Cleanup:           apitypes.PendingDropsCleanupOff,
+			Expiry:            apitypes.PendingDropsCleanupDrops,
 			Copies:            previewPendingDropCopies(),
 		}},
 	})
@@ -68,13 +70,14 @@ func previewPendingDropsOneTargetOutput() {
 
 func previewPendingDropsSharedServerOutput() {
 	copies := previewPendingDropCopies()[:1]
-	target := func(name, cleanup string) apitypes.PendingDropsTarget {
+	target := func(name, expiry string) apitypes.PendingDropsTarget {
 		return apitypes.PendingDropsTarget{
 			Deployment:        "default",
 			Target:            name,
 			QuarantineEnabled: true,
 			RetentionSeconds:  int64((7 * 24 * time.Hour).Seconds()),
-			Cleanup:           cleanup,
+			Cleanup:           apitypes.PendingDropsCleanupOff,
+			Expiry:            expiry,
 			Copies:            copies,
 		}
 	}

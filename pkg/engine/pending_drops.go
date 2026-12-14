@@ -32,7 +32,7 @@ type PendingDropQuarantine interface {
 	RestorePendingDrop(ctx context.Context, req *RestorePendingDropRequest) (*RestorePendingDropResult, error)
 
 	// DropPendingDrop drops one expired copy from the quarantine, under the
-	// lock every restore and cleaner on the server takes. When the copy
+	// lock every move, restore and settle on the server takes. When the copy
 	// cannot be dropped, it changes nothing and returns a
 	// *PendingDropRefusedError whose reason is one of the ErrPendingDrop...
 	// errors. It returns a result whenever it reached the server, with an
@@ -42,8 +42,8 @@ type PendingDropQuarantine interface {
 
 	// SettlePendingDrop reads what became of one table's move, under the
 	// same server lock, and concludes that it landed, never ran, or lost its
-	// copy outside SchemaBot. A landed move's copy is marked recorded, so
-	// every cleaner leaves it to the caller. In final mode a move that has
+	// copy outside SchemaBot. A landed move's copy is marked recorded when
+	// the request asks, so the caller's drivers can drop it. In final mode a move that has
 	// not run is fenced. A fence covers only a move that starts after it
 	// and reads the fence; a rename the server already has queued can still
 	// land, so the caller settles again before it treats the move as never
@@ -89,7 +89,7 @@ type PendingDrop struct {
 	Rows  int64
 	Bytes int64
 	// Recorded is true when a control plane recorded the table as a copy it
-	// expires itself, so the deployment's expiry, not its cleaner, drops it.
+	// expires itself, so the deployment's expiry drops it.
 	Recorded bool
 }
 
@@ -278,7 +278,7 @@ type SettlePendingDropRequest struct {
 	DropID       string
 	Mode         PendingDropSettleMode
 	// Record marks the quarantine log record of a move that landed recorded,
-	// so every cleaner leaves its copy to the caller. Only a caller whose
+	// so the caller's drivers can drop its copy. Only a caller whose
 	// plane expires recorded copies sets it.
 	Record bool
 	// ExpectedServerIdentity, when set, is the server identity the caller
@@ -377,9 +377,10 @@ var (
 	ErrPendingDropSourceSchemaMissing = errors.New("the source schema does not exist")
 	// ErrPendingDropSourceTableExists is a source name another table holds.
 	ErrPendingDropSourceTableExists = errors.New("a table with the source name already exists")
-	// ErrPendingDropCleanupRunning is a restore or drop that met a cleanup
-	// pass, or another restore or drop, holding the server's lock.
-	ErrPendingDropCleanupRunning = errors.New("a pending drops cleanup pass is running")
+	// ErrPendingDropCleanupRunning is a restore or drop that met another
+	// pending drops operation, or an older release's cleaner, holding the
+	// server's lock.
+	ErrPendingDropCleanupRunning = errors.New("another pending drops operation holds the server lock")
 )
 
 // PendingDropRefusedError is a restore or drop the engine refused. Reason is one of

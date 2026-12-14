@@ -32,6 +32,10 @@ const (
 // enabled: the drop rows a control plane holds are its promise to expire their
 // copies, so only a plane that runs this loop may promise it.
 func (s *Service) StartPendingDropsDriver(ctx context.Context) {
+	if s.config.PendingDrops.CleanupEnabled != nil {
+		s.logger.Warn("pending_drops.cleanup_enabled is ignored: no cleaner runs, and the pending drops drivers expire every copy a control plane records. Remove the key from the config.",
+			"cleanup_enabled", *s.config.PendingDrops.CleanupEnabled)
+	}
 	if !s.config.PendingDropsEnabled() {
 		s.logger.Info("pending drops driver not started because the quarantine is disabled; no copy this plane records is expired")
 		return

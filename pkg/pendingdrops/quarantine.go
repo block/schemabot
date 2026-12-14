@@ -17,15 +17,16 @@ import (
 // it belonged to has settled, so the move renames nothing.
 var ErrMoveFenced = errors.New("the move was fenced: its apply settled before it started")
 
-// moveLockWait is how long a move waits for the cleanup lock. A cleanup pass
-// holds the lock while it drops every expired copy on the server, which can
-// take longer than a restore or a drop is willing to wait, and a move that
-// gives up fails the schema change, so a move waits longer than they do.
+// moveLockWait is how long a move waits for the server lock. An older
+// release's cleaner holds the lock while it drops every expired copy on the
+// server, which can take longer than a restore or a drop is willing to wait,
+// and a move that gives up fails the schema change, so a move waits longer
+// than they do.
 var moveLockWait = 5 * time.Minute
 
 // Quarantine moves each table in moved into the pending drops database under
-// the server's cleanup lock, the one every cleaner, restore, drop and settle
-// on the server takes. It holds the lock from before it writes the move's
+// the server lock, the one every restore, drop and settle on the server
+// takes. It holds the lock from before it writes the move's
 // intent until the RENAME TABLE has ended, so a settle waits out a rename in
 // flight instead of reading the source present and the copy absent.
 //
@@ -90,10 +91,10 @@ func checkFences(ctx context.Context, q rowQuerier, moved []QuarantinedTable) er
 	return nil
 }
 
-// takeServerLock takes the server's cleanup lock on a connection of its own,
-// waiting up to wait, and returns the locked session with a release that frees
-// the lock and the connection. A lock another cleaner still holds after wait
-// is refused with ErrCleanupRunning.
+// takeServerLock takes the server lock on a connection of its own, waiting up
+// to wait, and returns the locked session with a release that frees the lock
+// and the connection. A lock another caller still holds after wait is refused
+// with ErrCleanupRunning.
 func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation string) (*lockedSession, func(), error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {

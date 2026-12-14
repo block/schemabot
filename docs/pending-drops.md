@@ -7,7 +7,7 @@
 - [Lifecycle](#lifecycle)
 - [Recovering a dropped table](#recovering-a-dropped-table)
 - [PostgreSQL](#postgresql)
-- [Cleanup coordination](#cleanup-coordination)
+- [Lock coordination](#lock-coordination)
 - [Configuration](#configuration)
 - [Observability](#observability)
 - [Limitations](#limitations)
@@ -19,22 +19,22 @@ Dropping a table destroys data instantly and irreversibly. SchemaBot's pending
 drops quarantine makes `DROP TABLE` recoverable: instead of dropping the table,
 the Spirit engine renames it into a `_pending_drops` database on the same MySQL
 server, and the PostgreSQL engine moves it into a schema of its own on the same
-database. The table keeps all of its data and can be restored until a
-background cleaner permanently drops it after the retention period (7 days by
-default): on MySQL with `schemabot pending-drops restore`, and on PostgreSQL by
+database. The table keeps all of its data and can be restored until
+SchemaBot's control plane permanently drops it after the retention period (7
+days by default): on MySQL with `schemabot pending-drops restore`, and on PostgreSQL by
 hand, as [PostgreSQL](#postgresql) describes.
 
 **Pending drops is opt-in and off by default.** With no `pending_drops` block,
 `DROP TABLE` executes as written and the table is gone, recoverable only from
 the target's own backups.
 
-Enable it only on a deployment whose cleaner can reach the targets it executes
-against. The quarantine and the cleaner are two halves of one feature: the
-quarantine writes tables into `_pending_drops` on the target server, and only
-the cleaner removes them. A deployment that quarantines without reaping leaves
-tables on its targets that nothing will ever delete, which costs the target
-owner disk indefinitely and is worse than the direct drop it replaced. See
-[Cleanup coordination](#cleanup-coordination) for which deployments can reap.
+Enable it on the control plane and on every data plane behind it, with the
+same retention. The data plane quarantines the table, and the control plane
+records each copy its applies make and drops it once its retention ends, as
+[Copies a control plane expires](#copies-a-control-plane-expires) describes.
+SchemaBot never drops a copy no control plane recorded, such as one made
+before the upgrade that added this; see
+[Copies SchemaBot does not expire](#copies-schemabot-does-not-expire).
 
 Pending drops applies to MySQL databases executed by the Spirit engine and to
 PostgreSQL databases. The sections below describe MySQL; a PostgreSQL table is
@@ -54,7 +54,7 @@ plan: DROP TABLE `users`   RENAME TABLE `app`.`users`
  --allow-unsafe)                    │
                                     │  ... retention period (default 7 days) ...
                                     ▼
-                     cleaner: DROP TABLE `_pending_drops`.
+                     expiry:  DROP TABLE `_pending_drops`.
                               `20260610143022123_users`
 ```
 
@@ -76,10 +76,11 @@ plan: DROP TABLE `users`   RENAME TABLE `app`.`users`
    place records it the same way.
 3. **Retention** — the table sits in `_pending_drops` with its data intact.
    Nothing reads or writes it.
-4. **Cleanup** — a background cleaner in the SchemaBot server periodically
-   drops quarantined tables whose timestamp prefix is older than the retention
-   period. Tables whose names do not carry a valid timestamp prefix are never
-   auto-dropped, because their age is unknown.
+4. **Expiry** — once the retention period has passed, a pending drops driver
+   on the control plane asks the target to drop the copy, as
+   [Copies a control plane expires](#copies-a-control-plane-expires)
+   describes. Tables whose names do not carry a valid timestamp prefix are
+   never dropped, because their age is unknown.
 
 **A resumed schema change does not quarantine a table twice.** Before resuming,
 SchemaBot plans again against the live schema. A table an earlier attempt moved
@@ -121,7 +122,7 @@ of the table as it was before the change.
 Within the retention period, restore a quarantined table with
 `schemabot pending-drops restore`. `schemabot pending-drops` lists each
 quarantined copy with its ID, its source table, the apply that moved it, and
-when the cleaner drops it, so start there:
+when it expires, so start there:
 
 ```console
 $ schemabot pending-drops -d app -e staging
@@ -159,7 +160,7 @@ to fix:
 | The source table name is taken | Check whether the new table holds rows you need. Then remove its `.sql` file from the schema repository, apply that change, and retry. |
 | The source schema is gone | Create the schema again, then retry. |
 | A target cannot be reached | Retry once it answers. |
-| The cleaner is running | Retry in a minute. |
+| Another pending drops operation holds the server's lock | Retry in a minute. |
 
 A rename can still fail after the checks pass, for example when a target stops
 answering. The copies already renamed stay restored, because renaming back is
@@ -180,8 +181,8 @@ copy belongs to the drop.
 
 First confirm that no apply of the database is running in that environment
 (`schemabot status` lists none), since a running apply could drop the table
-again, and that no cleaner is in a pass on the server (`IS_USED_LOCK` returns
-`NULL`). Then confirm the copy is still in the quarantine and that its source
+again, and that no other pending drops operation holds the server's lock
+(`IS_USED_LOCK` returns `NULL`). Then confirm the copy is still in the quarantine and that its source
 name is free, and rename it:
 
 ```sql
@@ -192,7 +193,8 @@ RENAME TABLE `_pending_drops`.`20260610143022123_users` TO `app`.`users`;
 ```
 
 Then restore `users.sql` in the schema repository, as after a restore. The
-copy's log row stays behind, and the cleaner deletes it after retention.
+copy's log row stays behind. When a control plane recorded the copy, it
+deletes the row once it finds the copy gone.
 
 When the drop left two copies in one schema, the apply dropped the table more
 than once, so each copy is the table as it stood at one drop. The timestamp at
@@ -211,22 +213,20 @@ target itself, one row per copy with the apply that moved it and the copy's
 drop ID. The restore reads it, and so does a resumed DROP phase, so an attempt
 of the same apply on another server, or after a restart, recognizes a table it
 already quarantined instead of reporting the drop as lost. Leave the log in
-place: it is SchemaBot's durable record of which apply made each copy, the
-cleaner never drops it, and the cleaner deletes a row on its own once that
-row's copy is gone and past retention. A copy with no log row has no ID, so no
-restore can name it. A row marked `recorded` names a copy a SchemaBot control
-plane tracks and expires itself, so no cleaner that knows the mark drops that
-copy or deletes its row. A cleaner from a release before the mark ignores it
-and treats a marked copy like any other, dropping it once its own retention
-has passed, as it did before the mark existed. No upgrade order is needed. A
-log the cleaner cannot read stops its pass before it drops anything.
+place: it is SchemaBot's durable record of which apply made each copy. A copy
+with no log row has no ID, so no restore can name it. A row marked `recorded`
+names a copy a SchemaBot control plane tracks and expires itself, and the
+control plane deletes the row once it has finished with the copy. A copy whose
+row is not marked is one SchemaBot does not expire, as
+[Copies SchemaBot does not expire](#copies-schemabot-does-not-expire)
+describes.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty
 > table**. Always restore the quarantined table first, then make the schema
 > files match.
 
-After the retention period the cleaner drops the table permanently and the data
+After the retention period the control plane drops the table permanently and the data
 is unrecoverable (outside of database backups).
 
 ## PostgreSQL
@@ -246,8 +246,8 @@ plan: DROP TABLE app.users  record in _pending_drops.schemabot_quarantine_log,
                                     │
                                     │  ... retention period (default 7 days) ...
                                     ▼
-                     cleaner: DROP TABLE "_pending_drops_20260610143022123_users".users;
-                              DROP SCHEMA "_pending_drops_20260610143022123_users"
+                     operator: DROP TABLE "_pending_drops_20260610143022123_users".users;
+                               DROP SCHEMA "_pending_drops_20260610143022123_users"
 ```
 
 1. **Apply** — under the table's lock, the drop makes every check a plain
@@ -266,11 +266,11 @@ plan: DROP TABLE app.users  record in _pending_drops.schemabot_quarantine_log,
    `_pending_drops.schemabot_quarantine_log` on the target, naming the
    quarantine schema, the source schema and table, and the apply. The
    `_pending_drops` schema holds only this log.
-3. **Cleanup** — the cleaner drops a quarantine schema whose timestamp is
-   older than the retention period and that the quarantine log records, as
-   described in [Cleanup coordination](#cleanup-coordination). An expired
-   schema with no log record was not made by SchemaBot, so the cleaner logs
-   it, counts it in `cleanup_skipped_total`, and never drops it.
+3. **Expiry** — SchemaBot does not drop an expired PostgreSQL quarantine
+   schema yet: a control plane cannot record or drop a PostgreSQL copy. Each
+   schema stays until an operator drops its table and then the empty schema,
+   never with `CASCADE`. A schema with no log record was not made by
+   SchemaBot.
 
 Plan and pull skip every schema whose name starts with `_`, so neither the log
 nor a quarantine schema ever appears in a plan.
@@ -310,39 +310,18 @@ PostgreSQL limitations:
   the quarantine schema. Planning needs the same privilege, so a role that can
   plan can quarantine.
 
-## Cleanup coordination
+## Lock coordination
 
-Every SchemaBot instance with `pending_drops.cleanup_enabled: true` runs the
-cleaner, but passes are serialized with an advisory lock. On MySQL it is a
-`GET_LOCK` held per server: the pending drops database belongs to the server,
-so concurrent instances never clean it at the same time, even for different
-databases on that server. On PostgreSQL it is `pg_advisory_lock`, which
-PostgreSQL scopes to the database, so concurrent instances never clean the same
-database at the same time. The PostgreSQL pass first checks that its connection
-keeps one server session, and refuses to run behind a transaction-mode pooler,
-where the lock would not exclude other instances. The cleaner only inspects
-local-mode MySQL and PostgreSQL databases — environments configured with a
-`dsn`. For databases routed to a remote deployment over gRPC, the control-plane
-process does not have the target DSN and cannot clean that target. Cleanup runs
-only if the remote deployment is also a SchemaBot server with the target
-configured in local mode and `cleanup_enabled: true`.
+Every move, restore, settle, drop and prune on a MySQL server takes one named
+lock, `schemabot_pending_drops`, with `GET_LOCK`. The pending drops database
+belongs to the server, so the lock covers the whole server, even across
+databases. The cleaner of an older SchemaBot release that reaches the same
+server takes it too.
 
-On PostgreSQL the cleaner drops a quarantine schema in one transaction with
-`DROP TABLE` on its table, then `DROP SCHEMA`, and never `CASCADE`. If a view
-or another table's foreign key now depends on the table, or anything else was
-put in the schema, PostgreSQL refuses and nothing is removed; a schema holding
-more than one table is left without trying. Each drop waits at most 5 seconds
-for a lock. A refused or timed-out drop is logged and retried on the next
-pass, so a schema that holds something else stays until an operator removes
-that object.
-
-A failed target or a failed `DROP` is logged, counted, and retried on the next
-pass; one bad target never blocks cleanup for the others.
-
-A move takes the same lock. The apply holds it from the write of the copy's
+A move takes the lock. The apply holds it from the write of the copy's
 quarantine log row until the rename has ended, so nothing that reads the
-quarantine sees a rename half done. A move waits up to five minutes for a
-cleanup pass to finish, and the `DROP` fails if the lock does not come. A move
+quarantine sees a rename half done. A move waits up to five minutes for the
+lock, and the `DROP` fails if the lock does not come. A move
 whose apply has already settled finds a `fenced` log row and renames nothing,
 so the table stays where it was and the `DROP` fails with `the move was
 fenced`. The rename itself waits up to 30 seconds for the metadata locks of the
@@ -367,20 +346,19 @@ its move still runs when the apply starts again. The copy is marked `recorded`
 only when the control plane that admitted the apply expires recorded copies
 itself, which it does when its own `pending_drops.enabled` is true, and the
 data plane that moved the copy drops expired copies or logs them in a dry run.
-Otherwise the copy stays with the cleaners. A control plane from a release that
-does not send the mark leaves every copy with the cleaners.
+Otherwise the copy stays unmarked, and SchemaBot does not expire it. A control
+plane from a release that does not send the mark leaves every copy unmarked.
 
-The cleaner reads the quarantine log before it drops anything, so its database
-account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on
-the whole `_pending_drops` database. An account granted only the quarantined
-tables is refused that read (MySQL error 1142), even on a target that has no
-log yet. The pass then stops before it drops anything and counts a
-`log_error`, and the copies stay until the account can read the log.
+A drop reads the quarantine log before it drops anything, so the data plane's
+database account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`,
+or on the whole `_pending_drops` database. An account granted only the
+quarantined tables is refused that read (MySQL error 1142), so the drop fails
+and the copy stays until the account can read the log.
 
 ### Copies a control plane expires
 
 A copy a control plane records as a pending drop is expired by that control
-plane, not by a cleaner. Every 15 minutes a driver on a control plane with the
+plane. Every 15 minutes a driver on a control plane with the
 quarantine enabled reads storage for copies that are due: past their
 deployment's retention, or not yet told it. The retention is the one the
 deployment reported on its last answer, so after a deployment lowers its
@@ -397,30 +375,55 @@ expired. A copy the target no longer holds for any other reason is recorded
 the copy and records why, along with the retention the deployment reported.
 The copy then waits before it is due again: about one poll after a refusal
 that may soon pass, such as `NOT_EXPIRED`. It waits six hours after one that
-only an operator can change, such as cleanup being off or a copy whose age is
+only an operator can change, such as expiry being off or a copy whose age is
 unknown. A restore holds the database's apply target while it checks and
 renames the copies, and the driver drops each copy under that same hold, so a
 copy is never dropped while a restore is working on it.
+
+### Copies SchemaBot does not expire
+
+SchemaBot drops only a copy a control plane recorded. Any other copy stays in
+the quarantine until someone drops it by hand. These are:
+
+- copies made before the upgrade to a release that records them, when a
+  background cleaner on the SchemaBot server dropped expired copies;
+- copies made while the control plane ran a release older than the data
+  plane's, which does not ask the target to mark them;
+- copies of a cancelled schema change whose task could not record them, which
+  the data plane logs at warn.
+
+`schemabot pending-drops` lists them with every other copy. Past its retention,
+such a copy reads `Nothing drops this copy, so drop it by hand when you no
+longer need it.` Check that no other pending drops operation holds the
+server's lock, then drop it:
+
+```sql
+SELECT IS_USED_LOCK('schemabot_pending_drops');
+DROP TABLE `_pending_drops`.`20260601090000000__orders_new`;
+```
+
+Its log row stays behind and is harmless: a restore reads a copy that is gone
+as not found. While a server still runs an older release's cleaner against
+the same target, that cleaner keeps dropping these copies under its own
+retention.
 
 ## Configuration
 
 ```yaml
 pending_drops:
-  enabled: true          # default: false (the quarantine is opt-in)
-  cleanup_enabled: true  # default: true when enabled is true
-  retention: 168h        # default: 168h (7 days)
-  dry_run: false         # default: false
+  enabled: true    # default: false (the quarantine is opt-in)
+  retention: 168h  # default: 168h (7 days)
+  dry_run: false   # default: false
 ```
 
-`enabled: true` is the whole opt-in: it turns on both the quarantine and this
-process's cleaner. Leaving the block out entirely executes `DROP TABLE`
-directly.
+`enabled: true` is the whole opt-in: it turns on the quarantine and, on a
+control plane, the drivers that expire the copies it records. Leaving the
+block out entirely executes `DROP TABLE` directly. Set `dry_run: true` to keep
+the quarantine active while making expiry log the copies it would drop without
+dropping them.
 
-Set `cleanup_enabled: false` on frequently redeployed executors when a stable
-operator deployment owns cleanup. Quarantine remains active as long as
-`enabled` is true, so use this only when another deployment reaps the same
-targets. Set `dry_run: true` to keep quarantine active while making the cleaner
-log the expired tables it would drop without permanently dropping them.
+`cleanup_enabled` is ignored. A server that still sets it logs a warning at
+startup; remove it from the config.
 
 See [Configuration](configuration.md#pending-drops) for field semantics.
 
@@ -430,28 +433,11 @@ See [Configuration](configuration.md#pending-drops) for field semantics.
 | --- | --- |
 | `schemabot.drop_table.already_absent_total` | DROP TABLE targets that were already absent when the apply reached them, by database and environment. Expected after a stopped apply resumes, because the DROP phase replays from its first statement. Outside that, the schema files and the target have diverged. |
 | `schemabot.pending_drops.tables_moved_total` | Tables quarantined instead of dropped, by database and environment. |
-| `schemabot.pending_drops.cleanup_dropped_total` | Expired quarantined tables (or PostgreSQL quarantine schemas) permanently dropped by the cleaner. |
-| `schemabot.pending_drops.cleanup_skipped_total` | Quarantined tables, or PostgreSQL quarantine schemas, skipped because their names carry no valid timestamp prefix, or, for a PostgreSQL schema, because it is expired but the quarantine log has no record of it. A sustained nonzero rate means tables are accumulating that an operator must inspect and remove manually. |
-| `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the cleanup advisory lock. |
-| `schemabot.pending_drops.cleanup_errors_total` | Cleanup failures by reason (`dsn_resolution_error`, `locker_missing`, `target_error`, `drop_error`, or `log_error`, a quarantine log read or prune that failed). Failed work retries on the next pass, but `locker_missing` is a producer wiring bug that fails every pass until fixed. |
 
 On MySQL, the apply log for a schema change that drops a table records the
 quarantine database and table name, so operators can locate the table for
 recovery without querying `information_schema`. On PostgreSQL, the quarantine
 log on the target is that record.
-
-### Why a process is not reaping
-
-A process that quarantines without reaping is what leaves tables on a target
-forever, so each way the cleaner can decline to start logs its own line at
-startup, naming the consequence:
-
-| Startup log says | Meaning |
-| --- | --- |
-| the quarantine is disabled | Expected. `DROP TABLE` executes as written. Note that disabling the quarantine disables its cleaner too, so tables quarantined before it was turned off stay on the target until someone removes them. |
-| no local MySQL or PostgreSQL database targets are configured | Expected for a control plane. Every target is routed to the deployment that executes against it and reaps it. The line carries `routed_targets`, which separates this from a process with no MySQL or PostgreSQL topology at all. |
-| cleanup is disabled for this process | Safe only while another deployment reaps the same targets. |
-| retention is invalid | Config bug. Logged at error, and blocks reaping until it is fixed. |
 
 ## Limitations
 
@@ -460,10 +446,10 @@ startup, naming the consequence:
   first or disable pending drops for that change.
 - **Foreign keys**: MySQL updates foreign key constraints to follow a renamed
   table, so quarantining a parent table succeeds and any child tables that
-  still reference it now point at the quarantined copy. The cleaner's final
-  `DROP` fails with a foreign key error while those references remain — the
-  failure is logged, counted in `cleanup_errors_total`, and retried each pass
-  until an operator removes the referencing constraints. Plans that drop a
+  still reference it now point at the quarantined copy. Its expiry `DROP`
+  fails with a foreign key error while those references remain. The driver
+  records the refusal and tries again later, until an operator removes the
+  referencing constraints. Plans that drop a
   parent table should drop the referencing tables or constraints in the same
   change.
 - **Disk space**: quarantined tables keep their data, so dropping a large
@@ -473,6 +459,6 @@ startup, naming the consequence:
 
 ## Design
 
-How listing, restore, and the cleaner work in bundled and split mode, and the
+How listing, restore, and expiry work in bundled and split mode, and the
 decisions still to build, are in
 [design/pending-drops.md](design/pending-drops.md).

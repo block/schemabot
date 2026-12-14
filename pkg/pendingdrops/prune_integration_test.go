@@ -65,7 +65,7 @@ func outcomes(result *PruneResult) map[string]PruneOutcome {
 // record, so a later restore or drop can still read it. A retry after a lost
 // response finds the deleted records already gone.
 func TestPruneDeletesTheRecordsOfFinishedCopies(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	droppedID, dropped := quarantineRecordedCopy(t, db, "prune_dropped", "orders", dayAgo())
 	_, err := Drop(t.Context(), db, slog.Default(), dropRequest("prune_dropped", dropped, droppedID))
 	require.NoError(t, err)
@@ -112,7 +112,7 @@ func TestPruneDeletesTheRecordsOfFinishedCopies(t *testing.T) {
 // sensitive, the prune checks the copy under the log's spelling, so a copy
 // still present keeps its record however the request spells it.
 func TestPruneChecksTheCopyUnderTheLogsSpelling(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	var lowerCase int
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT @@lower_case_table_names").Scan(&lowerCase))
 	heldID, held := quarantineRecordedCopy(t, db, "prune_case", "orders", dayAgo())
@@ -140,7 +140,7 @@ func TestPruneChecksTheCopyUnderTheLogsSpelling(t *testing.T) {
 // crashed restore needs, and a fence, which keeps a redelivered move from
 // renaming anything.
 func TestPruneKeepsRecordsItMayNotDelete(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	_, other := quarantineRecordedCopy(t, db, "prune_other", "orders", dayAgo())
 	removeCopy(t, db, other)
 	_, unrecorded := quarantineCopyAt(t, db, "prune_unrecorded", "orders", dayAgo())
@@ -178,7 +178,7 @@ func TestPruneKeepsRecordsItMayNotDelete(t *testing.T) {
 // so every record a prune names is already gone, and the prune creates no
 // log.
 func TestPruneOnAServerWithoutALog(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	result, err := Prune(t.Context(), db, slog.Default(), pruneRequest(PruneRecord{Table: "20260101000000_orders", DropID: "drop-0000000000000001"}))
 	require.NoError(t, err)
 	require.Len(t, result.Records, 1)
@@ -190,7 +190,7 @@ func TestPruneOnAServerWithoutALog(t *testing.T) {
 // server lock held, is refused as a whole and deletes nothing. A request that
 // names no record, too many, or a record without its drop is rejected.
 func TestPruneRefusals(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := quarantineRecordedCopy(t, db, "prune_refused", "orders", dayAgo())
 	removeCopy(t, db, name)
 	record := PruneRecord{Table: name, DropID: dropID}
@@ -256,7 +256,7 @@ func TestPruneRefusals(t *testing.T) {
 // for its reason, and reports one that went away as gone, instead of
 // reporting either as deleted while the log may still hold it.
 func TestPruneReportsADeleteThatMatchedNoRow(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	changedID, changed := quarantineRecordedCopy(t, db, "prune_changed", "orders", dayAgo())
 	removeCopy(t, db, changed)
 	setRecord(t, db, changed, statusRestoring, true)

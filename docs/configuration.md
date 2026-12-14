@@ -1383,8 +1383,8 @@ For MySQL and PostgreSQL databases, `DROP TABLE` statements can be quarantined
 instead of executed. On MySQL the table is renamed into a `_pending_drops`
 database on the target server with a timestamp prefix; on PostgreSQL it is
 moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. The
-data stays recoverable until a background cleaner permanently drops it after
-the retention period. See [Pending Drops](pending-drops.md) for the full
+data stays recoverable until the control plane permanently drops it after the
+retention period. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
 
 The quarantine is **off by default**. With no `pending_drops` block, `DROP
@@ -1392,28 +1392,22 @@ TABLE` executes as written.
 
 ```yaml
 pending_drops:
-  enabled: true          # default: false (the quarantine is opt-in)
-  cleanup_enabled: true  # default: true when enabled is true
-  retention: 168h        # default: 168h (7 days)
-  dry_run: false         # default: false — set true to log instead of dropping
+  enabled: true    # default: false (the quarantine is opt-in)
+  retention: 168h  # default: 168h (7 days)
+  dry_run: false   # default: false — set true to log instead of dropping
 ```
 
-Set `enabled: true` only on a deployment whose cleaner can reach its own
-targets: the quarantine leaves tables on the target server that only the
-cleaner removes, so enabling one without the other grows the target's disk with
-nothing scheduled to reclaim it. Set `cleanup_enabled: false` to keep
-quarantining drops while this server process does not run the background
-cleaner; use that for frequently redeployed executors when a stable operator
-deployment owns cleanup for the same targets.
-`dry_run: true` keeps the quarantine active but makes the cleaner log the tables
-it would drop without dropping them, which is useful when previewing a retention
+Set `enabled: true` on the control plane and on every data plane behind it,
+with the same retention. The data plane quarantines each dropped table, and the
+control plane records the copy and drops it once its retention ends. A copy no
+control plane recorded is never dropped by SchemaBot; see
+[Copies SchemaBot does not expire](pending-drops.md#copies-schemabot-does-not-expire).
+`dry_run: true` keeps the quarantine active but makes expiry log the copies it
+would drop without dropping them, which is useful when previewing a retention
 change.
 
-The cleaner only runs against local-mode MySQL and PostgreSQL databases
-(environments with a `dsn`). For databases routed to a remote deployment over
-gRPC, the control-plane process has no target DSN and cannot clean that target.
-Cleanup runs only if the remote deployment is also a SchemaBot server with the
-target configured in local mode and `cleanup_enabled: true`.
+`cleanup_enabled` is ignored. A server that still sets it logs a warning at
+startup; remove it from the config.
 
 ## Direct Execution
 

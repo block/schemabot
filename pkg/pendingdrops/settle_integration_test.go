@@ -80,7 +80,7 @@ func moveRecords(t *testing.T, db *sql.DB, schema, table, dropID string) map[str
 func TestSettleRecordsAMoveThatLanded(t *testing.T) {
 	for _, mode := range []SettleMode{SettleResume, SettleFinal} {
 		t.Run(mode.String(), func(t *testing.T) {
-			db := setupCleanerTest(t)
+			db := setupQuarantineTest(t)
 			at := dayAgo()
 			dropID, name := quarantineCopyAt(t, db, "settle_eu", "settle_orders", at)
 			require.False(t, recordedMark(t, db, name))
@@ -106,7 +106,7 @@ func TestSettleRecordsAMoveThatLanded(t *testing.T) {
 // A caller whose plane does not expire recorded copies settles a landed move
 // without marking it, so every cleaner keeps expiring the copy.
 func TestSettleLeavesALandedCopyUnmarkedWhenNotAskedToRecordIt(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := quarantineCopyAt(t, db, "settle_eu", "settle_orders", dayAgo())
 	req := settleRequest("settle_eu", "settle_orders", dropID, SettleResume)
 	req.Record = false
@@ -116,7 +116,7 @@ func TestSettleLeavesALandedCopyUnmarkedWhenNotAskedToRecordIt(t *testing.T) {
 	assert.Equal(t, SettleMoved, result.Outcome)
 	assert.Equal(t, name, result.Copy.Table)
 	assert.Equal(t, dropID, result.Copy.DropID)
-	assert.False(t, recordedMark(t, db, name), "the copy stays with the cleaners")
+	assert.False(t, recordedMark(t, db, name), "the copy stays unmarked")
 	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name))
 }
 
@@ -126,7 +126,7 @@ func TestSettleLeavesALandedCopyUnmarkedWhenNotAskedToRecordIt(t *testing.T) {
 // restarts the move renames nothing, and a second final settle finds the
 // fence already there.
 func TestSettleFencesAnIntentThatNeverRanOnlyWhenFinal(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := writeMoveIntent(t, db, "settle_intent", "settle_orders")
 
 	resumed, err := Settle(t.Context(), db, slog.Default(), settleRequest("settle_intent", "settle_orders", dropID, SettleResume))
@@ -153,7 +153,7 @@ func TestSettleFencesAnIntentThatNeverRanOnlyWhenFinal(t *testing.T) {
 // starts; a resume writes nothing. The fence is named for the server's UTC
 // clock even when the DSN reads DATETIME values in another zone.
 func TestSettleWritesAFenceForAMoveThatHasNotStarted(t *testing.T) {
-	setupCleanerTest(t)
+	setupQuarantineTest(t)
 	db := openInZone(t, "Asia/Manila")
 	createRestoreSchema(t, db, "settle_unstarted")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE `settle_unstarted`.`settle_orders` (id INT PRIMARY KEY)")
@@ -190,7 +190,7 @@ func TestSettleWritesAFenceForAMoveThatHasNotStarted(t *testing.T) {
 // reaches another server is refused before anything is read or written, so
 // no fence lands on it, and the server it expected is the one that fences.
 func TestSettleRefusesAnotherServerThanExpected(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	createRestoreSchema(t, db, "settle_pinned")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE `settle_pinned`.`settle_orders` (id INT PRIMARY KEY)")
 	require.NoError(t, err)
@@ -216,7 +216,7 @@ func TestSettleRefusesAnotherServerThanExpected(t *testing.T) {
 // A move whose copy and source table are both gone was removed outside
 // SchemaBot, and settles as missing without fencing.
 func TestSettleReportsACopyRemovedOutsideSchemaBotMissing(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := quarantineCopyAt(t, db, "settle_gone", "settle_orders", dayAgo())
 	_, err := db.ExecContext(t.Context(), "DROP TABLE `"+Database+"`.`"+name+"`")
 	require.NoError(t, err)
@@ -270,7 +270,7 @@ func queueMoveRename(t *testing.T, db *sql.DB, schema, table, name string) (*sql
 // server's cleanup lock instead of leaving it waiting, so a restore, drop or
 // cleaner can take the lock as soon as the settle returns.
 func TestACancelledSettleFreesTheCleanupLock(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	const schema, table = "0settle_stuck", "settle_orders"
 	dropID, name := writeMoveIntent(t, db, schema, table)
 	tx, _ := queueMoveRename(t, db, schema, table, name)
@@ -301,7 +301,7 @@ func TestACancelledSettleFreesTheCleanupLock(t *testing.T) {
 // source schema sorts before the quarantine's, so the rename holds no lock on
 // the copy's name while it waits, which is what lets the first read miss it.
 func TestSettleRecordsACopyWhoseRenameWasQueued(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	const schema, table = "0settle_queued", "settle_orders"
 	dropID, name := writeMoveIntent(t, db, schema, table)
 
@@ -322,13 +322,13 @@ func TestSettleRecordsACopyWhoseRenameWasQueued(t *testing.T) {
 	select {
 	case err := <-renamed:
 		require.NoError(t, err)
-	case <-time.After(cleanerTestDeadline):
+	case <-time.After(quarantineTestDeadline):
 		require.FailNow(t, "the queued rename never landed")
 	}
 	var out settled
 	select {
 	case out = <-done:
-	case <-time.After(cleanerTestDeadline):
+	case <-time.After(quarantineTestDeadline):
 		require.FailNow(t, "the settle never returned")
 	}
 	require.NoError(t, out.err)
@@ -355,7 +355,7 @@ func TestSettleRecordsACopyWhoseIntentWasWrittenDuringItsProbe(t *testing.T) {
 		{name: "no record before the probe", schema: "0settle_late_none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := setupCleanerTest(t)
+			db := setupQuarantineTest(t)
 			const table = "settle_orders"
 			createRestoreSchema(t, db, tc.schema)
 			_, err := db.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE `%s`.`%s` (id INT PRIMARY KEY)", tc.schema, table))
@@ -401,13 +401,13 @@ func TestSettleRecordsACopyWhoseIntentWasWrittenDuringItsProbe(t *testing.T) {
 			select {
 			case err := <-renamed:
 				require.NoError(t, err)
-			case <-time.After(cleanerTestDeadline):
+			case <-time.After(quarantineTestDeadline):
 				require.FailNow(t, "the queued rename never landed")
 			}
 			var out settled
 			select {
 			case out = <-done:
-			case <-time.After(cleanerTestDeadline):
+			case <-time.After(quarantineTestDeadline):
 				require.FailNow(t, "the settle never returned")
 			}
 			require.NoError(t, out.err)
@@ -442,7 +442,7 @@ func TestSettleRefusals(t *testing.T) {
 	}
 
 	t.Run("a drop has marked the landed copy", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "settle_dropping", "settle_orders", dayAgo())
 		_, err := db.ExecContext(t.Context(), "UPDATE `"+Database+"`.`"+LogTable+"` SET "+statusColumn+" = ? WHERE quarantine_table = ?", statusDropping, name)
 		require.NoError(t, err)
@@ -452,7 +452,7 @@ func TestSettleRefusals(t *testing.T) {
 	})
 
 	t.Run("a restore moved the copy back", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineCopyAt(t, db, "settle_restored", "settle_orders", dayAgo())
 		_, err := db.ExecContext(t.Context(), "RENAME TABLE `"+Database+"`.`"+name+"` TO `settle_restored`.`settle_orders`")
 		require.NoError(t, err)
@@ -464,7 +464,7 @@ func TestSettleRefusals(t *testing.T) {
 	})
 
 	t.Run("another copy of the drop was restored", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineCopyAt(t, db, "settle_mixed", "settle_orders", dayAgo())
 		earlier, err := Destinations([]TableMove{{SchemaName: "settle_mixed", TableName: "settle_orders"}}, dayAgo().Add(-time.Hour))
 		require.NoError(t, err)
@@ -483,7 +483,7 @@ func TestSettleRefusals(t *testing.T) {
 		original := restoreLockWait
 		restoreLockWait = 100 * time.Millisecond
 		t.Cleanup(func() { restoreLockWait = original })
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := writeMoveIntent(t, db, "settle_locked", "settle_orders")
 
 		conn, err := db.Conn(t.Context())
@@ -502,7 +502,7 @@ func TestSettleRefusals(t *testing.T) {
 // error, not a copy that is gone: the settle reports neither missing nor a
 // fence, and records nothing.
 func TestSettleFailsOnACopyItCannotRead(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := quarantineCopyAt(t, db, "settle_hidden", "settle_orders", dayAgo())
 	limited, err := sql.Open("block-mysql", mysqlUserDSN(t, db, "pending_drops_settle_blind",
 		"GRANT SELECT ON `testdb`.* TO %s",
@@ -517,34 +517,4 @@ func TestSettleFailsOnACopyItCannotRead(t *testing.T) {
 	assert.Contains(t, err.Error(), name, "the error names the copy it could not read")
 	assert.False(t, recordedMark(t, db, name))
 	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name), "no fence over a copy the settle could not read")
-}
-
-// A fence has no copy to age out, so a cleanup pass past retention keeps it,
-// on both paths a settle writes one: the intent of a move that crashed before
-// its rename, and the record written for a move that never started. The same
-// pass prunes the intent nothing fenced, so the fences stay by their status.
-func TestCleanerKeepsFencesPastRetention(t *testing.T) {
-	db := setupCleanerTest(t)
-	intentDrop, intent := writeMoveIntent(t, db, "fence_intent", "orders")
-	_, err := Settle(t.Context(), db, slog.Default(), settleRequest("fence_intent", "orders", intentDrop, SettleFinal))
-	require.NoError(t, err)
-	createRestoreSchema(t, db, "fence_unstarted")
-	_, err = db.ExecContext(t.Context(), "CREATE TABLE `fence_unstarted`.`orders` (id INT PRIMARY KEY)")
-	require.NoError(t, err)
-	unstartedDrop := engine.PendingDropID("apply-drop", "fence_unstarted", "orders")
-	_, err = Settle(t.Context(), db, slog.Default(), settleRequest("fence_unstarted", "orders", unstartedDrop, SettleFinal))
-	require.NoError(t, err)
-	unfencedDrop, _ := writeMoveIntent(t, db, "fence_none", "orders")
-
-	cleaner := testCleaner(t, DefaultRetention, false)
-	cleaner.nowFunc = func() time.Time { return time.Now().Add(2 * DefaultRetention) }
-	require.NoError(t, cleaner.Run(t.Context()))
-
-	assert.Equal(t, map[string]string{intent: statusFenced}, moveRecords(t, db, "fence_intent", "orders", intentDrop), "the fenced intent stays")
-	unstarted := moveRecords(t, db, "fence_unstarted", "orders", unstartedDrop)
-	require.Len(t, unstarted, 1, "the fence of the move that never started stays")
-	for _, status := range unstarted {
-		assert.Equal(t, statusFenced, status)
-	}
-	assert.Empty(t, moveRecords(t, db, "fence_none", "orders", unfencedDrop), "the pass prunes an unfenced intent past retention")
 }

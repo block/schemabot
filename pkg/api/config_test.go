@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,12 +20,12 @@ import (
 	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/engine/spirit"
 	"github.com/block/schemabot/pkg/inventory"
-	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // TestServerConfig_OnFailure verifies the rollout-continuation resolver: it
@@ -5548,34 +5546,29 @@ func TestPendingDropsConfig(t *testing.T) {
 	t.Run("disabled by default", func(t *testing.T) {
 		cfg := ServerConfig{}
 		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupOff, cfg.PendingDropsExpiry())
 	})
 
-	t.Run("explicit enable turns on the quarantine and its cleaner together", func(t *testing.T) {
+	t.Run("explicit enable turns on the quarantine and its expiry together", func(t *testing.T) {
 		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true)}}
 		assert.True(t, cfg.PendingDropsEnabled())
-		assert.True(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupDrops, cfg.PendingDropsExpiry())
 	})
 
 	t.Run("explicit disable", func(t *testing.T) {
 		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(false)}}
 		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupOff, cfg.PendingDropsExpiry())
 	})
 
-	t.Run("cleanup can be disabled without disabling quarantine", func(t *testing.T) {
+	t.Run("dry run keeps expired copies", func(t *testing.T) {
+		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true), DryRun: true}}
+		assert.Equal(t, tern.PendingDropsCleanupDryRun, cfg.PendingDropsExpiry())
+	})
+
+	t.Run("cleanup_enabled does not change expiry", func(t *testing.T) {
 		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true), CleanupEnabled: boolPtr(false)}}
-		assert.True(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
-	})
-
-	t.Run("cleanup stays off when only the cleaner is enabled", func(t *testing.T) {
-		// Enabling the cleaner without the quarantine would start a reaper for a
-		// deployment that writes no quarantined tables of its own, which is how
-		// one deployment ends up sweeping another's targets.
-		cfg := ServerConfig{PendingDrops: PendingDropsConfig{CleanupEnabled: boolPtr(true)}}
-		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupDrops, cfg.PendingDropsExpiry())
 	})
 
 	t.Run("default retention", func(t *testing.T) {
@@ -6065,34 +6058,6 @@ func TestCLINameConfig(t *testing.T) {
 			assert.ErrorContains(t, cfg.Validate(), tc.error)
 		})
 	}
-}
-
-func TestPendingDropsTargetsResolveEachPass(t *testing.T) {
-	dsnPath := filepath.Join(t.TempDir(), "target.dsn")
-	cfg := &ServerConfig{
-		Databases: map[string]DatabaseConfig{
-			"mydb": {
-				Type: storage.DatabaseTypeMySQL,
-				Environments: map[string]EnvironmentConfig{
-					"staging": {DSN: "file:" + dsnPath},
-				},
-			},
-		},
-	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := New(nil, cfg, nil, logger)
-
-	targets, unresolved := svc.pendingDropsTargets(t.Context())
-	assert.Empty(t, targets)
-	assert.Equal(t, 1, unresolved)
-
-	dsn := "root:testpassword@tcp(127.0.0.1:3306)/testdb?timeout=1s"
-	require.NoError(t, os.WriteFile(dsnPath, []byte(dsn), 0o600))
-
-	targets, unresolved = svc.pendingDropsTargets(t.Context())
-	require.Len(t, targets, 1)
-	assert.Equal(t, 0, unresolved)
-	assert.Equal(t, pendingdrops.Target{Database: "mydb", Environment: "staging", DSN: dsn, Locker: namedlock.MySQL{}}, targets[0])
 }
 
 func TestSchemaDirHintsForRepo(t *testing.T) {

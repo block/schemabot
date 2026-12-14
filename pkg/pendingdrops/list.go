@@ -20,7 +20,7 @@ type Copy struct {
 	// before drop identifiers existed.
 	DropID string
 	// QuarantinedAt is when the copy was made, read from its name's timestamp
-	// prefix. It is zero for a name without one, which the cleaner never drops.
+	// prefix. It is zero for a name without one, which SchemaBot never drops.
 	QuarantinedAt time.Time
 	// SourceSchema and SourceTable name the table the copy was made from, and
 	// ApplyIdentifier the apply that made it, as the quarantine log records
@@ -33,13 +33,14 @@ type Copy struct {
 	Rows  int64
 	Bytes int64
 	// Recorded is true when a control plane marked the copy's log record
-	// recorded: it expires the copy itself, and every cleaner skips it.
+	// recorded: it expires the copy itself, and an older release's cleaner
+	// skips it.
 	Recorded bool
 }
 
-// ExpiresAt is when the cleaner drops the copy under retention. It is zero for
-// a copy whose name carries no timestamp, which the cleaner never drops, and
-// for an unknown retention.
+// ExpiresAt is when the copy's retention ends. It is zero for a copy whose
+// name carries no timestamp, which SchemaBot never drops, and for an unknown
+// retention.
 func (c Copy) ExpiresAt(retention time.Duration) time.Time {
 	if c.QuarantinedAt.IsZero() || retention <= 0 {
 		return time.Time{}

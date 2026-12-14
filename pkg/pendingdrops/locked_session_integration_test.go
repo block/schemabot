@@ -31,7 +31,7 @@ func (failingReleaseLocker) Release(context.Context, *sql.Conn, string) (bool, e
 // discarded rather than returned to the pool, so the session ends and the
 // next cleaner can take the lock.
 func TestAFailedReleaseFreesTheLockWithItsSession(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	locker := failingReleaseLocker{}
 
 	conn, err := db.Conn(t.Context())
@@ -62,7 +62,7 @@ func TestACancelledStatementWhoseKillFailsSaysItMayStillRun(t *testing.T) {
 	original := killLockedSession
 	killLockedSession = func(context.Context, *sql.DB, int) error { return errors.New("kill failed") }
 	t.Cleanup(func() { killLockedSession = original })
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 
 	conn, err := db.Conn(t.Context())
 	require.NoError(t, err)
