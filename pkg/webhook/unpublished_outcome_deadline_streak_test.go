@@ -1,0 +1,234 @@
+package webhook
+
+import (
+	"context"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// streakTestDeadline is the refresh deadline the streak tests run under. A row
+// whose GitHub read never answers waits this long. A row that answers, or fails
+// fast, goes only to the local test server and must finish well inside it, or
+// it would count as a row that reached the deadline.
+const streakTestDeadline = 250 * time.Millisecond
+
+// perPRCheckStore holds one completed stored check per pull request number and
+// records the pull requests whose owed outcome was cleared.
+type perPRCheckStore struct {
+	storage.CheckStore
+	rows    map[int]*storage.Check
+	mu      sync.Mutex
+	cleared []int
+}
+
+func (s *perPRCheckStore) Get(_ context.Context, _ string, pr int, _, _, _ string) (*storage.Check, error) {
+	return s.rows[pr], nil
+}
+
+func (s *perPRCheckStore) GetByPR(_ context.Context, _ string, pr int) ([]*storage.Check, error) {
+	return []*storage.Check{s.rows[pr]}, nil
+}
+
+func (s *perPRCheckStore) Upsert(context.Context, *storage.Check) error {
+	return nil
+}
+
+func (s *perPRCheckStore) ClearOutcomePublishToken(_ context.Context, check *storage.Check, _ string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleared = append(s.cleared, check.PullRequest)
+	return true, nil
+}
+
+// streakOutcomeStorage serves the owed applies in pages and the stored checks
+// from perPRCheckStore.
+type streakOutcomeStorage struct {
+	pagedStorage
+	checks storage.CheckStore
+}
+
+func (s *streakOutcomeStorage) Checks() storage.CheckStore {
+	return s.checks
+}
+
+// streakRow is how GitHub treats the read of one owed outcome's pull request.
+type streakRow int
+
+const (
+	// rowHangs is a read GitHub accepts and never answers.
+	rowHangs streakRow = iota
+	// rowAnswers is a read GitHub answers, so the outcome publishes.
+	rowAnswers
+	// rowFails is a read GitHub refuses at once, so the publish fails well
+	// before the deadline.
+	rowFails
+)
+
+// streakFixture is a handler with one owed outcome per entry of rows, applied
+// to pull request 1, 2, and so on, with GitHub treating each read as its entry
+// says.
+type streakFixture struct {
+	handler *Handler
+	applies *pagedApplyStore
+	checks  *perPRCheckStore
+
+	mu   sync.Mutex
+	seen map[int]bool
+}
+
+func newStreakFixture(t *testing.T, rows []streakRow) *streakFixture {
+	t.Helper()
+	f := &streakFixture{
+		applies: &pagedApplyStore{},
+		checks:  &perPRCheckStore{rows: map[int]*storage.Check{}},
+		seen:    map[int]bool{},
+	}
+	for i := range rows {
+		pr := i + 1
+		apply := &storage.Apply{
+			ID: int64(pr), ApplyIdentifier: "apply-streak-" + strconv.Itoa(pr), Database: "orders",
+			DatabaseType: storage.DatabaseTypeMySQL, Repository: "octocat/hello-world", PullRequest: pr,
+			Environment: "staging", InstallationID: 1, State: state.Apply.Completed,
+		}
+		f.applies.owed = append(f.applies.owed, apply)
+		f.checks.rows[pr] = &storage.Check{
+			ID: int64(100 + pr), Repository: apply.Repository, PullRequest: pr, HeadSHA: "abc123",
+			Environment: apply.Environment, DatabaseType: apply.DatabaseType, DatabaseName: apply.Database,
+			ApplyID: apply.ID, Status: checkStatusCompleted, Conclusion: checkConclusionSuccess,
+			OutcomePublishToken: outcomeTokenTestToken,
+		}
+	}
+
+	h, mux, _ := newFoldHandler(t, nonAggregateConfig(), f.checks)
+	h.service = api.New(&streakOutcomeStorage{pagedStorage: pagedStorage{applies: f.applies}, checks: f.checks}, nonAggregateConfig(), nil, testLogger())
+	h.terminalCheckRefreshTimeoutOverride = streakTestDeadline
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/{pr}", func(w http.ResponseWriter, r *http.Request) {
+		pr, err := strconv.Atoi(r.PathValue("pr"))
+		require.NoError(t, err)
+		f.mu.Lock()
+		f.seen[pr] = true
+		f.mu.Unlock()
+		switch rows[pr-1] {
+		case rowHangs:
+			<-r.Context().Done()
+			return
+		case rowFails:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case rowAnswers:
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"head": map[string]any{"sha": "abc123", "ref": "feature-branch"},
+			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user": map[string]any{"login": "testuser"},
+		}))
+	})
+	// The fold reads the changed files of a row whose head it read before it
+	// publishes; a PR that changes no files expects no result beyond its row.
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/{pr}/files", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode([]map[string]string{}))
+	})
+	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 555}))
+	})
+	f.handler = h
+	return f
+}
+
+// pass runs one unpublished-outcome pass and returns the pull requests it asked
+// GitHub about, in order.
+func (f *streakFixture) pass(t *testing.T) []int {
+	t.Helper()
+	return f.passWith(t, t.Context())
+}
+
+func (f *streakFixture) passWith(t *testing.T, ctx context.Context) []int {
+	t.Helper()
+	f.mu.Lock()
+	f.seen = map[int]bool{}
+	f.mu.Unlock()
+	f.handler.reconcileUnpublishedTerminalApplyChecks(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Sorted(maps.Keys(f.seen))
+}
+
+// GitHub accepts the request for each owed outcome's pull request head and
+// never answers, and more outcomes are owed than the streak limit. A pass
+// publishes only the streak limit's worth of rows before it stops, so the inbox
+// sweeps behind it are not held for a deadline per row. The next pass starts at
+// the first row the previous one left out, and once it has been through the
+// last row the pass after that starts over.
+func TestUnpublishedOutcomePassStopsWhenGitHubNeverAnswers(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs, rowHangs, rowHangs})
+
+	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "the pass stops after the streak limit's worth of rows")
+	assert.Equal(t, []int{4, 5}, f.pass(t), "the next pass starts at the first row the last one left out")
+	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "after the last row the pass starts over")
+	assert.Equal(t, []int64{0, 3, 0}, f.applies.cursors)
+	assert.Empty(t, f.checks.cleared, "no outcome was published, so every one stays owed")
+}
+
+// A row that GitHub answers between two rows that it does not answer ends the
+// run of rows that reached their deadline, so the pass goes on past it. The
+// stop comes only after the streak limit's worth of such rows in a row.
+func TestUnpublishedOutcomePassStreakResetsWhenARowPublishes(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowAnswers, rowHangs, rowHangs, rowHangs, rowHangs})
+
+	assert.Equal(t, []int{1, 2, 3, 4, 5, 6}, f.pass(t), "the published row resets the streak, so the pass stops only after row 6")
+	assert.Equal(t, []int{3}, f.checks.cleared, "the row GitHub answered is no longer owed")
+	assert.Equal(t, []int{7}, f.pass(t), "the next pass starts at the row after the last one attempted")
+	assert.Equal(t, []int64{0, 6}, f.applies.cursors)
+}
+
+// A row that fails fast, rather than reaching its deadline, also ends the run
+// of rows that reached it. The failed row stays owed, and the pass stops only
+// after the streak limit's worth of deadline rows in a row.
+func TestUnpublishedOutcomePassStreakResetsWhenARowFailsFast(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowFails, rowHangs, rowHangs, rowHangs, rowHangs})
+
+	assert.Equal(t, []int{1, 2, 3, 4, 5, 6}, f.pass(t), "the failed row resets the streak, so the pass stops only after row 6")
+	assert.Empty(t, f.checks.cleared, "the failed row stays owed like the rows that reached the deadline")
+	assert.Equal(t, []int64{0}, f.applies.cursors)
+}
+
+// The streak limit's worth of deadline rows ends on the last row of a short
+// page. The pass has nothing left to stop before, so it ends as any short page
+// does, and the next pass starts over from the first row.
+func TestUnpublishedOutcomePassStreakOnTheLastRowEndsThePassNormally(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs})
+
+	assert.Equal(t, []int{1, 2, 3}, f.pass(t))
+	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "a short page resets the cursor, so the next pass starts over")
+	assert.Equal(t, []int64{0, 0}, f.applies.cursors)
+	assert.Empty(t, f.checks.cleared)
+}
+
+// The caller ends the pass, as a shutdown does. Each row's publish ends
+// because of the caller rather than the refresh deadline, so none counts
+// toward the streak: the pass does not park the cursor as if GitHub had
+// stopped answering, and every row stays owed.
+func TestUnpublishedOutcomePassCancelledByTheCallerIsNotAStreak(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs, rowHangs})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	f.passWith(t, ctx)
+	assert.Equal(t, []int64{0}, f.applies.cursors)
+	assert.Zero(t, f.handler.unpublishedOutcomeCursor.Load(), "the short page resets the cursor; a stop would have parked it at row 3")
+	assert.Empty(t, f.checks.cleared)
+}
