@@ -18,9 +18,11 @@
 Dropping a table destroys data instantly and irreversibly. SchemaBot's pending
 drops quarantine makes `DROP TABLE` recoverable: instead of dropping the table,
 the Spirit engine renames it into a `_pending_drops` database on the same MySQL
-server. The table keeps all of its data and can be restored with
-`schemabot pending-drops restore` until a background cleaner permanently drops
-it after the retention period (7 days by default).
+server, and the PostgreSQL engine moves it into a schema of its own on the same
+database. The table keeps all of its data and can be restored until a
+background cleaner permanently drops it after the retention period (7 days by
+default): on MySQL with `schemabot pending-drops restore`, and on PostgreSQL by
+hand, as [PostgreSQL](#postgresql) describes.
 
 **Pending drops is opt-in and off by default.** With no `pending_drops` block,
 `DROP TABLE` executes as written and the table is gone, recoverable only from

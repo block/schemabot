@@ -234,6 +234,24 @@ func TestStartPendingDropsCleanerReportsWhyItDeclined(t *testing.T) {
 			databases: map[string]DatabaseConfig{},
 			wantLog:   "no local MySQL or PostgreSQL database targets are configured",
 		},
+		{
+			// The routed count is what tells a control plane apart from a
+			// process with no topology, and operators search for its key.
+			name:   "every target routed to another deployment",
+			config: PendingDropsConfig{Enabled: &enabled},
+			databases: map[string]DatabaseConfig{
+				"postgres_routed": {
+					Type: storage.DatabaseTypePostgres,
+					Environments: map[string]EnvironmentConfig{
+						"staging": {Deployments: map[string]DeploymentTarget{
+							"executor-a": {Target: "db-1"},
+							"executor-b": {Target: "db-2"},
+						}},
+					},
+				},
+			},
+			wantLog: "routed_targets=2",
+		},
 	}
 
 	for _, tt := range tests {
