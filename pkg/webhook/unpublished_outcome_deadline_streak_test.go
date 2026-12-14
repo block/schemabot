@@ -165,3 +165,20 @@ func TestUnpublishedOutcomePassStreakResetsWhenARowPublishes(t *testing.T) {
 	assert.Equal(t, []int{7}, f.pass(t), "the next pass starts at the row after the last one attempted")
 	assert.Equal(t, []int64{0, 6}, f.applies.cursors)
 }
+
+// Two installations owe outcomes in one page. GitHub never answers for the
+// first and answers for the second. Once the first installation's rows reach
+// the streak limit the pass skips its remaining row and still publishes the
+// second installation's rows behind it. The next pass starts at the row it
+// skipped.
+func TestUnpublishedOutcomePassSkipsOnlyTheInstallationThatStopsAnswering(t *testing.T) {
+	f := newStreakFixture(t, []bool{true, true, true, false, true, false})
+	for i, installationID := range []int64{1, 1, 1, 2, 1, 2} {
+		f.applies.owed[i].InstallationID = installationID
+	}
+
+	assert.Equal(t, []int{1, 2, 3, 4, 6}, f.pass(t), "the pass skips installation 1's row 5 and publishes installation 2's row 6 behind it")
+	assert.Equal(t, []int{4, 6}, f.checks.cleared, "installation 2's rows are published in the same pass")
+	assert.Equal(t, []int{5, 6}, f.pass(t), "the next pass starts at the row the last one skipped")
+	assert.Equal(t, []int64{0, 4}, f.applies.cursors)
+}
