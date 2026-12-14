@@ -837,43 +837,39 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// refuses the apply can edit the footer this comment posts, which promises
 	// an apply that then never starts.
 	// On a durable delivery the post is marked first, under the delivery's
-	// lease, so an attempt another driver displaced announces nothing.
+	// lease, so an attempt another driver displaced announces nothing. The
+	// mark comes before the plan's own posting record, so a displaced attempt
+	// never writes or clears that record under the attempt that holds the
+	// delivery.
 	var autoComment *autoApplyComment
 	shownAttrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planResp.PlanID}
-	var markErr error
-	post := func(postComment func() (int64, error)) func() (int64, error) {
-		return func() (int64, error) {
-			if markErr = h.markAutomaticApplyCommentPosting(ctx, result.Delivery); markErr != nil {
-				return 0, markErr
-			}
-			return postComment()
+	if markErr := h.markAutomaticApplyCommentPosting(ctx, result.Delivery); markErr != nil {
+		if isWebhookEventLeaseGone(markErr) {
+			h.logger.Warn("automatic apply not announced or run: another driver owns the delivery and asks for apply-confirm instead; the pin stays",
+				append(shownAttrs, "error", markErr)...)
+			return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
 		}
-	}
-	var commentID int64
-	var postErr error
-	if runsMemberWork {
-		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, post(func() (int64, error) {
-			return h.postCommentReportingID(repo, pr, installationID, templates.RenderPlanComment(commentData))
-		}), shownAttrs...)
-	} else {
-		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, post(func() (int64, error) {
-			if id := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); id != 0 {
-				return id, nil
-			}
-			return 0, errCommentNotPosted
-		}), shownAttrs...)
-	}
-	switch {
-	case markErr != nil && isWebhookEventLeaseGone(markErr):
-		h.logger.Warn("automatic apply not announced or run: another driver owns the delivery and asks for apply-confirm instead; the pin stays",
-			append(shownAttrs, "error", markErr)...)
-		return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
-	case markErr != nil:
 		h.logger.Error("automatic apply not announced or run: could not record on the delivery that its comment was posting; releasing the lock",
 			append(shownAttrs, "error", markErr)...)
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply comment posting mark failure")
 		h.clearDeliveryCommandPlan(ctx, result.Delivery, shownAttrs)
 		return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
+	}
+	var commentID int64
+	var postErr error
+	if runsMemberWork {
+		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, func() (int64, error) {
+			return h.postCommentReportingID(repo, pr, installationID, templates.RenderPlanComment(commentData))
+		}, shownAttrs...)
+	} else {
+		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, func() (int64, error) {
+			if id := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); id != 0 {
+				return id, nil
+			}
+			return 0, errCommentNotPosted
+		}, shownAttrs...)
+	}
+	switch {
 	case postErr != nil && runsMemberWork:
 		h.logger.Error("failed to post the comment disclosing the other targets' plans, so nothing was dispatched; releasing the lock",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,

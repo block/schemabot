@@ -36,11 +36,22 @@ const pendingConfirmationFooter = "**Confirmation required**"
 // an automatic apply: beforeHandOver, when set, runs once before the hand-over
 // is recorded, so a test can displace the attempt or change the target at that
 // moment; stopAfterHandOver records the hand-over and then reports the lease
-// lost, as an attempt that stops before the apply is stored leaves it.
+// lost, as an attempt that stops before the apply is stored leaves it;
+// postedMarkErr, when set, is returned once by the next posted mark in place
+// of the write.
 type applyRedriveEvents struct {
 	*rollbackRedriveEvents
 	beforeHandOver    func(ctx context.Context)
 	stopAfterHandOver bool
+	postedMarkErr     error
+}
+
+func (s *applyRedriveEvents) MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error {
+	if err := s.postedMarkErr; err != nil {
+		s.postedMarkErr = nil
+		return err
+	}
+	return s.rollbackRedriveEvents.MarkCommandCommentPosted(ctx, id, leaseToken, commentID)
 }
 
 func (s *applyRedriveEvents) MarkCommandHandedOver(ctx context.Context, id int64, leaseToken string) error {
@@ -635,8 +646,10 @@ func TestE2EAutomaticApplyRedriveAfterTheApplyIsStoredCompletesSilently(t *testi
 // An automatic apply stops before its apply is stored, and its pending
 // confirmation cannot be rebuilt from storage because the pin records a
 // disclosure storage does not keep. The re-drive neither runs the apply nor
-// plans again: it releases its own pin, clears the record, and tells the PR
-// the plan is out of date, so the operator applies again.
+// plans again: it releases its own pin and tells the PR the plan is out of
+// date, so the operator applies again. GitHub refuses that answer the first
+// time, and the record outlives the failure, so the next attempt answers out
+// of date again rather than planning from the top.
 func TestE2EAutomaticApplyRedriveThatCannotRebuildItsConfirmationAnswersOutOfDate(t *testing.T) {
 	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_unrebuildable")
 	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
@@ -647,16 +660,25 @@ func TestE2EAutomaticApplyRedriveThatCannotRebuildItsConfirmationAnswersOutOfDat
 		DisclosedCopies: []storage.DisclosedCopy{{Namespace: f.dbName, Tables: []string{"events"}, Statement: "ALTER TABLE `events` ADD INDEX `idx_actor_id` (`actor_id`)"}},
 	}, progress.PlanID))
 	plans := f.storedPlans(t)
+	answer := "no longer the pending confirmation"
+	f.result.FailCommentPostContaining.Store(&answer)
 
-	retry, err := f.apply(t, f.redrive(t, first))
+	second := f.redrive(t, first)
+	retry, err := f.apply(t, second)
+	require.Error(t, err)
+	assert.True(t, retry, "an answer GitHub may accept later keeps the delivery retryable")
+	assert.Nil(t, f.lock(t), "the re-drive releases its own pin and pins nothing")
+	require.NotNil(t, f.progress(t), "the record stays, so the retry does not plan from the top")
+
+	f.result.FailCommentPostContaining.Store(nil)
+	retry, err = f.apply(t, f.redrive(t, second))
 	require.NoError(t, err)
-	assert.False(t, retry, "the re-drive is not retried, since a retry would plan from the top")
+	assert.False(t, retry)
 
-	body := awaitCommentContaining(t, f.result, "no longer the pending confirmation")
+	body := awaitCommentContaining(t, f.result, answer)
 	assert.Contains(t, body, f.outOfDateMessage())
 	requireNoApplies(t, f.svc, f.dbName)
-	assert.Nil(t, f.lock(t), "the re-drive releases its own pin and pins nothing")
-	assert.Nil(t, f.progress(t), "the re-drive clears the record")
+	assert.Nil(t, f.lock(t), "the retry pins nothing")
 	assert.Zero(t, f.pendingConfirmations(), "the re-drive posts no confirmation")
 	assert.Equal(t, 1, f.automaticApplyComments(), "the re-drive does not announce the apply again")
 	assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
@@ -747,6 +769,63 @@ func TestE2EAutomaticApplyRedriveAfterADowngradeThatNeverMovedThePinAnswersOutOf
 	requireNoApplies(t, f.svc, f.dbName)
 }
 
+// An automatic apply stops on its re-plan and cannot record the re-plan on its
+// delivery. The PR already shows the comment announcing the apply, and the
+// delivery completes after this attempt, so the attempt answers that nothing
+// was applied instead of leaving that announcement as the last word.
+func TestE2EAutomaticApplyDowngradeWhoseRecordFailsAnswersThatNothingRan(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_downgrade_record_fails")
+	f.showPlan(t)
+	var posted *storage.Lock
+	f.events.beforeHandOver = func(ctx context.Context) {
+		posted = f.lock(t)
+		_, err := f.target.ExecContext(ctx, "ALTER TABLE `events` MODIFY COLUMN `actor_id` bigint unsigned NOT NULL COMMENT 'who acted'")
+		require.NoError(t, err, "change the target outside SchemaBot")
+		f.events.recordPlanErr = errors.New("storage unavailable")
+	}
+
+	retry, err := f.apply(t, f.claim(t))
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := awaitCommentContaining(t, f.result, "could not record the new plan")
+	assert.Contains(t, body, "Nothing was applied")
+	assert.Zero(t, f.pendingConfirmations(), "no confirmation is posted for a re-plan nobody recorded")
+	requireNoApplies(t, f.svc, f.dbName)
+	require.NotNil(t, posted)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, posted.PendingPlanID, lock.PendingPlanID, "the pin stays on the plan the apply posted")
+}
+
+// An automatic apply stops on its re-plan and posts the comment asking to
+// confirm it, and another driver takes over the delivery before the attempt
+// records that post. The displaced attempt leaves the pin where it was, so
+// the driver that holds the delivery decides the answer from a pin no stale
+// attempt moved under it.
+func TestE2EAutomaticApplyDowngradeDisplacedAfterItsPostLeavesThePin(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_downgrade_displaced")
+	f.showPlan(t)
+	var posted *storage.Lock
+	f.events.beforeHandOver = func(ctx context.Context) {
+		posted = f.lock(t)
+		_, err := f.target.ExecContext(ctx, "ALTER TABLE `events` MODIFY COLUMN `actor_id` bigint unsigned NOT NULL COMMENT 'who acted'")
+		require.NoError(t, err, "change the target outside SchemaBot")
+		f.events.postedMarkErr = storage.ErrWebhookEventLeaseLost
+	}
+
+	retry, err := f.apply(t, f.claim(t))
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	awaitCommentContaining(t, f.result, pendingConfirmationFooter)
+	requireNoApplies(t, f.svc, f.dbName)
+	require.NotNil(t, posted)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, posted.PendingPlanID, lock.PendingPlanID, "the displaced attempt does not move the pin")
+}
+
 // The target changes after an automatic apply pinned its plan and before the
 // apply's re-plan, so the apply stops for apply-confirm on the re-plan and
 // moves the pin onto it. A re-drive of the delivery resumes that pending
@@ -818,9 +897,9 @@ func TestE2EApplyRedriveOfARecordWithNoCommentKindAsksForConfirmation(t *testing
 // An attempt stops after it marked the post of a pending confirmation whose
 // comment disclosed an unfinished copy the apply discards. Storage does not
 // keep that disclosure, so the re-drive posts no comment that would omit it:
-// it releases the pin, clears the record, and answers that the plan is out of
-// date. It is not retried, since a retry would plan from the top and could run
-// the apply automatically with nobody asked.
+// it releases the pin and answers that the plan is out of date. The record
+// stays, so no later attempt plans from the top and runs the apply
+// automatically with nobody asked.
 func TestE2EApplyRedriveWithADisclosedCopyReleasesThePin(t *testing.T) {
 	f := newApplyRedriveFixture(t, "webhook_apply_redrive_copies")
 	f.pause(t)
@@ -835,12 +914,12 @@ func TestE2EApplyRedriveWithADisclosedCopyReleasesThePin(t *testing.T) {
 
 	retry, err = f.apply(t, f.redrive(t, first))
 	require.NoError(t, err)
-	assert.False(t, retry, "the re-drive is not retried, since a retry would plan from the top")
+	assert.False(t, retry)
 	body := awaitCommentContaining(t, f.result, "no longer the pending confirmation")
 	assert.Contains(t, body, f.outOfDateMessage())
 	assert.Zero(t, f.pendingConfirmations(), "no comment is posted that omits the discarded copy")
 	assert.Nil(t, f.lock(t), "the pin is released rather than left for a confirmation nobody was shown")
-	assert.Nil(t, f.progress(t), "the recorded plan is cleared")
+	assert.NotNil(t, f.progress(t), "the recorded plan stays, so a later attempt answers out of date rather than planning again")
 }
 
 // An attempt pins a plan for apply-confirm and then fails to record that plan

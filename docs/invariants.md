@@ -2327,7 +2327,9 @@ those changes: when that comment cannot be posted, `rollback` withdraws its pin 
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
 posts that comment again from storage only when storage holds every statement and unsafe change
 apply-confirm would run, releasing the pin and answering that the plan is out of date otherwise
-(`storedPendingConfirmationComment`). A
+(`storedPendingConfirmationComment`). A re-drive that cannot post that comment keeps its pin and
+its record across retries rather than planning again, so a delivery that exhausts its retries
+leaves the pin for `unlock` (`postRecordedPendingConfirmation`). A
 re-driven automatic apply with no apply stored against its pin asks for apply-confirm on that
 pin's plan rather than running it (`resumeUnconfirmedApply`, `pkg/webhook/apply_redrive.go`). On the data plane, apply admission requires the opt-in for the
 applying deployment's own re-planned unsafe verdicts, stamped onto the materialized plan and the

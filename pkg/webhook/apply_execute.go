@@ -1230,6 +1230,14 @@ func (h *Handler) postAutoConfirmDowngrade(
 		return h.postCommentReportingError(repo, pr, installationID, body)
 	}
 	if err := h.recordDowngradedConfirmation(ctx, repo, pr, delivery, postedPlanID, planResp.PlanID); err != nil {
+		// The PR shows the comment announcing this apply, and the delivery
+		// completes after this attempt, so a displaced attempt leaves the
+		// answer to the driver that holds the delivery, and any other failure
+		// answers here that nothing ran.
+		if !isWebhookEventLeaseGone(err) {
+			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
+				"The plan changed before this automatic apply could start, so SchemaBot stopped it, but could not record the new plan's confirmation. Nothing was applied; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review the new plan.")
+		}
 		return err
 	}
 	commentID, err := h.postCommentReportingID(repo, pr, installationID, body)
@@ -1237,6 +1245,15 @@ func (h *Handler) postAutoConfirmDowngrade(
 		return err
 	}
 	if err := h.webhookEventStore().MarkCommandCommentPosted(ctx, delivery.ID, delivery.LeaseToken, commentID); err != nil {
+		if isWebhookEventLeaseGone(err) {
+			// The driver that holds the delivery reads the recorded re-plan
+			// while the lock still pins the old one, so moving the pin now
+			// would contradict its answer.
+			h.logger.Warn("downgrade comment posted, but another driver owns the delivery now; the pin stays",
+				"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment,
+				"plan_id", planResp.PlanID, "posted_plan_id", postedPlanID, "delivery_id", delivery.DeliveryID, "comment_id", commentID, "error", err)
+			return fmt.Errorf("record downgrade comment %d on delivery %s: %w", commentID, delivery.DeliveryID, err)
+		}
 		// The comment is on the PR and asks for apply-confirm, so the pin
 		// still moves onto its plan. A re-drive reads the post as unconfirmed
 		// and posts the confirmation again.

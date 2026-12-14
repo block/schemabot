@@ -436,21 +436,19 @@ func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghc
 	if !rebuildable {
 		// The comment disclosed what storage does not keep, so a rebuilt one
 		// would show less than apply-confirm runs. The pin does not outlive a
-		// comment nobody may have seen, so it is released. The delivery is not
-		// retried: a retry plans from the top, and a plan with nothing to stop
-		// for runs as an automatic apply, which a late re-drive must never
-		// start without a human. The operator is told to apply again instead.
+		// comment nobody may have seen, so it is released. The record stays:
+		// without it a retry, or a re-drive after this attempt stops before
+		// the delivery completes, would plan from the top, and a plan with
+		// nothing to stop for runs as an automatic apply, which a late
+		// re-drive must never start without a human. With it, the next
+		// attempt finds the pin gone and answers out of date again, so a
+		// failed answer stays retryable. The operator is told to apply again.
 		h.logger.Warn("apply delivery re-driven, and the pending confirmation comment of its pinned plan cannot be rebuilt from storage; releasing the pin and answering that the plan is out of date",
 			attrs...)
 		if !h.releaseUnusedApplyPin(ctx, database, dbType, progress.LockOwner, progress.PlanID, attrs) {
 			return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, and its pin could not be released", progress.PlanID, repo, pr)
 		}
-		h.clearDeliveryCommandPlan(ctx, result.Delivery, attrs)
-		if _, err := h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result); err != nil {
-			h.logger.Error("failed to answer that the re-driven apply's plan is out of date; the delivery is not retried, since its record is cleared and a retry would plan from the top",
-				append(attrs, "error", err)...)
-		}
-		return false, nil
+		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
 	}
 	retry, err := h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, progress.PlanID, body,
 		"re-driven pending confirmation post failure", true)
