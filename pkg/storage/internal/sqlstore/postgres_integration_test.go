@@ -100,6 +100,20 @@ func TestPostgresStorageParity(t *testing.T) {
 			return NewPostgres(h.db)
 		}, postgresLockWaiter(h.db))
 	})
+	t.Run("PlanPostingClaimWaitsForANewerPlanBeginningToPost", func(t *testing.T) {
+		testPlanPostingClaimWaitsForANewerPlanBeginningToPost(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		}, postgresLockWaiter(h.db))
+	})
+	t.Run("ConcurrentPlanPostingClaimsDoNotDeadlock", func(t *testing.T) {
+		testConcurrentPlanPostingClaimsDoNotDeadlock(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		})
+	})
 	t.Run("FreezeCreateWaitsForAnAdmissionWrite", func(t *testing.T) {
 		testFreezeCreateWaitsForAnAdmissionWrite(t, func(t *testing.T) *Storage {
 			t.Helper()
