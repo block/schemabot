@@ -169,10 +169,8 @@ func ensurePostgresSchema(parent context.Context, dsn string, logger *slog.Logge
 	}
 
 	applyStart := time.Now()
-	for _, run := range plan.runs() {
-		if err := applyStorageConvergenceRun(ctx, eng, dsn, run, o, logger); err != nil {
-			return err
-		}
+	if err := applyStorageConvergenceRuns(ctx, eng, dsn, target.database, plan.runs(), o, logger); err != nil {
+		return err
 	}
 	logger.Info("storage schema applied successfully",
 		"database", target.database,
@@ -263,7 +261,7 @@ func planPostgresStorageConvergence(ctx context.Context, eng *postgresengine.Eng
 		return nil, err
 	}
 
-	result, err := eng.Plan(ctx, &engine.PlanRequest{
+	result, err := planStorageSchema(ctx, eng, target.database, &engine.PlanRequest{
 		Database:     target.database,
 		DatabaseType: string(schema.DialectPostgres),
 		SchemaFiles:  schema.SchemaFiles{target.schema: &schema.Namespace{Files: namespaceFiles}},
@@ -271,7 +269,7 @@ func planPostgresStorageConvergence(ctx context.Context, eng *postgresengine.Eng
 		Credentials:  &engine.Credentials{DSN: dsn},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("plan storage schema on database %q: %w", target.database, err)
+		return nil, err
 	}
 	if errs := result.Errors(); len(errs) > 0 {
 		messages := make([]string, 0, len(errs))
@@ -980,6 +978,46 @@ const pooledStorageRefusal = "refusing to bootstrap storage database %q: the sto
 	"with session-scoped advisory locks that such a pooler grants without excluding anyone, so two pods would converge this schema and later " +
 	"drive the same apply at once. Point the storage DSN at the database's direct session endpoint (on hosted platforms this is usually the " +
 	"standard PostgreSQL port rather than the pooled one), or run the pooler in session pool mode: %w"
+
+// pooledStorageError is the storage refusal for a pooler that the engine,
+// rather than the bootstrap's own probe, found while planning or applying.
+// The bootstrap's probe is one-sided: it proves a pooler when it sees one,
+// but a transaction-mode pooler under light load can keep a client on one
+// backend long enough to pass it. The engine checks the same property on its
+// own connections, so the operator reads the same refusal, wrapping
+// namedlock.ErrNoSessionAffinity, whichever check fires first.
+// planStorageSchema asks the engine for the storage schema's plan. A pooler
+// the engine finds while planning is the storage refusal, so startup stops
+// retrying a DSN that can never hold the bootstrap's lock.
+func planStorageSchema(ctx context.Context, eng engine.Engine, database string, req *engine.PlanRequest) (*engine.PlanResult, error) {
+	result, err := eng.Plan(ctx, req)
+	if postgresengine.IsPooledTargetRefusal(err) {
+		return nil, pooledStorageError(database, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("plan storage schema on database %q: %w", database, err)
+	}
+	return result, nil
+}
+
+// applyStorageConvergenceRuns applies the storage schema's runs in order. A
+// pooler the engine finds while it applies one is the storage refusal, as it
+// is when found while planning.
+func applyStorageConvergenceRuns(ctx context.Context, eng engine.Engine, dsn, database string, runs []storageConvergenceRun, o ensureSchemaOptions, logger *slog.Logger) error {
+	for _, run := range runs {
+		if err := applyStorageConvergenceRun(ctx, eng, dsn, run, o, logger); err != nil {
+			if postgresengine.IsPooledTargetRefusal(err) {
+				return pooledStorageError(database, err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func pooledStorageError(database string, cause error) error {
+	return fmt.Errorf(pooledStorageRefusal, database, fmt.Errorf("%w: %w", namedlock.ErrNoSessionAffinity, cause))
+}
 
 // sessionAffinityVerifier is implemented by a locker that can prove, on a
 // given pool, that the session its locks live on is the session its caller

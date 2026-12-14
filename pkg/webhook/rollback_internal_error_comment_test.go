@@ -114,7 +114,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		assert.True(t, retry)
 		body := requireComment(t, comments, "remote deployment failure comment")
 		assert.Contains(t, body, "SchemaBot could not reach the remote deployment `tenant-a` for target `orders-staging`, so the rollback did not start. "+
-			"Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.")
+			"Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.")
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -132,7 +132,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		assert.False(t, retry)
 		body := requireComment(t, comments, "engine failure comment")
 		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+
-			"Running the command again fails the same way until the cause is fixed; the SchemaBot server logs have the cause.")
+			"Running the command again fails the same way until the cause is fixed. The SchemaBot server logs have the cause.")
 		assert.NotContains(t, body, "Run the command again")
 		assertNoInternalFailureText(t, body)
 	})
@@ -284,8 +284,8 @@ func TestRollbackConfirmPlanFailureMessageShowsOnlyAuthoredText(t *testing.T) {
 		},
 		{
 			name:    "several pending plans",
-			refusal: rollbackConfirmRefusal("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", "staging", "staging"),
-			want:    "multiple rollback plans are pending for environment staging; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e staging`",
+			refusal: rollbackConfirmRefusal("multiple rollback plans are pending for environment %s. Cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", "staging", "staging"),
+			want:    "multiple rollback plans are pending for environment staging. Cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e staging`",
 		},
 		{
 			name:    "plan not found",
@@ -371,7 +371,7 @@ func TestRollbackLockAcquireStorageFailureMessage(t *testing.T) {
 // A remote deployment the rollback plan request could not reach is named by the
 // parts of it the error carries, and never with empty backticks.
 func TestRemoteUnavailableNotStartedMessageForRollback(t *testing.T) {
-	const retry = " healthy; if it fails again, the SchemaBot server logs have the cause."
+	const retry = " healthy. If it fails again, the SchemaBot server logs have the cause."
 
 	for name, tc := range map[string]struct {
 		err  *api.RemoteDeploymentUnavailableError
@@ -408,8 +408,8 @@ func TestRollbackCheckUpdateFailedMessage(t *testing.T) {
 	other := rollbackCheckUpdateFailedMessage(errors.New(rollbackInternalFailureText), "orders", "staging")
 	assert.Equal(t,
 		"The rollback for `orders` in `staging` was accepted, but SchemaBot could not update the required status check, so the check does not show it yet. "+
-			"The rollback itself is not affected. Once the rollback finishes, run plan again to refresh the check; "+
-			"if it still does not match, the SchemaBot server logs have the cause.",
+			"The rollback itself is not affected. Once the rollback finishes, run plan again to refresh the check. "+
+			"If it still does not match, the SchemaBot server logs have the cause.",
 		other)
 	assert.NotContains(t, other, rollbackInternalFailureText)
 

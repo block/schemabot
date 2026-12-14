@@ -17,7 +17,7 @@ import (
 
 // planColumns lists all columns for SELECT queries.
 const planColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, posting_at, shown_at, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, narrowed_to_shards, posting_at, shown_at, created_at`
 
 // planListColumns matches planColumns except schema_files, which is replaced
 // by a NULL placeholder so the scan shape stays identical. schema_files holds
@@ -25,7 +25,7 @@ const planColumns = `id, plan_identifier, database_name, database_type,
 // listings never need it, so List leaves SchemaFiles unhydrated rather than
 // transferring megabytes per page.
 const planListColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, posting_at, shown_at, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, narrowed_to_shards, posting_at, shown_at, created_at`
 
 // planStore implements storage.PlanStore using MySQL.
 type planStore struct {
@@ -54,10 +54,15 @@ func (s *planStore) Create(ctx context.Context, plan *storage.Plan) (int64, erro
 		return 0, fmt.Errorf("marshal plan direct execution policy: %w", err)
 	}
 
+	narrowedToShardsJSON, err := marshalPlanNarrowedToShards(plan.NarrowedToShards)
+	if err != nil {
+		return 0, fmt.Errorf("marshal plan shard narrowing: %w", err)
+	}
+
 	id, err := s.identity.InsertID(ctx, s.db, `
-		INSERT INTO plans (plan_identifier, database_name, database_type, deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, plan.PlanIdentifier, plan.Database, plan.DatabaseType, plan.Deployment, plan.Target, plan.Repository, plan.PullRequest, plan.SchemaPath, plan.Environment, string(schemaFilesJSON), string(planDataJSON), plan.HeadSHA, plan.PrimaryPlanIdentifier, directExecutionJSON, plan.NarrowedTo, plan.CreatedAt)
+		INSERT INTO plans (plan_identifier, database_name, database_type, deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, narrowed_to_shards, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, plan.PlanIdentifier, plan.Database, plan.DatabaseType, plan.Deployment, plan.Target, plan.Repository, plan.PullRequest, plan.SchemaPath, plan.Environment, string(schemaFilesJSON), string(planDataJSON), plan.HeadSHA, plan.PrimaryPlanIdentifier, directExecutionJSON, plan.NarrowedTo, narrowedToShardsJSON, plan.CreatedAt)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
 			return 0, storage.ErrPlanIDExists
@@ -97,24 +102,102 @@ func (s *planStore) UpdateRoute(ctx context.Context, planIdentifier, deployment,
 // before the comment is posted. A plan already shown keeps its record, so
 // posting_at orders the plans by when the PR first showed each one.
 func (s *planStore) MarkPosting(ctx context.Context, planIdentifiers []string) error {
-	return s.stampUnshownPlans(ctx, planIdentifiers, "posting_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond), "posting")
+	return s.stampUnshownPlans(ctx, s.db, planIdentifiers, "posting_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond), "posting")
+}
+
+// MarkPostingUnlessNewerPosting is MarkPosting that stamps only while no
+// newer plan of plan's scope has begun posting. The scope is read FOR UPDATE
+// and the stamp is written in the same transaction, so a newer plan cannot
+// begin posting between the check and the stamp. The read does not filter on
+// posting_at: a locking read waits for a concurrent MarkPosting of a newer
+// plan to commit and then returns that row as committed, on MySQL at any
+// isolation level and on PostgreSQL at READ COMMITTED, where a filter in the
+// WHERE clause would instead be tested against the row's snapshot version. A
+// newer plan whose MarkPosting arrives after the read waits on these row locks
+// until the stamp commits, so its comment is the later claim. A subquery in
+// the UPDATE would not do: MySQL rejects one on the table being updated, and
+// PostgreSQL reads it from the statement's snapshot without waiting for an
+// uncommitted stamp.
+//
+// The read also locks plan's own row, which it skips when deciding, since a
+// posting_at left by an earlier attempt at the same comment is no newer plan.
+// Locking it there means the claim holds plan's row from the moment it
+// decides, so the stamp writes a row it already holds rather than taking a
+// new lock after the decision.
+//
+// Only rows that exist when the read runs are locked. A plan of the scope
+// stored after the read, whose MarkPosting commits before this claim does, is
+// not seen, so the claim stamps anyway. Its comment and this one then post in
+// whatever order GitHub publishes them.
+func (s *planStore) MarkPostingUnlessNewerPosting(ctx context.Context, planIdentifiers []string, plan *storage.Plan) (string, error) {
+	if len(planIdentifiers) == 0 {
+		return "", nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return "", fmt.Errorf("begin claim of plans %v as posting: %w", planIdentifiers, err)
+	}
+	defer rollbackTx(ctx, tx, "claim plans as posting")
+
+	// ORDER BY only makes the plan reported to the caller the newest one that
+	// is posting; it does not decide the order the rows are locked in.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT plan_identifier, posting_at
+		FROM plans
+		WHERE repository = ? AND pull_request = ? AND database_name = ? AND database_type = ? AND environment = ?
+		  AND primary_plan_identifier = '' AND id >= ?
+		ORDER BY id DESC
+		FOR UPDATE
+	`, storage.CanonicalKey(plan.Repository), plan.PullRequest, storage.CanonicalKey(plan.Database),
+		storage.CanonicalKey(plan.DatabaseType), storage.CanonicalKey(plan.Environment), plan.ID)
+	if err != nil {
+		return "", fmt.Errorf("read the plans stored after plan %s: %w", plan.PlanIdentifier, err)
+	}
+	var newerPosting string
+	for rows.Next() {
+		var identifier string
+		var postingAt sql.NullTime
+		if err := rows.Scan(&identifier, &postingAt); err != nil {
+			utils.CloseAndLog(rows)
+			return "", fmt.Errorf("scan the plans stored after plan %s: %w", plan.PlanIdentifier, err)
+		}
+		if identifier != plan.PlanIdentifier && postingAt.Valid && newerPosting == "" {
+			newerPosting = identifier
+		}
+	}
+	rowsErr := rows.Err()
+	utils.CloseAndLog(rows)
+	if rowsErr != nil {
+		return "", fmt.Errorf("read the plans stored after plan %s: %w", plan.PlanIdentifier, rowsErr)
+	}
+	if newerPosting != "" {
+		return newerPosting, nil
+	}
+
+	if err := s.stampUnshownPlans(ctx, tx, planIdentifiers, "posting_at = "+s.dialect.StatementTimestamp(TimestampPrecisionMicrosecond), "posting"); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit claim of plans %v as posting: %w", planIdentifiers, err)
+	}
+	return "", nil
 }
 
 // ClearPosting removes posting_at from the plans whose comment failed to post.
 // A plan already shown keeps its record.
 func (s *planStore) ClearPosting(ctx context.Context, planIdentifiers []string) error {
-	return s.stampUnshownPlans(ctx, planIdentifiers, "posting_at = NULL", "not posting")
+	return s.stampUnshownPlans(ctx, s.db, planIdentifiers, "posting_at = NULL", "not posting")
 }
 
 // MarkShown stamps shown_at on the plans whose PR comment posted. Only an
 // unstamped row is written, so a plan keeps the time it was first shown.
 func (s *planStore) MarkShown(ctx context.Context, planIdentifiers []string) error {
-	return s.stampUnshownPlans(ctx, planIdentifiers, "shown_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionDefault), "shown")
+	return s.stampUnshownPlans(ctx, s.db, planIdentifiers, "shown_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionDefault), "shown")
 }
 
-// stampUnshownPlans applies assignment to each of the plans not yet shown.
-// marked names the record in the error.
-func (s *planStore) stampUnshownPlans(ctx context.Context, planIdentifiers []string, assignment, marked string) error {
+// stampUnshownPlans applies assignment to each of the plans not yet shown, on
+// db or inside the transaction it is. marked names the record in the error.
+func (s *planStore) stampUnshownPlans(ctx context.Context, db queryExecer, planIdentifiers []string, assignment, marked string) error {
 	if len(planIdentifiers) == 0 {
 		return nil
 	}
@@ -123,7 +206,7 @@ func (s *planStore) stampUnshownPlans(ctx context.Context, planIdentifiers []str
 	for i, id := range planIdentifiers {
 		args[i] = id
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	if _, err := db.ExecContext(ctx, `
 		UPDATE plans SET `+assignment+`
 		WHERE shown_at IS NULL AND plan_identifier IN (`+placeholders+`)
 	`, args...); err != nil {
@@ -369,6 +452,7 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 	var schemaFilesJSON []byte
 	var planDataJSON []byte
 	var directExecutionJSON []byte
+	var narrowedToShardsJSON []byte
 	var postingAt, shownAt sql.NullTime
 
 	err := s.Scan(
@@ -388,6 +472,7 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		&plan.PrimaryPlanIdentifier,
 		&directExecutionJSON,
 		&plan.NarrowedTo,
+		&narrowedToShardsJSON,
 		&postingAt,
 		&shownAt,
 		&plan.CreatedAt,
@@ -420,6 +505,14 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		}
 	}
 
+	// NULL is a plan of every shard it changes, including every plan stored
+	// before the column existed.
+	if len(narrowedToShardsJSON) > 0 {
+		if err := json.Unmarshal(narrowedToShardsJSON, &plan.NarrowedToShards); err != nil {
+			return nil, fmt.Errorf("unmarshal plan shard narrowing: %w", err)
+		}
+	}
+
 	if postingAt.Valid {
 		plan.PostingAt = &postingAt.Time
 	}
@@ -428,6 +521,20 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 	}
 
 	return &plan, nil
+}
+
+// marshalPlanNarrowedToShards renders a plan's shard narrowing for storage. A
+// plan of every shard it changes is stored as NULL, the same value every plan
+// stored before the column existed reads back as.
+func marshalPlanNarrowedToShards(shards []string) (any, error) {
+	if len(shards) == 0 {
+		return nil, nil
+	}
+	data, err := json.Marshal(shards)
+	if err != nil {
+		return nil, err
+	}
+	return string(data), nil
 }
 
 // marshalPlanDirectExecution renders a plan's recorded policy for storage. No

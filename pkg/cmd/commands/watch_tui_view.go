@@ -80,6 +80,11 @@ func (m WatchModel) progressSections() (string, string) {
 		sortStoppedByProgress(tables)
 	}
 
+	var partlyRetrying string
+	if m.sharded {
+		partlyRetrying = templates.PartlyRetryingState(m.state, m.operations, m.tables, m.released)
+	}
+
 	// Status line with spinner for active states
 	// Note: spinner.Dot already includes trailing space
 	switch {
@@ -87,6 +92,10 @@ func (m WatchModel) progressSections() (string, string) {
 		b.WriteString(m.spinner.View() + m.stopPendingLabel() + "\n")
 	case effectivelyStopped:
 		// Don't show status line - stopped message comes after tables
+	case partlyRetrying != "":
+		// A retrying sharded apply whose other shards still work reads as
+		// running, as `progress --no-watch` and the PR comment read it.
+		b.WriteString(m.spinner.View() + partlyRetrying + "\n")
 	case state.IsState(m.state, state.Apply.Running) && !m.cutoverTriggered && !m.deployTriggered:
 		b.WriteString(m.spinner.View() + "Running...")
 		b.WriteString("\n")

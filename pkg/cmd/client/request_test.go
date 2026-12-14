@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -179,11 +181,30 @@ func TestHTMLResponseErrorDropsTerminalEscapes(t *testing.T) {
 	})
 }
 
+// A long HTML page is quoted in part, and the cut falls between two runes, so
+// a page in a script whose runes take several bytes never ends the error on
+// half of one.
+func TestHTMLResponseErrorCutsOnARuneBoundary(t *testing.T) {
+	page := "x" + strings.Repeat("é", maxHTMLErrorRunes)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body>" + page + "</body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+
+	err := doGetInto(srv.URL, "/api/progress/apply/apply-abc", &struct{}{})
+
+	require.Error(t, err)
+	assert.True(t, utf8.ValidString(err.Error()))
+	want := "x" + strings.Repeat("é", maxHTMLErrorRunes-1) + "..."
+	assert.Equal(t, "unexpected response from server (received HTML, expected JSON):\n  "+want, err.Error())
+}
+
 // A refused request carries both facts a client automating against the API
 // needs: that the refusal is transient, and the wait the server expects it to
 // observe before trying again.
 func TestDoPostIntoCarriesTheServersRetryDelay(t *testing.T) {
-	srv := controlStatusServer(t, http.StatusTooManyRequests, `{"error": "too many pull requests for this database and environment; retry in 4s", "error_code": "rate_limited", "retry_after_seconds": 4}`)
+	srv := controlStatusServer(t, http.StatusTooManyRequests, `{"error": "too many pull requests for this database and environment. Retry in 4s", "error_code": "rate_limited", "retry_after_seconds": 4}`)
 
 	var result struct{}
 	err := doPostInto(srv.URL, "/api/pull", map[string]string{"database": "orders"}, &result)

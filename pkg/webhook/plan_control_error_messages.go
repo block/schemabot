@@ -25,7 +25,7 @@ type closedPRRefreshError struct {
 }
 
 func (e *closedPRRefreshError) Error() string {
-	return fmt.Sprintf("PR #%d in %s is closed; SchemaBot refreshes check state only for open PRs", e.pr, e.repo)
+	return fmt.Sprintf("PR #%d in %s is closed. SchemaBot refreshes check state only for open PRs", e.pr, e.repo)
 }
 
 // planNotStartedMessage is the PR comment line for an internal failure that
@@ -108,8 +108,8 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 		return userFacingRemoteUnavailableError("", "")
 	}
 	return fmt.Sprintf("SchemaBot could not complete the %s command for apply %s. "+
-		"It may already be recorded, so check the progress comment for this apply before running the command again; "+
-		"the SchemaBot server logs have the cause.", command, ui.CodeSpan(applyID))
+		"It may already be recorded, so check the progress comment for this apply before running the command again. "+
+		"The SchemaBot server logs have the cause.", command, ui.CodeSpan(applyID))
 }
 
 // nothingToControlMessage is the PR comment line for a control command refused
@@ -153,9 +153,9 @@ func stoppedAfterStartMessage(applyID, environment, tenant, applyState string, s
 	case applyState == "":
 		return fmt.Sprintf("%s The PR progress comment shows where apply %s is.", refused, ui.CodeSpan(applyID))
 	case state.IsState(applyState, state.SettledApplyStates...):
-		return fmt.Sprintf("%s Apply %s is now %s; the PR progress comment shows how it ended.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
+		return fmt.Sprintf("%s Apply %s is now %s. The PR progress comment shows how it ended.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
 	default:
-		return fmt.Sprintf("%s Apply %s is now %s; the PR progress comment shows where it is.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
+		return fmt.Sprintf("%s Apply %s is now %s. The PR progress comment shows where it is.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
 	}
 }
 
@@ -184,7 +184,7 @@ func stopUnsupportedMessage(code, applyID, environment string) (string, bool) {
 	case apitypes.ErrCodeStopUnsupportedCancel:
 		return "This schema change can't be paused. To end it, comment " + cancel + ".", true
 	case apitypes.ErrCodeStopUnsupportedFinishes:
-		return "This schema change can't be paused, and it finishes on its own; " + follow + ".", true
+		return "This schema change can't be paused, and it finishes on its own. " + ui.CapitalizeFirst(follow) + ".", true
 	case apitypes.ErrCodeStopUnsupported:
 		return "This schema change can't be paused. If it is a single index build, end it by commenting " + cancel +
 			". Anything else finishes on its own, and " + follow + ".", true

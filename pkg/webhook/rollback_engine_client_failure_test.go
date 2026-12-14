@@ -78,7 +78,7 @@ func TestRollbackCommandCoreEngineClientFailureIsRetryableAndSanitized(t *testin
 
 	body := requireComment(t, comments, "engine client failure comment")
 	assert.Contains(t, body, "SchemaBot could not connect to the schema change engine for this deployment. "+
-		"Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.")
+		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.")
 	assert.NotContains(t, body, "resolve DSN")
 	assertNoRollbackDSNFragment(t, body)
 }

@@ -37,6 +37,16 @@ type Part struct {
 	// RunningLabel is the word for the part while it works on its change,
 	// RunningCopying when empty (RunningWord).
 	RunningLabel string
+	// Throttled reports that the engine's throttler is pausing the part's
+	// work, and ThrottleReason is the engine's reason. A table's shards can
+	// sit on different hosts, so each one says whether it is held back.
+	Throttled      bool
+	ThrottleReason string
+	// ThrottleSignal is the signal the part's line names after "throttled",
+	// set only while the table's held-back parts name more than one
+	// (MarkThrottleSignal). The reading stays in the table's notes, so the
+	// line stays short.
+	ThrottleSignal string
 }
 
 // runningLabel is the word p is named by while it works on its change.
@@ -355,7 +365,8 @@ type PartListLine struct {
 // where it sits. Past it, only the failed parts, the slowest copying parts and
 // the parts working past the copy are named, each followed by a count of the
 // ones of its kind left unnamed; the heading already counts every other
-// state, so the listing does not repeat the rest.
+// state, the parts waiting for the cutover or for their deploy among them, so
+// the listing does not repeat the rest.
 func ListParts(n int, part func(int) Part, noun Noun) []PartListLine {
 	if n <= partListInlineLimit {
 		lines := make([]PartListLine, n)
@@ -398,17 +409,61 @@ func ListParts(n int, part func(int) Part, noun Noun) []PartListLine {
 }
 
 // workingPastCopy is the parts among n an engine is working on past the row
-// copy (checksumming, waiting for or cutting over, recovering, reverting), in
-// order.
+// copy (checksumming, cutting over, recovering, reverting), in order. A part
+// waiting for the cutover or for its deploy has nothing running on it until
+// that wait ends, so its line would only repeat what the heading already
+// counts.
 func workingPastCopy(n int, part func(int) Part) []int {
 	var working []int
 	for i := range n {
-		status := state.NormalizeTaskStatus(part(i).Status)
-		if status != state.Task.Running && state.IsInFlightTaskState(status) {
+		if WorksPastCopy(part(i).Status) {
 			working = append(working, i)
 		}
 	}
 	return working
+}
+
+// WorksPastCopy reports whether a table, shard or target in status is being
+// worked on past its row copy: anything in flight except the copy itself and
+// the waits for a cutover or a deploy, during which nothing runs on it.
+func WorksPastCopy(status string) bool {
+	switch s := state.NormalizeTaskStatus(status); s {
+	case state.Task.Running, state.Task.WaitingForCutover, state.Task.WaitingForDeploy:
+		return false
+	default:
+		return state.IsInFlightTaskState(s)
+	}
+}
+
+// OmittedStatements reports, for each table, whether its statement is left out
+// of the progress view, given every table's status and the section it renders
+// in (section(i) for the table at i). Only a table waiting for the cutover
+// leaves its statement out, and only while another table in its section is
+// still being worked on: the waiting table has nothing to show beyond its
+// state, and its statement, which the plan already showed, would push the
+// table in flight down the view. Once every table in the section waits or has
+// finished, the cutover is the operator's next decision, so each waiting table
+// shows the statement that decision runs. The decision is made per section
+// because a section is what the reader sees together: one deployment's tables
+// never lose their statements because another deployment is still copying.
+func OmittedStatements(statuses []string, section func(i int) string) []bool {
+	inFlight := make(map[string]bool)
+	for i, s := range statuses {
+		if worksOnTable(s) {
+			inFlight[section(i)] = true
+		}
+	}
+	omitted := make([]bool, len(statuses))
+	for i, s := range statuses {
+		omitted[i] = inFlight[section(i)] && state.NormalizeTaskStatus(s) == state.Task.WaitingForCutover
+	}
+	return omitted
+}
+
+// worksOnTable reports whether an engine is working on a table in status,
+// copying its rows or past its copy.
+func worksOnTable(status string) bool {
+	return state.NormalizeTaskStatus(status) == state.Task.Running || WorksPastCopy(status)
 }
 
 // copyingFurthestBehindFirst is the copying parts among n, the one furthest
@@ -462,8 +517,23 @@ func PartGlyph(status string) string {
 // rows a complete part copied, how far a copying part is, pendingWord for a
 // part still to run, how far a stopped or cancelled part got, or its phase.
 // Progress reads the way a table's own does, the percent and then its rows:
-// "62.00% · 620 / 1,000 rows".
+// "62.00% · 620 / 1,000 rows". A part the throttler is holding back while it
+// works ends with "throttled", and with its signal when the table's held-back
+// parts name more than one: "62.00% · 620 / 1,000 rows · throttled:
+// commit-latency". The readings are in the table's notes (ThrottleNotes).
 func PartDetail(p Part, pendingWord string) string {
+	detail := partStateDetail(p, pendingWord)
+	if !p.Throttled || !state.IsInFlightTaskState(p.Status) {
+		return detail
+	}
+	if p.ThrottleSignal == "" {
+		return detail + " · throttled"
+	}
+	return detail + " · throttled: " + p.ThrottleSignal
+}
+
+// partStateDetail is PartDetail without the throttle.
+func partStateDetail(p Part, pendingWord string) string {
 	status := state.NormalizeTaskStatus(p.Status)
 	switch status {
 	case state.Task.Completed:
@@ -530,6 +600,10 @@ type PartCounts struct {
 	Queued            int
 	Failed            int
 	Cancelled         int
+	// Throttled is how many of the parts the throttler holds back while they
+	// work (CountThrottled). It overlaps the states above, so Summary names
+	// it apart from them.
+	Throttled int
 	// PendingLabel is the word Phrases counts Queued parts by, PendingQueued
 	// when empty (PendingWord).
 	PendingLabel string
@@ -610,6 +684,17 @@ func (c PartCounts) Phrases() []string {
 		return []string{"none"}
 	}
 	return parts
+}
+
+// Summary is the counts line's words: the counts by state, then how many
+// parts the throttler holds back: "226 copying, 30 waiting for cutover · 31
+// throttled".
+func (c PartCounts) Summary() string {
+	summary := strings.Join(c.Phrases(), ", ")
+	if c.Throttled > 0 {
+		summary += fmt.Sprintf(" · %d throttled", c.Throttled)
+	}
+	return summary
 }
 
 // otherPartStatusOrder is the order the counts list the statuses PartCounts

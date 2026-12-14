@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
@@ -18,6 +19,7 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/schema"
 )
 
@@ -438,7 +440,8 @@ func tableDropForApply(database, namespace string, tc engine.TableChange, statem
 }
 
 // executeTableDrop drops one reviewed table through pg-sprite, under the same
-// lock and statement limits as every other optimistic statement. A table that
+// lock and statement limits as every other optimistic statement, or, with
+// pending drops on, quarantines it instead (quarantineTable). A table that
 // is already gone has reached the state the plan asked for, so it is skipped
 // with a warning, as the MySQL engine skips one: a resumed apply meets the
 // tables its earlier attempt dropped, and anything else that removed the
@@ -462,9 +465,12 @@ func executeTableDrop(ctx context.Context, pool *pgxpool.Pool, change nativeAppl
 		return refused
 	}
 	change.markSingleTransactionStep()
-	err := executor.ExecuteDropTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable, executor.Budget{
-		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
-	}, executor.DefaultRetryPolicy(), tracker)
+	var err error
+	if change.quarantineDrop {
+		err = quarantineTable(ctx, pool, change, tracker, logger, time.Now())
+	} else {
+		err = executor.ExecuteDropTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable, tableDropBudget, executor.DefaultRetryPolicy(), tracker)
+	}
 	if errors.Is(err, executor.ErrTableNotFound) {
 		logger.Warn("DROP TABLE target is already absent; nothing to drop",
 			"database", change.database, "namespace", change.namespace, "table", change.table)
@@ -475,4 +481,72 @@ func executeTableDrop(ctx context.Context, pool *pgxpool.Pool, change nativeAppl
 		return fmt.Errorf("drop PostgreSQL table %q.%q: %w", change.namespace, change.table, err)
 	}
 	return nil
+}
+
+// tableDropBudget is the lock and statement limit of a table drop or
+// quarantine, the same as every other optimistic statement's.
+var tableDropBudget = executor.Budget{LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit}
+
+// quarantineNameAttempts bounds the quarantine schema names one table drop
+// tries. A name is taken only by a table of the same name quarantined in the
+// same millisecond, or by a record an earlier attempt left for a move that
+// never landed, so a free name is found within a few attempts.
+const quarantineNameAttempts = 8
+
+// quarantineTable moves the reviewed table into a quarantine schema of its
+// own instead of dropping it, through pg-sprite, which makes every check the
+// drop makes and refuses in exactly the cases the drop would be refused.
+//
+// The quarantine is recorded in the target's quarantine log before the move,
+// so a move whose outcome the apply never learns is still tied to the apply
+// that made it. A name the log already gives another table, or a schema that
+// already exists, moves nothing, and the next name is tried.
+func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, logger *slog.Logger, now time.Time) error {
+	for attempt := range quarantineNameAttempts {
+		quarantine := pendingdrops.QuarantinedTable{
+			SchemaName:       change.namespace,
+			TableName:        change.table,
+			QuarantineSchema: pendingdrops.QuarantineSchemaName(change.namespace, change.table, now, attempt),
+			QuarantineTable:  change.table,
+		}
+		if change.applyIdentifier == "" {
+			logger.Debug("schema change names no apply; the quarantine is not recorded in the quarantine log",
+				"database", change.database, "namespace", change.namespace, "table", change.table,
+				"quarantine_schema", quarantine.QuarantineSchema)
+		} else {
+			err := pendingdrops.RecordPostgresQuarantine(ctx, pool, change.applyIdentifier, quarantine, now)
+			if errors.Is(err, pendingdrops.ErrQuarantineNameTaken) {
+				logger.Info("quarantine schema name is already recorded for another table; trying the next name",
+					"database", change.database, "namespace", change.namespace, "table", change.table,
+					"quarantine_schema", quarantine.QuarantineSchema, "error", err)
+				continue
+			}
+			if err != nil {
+				refused := fmt.Errorf("record which apply quarantines the table before moving it: %w", err)
+				// pg-sprite starts and finishes the tracker once the move
+				// runs, so a refusal before it records the step it would
+				// have run.
+				tracker.Start(1, progress.OperationOptimistic)
+				tracker.Finish(refused)
+				return refused
+			}
+		}
+		err := executor.ExecuteQuarantineTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable,
+			quarantine.QuarantineSchema, tableDropBudget, executor.DefaultRetryPolicy(), tracker)
+		if errors.Is(err, executor.ErrQuarantineSchemaExists) {
+			logger.Info("quarantine schema already exists; trying the next name",
+				"database", change.database, "namespace", change.namespace, "table", change.table,
+				"quarantine_schema", quarantine.QuarantineSchema)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		logger.Info("DROP TABLE intercepted: table quarantined in pending drops and recoverable until the retention period expires",
+			"database", change.database, "namespace", change.namespace, "table", change.table,
+			"quarantine_schema", quarantine.QuarantineSchema)
+		metrics.RecordPendingDropMoved(ctx, change.database)
+		return nil
+	}
+	return fmt.Errorf("quarantine PostgreSQL table %q.%q: no free quarantine schema name after %d attempts", change.namespace, change.table, quarantineNameAttempts)
 }

@@ -14,6 +14,8 @@ Read `type` from `schemabot.yaml` first.
 | Who runs the change on each shard | SchemaBot, once per target | PlanetScale, through one deploy request |
 | `--target` | names one member of the rollout | not used |
 
+`--shard` narrows a plan or apply to some shards of one target, on an engine that applies each shard on its own. Neither shape above supports it, and SchemaBot refuses it there; on a PR, the plan comment says why. See [Some shards of one target](#some-shards-of-one-target).
+
 `type: mysql` alone doesn't tell you. Most MySQL databases have one target. It's a rollout of several targets when the plan comment says it rolls out to several, or lists target names. The server configuration that defines this lives outside the repo; see [Multi-target environment](https://github.com/block/schemabot/blob/main/docs/configuration.md#multi-target-environment).
 
 ### Several deployments are a different shape
@@ -56,6 +58,24 @@ The [command policy](command-policy.md) applies to every command below.
 | Hold a cutover | `schemabot apply -e <env> --target <target> --defer-cutover` | `--defer-cutover` is refused on an apply of the whole environment, because each target's cutover runs as soon as its copy is ready. |
 | Stop or resume | `schemabot stop <apply-id> -e <env>`, `schemabot start <apply-id> -e <env>` | Act on the whole rollout: copying targets stop at their checkpoint, queued targets don't start, finished targets keep the change. To stop one target alone, it must have been applied alone with `--target`, which gives it its own apply ID. |
 | Undo | apply the schema files without the change | `rollback` is refused for a rollout of several targets, even for an apply narrowed with `--target`. To undo one target, apply the previous schema with that `--target`. |
+
+### Some shards of one target
+
+On an engine that applies each shard on its own, `--shard` tries the change on some shards before the rest. Name shards as the plan lists them, separated by commas, or repeat the flag:
+
+```bash
+schemabot plan -s schema -e <env> --shard=-80,80-c0
+schemabot apply -s schema -e <env> --shard=-80,80-c0
+schemabot apply -s schema -e <env>
+```
+
+The narrowed apply changes only the shards it names, and it never makes the check pass. The last apply, without `--shard`, finishes every shard that still needs the change. A narrowed apply cannot be rolled back: to undo it, take the change out of the schema files and apply that without `--shard`. Only the shards the narrowed apply changed differ from those files, so that apply changes only them, and naming them again is refused because it leaves no shard for later. On a PR, apply some shards with the PR comment `schemabot apply -e <env> --shard=-80,80-c0`: the CLI refuses `--shard` together with `--repository` and `--pull-request`, since only the comment keeps the check blocked until every shard has the change. These are terminal applies, so hand over each of them, the narrowed one and the one that follows (see the [command policy](command-policy.md#terminal-commands-that-change-schemabot-itself)).
+
+On a PR, post the narrowed apply as a comment, then finish with `schemabot apply -e <env>`. The [command policy](command-policy.md) decides who posts each one, as for any apply:
+
+```text
+schemabot apply -e <env> --shard=-80,80-c0
+```
 
 ### When a target fails
 

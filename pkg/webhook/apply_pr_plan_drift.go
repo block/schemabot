@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -19,8 +20,9 @@ import (
 
 // planThisPRShowedBefore returns the plan the PR showed last for the same
 // change before the automatic apply planned again: the same database,
-// environment, head commit, deployment, target and narrowing, as a primary plan
-// rather than a rollout member's. Only a plan whose comment was posted counts,
+// environment, head commit, deployment and target, covering the shards the
+// apply runs (see showsTheShardsOf), as a primary plan rather than a rollout
+// member's. Only a plan whose comment was posted counts,
 // and the last one is the last to post, not the last to be made: two plans of
 // one head can post in the other order. A plan is stored before its comment, so
 // one whose comment failed to post, or was held back because the visible
@@ -98,9 +100,14 @@ func lastPostedPlanOfChange(plans []*storage.Plan, current *storage.Plan) *stora
 }
 
 // planCommentScopeCovers reports whether a plan comment's environment scope,
-// the sorted comma-joined environments it covers, includes environment.
+// the sorted comma-joined environments it covers, includes environment. Plans
+// and applies store their environment folded to lower case while the comment
+// keeps the configured casing, so both sides are folded before they are
+// compared. Comparisons of one comment's scope with another's, such as
+// whether a newer comment supersedes an older one, stay exact on purpose:
+// both sides come from config, so they agree while its casing does.
 func planCommentScopeCovers(scope, environment string) bool {
-	return slices.Contains(strings.Split(scope, ","), environment)
+	return slices.Contains(strings.Split(storage.CanonicalKey(scope), ","), storage.CanonicalKey(environment))
 }
 
 // lastPostedPlanOfChangeAtEarlierHead returns, of the plans made for heads
@@ -153,7 +160,7 @@ func publicationUnrecorded(plan *storage.Plan) bool {
 // showsTheSameChangeAs reports whether plan is an earlier plan of the change
 // current plans, whose comment began posting: made for the same head of the
 // same PR, against the same database, environment and rollout member, and
-// narrowed the same way.
+// covering the shards current runs (see showsTheShardsOf).
 func showsTheSameChangeAs(plan, current *storage.Plan) bool {
 	return showsTheSameChangeAtHead(plan, current, current.HeadSHA)
 }
@@ -171,7 +178,30 @@ func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool 
 		plan.Environment == current.Environment &&
 		plan.Deployment == current.Deployment &&
 		plan.Target == current.Target &&
-		plan.NarrowedTo == current.NarrowedTo
+		plan.NarrowedTo == current.NarrowedTo &&
+		showsTheShardsOf(plan, current)
+}
+
+// showsTheShardsOf reports whether plan showed the work current runs on its
+// shards. A plan of every shard shows every shard's work, so it counts for a
+// plan narrowed to some shards as well as for another plan of every shard: an
+// apply narrowed to shards the PR showed only in its plan of every shard is
+// compared with that plan, and asks again for what it did not show. A plan
+// narrowed to some shards shows only theirs, so it counts only for a plan
+// narrowed within them.
+func showsTheShardsOf(plan, current *storage.Plan) bool {
+	if len(plan.NarrowedToShards) == 0 {
+		return true
+	}
+	if len(current.NarrowedToShards) == 0 {
+		return false
+	}
+	for _, shard := range current.NarrowedToShards {
+		if !slices.Contains(plan.NarrowedToShards, shard) {
+			return false
+		}
+	}
+	return true
 }
 
 // prPlanChanged reports whether the plan the apply would run differs from the
@@ -179,7 +209,59 @@ func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool 
 // table changes and each shard's own changes, the objects each statement acts
 // on, how each runs, its unsafe verdict, and the finalizers and VSchema.
 func prPlanChanged(shown, current *storage.Plan) bool {
+	shown, current = narrowedApplyWork(shown, current)
 	return memberWorkDifference(shown, current) != workUnchanged
+}
+
+// prRoundOtherTargetsChanged reports whether a target other than the primary
+// has a plan in the apply's round that differs from its plan in the round the
+// PR showed, including a target only one of the two rounds planned with work.
+// prPlanChanged compares the primary target, so a rollout whose only change is
+// on another target still pauses. When one did change, it returns every
+// changed target of the round, the primary included, for the comment to name.
+func (h *Handler) prRoundOtherTargetsChanged(ctx context.Context, shown, current *storage.Plan, environment string) ([]changedRoundTarget, error) {
+	shownMembers, err := h.service.MemberPlansForReviewRound(ctx, shown, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", shown.PlanIdentifier, err)
+	}
+	currentMembers, err := h.service.MemberPlansForReviewRound(ctx, current, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", current.PlanIdentifier, err)
+	}
+	changed := changedRoundTargets(roundWithPrimary(shown, shownMembers), roundWithPrimary(current, currentMembers))
+	for _, target := range changed {
+		if target.is != current && target.was != shown {
+			return changed, nil
+		}
+	}
+	return nil, nil
+}
+
+// narrowedApplyWork returns shown and current as the work an apply of current
+// runs. An apply narrowed to some shards runs only those shards' own changes,
+// which are what it builds its operations from, and holds back the namespace
+// finalizers, so a plan of it is compared by those shards alone: a change on a
+// shard it leaves for later neither pauses it nor asks again for
+// --allow-unsafe. A plan of every shard is returned as it is.
+func narrowedApplyWork(shown, current *storage.Plan) (*storage.Plan, *storage.Plan) {
+	if len(current.NarrowedToShards) == 0 {
+		return shown, current
+	}
+	return shardWorkOf(shown, current.NarrowedToShards), shardWorkOf(current, current.NarrowedToShards)
+}
+
+// shardWorkOf is plan reduced to the named shards' own changes, with no
+// namespace-level entries or finalizers.
+func shardWorkOf(plan *storage.Plan, shards []string) *storage.Plan {
+	work := *plan
+	work.Namespaces = nil
+	work.Shards = nil
+	for _, sp := range plan.Shards {
+		if slices.Contains(shards, sp.Shard) {
+			work.Shards = append(work.Shards, sp)
+		}
+	}
+	return &work
 }
 
 // planChangedSincePRPlanCause names how the plan the apply would run differs
@@ -189,6 +271,7 @@ func prPlanChanged(shown, current *storage.Plan) bool {
 // another object. A difference outside those, such as how a statement runs,
 // is named once for the whole plan.
 func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.PausedApplyCauseData {
+	shown, current = narrowedApplyWork(shown, current)
 	entries := planDriftEntries(planDriftStatements(storedPlanIdentities(current)), planDriftStatements(storedPlanIdentities(shown)), "")
 	entries = append(entries, shardStatementEntries(shown, current)...)
 	entries = append(entries, changedObjectEntries(objectsChangedSinceReview(shown, current), "")...)
@@ -219,6 +302,7 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 // per-shard change, whose namespace-level entries only represent those
 // shards, and from the namespace-level entries everywhere else.
 func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChangeData {
+	shown, current = narrowedApplyWork(shown, current)
 	type statementKey struct{ namespace, shard, table, operation, ddl string }
 	eachUnsafeStatement := func(plan *storage.Plan, fn func(key statementKey, tc storage.TableChange)) {
 		type shardChange struct {
@@ -309,6 +393,100 @@ func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChang
 	return notShown
 }
 
+// roundUnsafeChangesNotShown is unsafeChangesNotShown over a whole rollout
+// round: the unsafe changes current's primary target would run that shown's did
+// not have, then those of each other target, found by comparing the plan each
+// target has in current's round with the plan it has in shown's round. When any
+// other target has such a change, every change names its target, the primary's
+// included. A comparison that cannot be made returns an error and no changes,
+// so the caller leaves the opt-in out: the primary target is not the one shown's
+// plan reviewed, a round cannot be read, shown's round planned each target on
+// its own while current's runs the primary's plan on every target, so a change
+// shown only for the primary would now run on targets it was never shown for,
+// or a target that now has an unsafe change had no plan in shown's round to hold
+// it against, which returns an *unplannedUnsafeTargetsError naming them.
+func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current *storage.Plan, environment string) ([]templates.UnsafeChangeData, error) {
+	if primaryTargetChanged(shown, current) {
+		return nil, fmt.Errorf("plan %s was made for target %s, not the target of plan %s",
+			shown.PlanIdentifier, memberIDOf(shown), current.PlanIdentifier)
+	}
+	shownMembers, err := h.service.MemberPlansForReviewRound(ctx, shown, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", shown.PlanIdentifier, err)
+	}
+	currentMembers, err := h.service.MemberPlansForReviewRound(ctx, current, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", current.PlanIdentifier, err)
+	}
+	if len(shownMembers) > 0 && len(currentMembers) == 0 {
+		return nil, fmt.Errorf("round %s planned each target on its own, but round %s runs the primary target's plan on every target",
+			shown.PlanIdentifier, current.PlanIdentifier)
+	}
+	primaryChanges := unsafeChangesNotShown(shown, current)
+	round := roundWithPrimary(current, currentMembers)
+	var memberChanges []templates.UnsafeChangeData
+	var unplanned []string
+	for _, member := range slices.Sorted(maps.Keys(currentMembers)) {
+		plan := currentMembers[member]
+		was, paired := shownMembers[member]
+		if !paired {
+			was = &storage.Plan{}
+		}
+		changes := unsafeChangesNotShown(was, plan)
+		if len(changes) == 0 {
+			continue
+		}
+		name := roundMemberName(plan, round)
+		if !paired {
+			unplanned = append(unplanned, name)
+			continue
+		}
+		for i := range changes {
+			changes[i].Targets = []string{name}
+		}
+		memberChanges = append(memberChanges, changes...)
+	}
+	if len(unplanned) > 0 {
+		return nil, &unplannedUnsafeTargetsError{round: shown.PlanIdentifier, targets: unplanned}
+	}
+	if len(memberChanges) > 0 {
+		// An entry with no target reads as a change every target carries, so
+		// once another target is named the primary's changes are named too.
+		primary := roundMemberName(current, round)
+		for i := range primaryChanges {
+			primaryChanges[i].Targets = []string{primary}
+		}
+	}
+	return append(primaryChanges, memberChanges...), nil
+}
+
+// unplannedUnsafeTargetsError names the targets that now have unsafe changes
+// but had no plan in the round --allow-unsafe was given against, so nothing
+// there showed them.
+type unplannedUnsafeTargetsError struct {
+	round   string
+	targets []string
+}
+
+func (e *unplannedUnsafeTargetsError) Error() string {
+	return fmt.Sprintf("targets %s have unsafe changes but no plan in round %s to compare them with", strings.Join(e.targets, ", "), e.round)
+}
+
+// unsafeConsentUnplannedTargets returns the targets an unplannedUnsafeTargetsError
+// names, or nil for any other error.
+func unsafeConsentUnplannedTargets(err error) []string {
+	var unplanned *unplannedUnsafeTargetsError
+	if errors.As(err, &unplanned) {
+		return unplanned.targets
+	}
+	return nil
+}
+
+// memberIDOf is the identity a plan's target has within its rollout round.
+func memberIDOf(plan *storage.Plan) string {
+	return routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}.MemberID()
+}
+
 // shardStatementEntries names each shard whose own statements differ between
 // the two plans, including a shard only one of them has.
 func shardStatementEntries(was, is *storage.Plan) []string {
@@ -385,9 +563,10 @@ func (h *Handler) pauseAutomaticApply(
 	if headSHA != "" {
 		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
 	}
-	if postErr := h.postPendingConfirmation(ctx, repo, pr, installationID, database, dbType, environment, planResp.PlanID,
-		templates.RenderPlanComment(commentData), reason+" disclosure post failure"); postErr != nil {
-		return true, fmt.Errorf("apply command %s disclosure %s#%d: %w", reason, repo, pr, postErr)
+	retry, postErr := h.postPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, planResp.PlanID,
+		templates.RenderPlanComment(commentData), reason+" disclosure post failure")
+	if postErr != nil {
+		return retry, fmt.Errorf("apply command %s disclosure %s#%d: %w", reason, repo, pr, postErr)
 	}
-	return false, nil
+	return retry, nil
 }

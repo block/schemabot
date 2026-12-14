@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
@@ -73,7 +74,8 @@ func (h *Handler) postPlanCommentWhenReplanChanged(ctx context.Context, client *
 // comment, and what the comment then says about the plan it replaces.
 type replanComparison struct {
 	post bool
-	// current is the stored re-plan, nil when it could not be read.
+	// current is the stored re-plan, which fences the comment's claim. It is
+	// set whenever post is.
 	current *storage.Plan
 	// cause says how the re-plan differs from the plan the PR shows, nil when
 	// there is no such plan to compare with or the difference is unknown.
@@ -96,16 +98,20 @@ type replanComparison struct {
 func (h *Handler) replanChangedShownPlan(ctx context.Context, repo string, pr int, planID, environment string, attrs []any) replanComparison {
 	posting := replanComparison{post: true}
 	plans := h.service.Storage().Plans()
+	// The comment posts only through a claim fenced by the stored re-plan, so
+	// a re-plan that cannot be read posts nothing: the PR keeps its earlier
+	// comment, and an apply still compares its plan with the plan the PR
+	// shows before it runs.
 	current, err := plans.Get(ctx, planID)
 	if err != nil {
-		h.logger.Error("merge gate posting the re-planned sibling PR's plan comment because the re-plan could not be read to compare with the plan the PR shows",
+		h.logger.Error("merge gate posted no plan comment for the re-planned sibling PR because the re-plan could not be read, so its comment could not be checked against a newer plan",
 			append(attrs, "error", err)...)
-		return posting
+		return replanComparison{}
 	}
 	if current == nil {
-		h.logger.Error("merge gate posting the re-planned sibling PR's plan comment because the re-plan is not stored, so it cannot be compared with the plan the PR shows",
+		h.logger.Error("merge gate posted no plan comment for the re-planned sibling PR because the re-plan is not stored, so its comment could not be checked against a newer plan",
 			attrs...)
-		return posting
+		return replanComparison{}
 	}
 	posting.current = current
 	prPlans, err := plans.GetByPR(ctx, repo, pr)
@@ -144,6 +150,14 @@ func (h *Handler) replanChangedShownPlan(ctx context.Context, repo string, pr in
 			append(attrs, "shown_narrowed_to", shown.NarrowedTo)...)
 		posting.cause = &templates.PausedApplyCauseData{
 			Heading: fmt.Sprintf("This PR's plan at %s covered only target %s; this plan covers every target", planTime(shown), ui.CodeSpan(shown.NarrowedTo)),
+		}
+		return posting
+	}
+	if !slices.Equal(shown.NarrowedToShards, current.NarrowedToShards) {
+		h.logger.Info("merge gate posting the re-planned sibling PR's plan comment: its plan comment for the environment shows a plan narrowed to some shards",
+			append(attrs, "shown_narrowed_to_shards", shown.NarrowedToShards)...)
+		posting.cause = &templates.PausedApplyCauseData{
+			Heading: fmt.Sprintf("This PR's plan at %s covered only %s; this plan covers every shard", planTime(shown), ui.ShardList(shown.NarrowedToShards)),
 		}
 		return posting
 	}
@@ -220,8 +234,8 @@ func lastShownPlanOfTarget(plans []*storage.Plan, current *storage.Plan) *storag
 // showsTheSameTargetAs reports whether plan is an earlier primary plan whose
 // comment began posting, made for the same PR's database and environment as
 // current, and either for the same rollout member and narrowed the same way,
-// or narrowed to any one member: a narrowed plan's comment replaces the
-// environment's comment too, so it can be the one the PR shows.
+// or narrowed to any one member or to any shards: a narrowed plan's comment
+// replaces the environment's comment too, so it can be the one the PR shows.
 func showsTheSameTargetAs(plan, current *storage.Plan) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
 		plan.PostingAt != nil &&
@@ -230,7 +244,7 @@ func showsTheSameTargetAs(plan, current *storage.Plan) bool {
 		plan.Database == current.Database &&
 		plan.DatabaseType == current.DatabaseType &&
 		plan.Environment == current.Environment &&
-		(plan.NarrowedTo != "" || sameRolloutMember(plan, current))
+		(storedPlanNarrowed(plan) || sameRolloutMember(plan, current))
 }
 
 // sameRolloutMember reports whether two plans were made for the same rollout
@@ -238,44 +252,6 @@ func showsTheSameTargetAs(plan, current *storage.Plan) bool {
 func sameRolloutMember(plan, current *storage.Plan) bool {
 	return plan.Deployment == current.Deployment &&
 		plan.Target == current.Target &&
-		plan.NarrowedTo == current.NarrowedTo
-}
-
-// newerPlanBeganPosting reports whether a primary plan of plan's PR, database
-// and environment stored after plan has begun posting its comment. Such a
-// plan comment shows a newer plan than plan, so plan's comment posting after
-// it would retire it and leave an obsolete plan as the PR's answer. A failed
-// read reports false, so the comment posts: an extra comment is the safe
-// failure.
-func (h *Handler) newerPlanBeganPosting(ctx context.Context, plan *storage.Plan) bool {
-	attrs := []any{
-		"repo", plan.Repository, "pr", plan.PullRequest, "head_sha", plan.HeadSHA,
-		"environment", plan.Environment, "database_type", plan.DatabaseType,
-		"database", plan.Database, "plan_id", plan.PlanIdentifier,
-	}
-	plans, err := h.service.Storage().Plans().GetByPR(ctx, plan.Repository, plan.PullRequest)
-	if err != nil {
-		h.logger.Error("posting the plan comment without checking for a newer plan of the environment: the PR's plans could not be read",
-			append(attrs, "error", err)...)
-		return false
-	}
-	for _, other := range plans {
-		if beganPostingAfterStored(other, plan) {
-			h.logger.Info("not posting the plan comment: a plan of the environment stored after it has begun posting its own comment, which shows the newer plan",
-				append(attrs, "newer_plan_id", other.PlanIdentifier)...)
-			return true
-		}
-	}
-	return false
-}
-
-// beganPostingAfterStored reports whether other is a primary plan of plan's
-// database and environment, stored after plan, whose comment began posting.
-func beganPostingAfterStored(other, plan *storage.Plan) bool {
-	return other.ID > plan.ID &&
-		other.PostingAt != nil &&
-		other.PrimaryPlanIdentifier == "" &&
-		other.Database == plan.Database &&
-		other.DatabaseType == plan.DatabaseType &&
-		other.Environment == plan.Environment
+		plan.NarrowedTo == current.NarrowedTo &&
+		slices.Equal(plan.NarrowedToShards, current.NarrowedToShards)
 }

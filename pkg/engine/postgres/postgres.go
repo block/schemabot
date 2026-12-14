@@ -46,6 +46,9 @@ type Engine struct {
 	pullDatabase    string
 	pullCredentials *engine.Credentials
 	tableOwner      string
+	// pendingDrops quarantines a dropped table instead of dropping it; see
+	// WithPendingDrops. It is set before the engine serves any apply.
+	pendingDrops bool
 	// progress holds the latest state of every schema change this engine is
 	// tracking, keyed by the apply's identity (its
 	// ResumeState.MigrationContext). One engine is shared for the lifetime of a
@@ -256,6 +259,21 @@ func NewForTarget(tableSizeLimit int64, concurrentIndexMaxDuration time.Duration
 func (e *Engine) WithTableOwner(owner string) *Engine {
 	e.tableOwner = owner
 	return e
+}
+
+// WithPendingDrops makes a planned DROP TABLE move the table into a
+// quarantine schema of its own, recorded in the target's quarantine log,
+// instead of dropping it, so it stays recoverable until the pending drops
+// cleaner removes it. Off, the table is dropped.
+func (e *Engine) WithPendingDrops(enabled bool) *Engine {
+	e.pendingDrops = enabled
+	return e
+}
+
+// PendingDrops reports whether a planned DROP TABLE quarantines the table
+// rather than dropping it (WithPendingDrops), for wiring verification.
+func (e *Engine) PendingDrops() bool {
+	return e.pendingDrops
 }
 
 // TableSizeLimit exposes the native-safe ceiling for wiring verification and observability.

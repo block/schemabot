@@ -290,7 +290,6 @@ var escapesOfNonErrorText = map[string]string{
 	"writeShardStatuses: html.EscapeString(g.label)":                                    "a status label SchemaBot writes",
 	"shardStatusCell: html.EscapeString(s.Label)":                                       "a status label SchemaBot writes",
 	"writeExemptTablesGroup: html.EscapeString(capitalizeFirst(env))":                   "an environment name from config",
-	"writeExemptTablesGroup: html.EscapeString(flattenIdentifier(group.Namespace))":     "a namespace name from the target's catalog",
 	"exemptCauseHTML: html.EscapeString(cause.Text)":                                    "wording SchemaBot writes for a known exemption reason",
 	"exemptCauseHTML: html.EscapeString(cause.Setting)":                                 "a configuration key SchemaBot names",
 	"summaryCode: html.EscapeString(flattenIdentifier(name))":                           "an identifier set in a code element",
