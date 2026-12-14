@@ -105,24 +105,16 @@ recorded copy that retention has since removed fails too: the drop is final,
 and the message says so and asks for the schema change to be planned again
 against the live schema.
 
-**Cancelling a schema change quarantines its copy too.** A cancelled change
-leaves a shadow table holding every row copied so far, and — if its cutover had already
-run — the original table it swapped out. Both hold data the change may
-have spent days producing, so both go through the same quarantine as a table an
-operator deleted from a schema file, under the same retention. Each one is a
-pending drop of its own: `schemabot pending-drops` lists it with a drop ID,
-and `schemabot pending-drops restore` takes that ID to rename it back into its
-schema. The metadata describing where the copy had got to (the checkpoint
-tables and the deferred cutover sentinel) is dropped outright, because a
-checkpoint whose shadow table is gone describes a copy that no longer exists.
-
-The operational consequence is the one below: **cancelling no longer frees disk
-immediately.** Before the quarantine, cancelling dropped the shadow table and
-returned its space. Now the copy survives until retention expires, and the
-quarantine rename is metadata-only — it does not release the tablespace. An
-operator cancelling a change *because the target is running out of disk* must
-drop the quarantined copy by hand to get the space back, exactly as they would
-to reclaim space from a quarantined `DROP TABLE`.
+**Cancelling a schema change drops its copy.** A cancel is final, and nothing
+restores a cancelled change, so the shadow table it was building and the
+metadata describing where the copy had got to (the checkpoint tables and the
+deferred cutover sentinel) are dropped outright and never reach the
+quarantine. The shadow table holds no row the live table lacks, so dropping it
+loses nothing, and cancelling frees its disk at once: an operator who cancels
+a change because the target is running out of disk gets the space back
+without a further step. A cancel is refused once the cutover has run and the
+revert window holds the original table, so a cancel never drops the only copy
+of the table as it was before the change.
 
 ## Recovering a dropped table
 
@@ -356,9 +348,8 @@ so the table stays where it was and the `DROP` fails with `the move was
 fenced`. The rename itself waits up to 30 seconds for the metadata locks of the
 tables it moves; a transaction that holds one longer makes the `DROP` fail with
 the tables where they were, rather than keep every other caller of the lock
-waiting. A move that names no apply, as when a cancelled schema change's
-copied table is preserved, takes the lock too, but writes no log row and checks
-no fence.
+waiting. A move that names no apply takes the lock too, but writes no log row
+and checks no fence.
 
 A `DROP` task that closes without a progress poll to report it, such as one a
 cancel, a stop, a failure, or a resume after a restart closes, one a later
@@ -494,9 +485,8 @@ startup, naming the consequence:
   until an operator removes the referencing constraints. Plans that drop a
   parent table should drop the referencing tables or constraints in the same
   change.
-- **Disk space**: quarantined tables keep their data, so neither dropping a
-  large table nor cancelling a schema change part-way through copying one frees
-  space until the retention period expires. The quarantine rename is
+- **Disk space**: quarantined tables keep their data, so dropping a large
+  table frees no space until the retention period expires. The quarantine rename is
   metadata-only and does not release the tablespace. Reclaiming the space
   sooner means dropping the quarantined table by hand.
 
