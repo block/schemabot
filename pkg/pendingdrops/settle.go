@@ -134,7 +134,6 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 	if err != nil {
 		return nil, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
 	}
-	defer session.resetLockWait(ctx)
 
 	records, err := readSettleRecords(ctx, session, logger, req)
 	if err != nil {

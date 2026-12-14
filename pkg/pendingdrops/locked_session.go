@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn"
@@ -25,7 +24,7 @@ const serverClockLayout = "2006-01-02 15:04:05.000"
 // The pool is used only to kill the session when the caller cancels a
 // statement. Spirit's dbconn.ExecKillOnCancel does that for a session it
 // takes from the pool itself; a variant that runs on a session the caller
-// holds would retire exec.
+// holds would retire exec and killOnCancel.
 type lockedSession struct {
 	db     *sql.DB
 	conn   *sql.Conn
@@ -34,41 +33,13 @@ type lockedSession struct {
 }
 
 // newLockedSession wraps conn, which holds the cleanup lock, after reading
-// the session ID a cancelled statement's kill needs. It bounds how long any
-// statement on the session waits for a metadata lock: a probe that opens a
-// table queues behind a pending ALTER or RENAME, and a query has no kill on
-// cancel, so without the bound a cancelled caller could leave the session
-// holding the server's lock, which every cleaner, restore and drop waits on,
-// for the server's default lock wait.
+// the session ID a cancelled statement's kill needs.
 func newLockedSession(ctx context.Context, db *sql.DB, conn *sql.Conn, logger *slog.Logger) (*lockedSession, error) {
 	var connID int
 	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connID); err != nil {
 		return nil, fmt.Errorf("read the session ID of the connection that holds the pending drops cleanup lock: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, "SET SESSION lock_wait_timeout = ?", lockedSessionLockWaitSeconds()); err != nil {
-		return nil, fmt.Errorf("bound the metadata lock wait of the session that holds the pending drops cleanup lock: %w", err)
-	}
 	return &lockedSession{db: db, conn: conn, connID: connID, logger: logger}, nil
-}
-
-// resetLockWait puts the session's metadata lock wait back to the server's
-// default before the connection returns to its pool, so no other caller of
-// the pool inherits the bound. A failure is logged: the bound only shortens a
-// later statement's wait, and it ends when the connection closes.
-func (s *lockedSession) resetLockWait(ctx context.Context) {
-	resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-	defer cancel()
-	if _, err := s.conn.ExecContext(resetCtx, "SET SESSION lock_wait_timeout = DEFAULT"); err != nil {
-		s.logger.Warn("pending drops: could not reset the metadata lock wait of the session that held the cleanup lock; it keeps the bound until the connection closes",
-			"pid", s.connID, "error", err)
-	}
-}
-
-// lockedSessionLockWaitSeconds is the metadata lock wait of the session that
-// holds the cleanup lock: as long as a caller waits for that lock, and never
-// under the server's one-second minimum.
-func lockedSessionLockWaitSeconds() int {
-	return max(1, int(math.Ceil(restoreLockWait.Seconds())))
 }
 
 // logSession runs the quarantine log's statements on one connection or on
@@ -100,14 +71,45 @@ func (p poolSession) exec(ctx context.Context, stmt string, args ...any) error {
 	return dbconn.ExecKillOnCancel(ctx, p.db, p.logger, stmt, args...)
 }
 
-// QueryRowContext runs a query on the locked session.
+// QueryRowContext runs a query on the locked session, killing the session if
+// the caller cancels the query before the server answers it.
 func (s *lockedSession) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	stop := s.killOnCancel(ctx)
+	defer stop()
 	return s.conn.QueryRowContext(ctx, query, args...)
 }
 
-// QueryContext runs a query on the locked session.
+// QueryContext runs a query on the locked session, killing the session if the
+// caller cancels the query before the server answers it.
 func (s *lockedSession) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	stop := s.killOnCancel(ctx)
+	defer stop()
 	return s.conn.QueryContext(ctx, query, args...)
+}
+
+// killOnCancel kills the session if ctx ends before the returned stop is
+// called, and stop waits for a kill already under way to finish. A query that
+// opens a table waits for its metadata lock, for instance behind a queued
+// RENAME, and MySQL keeps it waiting after the Go MySQL driver closes the
+// socket of a cancelled query. Without the kill, a caller that gave up would
+// leave the session holding the server's cleanup lock, which every cleaner,
+// restore and drop waits on, for as long as the query waits. A kill that
+// races a query finishing ends the session all the same: the caller's context
+// has ended, so its next statement fails instead of running without the lock.
+func (s *lockedSession) killOnCancel(ctx context.Context) (stop func()) {
+	killed := make(chan struct{})
+	stopKill := context.AfterFunc(ctx, func() {
+		defer close(killed)
+		if err := s.kill(ctx, ctx.Err()); err != nil {
+			s.logger.Error("pending drops: a cancelled query may still hold the cleanup lock, because its session could not be confirmed stopped",
+				"pid", s.connID, "error", err)
+		}
+	})
+	return func() {
+		if !stopKill() {
+			<-killed
+		}
+	}
 }
 
 // exec runs a statement on the locked session, formatted the way
@@ -134,16 +136,26 @@ func (s *lockedSession) execResult(ctx context.Context, stmt string, args ...any
 		return result, err
 	}
 	err = errors.Join(err, ctx.Err())
+	if killErr := s.kill(ctx, err); killErr != nil {
+		s.logger.Error("pending drops: a cancelled statement may still be running, because its session could not be confirmed stopped",
+			"pid", s.connID, "error", killErr)
+		return nil, killErr
+	}
+	return nil, err
+}
+
+// kill ends the session of a statement the caller cancelled with cause, and
+// waits for it to exit. The statement then has either finished or been
+// rolled back, and the session's cleanup lock is free.
+func (s *lockedSession) kill(ctx context.Context, cause error) error {
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
 	defer cancel()
-	if killErr := dbconn.KillSessionAndWait(killCtx, s.db, s.connID); killErr != nil {
-		s.logger.Error("pending drops: a cancelled statement may still be running, because its session could not be confirmed stopped",
-			"pid", s.connID, "error", err, "kill_error", killErr)
-		return nil, errors.Join(err, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, killErr))
+	if err := dbconn.KillSessionAndWait(killCtx, s.db, s.connID); err != nil {
+		return errors.Join(cause, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, err))
 	}
 	s.logger.Info("pending drops: killed the session of a cancelled statement, so it cannot take effect after the caller stopped",
-		"pid", s.connID)
-	return nil, err
+		"pid", s.connID, "cause", cause)
+	return nil
 }
 
 // serverClock reads the server's UTC clock. The server writes it as text,
