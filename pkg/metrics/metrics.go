@@ -201,7 +201,7 @@ func RecordPlan(ctx context.Context, repo, database, deployment, environment, st
 // health), "minimize_mark_error" (GitHub succeeded but the storage mark
 // failed; the next supersede retries the mark idempotently — investigate
 // storage), "delete_mark_error" (the storage mark made before the GitHub
-// delete failed, so nothing was deleted and the next supersede retries —
+// delete failed, so nothing was deleted and the comment was minimized —
 // investigate storage), "delete_unmark_error" (the mark could not be cleared
 // for a comment that stays on the timeline, so it was minimized or keeps both
 // marks — investigate storage).

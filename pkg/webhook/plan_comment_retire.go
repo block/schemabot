@@ -796,17 +796,33 @@ const planCommentRestoreTimeout = 10 * time.Second
 // including the apply path's lookup of the plan the PR showed, then stops
 // seeing the comment. The applies are read again after the mark, because the
 // sweep read them once for the whole batch and an apply can have been stored
-// since. An apply stored before the mark is found by the second read, and an
-// apply stored after it was made when the comment was no longer shown, so it
-// does not act on the comment (planCommentIsActioned). A comment the second
-// read cannot settle stays on the timeline: it is minimized, which keeps it
+// since. An apply stored before the mark is found by the second read. An
+// apply that looked the comment up before the mark but is stored after the
+// second read is not found: the re-check narrows that window to the apply's
+// own lookup-to-store gap, and does not close it. A comment the second read
+// cannot settle stays on the timeline: it is minimized, which keeps it
 // recoverable, or its mark is cleared so the next sweep retries it.
+//
+// Only the sweep whose mark stamped the row goes on: another sweep that
+// listed the same comment finds it already marked and leaves it to the sweep
+// that owns the mark, so no sweep clears a mark it did not set.
 func (h *Handler) deleteUnactionedPlanComment(ctx context.Context, client *ghclient.InstallationClient, prior *storage.PlanComment) {
 	priorAttrs := planCommentAttrs(prior)
-	if err := h.service.Storage().PlanComments().MarkDeleted(ctx, prior.ID); err != nil {
-		h.logger.Error("failed to record the deletion of unactioned superseded plan comment before deleting it; it stays visible and is retried on the next supersede sweep",
+	claimed, err := h.service.Storage().PlanComments().MarkDeleted(ctx, prior.ID)
+	if err != nil {
+		// The mark may have committed before the error, and then no sweep
+		// lists the comment again, so it is minimized rather than left
+		// expanded. A minimized comment is still on the timeline and
+		// recoverable, and nothing is deleted.
+		h.logger.Error("failed to record the deletion of unactioned superseded plan comment before deleting it; minimizing it instead of deleting it",
 			append(priorAttrs, "error", err)...)
 		metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "delete_mark_error")
+		h.minimizeDetached(ctx, client, prior)
+		return
+	}
+	if !claimed {
+		h.logger.Info("superseded plan comment is already marked deleted by another sweep or an earlier delete; leaving it to that sweep",
+			priorAttrs...)
 		return
 	}
 
@@ -826,7 +842,7 @@ func (h *Handler) deleteUnactionedPlanComment(ctx context.Context, client *ghcli
 		h.logger.Info("an apply acted on superseded plan comment after the sweep first read the PR's applies; minimizing it instead of deleting it",
 			append(priorAttrs, actionAttrs...)...)
 		h.restoreUndeletedPlanComment(ctx, client, prior, false)
-		h.minimizeSupersededPlanComment(ctx, client, prior, actionAttrs...)
+		h.minimizeDetached(ctx, client, prior, actionAttrs...)
 		return
 	}
 
@@ -860,7 +876,16 @@ func (h *Handler) restoreUndeletedPlanComment(ctx context.Context, client *ghcli
 	}
 	h.logger.Error("failed to clear the deleted mark of a plan comment that stays on the timeline; no later sweep lists it, so it is minimized instead",
 		append(planCommentAttrs(prior), "error", err)...)
-	h.minimizeSupersededPlanComment(restoreCtx, client, prior)
+	h.minimizeDetached(ctx, client, prior)
+}
+
+// minimizeDetached minimizes a comment that no later sweep may list, so it
+// runs on its own bounded context: a sweep cut short, or a restore that used
+// up its own deadline, must not leave the comment expanded.
+func (h *Handler) minimizeDetached(ctx context.Context, client *ghclient.InstallationClient, prior *storage.PlanComment, attrs ...any) {
+	minimizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planCommentRestoreTimeout)
+	defer cancel()
+	h.minimizeSupersededPlanComment(minimizeCtx, client, prior, attrs...)
 }
 
 // planCommentAttrs builds the triage log attributes identifying one tracked

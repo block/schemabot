@@ -28,6 +28,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
+	"github.com/block/schemabot/pkg/storage/storagetest"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/spirit/pkg/utils"
 )
@@ -940,15 +941,41 @@ func TestPlanCommentDeleteFailureRetriesOnNextSupersede(t *testing.T) {
 // applies has returned its rows, numbering the reads from one. The read still
 // returns the rows it read, so afterRead can store an apply that the read
 // already missed, or fail the read, at an exact point in a sweep. Every other
-// read and write passes through.
+// read and write passes through, except that markErr and unmarkErr, when set,
+// are returned by MarkDeleted and UnmarkDeleted in place of the write.
 type planCommentApplyReadHookStorage struct {
 	storage.Storage
 	afterRead func(read int) error
 	reads     int
+	markErr   error
+	unmarkErr error
 }
 
 func (s *planCommentApplyReadHookStorage) Applies() storage.ApplyStore {
 	return &applyReadHookStore{ApplyStore: s.Storage.Applies(), owner: s}
+}
+
+func (s *planCommentApplyReadHookStorage) PlanComments() storage.PlanCommentStore {
+	return &planCommentMarkHookStore{PlanCommentStore: s.Storage.PlanComments(), owner: s}
+}
+
+type planCommentMarkHookStore struct {
+	storage.PlanCommentStore
+	owner *planCommentApplyReadHookStorage
+}
+
+func (s *planCommentMarkHookStore) MarkDeleted(ctx context.Context, id int64) (bool, error) {
+	if s.owner.markErr != nil {
+		return false, s.owner.markErr
+	}
+	return s.PlanCommentStore.MarkDeleted(ctx, id)
+}
+
+func (s *planCommentMarkHookStore) UnmarkDeleted(ctx context.Context, id int64) error {
+	if s.owner.unmarkErr != nil {
+		return s.owner.unmarkErr
+	}
+	return s.PlanCommentStore.UnmarkDeleted(ctx, id)
 }
 
 type applyReadHookStore struct {
@@ -1066,6 +1093,94 @@ func TestPlanCommentUnreadableSecondApplyReadLeavesTheCommentAndItsRow(t *testin
 	assert.Empty(t, fake.minimizedNodes())
 	assert.Equal(t, []string{"shaA", "shaB"}, unretiredHeads(t, st, repo, 42, database, "mysql"),
 		"the comment's row is unmarked, so the next sweep decides again")
+}
+
+// The second read of the applies fails and the deleted mark cannot be cleared
+// either. No later sweep lists a marked comment, so SchemaBot minimizes it
+// rather than leave a superseded plan expanded on the PR, and deletes nothing.
+func TestPlanCommentWhoseMarkCannotBeClearedIsMinimized(t *testing.T) {
+	const repo = "org/plan-retire-unmark-fails"
+	const database = "unmark_fails_orders"
+	h, _, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.unmarkErr = errors.New("clear the deleted mark: injected failure")
+	hooked.afterRead = func(read int) error {
+		if read == 2 {
+			return errors.New("list applies of the PR: injected failure")
+		}
+		return nil
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs())
+	assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes())
+}
+
+// An apply relied on the comment, so it is minimized, and clearing its
+// deleted mark fails. The comment is still minimized: the minimize does not
+// depend on the mark being cleared.
+func TestPlanCommentAnApplyReliedOnIsMinimizedWhenItsMarkCannotBeCleared(t *testing.T) {
+	const repo = "org/plan-retire-actioned-unmark-fails"
+	const database = "actioned_unmark_fails_orders"
+	h, st, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.unmarkErr = errors.New("clear the deleted mark: injected failure")
+	hooked.afterRead = func(read int) error {
+		if read == 1 {
+			createRunningApplyForHead(t, st, repo, 42, database, "staging", "shaX")
+		}
+		return nil
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs(), "a comment an apply relied on must never be deleted")
+	assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes())
+}
+
+// Recording the deletion fails, and the mark may have committed anyway, in
+// which case no later sweep lists the comment. SchemaBot deletes nothing and
+// minimizes the comment, so it does not stay expanded on the PR.
+func TestPlanCommentWhoseDeleteMarkFailsIsMinimizedNotDeleted(t *testing.T) {
+	const repo = "org/plan-retire-mark-fails"
+	const database = "mark_fails_orders"
+	h, _, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.markErr = errors.New("mark the comment deleted: injected failure")
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs(), "nothing is deleted without its storage mark")
+	assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes())
+	assert.Equal(t, 1, hooked.reads, "the sweep does not re-check a comment it never marked")
+}
+
+// Two sweeps of the slot list the same superseded comment, and the other one
+// marks it deleted first. This sweep's mark stamps nothing, so it leaves the
+// comment to the sweep that owns the mark: it deletes nothing, minimizes
+// nothing, and does not clear that sweep's mark.
+func TestPlanCommentMarkedByAnotherSweepIsLeftToThatSweep(t *testing.T) {
+	const repo = "org/plan-retire-other-sweep"
+	const database = "other_sweep_orders"
+	h, st, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.afterRead = func(read int) error {
+		if read == 1 {
+			comments, err := st.PlanComments().ListUnretiredForSlot(t.Context(), repo, 42, database, "mysql")
+			require.NoError(t, err)
+			require.Len(t, comments, 2)
+			require.Equal(t, "shaA", comments[0].HeadSHA)
+			require.True(t, storagetest.MarkPlanCommentDeleted(t, st, comments[0].ID), "the other sweep owns the mark")
+		}
+		return nil
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs())
+	assert.Empty(t, fake.minimizedNodes())
+	assert.Equal(t, 1, hooked.reads, "the sweep does not re-check a comment another sweep owns")
+	comments, err := st.PlanComments().ListForSlot(t.Context(), repo, 42, database, "mysql")
+	require.NoError(t, err)
+	require.Len(t, comments, 2)
+	assert.NotNil(t, comments[0].DeletedAt, "the other sweep's mark stays")
 }
 
 // insertPlanCommentRow records an already-posted plan comment directly in

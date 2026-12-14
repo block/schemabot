@@ -724,7 +724,7 @@ func testPostgresMarkDeletedPreservesStamp(t *testing.T, h postgresHarness) {
 
 	comment := storagetest.InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha1", 100)
 
-	require.NoError(t, store.PlanComments().MarkDeleted(ctx, comment.ID))
+	require.True(t, storagetest.MarkPlanCommentDeleted(t, store, comment.ID), "the first mark stamps the row")
 
 	var deletedAt *time.Time
 	require.NoError(t, h.db.QueryRowContext(ctx,
@@ -739,7 +739,7 @@ func testPostgresMarkDeletedPreservesStamp(t *testing.T, h postgresHarness) {
 		`SELECT deleted_at FROM plan_comments WHERE id = $1`, comment.ID).Scan(&backdated))
 	require.NotNil(t, backdated)
 
-	require.NoError(t, store.PlanComments().MarkDeleted(ctx, comment.ID))
+	assert.False(t, storagetest.MarkPlanCommentDeleted(t, store, comment.ID), "a repeat mark stamps nothing")
 
 	var afterRepeat *time.Time
 	require.NoError(t, h.db.QueryRowContext(ctx,

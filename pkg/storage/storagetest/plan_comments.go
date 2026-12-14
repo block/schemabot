@@ -30,6 +30,15 @@ func InsertPlanComment(t *testing.T, store storage.Storage, repo string, pr int,
 	return comment
 }
 
+// MarkPlanCommentDeleted marks the plan comment with the given ID deleted and
+// reports whether the mark stamped the row.
+func MarkPlanCommentDeleted(t *testing.T, store storage.Storage, id int64) bool {
+	t.Helper()
+	claimed, err := store.PlanComments().MarkDeleted(t.Context(), id)
+	require.NoError(t, err)
+	return claimed
+}
+
 // TestPlanComments runs the behavioral parity suite for
 // storage.PlanCommentStore, plus the ExistsForDatabaseHead apply-ownership
 // guard that decides whether a superseded plan comment is minimized or
@@ -173,7 +182,7 @@ func TestPlanComments(t *testing.T, h Harness) {
 		InsertPlanComment(t, store, "org/repo", 7, "orders", "mysql", "staging", "sha1", 400)
 
 		require.NoError(t, store.PlanComments().MarkMinimized(ctx, minimized.ID))
-		require.NoError(t, store.PlanComments().MarkDeleted(ctx, deleted.ID))
+		require.True(t, MarkPlanCommentDeleted(t, store, deleted.ID))
 
 		comments, err := store.PlanComments().ListUnretiredForRepoPR(ctx, "org/repo", 42)
 		require.NoError(t, err)
@@ -199,7 +208,7 @@ func TestPlanComments(t *testing.T, h Harness) {
 		InsertPlanComment(t, store, "org/repo", 7, "orders", "mysql", "staging", "sha1", 500)
 
 		require.NoError(t, store.PlanComments().MarkMinimized(ctx, minimized.ID))
-		require.NoError(t, store.PlanComments().MarkDeleted(ctx, deleted.ID))
+		require.True(t, MarkPlanCommentDeleted(t, store, deleted.ID))
 
 		comments, err := store.PlanComments().ListForSlot(ctx, "ORG/REPO", 42, "ORDERS", "MYSQL")
 		require.NoError(t, err)
@@ -249,17 +258,18 @@ func TestPlanComments(t *testing.T, h Harness) {
 		first := InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha1", 100)
 		second := InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha2", 200)
 
-		require.NoError(t, store.PlanComments().MarkDeleted(ctx, first.ID))
+		require.True(t, MarkPlanCommentDeleted(t, store, first.ID), "the first mark stamps the row")
 
 		comments, err := store.PlanComments().ListUnretiredForSlot(ctx, "org/repo", 42, "orders", "mysql")
 		require.NoError(t, err)
 		require.Len(t, comments, 1, "the deleted comment drops out of the unretired list")
 		assert.Equal(t, second.ID, comments[0].ID)
 
-		// Marking an already-deleted or missing row is a no-op, not an error,
-		// and the survivor stays listed.
-		require.NoError(t, store.PlanComments().MarkDeleted(ctx, first.ID))
-		require.NoError(t, store.PlanComments().MarkDeleted(ctx, 99999))
+		// Marking an already-deleted or missing row stamps nothing and is not
+		// an error, so a second sweep learns the row is not its own, and the
+		// survivor stays listed.
+		assert.False(t, MarkPlanCommentDeleted(t, store, first.ID), "a row already marked is not stamped again")
+		assert.False(t, MarkPlanCommentDeleted(t, store, 99999), "a missing row is not stamped")
 
 		comments, err = store.PlanComments().ListUnretiredForSlot(ctx, "org/repo", 42, "orders", "mysql")
 		require.NoError(t, err)
@@ -273,7 +283,7 @@ func TestPlanComments(t *testing.T, h Harness) {
 
 		first := InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha1", 100)
 
-		require.NoError(t, store.PlanComments().MarkDeleted(ctx, first.ID))
+		require.True(t, MarkPlanCommentDeleted(t, store, first.ID))
 		comments, err := store.PlanComments().ListUnretiredForSlot(ctx, "org/repo", 42, "orders", "mysql")
 		require.NoError(t, err)
 		require.Empty(t, comments, "the marked comment drops out of the unretired list")
@@ -377,7 +387,8 @@ func TestPlanComments(t *testing.T, h Harness) {
 
 	t.Run("MarkDeleted_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
-		require.Error(t, store.PlanComments().MarkDeleted(t.Context(), 1))
+		_, err := store.PlanComments().MarkDeleted(t.Context(), 1)
+		require.Error(t, err)
 	})
 
 	t.Run("ExistsForDatabaseHead_DBError", func(t *testing.T) {
