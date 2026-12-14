@@ -175,23 +175,17 @@ func seedRollbackPin(ctx context.Context, t *testing.T, store *Storage) (int64, 
 // pinned plan, and written its change, but has not committed. A
 // rollback-confirm's apply create waits on the lock row, and once the
 // withdrawal commits it refuses with ErrLockIntentChanged and stores no apply,
-// so no rollback runs from a pin that was taken back. Each write stands in for
-// the one ReleaseUnconsumedRollbackPin or ClearPendingPlanID makes, held open
-// so the create can queue behind it.
+// so no rollback runs from a pin that was taken back. Each case runs the write
+// ReleaseUnconsumedRollbackPin or ClearPendingPlanID makes, held open so the
+// create can queue behind it.
 func testApplyCreateWaitsForRollbackPinWithdrawal(t *testing.T, newStore func(t *testing.T) *Storage, rowWaiting lockWaiter) {
 	withdrawals := []struct {
 		name     string
 		write    func(ctx context.Context, tx *rebindTx, lockID int64) error
 		wantKept bool
 	}{
-		{name: "the lock is released", write: func(ctx context.Context, tx *rebindTx, lockID int64) error {
-			_, err := tx.ExecContext(ctx, `DELETE FROM locks WHERE id = ?`, lockID)
-			return err
-		}},
-		{name: "the pin is cleared", wantKept: true, write: func(ctx context.Context, tx *rebindTx, lockID int64) error {
-			_, err := tx.ExecContext(ctx, `UPDATE locks SET pending_plan_id = '' WHERE id = ?`, lockID)
-			return err
-		}},
+		{name: "the lock is released", write: releaseRollbackPinLock},
+		{name: "the pin is cleared", wantKept: true, write: clearRollbackPin},
 	}
 	for _, tc := range withdrawals {
 		t.Run(tc.name, func(t *testing.T) {
