@@ -2424,6 +2424,37 @@ func (s *resumeStateReadsThenFail) GetEngineResumeState(ctx context.Context, ope
 	return s.exactProgressApplyOperationStore.GetEngineResumeState(ctx, operationID)
 }
 
+// A Vitess apply whose driver went away while PlanetScale was deploying is
+// recovered by the next claim, and the recovery re-plan cannot read the stored
+// resume state that names the accepted deploy request. The drive exits with the
+// read error and writes nothing: the apply and its tasks stay as they were, so a
+// later claim can reattach to the deploy request, instead of the tasks being
+// rewritten to a pause or a failure that loses track of it.
+func TestRecoveryExitsWithoutWritesWhenReplanCannotReadResumeState(t *testing.T) {
+	eng := &acceptedCutoverEngine{}
+	client, apply, tasks, applies := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.CuttingOver, eng)
+	apply.State = state.Apply.CuttingOver
+	applies.stored = *apply
+	store := client.storage.(*exactProgressStorage)
+	store.applyOperations = &resumeStateReadsThenFail{
+		exactProgressApplyOperationStore: store.applyOperations.(*exactProgressApplyOperationStore),
+		err:                              errors.New("storage unavailable"),
+	}
+	taskStore := client.storage.Tasks().(*stateRecordingTaskStore)
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, map[string]string{}, false, false)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errGroupedResumeStateUnavailable)
+	assert.Contains(t, err.Error(), "storage unavailable")
+	assert.Empty(t, eng.reattached, "the engine is not handed a resume the drive could not verify")
+	assert.Equal(t, state.Apply.CuttingOver, applies.stored.State, "the apply row keeps the state it was claimed in")
+	assert.Empty(t, taskStore.states, "no task is rewritten")
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.CuttingOver, task.State, "table %s keeps its stored state", task.TableName)
+	}
+}
+
 // A paused Vitess apply resumes with its stored resume state readable, so the
 // first re-plan keeps both tables active for the reattach. The final re-plan
 // inside the grouped launch then cannot read the state. The deploy request the
