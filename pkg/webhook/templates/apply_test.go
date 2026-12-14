@@ -2624,7 +2624,7 @@ func TestRenderApplyBlockedByStalePriorEnvCheck(t *testing.T) {
 }
 
 func TestRenderApplyBlockedByPriorEnvNotOnHead(t *testing.T) {
-	result := RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "staging", "SchemaBot (staging)",
+	result := RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
 		"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12",
 		ApplyRetry("production", "", ApplyCommandOptions{}))
 
@@ -2633,10 +2633,8 @@ func TestRenderApplyBlockedByPriorEnvNotOnHead(t *testing.T) {
 	assert.Contains(t, result, "The `SchemaBot (staging)` check last ran on commit `0123456`. It has not run on the latest commit `abcdef1` yet.")
 	assert.Contains(t, result, "Wait for the `SchemaBot (staging)` check on `abcdef1` to finish. Then retry:")
 	assert.Contains(t, result, "schemabot apply -e production")
-	assert.Contains(t, result, "If the check has not appeared on `abcdef1` within a few minutes, plan `staging` to create it:\n```\nschemabot plan -e staging\n```",
-		"a push the prior environment will not plan on its own needs a way out besides waiting")
-	assert.Less(t, strings.Index(result, "Then retry"), strings.Index(result, "schemabot plan -e staging"),
-		"waiting is the next step, and the manual plan is only the fallback")
+	assert.NotContains(t, result, "schemabot plan",
+		"the check on the latest commit is already on its way, so a manual plan is not the next step")
 	assert.NotContains(t, result, "could not find a completed")
 }
 
@@ -2656,7 +2654,7 @@ func TestPriorEnvBlocksRetryTheCommandAsSent(t *testing.T) {
 			return RenderApplyBlockedByStoppedPriorEnvApply("orders", "production", "staging", r)
 		},
 		"prior environment check not on the latest commit": func(r RetryCommand) string {
-			return RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "staging", "SchemaBot (staging)",
+			return RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
 				"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12", r)
 		},
 	}

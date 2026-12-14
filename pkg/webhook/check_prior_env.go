@@ -425,7 +425,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 				"check_name", checkName,
 				"attempts", h.priorEnvCheckMaxAttemptCount())
 			h.postComment(repo, pr, installationID,
-				templates.RenderApplyBlockedByPriorEnvNotOnHead(database, environment, priorEnv, checkName, lastCheckedSHA, prInfo.HeadSHA, retry))
+				templates.RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, prInfo.HeadSHA, retry))
 			return true, nil
 		}
 		h.logger.Warn("no GitHub check found for prior environment, blocking apply",
