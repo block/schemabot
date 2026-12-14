@@ -64,7 +64,7 @@ func testPlanPostingClaimWaitsForANewerPlanBeginningToPost(t *testing.T, newStor
 	err := writeDuringUncommittedSteal(t, store, waiting, "plan_identifier, posting_at",
 		func() error {
 			var err error
-			newerPlan, err = store.Plans().MarkPostingUnlessNewerPosting(ctx, []string{older.PlanIdentifier}, older)
+			newerPlan, err = store.Plans().MarkPostingUnlessNewerPosting(claimContext(t), []string{older.PlanIdentifier}, older)
 			return err
 		},
 		`UPDATE plans SET posting_at = ? WHERE plan_identifier = ?`, time.Now().UTC(), "plan_race_newer")
@@ -111,7 +111,7 @@ func testConcurrentPlanPostingClaimsDoNotDeadlock(t *testing.T, newStore func(t 
 	}
 
 	claim := func(plan *storage.Plan) (string, error) {
-		return store.Plans().MarkPostingUnlessNewerPosting(ctx, []string{plan.PlanIdentifier}, plan)
+		return store.Plans().MarkPostingUnlessNewerPosting(claimContext(t), []string{plan.PlanIdentifier}, plan)
 	}
 	postingOf := func(plan *storage.Plan) *time.Time {
 		t.Helper()

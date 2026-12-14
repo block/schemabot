@@ -191,10 +191,11 @@ func memberOf(plan, primary *storage.Plan, deployment string) *storage.Plan {
 
 // A merge gate re-plan posts as the PR's plan comment when it would apply
 // something different from the plan behind the PR's comment for the
-// environment, on any target, and when it cannot tell: every storage read that
-// fails posts, since an extra comment is the safe failure. It posts nothing
-// when every target's plan is the one the PR shows, or when the PR shows no
-// plan and nothing has work.
+// environment, on any target, and when it cannot tell: every comparison read
+// that fails posts, since an extra comment is the safe failure. A re-plan that
+// cannot itself be read posts nothing, since its comment could not be checked
+// against a newer plan. It posts nothing when every target's plan is the one
+// the PR shows, or when the PR shows no plan and nothing has work.
 func TestReplanChangedShownPlan(t *testing.T) {
 	const (
 		dropColumn = "ALTER TABLE `customers` DROP COLUMN `created_by`"
@@ -213,13 +214,11 @@ func TestReplanChangedShownPlan(t *testing.T) {
 		{
 			name:       "the re-plan cannot be read",
 			plans:      func() *replanComparisonPlans { return &replanComparisonPlans{getErr: storageDown} },
-			wantPost:   true,
 			noCurrentS: true,
 		},
 		{
 			name:       "the re-plan is not stored",
 			plans:      func() *replanComparisonPlans { return &replanComparisonPlans{getReturnsNoPlan: true} },
-			wantPost:   true,
 			noCurrentS: true,
 		},
 		{

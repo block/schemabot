@@ -74,7 +74,8 @@ func (h *Handler) postPlanCommentWhenReplanChanged(ctx context.Context, client *
 // comment, and what the comment then says about the plan it replaces.
 type replanComparison struct {
 	post bool
-	// current is the stored re-plan, nil when it could not be read.
+	// current is the stored re-plan, which fences the comment's claim. It is
+	// set whenever post is.
 	current *storage.Plan
 	// cause says how the re-plan differs from the plan the PR shows, nil when
 	// there is no such plan to compare with or the difference is unknown.
@@ -97,16 +98,20 @@ type replanComparison struct {
 func (h *Handler) replanChangedShownPlan(ctx context.Context, repo string, pr int, planID, environment string, attrs []any) replanComparison {
 	posting := replanComparison{post: true}
 	plans := h.service.Storage().Plans()
+	// The comment posts only through a claim fenced by the stored re-plan, so
+	// a re-plan that cannot be read posts nothing: the PR keeps its earlier
+	// comment, and an apply still compares its plan with the plan the PR
+	// shows before it runs.
 	current, err := plans.Get(ctx, planID)
 	if err != nil {
-		h.logger.Error("merge gate posting the re-planned sibling PR's plan comment because the re-plan could not be read to compare with the plan the PR shows",
+		h.logger.Error("merge gate posted no plan comment for the re-planned sibling PR because the re-plan could not be read, so its comment could not be checked against a newer plan",
 			append(attrs, "error", err)...)
-		return posting
+		return replanComparison{}
 	}
 	if current == nil {
-		h.logger.Error("merge gate posting the re-planned sibling PR's plan comment because the re-plan is not stored, so it cannot be compared with the plan the PR shows",
+		h.logger.Error("merge gate posted no plan comment for the re-planned sibling PR because the re-plan is not stored, so its comment could not be checked against a newer plan",
 			attrs...)
-		return posting
+		return replanComparison{}
 	}
 	posting.current = current
 	prPlans, err := plans.GetByPR(ctx, repo, pr)

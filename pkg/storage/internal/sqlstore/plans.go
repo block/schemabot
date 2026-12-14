@@ -121,12 +121,14 @@ func (s *planStore) MarkPosting(ctx context.Context, planIdentifiers []string) e
 //
 // The read also locks plan's own row, which it skips when deciding, since a
 // posting_at left by an earlier attempt at the same comment is no newer plan.
-// Locking it makes every lock the claim needs, the newer rows and the row it
-// stamps, part of one scan, and every claim runs the same statement, so claims
-// of two plans of the scope take the rows they share in the same order. Were
-// the own row locked only by the stamp, an older plan's claim could hold it
-// from its own scan while the newer plan's claim, holding the rows after it,
-// waited for it, and each would wait on the other.
+// Locking it there means the claim holds plan's row from the moment it
+// decides, so the stamp writes a row it already holds rather than taking a
+// new lock after the decision.
+//
+// Only rows that exist when the read runs are locked. A plan of the scope
+// stored after the read, whose MarkPosting commits before this claim does, is
+// not seen, so the claim stamps anyway. Its comment and this one then post in
+// whatever order GitHub publishes them.
 func (s *planStore) MarkPostingUnlessNewerPosting(ctx context.Context, planIdentifiers []string, plan *storage.Plan) (string, error) {
 	if len(planIdentifiers) == 0 {
 		return "", nil
