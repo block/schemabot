@@ -735,6 +735,12 @@ enum DropPendingDropRefusal {
   DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 7;
   // The target reached a server other than expected_server_identity.
   DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED = 8;
+  // The quarantine holds no such copy because a restore renamed it back to
+  // its source, as the quarantine log records.
+  DROP_PENDING_DROP_REFUSAL_RESTORED = 9;
+  // The deployment drops expired copies but reports no retention, so it has
+  // no age to tell the copy's expiry against.
+  DROP_PENDING_DROP_REFUSAL_NO_RETENTION = 10;
 }
 message DropPendingDropResponse {
   // refusal is set when nothing changed.

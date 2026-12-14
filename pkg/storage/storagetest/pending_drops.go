@@ -528,6 +528,10 @@ func TestPendingDrops(t *testing.T, h Harness) {
 			{name: "refused as not expired a poll ago", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: "NOT_EXPIRED", outcomeAt: 10 * time.Minute, due: true},
 			{name: "cleanup off within the backoff", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: storage.PendingDropOutcomeCleanupOff, outcomeAt: time.Hour},
 			{name: "cleanup off past the backoff", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: storage.PendingDropOutcomeCleanupOff, outcomeAt: 7 * time.Hour, due: true},
+			{name: "age unknown within the backoff", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: storage.PendingDropOutcomeAgeUnknown, outcomeAt: time.Hour},
+			{name: "no quarantine within the backoff", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: storage.PendingDropOutcomeNoQuarantine, outcomeAt: time.Hour},
+			{name: "no retention past the backoff", age: 8 * 24 * time.Hour, retention: 7 * day, outcome: storage.PendingDropOutcomeNoRetention, outcomeAt: 7 * time.Hour, due: true},
+			{name: "restored", age: 8 * 24 * time.Hour, retention: 7 * day, state: storage.PendingDropTargetRestored},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx := t.Context()
@@ -581,6 +585,30 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		_, err = drops.ClaimNext(ctx, "driver-1", storage.PendingDropArmExpiry, 0)
 		require.Error(t, err)
 	})
+}
+
+// TestExpiryClaimSkipsADropWithAnOpenRequest proves that the expiry arm never
+// claims a drop with an open request, even with a copy that is due, since the
+// request is the restore's and beats expiry. Opening a request takes raw SQL,
+// which the storage interface cannot express, so each dialect suite runs this
+// with its own openRequest.
+func TestExpiryClaimSkipsADropWithAnOpenRequest(t *testing.T, store storage.Storage, openRequest func(t *testing.T, pendingDropID int64)) {
+	ctx := t.Context()
+	drop, copies := claimedSettledDrop(t, store, "apply-pd-request")
+	quarantinedAt := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	target := copies[0]
+	target.State = storage.PendingDropTargetQuarantined
+	target.SourceSchema = "shop"
+	target.QuarantineTable = "_20261203T140509Z_orders"
+	target.QuarantinedAt = &quarantinedAt
+	target.RetentionSeconds = 7 * 24 * 60 * 60
+	require.NoError(t, store.PendingDrops().UpdateTarget(ctx, drop, target))
+	require.NoError(t, store.PendingDrops().Release(ctx, drop))
+
+	openRequest(t, drop.ID)
+	claimed, err := store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmExpiry, 0)
+	require.NoError(t, err)
+	assert.Nil(t, claimed, "a drop with an open request is not claimed for expiry")
 }
 
 // TestStalePendingDropLeaseIsTakenOver proves that a driver that stopped

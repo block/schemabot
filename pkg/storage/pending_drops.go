@@ -40,7 +40,8 @@ const (
 	// retention.
 	PendingDropTargetDropped PendingDropTargetState = "dropped"
 	// PendingDropTargetMissing means the target answered and holds no copy,
-	// and its log shows neither a restore nor a drop.
+	// and its log shows neither a restore nor a drop. A copy whose log shows a
+	// restore is PendingDropTargetRestored.
 	PendingDropTargetMissing PendingDropTargetState = "missing"
 )
 
@@ -70,6 +71,18 @@ const (
 	PendingDropOutcomeRecordChanged = "RECORD_CHANGED"
 	// PendingDropOutcomeUnimplemented is a data plane that predates the call.
 	PendingDropOutcomeUnimplemented = "UNIMPLEMENTED"
+	// PendingDropOutcomeAgeUnknown is the refusal of a target whose copy's
+	// name carries no quarantine time, so it is never dropped automatically.
+	PendingDropOutcomeAgeUnknown = "AGE_UNKNOWN"
+	// PendingDropOutcomeNoRetention is the refusal of a deployment that drops
+	// expired copies but reports no retention.
+	PendingDropOutcomeNoRetention = "NO_RETENTION"
+	// PendingDropOutcomeNoQuarantine is a target whose engine has no pending
+	// drops quarantine.
+	PendingDropOutcomeNoQuarantine = "NO_QUARANTINE"
+	// PendingDropOutcomeRestored is the refusal of a target whose copy a
+	// restore renamed back to its source.
+	PendingDropOutcomeRestored = "RESTORED"
 	// PendingDropOutcomeError is a call that failed without an answer.
 	PendingDropOutcomeError = "ERROR"
 )
@@ -82,8 +95,10 @@ const (
 	PendingDropRetryAfter = 5 * time.Minute
 	// PendingDropBackoff is how long a copy waits after an outcome that a
 	// later poll would only repeat: the deployment's cleanup is off or a dry
-	// run, the log no longer records the copy as this drop's, or the data
-	// plane predates the call. Each changes only when an operator acts.
+	// run or reports no retention, the target has no quarantine, the log no
+	// longer records the copy as this drop's, the copy's age is unknown, or
+	// the data plane predates the call. Each changes only when an operator
+	// acts.
 	PendingDropBackoff = 6 * time.Hour
 )
 
@@ -94,6 +109,9 @@ var PendingDropBackoffOutcomes = []string{
 	PendingDropOutcomeCleanupDryRun,
 	PendingDropOutcomeRecordChanged,
 	PendingDropOutcomeUnimplemented,
+	PendingDropOutcomeAgeUnknown,
+	PendingDropOutcomeNoRetention,
+	PendingDropOutcomeNoQuarantine,
 }
 
 // PendingDrop is one table an apply drops, tracked from the apply's admission

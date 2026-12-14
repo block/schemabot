@@ -225,6 +225,11 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 		s.logger.Warn("pending drop copy not dropped: its data plane predates dropping pending drops; the copy stays until the data plane is upgraded",
 			append(attrs, "error", err)...)
 		return
+	case errors.Is(err, tern.ErrPendingDropsUnsupported):
+		target.Outcome = storage.PendingDropOutcomeNoQuarantine
+		s.logger.Warn("pending drop copy not dropped: its target has no pending drops quarantine; the copy is retried after the backoff",
+			append(attrs, "error", err)...)
+		return
 	case err != nil:
 		target.Outcome = storage.PendingDropOutcomeError
 		s.logger.Warn("pending drop copy not dropped: its target did not answer; it is retried on a later poll",
@@ -239,6 +244,8 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 	switch target.State {
 	case storage.PendingDropTargetDropped:
 		s.logger.Info("dropped an expired pending drop copy", append(attrs, "already_dropped", resp.GetAlreadyDropped(), "log_record_kept", resp.GetLogRecordKept())...)
+	case storage.PendingDropTargetRestored:
+		s.logger.Info("pending drop copy was restored to its source; it is recorded restored and never expired", attrs...)
 	case storage.PendingDropTargetMissing:
 		s.logger.Warn("pending drop copy is gone from its target, outside SchemaBot; it is recorded missing", attrs...)
 	default:
@@ -247,14 +254,17 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 }
 
 // recordPendingDropAnswer records a target's answer to DropPendingDrop on
-// target: a drop makes the copy dropped, a copy the quarantine no longer
-// holds makes it missing, and any other refusal keeps it quarantined under
-// the refusal's name.
+// target: a drop makes the copy dropped, a copy a restore renamed back makes
+// it restored, a copy the quarantine no longer holds makes it missing, and
+// any other refusal keeps it quarantined under the refusal's name.
 func recordPendingDropAnswer(target *storage.PendingDropTarget, resp *ternv1.DropPendingDropResponse) {
 	switch refusal := resp.GetRefusal(); refusal {
 	case ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_UNSPECIFIED:
 		target.State = storage.PendingDropTargetDropped
 		target.Outcome = ""
+	case ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED:
+		target.State = storage.PendingDropTargetRestored
+		target.Outcome = pendingDropRefusalName(refusal)
 	case ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND:
 		target.State = storage.PendingDropTargetMissing
 		target.Outcome = pendingDropRefusalName(refusal)

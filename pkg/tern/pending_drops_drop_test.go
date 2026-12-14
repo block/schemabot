@@ -109,7 +109,9 @@ func TestDropRefusalOfCoversEveryRefusal(t *testing.T) {
 		assert.Equal(t, mapped.refusal, refusal)
 		assert.Equal(t, "shop_eu", copied.GetSourceSchema(), "%v", mapped.err)
 	}
-	assert.Len(t, dropRefusals, len(ternv1.DropPendingDropRefusal_name)-1, "every refusal value but UNSPECIFIED has an error")
+	// NO_RETENTION is decided before the engine is asked, so no engine error
+	// maps to it.
+	assert.Len(t, dropRefusals, len(ternv1.DropPendingDropRefusal_name)-2, "every refusal value but UNSPECIFIED and NO_RETENTION has an error")
 
 	_, copied, ok := dropRefusalOf(&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropCleanupOff})
 	assert.True(t, ok)
@@ -219,8 +221,9 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 	})
 	t.Run("a deployment that drops without a retention drops nothing", func(t *testing.T) {
 		client, eng := newClient(map[string]string{PendingDropsExpiryMetadataKey: PendingDropsCleanupDrops})
-		_, err := client.DropPendingDrop(t.Context(), req)
-		require.ErrorContains(t, err, "reports no pending drops retention")
+		resp, err := client.DropPendingDrop(t.Context(), req)
+		require.NoError(t, err)
+		assert.Equal(t, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION, resp.GetRefusal())
 		assert.Nil(t, eng.dropped, "the engine is never asked")
 	})
 	t.Run("an engine refusal is the response's", func(t *testing.T) {

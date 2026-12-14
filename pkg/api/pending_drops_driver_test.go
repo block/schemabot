@@ -193,6 +193,9 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 		err     error
 		state   storage.PendingDropTargetState
 		outcome string
+		// backsOff is an outcome that only an operator can change, so the
+		// copy waits the long backoff rather than one poll.
+		backsOff bool
 	}{
 		{name: "not expired by the target's clock", answer: &ternv1.DropPendingDropResponse{
 			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED, RetentionSeconds: weekSeconds,
@@ -200,14 +203,25 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 		{name: "gone from the quarantine", answer: &ternv1.DropPendingDropResponse{
 			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND,
 		}, state: storage.PendingDropTargetMissing, outcome: "COPY_NOT_FOUND"},
+		{name: "renamed back to its source by a restore", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED,
+		}, state: storage.PendingDropTargetRestored, outcome: storage.PendingDropOutcomeRestored},
 		{name: "cleanup off", answer: &ternv1.DropPendingDropResponse{
 			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF,
-		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeCleanupOff},
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeCleanupOff, backsOff: true},
 		{name: "the log no longer records the copy as this drop's", answer: &ternv1.DropPendingDropResponse{
 			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED,
-		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeRecordChanged},
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeRecordChanged, backsOff: true},
+		{name: "a copy whose age the target cannot tell", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN,
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeAgeUnknown, backsOff: true},
+		{name: "a deployment that drops without a retention", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION,
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNoRetention, backsOff: true},
 		{name: "a data plane that predates the call", err: tern.ErrPendingDropDropUnimplemented,
-			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeUnimplemented},
+			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeUnimplemented, backsOff: true},
+		{name: "a target with no quarantine", err: tern.ErrPendingDropsUnsupported,
+			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNoQuarantine, backsOff: true},
 		{name: "a target that does not answer", err: errors.New("connection refused"),
 			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeError},
 	} {
@@ -223,6 +237,12 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 			assert.Equal(t, tc.outcome, kept.Outcome)
 			require.NotNil(t, kept.OutcomeAt)
 			assert.False(t, kept.ExpiryDue(time.Now()), "the outcome makes the copy wait")
+			if tc.backsOff {
+				assert.False(t, kept.ExpiryDue(time.Now().Add(storage.PendingDropRetryAfter+time.Minute)),
+					"an outcome only an operator can change is not retried after one poll")
+				assert.True(t, kept.ExpiryDue(time.Now().Add(storage.PendingDropBackoff+time.Minute)),
+					"the copy is due again after the backoff")
+			}
 		})
 	}
 }
@@ -283,6 +303,9 @@ func TestPendingDropRefusalNamesMatchTheBackoffOutcomes(t *testing.T) {
 	assert.Equal(t, storage.PendingDropOutcomeCleanupOff, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF))
 	assert.Equal(t, storage.PendingDropOutcomeCleanupDryRun, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN))
 	assert.Equal(t, storage.PendingDropOutcomeRecordChanged, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED))
+	assert.Equal(t, storage.PendingDropOutcomeAgeUnknown, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN))
+	assert.Equal(t, storage.PendingDropOutcomeNoRetention, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION))
+	assert.Equal(t, storage.PendingDropOutcomeRestored, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED))
 }
 
 // A process with the quarantine off starts no driver, since the rows it
