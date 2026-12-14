@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/changeevents"
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -1826,13 +1827,120 @@ func (s *applyStore) updateOnce(ctx context.Context, apply *storage.Apply, lease
 			}
 		}
 	}
+	settled, err := settleLeasedOperationWithApply(ctx, writeTx.tx, apply)
+	if err != nil {
+		return err
+	}
 	if err := writeTx.commit(); err != nil {
 		return fmt.Errorf("commit update apply %d: %w", apply.ID, err)
+	}
+	if settled.finishSelected(s.events) {
+		s.events.finishOperation(ctx, apply.ID, settled.attempt, apply.State)
 	}
 	if terminalTransition {
 		s.events.finishApply(ctx, apply.ID, apply.State, true)
 	}
 	return nil
+}
+
+// settledOperation describes the operation row a parent-lease drive settled
+// in the same transaction as its apply's settled outcome.
+type settledOperation struct {
+	attempt *storage.OperationChangeAttempt
+	// finishes reports that the write closed the attempt the drive opened, so
+	// it is the operation's finish rather than a rewrite of an earlier one.
+	finishes bool
+}
+
+// finishSelected reports whether the settle owes an operation finish event.
+func (o settledOperation) finishSelected(events *changeEventRecorder) bool {
+	return o.finishes && events != nil && events.sender.Selects(changeevents.OperationFinished)
+}
+
+// settleLeasedOperationWithApply settles the operation row a single-operation
+// drive holds, in the transaction that records its apply's settled outcome.
+//
+// A single-operation drive holds the apply lease and the operation lease
+// together and records the outcome on the apply first. Its operation row
+// would otherwise stay in progress until the drive returned, and a terminal
+// apply keeps its targets reserved while any operation is in progress. A
+// follow-up apply admitted in that window would be refused although nothing
+// is still running. Writing both rows in one transaction leaves no window.
+//
+// The write is fenced on the operation lease. A row the drive no longer holds
+// is left to whoever holds it now, and a row already settled keeps the
+// outcome it recorded. Neither refuses the apply write, which the apply lease
+// already authorized. The drive's own later write of the same outcome stays
+// idempotent.
+func settleLeasedOperationWithApply(ctx context.Context, tx *rebindTx, apply *storage.Apply) (settledOperation, error) {
+	if !state.IsState(apply.State, state.SettledApplyStates...) {
+		return settledOperation{}, nil
+	}
+	if _, hasApplyLease := storage.ApplyLeaseFromContext(ctx); !hasApplyLease {
+		return settledOperation{}, nil
+	}
+	lease, hasOperationLease := storage.OperationLeaseFromContext(ctx)
+	if !hasOperationLease || !lease.Valid() || lease.ApplyID != apply.ID {
+		return settledOperation{}, nil
+	}
+
+	var current string
+	var storedAttempt int
+	err := tx.QueryRowContext(ctx, `
+		SELECT state, attempt FROM apply_operations
+		WHERE id = ? AND apply_id = ? AND lease_token = ?
+		FOR UPDATE`, lease.OperationID, lease.ApplyID, lease.Token).Scan(&current, &storedAttempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		slog.Warn("apply settled without its operation: the drive no longer holds the operation lease, so the operation is left to its current holder",
+			append(apply.LogAttrs(), "operation_id", lease.OperationID, "lease_owner", lease.Owner)...)
+		return settledOperation{}, nil
+	}
+	if err != nil {
+		return settledOperation{}, fmt.Errorf("lock leased apply_operation %d of apply %d to settle it with the apply: %w", lease.OperationID, apply.ID, err)
+	}
+	if state.IsState(current, state.SettledApplyStates...) {
+		slog.Debug("leased operation already settled; it keeps the outcome it recorded",
+			append(apply.LogAttrs(), "operation_id", lease.OperationID, "operation_state", current)...)
+		return settledOperation{}, nil
+	}
+
+	assignments := "state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()"
+	args := []any{apply.State}
+	if state.IsState(apply.State, state.ApplyOperation.Failed) {
+		assignments = "state = ?, error_message = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()"
+		args = append(args, nullString(storedMessage(ctx, "apply_operations.error_message", apply.ErrorMessage, apply.LogAttrs)))
+	}
+	args = append(args, lease.OperationID, lease.Token)
+	if _, err := tx.ExecContext(ctx, `UPDATE apply_operations SET `+assignments+` WHERE id = ? AND lease_token = ?`, args...); err != nil {
+		return settledOperation{}, fmt.Errorf("settle leased apply_operation %d as %s with apply %d: %w", lease.OperationID, apply.State, apply.ID, err)
+	}
+	slog.Info("settled the leased operation with its apply",
+		append(apply.LogAttrs(), "operation_id", lease.OperationID, "operation_state", apply.State, "previous_operation_state", current)...)
+
+	attempt := storage.OperationChangeAttemptFromContext(ctx)
+	return settledOperation{
+		attempt:  attempt,
+		finishes: closesOpenAttempt(attempt, lease.OperationID, current, storedAttempt),
+	}, nil
+}
+
+// closesOpenAttempt reports whether settling an operation found in current
+// state at storedAttempt closes the attempt this drive opened. It mirrors the
+// fence writeOperationFinish puts on a drive's own outcome write: the attempt
+// is this operation's, its dispatch was observed, and the row is still on that
+// attempt and not already finished. A newly admitted retry can still carry the
+// previous attempt's failed_retryable state.
+func closesOpenAttempt(attempt *storage.OperationChangeAttempt, operationID int64, current string, storedAttempt int) bool {
+	if attempt == nil || attempt.OperationID != operationID || !attempt.ObservedDispatch() {
+		return false
+	}
+	if storedAttempt != attempt.Number-1 {
+		return false
+	}
+	if !attempt.Retry && state.IsState(current, state.ApplyOperation.FailedRetryable) {
+		return false
+	}
+	return true
 }
 
 // derivedStateUpdate renders the rollout projection's compare-and-swap over

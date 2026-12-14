@@ -1704,6 +1704,91 @@ func TestApplies(t *testing.T, h Harness) {
 		}
 	})
 
+	// A single-operation drive finishes its schema change on region-a and
+	// records the outcome on the apply. The operation row settles in the same
+	// write, so a follow-up apply on region-a is admitted at once instead of
+	// being refused while the drive is still returning.
+	t.Run("Update_SettlesTheDrivenOperationWithItsApply", func(t *testing.T) {
+		for _, tc := range []struct {
+			outcome string
+			message string
+		}{
+			{outcome: state.Apply.Completed},
+			{outcome: state.Apply.Failed, message: "copy of orders failed"},
+			{outcome: state.Apply.Cancelled},
+		} {
+			t.Run(tc.outcome, func(t *testing.T) {
+				ctx := t.Context()
+				store := h.NewStorage(t)
+				lock := CreateLock(t, store, "apply_settles_op_db", storage.DatabaseTypeMySQL)
+				apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_settles_op", 9320)
+
+				apply.State = tc.outcome
+				apply.ErrorMessage = tc.message
+				require.NoError(t, store.Applies().Update(driveCtx, apply))
+
+				settled, err := store.ApplyOperations().Get(ctx, op.ID)
+				require.NoError(t, err)
+				require.NotNil(t, settled)
+				assert.Equal(t, tc.outcome, settled.State, "the operation settles with its apply")
+				assert.Equal(t, tc.message, settled.ErrorMessage, "the operation records the apply's failure")
+				assert.NotNil(t, settled.CompletedAt, "a settled operation records when it finished")
+				assert.Equal(t, op.LeaseToken, settled.LeaseToken, "the drive still holds the operation it settled")
+
+				require.NoError(t, createApplyOnDeployment(t, store, lock, "apply_settles_op_follow_up", 9321, "region-a"),
+					"a follow-up apply on the deployment is admitted once the apply is settled")
+
+				require.NoError(t, store.ApplyOperations().MarkTerminal(driveCtx, op.ID, tc.outcome),
+					"the drive's own later write of the outcome stays idempotent")
+			})
+		}
+	})
+
+	// A drive that lost its operation lease records the apply's outcome. The
+	// apply write lands under the apply lease, but the operation row belongs to
+	// whoever holds it now, so it is left as it was and keeps its deployment
+	// reserved until that holder settles it.
+	t.Run("Update_LeavesAnOperationTheDriveNoLongerHolds", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "apply_lost_op_lease_db", storage.DatabaseTypeMySQL)
+		apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_lost_op_lease", 9322)
+		staleCtx := storage.WithOperationLease(driveCtx, storage.OperationLease{ApplyID: apply.ID, OperationID: op.ID, Owner: op.LeaseOwner, Token: "stale-token"})
+
+		apply.State = state.Apply.Completed
+		require.NoError(t, store.Applies().Update(staleCtx, apply))
+
+		stored, err := store.Applies().Get(ctx, apply.ID)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, state.Apply.Completed, stored.State, "the apply lease authorizes the apply write")
+		untouched, err := store.ApplyOperations().Get(ctx, op.ID)
+		require.NoError(t, err)
+		require.NotNil(t, untouched)
+		assert.Equal(t, state.ApplyOperation.Running, untouched.State, "an operation the drive no longer holds is left to its holder")
+		assert.Nil(t, untouched.CompletedAt)
+		require.ErrorIs(t, createApplyOnDeployment(t, store, lock, "apply_lost_op_lease_follow_up", 9323, "region-a"), storage.ErrActiveApplyExists,
+			"the unsettled operation keeps its deployment reserved")
+	})
+
+	// A drive that records stopped keeps its operation resumable: only a
+	// settled outcome settles the operation with the apply.
+	t.Run("Update_LeavesTheDrivenOperationOfAStoppedApply", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "apply_stopped_op_db", storage.DatabaseTypeMySQL)
+		apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_stopped_op", 9324)
+
+		apply.State = state.Apply.Stopped
+		require.NoError(t, store.Applies().Update(driveCtx, apply))
+
+		untouched, err := store.ApplyOperations().Get(ctx, op.ID)
+		require.NoError(t, err)
+		require.NotNil(t, untouched)
+		assert.Equal(t, state.ApplyOperation.Running, untouched.State, "a stopped apply leaves its operation for the drive to record")
+		assert.Nil(t, untouched.CompletedAt)
+	})
+
 	// A driver claims a rollout's operation and then loses it, so the operation
 	// is left running with its lease handed back and its heartbeat stale. Its
 	// parent records failed in the meantime. The deployment stays reserved: the
@@ -2774,6 +2859,29 @@ func createStaleRunningApplyWithOperation(t *testing.T, store storage.Storage, l
 	require.NoError(t, err)
 	require.True(t, released)
 	return claimed, op
+}
+
+// createDrivenSingleOperationApply creates a production apply on region-a with
+// one operation, claims both the way a single-operation drive does, and
+// returns them with a context carrying both leases.
+func createDrivenSingleOperationApply(t *testing.T, store storage.Storage, lock *storage.Lock, identifier string, planID int64) (*storage.Apply, *storage.ApplyOperation, context.Context) {
+	t.Helper()
+	ctx := t.Context()
+	apply := CreateApplyWithStateEnvDeployment(t, store, lock, identifier, planID, state.Apply.Pending, "production", "region-a")
+	operationID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{ApplyID: apply.ID, Deployment: "region-a", OperationKey: "schema"})
+	require.NoError(t, err)
+
+	op, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a")
+	require.NoError(t, err)
+	require.NotNil(t, op, "the pending operation under an active parent must be claimable")
+	require.Equal(t, operationID, op.ID)
+	claimed, err := store.Applies().ClaimApplyByID(ctx, apply.ID, "driver-a")
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "a pending apply with an operation row must be claimable")
+
+	driveCtx := storage.WithApplyLease(ctx, claimed.Lease())
+	driveCtx = storage.WithOperationLease(driveCtx, storage.OperationLease{ApplyID: apply.ID, OperationID: op.ID, Owner: op.LeaseOwner, Token: op.LeaseToken})
+	return claimed, op, driveCtx
 }
 
 // createApplyOnDeployment creates a pending production apply on one deployment of
