@@ -1256,6 +1256,59 @@ func TestEngine_CancelledArtifactCleanup(t *testing.T) {
 		"a cancelled schema change's copies are dropped, not quarantined")
 }
 
+// blockedReleaseDeadline bounds how long a release blocked on a metadata lock
+// may take in a test whose release deadline is far shorter.
+const blockedReleaseDeadline = 30 * time.Second
+
+// A cancel that reaches a running schema change drops what it left within a
+// bounded time. When a transaction holds a metadata lock on the shadow table,
+// the DROP waits for it only until the release deadline: the cancel then fails
+// with an error naming that deadline, the waiting DROP is ended on the server,
+// and the shadow table stays where it was rather than vanish later.
+func TestEngine_CancelledArtifactCleanupEndsAtItsDeadline(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+
+	baseTable := "locked_customers"
+	shadow := utils.NewTableName(baseTable)
+	releaseTestCleanup(t, db, baseTable, shadow)
+	for _, name := range []string{baseTable, shadow} {
+		_, err := db.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", sqlescape.EscapeIdentifier(name)))
+		require.NoError(t, err, "create %s", name)
+	}
+
+	holder, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(holder)
+	_, err = holder.ExecContext(t.Context(), "BEGIN")
+	require.NoError(t, err)
+	_, err = holder.ExecContext(t.Context(), fmt.Sprintf("SELECT * FROM %s", sqlescape.EscapeIdentifier(shadow)))
+	require.NoError(t, err, "take a metadata lock on the shadow table")
+	defer func() {
+		_, err := holder.ExecContext(t.Context(), "ROLLBACK")
+		assert.NoError(t, err, "release the metadata lock")
+	}()
+
+	host, username, password, database, err := parseDSN(dsn)
+	require.NoError(t, err)
+	eng := New(Config{})
+	eng.cancelledArtifactReleaseTimeout = 2 * time.Second
+	started := time.Now()
+	err = eng.dropCancelledArtifacts(t.Context(), &runningSchemaChange{
+		database: database,
+		tables:   []string{baseTable},
+		host:     host,
+		username: username,
+		password: password,
+	})
+	require.Error(t, err, "a drop blocked past the deadline must fail the release")
+	assert.Contains(t, err.Error(), "within 2s")
+	assert.Less(t, time.Since(started), blockedReleaseDeadline, "the release must end at its deadline")
+
+	assert.True(t, tableExists(t, db, baseTable), "the live table is never touched")
+	assert.True(t, tableExists(t, db, shadow), "the killed DROP must not take effect")
+}
+
 // Archive tables are maintained outside declarative schema files, so a plan
 // must not propose dropping live archive tables that are absent from Git.
 func TestEngine_Plan_IgnoresArchiveTables(t *testing.T) {
