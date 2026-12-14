@@ -183,10 +183,11 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("never posts a production command", func(t *testing.T) {
-		production := markdownSection(t, policy, "## Production: never post")
-		assert.Contains(t, production, "Never post a production command")
-		assert.Contains(t, skill, "**Production: never post.**")
+	t.Run("hands over production unless the database opted in", func(t *testing.T) {
+		production := markdownSection(t, policy, "## Production: hand over unless the database opted in")
+		assert.Contains(t, production, "Hand the human the exact production command and stop")
+		assert.Contains(t, production, "an `apply` that the database's [agent policy](#the-databases-agent-policy) allows in production")
+		assert.Contains(t, skill, "**Production: hand over unless the database opted in.**")
 	})
 
 	t.Run("never posts an unsafe, skip-revert, override, or forced command", func(t *testing.T) {
@@ -221,7 +222,8 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 		assert.Contains(t, agentPolicy, "it takes effect once that PR merges")
 		assert.Contains(t, agentPolicy, "Don't add it or widen it on your own")
 		assert.Contains(t, agentPolicy, "The policy decides `apply` only")
-		assert.Contains(t, agentPolicy, "never in production")
+		assert.Contains(t, agentPolicy, "warn the user and ask if they are sure")
+		assert.Contains(t, agentPolicy, "no production command other than an `apply` the policy allows")
 		assert.Contains(t, agentPolicy, "If the user says they post every command themselves, that wins over the policy")
 		for _, condition := range schema.AgentApplyConditions() {
 			assert.Contains(t, agentPolicy, "**`"+condition+"`**",
@@ -281,7 +283,10 @@ const (
 	// byAgentPolicy posts or hands over as the database's schemabot.yaml
 	// agent policy says, and without one by who else the database affects.
 	byAgentPolicy disposition = "by the agent policy"
-	inTerminal    disposition = "run in the terminal"
+	// byProductionOptIn hands over unless the database's schemabot.yaml agent
+	// policy lists production, and then posts as that policy says.
+	byProductionOptIn disposition = "hand over unless the agent policy lists production"
+	inTerminal        disposition = "run in the terminal"
 )
 
 // policyRule is one row of the command policy's at-a-glance table.
@@ -296,7 +301,7 @@ type policyRule struct {
 var expectedPolicy = map[string]policyRule{
 	"plan":             {production: postFreely, other: postFreely},
 	"help":             {production: postFreely, other: postFreely},
-	"apply":            {production: handOver, other: byAgentPolicy},
+	"apply":            {production: byProductionOptIn, other: byAgentPolicy},
 	"stop":             {production: handOver, other: byWhoItAffects},
 	"start":            {production: handOver, other: byWhoItAffects},
 	"cutover":          {production: handOver, other: byWhoItAffects},
@@ -451,6 +456,8 @@ func readDisposition(t *testing.T, cell string, production disposition) disposit
 		return byWhoItAffects
 	case strings.HasPrefix(text, "Post freely"):
 		return postFreely
+	case strings.HasPrefix(text, "Hand over, unless the database's [agent policy]"):
+		return byProductionOptIn
 	case strings.HasPrefix(text, "Hand over"):
 		return handOver
 	case strings.HasPrefix(text, "Ask first"):

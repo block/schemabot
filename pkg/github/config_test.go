@@ -1748,16 +1748,16 @@ func TestFetchConfigReadsAndValidatesTheAgentPolicy(t *testing.T) {
 		assert.Equal(t, []string{"approved", "checks_passed"}, config.Agents.Apply.When)
 	})
 
-	t.Run("refuses production", func(t *testing.T) {
+	t.Run("refuses an unknown condition", func(t *testing.T) {
 		client, mux := setupConfigTestGitHubServer(t)
 		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml",
-			"database: orders\ntype: mysql\nagents:\n  apply:\n    environments:\n      - production\n")
+			"database: orders\ntype: mysql\nagents:\n  apply:\n    environments:\n      - production\n    when:\n      - reviewed\n")
 
 		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		_, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
 
 		require.ErrorIs(t, err, ErrInvalidConfig)
-		assert.Contains(t, err.Error(), `invalid schemabot.yaml at schema/schemabot.yaml: agents.apply.environments lists "production"`)
+		assert.Contains(t, err.Error(), `invalid schemabot.yaml at schema/schemabot.yaml: agents.apply.when has unknown condition "reviewed"`)
 	})
 }
 

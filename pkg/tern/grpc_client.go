@@ -4508,29 +4508,54 @@ func explainApplySizeRefusal(err error) error {
 // over the limit anyway is still refused when it is sent (explainApplySizeRefusal).
 const ApplyDispatchReserveBytes = 64 << 10 // 64 KiB
 
-// ApplyRequestSize is the encoded size of the request that dispatches plan as
-// one apply, built the way the dispatch builds it: the plan's schema files, all
-// of its changes, and the fields the plan itself decides. It leaves out what a
-// dispatch adds when it is sent (see ApplyDispatchReserveBytes). A dispatch of
-// part of the plan, such as one shard's operation, carries fewer changes and is
-// no larger; a rollout's table step also restates the plan's changes, which
+// ApplyRequestSize is the encoded size of the largest request that dispatches
+// plan, built the way the dispatch builds it: the plan's schema files, the
+// changes the dispatch carries, and the fields the plan itself decides. It
+// leaves out what a dispatch adds when it is sent (see
+// ApplyDispatchReserveBytes).
+//
+// A dispatch of the whole plan carries every change the plan's namespaces
+// record. A sharded plan is dispatched one shard and table at a time instead,
+// and each of those carries that shard's own change, which can be longer than
+// the change the namespace records when the shards' schemas differ. So the
+// size is the larger of the whole-plan request and the largest one-shard
+// request. A rollout's table step also restates the plan's changes, which
 // this does not count.
 func ApplyRequestSize(plan *storage.Plan) int {
 	target := plan.Target
 	if target == "" {
 		target = plan.Database
 	}
-	return proto.Size(&ternv1.ApplyRequest{
+	// Every field of an apply request encodes on its own, so a request's size
+	// is the size of everything but its changes plus the size of its changes.
+	withoutChanges := proto.Size(&ternv1.ApplyRequest{
 		PlanId:       plan.PlanIdentifier,
 		Database:     plan.Database,
 		Type:         plan.DatabaseType,
-		DdlChanges:   planToProtoTableChanges(plan),
 		SchemaFiles:  schemaFilesToProto(plan.SchemaFiles),
 		Environment:  plan.Environment,
 		Target:       target,
 		IgnoreTables: plan.IgnoreTables(),
 		DropTables:   plan.DropTables(),
 	})
+	largestChanges := proto.Size(&ternv1.ApplyRequest{DdlChanges: planToProtoTableChanges(plan)})
+	for _, shard := range plan.Shards {
+		for _, change := range shard.Changes {
+			namespace := change.Namespace
+			if namespace == "" {
+				namespace = shard.Namespace
+			}
+			size := proto.Size(&ternv1.ApplyRequest{DdlChanges: []*ternv1.TableChange{{
+				TableName:  change.Table,
+				Ddl:        change.DDL,
+				ChangeType: ternconv.OpToChangeType(change.Operation),
+				Namespace:  namespace,
+				Metadata:   change.Metadata,
+			}}})
+			largestChanges = max(largestChanges, size)
+		}
+	}
+	return withoutChanges + largestChanges
 }
 
 func isTerminalRemoteProgressError(err error) bool {

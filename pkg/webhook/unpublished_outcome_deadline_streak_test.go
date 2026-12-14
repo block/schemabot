@@ -136,6 +136,11 @@ func newStreakFixture(t *testing.T, rows []streakRow) *streakFixture {
 			"user": map[string]any{"login": "testuser"},
 		}))
 	})
+	// The fold reads the changed files of a row whose head it read before it
+	// publishes; a PR that changes no files expects no result beyond its row.
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/{pr}/files", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode([]map[string]string{}))
+	})
 	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 555}))

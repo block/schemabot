@@ -135,7 +135,7 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 	if err != nil {
 		return nil, fmt.Errorf("acquire connection to restore %s: %w", req.DropID, err)
 	}
-	defer utils.CloseAndLog(conn)
+	defer closeLockConn(logger, conn)
 
 	locker := namedlock.MySQL{}
 	lockName := serverLockName
@@ -385,7 +385,7 @@ func upgradeLogToMark(ctx context.Context, db *sql.DB, logger *slog.Logger, req 
 			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
 		return nil
 	}
-	if err := upgradeLog(ctx, db, logger); err != nil {
+	if err := upgradeLog(ctx, poolSession{db: db, logger: logger}, logger); err != nil {
 		return fmt.Errorf("upgrade the quarantine log to restore %s: %w", req.DropID, err)
 	}
 	return nil
@@ -402,16 +402,23 @@ func markRestoreState(ctx context.Context, db *sql.DB, logger *slog.Logger, tabl
 	return nil
 }
 
-// serverHasTable reports whether schema.table exists on the server.
-func serverHasTable(ctx context.Context, db *sql.DB, schema, table string) (bool, error) {
-	var found int
-	err := db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
-		schema, table).Scan(&found)
-	if err != nil {
+// serverHasTable reports whether schema.table exists on the server. It reads
+// the table itself rather than information_schema, which hides a table the
+// account cannot access: only the server saying the table or its database
+// does not exist reads as absent, and any other error, a denied read among
+// them, is returned.
+func serverHasTable(ctx context.Context, q rowQuerier, schema, table string) (bool, error) {
+	var probe int
+	err := q.QueryRowContext(ctx, "SELECT 1 FROM "+quoteIdentifier(schema)+"."+quoteIdentifier(table)+" LIMIT 0").Scan(&probe)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return true, nil
+	case isMissingTable(err):
+		return false, nil
+	case err != nil:
 		return false, fmt.Errorf("look up %s.%s: %w", schema, table, err)
 	}
-	return found > 0, nil
+	return true, nil
 }
 
 // checkSameCopies refuses a restore whose checked copies are not the drop's
@@ -445,19 +452,8 @@ func checkSameCopies(req RestoreRequest, copies, landed []Copy) error {
 }
 
 func releaseRestoreLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, req RestoreRequest) {
-	// Release on a context that outlives a cancelled request, so the lock is
-	// not left held on a pooled session.
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, lockName)
-	switch {
-	case err != nil:
-		logger.Warn("pending drops: could not release the cleanup lock after a restore; it is freed when the connection closes",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "lock_name", lockName, "error", err)
-	case !released:
-		logger.Warn("pending drops: the cleanup lock was not held at release after a restore",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "lock_name", lockName)
-	}
+	releaseServerLock(ctx, logger, conn, locker, lockName,
+		"operation", "restore", "database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
 }
 
 // ServerIdentity returns the identity of the server db reaches, the same
