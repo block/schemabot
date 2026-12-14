@@ -337,3 +337,31 @@ func TestACancelledDropNeverLandsLater(t *testing.T) {
 	assert.False(t, result.AlreadyDropped)
 	assert.False(t, tableExists(t, db, Database, name))
 }
+
+// The dropping mark is what lets a retry read a gone copy as a drop that
+// landed, so the DROP never runs without it. A mark that changes no row is
+// accepted only when the record already says the state, as a resumed drop
+// finds it. A record that names another drop refuses the mark rather than
+// reading as marked.
+func TestMarkDropStateRefusesARecordThatNoLongerNamesTheDrop(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, name := quarantineRecordedCopy(t, db, "drop_mark", "drop_users", dayAgo())
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(conn)
+	session, err := newLockedSession(t.Context(), db, conn, slog.Default())
+	require.NoError(t, err)
+	req := dropRequest("drop_mark", name, dropID)
+
+	require.NoError(t, markDropState(t.Context(), session, req, statusDropping))
+	assert.Equal(t, statusDropping, recordedStatus(t, db, name))
+	require.NoError(t, markDropState(t.Context(), session, req, statusDropping), "a record that already says dropping is marked")
+
+	other := req
+	other.DropID = engine.PendingDropID("apply-other", "drop_mark", "drop_users")
+	err = markDropState(t.Context(), session, other, statusDropping)
+	var refused *RefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.ErrorIs(t, refused.Reason, ErrRecordChanged)
+	assert.Equal(t, statusDropping, recordedStatus(t, db, name), "a refused mark changes nothing")
+}

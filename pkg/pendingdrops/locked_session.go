@@ -89,13 +89,20 @@ func (s *lockedSession) QueryContext(ctx context.Context, query string, args ...
 // started takes effect after the caller gave up. Killing the session also
 // frees the lock, which the caller's release then finds not held.
 func (s *lockedSession) exec(ctx context.Context, stmt string, args ...any) error {
+	_, err := s.execResult(ctx, stmt, args...)
+	return err
+}
+
+// execResult runs a statement as exec does and returns its result, for a
+// caller that must check what the statement changed.
+func (s *lockedSession) execResult(ctx context.Context, stmt string, args ...any) (sql.Result, error) {
 	query, err := sqlescape.EscapeSQL(stmt, args...)
 	if err != nil {
-		return fmt.Errorf("format a pending drops statement: %w", err)
+		return nil, fmt.Errorf("format a pending drops statement: %w", err)
 	}
-	_, err = s.conn.ExecContext(ctx, query)
+	result, err := s.conn.ExecContext(ctx, query)
 	if err == nil || ctx.Err() == nil {
-		return err
+		return result, err
 	}
 	err = errors.Join(err, ctx.Err())
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
@@ -103,11 +110,11 @@ func (s *lockedSession) exec(ctx context.Context, stmt string, args ...any) erro
 	if killErr := dbconn.KillSessionAndWait(killCtx, s.db, s.connID); killErr != nil {
 		s.logger.Error("pending drops: a cancelled statement may still be running, because its session could not be confirmed stopped",
 			"pid", s.connID, "error", err, "kill_error", killErr)
-		return errors.Join(err, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, killErr))
+		return nil, errors.Join(err, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, killErr))
 	}
 	s.logger.Info("pending drops: killed the session of a cancelled statement, so it cannot take effect after the caller stopped",
 		"pid", s.connID)
-	return err
+	return nil, err
 }
 
 // serverClock reads the server's UTC clock. The server writes it as text,
