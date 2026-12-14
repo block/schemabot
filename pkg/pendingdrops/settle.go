@@ -90,8 +90,10 @@ type SettleResult struct {
 	// Copy is the copy a landed move made, as the quarantine log records it.
 	// It is zero for any other outcome.
 	Copy Copy
-	// Fenced reports that this settle wrote or marked the fence that keeps
-	// the move from running later.
+	// Fenced reports that this settle wrote or marked the fence. A fence
+	// covers only a move that starts after it and checks the log: a rename
+	// the server already had queued, or one from a move that does not read
+	// the fence, can still land.
 	Fenced bool
 }
 
@@ -152,9 +154,21 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 		logSettle(logger, req, "pending drops: the move was fenced before it started; it renames nothing", SettleNeverMoved)
 		return &SettleResult{Outcome: SettleNeverMoved}, nil
 	}
+	// The source is probed before the copies are read again. A rename the
+	// server still has queued holds the source's metadata lock, so the probe
+	// waits for it, and once it lands the second read finds its copy. RENAME
+	// TABLE is atomic, so a source gone with no copy after the probe is a
+	// table removed outside SchemaBot, never a move still landing.
 	sourcePresent, err := serverHasTable(ctx, session, req.SourceSchema, req.SourceTable)
 	if err != nil {
 		return nil, err
+	}
+	landed, err = landedCopy(ctx, session, req, records)
+	if err != nil {
+		return nil, err
+	}
+	if landed != nil {
+		return settleLanded(ctx, session, logger, req, *landed)
 	}
 	if !sourcePresent && len(records) > 0 {
 		logSettle(logger, req, "pending drops: the move's copy and source table are both gone, removed outside SchemaBot", SettleMissing)
@@ -266,14 +280,49 @@ func landedCopy(ctx context.Context, q rowQuerier, req SettleRequest, records []
 // settleLanded marks the record of a landed move recorded, so every cleaner
 // leaves its copy to the control plane.
 func settleLanded(ctx context.Context, session *lockedSession, logger *slog.Logger, req SettleRequest, record settleRecord) (*SettleResult, error) {
-	if err := session.exec(ctx,
-		"UPDATE %n.%n SET `"+recordedColumn+"` = 1 WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %?",
-		Database, LogTable, record.copied.Table, req.DropID); err != nil {
+	result, err := session.execResult(ctx,
+		"UPDATE %n.%n SET `"+recordedColumn+"` = 1 WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %? AND "+statusColumn+" = %?",
+		Database, LogTable, record.copied.Table, req.DropID, statusQuarantined)
+	if err != nil {
 		return nil, fmt.Errorf("mark the %s.%s record of %s recorded: %w", Database, LogTable, record.copied.Table, err)
+	}
+	if err := checkRecordedMarkLanded(ctx, session, req, record, result); err != nil {
+		return nil, err
 	}
 	logger.Info("pending drops: settled a move that landed; its copy is recorded",
 		append(settleAttrs(req), "quarantine_table", record.copied.Table, "apply_id", record.copied.ApplyIdentifier)...)
 	return &SettleResult{Outcome: SettleMoved, Copy: record.copied}, nil
+}
+
+// checkRecordedMarkLanded confirms the recorded mark is on the copy's record.
+// MySQL counts only the rows a write changes, so a record a settle already
+// marked reports none; it is read back, and anything but a quarantined record
+// marked recorded refuses the settle.
+func checkRecordedMarkLanded(ctx context.Context, session *lockedSession, req SettleRequest, record settleRecord, result sql.Result) error {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read the rows the recorded mark of %s.%s changed: %w", Database, record.copied.Table, err)
+	}
+	if affected > 0 {
+		return nil
+	}
+	var marked int
+	var status string
+	err = session.QueryRowContext(ctx,
+		"SELECT `"+recordedColumn+"`, "+statusColumn+" FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ? AND "+dropIdentifierColumn+" = ?",
+		record.copied.Table, req.DropID).Scan(&marked, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("settle the move of %s.%s: the log no longer records its copy %s: %w",
+			req.SourceSchema, req.SourceTable, record.copied.Table, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
+	}
+	if err != nil {
+		return fmt.Errorf("read back the %s.%s record of %s: %w", Database, LogTable, record.copied.Table, err)
+	}
+	if marked != 1 || status != statusQuarantined {
+		return fmt.Errorf("settle the move of %s.%s: the log records its copy %s %s, recorded %d: %w",
+			req.SourceSchema, req.SourceTable, record.copied.Table, status, marked, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
+	}
+	return nil
 }
 
 // actedOn returns a record a restore or drop has marked, or nil. Such a
@@ -306,10 +355,22 @@ func fenced(records []settleRecord) bool {
 // name its copy, so the next move of the drop ID and source table finds it.
 func fenceMove(ctx context.Context, session *lockedSession, logger *slog.Logger, req SettleRequest, records []settleRecord) error {
 	if len(records) > 0 {
-		if err := session.exec(ctx,
+		// Every record was read quarantined under the lock, so the fence must
+		// change each one. Fewer means the log changed under the lock, and
+		// the move is not reported fenced.
+		result, err := session.execResult(ctx,
 			"UPDATE %n.%n SET "+statusColumn+" = %? WHERE "+dropIdentifierColumn+" = %? AND source_schema = %? AND source_table = %? AND "+statusColumn+" = %?",
-			Database, LogTable, statusFenced, req.DropID, req.SourceSchema, req.SourceTable, statusQuarantined); err != nil {
+			Database, LogTable, statusFenced, req.DropID, req.SourceSchema, req.SourceTable, statusQuarantined)
+		if err != nil {
 			return fmt.Errorf("fence the %s.%s records of the move of %s.%s: %w", Database, LogTable, req.SourceSchema, req.SourceTable, err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("read the rows the fence of the move of %s.%s changed: %w", req.SourceSchema, req.SourceTable, err)
+		}
+		if affected != int64(len(records)) {
+			return fmt.Errorf("fence the move of %s.%s: fenced %d of its %d records: %w",
+				req.SourceSchema, req.SourceTable, affected, len(records), &RefusedError{Reason: ErrRecordChanged})
 		}
 		return nil
 	}

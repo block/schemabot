@@ -42,6 +42,9 @@ var (
 	// ErrCleanupDryRun means the deployment logs expired copies and keeps
 	// them.
 	ErrCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
+	// ErrServerChanged means the target reached a server other than the one
+	// the caller expects to hold the copy.
+	ErrServerChanged = errors.New("the target reached a server other than the expected one")
 )
 
 // CleanupMode is what a deployment does with a copy once its retention
@@ -77,6 +80,10 @@ type DropRequest struct {
 	// Cleanup is what the deployment does with an expired copy. Only
 	// CleanupDrops drops one.
 	Cleanup CleanupMode
+	// ExpectedServerIdentity, when set, is the server identity the caller
+	// expects the copy's server to have. The drop refuses on any other
+	// server, checked on the connection that holds the cleanup lock.
+	ExpectedServerIdentity string
 }
 
 // DropResult reports what a drop did.
@@ -107,12 +114,18 @@ type dropRecord struct {
 // drop. It refuses, changing nothing, when the deployment's cleanup is not
 // drops, the quarantine holds no such copy, the log does not record it as
 // the caller's recorded copy of the drop, its name carries no quarantine time,
-// or it is younger than the retention by the server's clock.
+// or it is younger than the retention by the server's clock. It also refuses
+// when the caller expects another server than the one the lock is held on.
 func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest) (*DropResult, error) {
 	if err := validateDropRequest(req); err != nil {
 		return nil, err
 	}
+	// Cleanup is checked before retention, so a deployment that drops
+	// nothing is refused as such even when it reports no retention.
 	if err := checkCleanupDrops(req); err != nil {
+		return nil, err
+	}
+	if err := validateDropRetention(req); err != nil {
 		return nil, err
 	}
 	conn, err := db.Conn(ctx)
@@ -131,6 +144,9 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 		return nil, fmt.Errorf("drop %s.%s after waiting %s for the cleanup lock %s: %w", Database, req.Table, restoreLockWait, lockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	defer releaseDropLock(ctx, logger, conn, locker, lockName, req)
+	if err := checkDropServer(ctx, conn, req); err != nil {
+		return nil, err
+	}
 	session, err := newLockedSession(ctx, db, conn, logger)
 	if err != nil {
 		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
@@ -178,8 +194,7 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 	return result, nil
 }
 
-// validateDropRequest rejects a request that does not name one copy, or that
-// carries no retention to tell its age against.
+// validateDropRequest rejects a request that does not name one copy.
 func validateDropRequest(req DropRequest) error {
 	switch {
 	case req.Table == "":
@@ -188,8 +203,32 @@ func validateDropRequest(req DropRequest) error {
 		return fmt.Errorf("drop pending drop %s.%s: drop identifier is required", Database, req.Table)
 	case req.SourceSchema == "":
 		return fmt.Errorf("drop pending drop %s.%s: source schema is required", Database, req.Table)
-	case req.Retention <= 0:
+	}
+	return nil
+}
+
+// validateDropRetention rejects a request that carries no retention to tell
+// the copy's age against.
+func validateDropRetention(req DropRequest) error {
+	if req.Retention <= 0 {
 		return fmt.Errorf("drop pending drop %s.%s: a positive retention is required, got %s", Database, req.Table, req.Retention)
+	}
+	return nil
+}
+
+// checkDropServer refuses a drop whose caller expects another server than the
+// one conn reached. conn holds the cleanup lock and the drop runs on it, so
+// the check names the server the drop would change.
+func checkDropServer(ctx context.Context, conn rowQuerier, req DropRequest) error {
+	if req.ExpectedServerIdentity == "" {
+		return nil
+	}
+	var identity string
+	if err := conn.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&identity); err != nil {
+		return fmt.Errorf("read the server identity to drop %s.%s: %w", Database, req.Table, err)
+	}
+	if identity != req.ExpectedServerIdentity {
+		return fmt.Errorf("drop %s.%s: expected server %s, reached %s: %w", Database, req.Table, req.ExpectedServerIdentity, identity, &RefusedError{Reason: ErrServerChanged})
 	}
 	return nil
 }
