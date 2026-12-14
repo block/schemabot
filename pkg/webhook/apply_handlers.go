@@ -858,11 +858,11 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	var commentID int64
 	var postErr error
 	if runsMemberWork {
-		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, func() (int64, error) {
+		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
 			return h.postCommentReportingID(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		}, shownAttrs...)
 	} else {
-		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, func() (int64, error) {
+		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
 			if id := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); id != 0 {
 				return id, nil
 			}
