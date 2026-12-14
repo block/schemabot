@@ -879,6 +879,15 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		assert.Equal(t, storage.WebhookCommandCommentAutomaticApply, second.CommandProgress.CommentKind)
 		assert.NotNil(t, second.CommandProgress.HandedOverAt, "the next claim sees the hand-over to the apply")
 
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, second.ID, second.LeaseToken, storage.WebhookCommandCommentPendingConfirmation))
+		loaded, err = events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
+		require.NoError(t, err)
+		require.NotNil(t, loaded.CommandProgress)
+		assert.Equal(t, storage.WebhookCommandCommentPendingConfirmation, loaded.CommandProgress.CommentKind)
+		assert.Nil(t, loaded.CommandProgress.CommentPostedAt, "a new attempt to post is not the comment an earlier attempt posted")
+		assert.Zero(t, loaded.CommandProgress.CommentID)
+		assert.NotNil(t, loaded.CommandProgress.HandedOverAt, "starting a post keeps the hand-over")
+
 		replanned := storage.WebhookCommandPlan{PlanID: "plan-p2", LockOwner: "block/example#123"}
 		require.NoError(t, events.RecordCommandPlan(ctx, second.ID, second.LeaseToken, replanned))
 		loaded, err = events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
