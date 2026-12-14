@@ -16,12 +16,12 @@ import (
 func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 	database := ui.TerminalSafeLine(resp.Database)
 	environment := ui.TerminalSafeLine(resp.Environment)
-	servers := "the server"
+	servers := "the server that hosts"
 	if len(resp.Targets) > 1 {
-		servers = "the servers"
+		servers = "the servers that host"
 	}
 	if !anyPendingDropCopies(resp) {
-		fmt.Printf("No quarantined tables on %s for %s (%s).\n", servers, database, environment)
+		fmt.Printf("No quarantined tables on %s %s (%s).\n", servers, database, environment)
 		for _, target := range resp.Targets {
 			if !target.QuarantineEnabled {
 				fmt.Printf("Pending drops is off%s, so DROP TABLE runs as written.\n", targetSuffix(resp, target))
@@ -30,13 +30,14 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 		return
 	}
 
+	// The header names the server rather than the database: its quarantine
+	// holds every database's copies, and each copy's Source line says which
+	// database it came from.
 	if len(resp.Targets) == 1 {
 		copies := len(resp.Targets[0].Copies)
-		fmt.Printf("Pending drops on the server for %s (%s): %d %s\n", database, environment, copies, quarantinedTables(copies))
-		fmt.Println("The quarantine belongs to the server, so it can hold other databases' tables.")
+		fmt.Printf("Pending drops on %s %s (%s): %d %s\n", servers, database, environment, copies, quarantinedTables(copies))
 	} else {
-		fmt.Printf("Pending drops on the servers for %s (%s)\n", database, environment)
-		fmt.Println("The quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.")
+		fmt.Printf("Pending drops on %s %s (%s)\n", servers, database, environment)
 	}
 	for i, target := range resp.Targets {
 		// Each copy ends with a blank line, so a target after one that listed
