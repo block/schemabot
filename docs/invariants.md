@@ -1569,8 +1569,11 @@ drop's copies only while it holds the drop's lease, proven under the drop's row 
 whose lease another has taken changes nothing. *Enforced:* `createStoredApply`
 (`pkg/api/plan_handlers.go`), which alone sets `RecordsPendingDrops`; `insertPendingDrops` in
 `CreateWithGroupedOperations`, the only create path that accepts `RecordsPendingDrops`
-(`pkg/storage/internal/sqlstore/applies.go`); `recordPendingDropCopies`, which the task `Update`
-runs in its own transaction (`pkg/storage/internal/sqlstore/pending_drop_copies.go`); and
+(`pkg/storage/internal/sqlstore/applies.go`); `recordPendingDropCopies`, which every write that ends a task runs in
+that write's transaction: the task `Update`, retryable expiry and ended-operation settlement through
+`recordCopiesOfEndedTasks`, and the stranded-task reapers through `settleTask`
+(`pkg/storage/internal/sqlstore/pending_drop_copies.go`, `tasks.go`, `applies.go`,
+`ended_operation_applies.go`); and
 `ClaimNext` and `underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
 
 ## Control operations (CO)

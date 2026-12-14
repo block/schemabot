@@ -137,6 +137,47 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		assert.Nil(t, copies[0].QuarantinedAt, "a copy reported without a time is recorded without one")
 	})
 
+	// Expiry ends an apply's open tasks in bulk, and records the copies its
+	// DROP TABLE tasks moved in the same transaction. Here a grouped poll
+	// recorded `20261213040506789_orders` on a running task, then the apply
+	// spent its retry budget. Expiry fails the task, and the copy's row reads
+	// quarantined rather than expected.
+	t.Run("ExpiryRecordsTheCopiesOfTheTasksItEnds", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-expire", state.Apply.FailedRetryable)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-expire", "shop", "orders", state.Task.Running)),
+		})
+		finishDropTask(t, store, "t-expire", state.Task.Running, []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			DropID: engine.PendingDropID("apply-pd-expire", "shop", "orders"),
+		}})
+		apply.ID = applyID
+		for range storage.MaxRecoveryAttempts {
+			claimed, err := store.Applies().ClaimApplyByID(ctx, applyID, "test-driver")
+			require.NoError(t, err)
+			require.NotNil(t, claimed)
+			lease := storage.ApplyLease{ApplyID: claimed.ID, Owner: claimed.LeaseOwner, Token: claimed.LeaseToken}
+			claimed.State = state.Apply.FailedRetryable
+			require.NoError(t, store.Applies().Update(storage.WithApplyLease(ctx, lease), claimed))
+			released, err := store.Applies().ReleaseClaim(ctx, lease)
+			require.NoError(t, err)
+			require.True(t, released)
+		}
+
+		expired, err := store.Applies().ExpireRetryable(ctx, endedOperationStopTypes, 10)
+		require.NoError(t, err)
+		require.Len(t, expired, 1)
+		task, err := store.Tasks().Get(ctx, "t-expire")
+		require.NoError(t, err)
+		assert.Equal(t, state.Task.Failed, task.State)
+		copies := pendingDropCopies(t, store, applyID)
+		require.Len(t, copies, 1)
+		assert.Equal(t, storage.PendingDropTargetQuarantined, copies[0].State, "expiry records the copy the task moved")
+		assert.Equal(t, "20261213040506789_orders", copies[0].QuarantineTable)
+	})
+
 	// The task's end and its copies land together or not at all. Here the
 	// copy's name is longer than the copy column holds, so recording the copy
 	// fails after the task's UPDATE succeeded. The write returns the error,

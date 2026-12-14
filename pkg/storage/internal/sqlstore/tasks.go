@@ -1265,7 +1265,7 @@ func (s *taskStore) reapStrandedRetryableTask(ctx context.Context, task *storage
 	args := []any{state.Task.Failed, task.ID, state.Task.FailedRetryable}
 	args = append(args, parentGateArgs...)
 
-	result, err := s.db.ExecContext(ctx, `
+	settled, err := s.settleTask(ctx, task, `
 		UPDATE tasks
 		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
 		WHERE id = ? AND state = ?
@@ -1276,12 +1276,7 @@ func (s *taskStore) reapStrandedRetryableTask(ctx context.Context, task *storage
 		return false, fmt.Errorf("reap stranded retryable task %s (table %q): %w",
 			task.TaskIdentifier, task.TableName, err)
 	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("read reaped rows for stranded retryable task %s (table %q): %w",
-			task.TaskIdentifier, task.TableName, err)
-	}
-	if changed == 0 {
+	if !settled {
 		return false, nil
 	}
 
@@ -1294,6 +1289,49 @@ func (s *taskStore) reapStrandedRetryableTask(ctx context.Context, task *storage
 		task.CompletedAt = &now
 	}
 	return true, nil
+}
+
+// settleTask runs a reaper's guarded write that ends one task and reports
+// whether it landed. A DROP TABLE task's end records the copies it moved in
+// the same transaction, as Update records them, so a reaped task never reads
+// as finished without its copies (OW-12).
+func (s *taskStore) settleTask(ctx context.Context, task *storage.Task, statement string, args ...any) (bool, error) {
+	if !isDropTableTask(task) {
+		result, err := s.db.ExecContext(ctx, statement, args...)
+		if err != nil {
+			return false, err
+		}
+		return taskWriteLanded(result)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin the write that ends the task with its moved copies: %w", err)
+	}
+	defer rollbackTx(ctx, tx, "end task with its moved copies")
+	result, err := tx.ExecContext(ctx, statement, args...)
+	if err != nil {
+		return false, err
+	}
+	landed, err := taskWriteLanded(result)
+	if err != nil || !landed {
+		return false, err
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, []int64{task.ID}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit the write that ends the task with its moved copies: %w", err)
+	}
+	return true, nil
+}
+
+// taskWriteLanded reports whether a guarded task write changed its row.
+func taskWriteLanded(result sql.Result) (bool, error) {
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read the rows the write changed: %w", err)
+	}
+	return changed > 0, nil
 }
 
 // strandedActiveTaskReaperLockName is the advisory lock that elects one
@@ -1510,7 +1548,7 @@ func (s *taskStore) reapStrandedActiveTask(ctx context.Context, task *storage.Ta
 	args = append(args, task.ID, task.State)
 	args = append(args, parentGateArgs...)
 
-	result, err := s.db.ExecContext(ctx, `
+	settled, err := s.settleTask(ctx, task, `
 		UPDATE tasks
 		SET `+setClause+`, updated_at = NOW()
 		WHERE id = ? AND state = ?
@@ -1522,12 +1560,7 @@ func (s *taskStore) reapStrandedActiveTask(ctx context.Context, task *storage.Ta
 		return false, fmt.Errorf("reap stranded active task %s (table %q) from %s parent apply: %w",
 			task.TaskIdentifier, task.TableName, parent.State, err)
 	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("read reaped rows for stranded active task %s (table %q): %w",
-			task.TaskIdentifier, task.TableName, err)
-	}
-	if changed == 0 {
+	if !settled {
 		return false, nil
 	}
 

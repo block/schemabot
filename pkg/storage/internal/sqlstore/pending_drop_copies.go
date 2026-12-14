@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/block/spirit/pkg/utils"
+
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -20,6 +23,72 @@ import (
 // pending drop rows.
 func recordsPendingDropCopies(task *storage.Task) bool {
 	return isDropTableTask(task) && state.IsTerminalTaskState(task.State)
+}
+
+// openDropTaskIDs reads the IDs of the open DROP TABLE tasks that hold moved
+// copies among the tasks scope selects. A write that ends tasks in bulk reads
+// them first, in its own transaction, so it can record their copies after it
+// ends them. scope is a condition on the tasks table and scopeArgs its
+// arguments.
+func openDropTaskIDs(ctx context.Context, tx *rebindTx, scope string, scopeArgs ...any) ([]int64, error) {
+	args := append([]any{ddl.StatementTypeToOp(ddl.StatementDropTable)}, stringArgs(state.TerminalTaskStates)...)
+	args = append(args, scopeArgs...)
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id FROM tasks
+		WHERE ddl_action = ? AND state NOT IN (%s) AND moved_copies IS NOT NULL AND %s
+		ORDER BY id`, placeholders(len(state.TerminalTaskStates)), scope), args...)
+	if err != nil {
+		return nil, fmt.Errorf("read open DROP TABLE tasks with moved copies: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan open DROP TABLE task with moved copies: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read open DROP TABLE tasks with moved copies: %w", err)
+	}
+	return ids, nil
+}
+
+// recordCopiesOfEndedTasks records the copies of each listed task that the
+// transaction has ended, so a write that ends tasks outside Update records
+// what they moved in the same transaction. A listed task the write left open
+// records nothing: its end, when it comes, records its copies.
+func recordCopiesOfEndedTasks(ctx context.Context, tx *rebindTx, dialect Dialect, identity identityInserter, taskIDs []int64) error {
+	if len(taskIDs) == 0 {
+		return nil
+	}
+	args := make([]any, len(taskIDs))
+	for i, id := range taskIDs {
+		args[i] = id
+	}
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT `+taskColumns+` FROM tasks WHERE id IN (%s) ORDER BY id`, placeholders(len(taskIDs))), args...)
+	if err != nil {
+		return fmt.Errorf("read %d ended tasks to record the copies they moved: %w", len(taskIDs), err)
+	}
+	// The rows close before the copies are recorded, because the recording
+	// queries run on the same transaction connection.
+	tasks, err := scanTasks(rows)
+	utils.CloseAndLog(rows)
+	if err != nil {
+		return fmt.Errorf("read %d ended tasks to record the copies they moved: %w", len(taskIDs), err)
+	}
+	for _, task := range tasks {
+		if !recordsPendingDropCopies(task) {
+			slog.DebugContext(ctx, "DROP TABLE task is still open after the write; its end records its copies",
+				append(task.LogAttrs(), "task_state", task.State)...)
+			continue
+		}
+		if err := recordPendingDropCopies(ctx, tx, dialect, identity, task); err != nil {
+			return fmt.Errorf("end task %d (%s): %w", task.ID, task.TaskIdentifier, err)
+		}
+	}
+	return nil
 }
 
 // pendingDropOperation is the apply operation a task ran under: the
@@ -107,18 +176,20 @@ func recordPendingDropCopy(ctx context.Context, tx *rebindTx, dialect Dialect, i
 	var pendingDropID int64
 	err := tx.QueryRowContext(ctx, `SELECT id FROM pending_drops WHERE drop_identifier = ? AND apply_id = ? FOR UPDATE`, dropID, task.ApplyID).Scan(&pendingDropID)
 	if errors.Is(err, sql.ErrNoRows) {
-		slog.DebugContext(ctx, "this plane records no pending drop for the copy; its deployment's cleaner keeps it", attrs...)
-		return nil
+		return logUnrecordedCopy(ctx, tx, task, moved, attrs)
 	}
 	if err != nil {
 		return fmt.Errorf("lock pending drop %s to record copy %s of task %s: %w", dropID, moved.QuarantineTable, task.TaskIdentifier, err)
 	}
 
+	// The copy row is read FOR UPDATE so its state is the committed one, not
+	// the snapshot an earlier read in this transaction took.
 	var targetID int64
 	var targetState, quarantineTable string
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, state, quarantine_table FROM pending_drop_targets
-		WHERE pending_drop_id = ? AND deployment = ? AND target = ? AND operation_key = ?`,
+		WHERE pending_drop_id = ? AND deployment = ? AND target = ? AND operation_key = ?
+		FOR UPDATE`,
 		pendingDropID, op.deployment, op.target, op.operationKey).Scan(&targetID, &targetState, &quarantineTable)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -144,15 +215,44 @@ func recordPendingDropCopy(ctx context.Context, tx *rebindTx, dialect Dialect, i
 		slog.DebugContext(ctx, "moved copy already recorded as a pending drop", append(attrs, "recorded_state", targetState)...)
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 		UPDATE pending_drop_targets
 		SET source_schema = ?, quarantine_table = ?, quarantined_at = ?, state = ?, updated_at = `+dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE id = ? AND state = ?`,
 		moved.SourceSchema, moved.QuarantineTable, quarantinedAtValue(moved), storage.PendingDropTargetQuarantined,
-		targetID, storage.PendingDropTargetExpected); err != nil {
+		targetID, storage.PendingDropTargetExpected)
+	if err != nil {
 		return fmt.Errorf("record copy %s of pending drop %s for task %s: %w", moved.QuarantineTable, dropID, task.TaskIdentifier, err)
 	}
+	landed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read the result of recording copy %s of pending drop %s for task %s: %w", moved.QuarantineTable, dropID, task.TaskIdentifier, err)
+	}
+	if landed == 0 {
+		// The row is locked and read expected above, so the guarded write
+		// cannot miss it. A miss means the copy is not recorded, and the task's
+		// end must not land without it.
+		return fmt.Errorf("record copy %s of pending drop %s for task %s: the copy row left expected under its lock", moved.QuarantineTable, dropID, task.TaskIdentifier)
+	}
 	slog.InfoContext(ctx, "recorded moved copy as a pending drop", attrs...)
+	return nil
+}
+
+// logUnrecordedCopy logs a copy whose drop has no pending_drops row on this
+// plane. An apply that records no drops is the expected case. An apply that
+// records other drops but none under this copy's drop ID means the engine
+// named the drop differently from admission, so the copy goes untracked.
+func logUnrecordedCopy(ctx context.Context, tx *rebindTx, task *storage.Task, moved engine.MovedCopy, attrs []any) error {
+	var recorded int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_drops WHERE apply_id = ?`, task.ApplyID).Scan(&recorded); err != nil {
+		return fmt.Errorf("count the pending drops of task %s's apply to place copy %s: %w", task.TaskIdentifier, moved.QuarantineTable, err)
+	}
+	if recorded == 0 {
+		slog.DebugContext(ctx, "this plane records no pending drop for the copy; its deployment's cleaner keeps it", attrs...)
+		return nil
+	}
+	slog.WarnContext(ctx, "the apply records pending drops but none under the copy's drop ID; the copy is not tracked and its deployment's cleaner keeps it",
+		append(attrs, "apply_pending_drops", recorded)...)
 	return nil
 }
 

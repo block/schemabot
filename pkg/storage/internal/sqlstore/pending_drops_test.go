@@ -5,11 +5,14 @@ package sqlstore
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/storagetest"
 )
@@ -62,4 +65,94 @@ func TestMySQLPendingDropConfirmClaimStaysIndexed(t *testing.T) {
 		"the claim must find the expected copies on the copy state index: %s", plan)
 	assert.NotContains(t, plan, "Index scan on d using PRIMARY",
 		"the claim must not walk every drop by its key: %s", plan)
+}
+
+// A reaper that ends a stranded DROP TABLE task records the copy the task
+// moved, in the write that ends it. Here a grouped poll recorded
+// `20261213040506789_orders` on the task, the driver went away, and the
+// parent apply settled. The active reaper ends a running task with the
+// parent's verdict, and the retryable reaper hardens a failed_retryable task
+// to failed. Either way the copy's admitted row reads quarantined with the
+// copy's name, so the confirm arm never reads the drop as one that moved
+// nothing.
+func TestPendingDropStore_ReapersRecordTheCopiesOfTheTasksTheyEnd(t *testing.T) {
+	tests := []struct {
+		name          string
+		parentState   string
+		taskState     string
+		parentQuiet   time.Duration
+		wantTaskState string
+		reap          func(t *testing.T, store *Storage) []*storage.ReapedTask
+	}{
+		{
+			name: "active reaper", parentState: state.Apply.Completed, taskState: state.Task.Running,
+			parentQuiet: strandedActiveParentQuiescence, wantTaskState: state.Task.Completed,
+			reap: func(t *testing.T, store *Storage) []*storage.ReapedTask {
+				reaped, err := store.tasks.reapStrandedActive(t.Context(), 10)
+				require.NoError(t, err)
+				return reaped
+			},
+		},
+		{
+			name: "retryable reaper", parentState: state.Apply.Failed, taskState: state.Task.FailedRetryable,
+			parentQuiet: strandedRetryableQuiescence, wantTaskState: state.Task.Failed,
+			reap: func(t *testing.T, store *Storage) []*storage.ReapedTask {
+				reaped, err := store.tasks.reapStrandedRetryable(t.Context(), 10)
+				require.NoError(t, err)
+				return reaped
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearTables(t)
+			ctx := t.Context()
+			store := NewMySQL(testDB)
+			lock := createTestLock(t, store, "pd_reap_db", "mysql")
+			apply := &storage.Apply{
+				ApplyIdentifier: "apply-pd-reap", LockID: lock.ID, PlanID: 1,
+				Database: lock.DatabaseName, DatabaseType: lock.DatabaseType,
+				Repository: lock.Repository, PullRequest: lock.PullRequest,
+				Environment: "staging", Deployment: "primary", Engine: storage.EngineSpirit,
+				State: tt.parentState, RecordsPendingDrops: true,
+			}
+			now := time.Now()
+			task := &storage.Task{
+				TaskIdentifier: "task-pd-reap", PlanID: 1,
+				Database: lock.DatabaseName, DatabaseType: lock.DatabaseType, Engine: storage.EngineSpirit,
+				Repository: lock.Repository, PullRequest: lock.PullRequest, Environment: "staging",
+				State: tt.taskState, Namespace: "shop", TableName: "orders",
+				DDL: "DROP TABLE `orders`", DDLAction: "drop", CreatedAt: now, UpdatedAt: now,
+			}
+			applyID, err := store.Applies().CreateWithGroupedOperations(ctx, apply, []*storage.ApplyOperationWithTasks{{
+				Operation: &storage.ApplyOperation{Deployment: "primary", Target: "db-a", State: state.ApplyOperation.Pending},
+				Tasks:     []*storage.Task{task},
+			}})
+			require.NoError(t, err)
+
+			stored, err := store.Tasks().Get(ctx, "task-pd-reap")
+			require.NoError(t, err)
+			stored.MovedCopies = []engine.MovedCopy{{
+				SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops",
+				QuarantineTable: "20261213040506789_orders",
+				DropID:          engine.PendingDropID("apply-pd-reap", "shop", "orders"),
+			}}
+			require.NoError(t, store.Tasks().Update(ctx, stored))
+			backdateApplyUpdatedAt(t, applyID, tt.parentQuiet+time.Minute)
+			backdateTaskUpdatedAt(t, "task-pd-reap", strandedActiveTaskQuiescence+time.Minute)
+
+			reaped := tt.reap(t, store)
+			require.Len(t, reaped, 1)
+			assertTaskState(t, store, "task-pd-reap", tt.wantTaskState)
+
+			drops, err := store.PendingDrops().ListByApply(ctx, applyID)
+			require.NoError(t, err)
+			require.Len(t, drops, 1)
+			copies, err := store.PendingDrops().ListTargets(ctx, drops[0].ID)
+			require.NoError(t, err)
+			require.Len(t, copies, 1)
+			assert.Equal(t, storage.PendingDropTargetQuarantined, copies[0].State, "the reaper's write records the copy the task moved")
+			assert.Equal(t, "20261213040506789_orders", copies[0].QuarantineTable)
+		})
+	}
 }

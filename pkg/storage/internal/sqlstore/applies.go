@@ -3622,6 +3622,13 @@ func (s *applyStore) expireRetryable(ctx context.Context, endedOperationStopType
 	// sequential drive resolves the tables queued behind a failed one. Marking
 	// it failed instead would misattribute the failure to a table that did no
 	// work.
+	// The DROP TABLE tasks these writes end record the copies they moved here,
+	// as Update records them, so expiry never leaves a task ended without its
+	// copies (OW-12).
+	endingDropTasks, err := openDropTaskIDs(ctx, tx, fmt.Sprintf("apply_id IN (%s)", placeholders(len(applyIDs))), applyIDs...)
+	if err != nil {
+		return nil, fmt.Errorf("expire retryable applies: %w", err)
+	}
 	cancelArgs := []any{state.Task.Cancelled, state.Task.Pending}
 	cancelArgs = append(cancelArgs, applyIDs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
@@ -3643,6 +3650,9 @@ func (s *applyStore) expireRetryable(ctx context.Context, endedOperationStopType
 	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(applyIDs))), taskArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("expire retryable tasks: %w", err)
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, endingDropTasks); err != nil {
+		return nil, fmt.Errorf("expire retryable applies: %w", err)
 	}
 
 	// Terminalize the apply's retryable operation rows alongside the apply: once
@@ -3863,6 +3873,10 @@ func (s *applyStore) expireRetryableOperations(ctx context.Context, limit int) (
 	// anything else still open is failed. A sibling's tasks are never reached,
 	// because every task under a multi-operation apply carries the operation it
 	// belongs to.
+	endingDropTasks, err := openDropTaskIDs(ctx, tx, fmt.Sprintf("apply_operation_id IN (%s)", placeholders(len(operationIDs))), operationIDs...)
+	if err != nil {
+		return nil, fmt.Errorf("expire retryable operations: %w", err)
+	}
 	cancelArgs := []any{state.Task.Cancelled, state.Task.Pending}
 	cancelArgs = append(cancelArgs, operationIDs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
@@ -3884,6 +3898,9 @@ func (s *applyStore) expireRetryableOperations(ctx context.Context, limit int) (
 	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(operationIDs))), taskArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("expire tasks of retryable operations: %w", err)
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, endingDropTasks); err != nil {
+		return nil, fmt.Errorf("expire retryable operations: %w", err)
 	}
 
 	opArgs := []any{state.ApplyOperation.Failed, state.ApplyOperation.FailedRetryable}
