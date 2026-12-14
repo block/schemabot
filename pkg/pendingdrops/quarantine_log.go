@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/utils"
 
@@ -123,13 +122,18 @@ type rowQuerier interface {
 // moved with each table's drop identifier as recorded. Each table in moved
 // carries the identifier its caller derived (engine.PendingDropID), the same
 // on every target of the apply. It creates the pending drops database and the
-// log when they are missing.
+// log when they are missing. It writes under the server's cleanup lock and
+// refuses a move a settle has fenced with ErrMoveFenced, as Quarantine does;
+// Quarantine records and renames under one hold of the lock.
 //
-// Record before the RENAME, not after it returns: a RENAME a stopped schema
-// change abandoned can still land on the server, and a record written only on
-// success would leave that copy unexplained. A record whose RENAME never landed
-// names a copy that does not exist, which every reader checks for, and the
-// cleaner removes it once the copy's retention has passed.
+// It renames nothing, and its hold of the lock ends when it returns, so it
+// must never be paired with a rename: a settle could run between the record
+// and the rename and read the move as never run. A move goes through
+// Quarantine, which records and renames under one hold. This records an
+// attempt whose rename SchemaBot does not issue itself, such as an earlier
+// attempt's rename a test replays. A record whose rename never landed names a
+// copy that does not exist, which every reader checks for, and the cleaner
+// removes it once the copy's retention has passed.
 //
 // Recording the same destinations again is accepted when each existing record
 // names the same apply and source, so a caller that retries after an ambiguous
@@ -137,25 +141,47 @@ type rowQuerier interface {
 // first attempt recorded. A destination already recorded for another apply or
 // another source is refused: two moves must not claim one copy.
 func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, applyIdentifier string, moved []QuarantinedTable, now time.Time) ([]QuarantinedTable, error) {
-	if applyIdentifier == "" {
-		return nil, errors.New("record quarantines: apply identifier is required")
-	}
-	for _, table := range moved {
-		if table.DropID == "" {
-			return nil, fmt.Errorf("record quarantine of %s.%s as %s: drop identifier is required", table.SchemaName, table.TableName, table.QuarantineTable)
-		}
+	if err := validateIntents(applyIdentifier, moved); err != nil {
+		return nil, err
 	}
 	if len(moved) == 0 {
 		return nil, nil
 	}
-	if err := ensureLogTable(ctx, poolSession{db: db, logger: logger}, logger); err != nil {
+	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "record quarantines")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return recordIntents(ctx, session, logger, applyIdentifier, moved, now)
+}
+
+// validateIntents rejects intents that name no apply or no drop.
+func validateIntents(applyIdentifier string, moved []QuarantinedTable) error {
+	if applyIdentifier == "" {
+		return errors.New("record quarantines: apply identifier is required")
+	}
+	for _, table := range moved {
+		if table.DropID == "" {
+			return fmt.Errorf("record quarantine of %s.%s as %s: drop identifier is required", table.SchemaName, table.TableName, table.QuarantineTable)
+		}
+	}
+	return nil
+}
+
+// recordIntents writes each move's intent on s, which holds the cleanup lock,
+// after checking that no settle fenced it.
+func recordIntents(ctx context.Context, s logSession, logger *slog.Logger, applyIdentifier string, moved []QuarantinedTable, now time.Time) ([]QuarantinedTable, error) {
+	if err := ensureLogTable(ctx, s, logger); err != nil {
+		return nil, err
+	}
+	if err := checkFences(ctx, s, moved); err != nil {
 		return nil, err
 	}
 	insert := "INSERT INTO %n.%n (quarantine_table, source_schema, source_table, apply_identifier, quarantined_at, " +
 		dropIdentifierColumn + ") VALUES (%?, %?, %?, %?, %?, %?)"
 	recorded := make([]QuarantinedTable, 0, len(moved))
 	for _, table := range moved {
-		existing, err := recordMatchingMove(ctx, db, table, applyIdentifier)
+		existing, err := recordMatchingMove(ctx, s, table, applyIdentifier)
 		if err != nil {
 			return nil, err
 		}
@@ -164,7 +190,7 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 			recorded = append(recorded, table)
 			continue
 		}
-		if err := dbconn.ExecKillOnCancel(ctx, db, logger, insert,
+		if err := s.exec(ctx, insert,
 			Database, LogTable, table.QuarantineTable, table.SchemaName, table.TableName, applyIdentifier, now.UTC(), table.DropID); err != nil {
 			return nil, fmt.Errorf("record quarantine of %s.%s as %s for apply %s: %w",
 				table.SchemaName, table.TableName, table.QuarantineTable, applyIdentifier, err)
@@ -344,10 +370,10 @@ func dropIdentifierSelect(hasDropID bool) string {
 // log has no record of the destination, and an error when it is recorded for
 // a different apply or source. A record written before drop identifiers
 // existed returns an empty identifier.
-func recordMatchingMove(ctx context.Context, db *sql.DB, table QuarantinedTable, applyIdentifier string) (*string, error) {
+func recordMatchingMove(ctx context.Context, q rowQuerier, table QuarantinedTable, applyIdentifier string) (*string, error) {
 	var recordedSchema, recordedTable, recordedApply string
 	var recordedDropID sql.NullString
-	err := db.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		"SELECT source_schema, source_table, apply_identifier, "+dropIdentifierColumn+" FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?",
 		table.QuarantineTable).Scan(&recordedSchema, &recordedTable, &recordedApply, &recordedDropID)
 	if errors.Is(err, sql.ErrNoRows) {

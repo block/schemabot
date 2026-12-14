@@ -3,14 +3,22 @@ package pendingdrops
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
+
+	"github.com/block/schemabot/pkg/namedlock"
 )
+
+// killLockedSession kills the session of a cancelled statement and waits for
+// it to exit. A variable so tests can make the kill fail.
+var killLockedSession = dbconn.KillSessionAndWait
 
 // serverClockLayout is how serverClock asks the server to write its clock.
 const serverClockLayout = "2006-01-02 15:04:05.000"
@@ -112,6 +120,28 @@ func (s *lockedSession) killOnCancel(ctx context.Context) (stop func()) {
 	}
 }
 
+// withLockWait runs fn with the session's metadata lock wait bounded to wait,
+// rounded up to MySQL's one-second minimum, and puts the server's default
+// back afterwards, so no later statement on the session or the connection's
+// next user inherits the bound. A failed reset is logged rather than
+// returned: fn's statement has already run, and the bound ends when the
+// connection closes.
+func (s *lockedSession) withLockWait(ctx context.Context, wait time.Duration, fn func() error) error {
+	seconds := max(1, int(math.Ceil(wait.Seconds())))
+	if err := s.exec(ctx, "SET SESSION lock_wait_timeout = %?", seconds); err != nil {
+		return fmt.Errorf("bound the metadata lock wait of the session that holds the pending drops cleanup lock to %ds: %w", seconds, err)
+	}
+	defer func() {
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
+		defer cancel()
+		if _, err := s.conn.ExecContext(resetCtx, "SET SESSION lock_wait_timeout = DEFAULT"); err != nil {
+			s.logger.Warn("pending drops: could not reset the metadata lock wait of the session that holds the cleanup lock; it keeps the bound until the connection closes",
+				"pid", s.connID, "lock_wait_seconds", seconds, "error", err)
+		}
+	}()
+	return fn()
+}
+
 // exec runs a statement on the locked session, formatted the way
 // dbconn.ExecKillOnCancel formats one. When the caller cancels it, the Go
 // MySQL driver closes the socket but MySQL keeps running the statement, so
@@ -150,8 +180,11 @@ func (s *lockedSession) execResult(ctx context.Context, stmt string, args ...any
 func (s *lockedSession) kill(ctx context.Context, cause error) error {
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
 	defer cancel()
-	if err := dbconn.KillSessionAndWait(killCtx, s.db, s.connID); err != nil {
-		return errors.Join(cause, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, err))
+	if err := killLockedSession(killCtx, s.db, s.connID); err != nil {
+		// The error names the session, as Spirit's own executor does, so a
+		// caller can report work that may still hold the target.
+		return &dbconn.CancelledStatementError{ConnID: s.connID,
+			Err: errors.Join(cause, fmt.Errorf("kill session %d of the cancelled statement: %w", s.connID, err))}
 	}
 	s.logger.Info("pending drops: killed the session of a cancelled statement, so it cannot take effect after the caller stopped",
 		"pid", s.connID, "cause", cause)
@@ -189,4 +222,49 @@ func missingOwnershipColumn(ctx context.Context, q rowQuerier) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// releaseServerLock releases lockName on conn, on a context that outlives a
+// cancelled caller. A release that fails leaves the session possibly holding
+// the lock, and closing a pooled connection would only return that session
+// to the pool with the lock still on it, so the connection is discarded: its
+// session ends, and the lock with it. Nothing is returned, because the
+// operation's outcome is already decided; attrs name it in the logs.
+func releaseServerLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, attrs ...any) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
+	defer cancel()
+	released, err := locker.Release(releaseCtx, conn, lockName)
+	attrs = append(attrs, "lock_name", lockName)
+	switch {
+	case err != nil:
+		if discardErr := discardSession(conn); discardErr != nil {
+			logger.Error("pending drops: could not release the cleanup lock or discard its connection; the lock is freed when the connection closes",
+				append(attrs, "error", err, "discard_error", discardErr)...)
+			return
+		}
+		logger.Warn("pending drops: could not release the cleanup lock, so its connection was discarded, which ends the session and frees the lock",
+			append(attrs, "error", err)...)
+	case !released:
+		logger.Warn("pending drops: the cleanup lock was not held at release", attrs...)
+	}
+}
+
+// discardSession takes conn out of the pool and closes it, which ends its
+// session on the server.
+func discardSession(conn *sql.Conn) error {
+	err := conn.Raw(func(any) error { return driver.ErrBadConn })
+	if errors.Is(err, driver.ErrBadConn) {
+		// The sentinel this injects to mark the connection bad: the pool has
+		// closed it as asked.
+		return nil
+	}
+	return err
+}
+
+// closeLockConn closes conn, which held the server lock. A connection that a
+// failed release discarded is already closed, which is not an error.
+func closeLockConn(logger *slog.Logger, conn *sql.Conn) {
+	if err := conn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) {
+		logger.Error("pending drops: could not close the connection that held the cleanup lock", "error", err)
+	}
 }
