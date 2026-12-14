@@ -260,5 +260,6 @@ func movedCopyOf(copied engine.PendingDrop) engine.MovedCopy {
 		QuarantineSchema: copied.QuarantineSchema,
 		QuarantineTable:  copied.Table,
 		DropID:           copied.DropID,
+		QuarantinedAt:    copied.QuarantinedAt,
 	}
 }

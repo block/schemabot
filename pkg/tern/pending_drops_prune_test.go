@@ -96,7 +96,7 @@ func TestGRPCClientPrunePendingDropRecords(t *testing.T) {
 		assert.NotContains(t, err.Error(), "Access denied")
 	})
 
-	tooMany := make([]*ternv1.PendingDropRecord, engine.MaxPendingDropPruneRecords+1)
+	tooMany := make([]*ternv1.PendingDropRecord, engine.MaxPrunePendingDropRecords+1)
 	for i := range tooMany {
 		tooMany[i] = &ternv1.PendingDropRecord{Table: fmt.Sprintf("20261208143022%03d_users", i%1000), DropId: "drop-3e9b0c7d21a4f586"}
 	}

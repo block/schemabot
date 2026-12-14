@@ -45,13 +45,13 @@ func PrunePendingDropRecordsWith(ctx context.Context, client Client, req *ternv1
 }
 
 // validatePruneRecords rejects a prune that names no record, more than
-// engine.MaxPendingDropPruneRecords, or a record without its table or drop.
+// engine.MaxPrunePendingDropRecords, or a record without its table or drop.
 func validatePruneRecords(records []*ternv1.PendingDropRecord) error {
 	switch {
 	case len(records) == 0:
 		return fmt.Errorf("%w: at least one record is required", errPruneRequestInvalid)
-	case len(records) > engine.MaxPendingDropPruneRecords:
-		return fmt.Errorf("%w: %d records named, at most %d are allowed", errPruneRequestInvalid, len(records), engine.MaxPendingDropPruneRecords)
+	case len(records) > engine.MaxPrunePendingDropRecords:
+		return fmt.Errorf("%w: %d records named, at most %d are allowed", errPruneRequestInvalid, len(records), engine.MaxPrunePendingDropRecords)
 	}
 	for i, record := range records {
 		switch {

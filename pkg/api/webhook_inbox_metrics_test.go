@@ -73,11 +73,15 @@ func (f *fakeWebhookEventStore) ClearCommandPlan(context.Context, int64, string)
 	return errors.New("unused")
 }
 
-func (f *fakeWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string) error {
+func (f *fakeWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string, storage.WebhookCommandCommentKind) error {
 	return errors.New("unused")
 }
 
 func (f *fakeWebhookEventStore) MarkCommandCommentPosted(context.Context, int64, string, int64) error {
+	return errors.New("unused")
+}
+
+func (f *fakeWebhookEventStore) MarkCommandHandedOver(context.Context, int64, string) error {
 	return errors.New("unused")
 }
 

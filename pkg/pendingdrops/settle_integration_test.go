@@ -3,6 +3,7 @@
 package pendingdrops
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -185,6 +186,33 @@ func TestSettleWritesAFenceForAMoveThatHasNotStarted(t *testing.T) {
 	assert.Len(t, moveRecords(t, db, "settle_unstarted", "settle_orders", dropID), 1, "a second final settle writes no second fence")
 }
 
+// A caller that pins the server it expects settles only there. A target that
+// reaches another server is refused before anything is read or written, so
+// no fence lands on it, and the server it expected is the one that fences.
+func TestSettleRefusesAnotherServerThanExpected(t *testing.T) {
+	db := setupCleanerTest(t)
+	createRestoreSchema(t, db, "settle_pinned")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE `settle_pinned`.`settle_orders` (id INT PRIMARY KEY)")
+	require.NoError(t, err)
+	dropID := engine.PendingDropID("apply-drop", "settle_pinned", "settle_orders")
+	identity, err := ServerIdentity(t.Context(), db)
+	require.NoError(t, err)
+
+	req := settleRequest("settle_pinned", "settle_orders", dropID, SettleFinal)
+	req.ExpectedServerIdentity = "00000000-0000-0000-0000-000000000000"
+	result, err := Settle(t.Context(), db, slog.Default(), req)
+	require.ErrorIs(t, err, ErrServerChanged)
+	assert.Nil(t, result)
+	assert.False(t, tableExists(t, db, Database, LogTable), "a refused settle writes no fence")
+
+	req.ExpectedServerIdentity = identity
+	result, err = Settle(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.Equal(t, SettleNeverMoved, result.Outcome)
+	assert.True(t, result.Fenced)
+	assert.Len(t, moveRecords(t, db, "settle_pinned", "settle_orders", dropID), 1, "the expected server fences the move")
+}
+
 // A move whose copy and source table are both gone was removed outside
 // SchemaBot, and settles as missing without fencing.
 func TestSettleReportsACopyRemovedOutsideSchemaBotMissing(t *testing.T) {
@@ -198,6 +226,207 @@ func TestSettleReportsACopyRemovedOutsideSchemaBotMissing(t *testing.T) {
 	assert.Equal(t, SettleMissing, result.Outcome)
 	assert.False(t, result.Fenced)
 	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name))
+}
+
+// waitForMetadataLockWait waits until a statement containing fragment is
+// queued for a metadata lock on the server.
+func waitForMetadataLockWait(t *testing.T, db *sql.DB, fragment string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var waiting int
+		err := db.QueryRowContext(t.Context(),
+			"SELECT COUNT(*) FROM information_schema.processlist WHERE state = 'Waiting for table metadata lock' AND info LIKE ?",
+			"%"+fragment+"%").Scan(&waiting)
+		return err == nil && waiting > 0
+	}, 10*time.Second, 20*time.Millisecond, "a statement containing %q waits for a metadata lock", fragment)
+}
+
+// queueMoveRename queues the move's rename of schema.table to the copy name
+// behind a transaction that has read the source table, so the rename waits
+// until the transaction ends. It returns the transaction and the rename's
+// result.
+func queueMoveRename(t *testing.T, db *sql.DB, schema, table, name string) (*sql.Tx, <-chan error) {
+	t.Helper()
+	holder, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(holder) })
+	tx, err := holder.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	rows, err := tx.QueryContext(t.Context(), "SELECT id FROM `"+schema+"`.`"+table+"`")
+	require.NoError(t, err)
+	require.NoError(t, rows.Close())
+
+	renamed := make(chan error, 1)
+	go func() {
+		_, err := db.ExecContext(t.Context(), "RENAME TABLE `"+schema+"`.`"+table+"` TO `"+Database+"`.`"+name+"`")
+		renamed <- err
+	}()
+	waitForMetadataLockWait(t, db, "RENAME TABLE `"+schema+"`")
+	return tx, renamed
+}
+
+// A settle whose probe of the source waits behind a rename that never lands
+// ends when its caller gives up: the settle kills the session holding the
+// server's cleanup lock instead of leaving it waiting, so a restore, drop or
+// cleaner can take the lock as soon as the settle returns.
+func TestACancelledSettleFreesTheCleanupLock(t *testing.T) {
+	db := setupCleanerTest(t)
+	const schema, table = "0settle_stuck", "settle_orders"
+	dropID, name := writeMoveIntent(t, db, schema, table)
+	tx, _ := queueMoveRename(t, db, schema, table, name)
+	defer func() { require.NoError(t, tx.Rollback()) }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	result, err := Settle(ctx, db, slog.Default(), settleRequest(schema, table, dropID, SettleFinal))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Nil(t, result)
+
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(conn)
+	acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, serverLockName, time.Second)
+	require.NoError(t, err)
+	assert.True(t, acquired, "the cancelled settle left the cleanup lock free")
+	_, err = namedlock.MySQL{}.Release(t.Context(), conn, serverLockName)
+	require.NoError(t, err)
+}
+
+// A move's rename can still be queued on the server when a final settle
+// starts, here behind a transaction that has read the source table. The
+// settle finds no copy at first, then probes the source, which waits behind
+// the queued rename. Once the rename lands the settle reads the copies again
+// and records the copy, instead of reading the source as gone and the move
+// as missing and leaving the copy unrecorded for a cleaner to drop. The
+// source schema sorts before the quarantine's, so the rename holds no lock on
+// the copy's name while it waits, which is what lets the first read miss it.
+func TestSettleRecordsACopyWhoseRenameWasQueued(t *testing.T) {
+	db := setupCleanerTest(t)
+	const schema, table = "0settle_queued", "settle_orders"
+	dropID, name := writeMoveIntent(t, db, schema, table)
+
+	tx, renamed := queueMoveRename(t, db, schema, table, name)
+
+	type settled struct {
+		result *SettleResult
+		err    error
+	}
+	done := make(chan settled, 1)
+	go func() {
+		result, err := Settle(t.Context(), db, slog.Default(), settleRequest(schema, table, dropID, SettleFinal))
+		done <- settled{result, err}
+	}()
+	waitForMetadataLockWait(t, db, "FROM `"+schema+"`.`"+table+"` LIMIT 0")
+	require.NoError(t, tx.Commit())
+
+	select {
+	case err := <-renamed:
+		require.NoError(t, err)
+	case <-time.After(cleanerTestDeadline):
+		require.FailNow(t, "the queued rename never landed")
+	}
+	var out settled
+	select {
+	case out = <-done:
+	case <-time.After(cleanerTestDeadline):
+		require.FailNow(t, "the settle never returned")
+	}
+	require.NoError(t, out.err)
+	assert.Equal(t, SettleMoved, out.result.Outcome)
+	assert.False(t, out.result.Fenced)
+	assert.Equal(t, name, out.result.Copy.Table)
+	assert.True(t, recordedMark(t, db, name), "the copy the queued rename made is recorded")
+	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name))
+}
+
+// A move records its intent without the cleanup lock, so an attempt can
+// record and rename while a settle waits on its probe of the source. The
+// settle reads the log again after the probe, so it records that attempt's
+// copy instead of judging by the records it read first: with an earlier
+// attempt's record it would report the move missing, and with none a final
+// settle would write a fence beside the landed copy.
+func TestSettleRecordsACopyWhoseIntentWasWrittenDuringItsProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		schema  string
+		earlier bool
+	}{
+		{name: "an earlier attempt left a record", schema: "0settle_late_earlier", earlier: true},
+		{name: "no record before the probe", schema: "0settle_late_none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupCleanerTest(t)
+			const table = "settle_orders"
+			createRestoreSchema(t, db, tc.schema)
+			_, err := db.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE `%s`.`%s` (id INT PRIMARY KEY)", tc.schema, table))
+			require.NoError(t, err)
+			dropID := engine.PendingDropID("apply-drop", tc.schema, table)
+			attempt := func(at time.Time) []QuarantinedTable {
+				moved, err := Destinations([]TableMove{{SchemaName: tc.schema, TableName: table}}, at)
+				require.NoError(t, err)
+				moved[0].DropID = dropID
+				return moved
+			}
+			require.NoError(t, ensureLogTable(t.Context(), poolSession{db: db, logger: slog.Default()}, slog.Default()))
+			var first string
+			if tc.earlier {
+				at := time.Now().UTC().Add(-time.Minute)
+				earlier := attempt(at)
+				_, err := RecordQuarantines(t.Context(), db, slog.Default(), "apply-drop", earlier, at)
+				require.NoError(t, err)
+				first = earlier[0].QuarantineTable
+			}
+			now := time.Now().UTC()
+			later := attempt(now)
+			tx, renamed := queueMoveRename(t, db, tc.schema, table, later[0].QuarantineTable)
+
+			type settled struct {
+				result *SettleResult
+				err    error
+			}
+			done := make(chan settled, 1)
+			go func() {
+				result, err := Settle(t.Context(), db, slog.Default(), settleRequest(tc.schema, table, dropID, SettleFinal))
+				done <- settled{result, err}
+			}()
+			waitForMetadataLockWait(t, db, "FROM `"+tc.schema+"`.`"+table+"` LIMIT 0")
+			// The intent is inserted as RecordQuarantines inserts it, without
+			// its CREATE DATABASE IF NOT EXISTS, which would queue behind the
+			// rename's lock on the pending drops database.
+			_, err = db.ExecContext(t.Context(), "INSERT INTO `"+Database+"`.`"+LogTable+"` (quarantine_table, source_schema, source_table, apply_identifier, quarantined_at, "+dropIdentifierColumn+") VALUES (?, ?, ?, ?, ?, ?)",
+				later[0].QuarantineTable, tc.schema, table, "apply-drop", now, dropID)
+			require.NoError(t, err)
+			require.NoError(t, tx.Commit())
+
+			select {
+			case err := <-renamed:
+				require.NoError(t, err)
+			case <-time.After(cleanerTestDeadline):
+				require.FailNow(t, "the queued rename never landed")
+			}
+			var out settled
+			select {
+			case out = <-done:
+			case <-time.After(cleanerTestDeadline):
+				require.FailNow(t, "the settle never returned")
+			}
+			require.NoError(t, out.err)
+			assert.Equal(t, SettleMoved, out.result.Outcome)
+			assert.False(t, out.result.Fenced)
+			assert.Equal(t, later[0].QuarantineTable, out.result.Copy.Table)
+			assert.True(t, recordedMark(t, db, later[0].QuarantineTable), "the copy the later attempt made is recorded")
+			records := moveRecords(t, db, tc.schema, table, dropID)
+			for name, status := range records {
+				assert.NotEqual(t, statusFenced, status, "no fence is written beside the landed copy: %s", name)
+			}
+			if tc.earlier {
+				assert.Equal(t, statusQuarantined, records[first], "the earlier attempt's record is left as it was")
+				assert.Len(t, records, 2)
+			} else {
+				assert.Len(t, records, 1)
+			}
+		})
+	}
 }
 
 // A settle refuses, changing nothing, when there is no move left to settle or

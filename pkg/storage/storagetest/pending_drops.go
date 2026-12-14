@@ -1,6 +1,7 @@
 package storagetest
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +79,213 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		missing, err := store.PendingDrops().Get(ctx, "drop-0000000000000000")
 		require.NoError(t, err)
 		assert.Nil(t, missing)
+	})
+
+	// A DROP TABLE task that finishes records each copy it moved in the
+	// write that records its end. Here `shop.orders` is dropped on two
+	// shards: the -80 shard's task finishes having moved
+	// `20261213040506789_orders`, so its expected row becomes quarantined
+	// with the copy's name, source schema, and time. The 80- shard's task is
+	// still running, so its row stays expected.
+	t.Run("AFinishedDropTaskRecordsItsCopyAsQuarantined", func(t *testing.T) {
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-finish", state.Apply.Running)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "-80", dropTask(apply, "t-finish-a", "shop", "orders", state.Task.Running)),
+			pendingDropGroup("primary", "db-a", "80-", dropTask(apply, "t-finish-b", "shop", "orders", state.Task.Running)),
+		})
+		movedAt := time.Date(2026, 12, 13, 4, 5, 6, 789*int(time.Millisecond), time.UTC)
+		finishDropTask(t, store, "t-finish-a", state.Task.Completed, []engine.MovedCopy{{
+			SourceSchema: "shop_-80", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			DropID: engine.PendingDropID("apply-pd-finish", "shop", "orders"), QuarantinedAt: movedAt,
+		}})
+
+		copies := pendingDropCopies(t, store, applyID)
+		require.Len(t, copies, 2)
+		recorded, running := copies[0], copies[1]
+		assert.Equal(t, "-80", recorded.OperationKey)
+		assert.Equal(t, storage.PendingDropTargetQuarantined, recorded.State)
+		assert.Equal(t, "shop_-80", recorded.SourceSchema)
+		assert.Equal(t, "20261213040506789_orders", recorded.QuarantineTable)
+		require.NotNil(t, recorded.QuarantinedAt)
+		assert.WithinDuration(t, movedAt, *recorded.QuarantinedAt, time.Millisecond, "quarantined_at is the copy's own time")
+		assert.Equal(t, "80-", running.OperationKey)
+		assert.Equal(t, storage.PendingDropTargetExpected, running.State, "a task still running records nothing")
+		assert.Empty(t, running.QuarantineTable)
+	})
+
+	// A grouped poll can record a task's copy while the task still runs, and
+	// the write that records the task's end then carries no copies. The end
+	// still records the copy, read from the task row. A copy with no drop ID
+	// gets the one the apply derives.
+	t.Run("ACopyRecordedBeforeTheTaskEndsIsRecordedAtItsEnd", func(t *testing.T) {
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-early", state.Apply.Running)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-early", "shop", "orders", state.Task.Running)),
+		})
+		finishDropTask(t, store, "t-early", state.Task.Running, []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+		}})
+		assert.Equal(t, storage.PendingDropTargetExpected, pendingDropCopies(t, store, applyID)[0].State, "a running task records nothing yet")
+
+		finishDropTask(t, store, "t-early", state.Task.Completed, nil)
+		copies := pendingDropCopies(t, store, applyID)
+		require.Len(t, copies, 1)
+		assert.Equal(t, storage.PendingDropTargetQuarantined, copies[0].State)
+		assert.Equal(t, "20261213040506789_orders", copies[0].QuarantineTable)
+		assert.Nil(t, copies[0].QuarantinedAt, "a copy reported without a time is recorded without one")
+	})
+
+	// Expiry ends an apply's open tasks in bulk, and records the copies its
+	// DROP TABLE tasks moved in the same transaction. Here a grouped poll
+	// recorded `20261213040506789_orders` on a running task, then the apply
+	// spent its retry budget. Expiry fails the task, and the copy's row reads
+	// quarantined rather than expected.
+	t.Run("ExpiryRecordsTheCopiesOfTheTasksItEnds", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-expire", state.Apply.FailedRetryable)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-expire", "shop", "orders", state.Task.Running)),
+		})
+		finishDropTask(t, store, "t-expire", state.Task.Running, []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			DropID: engine.PendingDropID("apply-pd-expire", "shop", "orders"),
+		}})
+		apply.ID = applyID
+		for range storage.MaxRecoveryAttempts {
+			claimed, err := store.Applies().ClaimApplyByID(ctx, applyID, "test-driver")
+			require.NoError(t, err)
+			require.NotNil(t, claimed)
+			lease := storage.ApplyLease{ApplyID: claimed.ID, Owner: claimed.LeaseOwner, Token: claimed.LeaseToken}
+			claimed.State = state.Apply.FailedRetryable
+			require.NoError(t, store.Applies().Update(storage.WithApplyLease(ctx, lease), claimed))
+			released, err := store.Applies().ReleaseClaim(ctx, lease)
+			require.NoError(t, err)
+			require.True(t, released)
+		}
+
+		expired, err := store.Applies().ExpireRetryable(ctx, endedOperationStopTypes, 10)
+		require.NoError(t, err)
+		require.Len(t, expired, 1)
+		task, err := store.Tasks().Get(ctx, "t-expire")
+		require.NoError(t, err)
+		assert.Equal(t, state.Task.Failed, task.State)
+		copies := pendingDropCopies(t, store, applyID)
+		require.Len(t, copies, 1)
+		assert.Equal(t, storage.PendingDropTargetQuarantined, copies[0].State, "expiry records the copy the task moved")
+		assert.Equal(t, "20261213040506789_orders", copies[0].QuarantineTable)
+	})
+
+	// The task's end and its copies land together or not at all. Here the
+	// copy's name is longer than the copy column holds, so recording the copy
+	// fails after the task's UPDATE succeeded. The write returns the error,
+	// the task still reads running with no copies, and the row stays
+	// expected, so the task never reads as finished without its copy.
+	t.Run("ATaskEndWhoseCopyCannotBeRecordedRollsBack", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-rollback", state.Apply.Running)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-rollback", "shop", "orders", state.Task.Running)),
+		})
+		task, err := store.Tasks().Get(ctx, "t-rollback")
+		require.NoError(t, err)
+		task.State = state.Task.Completed
+		task.MovedCopies = []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops",
+			QuarantineTable: "20261213040506789_" + strings.Repeat("o", 64),
+			DropID:          engine.PendingDropID("apply-pd-rollback", "shop", "orders"),
+		}}
+		require.Error(t, store.Tasks().Update(ctx, task), "a copy the row cannot hold fails the write")
+
+		stored, err := store.Tasks().Get(ctx, "t-rollback")
+		require.NoError(t, err)
+		assert.Equal(t, state.Task.Running, stored.State, "the task's end rolls back with its copy")
+		assert.Empty(t, stored.MovedCopies, "the task's copies roll back with its end")
+		copies := pendingDropCopies(t, store, applyID)
+		require.Len(t, copies, 1)
+		assert.Equal(t, storage.PendingDropTargetExpected, copies[0].State)
+		assert.Empty(t, copies[0].QuarantineTable)
+	})
+
+	// An operation attached to the apply after admission has no expected
+	// row, so its finished task inserts its copy as quarantined.
+	t.Run("ACopyWithNoAdmittedRowIsInserted", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-insert", state.Apply.Running)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-insert-a", "shop", "orders", state.Task.Running)),
+		})
+		stored, err := store.Applies().Get(ctx, applyID)
+		require.NoError(t, err)
+		attached := pendingDropGroup("eu", "db-b", "", dropTask(stored, "t-insert-b", "shop", "orders", state.Task.Running))
+		require.NoError(t, store.Applies().AttachOperationWithTasks(ctx, stored, attached.Operation, attached.Tasks))
+
+		finishDropTask(t, store, "t-insert-b", state.Task.Completed, []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			DropID: engine.PendingDropID("apply-pd-insert", "shop", "orders"),
+		}})
+		copies := pendingDropCopies(t, store, applyID)
+		require.Len(t, copies, 2)
+		assert.Equal(t, [3]string{"primary", "db-a", string(storage.PendingDropTargetExpected)}, [3]string{copies[0].Deployment, copies[0].Target, string(copies[0].State)})
+		assert.Equal(t, [3]string{"eu", "db-b", string(storage.PendingDropTargetQuarantined)}, [3]string{copies[1].Deployment, copies[1].Target, string(copies[1].State)})
+		assert.Equal(t, "20261213040506789_orders", copies[1].QuarantineTable)
+	})
+
+	// A copy a driver has already settled keeps its state when the task's
+	// end is written again, as a progress poll rewrites a finished task. The
+	// drop's second shard moved nothing, so its row stays expected and the
+	// confirm arm can claim the drop to settle the first shard's copy.
+	t.Run("ASettledCopyIsNotRecordedAgain", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-settled", state.Apply.Completed)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "-80", dropTask(apply, "t-settled-a", "shop", "orders", state.Task.Running)),
+			pendingDropGroup("primary", "db-a", "80-", dropTask(apply, "t-settled-b", "shop", "orders", state.Task.Completed)),
+		})
+		moved := []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			DropID: engine.PendingDropID("apply-pd-settled", "shop", "orders"),
+		}}
+		finishDropTask(t, store, "t-settled-a", state.Task.Completed, moved)
+
+		claimed, err := store.PendingDrops().ClaimNext(ctx, "driver-1", storage.PendingDropArmConfirm)
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		copies := pendingDropCopies(t, store, applyID)
+		require.Equal(t, storage.PendingDropTargetQuarantined, copies[0].State)
+		copies[0].State = storage.PendingDropTargetRestored
+		require.NoError(t, store.PendingDrops().UpdateTarget(ctx, claimed, copies[0]))
+
+		finishDropTask(t, store, "t-settled-a", state.Task.Completed, moved)
+		assert.Equal(t, storage.PendingDropTargetRestored, pendingDropCopies(t, store, applyID)[0].State)
+	})
+
+	// A data plane's own apply holds no pending drop rows, so its finished
+	// task records nothing and its write still lands: the control plane
+	// records the copy from the task progress the data plane reports.
+	t.Run("AFinishedTaskOfAnApplyThatRecordsNoDropsWritesNoRows", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-remote", state.Apply.Running)
+		apply.RecordsPendingDrops = false
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-remote", "shop", "orders", state.Task.Running)),
+		})
+		finishDropTask(t, store, "t-remote", state.Task.Completed, []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			DropID: engine.PendingDropID("apply-pd-remote", "shop", "orders"),
+		}})
+		task, err := store.Tasks().Get(ctx, "t-remote")
+		require.NoError(t, err)
+		assert.Equal(t, state.Task.Completed, task.State)
+		drops, err := store.PendingDrops().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		assert.Empty(t, drops)
 	})
 
 	// A data plane creates its own apply for a dispatched operation without
@@ -377,4 +585,27 @@ func claimedSettledDrop(t *testing.T, store storage.Storage, applyID string) (*s
 	require.NoError(t, err)
 	require.Len(t, copies, 1)
 	return drop, copies
+}
+
+// finishDropTask writes taskState and copies onto the stored task, as a drive
+// or a progress poll records a DROP TABLE task's progress.
+func finishDropTask(t *testing.T, store storage.Storage, taskIdentifier, taskState string, copies []engine.MovedCopy) {
+	t.Helper()
+	task, err := store.Tasks().Get(t.Context(), taskIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	task.State = taskState
+	task.MovedCopies = copies
+	require.NoError(t, store.Tasks().Update(t.Context(), task))
+}
+
+// pendingDropCopies returns the copies of the apply's only pending drop.
+func pendingDropCopies(t *testing.T, store storage.Storage, applyID int64) []*storage.PendingDropTarget {
+	t.Helper()
+	drops, err := store.PendingDrops().ListByApply(t.Context(), applyID)
+	require.NoError(t, err)
+	require.Len(t, drops, 1)
+	copies, err := store.PendingDrops().ListTargets(t.Context(), drops[0].ID)
+	require.NoError(t, err)
+	return copies
 }

@@ -36,6 +36,27 @@ func settleTestRequest(mode ternv1.SettlePendingDropMode) *ternv1.SettlePendingD
 		SourceSchema: "shop_eu", SourceTable: "users", OperationKey: "shop_eu.users", DropId: "drop-3e9b0c7d21a4f586", Mode: mode}
 }
 
+// settleRequestsNamingNoMove returns settle requests that each leave out one
+// field the move is named by, with the reason the rejection gives.
+func settleRequestsNamingNoMove() []struct {
+	name, reason string
+	req          *ternv1.SettlePendingDropRequest
+} {
+	without := func(clear func(*ternv1.SettlePendingDropRequest)) *ternv1.SettlePendingDropRequest {
+		req := settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_FINAL)
+		clear(req)
+		return req
+	}
+	return []struct {
+		name, reason string
+		req          *ternv1.SettlePendingDropRequest
+	}{
+		{"a settle with no source schema", "source_schema is required", without(func(r *ternv1.SettlePendingDropRequest) { r.SourceSchema = "" })},
+		{"a settle with no source table", "source_table is required", without(func(r *ternv1.SettlePendingDropRequest) { r.SourceTable = "" })},
+		{"a settle with no drop", "drop_id is required", without(func(r *ternv1.SettlePendingDropRequest) { r.DropId = "" })},
+	}
+}
+
 // A control plane settles a move on a data plane over gRPC. What the settle
 // concluded, and a refusal, arrive as the answer, and the control plane can
 // tell a data plane that predates the RPC from one whose target has no
@@ -101,6 +122,17 @@ func TestGRPCClientSettlePendingDrop(t *testing.T) {
 		require.ErrorContains(t, err, "mode must be resume or final")
 		assert.Zero(t, answering.calls, "nothing is routed for a settle with no mode")
 	})
+	for _, unnamed := range settleRequestsNamingNoMove() {
+		t.Run(unnamed.name+" is rejected before it is routed", func(t *testing.T) {
+			answering := &pendingDropSettlingClient{err: errors.New("the target cannot be resolved")}
+			client := newRetryTestClient(t, NewServer(answering, logger))
+			_, err := client.SettlePendingDrop(t.Context(), unnamed.req)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.ErrorIs(t, err, ErrInvalidPendingDropSettleRequest)
+			require.ErrorContains(t, err, unnamed.reason)
+			assert.Zero(t, answering.calls, "nothing is routed for a settle that names no move")
+		})
+	}
 	t.Run("a failed settle is asked once and names no infrastructure", func(t *testing.T) {
 		answering := &pendingDropSettlingClient{err: errors.New("settle on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
@@ -204,6 +236,32 @@ func TestLocalClientSettlesThroughTheEngine(t *testing.T) {
 		assert.Equal(t, ternv1.SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING, resp.GetRefusal())
 		assert.Equal(t, ternv1.SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED, resp.GetOutcome())
 	})
+	t.Run("a pinned server reaches the engine", func(t *testing.T) {
+		client, eng := newClient()
+		req := settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_FINAL)
+		req.ExpectedServerIdentity = "3e9b0c7d-21a4-11ef-a586-0242ac120002"
+		_, err := client.SettlePendingDrop(t.Context(), req)
+		require.NoError(t, err)
+		require.NotNil(t, eng.settled)
+		assert.Equal(t, "3e9b0c7d-21a4-11ef-a586-0242ac120002", eng.settled.ExpectedServerIdentity)
+	})
+	t.Run("another server than the pinned one is a refusal", func(t *testing.T) {
+		client, eng := newClient()
+		eng.err = &engine.PendingDropRefusedError{Reason: engine.ErrPendingDropServerChanged, Cause: errors.New("reached server-2")}
+		resp, err := client.SettlePendingDrop(t.Context(), settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_FINAL))
+		require.NoError(t, err)
+		assert.Equal(t, ternv1.SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED, resp.GetRefusal())
+		assert.False(t, resp.GetFenced())
+	})
+	for _, unnamed := range settleRequestsNamingNoMove() {
+		t.Run(unnamed.name+" never reaches the engine", func(t *testing.T) {
+			client, eng := newClient()
+			_, err := client.SettlePendingDrop(t.Context(), unnamed.req)
+			require.ErrorIs(t, err, ErrInvalidPendingDropSettleRequest)
+			require.ErrorContains(t, err, unnamed.reason)
+			assert.Nil(t, eng.settled, "the engine is never asked")
+		})
+	}
 	t.Run("a settle with no mode never reaches the engine", func(t *testing.T) {
 		client, eng := newClient()
 		_, err := client.SettlePendingDrop(t.Context(), settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_UNSPECIFIED))
