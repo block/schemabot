@@ -4022,10 +4022,10 @@ func TestLocalClient_CutOverBoundOperationDoesNotInheritASiblingsUnknownOutcome(
 	assert.False(t, stampedSince.IsZero(), "the stamped member keeps its own stamp")
 }
 
-// stampCutoverOutcomeUnknown writes only to the row it was sent from: a row
+// stampOutcomeUnknown writes only to the row it was sent from: a row
 // that has since been re-armed for a new command, settled, or replaced is
 // left alone, and an existing stamp for the operation is kept.
-func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
+func TestStampOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 	sent := &storage.ApplyControlRequest{
 		ID:        1,
 		ApplyID:   132,
@@ -4049,7 +4049,7 @@ func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 			tt.stored(&stored)
 			store := &exactProgressStorage{controlRequests: &testControlRequestStore{requests: []*storage.ApplyControlRequest{&stored}}}
 
-			require.NoError(t, stampCutoverOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
+			require.NoError(t, stampOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
 			assert.JSONEq(t, string(storage.CutoverRequestMetadata(77)), string(stored.Metadata), "a row the send did not come from is never stamped")
 		})
 	}
@@ -4062,7 +4062,7 @@ func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 		stored.Metadata = metadata
 		store := &exactProgressStorage{controlRequests: &testControlRequestStore{requests: []*storage.ApplyControlRequest{&stored}}}
 
-		require.NoError(t, stampCutoverOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
+		require.NoError(t, stampOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
 		since, err := stored.CutoverOutcomeUnknownSince(0)
 		require.NoError(t, err)
 		assert.True(t, first.Equal(since), "the window is measured from the first lost answer")
