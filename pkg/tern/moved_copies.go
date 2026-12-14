@@ -72,14 +72,20 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 // goes through it: a resume or a lost-work settlement that finds the change
 // already landed, a stop or cancel the engine answers with "already
 // completed", the stops, cancels and halts that record tasks without a final
-// snapshot, every failure the drive records (markTaskFailed), and the conflict
-// check's settlement of a stale task. The table is gone by then, so no later
-// poll will name the copy that holds its data.
+// snapshot, every failure the drive records (markTaskFailed), the conflict
+// check's settlement of a stale task, and a drive that adopts the engine's
+// terminal outcome. The table is gone by then, so no later poll will name the
+// copy that holds its data.
 //
-// A task that settles to cancelled or failed ends its apply's move for good,
-// so its settle is final: a move that has not run is fenced and can never land
-// after the apply settled. Any other settle resumes, and writes no fence, so a
-// stopped apply's moves still run when it starts again.
+// A settle runs in two steps around the task's guarded write, so a writer
+// whose lease or absence guard is refused changes nothing on the target.
+// recordOn runs before the write and only reads: it puts a landed copy on the
+// task and writes neither a fence nor a recorded mark. afterWrite runs once
+// the write has landed and makes the settle's changes. A task that settled to
+// cancelled or failed ends its apply's move for good, so a move that has not
+// run is fenced and can never land after the apply settled. A copy the apply
+// marks recorded is marked. Any other settle writes nothing, so a stopped
+// apply's moves still run when it starts again.
 //
 // A read that fails keeps the task open, since a task must never close without
 // the copy that holds its table's data, and fails every later task of the same
@@ -92,6 +98,19 @@ type quarantineCopies struct {
 	// failed is the first failed read, returned to every later task of the
 	// settle rather than read again.
 	failed error
+	// owed holds, by task identifier, what afterWrite must do once the
+	// task's write lands.
+	owed map[string]owedSettle
+}
+
+// owedSettle is the change a settle makes on the target after its task's
+// write landed.
+type owedSettle struct {
+	// settlesTo is the state the task settled to.
+	settlesTo string
+	// fence is a move that had not run when the task was read, so it is
+	// fenced. Otherwise the copy that landed is marked recorded.
+	fence bool
 }
 
 // quarantineCopiesFor starts the quarantine reads of one settle. apply may be
@@ -110,10 +129,12 @@ func settleModeFor(settlesTo string) engine.PendingDropSettleMode {
 }
 
 // recordOn puts the copy this apply moved from the task's table on a DROP task
-// about to settle to settlesTo. A task that is not a DROP, already records its
-// copies, or never started has nothing to read.
+// about to settle to settlesTo. It only reads the target: what the settle
+// writes there waits for afterWrite. A task that is not a DROP, already
+// records its copies, or never started has nothing to read.
 func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, settlesTo string) error {
 	c := q.c
+	delete(q.owed, task.TaskIdentifier)
 	if ddl.OpToStatementType(task.DDLAction) != ddl.StatementDropTable {
 		return nil
 	}
@@ -141,21 +162,27 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	if q.failed != nil {
 		return q.failed
 	}
-	result, err := q.settle(ctx, quarantine, task, settleModeFor(settlesTo))
+	result, err := q.settle(ctx, quarantine, task, engine.PendingDropSettleResume, false)
 	if err != nil {
 		q.failed = err
 		return err
 	}
-	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settles_to", settlesTo, "fenced", result.Fenced)
+	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settles_to", settlesTo)
 	switch result.Outcome {
 	case engine.PendingDropSettleMoved:
 		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
 		c.logger.Info("recorded the copy a DROP moved on its task, which settles without a poll", attrs...)
+		if q.apply.GetOptions().MarkPendingDropCopies {
+			q.owe(task, owedSettle{settlesTo: settlesTo})
+		}
 	case engine.PendingDropSettleNeverMoved:
 		if state.IsState(settlesTo, state.Task.Completed) {
 			c.logger.Warn("DROP task settling completed without a poll has no copy from this apply; the target says its move never ran, so the task records none", attrs...)
 		} else {
 			c.logger.Info("DROP task settling without a poll moved no copy; its move never ran", attrs...)
+		}
+		if settleModeFor(settlesTo) == engine.PendingDropSettleFinal {
+			q.owe(task, owedSettle{settlesTo: settlesTo, fence: true})
 		}
 	case engine.PendingDropSettleMissing:
 		c.logger.Warn("DROP task settling without a poll records no copy: the copy and its source table are both gone from the target, outside SchemaBot", attrs...)
@@ -168,11 +195,72 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	return nil
 }
 
+// owe records that the task's write must be followed by afterWrite.
+func (q *quarantineCopies) owe(task *storage.Task, owed owedSettle) {
+	if q.owed == nil {
+		q.owed = map[string]owedSettle{}
+	}
+	q.owed[task.TaskIdentifier] = owed
+}
+
+// afterWrite makes the changes recordOn's read left for after the task's write
+// landed: it fences a move that has not run on a task that settled to
+// cancelled or failed, and marks a landed copy recorded when the apply asks
+// for that. A move that landed between the two reads puts its copy on the
+// settled task. The caller has already settled the task, so an error here
+// leaves the move unfenced or the copy unmarked, and the caller logs it.
+func (q *quarantineCopies) afterWrite(ctx context.Context, task *storage.Task) error {
+	c := q.c
+	owed, ok := q.owed[task.TaskIdentifier]
+	if !ok {
+		return nil
+	}
+	delete(q.owed, task.TaskIdentifier)
+	what := "mark the copy it moved recorded; the copy stays with the cleaners"
+	if owed.fence {
+		what = "fence its move, which had not run; the move stays unfenced"
+	}
+	quarantine, ok := c.getEngine().(engine.PendingDropQuarantine)
+	if !ok {
+		return fmt.Errorf("DROP task %s on table %s settled to %s but could not %s: the engine has no pending drops quarantine",
+			task.TaskIdentifier, task.TableName, owed.settlesTo, what)
+	}
+	result, err := q.settle(ctx, quarantine, task, settleModeFor(owed.settlesTo), q.apply.GetOptions().MarkPendingDropCopies)
+	if err != nil {
+		return fmt.Errorf("DROP task %s on table %s settled to %s but could not %s: %w",
+			task.TaskIdentifier, task.TableName, owed.settlesTo, what, err)
+	}
+	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settled_to", owed.settlesTo, "fenced", result.Fenced)
+	switch result.Outcome {
+	case engine.PendingDropSettleMoved:
+		if len(task.MovedCopies) > 0 {
+			c.logger.Info("marked the copy a settled DROP task records as recorded", attrs...)
+			return nil
+		}
+		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
+		if err := c.storage.Tasks().Update(ctx, task); err != nil {
+			task.MovedCopies = nil
+			return fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled: %w",
+				result.Copy.QuarantineSchema, result.Copy.Table, task.TaskIdentifier, err)
+		}
+		c.logger.Warn("a DROP's move landed between its task's read and its settled write; recorded the copy on the settled task", attrs...)
+	case engine.PendingDropSettleNeverMoved:
+		c.logger.Info("fenced the move of a DROP task that settled before its move ran; the move can no longer land", attrs...)
+	case engine.PendingDropSettleMissing:
+		c.logger.Warn("a settled DROP task's copy and source table are both gone from the target, outside SchemaBot; nothing is fenced or marked", attrs...)
+	default:
+		return fmt.Errorf("finish the settle of DROP task %s on table %s: the engine reported outcome %d, which says nothing about the copy",
+			task.TaskIdentifier, task.TableName, result.Outcome)
+	}
+	return nil
+}
+
 // settle reads what became of the task's move on its target, under the server
 // lock. The drop ID and schema are the ones the move derived: the apply as the
 // control plane that admitted it names it, the task's namespace for the ID,
-// and the target's own schema for the table.
-func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task, mode engine.PendingDropSettleMode) (*engine.SettlePendingDropResult, error) {
+// and the target's own schema for the table. A resume read without record
+// changes nothing on the target.
+func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task, mode engine.PendingDropSettleMode, record bool) (*engine.SettlePendingDropResult, error) {
 	c := q.c
 	if err := q.loadApply(ctx, task); err != nil {
 		return nil, err
@@ -202,7 +290,7 @@ func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.Pending
 		OperationKey: operationKey,
 		DropID:       engine.PendingDropID(origin, task.Namespace, task.TableName),
 		Mode:         mode,
-		Record:       q.apply.GetOptions().MarkPendingDropCopies,
+		Record:       record,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("settle the move of DROP task %s on %s.%s for database %s, whose table is already gone: %w",
@@ -215,8 +303,6 @@ func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.Pending
 	return result, nil
 }
 
-// loadApply reads the apply of the settle's first task when the settle has
-// none in scope.
 // moveSchema returns the schema the task's move ran in on its target. A MySQL
 // target connects each task through credentials resolved for its namespace,
 // and the database that DSN names is where the move ran: a schema override's
@@ -235,6 +321,8 @@ func (c *LocalClient) moveSchema(task *storage.Task, creds *engine.Credentials) 
 	return c.physicalNamespace(task.Namespace)
 }
 
+// loadApply reads the apply of the settle's first task when the settle has
+// none in scope.
 func (q *quarantineCopies) loadApply(ctx context.Context, task *storage.Task) error {
 	if q.apply != nil {
 		return nil
