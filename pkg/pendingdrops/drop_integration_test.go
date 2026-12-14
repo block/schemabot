@@ -201,6 +201,16 @@ func TestDropRefusals(t *testing.T) {
 		assert.Equal(t, statusRestoring, recordedStatus(t, db, name))
 	})
 
+	t.Run("a restore renamed the copy back", func(t *testing.T) {
+		db := setupCleanerTest(t)
+		dropID, name := quarantineRecordedCopy(t, db, "drop_restored", "drop_users", dayAgo())
+		_, err := checkThenRestore(t, db, RestoreRequest{Database: "shop", Environment: "staging", DropID: dropID})
+		require.NoError(t, err)
+		refused(t, db, dropRequest("drop_restored", name, dropID), ErrCopyRestored)
+		assert.True(t, tableExists(t, db, "drop_restored", "drop_users"), "the restored table stays")
+		assert.Equal(t, statusRestored, recordedStatus(t, db, name))
+	})
+
 	t.Run("the log has no record of the copy", func(t *testing.T) {
 		db := setupCleanerTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_unlogged", "drop_users", dayAgo())

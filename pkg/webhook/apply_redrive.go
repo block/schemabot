@@ -119,7 +119,7 @@ func (h *Handler) postRecordedPendingConfirmation(
 			append(attrs, "lock_present", lock != nil)...)
 		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
 	}
-	commentID, err := h.publishPlans(ctx, []string{planID}, func() (int64, error) {
+	commentID, err := h.publishPlans(ctx, []string{planID}, nil, func() (int64, error) {
 		return h.postCommentReportingID(repo, pr, installationID, body)
 	}, attrs...)
 	if err != nil {

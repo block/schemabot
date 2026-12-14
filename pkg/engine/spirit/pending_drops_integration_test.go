@@ -1543,6 +1543,7 @@ func TestEngine_SettlePendingDrop_ReportsWhatBecameOfEachMove(t *testing.T) {
 			SourceTable:  table,
 			DropID:       engine.PendingDropID("apply-settle", database, table),
 			Mode:         engine.PendingDropSettleFinal,
+			Record:       true,
 		})
 		require.NoError(t, err)
 		require.NotEmpty(t, result.ServerIdentity)
@@ -1560,4 +1561,63 @@ func TestEngine_SettlePendingDrop_ReportsWhatBecameOfEachMove(t *testing.T) {
 	assert.Equal(t, engine.PendingDropSettleNeverMoved, unmoved.Outcome)
 	assert.True(t, unmoved.Fenced)
 	assert.Zero(t, unmoved.Copy)
+}
+
+// A control plane prunes the records of copies it has finished with through
+// the engine. A copy that is gone has its record deleted; a copy still in the
+// quarantine keeps its record, and the reason says the copy is present.
+func TestEngine_PrunePendingDropRecords_DeletesOnlyFinishedRecords(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+
+	host, username, password, database, err := parseDSN(dsn)
+	require.NoError(t, err, "parse DSN")
+	eng := engineForApply(t, dsn, "apply-prune")
+	copies := map[string]string{}
+	for _, table := range []string{"prune_gone", "prune_held"} {
+		_, err := db.ExecContext(t.Context(), "CREATE TABLE `"+table+"` (id INT PRIMARY KEY AUTO_INCREMENT)")
+		require.NoError(t, err, "create %s", table)
+		require.NoError(t, eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `"+table+"`"))
+		settled, err := eng.SettlePendingDrop(t.Context(), &engine.SettlePendingDropRequest{
+			Credentials:  &engine.Credentials{DSN: dsn},
+			Database:     database,
+			Environment:  "staging",
+			SourceSchema: database,
+			SourceTable:  table,
+			DropID:       engine.PendingDropID("apply-prune", database, table),
+			Mode:         engine.PendingDropSettleFinal,
+			Record:       true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, engine.PendingDropSettleMoved, settled.Outcome)
+		copies[table] = settled.Copy.Table
+	}
+	_, err = db.ExecContext(t.Context(), fmt.Sprintf("DROP TABLE `%s`.`%s`", pendingdrops.Database, copies["prune_gone"]))
+	require.NoError(t, err, "remove the copy of prune_gone")
+
+	result, err := eng.PrunePendingDropRecords(t.Context(), &engine.PrunePendingDropRecordsRequest{
+		Credentials: &engine.Credentials{DSN: dsn},
+		Database:    database,
+		Environment: "staging",
+		Records: []engine.PendingDropRecord{
+			{Table: copies["prune_gone"], DropID: engine.PendingDropID("apply-prune", database, "prune_gone")},
+			{Table: copies["prune_held"], DropID: engine.PendingDropID("apply-prune", database, "prune_held")},
+		},
+		Cleanup: engine.PendingDropsCleanupDrops,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, result.ServerIdentity)
+	require.Len(t, result.Records, 2)
+	assert.Equal(t, engine.PendingDropPruneDeleted, result.Records[0].Outcome)
+	assert.NoError(t, result.Records[0].Reason)
+	assert.Equal(t, engine.PendingDropPruneKept, result.Records[1].Outcome)
+	var refused *engine.PendingDropRefusedError
+	require.ErrorAs(t, result.Records[1].Reason, &refused)
+	assert.ErrorIs(t, result.Records[1].Reason, engine.ErrPendingDropCopyPresent)
+
+	var remaining int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		fmt.Sprintf("SELECT COUNT(*) FROM `%s`.`%s`", pendingdrops.Database, pendingdrops.LogTable)).Scan(&remaining))
+	assert.Equal(t, 1, remaining, "only the held copy keeps its record")
 }
