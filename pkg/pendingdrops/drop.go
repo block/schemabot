@@ -152,6 +152,7 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 	if err != nil {
 		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
 	}
+	defer session.resetLockWait(ctx)
 
 	record, err := readDropRecord(ctx, session, logger, req)
 	if err != nil {

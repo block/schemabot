@@ -44,7 +44,10 @@ type PendingDropQuarantine interface {
 	// same server lock, and concludes that it landed, never ran, or lost its
 	// copy outside SchemaBot. A landed move's copy is marked recorded, so
 	// every cleaner leaves it to the caller. In final mode a move that has
-	// not run is fenced, so it can never land afterwards. A settle with no
+	// not run is fenced. A fence covers only a move that starts after it
+	// and reads the fence; a rename the server already has queued can still
+	// land, so the caller settles again before it treats the move as never
+	// run for good. A settle with no
 	// move left to settle, or that meets the lock held, changes nothing and
 	// returns a *PendingDropRefusedError. It returns a result whenever it
 	// reached the server, with an error too when it refused.

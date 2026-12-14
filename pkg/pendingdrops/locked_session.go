@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn"
@@ -33,13 +34,41 @@ type lockedSession struct {
 }
 
 // newLockedSession wraps conn, which holds the cleanup lock, after reading
-// the session ID a cancelled statement's kill needs.
+// the session ID a cancelled statement's kill needs. It bounds how long any
+// statement on the session waits for a metadata lock: a probe that opens a
+// table queues behind a pending ALTER or RENAME, and a query has no kill on
+// cancel, so without the bound a cancelled caller could leave the session
+// holding the server's lock, which every cleaner, restore and drop waits on,
+// for the server's default lock wait.
 func newLockedSession(ctx context.Context, db *sql.DB, conn *sql.Conn, logger *slog.Logger) (*lockedSession, error) {
 	var connID int
 	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connID); err != nil {
 		return nil, fmt.Errorf("read the session ID of the connection that holds the pending drops cleanup lock: %w", err)
 	}
+	if _, err := conn.ExecContext(ctx, "SET SESSION lock_wait_timeout = ?", lockedSessionLockWaitSeconds()); err != nil {
+		return nil, fmt.Errorf("bound the metadata lock wait of the session that holds the pending drops cleanup lock: %w", err)
+	}
 	return &lockedSession{db: db, conn: conn, connID: connID, logger: logger}, nil
+}
+
+// resetLockWait puts the session's metadata lock wait back to the server's
+// default before the connection returns to its pool, so no other caller of
+// the pool inherits the bound. A failure is logged: the bound only shortens a
+// later statement's wait, and it ends when the connection closes.
+func (s *lockedSession) resetLockWait(ctx context.Context) {
+	resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
+	defer cancel()
+	if _, err := s.conn.ExecContext(resetCtx, "SET SESSION lock_wait_timeout = DEFAULT"); err != nil {
+		s.logger.Warn("pending drops: could not reset the metadata lock wait of the session that held the cleanup lock; it keeps the bound until the connection closes",
+			"pid", s.connID, "error", err)
+	}
+}
+
+// lockedSessionLockWaitSeconds is the metadata lock wait of the session that
+// holds the cleanup lock: as long as a caller waits for that lock, and never
+// under the server's one-second minimum.
+func lockedSessionLockWaitSeconds() int {
+	return max(1, int(math.Ceil(restoreLockWait.Seconds())))
 }
 
 // logSession runs the quarantine log's statements on one connection or on
