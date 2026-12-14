@@ -35,6 +35,7 @@ CREATE UNIQUE INDEX idx_applies_apply_identifier ON applies (apply_identifier);
 CREATE UNIQUE INDEX idx_applies_idempotency_key ON applies (idempotency_key);
 CREATE INDEX idx_applies_lock_id ON applies (lock_id);
 CREATE INDEX idx_applies_plan_id ON applies (plan_id);
+CREATE INDEX idx_applies_external_id ON applies (external_id);
 CREATE INDEX idx_applies_database_env ON applies (database_name, database_type, environment);
 CREATE INDEX idx_applies_database_env_deployment ON applies (database_name, database_type, environment, deployment);
 CREATE INDEX idx_applies_repo_pr ON applies (repository, pull_request);

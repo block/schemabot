@@ -54,7 +54,7 @@ func TestPullSchemaHandlerAnswersEveryRefusalAsInvalidRequest(t *testing.T) {
 			name:      "database and app both set",
 			service:   appScoped,
 			body:      `{"database":"orders","app":"commerce","environment":"production"}`,
-			wantError: "database and app both select the database; set exactly one",
+			wantError: "database and app both select the database. Set exactly one",
 		},
 		{
 			name:      "neither database nor app set",
@@ -98,7 +98,7 @@ func TestPullSchemaHandlerAnswersEveryRefusalAsInvalidRequest(t *testing.T) {
 			name:      "namespace that is a schema directory placeholder",
 			service:   typed(storage.DatabaseTypeMySQL, &mockTernClient{}),
 			body:      `{"database":"orders","environment":"production","namespaces":["{env}"]}`,
-			wantError: `pull schema failed: pull namespace "{env}" must be a concrete live namespace; resolve {env} or $ENV before calling pull`,
+			wantError: `pull schema failed: pull namespace "{env}" must be a concrete live namespace. Resolve {env} or $ENV before calling pull`,
 		},
 		{
 			name:      "lint on a dialect without a schema audit",

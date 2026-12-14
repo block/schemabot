@@ -30,7 +30,7 @@ import (
 // PR comment: a dial failure naming an internal address.
 const rawInfrastructureError = "dial tcp 10.1.2.3:3306: connect: connection refused"
 
-const planControlRetryLine = "Run the command again; if it fails again, the SchemaBot server logs have the cause."
+const planControlRetryLine = "Run the command again. If it fails again, the SchemaBot server logs have the cause."
 
 // requireNoInfrastructureDetail fails when a PR comment carries any part of
 // rawInfrastructureError.
@@ -193,7 +193,7 @@ func TestPlanReconciliationFailureKeepsErrorOutOfComment(t *testing.T) {
 	t.Run("single environment plan", func(t *testing.T) {
 		h, comments := newHandler(t)
 
-		h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "orders", "", "", 12345, "", "alice", 0)
+		h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "orders", "", nil, "", 12345, "", "alice", 0)
 
 		body := requireComment(t, comments, "plan reconciliation failure comment")
 		assert.Contains(t, body, "SchemaBot could not check the schema files in this pull request for `orders`, so the plan did not start. "+planControlRetryLine)
@@ -234,10 +234,10 @@ func TestPlanReconciliationClosedPullRequestKeepsItsText(t *testing.T) {
 	comments := make(chan string, 2)
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
 
-	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", "", 12345, "", "alice", 0)
+	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", nil, "", 12345, "", "alice", 0)
 
 	body := requireComment(t, comments, "closed pull request comment")
-	assert.Contains(t, body, "PR #1 in octocat/hello-world is closed; SchemaBot refreshes check state only for open PRs")
+	assert.Contains(t, body, "PR #1 in octocat/hello-world is closed. SchemaBot refreshes check state only for open PRs")
 	assert.NotContains(t, body, "SchemaBot could not check the schema files")
 }
 
@@ -266,7 +266,7 @@ func TestPlanHeadVerificationFailureKeepsErrorOutOfComment(t *testing.T) {
 		var logs bytes.Buffer
 		h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
-		h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "orders", "", "", 12345, "", "alice", 0)
+		h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "orders", "", nil, "", 12345, "", "alice", 0)
 
 		body := requireComment(t, comments, "head verification failure comment")
 		assert.Contains(t, body, want)
@@ -353,7 +353,7 @@ func TestPlanRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 	comments := make(chan string, 2)
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
 
-	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", "", 12345, "", "alice", 0)
+	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", nil, "", 12345, "", "alice", 0)
 
 	body := requireComment(t, comments, "quota reserve plan comment")
 	assert.Positive(t, reserve.refused.Load(), "the plan's read of the changed files is refused by the reserve")
@@ -395,7 +395,7 @@ func TestPlanOnPullRequestPastFileCapNamesTheCap(t *testing.T) {
 	comments := make(chan string, 2)
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
 
-	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", "", 12345, "", "alice", 0)
+	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", nil, "", 12345, "", "alice", 0)
 
 	body := requireComment(t, comments, "file cap plan comment")
 	assert.Contains(t, body, prFileCapExceededSentence)

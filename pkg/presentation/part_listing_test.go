@@ -86,6 +86,24 @@ func TestPartDetail(t *testing.T) {
 	assert.Equal(t, "not started · ~1.2k rows", PartDetail(Part{Status: task.Pending, PlannedRows: new(int64(1_200))}, PendingWord(true)))
 }
 
+// A table's shards can sit on different hosts, so a shard the throttler is
+// holding back says so on its own line, with its signal when the table's
+// held-back shards name more than one, while its siblings copy unthrottled. A
+// shard that is not working on its change is not held back by the throttler,
+// whatever its last report said.
+func TestPartDetailNamesAThrottledPart(t *testing.T) {
+	task := state.Task
+	copying := Part{Status: task.Running, PercentComplete: 62, RowsCopied: 620, RowsTotal: 1000, Throttled: true, ThrottleReason: "commit-latency 112.4ms >= 100ms"}
+	assert.Equal(t, "62.00% · 620 / 1,000 rows · throttled", PartDetail(MarkThrottleSignal(copying, false), PendingQueued))
+	assert.Equal(t, "62.00% · 620 / 1,000 rows · throttled: commit-latency", PartDetail(MarkThrottleSignal(copying, true), PendingQueued))
+
+	verifying := Part{Status: task.Checksumming, Throttled: true, ThrottleReason: "threads-running 412 >= 400"}
+	assert.Equal(t, "checksumming · throttled: threads-running", PartDetail(MarkThrottleSignal(verifying, true), PendingQueued))
+
+	done := Part{Status: task.Completed, RowsTotal: 1000, Throttled: true, ThrottleReason: "commit-latency 112.4ms >= 100ms"}
+	assert.Equal(t, "1,000 rows", PartDetail(MarkThrottleSignal(done, true), PendingQueued))
+}
+
 // Up to the inline limit a listing names every part in the parts' own order,
 // so a target keeps its line as it moves from copying to checksumming to
 // waiting for cutover. Past it, it names only the failures and the slowest
@@ -117,10 +135,14 @@ func TestListParts(t *testing.T) {
 			}
 		}
 		add(12, Part{Status: task.Failed})
-		add(5, Part{Status: task.WaitingForCutover})
+		add(5, Part{Status: task.Checksumming})
 		for i := range 7 {
 			add(1, Part{Status: task.Running, RowsCopied: int64(100 * (7 - i)), RowsTotal: 1000})
 		}
+		// Targets waiting for the cutover or for their deploy have nothing
+		// running on them, so the heading alone counts them.
+		add(4, Part{Status: task.WaitingForCutover})
+		add(2, Part{Status: task.WaitingForDeploy})
 		add(3, Part{Status: task.Completed})
 		add(2, Part{Status: task.Pending})
 		got := ListParts(len(parts), func(i int) Part { return parts[i] }, TargetNoun)
@@ -480,4 +502,47 @@ func manyTargets(n int, first ...Part) []Part {
 	}
 	copy(parts, first)
 	return parts
+}
+
+// A table waiting for the cutover leaves its statement out only while another
+// table in its section is still being worked on, whether copying or past its
+// copy. When every table there waits or has finished, the statements show for
+// the cutover decision, whatever another section is doing.
+func TestOmittedStatements(t *testing.T) {
+	task := state.Task
+	oneSection := func(int) string { return "" }
+	for _, tc := range []struct {
+		name     string
+		statuses []string
+		section  func(int) string
+		omitted  []bool
+	}{
+		{name: "a table still copying", statuses: []string{task.WaitingForCutover, task.Running}, omitted: []bool{true, false}},
+		{name: "a table checksumming", statuses: []string{task.WaitingForCutover, task.Checksumming}, omitted: []bool{true, false}},
+		{name: "a table cutting over", statuses: []string{task.WaitingForCutover, task.CuttingOver}, omitted: []bool{true, false}},
+		{name: "every table waits", statuses: []string{task.WaitingForCutover, task.WaitingForCutover}, omitted: []bool{false, false}},
+		{name: "the rest finished or queued", statuses: []string{task.WaitingForCutover, task.Completed, task.Pending}, omitted: []bool{false, false, false}},
+		{name: "another table waits for its deploy", statuses: []string{task.WaitingForCutover, task.WaitingForDeploy}, omitted: []bool{false, false}},
+		{name: "another table stopped", statuses: []string{task.WaitingForCutover, task.Stopped}, omitted: []bool{false, false}},
+		{
+			name:     "another section still copying",
+			statuses: []string{task.WaitingForCutover, task.Running},
+			section:  func(i int) string { return []string{"us-east", "eu-west"}[i] },
+			omitted:  []bool{false, false},
+		},
+		{
+			name:     "a table copying in the same section",
+			statuses: []string{task.WaitingForCutover, task.Running, task.WaitingForCutover},
+			section:  func(i int) string { return []string{"us-east", "us-east", "eu-west"}[i] },
+			omitted:  []bool{true, false, false},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			section := tc.section
+			if section == nil {
+				section = oneSection
+			}
+			assert.Equal(t, tc.omitted, OmittedStatements(tc.statuses, section))
+		})
+	}
 }

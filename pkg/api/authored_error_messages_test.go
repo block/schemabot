@@ -17,6 +17,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // authoredMessageSample is one message the server sends under an error code
@@ -112,6 +113,20 @@ func authoredMessageSamples(t *testing.T) []authoredMessageSample {
 		rec := httptest.NewRecorder()
 		routeMux.ServeHTTP(rec, req)
 		add(name, apitypes.ErrCodeRouteNotConfigured, decodeErrorMessage(t, rec, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured))
+	}
+
+	// pending_drops_unsupported and data_plane_outdated: a pending drops list
+	// for a database without the quarantine, and one whose data plane
+	// predates the list.
+	for code, tc := range map[string]struct {
+		err    error
+		status int
+	}{
+		apitypes.ErrCodePendingDropsUnsupported: {tern.ErrPendingDropsUnsupported, http.StatusBadRequest},
+		apitypes.ErrCodeDataPlaneOutdated:       {tern.ErrPendingDropsUnimplemented, http.StatusNotImplemented},
+	} {
+		rec := getPendingDrops(t, newPendingDropsService(t, &pendingDropsTernClient{err: tc.err}), "/api/pending-drops/shop?environment=staging")
+		add("pending drops list, "+code, code, decodeErrorMessage(t, rec, tc.status, code))
 	}
 
 	// active_apply_exists: the apply holding the target, in each state that

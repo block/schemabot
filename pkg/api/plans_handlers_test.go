@@ -394,6 +394,47 @@ func TestPlansListHandlerStorageError(t *testing.T) {
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeStorageError, resp.ErrorCode)
-	assert.Equal(t, "failed to list plans; see server logs", resp.Error)
+	assert.Equal(t, "failed to list plans. See server logs", resp.Error)
 	assert.NotContains(t, w.Body.String(), assert.AnError.Error())
+}
+
+// A stored plan narrowed to shard -80 reads back with the counts of the work
+// its apply runs there: shard 80- also drops legacy, an unsafe change the
+// narrowed apply leaves for later, and the namespace finalizer waits for the
+// apply that finishes every shard, so neither is counted or shown.
+func TestPlanGetHandlerCountsOnlyANarrowedPlansWork(t *testing.T) {
+	alter := storage.TableChange{Table: "orders", Namespace: "shop", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)", Operation: "alter"}
+	drop := storage.TableChange{Table: "legacy", Namespace: "shop", DDL: "DROP TABLE `legacy`", Operation: "drop", IsUnsafe: true}
+	plan := &storage.Plan{
+		PlanIdentifier:   "plan-canary",
+		Database:         "shop",
+		DatabaseType:     storage.DatabaseTypeVitess,
+		Environment:      "production",
+		CreatedAt:        time.Now().UTC().Truncate(time.Second),
+		NarrowedToShards: []string{"-80"},
+		Namespaces: map[string]*storage.NamespacePlanData{
+			"shop": {Tables: []storage.TableChange{alter, drop}, Finalize: true},
+		},
+		Shards: []storage.ShardPlan{
+			{Namespace: "shop", Shard: "-80", Changes: []storage.TableChange{alter}},
+			{Namespace: "shop", Shard: "80-", Changes: []storage.TableChange{alter, drop}},
+		},
+	}
+	mux := newPlansTestServer(t, &mockPlanLookupStore{plan: plan})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/plans/plan-canary", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp apitypes.StoredPlanResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, map[string]int{"alter": 1}, resp.ChangeCounts)
+	assert.Zero(t, resp.UnsafeCount)
+	assert.Zero(t, resp.FinalizeCount)
+	require.NotNil(t, resp.Plan)
+	require.Len(t, resp.Plan.Changes, 1)
+	require.Len(t, resp.Plan.Changes[0].TableChanges, 1)
+	assert.Equal(t, "orders", resp.Plan.Changes[0].TableChanges[0].TableName)
+	assert.NotContains(t, resp.Plan.Changes[0].Metadata, apitypes.NeedsFinalizerMetadataKey)
 }

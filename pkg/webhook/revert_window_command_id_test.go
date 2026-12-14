@@ -97,7 +97,7 @@ func TestRevertWindowCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			status:     storage.ControlRequestCompleted,
 			applyState: state.Apply.Completed,
 			want: func(command string) string {
-				return "the " + command + " ran. The schema change is now `completed`; the PR progress comment shows how it ended."
+				return "the " + command + " ran. The schema change is now `completed`. The PR progress comment shows how it ended."
 			},
 		},
 		{
@@ -135,7 +135,7 @@ func TestRevertWindowCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			errMessage: "deploy request closed on db-eu-west-1.internal",
 			applyState: state.Apply.Completed,
 			want: func(command string) string {
-				return "the " + command + " did not take effect. The schema change is now `completed`; the PR progress comment shows where it is."
+				return "the " + command + " did not take effect. The schema change is now `completed`. The PR progress comment shows where it is."
 			},
 		},
 	}

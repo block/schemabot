@@ -317,3 +317,72 @@ func TestWriteProgressShardedSingleFailureQualifiesRepeatedShardName(t *testing.
 	assert.Contains(t, output, "  ❌ Failed on shard shop_a/-80: "+dupesReason+"\n")
 	assert.NotContains(t, output, "  shard -80: "+dupesReason, "the qualified callout stands in for the apply's error")
 }
+
+// Three shards wait to retry a timeout while four others still copy. The
+// apply as a whole is still running, so the header says so and counts the
+// shards waiting to retry, rather than reading as if the whole apply stalled.
+func TestWriteProgressShardedPartlyRetryingReadsAsRunning(t *testing.T) {
+	retrying := shardFailure{reason: timeoutReason, retrying: true}
+	output := watchShardFailure(t, shardFailureResponse(state.Apply.FailedRetryable, 4, retrying, retrying, retrying))
+
+	assert.Contains(t, output, "Running · 3 shards waiting to retry")
+	assert.Contains(t, output, "  ⚠️ Retrying after a failure on shards -10, 10-20, 20-30: "+timeoutReason+"\n")
+}
+
+// When every shard that has started is waiting to retry, nothing is moving,
+// so the header keeps the apply's own retrying state.
+func TestWriteProgressShardedAllRetryingKeepsRetryingState(t *testing.T) {
+	retrying := shardFailure{reason: timeoutReason, retrying: true}
+	output := watchShardFailure(t, shardFailureResponse(state.Apply.FailedRetryable, 0, retrying, retrying))
+
+	assert.NotContains(t, output, "waiting to retry")
+	assert.Contains(t, output, state.Label(state.Apply.FailedRetryable))
+}
+
+// The CLI and the PR comment both read a retrying sharded apply whose other
+// shards still copy as running, counting the shards waiting to retry.
+func TestPartlyRetryingApplyReadsAsRunningOnEverySurface(t *testing.T) {
+	retrying := shardFailure{reason: timeoutReason, retrying: true}
+	cli := watchShardFailure(t, shardFailureResponse(state.Apply.FailedRetryable, 4, retrying, retrying, retrying))
+
+	shards := make([]webhooktemplates.ShardStatus, 0, 16)
+	for i, name := range shardFailureShards() {
+		s := webhooktemplates.ShardStatus{Shard: name, Emoji: "⏳", Label: "queued", State: state.ApplyOperation.Pending, Presentation: presentation.StateQueuedNext}
+		switch {
+		case i < 3:
+			s = webhooktemplates.ShardStatus{Shard: name, Emoji: "⚠️", Label: "retrying", State: state.ApplyOperation.FailedRetryable, Error: timeoutReason, Presentation: presentation.StateRetrying}
+		case i < 7:
+			s = webhooktemplates.ShardStatus{Shard: name, Emoji: "🔄", Label: "copying", State: state.ApplyOperation.Running, Presentation: presentation.StateRunningCopy}
+		}
+		shards = append(shards, s)
+	}
+	pr := webhooktemplates.RenderShardedApplyComment(webhooktemplates.ShardedApplyData{
+		State: state.Apply.FailedRetryable, Environment: "production", Database: "shop", ApplyID: "apply-a1b2c3d4e5f6",
+		Keyspaces: []webhooktemplates.ShardedKeyspace{{
+			Keyspace: "shop_sharded", Shards: shards,
+			Tables: []webhooktemplates.ShardedTableStatus{{Table: "mutes", Status: state.Task.Running}},
+		}},
+	})
+
+	assert.Contains(t, cli, "Running · 3 shards waiting to retry")
+	assert.Contains(t, pr, "**Status**: Running · 3 shards waiting to retry — ")
+}
+
+// The status list reads a retrying sharded apply whose other shards still
+// copy as running, from the same progress the progress view reads. When no
+// other shard is moving, the row keeps the stored retrying state.
+func TestStatusListReadsAPartlyRetryingApplyAsRunning(t *testing.T) {
+	retrying := shardFailure{reason: timeoutReason, retrying: true}
+	label := PartlyRetryingStatusLabel(shardFailureResponse(state.Apply.FailedRetryable, 4, retrying, retrying, retrying))
+	assert.Equal(t, "Running · 3 shards waiting to retry", label)
+	assert.Empty(t, PartlyRetryingStatusLabel(shardFailureResponse(state.Apply.FailedRetryable, 0, retrying, retrying)))
+
+	output := ansiEscape.ReplaceAllString(captureStdout(t, func() {
+		WriteStatusList(StatusListData{Applies: []ActiveApplyData{{
+			ApplyID: "apply-a1b2c3d4e5f6", Database: "shop", Environment: "production", Engine: "spirit",
+			State: state.Apply.FailedRetryable, StateLabel: label,
+		}}})
+	}), "")
+	assert.Contains(t, output, "Running · 3 shards waiting to retry")
+	assert.NotContains(t, output, state.Label(state.Apply.FailedRetryable))
+}

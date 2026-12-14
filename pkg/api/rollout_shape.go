@@ -41,7 +41,7 @@ type RolloutShapeRefusedError struct {
 func (e *RolloutShapeRefusedError) Error() string {
 	switch e.Refusal {
 	case RolloutDeferCutoverRefused:
-		return fmt.Sprintf("%s/%s rolls out to %d targets, and --defer-cutover is not supported on an apply to more than one target; apply again without --defer-cutover, or apply one target with --target",
+		return fmt.Sprintf("%s/%s rolls out to %d targets, and --defer-cutover is not supported on an apply to more than one target. Apply again without --defer-cutover, or apply one target with --target",
 			e.Database, e.Environment, e.Targets)
 	case RolloutMultiTargetDeploymentsRefused:
 		return fmt.Sprintf("%s/%s rolls out to %d targets across %d deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets; apply one target at a time, starting with --target %s",

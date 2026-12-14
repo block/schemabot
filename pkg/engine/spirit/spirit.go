@@ -176,11 +176,28 @@ type runningSchemaChange struct {
 	// durably for a schema change that names its apply (applyIdentifier).
 	quarantinedDrops map[dropTarget][]pendingdrops.QuarantinedTable
 
+	// movedCopies lists the copies confirmed to hold a dropped table's data,
+	// oldest first: each destination a RENAME of this attempt landed at, and
+	// each copy an earlier attempt moved that this one found in place.
+	// Unlike quarantinedDrops it holds only copies known to exist, since
+	// Progress reports it as the tables SchemaBot holds the data of.
+	movedCopies []engine.MovedCopy
+
 	// applyIdentifier names the apply this schema change belongs to
 	// (engine.ApplyRequest.ApplyIdentifier), or is empty when it belongs to
 	// none. It keys the target's quarantine log, so an attempt in another
 	// process recognizes the tables this apply quarantined.
 	applyIdentifier string
+
+	// originApplyIdentifier names the apply as the control plane that
+	// admitted it names it (engine.ApplyRequest.OriginApplyIdentifier), or is
+	// empty when applyIdentifier is itself the origin. canonicalSchemas maps
+	// each physical schema to the schema repository's name for it
+	// (engine.ApplyRequest.CanonicalSchemas). A quarantined table's drop ID
+	// derives from both (dropIdentity), so one ID names the copy on every
+	// target.
+	originApplyIdentifier string
+	canonicalSchemas      map[string]string
 
 	// owner is the drive the run belongs to (engine.WithWorkOwner), set when
 	// Apply starts the run and again when Start resumes it, under Engine.mu.
@@ -586,6 +603,7 @@ type drainedOutcome struct {
 	permanent    bool   // The failure reproduces on every retry
 	targetHeld   bool   // The run was refused the table because another run holds it
 	tables       []engine.TableProgress
+	movedCopies  []engine.MovedCopy
 }
 
 // failureIsRetryable reports whether a progress result in state s offers the
@@ -647,6 +665,7 @@ func newDrainedOutcome(rm *runningSchemaChange) *drainedOutcome {
 		permanent:    rm.permanentFailure,
 		targetHeld:   rm.targetHeld,
 		tables:       tables,
+		movedCopies:  slices.Clone(rm.movedCopies),
 	}
 }
 
@@ -1179,22 +1198,24 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 	// reaches it.
 	bgCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	rm := &runningSchemaChange{
-		logger:          logger,
-		spiritLogger:    spiritLogger,
-		database:        database,
-		tableNamespace:  tableNamespace,
-		tables:          nil, // Tables will be populated by executeSchemaChange
-		originalDDLs:    req.FlatDDL(),
-		state:           engine.StateRunning,
-		started:         time.Now(),
-		deferCutover:    deferCutover,
-		directPolicy:    directExecPolicy,
-		host:            host,
-		username:        username,
-		password:        password,
-		cancelFunc:      cancel,
-		owner:           engine.WorkOwnerFromContext(ctx),
-		applyIdentifier: req.ApplyIdentifier,
+		logger:                logger,
+		spiritLogger:          spiritLogger,
+		database:              database,
+		tableNamespace:        tableNamespace,
+		tables:                nil, // Tables will be populated by executeSchemaChange
+		originalDDLs:          req.FlatDDL(),
+		state:                 engine.StateRunning,
+		started:               time.Now(),
+		deferCutover:          deferCutover,
+		directPolicy:          directExecPolicy,
+		host:                  host,
+		username:              username,
+		password:              password,
+		cancelFunc:            cancel,
+		owner:                 engine.WorkOwnerFromContext(ctx),
+		applyIdentifier:       req.ApplyIdentifier,
+		originApplyIdentifier: req.OriginApplyIdentifier,
+		canonicalSchemas:      maps.Clone(req.CanonicalSchemas),
 	}
 	e.installAndRun(rm, func() {
 		defer cancel()
@@ -1229,6 +1250,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 				TargetHeld:   d.state == engine.StateFailed && d.targetHeld,
 				Tables:       slices.Clone(d.tables),
 				ResumeState:  req.ResumeState,
+				MovedCopies:  slices.Clone(d.movedCopies),
 			}, nil
 		}
 		return &engine.ProgressResult{
@@ -1304,6 +1326,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 		Tables:                tableProgress,
 		ResumeState:           req.ResumeState,
 		ResumedFromCheckpoint: spiritProgress.Resume,
+		MovedCopies:           slices.Clone(rm.movedCopies),
 	}, nil
 }
 

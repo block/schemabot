@@ -79,7 +79,7 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		err := requestCutover(t, seed.applyID)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
-		assert.EqualError(t, err, "cutover follows deployment order: eu is in an earlier deployment than us and is running; run cutover again once eu has completed")
+		assert.EqualError(t, err, "cutover follows deployment order: eu is in an earlier deployment than us and is running. Run cutover again once eu has completed")
 		requirePending(t, seed.applyID, false)
 	})
 
@@ -134,7 +134,7 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		err := requestCutover(t, seed.applyID)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
-		assert.EqualError(t, err, "cutover is held: eu is retrying a failure ahead of us; run cutover again once eu recovers")
+		assert.EqualError(t, err, "cutover is held: eu is retrying a failure ahead of us. Run cutover again once eu recovers")
 		requirePending(t, seed.applyID, false)
 	})
 
@@ -163,7 +163,7 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		err := requestCutover(t, seed.applyID)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
-		assert.EqualError(t, err, "cutover is held: eu is retrying a failure ahead of us; run cutover again once eu recovers")
+		assert.EqualError(t, err, "cutover is held: eu is retrying a failure ahead of us. Run cutover again once eu recovers")
 		requirePending(t, seed.applyID, false)
 	})
 
@@ -257,7 +257,7 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		err := requestCutover(t, seed.applyID)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
-		assert.EqualError(t, err, "cutover is held: eu failed ahead of us, and on_failure halt holds every later cutover; stop the schema change, or fix the failure and apply again",
+		assert.EqualError(t, err, "cutover is held: eu failed ahead of us, and on_failure halt holds every later cutover. Stop the schema change, or fix the failure and apply again",
 			"a failed member never completes, so the refusal does not tell the operator to wait for it")
 		requirePending(t, seed.applyID, false)
 	})
@@ -409,7 +409,7 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		_, _, err = svc.executeCutoverForApply(ctx, nil, apply, apply.ApplyIdentifier, "github:alice@octocat/hello-world#7", "", storage.NewControlCommandID(applyID, 1002))
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
-		assert.Equal(t, "a cutover sent earlier is still pending and does not include commerce/c0-/widgets; run cutover again once it settles", err.Error())
+		assert.Equal(t, "a cutover sent earlier is still pending and does not include commerce/c0-/widgets. Run cutover again once it settles", err.Error())
 		assert.ElementsMatch(t, opIDs, pendingBinding(t, applyID), "the pending command keeps its binding")
 		pending, err := stor.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationCutover)
 		require.NoError(t, err)

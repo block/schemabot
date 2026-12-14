@@ -170,7 +170,7 @@ func TestRenderPlanComment_UnresolvedDropOwnershipReadsAsUnresolved(t *testing.T
 
 	rendered := templates.RenderPlanComment(data)
 
-	assert.Contains(t, rendered, "ownership could not be established; see server logs")
+	assert.Contains(t, rendered, "ownership could not be established. See server logs")
 	assert.Contains(t, rendered, "▶️ **To apply**")
 }
 

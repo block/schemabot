@@ -646,10 +646,11 @@ func TestSchemaPathsChangedSinceMergeBase(t *testing.T) {
 			registerEmptyTree(t, mux, "schema-tree")
 
 			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+			changed, linkTargets, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantChanged, changed)
+			assert.Nil(t, linkTargets, "a change to the path itself names no link target")
 			assert.Equal(t, "base-tip-sha", baseTipSHA)
 		})
 	}
@@ -679,7 +680,7 @@ func TestSchemaPathsChangedSinceMergeBaseKeepsChangedPathsBesideReadError(t *tes
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema", "links/staging"})
+	changed, _, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema", "links/staging"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resolve schema path links/staging")
@@ -695,7 +696,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWithoutMergeBase(t *testing.T) {
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "returned no merge base")
@@ -708,7 +709,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWhenBaseRefUnresolvable(t *testing
 	client, _ := setupRateLimitedTestGitHubServer(t)
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "get ref heads/main")
@@ -721,7 +722,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWhenBaseRefHasNoCommit(t *testing.
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resolved to no commit")
@@ -772,10 +773,11 @@ func TestSchemaPathsChangedSinceMergeBaseDetectsSymlinkRetarget(t *testing.T) {
 	registerEmptyTree(t, mux, "resolved-schema-tree")
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema/base", "schema/production"})
+	changed, linkTargets, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema/base", "schema/production"})
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"schema/production"}, changed, "only the retargeted symlink changed")
+	assert.Nil(t, linkTargets, "the symlink itself changed, so no link target is named")
 	assert.Equal(t, "base-tip-sha", baseTipSHA)
 	assert.Equal(t, int32(1), mergeRootRequests.Load())
 	assert.Equal(t, int32(1), baseRootRequests.Load())
@@ -800,7 +802,7 @@ func TestSchemaPathsChangedSinceMergeBaseUsesRootTreeSHA(t *testing.T) {
 	registerEmptyTree(t, mux, "same-root-tree")
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"."})
+	changed, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"."})
 
 	require.NoError(t, err)
 	assert.Empty(t, changed, "different commit SHAs with the same root tree are unchanged")
@@ -832,10 +834,14 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 		trees       map[string][]*gh.TreeEntry
 		links       map[string]string
 		wantChanged []string
-		wantErr     string
+		// wantLinkTargets is the changed target reported for each path that is
+		// changed only because a symlink's target changed.
+		wantLinkTargets map[string]string
+		wantErr         string
 	}{
 		{
-			name: "base edited a table behind the namespace symlink",
+			name:            "base edited a table behind the namespace symlink",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -860,8 +866,9 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			links: map[string]string{"namespace-link": "../tables"},
 		},
 		{
-			name:        "namespace symlink only the head adds, to a table directory the base edited",
-			schemaPaths: []string{"db/production"},
+			name:            "namespace symlink only the head adds, to a table directory the base edited",
+			wantLinkTargets: map[string]string{"db/production": "tables"},
+			schemaPaths:     []string{"db/production"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha":  {dirTreeEntry("db", "db-old"), dirTreeEntry("tables", "tables-old")},
 				"base-tip-sha":    {dirTreeEntry("db", "db-old"), dirTreeEntry("tables", "tables-new")},
@@ -888,7 +895,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			links: map[string]string{"head-link": "../../tables"},
 		},
 		{
-			name: "namespace symlink the head repoints at a table directory the base edited",
+			name:            "namespace symlink the head repoints at a table directory the base edited",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables_b"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -903,8 +911,9 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			wantChanged: []string{"db/staging"},
 		},
 		{
-			name:        "every schema path whose namespace symlink names the changed directory is reported",
-			schemaPaths: []string{"db/staging", "db/production"},
+			name:            "every schema path whose namespace symlink names the changed directory is reported",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables", "db/production": "db/tables"},
+			schemaPaths:     []string{"db/staging", "db/production"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -930,7 +939,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			links: map[string]string{"namespace-link": "../tables", "absolute-link": "/tmp/cache", "escaping-link": "../../../outside"},
 		},
 		{
-			name: "environment symlink whose schema directory the base edited",
+			name:            "environment symlink whose schema directory the base edited",
+			wantLinkTargets: map[string]string{"db/staging": "db/shared"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -944,7 +954,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			wantChanged: []string{"db/staging"},
 		},
 		{
-			name: "namespace symlink inside the directory an environment symlink names",
+			name:            "namespace symlink inside the directory an environment symlink names",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -957,7 +968,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			wantChanged: []string{"db/staging"},
 		},
 		{
-			name: "namespace symlink target the base added",
+			name:            "namespace symlink target the base added",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -970,7 +982,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			wantChanged: []string{"db/staging"},
 		},
 		{
-			name: "namespace symlink target the base removed",
+			name:            "namespace symlink target the base removed",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -1025,7 +1038,7 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			}
 
 			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			changed, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", schemaPaths)
+			changed, linkTargets, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", schemaPaths)
 
 			if tt.wantErr != "" {
 				require.Error(t, err)
@@ -1035,6 +1048,7 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantChanged, changed)
+			assert.Equal(t, tt.wantLinkTargets, linkTargets)
 		})
 	}
 }

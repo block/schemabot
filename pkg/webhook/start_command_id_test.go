@@ -77,14 +77,14 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			name:       "the start was handled and the schema change runs on",
 			status:     storage.ControlRequestCompleted,
 			applyState: state.Apply.Running,
-			want:       "SchemaBot already handled this start command. The schema change is now `running`; the PR progress comment shows where it is.",
+			want:       "SchemaBot already handled this start command. The schema change is now `running`. The PR progress comment shows where it is.",
 			notWant:    "To start it",
 		},
 		{
 			name:       "the start was handled and the schema change has since completed",
 			status:     storage.ControlRequestCompleted,
 			applyState: state.Apply.Completed,
-			want:       "SchemaBot already handled this start command. The schema change is now `completed`; the PR progress comment shows how it ended.",
+			want:       "SchemaBot already handled this start command. The schema change is now `completed`. The PR progress comment shows how it ended.",
 			notWant:    "To start it",
 		},
 		{
@@ -113,7 +113,7 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			status:       storage.ControlRequestCompleted,
 			applyState:   state.Apply.Stopped,
 			supersededBy: "apply-456",
-			want:         "The schema change is now `stopped`; the PR progress comment shows where it is.",
+			want:         "The schema change is now `stopped`. The PR progress comment shows where it is.",
 			notWant:      "To start it",
 		},
 		{
@@ -121,7 +121,7 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			status:      storage.ControlRequestCompleted,
 			applyState:  state.Apply.Stopped,
 			deferDeploy: true,
-			want:        "The schema change is now `stopped`; the PR progress comment shows where it is.",
+			want:        "The schema change is now `stopped`. The PR progress comment shows where it is.",
 			notWant:     "To start it",
 		},
 		{
@@ -129,7 +129,7 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			status:         storage.ControlRequestCompleted,
 			applyState:     state.Apply.Stopped,
 			stateAfterAuth: state.Apply.Completed,
-			want:           "The schema change is now `completed`; the PR progress comment shows how it ended.",
+			want:           "The schema change is now `completed`. The PR progress comment shows how it ended.",
 			notWant:        "To start it",
 		},
 		{

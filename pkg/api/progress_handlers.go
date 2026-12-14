@@ -39,20 +39,20 @@ const (
 // retry will succeed, because the cause can also be a configuration error that
 // only an operator can fix.
 const progressEngineUnavailableMessage = "SchemaBot could not read this apply's progress from its schema change engine. " +
-	"Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log."
+	"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
 
 // progressApplyLookupFailedMessage is what a progress request answers when
 // SchemaBot cannot read the apply from storage. The storage error can carry
 // connection details, so it goes to the server log and never to the client.
 func progressApplyLookupFailedMessage(applyID string) string {
-	return fmt.Sprintf("progress for apply %s failed: could not read the apply from storage; see server logs, then retry", applyID)
+	return fmt.Sprintf("progress for apply %s failed: could not read the apply from storage. See server logs, then retry", applyID)
 }
 
 // progressTasksReadFailedMessage is what a progress request answers when
 // SchemaBot cannot read an apply's tasks from storage. The storage error stays
 // in the server log.
 func progressTasksReadFailedMessage(applyID string) string {
-	return fmt.Sprintf("progress for apply %s failed: could not read its tasks from storage; see server logs, then retry", applyID)
+	return fmt.Sprintf("progress for apply %s failed: could not read its tasks from storage. See server logs, then retry", applyID)
 }
 
 // progressDeploymentMissingMessage is what a progress request answers when an
@@ -60,7 +60,7 @@ func progressTasksReadFailedMessage(applyID string) string {
 // retryable storage_error code it has always carried, so the message names the
 // cause and who can fix it without telling the client whether to retry.
 func progressDeploymentMissingMessage(applyID string) string {
-	return fmt.Sprintf("progress for apply %s is unavailable: SchemaBot has no deployment recorded for it; a SchemaBot operator can find the cause in the server log", applyID)
+	return fmt.Sprintf("progress for apply %s is unavailable: SchemaBot has no deployment recorded for it. Whoever runs SchemaBot can find the cause in the server log", applyID)
 }
 
 // changeTypeToString converts a proto change type for progress responses.
@@ -924,7 +924,7 @@ func (s *Service) handleDatabaseList(w http.ResponseWriter, r *http.Request) {
 			"app", app,
 			"name", name,
 			"error", err)
-		s.writeError(w, http.StatusInternalServerError, "failed to list databases; see server logs")
+		s.writeError(w, http.StatusInternalServerError, "failed to list databases. See server logs")
 		return
 	}
 	s.writeJSON(w, http.StatusOK, resp)
@@ -1218,14 +1218,14 @@ func (s *Service) statusListAnchor(ctx context.Context, applyIdentifier string, 
 		return 0, http.StatusInternalServerError, fmt.Errorf("failed to look up starting_after apply %s", applyIdentifier)
 	}
 	if anchor == nil {
-		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s does not exist; pass the last apply ID from the previous page", applyIdentifier)
+		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s does not exist. Pass the last apply ID from the previous page", applyIdentifier)
 	}
 	if filter.Environment != "" && storage.CanonicalKey(anchor.Environment) != filter.Environment {
-		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s is in environment %s, not %s; repeat the previous page's filters",
+		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s is in environment %s, not %s. Repeat the previous page's filters",
 			applyIdentifier, anchor.Environment, filter.Environment)
 	}
 	if filter.Database != "" && storage.CanonicalKey(anchor.Database) != filter.Database {
-		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s is for database %s, not %s; repeat the previous page's filters",
+		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s is for database %s, not %s. Repeat the previous page's filters",
 			applyIdentifier, anchor.Database, filter.Database)
 	}
 	if filter.Deployment != "" {
@@ -1236,7 +1236,7 @@ func (s *Service) statusListAnchor(ctx context.Context, applyIdentifier string, 
 			return 0, http.StatusInternalServerError, fmt.Errorf("failed to check the deployments of starting_after apply %s", applyIdentifier)
 		}
 		if !inDeployment {
-			return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s does not touch deployment %s; repeat the previous page's filters",
+			return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s does not touch deployment %s. Repeat the previous page's filters",
 				applyIdentifier, filter.Deployment)
 		}
 	}
@@ -1504,9 +1504,10 @@ func (s *Service) progressFromLocalStorage(ctx context.Context, apply *storage.A
 	httpResp.Operations = stored.responses
 	httpResp.Released = stored.released
 	if isMultiOperationApply(apply, stored.rows) {
-		// This server's drivers, and its peers' sharing its config, are the
-		// ones that run the apply's operations.
-		httpResp.MaxOperationsAtOnce = s.config.OperationsAtOnce()
+		// This server's drivers, and its peers' sharing its config, claim the
+		// apply's operations, and a remote deployment's own cap can hold its
+		// share lower.
+		httpResp.MaxOperationsAtOnce = s.OperationsAtOnceForApply(apply, stored.rows)
 	}
 	overlayStoredDisplayMetadata(httpResp, apply, stored.rows)
 	httpResp.StoppedByFreeze = s.StoppedByFreeze(ctx, apply)

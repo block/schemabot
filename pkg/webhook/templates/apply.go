@@ -26,15 +26,19 @@ type TableProgressData struct {
 	// ContinuesStep marks a row after the first of a step that runs several
 	// statements as one transaction. It shares the first row's state, and
 	// the step's progress and lock waits render only on that first row.
-	ContinuesStep   bool
-	Namespace       string
-	TableName       string
-	DDL             string
-	Status          string // canonical lowercase: "pending", "running", "completed", etc.
-	RowsCopied      int64
-	RowsTotal       int64
-	PercentComplete int
-	ETASeconds      int64
+	ContinuesStep bool
+	// StatementOmitted marks a table waiting for the cutover while another
+	// table is still in flight, which leaves its statement out
+	// (presentation.OmittedStatements). writeTableProgressSection sets it.
+	StatementOmitted bool
+	Namespace        string
+	TableName        string
+	DDL              string
+	Status           string // canonical lowercase: "pending", "running", "completed", etc.
+	RowsCopied       int64
+	RowsTotal        int64
+	PercentComplete  int
+	ETASeconds       int64
 	// EstimatedBytes is the table's on-disk size when it was planned, shown
 	// beside the row counts. Nil when the plan had no estimate.
 	EstimatedBytes *int64
@@ -166,6 +170,10 @@ type ShardProgressData struct {
 	// ahead with no total reported, so a queued target says how much it will
 	// copy.
 	PlannedRows *int64
+	// Throttled reports that the engine's throttler is pausing this shard,
+	// and ThrottleReason names the signal, as the CLI's shard line does.
+	Throttled      bool
+	ThrottleReason string
 }
 
 // part is the shard or target as the shared part listing reads it.
@@ -173,7 +181,10 @@ func (m ShardProgressData) part() presentation.Part {
 	return presentation.Part{
 		Name: m.Shard, Status: m.Status, PercentComplete: m.PercentComplete, RowsCopied: m.RowsCopied, RowsTotal: m.RowsTotal,
 		ChecksumRowsChecked: m.ChecksumRowsChecked, ChecksumRowsTotal: m.ChecksumRowsTotal,
-		PlannedRows: m.PlannedRows,
+		PlannedRows: m.PlannedRows, Throttled: m.Throttled,
+		// The reason is the engine's text, so it is escaped for the PR
+		// comment as the table's throttle note escapes it.
+		ThrottleReason: engineReasonMarkdown(strings.Join(strings.Fields(m.ThrottleReason), " ")),
 	}
 }
 
@@ -975,9 +986,12 @@ func vschemaDiffBudgetFor(changes []apitypes.VSchemaChange) int {
 
 // writeTableProgressSection writes the per-row progress breakdown, grouped by
 // namespace so the operator can see which schema (MySQL) or keyspace
-// (Vitess/PlanetScale, Strata) each table belongs to. Within a namespace, rows
-// are ordered by sortProgressRows: failed and halted first, then active/running,
-// then pending, then completed last, with a table's rows kept together.
+// (Vitess/PlanetScale, Strata) each table belongs to. Rows are ordered by
+// sortProgressRows across every namespace before they are grouped: failed and
+// halted first, then active/running, then pending, then completed last, with a
+// table's rows kept together. A namespace therefore leads with its most urgent
+// table and the namespaces follow in that order, as the CLI lists them, so a
+// keyspace of tables waiting for cutover never sits above the one still copying.
 func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData, budget *ddlBlockBudget) {
 	// During the resume window the per-table percents are indeterminate (the data
 	// plane has not reported continuation vs fresh copy yet), so the aggregate
@@ -990,14 +1004,26 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 
 	dialect := dialectForEngine(data.Engine, data.ApplyID)
 
-	for _, group := range groupTablesByNamespace(data.Tables) {
+	rows := sortProgressRows(data.Tables)
+	statuses := make([]string, len(rows))
+	for i, table := range rows {
+		statuses[i] = table.Status
+	}
+	// The comment is one section: a rollout renders each member's comment
+	// from that member's own tables.
+	statementsOmitted := presentation.OmittedStatements(statuses, func(int) string { return "" })
+	for i := range rows {
+		rows[i].StatementOmitted = statementsOmitted[i]
+	}
+
+	for _, group := range groupTablesByNamespace(rows) {
 		// Label the group by namespace when one is set. The bold metadata-style
 		// header and the row block below it stand in for a generic section header.
 		if group.namespace != "" {
 			fmt.Fprintf(sb, "**%s %s**\n\n", namespaceLabel(data.Engine), ui.CodeSpan(group.namespace))
 		}
 
-		for _, table := range sortProgressRows(group.tables) {
+		for _, table := range group.tables {
 			// While the apply is resuming, the data plane has not yet reported whether
 			// the schema change continues from its checkpoint or restarts from scratch,
 			// so the row-copy percent is indeterminate. Render state-only until the
@@ -1111,7 +1137,7 @@ func summaryStatePriority(tableStatus string) int {
 	}
 }
 
-// sortProgressRows orders one namespace's rows for the progress comment, with
+// sortProgressRows orders the progress comment's rows across every namespace, with
 // failed and halted tables on top, then active ones, and finished ones at the
 // bottom. See sortRowsByTable.
 func sortProgressRows(rows []TableProgressData) []TableProgressData {
@@ -1198,7 +1224,9 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 
 	case state.Task.WaitingForCutover:
 		fmt.Fprintf(sb, "**%s**: %s Waiting for cutover\n", ui.CodeSpan(table.TableName), ui.ProgressBarWaitingCutover())
-		writeDDLLine(sb, dialect, table.DDL, budget)
+		if !table.StatementOmitted {
+			writeDDLLine(sb, dialect, table.DDL, budget)
+		}
 
 	case state.Task.WaitingForDeploy:
 		fmt.Fprintf(sb, "**%s**: %s\n", ui.CodeSpan(table.TableName), ui.WaitingForDeploy)
@@ -1342,15 +1370,18 @@ func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []Shar
 	if !presentation.ListsEachPart(len(members)) {
 		return
 	}
+	groups := memberThrottleGroups(members)
+	mixed := presentation.MixedThrottleSignals(groups)
 	part := func(i int) presentation.Part {
 		p := members[i].part()
 		p.RunningLabel = runningWord
-		return p
+		return presentation.MarkThrottleSignal(p, mixed)
 	}
 	c := presentation.CountParts(len(members), func(i int) string { return members[i].Status })
 	c.PendingLabel = pendingWord
 	c.RunningLabel = runningWord
-	fmt.Fprintf(sb, "- %s: %d (%s)\n", ui.CapitalizeFirst(noun.Plural), len(members), strings.Join(c.Phrases(), ", "))
+	c.Throttled = presentation.CountThrottled(groups)
+	fmt.Fprintf(sb, "- %s: %d (%s)\n", ui.CapitalizeFirst(noun.Plural), len(members), c.Summary())
 	if !budget.listsMembers() {
 		return
 	}
@@ -1362,6 +1393,20 @@ func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []Shar
 		p := part(line.Part)
 		fmt.Fprintf(sb, "  - %s %s: %s\n", presentation.PartGlyph(p.Status), ui.CodeSpan(p.Name), presentation.PartDetail(p, pendingWord))
 	}
+}
+
+// memberThrottleGroups groups the members the throttler holds back by the
+// signal each names (presentation.GroupThrottledParts). The groups carry the
+// engine's own reasons, which the table's notes escape as they render them
+// (writeTableDetails).
+func memberThrottleGroups(members []ShardProgressData) []presentation.ThrottleGroup {
+	return presentation.GroupThrottledParts(len(members), func(i int) presentation.Part {
+		m := members[i]
+		return presentation.Part{
+			Status: m.Status, PercentComplete: m.PercentComplete, Throttled: m.Throttled,
+			ThrottleReason: strings.Join(strings.Fields(m.ThrottleReason), " "),
+		}
+	})
 }
 
 // renderInFlightTable writes a table the engine is working on as every surface
@@ -1401,6 +1446,7 @@ func tableFacts(table TableProgressData, work apitypes.BuildWork) presentation.T
 		ChecksumRowsTotal:   table.ChecksumRowsTotal,
 		Throttled:           table.Throttled,
 		ThrottleReason:      table.ThrottleReason,
+		ThrottleGroups:      memberThrottleGroups(table.Shards),
 		BuildWork:           work,
 		PlannedShards:       table.PlannedShards,
 	}.WithShardCoverage(len(table.Shards), reporting)
@@ -2174,6 +2220,7 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		}
 		row := TableProgressData{
 			TableName:       t.TableName,
+			Namespace:       t.Keyspace,
 			DDL:             t.DDL,
 			Status:          shownStatuses[i],
 			RowsCopied:      t.RowsCopied,
@@ -2261,6 +2308,8 @@ func shardProgressFromResponse(shards []*apitypes.ShardProgressResponse) []Shard
 			RowsTotal:           sh.RowsTotal,
 			ChecksumRowsChecked: sh.ChecksumRowsChecked,
 			ChecksumRowsTotal:   sh.ChecksumRowsTotal,
+			Throttled:           sh.Throttled,
+			ThrottleReason:      sh.ThrottleReason,
 		})
 	}
 	return out
