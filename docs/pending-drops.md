@@ -252,7 +252,13 @@ quarantine log row until the rename has ended, so nothing that reads the
 quarantine sees a rename half done. A move waits up to five minutes for a
 cleanup pass to finish, and the `DROP` fails if the lock does not come. A move
 whose apply has already settled finds a `fenced` log row and renames nothing,
-so the table stays where it was.
+so the table stays where it was and the `DROP` fails with `the move was
+fenced`. The rename itself waits up to 30 seconds for the metadata locks of the
+tables it moves; a transaction that holds one longer makes the `DROP` fail with
+the tables where they were, rather than keep every other caller of the lock
+waiting. A move that names no apply, as when a cancelled schema change's
+copied table is preserved, takes the lock too, but writes no log row and checks
+no fence.
 
 The cleaner reads the quarantine log before it drops anything, so its database
 account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on

@@ -167,3 +167,43 @@ func waitForRenameWaiting(t *testing.T, db *sql.DB) {
 	}
 	t.Fatal("no RENAME TABLE waited on a metadata lock")
 }
+
+// A move whose rename waits on a metadata lock that never comes gives up after
+// its bounded wait instead of holding the server's cleanup lock with it. The
+// table stays where it was, the move's intent stays recorded for a settle to
+// resolve, and the next caller takes the cleanup lock straight away.
+func TestAMoveGivesUpARenameThatWaitsTooLong(t *testing.T) {
+	original := moveRenameLockWait
+	moveRenameLockWait = time.Second
+	t.Cleanup(func() { moveRenameLockWait = original })
+	db := setupCleanerTest(t)
+	createMoveSource(t, db, "move_stuck", "move_orders")
+
+	reader, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(reader)
+	_, err = reader.ExecContext(t.Context(), "BEGIN")
+	require.NoError(t, err)
+	_, err = reader.ExecContext(t.Context(), "SELECT * FROM `move_stuck`.`move_orders`")
+	require.NoError(t, err, "an open transaction holds a metadata lock on the source table")
+	defer func() {
+		_, err := reader.ExecContext(t.Context(), "ROLLBACK")
+		assert.NoError(t, err)
+	}()
+
+	moved := moveIntent(t, "move_stuck", "move_orders", time.Now().UTC())
+	recorded, err := Quarantine(t.Context(), db, slog.Default(), "apply-drop", moved, time.Now().UTC())
+	require.ErrorContains(t, err, "Lock wait timeout exceeded")
+	require.Len(t, recorded, 1, "the intent was recorded before the rename")
+	assert.True(t, tableExists(t, db, "move_stuck", "move_orders"), "the source table stays")
+	assert.False(t, tableExists(t, db, Database, moved[0].QuarantineTable), "nothing was moved")
+
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(conn)
+	acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, serverLockName, 0)
+	require.NoError(t, err)
+	assert.True(t, acquired, "the move freed the cleanup lock")
+	_, err = namedlock.MySQL{}.Release(t.Context(), conn, serverLockName)
+	require.NoError(t, err)
+}

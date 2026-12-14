@@ -68,7 +68,7 @@ func MoveTables(ctx context.Context, db *sql.DB, logger *slog.Logger, tables []T
 // the server after the client has given up on it (the process can exit
 // mid-rename, or a cancel can fail to confirm that the rename ended), computes
 // them with Destinations and records them before calling this.
-func moveTablesTo(ctx context.Context, s logSession, moved []QuarantinedTable) error {
+func moveTablesTo(ctx context.Context, s *lockedSession, moved []QuarantinedTable) error {
 	if len(moved) == 0 {
 		return nil
 	}
@@ -83,12 +83,26 @@ func moveTablesTo(ctx context.Context, s logSession, moved []QuarantinedTable) e
 	}
 	// Both statements can wait for a metadata lock. A cancel ends each on the
 	// server before returning, so neither takes effect after the caller gave
-	// up.
-	if err := s.exec(ctx, "%r", sqlescape.RawSQL(renameSQL)); err != nil {
-		return fmt.Errorf("rename tables to pending drops (query = %s): %w", renameSQL, err)
+	// up. The rename's wait is bounded too: it holds the server's cleanup
+	// lock while it waits, so a transaction that never ends on a source table
+	// would otherwise keep every settle, restore, drop, cleaner and other move
+	// on the server waiting with it.
+	err = s.withLockWait(ctx, moveRenameLockWait, func() error {
+		return s.exec(ctx, "%r", sqlescape.RawSQL(renameSQL))
+	})
+	if err != nil {
+		return fmt.Errorf("rename tables to pending drops after waiting up to %s for their metadata locks (query = %s): %w",
+			moveRenameLockWait, renameSQL, err)
 	}
 	return nil
 }
+
+// moveRenameLockWait bounds how long a move's rename waits for the metadata
+// locks of its source tables. It is longer than any caller waits for the
+// cleanup lock, so a rename that is only briefly queued still lands while a
+// settle that arrives meanwhile is refused, and short enough that a stuck
+// rename frees the lock, leaving its tables where they were.
+var moveRenameLockWait = 30 * time.Second
 
 // Destinations returns the quarantine destination for each source table,
 // stamped with now. It touches no database, so the same tables and now always
