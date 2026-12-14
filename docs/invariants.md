@@ -1058,9 +1058,10 @@ produced an apply names that apply instead of storing another (`answerRollbackAl
 (`rollbackCommandCore` and `resumeRollbackCommand`, `pkg/webhook/rollback.go`); storage refuses
 a second apply from a pinned rollback plan in the
 transaction that creates it, so two concurrent confirms store one apply between them
-(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`); and a rollback pin
-whose plan already produced an apply is never withdrawn, under the same lock row that apply's
-creation holds, so a failed plan comment cannot take back the pin its apply ran from
+(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`); and a failed plan
+comment never withdraws a rollback pin whose plan already produced an apply: the withdrawal
+checks for that apply under the same lock row that apply's creation holds, so it cannot take back
+the pin the apply ran from
 (`withdrawUnconsumedRollbackPin`, `pkg/storage/internal/sqlstore/locks.go`).
 An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
 predicate, stops a drive that has ended or lost its lease from writing over a terminal operation
@@ -2346,9 +2347,11 @@ is passed (`blockRollbackUnsafeWithoutOptIn` and `rollbackPlanUnsafeChanges` in
 `pkg/webhook/rollback.go`), and never confirms a rollback plan created after its comment was
 written, so a delivery that runs late carries neither its confirmation nor its opt-in to a plan
 pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
-those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
-(`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
-`LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
+those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning,
+unless a `rollback-confirm` already started an apply from the plan, which keeps the pin for that
+apply (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
+`LockStore.ClearPendingPlanID`, or `LockStore.ReleaseUnconsumedRollbackPin` when the command took
+the lock). A pending apply confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
 posts that comment again from storage only when storage holds every statement and unsafe change
 apply-confirm would run, releasing the pin and answering that the plan is out of date otherwise
