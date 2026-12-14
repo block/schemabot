@@ -45,7 +45,7 @@ func TestApplyRefusesATableAnotherApplyHolds(t *testing.T) {
 	require.NotNil(t, r)
 	assert.Equal(t, "table-locked-by-another-apply", r.reason)
 	assert.Contains(t, r.detail, "another SchemaBot apply (apply-other-instance) is changing table public.widgets")
-	assert.Contains(t, r.detail, "wait for that apply to finish, or stop it where it runs, then apply again")
+	assert.Contains(t, r.detail, "Wait for that apply to finish, or stop it where it runs, then apply again")
 	var created bool
 	require.NoError(t, admin.QueryRow(t.Context(), `SELECT to_regclass('public.widgets') IS NOT NULL`).Scan(&created))
 	assert.False(t, created, "a refused apply runs nothing")

@@ -215,7 +215,7 @@ func TestUnscopedApplyOnUnregisteredDatabase(t *testing.T) {
 		body := requireComment(t, comments, "database-not-registered apply error")
 		assert.Contains(t, body, "Database Not Registered")
 		assert.Contains(t, body, "**Database**: `orders` | **Schema directory**: `.` | **Environment**: `staging`")
-		assert.Contains(t, body, "ask a SchemaBot operator to register it with this schema directory")
+		assert.Contains(t, body, "ask whoever runs SchemaBot to register it with this schema directory")
 	})
 
 	t.Run("leader with an allowlist answers for a database it has not registered", func(t *testing.T) {

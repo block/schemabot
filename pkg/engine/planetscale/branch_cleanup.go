@@ -8,6 +8,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	ps "github.com/planetscale/planetscale-go/planetscale"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -82,7 +84,7 @@ func deleteBranch(ctx context.Context, client psclient.PSClient, org, database, 
 // say whether the service token is no longer accepted or was not granted
 // delete_branch, so the hint names both. delete_branch is the permission most
 // likely to be missing, because only a failure or a cancel uses it.
-const branchDeleteUnauthorizedHint = "PlanetScale refused the delete as unauthorized; check that the service token is valid and has the delete_branch permission on this database"
+const branchDeleteUnauthorizedHint = "PlanetScale refused the delete as unauthorized. Check that the service token is valid and has the `delete_branch` permission on this database"
 
 // branchDeleteRefusedAsUnauthorized reports whether PlanetScale refused a
 // branch delete as unauthorized: the service token is not accepted, or it may
@@ -340,7 +342,7 @@ func (e *Engine) ReclaimCancelledResumeState(ctx context.Context, req *engine.Re
 		return nil, fmt.Errorf("decode stored resume state of the cancelled apply on %s: %w", req.Database, err)
 	}
 	org := credOrg(req.Credentials)
-	branch := "branch " + meta.BranchName
+	branch := "branch " + ui.CodeSpan(meta.BranchName)
 	switch {
 	case meta.BranchName == "":
 		logger.Debug("cancelled apply's stored state names no branch, so there is nothing to reclaim",
@@ -350,7 +352,7 @@ func (e *Engine) ReclaimCancelledResumeState(ctx context.Context, req *engine.Re
 		logger.Info("cancelled apply ran on an operator-supplied branch; keeping it for the operator",
 			"organization", org, "planetscale_database", req.Database, "branch", meta.BranchName, "deploy_request", meta.DeployRequestID)
 		result.Kept = []string{branch}
-		result.KeptReason = "the operator supplied it and it is theirs to keep"
+		result.KeptReason = "the operator supplied it and it is theirs to keep."
 		return result, nil
 	}
 
@@ -358,7 +360,7 @@ func (e *Engine) ReclaimCancelledResumeState(ctx context.Context, req *engine.Re
 	// request that cannot be read keeps the branch. The result names it, so
 	// the apply log can tell an operator the branch is still in PlanetScale
 	// and how to reclaim it if the deploy request did close undeployed.
-	const unreadKeptReason = "its deploy request could not be read; if it was closed without deploying, delete the branch by hand to reclaim branch quota"
+	const unreadKeptReason = "its deploy request could not be read. If it was closed without deploying, delete the branch by hand to reclaim branch quota."
 	client, err := e.getClient(req.Credentials)
 	if err != nil && meta.DeployRequestID != 0 {
 		logger.Warn("could not reach PlanetScale to read the cancelled apply's deploy request; keeping the branch",
@@ -369,7 +371,7 @@ func (e *Engine) ReclaimCancelledResumeState(ctx context.Context, req *engine.Re
 	}
 	if err != nil {
 		result.Kept = []string{branch}
-		result.KeptReason = "the PlanetScale API could not be reached; delete it by hand to reclaim branch quota"
+		result.KeptReason = "the PlanetScale API could not be reached. Delete it by hand to reclaim branch quota."
 		return result, fmt.Errorf("reclaim branch %s of the cancelled apply on %s: %w", meta.BranchName, req.Database, err)
 	}
 	if meta.DeployRequestID != 0 {
@@ -398,9 +400,9 @@ func (e *Engine) ReclaimCancelledResumeState(ctx context.Context, req *engine.Re
 	alreadyGone, err := deleteBranch(ctx, client, org, req.Database, meta.BranchName)
 	if err != nil {
 		result.Kept = []string{branch}
-		result.KeptReason = "the delete failed; delete it by hand to reclaim branch quota"
+		result.KeptReason = "the delete failed. Delete it by hand to reclaim branch quota."
 		if branchDeleteRefusedAsUnauthorized(err) {
-			result.KeptReason = branchDeleteUnauthorizedHint + ", then delete the branch by hand to reclaim branch quota"
+			result.KeptReason = branchDeleteUnauthorizedHint + ", then delete the branch by hand to reclaim branch quota."
 		}
 		return result, fmt.Errorf("delete branch %s of the cancelled apply on %s: %w", meta.BranchName, req.Database, err)
 	}

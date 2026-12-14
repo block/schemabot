@@ -13,6 +13,16 @@ type CancelledTask struct {
 	NotRun bool
 }
 
+// Headline is the outcome behind the glyph that marks it: a table that never
+// ran reads as skipped, and every other cancelled table carries the cancel
+// glyph.
+func (c CancelledTask) Headline() string {
+	if c.NotRun {
+		return "⏭️ " + c.Label
+	}
+	return CancelledGlyph + " " + c.Label
+}
+
 // ReadCancelledTask reads a cancelled table. A row copy the cancel stopped
 // names how far it had come. A table that began reads as cancelled. One that
 // never began reads as not run when its apply failed, since the failure and

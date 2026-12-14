@@ -86,27 +86,39 @@ func listsTargets(t TableProgress) bool {
 // formatPartProgress renders the parts one table's change runs across — the
 // shards of a keyspace or the targets of a rollout — named by noun: a heading
 // counting them by state, then the lines presentation.ListParts picks, the
-// listing the PR comment shows too. pendingWord names the parts still
+// listing the PR comment shows too. A table on one part lists none
+// (presentation.ListsEachPart). pendingWord names the parts still
 // pending (presentation.PendingWord), and runningWord the parts working on the
 // change (runningWord).
 func formatPartProgress(shards []ShardProgress, noun presentation.Noun, pendingWord, runningWord string) string {
-	if len(shards) == 0 {
+	if !presentation.ListsEachPart(len(shards)) {
 		return ""
 	}
 	var b strings.Builder
+	groups := shardThrottleGroups(shards)
+	mixed := presentation.MixedThrottleSignals(groups)
 	c := presentation.CountParts(len(shards), func(i int) string { return shards[i].Status })
 	c.PendingLabel = pendingWord
 	c.RunningLabel = runningWord
-	fmt.Fprintf(&b, indentShardHeader+"%s%s: %d (%s)%s\n", ANSIDim(), ui.CapitalizeFirst(noun.Plural), len(shards), strings.Join(c.Phrases(), ", "), ANSIReset())
-	part := func(i int) presentation.Part { return listedPart(shards[i], runningWord) }
+	c.Throttled = presentation.CountThrottled(groups)
+	fmt.Fprintf(&b, indentShardHeader+"%s%s: %d (%s)%s\n", ANSIDim(), ui.CapitalizeFirst(noun.Plural), len(shards), c.Summary(), ANSIReset())
+	part := func(i int) presentation.Part {
+		return presentation.MarkThrottleSignal(listedPart(shards[i], runningWord), mixed)
+	}
 	for _, line := range presentation.ListParts(len(shards), part, noun) {
 		if line.Summary != "" {
 			fmt.Fprintf(&b, indentShardMore+"%s... %s%s\n", ANSIDim(), line.Summary, ANSIReset())
 			continue
 		}
-		b.WriteString(formatShardLine(shards[line.Part], pendingWord, runningWord))
+		b.WriteString(formatShardLine(shards[line.Part], part(line.Part), pendingWord))
 	}
 	return b.String()
+}
+
+// shardThrottleGroups groups the shards the throttler holds back by the
+// signal each names (presentation.GroupThrottledParts).
+func shardThrottleGroups(shards []ShardProgress) []presentation.ThrottleGroup {
+	return presentation.GroupThrottledParts(len(shards), func(i int) presentation.Part { return shardPart(shards[i]) })
 }
 
 // shardPart is a shard's or target's progress as the shared part listing
@@ -116,6 +128,7 @@ func shardPart(s ShardProgress) presentation.Part {
 		Name: s.Shard, Status: s.Status, PercentComplete: s.PercentComplete, RowsCopied: s.RowsCopied, RowsTotal: s.RowsTotal,
 		ChecksumRowsChecked: s.ChecksumRowsChecked, ChecksumRowsTotal: s.ChecksumRowsTotal,
 		ETASeconds: s.ETASeconds, PlannedRows: s.PlannedRows,
+		Throttled: s.Throttled, ThrottleReason: s.ThrottleReason,
 	}
 }
 
@@ -130,10 +143,10 @@ func listedPart(s ShardProgress, runningWord string) presentation.Part {
 // formatShardLine renders one part's line: its mark and name in the color of
 // its state, then its state in words, with a copying part's ETA. Every phase
 // an engine works through is colored as working; only a part that is not
-// working on the change is dimmed. pendingWord names a part still pending, and
-// runningWord one working on the change.
-func formatShardLine(s ShardProgress, pendingWord, runningWord string) string {
-	detail := presentation.PartDetail(listedPart(s, runningWord), pendingWord)
+// working on the change is dimmed. p is s as the listing reads it
+// (listedPart), and pendingWord names a part still pending.
+func formatShardLine(s ShardProgress, p presentation.Part, pendingWord string) string {
+	detail := presentation.PartDetail(p, pendingWord)
 	glyph := presentation.PartGlyph(s.Status)
 	switch s.Status {
 	case state.Task.Completed:

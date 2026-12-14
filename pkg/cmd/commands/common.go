@@ -176,7 +176,11 @@ type CLIConfig struct {
 	// DropTables lists live tables no schema file declares that the plan
 	// should drop, each by its exact name.
 	DropTables []string `yaml:"drop_tables"`
-	SchemaDir  string   `yaml:"-"` // Set by LoadCLIConfig, not from YAML
+	// Agents is the database's agent policy. The CLI does not act on it; it
+	// is declared and validated so plan and apply read a file that carries
+	// it, and refuse one an agent could misread, as the server does.
+	Agents    *schema.Agents `yaml:"agents,omitempty"`
+	SchemaDir string         `yaml:"-"` // Set by LoadCLIConfig, not from YAML
 }
 
 // PlanExclusions returns the config's declared exclusions, and its drop_tables,
@@ -222,6 +226,9 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	if _, err := engine.NewDroppedTables(cfg.DropTables); err != nil {
+		return nil, fmt.Errorf("schemabot.yaml: %w", err)
+	}
+	if err := schema.ValidateAgents(cfg.Agents); err != nil {
 		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	// Schema files are in the same directory as schemabot.yaml
@@ -797,13 +804,54 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 	return ep, nil
 }
 
+// normalizeShardNames trims the spaces around each --shard name, so
+// --shard="-80, 80-c0" names 80-c0, and refuses a list with an empty name in
+// it, such as --shard=-80,,80-c0 or a trailing comma, which names no shard.
+func normalizeShardNames(shards []string) ([]string, error) {
+	if len(shards) == 0 {
+		return shards, nil
+	}
+	out := make([]string, len(shards))
+	for i, shard := range shards {
+		out[i] = strings.TrimSpace(shard)
+		if out[i] == "" {
+			return nil, fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+		}
+	}
+	return out, nil
+}
+
+// refuseShardsOfPullRequest refuses --shard on a plan or apply tracked to a
+// pull request. The server refuses an HTTP apply of a pull request's plan
+// narrowed to shards, since only an apply from a pull request comment keeps the
+// pull request's check blocked until every shard has the change. Refusing here
+// stops the operator at the first step, before a plan that could never be
+// applied, a confirmation prompt, or an apply, and names the comment that runs
+// the same command on the pull request. command names the CLI command refused.
+func refuseShardsOfPullRequest(command, environment string, shards []string, repository string, pullRequest int) error {
+	if len(shards) == 0 || repository == "" || pullRequest <= 0 {
+		return nil
+	}
+	comment := fmt.Sprintf("schemabot %s -e %s --shard=%s", command, environment, strings.Join(shards, ","))
+	return fmt.Errorf("--shard cannot be used with --repository and --pull-request: only an apply from a comment on the pull request keeps its check blocked until every shard has the change. Comment %s on the pull request instead", comment)
+}
+
 // writeNarrowedTo tells the operator a plan covers one rollout member, so a
 // plan with no changes is not read as the whole environment being up to date.
 func writeNarrowedTo(planResult *apitypes.PlanResponse) {
-	if planResult == nil || planResult.NarrowedTo == "" {
+	if planResult == nil {
 		return
 	}
-	fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	if planResult.NarrowedTo != "" {
+		fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	}
+	if len(planResult.NarrowedToShards) > 0 {
+		shards := make([]string, len(planResult.NarrowedToShards))
+		for i, shard := range planResult.NarrowedToShards {
+			shards[i] = ui.TerminalSafeLine(shard)
+		}
+		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(shards, ", "))
+	}
 }
 
 // applyAndWatch extracts a plan ID, calls the apply API, prints status, and
@@ -1006,9 +1054,11 @@ func lockReleaseOutcomeUnknown(err error) bool {
 
 // reportUnansweredLockAcquire is called when the request to take the database
 // lock failed after the server may have received it, so the lock may or may
-// not have been taken. It looks the lock up, tells the operator the one case
-// that applies, and returns the acquire failure, joined with the lookup
-// failure if there was one. The command submits nothing either way.
+// not have been taken: no answer arrived, the answer could not be read, or the
+// server answered with a server error, which does not say how far it got. It
+// looks the lock up, tells the operator the one case that applies, and returns
+// the acquire failure, joined with the lookup failure if there was one. The
+// command submits nothing either way.
 //
 // before is the lock the command saw held before it sent the acquire, or nil.
 // A lock under this owner that is that same row was not taken by this

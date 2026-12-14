@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -1959,6 +1960,78 @@ func TestE2EApplyAutoConfirmRejectsStaleBaseSchema(t *testing.T) {
 	for _, apply := range applies {
 		assert.NotEqual(t, dbName, apply.Database, "base-stale schema must not start an apply")
 	}
+}
+
+// The schema directory holds a namespace symlink, shared_ns, to the directory
+// shared/orders. After the PR diverged, the base branch edited shared/orders
+// and nothing under schema itself. The apply is refused as stale, and the
+// rejection names shared/orders, where the files to merge are, along with the
+// schema directory that reads them through the symlink.
+func TestE2EApplyRejectionNamesTheChangedSymlinkTarget(t *testing.T) {
+	dbName := "webhook_stale_base_link_target"
+	svc := setupE2EService(t, dbName)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+
+	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
+	result := setupFakeGitHubForPlan(t, mux, map[string]string{
+		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}, schemabotConfig, dbName)
+	registerStaleSymlinkTargetComparison(t, mux, result)
+
+	h := newE2EHandler(t, svc, client)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot apply -e staging", isPR: true}, nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	select {
+	case body := <-result.comments:
+		body = html.UnescapeString(body)
+		assert.Contains(t, body, "Apply rejected — base schema is newer")
+		assert.Contains(t, body, "The base branch contains newer changes to `shared/orders` that are not included in this PR. The schema directory `schema` reads those files through a symlink, so applying this branch could revert those changes.")
+		assert.Contains(t, body, "Merge or rebase")
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for base-schema rejection")
+	}
+}
+
+// registerStaleSymlinkTargetComparison serves a base branch that moved past
+// the PR's merge base by editing only shared/orders, which the schema
+// directory reads through its namespace symlink shared_ns. The schema tree is
+// the same object at the merge base and the base tip, so only following the
+// symlink finds the change.
+func registerStaleSymlinkTargetComparison(t *testing.T, mux *http.ServeMux, result *planFlowResult) {
+	t.Helper()
+	tip := func() string { return "base-tip-sha" }
+	result.BaseTip.Store(&tip)
+	mux.HandleFunc("GET /repos/octocat/hello-world/compare/base-tip-sha...abc123", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(gh.CommitsComparison{
+			MergeBaseCommit: &gh.RepositoryCommit{SHA: new("def456")},
+		}))
+	})
+	serveLevel := func(entries ...*gh.TreeEntry) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{Entries: entries}))
+		}
+	}
+	dir := func(name, sha string) *gh.TreeEntry {
+		return &gh.TreeEntry{Path: new(name), Type: new("tree"), SHA: new(sha)}
+	}
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/def456", serveLevel(dir("schema", "schema-with-link"), dir("shared", "shared-old")))
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/base-tip-sha", serveLevel(dir("schema", "schema-with-link"), dir("shared", "shared-new")))
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/schema-with-link", serveLevel(
+		&gh.TreeEntry{Path: new("users.sql"), Type: new("blob"), Mode: new("100644"), SHA: new("users-blob")},
+		&gh.TreeEntry{Path: new("shared_ns"), Type: new("blob"), Mode: new("120000"), SHA: new("shared-ns-link")},
+	))
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/shared-old", serveLevel(dir("orders", "orders-old")))
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/shared-new", serveLevel(dir("orders", "orders-new")))
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/shared-ns-link", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: new("../shared/orders"), Encoding: new("utf-8")}))
+	})
 }
 
 // A stale branch outranks the unsafe-change prompt. The base branch gained a

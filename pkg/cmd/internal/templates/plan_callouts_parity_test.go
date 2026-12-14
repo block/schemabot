@@ -76,7 +76,7 @@ func TestPlanSQLHoldsOnlyStatements(t *testing.T) {
 // The CLI prints a change PostgreSQL runs in several steps under its table's
 // name once, every step in order, with the change's one note beneath them.
 func TestWriteSQLChangesPrintsAChangeOnceWithItsSteps(t *testing.T) {
-	scan := "Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."
+	scan := "Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten."
 	cli := captureStdout(t, func() {
 		WriteSQLChanges([]DDLChange{
 			{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID", CatalogOnly: true},
@@ -126,7 +126,7 @@ func TestPlanSaysOnceThatARollbackKeepsTheTypesItCreates(t *testing.T) {
 // two tables that each validate a constraint each say that their validation
 // scans the table, on both the PR comment and the CLI.
 func TestPlanKeepsEachTablesWorkNote(t *testing.T) {
-	scan := "Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."
+	scan := "Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten."
 	users := "ALTER TABLE public.users VALIDATE CONSTRAINT users_email_check"
 	orders := "ALTER TABLE public.orders VALIDATE CONSTRAINT orders_total_check"
 

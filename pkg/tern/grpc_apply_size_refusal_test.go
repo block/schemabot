@@ -76,6 +76,8 @@ func TestIsRetryableRemoteApplyErrorSeparatesSizeRefusalFromThrottling(t *testin
 				return
 			}
 			assert.Contains(t, explained.Error(), tc.wantSizeError)
+			assert.Contains(t, explained.Error(), "resending it fails the same way. "+ApplySizeRemedy+" gRPC reported: ",
+				"the error gives the remedy the plan-time refusal gives")
 			assert.Contains(t, explained.Error(), status.Convert(tc.err).Message(), "the raw gRPC message stays in the error")
 		})
 	}
@@ -200,6 +202,7 @@ func TestGRPCClient_ApplyOverMessageSizeLimitFailsWithoutRetry(t *testing.T) {
 			size, limit := requireSizeAndLimit(t, apply.ErrorMessage)
 			assert.Equal(t, sizeLimit, limit, "the error names the limit the request crossed")
 			assert.Greater(t, size, len(ddl), "the error names the size of the whole request")
+			assert.Contains(t, apply.ErrorMessage, ApplySizeRemedy, "the stored error tells the operator what to do")
 			assert.Contains(t, err.Error(), apply.ErrorMessage, "the drive returns the same explanation it stored")
 		})
 	}

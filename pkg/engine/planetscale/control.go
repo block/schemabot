@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	ps "github.com/planetscale/planetscale-go/planetscale"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -90,7 +92,7 @@ func (e *Engine) cancelDeployRequest(ctx context.Context, operation engine.Contr
 				ResumeState: req.ResumeState,
 			}, nil
 		case cancelRejectionAlreadyCompleted:
-			return nil, engine.NewAlreadyCompletedError("cancel deploy request #%d rejected: the deploy request completed before the cancel arrived (deployment state %q): %w", meta.DeployRequestID, dr.DeploymentState, err)
+			return nil, engine.NewAlreadyCompletedError("Cancel rejected: deploy request #%d on database %s had already completed. Its deployment state is %q: %w", meta.DeployRequestID, ui.CodeSpan(req.Database), dr.DeploymentState, err)
 		case cancelRejectionUndeployed:
 			return e.closeUndeployedDeployRequest(ctx, client, req, meta.DeployRequestID, dr, err)
 		case cancelRejectionAlreadyFailed:
@@ -102,7 +104,7 @@ func (e *Engine) cancelDeployRequest(ctx context.Context, operation engine.Contr
 				"deploy_request", meta.DeployRequestID,
 				"deployment_state", dr.DeploymentState,
 				"error", err)
-			return nil, engine.NewSettledOutcomeError("cancel rejected: deploy request #%d on database %s failed before the cancel arrived; the failure stands, plan and apply again to retry", meta.DeployRequestID, req.Database)
+			return nil, engine.NewSettledOutcomeError("Cancel rejected: deploy request #%d on database %s had already failed. Plan and apply again to retry.", meta.DeployRequestID, ui.CodeSpan(req.Database))
 		default:
 			return nil, fmt.Errorf("cancel deploy request #%d rejected in deployment state %q: %w", meta.DeployRequestID, dr.DeploymentState, err)
 		}
@@ -415,17 +417,17 @@ type refusedDeployRequestNotClosedError struct {
 }
 
 func (e *refusedDeployRequestNotClosedError) Error() string {
-	name := fmt.Sprintf("deploy request #%d on database %s", e.number, e.database)
+	name := fmt.Sprintf("deploy request #%d on database %s", e.number, ui.CodeSpan(e.database))
 	if e.url != "" {
 		name = fmt.Sprintf("%s (%s)", name, e.url)
 	}
 	switch e.reason {
 	case refusedDeployRequestMayHaveDeployed:
-		return fmt.Sprintf("%s. PlanetScale reports %s may have started deploying; check in PlanetScale whether the change landed before applying again", e.refusal.Error(), name)
+		return fmt.Sprintf("%s. PlanetScale reports %s may have started deploying. Check in PlanetScale whether the change landed before you apply again.", e.refusal.Error(), name)
 	case refusedDeployRequestAdopted:
-		return fmt.Sprintf("%s. SchemaBot did not open %s, so it left it open; close it in PlanetScale if it should not deploy", e.refusal.Error(), name)
+		return fmt.Sprintf("%s. SchemaBot did not open %s, so it left it open. Close it in PlanetScale if it should not deploy.", e.refusal.Error(), name)
 	default:
-		return fmt.Sprintf("%s. SchemaBot could not close %s, so it is still open; close it in PlanetScale so it cannot be deployed", e.refusal.Error(), name)
+		return fmt.Sprintf("%s. SchemaBot could not close %s, so it is still open. Close it in PlanetScale so it cannot deploy.", e.refusal.Error(), name)
 	}
 }
 

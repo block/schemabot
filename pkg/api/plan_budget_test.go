@@ -78,7 +78,7 @@ func TestHandlePlanAnswers504WhenThePlanOutlastsItsBudget(t *testing.T) {
 			require.Equal(t, http.StatusGatewayTimeout, rec.Code, rec.Body.String())
 			resp := decodeErrorResponse(t, rec)
 			assert.Equal(t, `plan for database "payments" in environment "staging" did not finish within 50ms, the longest a plan may take. `+
-				"Retry it, and if it runs out again, contact your SchemaBot operators.", resp.Error)
+				"Retry it, and if it runs out again, contact whoever runs SchemaBot.", resp.Error)
 
 			line := requireLogLine(t, decodeLogLines(t, logs.Bytes()), "plan did not finish within the plan budget")
 			assert.Equal(t, "payments", line["database"])
@@ -154,7 +154,7 @@ func TestHandlePlanAnswers504WhenARolloutMemberOutlastsTheBudget(t *testing.T) {
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, `plan for database "payments" in environment "production" did not finish within 50ms, the longest a plan may take. `+
-		"Retry it, and if it runs out again, contact your SchemaBot operators.", resp.Error)
+		"Retry it, and if it runs out again, contact whoever runs SchemaBot.", resp.Error)
 }
 
 // stallingFreezeStore holds every freeze listing until its context ends, the

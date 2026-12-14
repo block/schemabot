@@ -430,8 +430,8 @@ a live table that no schema file declares is in every namespace's live schema at
 once, and the deleted file that said which namespace held it is no longer in the
 request. SchemaBot cannot place the `DROP TABLE` in a namespace, so the plan
 fails with an error that names the table, the namespaces and the database. To
-drop it, keep that database's schema files in one namespace directory, or have a
-SchemaBot operator switch the target to a namespace-free DSN. With a single
+drop it, keep that database's schema files in one namespace directory, or ask
+whoever runs SchemaBot to switch the target to a namespace-free DSN. With a single
 namespace, the drop belongs to it and is planned like any other drop.
 
 ## Ignoring Tables
@@ -534,6 +534,14 @@ The MySQL planner applies the leading-underscore convention before
 leaves `_` tables out without disclosing them, and does not skip archive
 tables. The PR comment and CLI name the first 50 tables of a group and count
 the rest.
+
+Namespaces that withhold the same tables for the same reason share one line,
+so a sharded database whose every shard holds an ignored table reads
+`` ℹ️ Tables in 8 namespaces (`app_01`, `app_02`, `app_03`, and 5 more) excluded by `ignore_tables`: … ``.
+The line names up to three namespaces. When it counts more, the PR comment
+lists every one in a collapsed block beneath it, and the CLI prints them on
+the next line. A namespace SchemaBot no longer manages keeps its own line,
+since that line ends with the way forward for that namespace.
 
 A schema file that declares a live table one of these conventions skips is
 refused on MySQL, naming the table: the planner never sees the live table, so

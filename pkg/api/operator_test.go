@@ -2246,7 +2246,7 @@ type cutoverOpStore struct {
 	claimed bool
 }
 
-func (s *cutoverOpStore) FindNextApplyOperationCutover(context.Context, string) (*storage.ApplyOperation, error) {
+func (s *cutoverOpStore) FindNextApplyOperationCutover(context.Context, string, ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.claimed = true
@@ -2402,7 +2402,7 @@ type singleCutoverOpStore struct {
 	*recoverOperationStore
 }
 
-func (s *singleCutoverOpStore) FindNextApplyOperationCutover(context.Context, string) (*storage.ApplyOperation, error) {
+func (s *singleCutoverOpStore) FindNextApplyOperationCutover(context.Context, string, ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	op := *s.op
 	return &op, nil
 }
@@ -2901,7 +2901,7 @@ type claimLadderOperationStore struct {
 	onContendedClaim func(claims int)
 }
 
-func (s *claimLadderOperationStore) FindNextApplyOperationCutover(context.Context, string) (*storage.ApplyOperation, error) {
+func (s *claimLadderOperationStore) FindNextApplyOperationCutover(context.Context, string, ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	return nil, nil
 }
 

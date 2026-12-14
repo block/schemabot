@@ -85,7 +85,7 @@ func TestEngineApplyRefusesADropWhoseObjectChangedAfterReview(t *testing.T) {
 	progress := applyPlannedChange(t, dsn, change)
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.False(t, progress.Retryable, "a retry would meet the same changed column")
-	assert.Contains(t, progress.ErrorMessage, `the object the planned drop on "users" removes changed after planning; re-plan against the current schema`)
+	assert.Contains(t, progress.ErrorMessage, `the object the planned drop on "users" removes changed after planning. Re-plan against the current schema`)
 	assert.True(t, legacyColumnExists(t, db), "the changed column must be left in place")
 }
 

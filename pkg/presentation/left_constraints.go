@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // LeftConstraintNotice is how every surface reads one constraint a cancelled
@@ -128,5 +129,5 @@ func stoppedDropLabel(c apitypes.LeftConstraint, view LeftConstraintView) string
 
 // oneLine collapses s to one line of printable text.
 func oneLine(s string) string {
-	return strings.Join(strings.Fields(StripControlText(s)), " ")
+	return strings.Join(strings.Fields(ui.StripControlText(s)), " ")
 }

@@ -58,6 +58,12 @@ func (s *Service) persistMemberPlans(ctx context.Context, req PlanRequest, plann
 			continue
 		}
 
+		// A plan that stopped stores nothing more: every remaining store would
+		// fail on the same ended context, and the caller reports the stop once.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("persist member plans for %s/%s stopped before rollout member %s: %w", req.Database, req.Environment, member.MemberID(), err)
+		}
+
 		// The plan came from the non-persisting diff RPC, so it arrived without an
 		// identifier and gets one minted here.
 		planIdentifier := engine.NewPlanID()
@@ -73,6 +79,9 @@ func (s *Service) persistMemberPlans(ctx context.Context, req PlanRequest, plann
 		memberReq := req
 		memberReq.SchemaFiles = diffs[i].SchemaFiles
 		if err := s.storePlan(ctx, memberReq, planIdentifier, diffs[i].Changes, diffs[i].Shards, route); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("store plan for rollout member %s: the plan stopped: %w", member.MemberID(), err)
+			}
 			s.logger.Error("failed to store a rollout member's plan; the member will block the review because an apply would have no plan to run for it",
 				"repository", req.Repository,
 				"database", req.Database,

@@ -238,7 +238,7 @@ func TestCreateStoredApply_TargetMustNameThePlansOwnMember(t *testing.T) {
 	require.ErrorAs(t, err, &mismatch, "a mismatched pairing is the caller's request, reported as invalid rather than a server failure")
 	assert.Equal(t, DefaultDeployment+"/payments-001", mismatch.PlanMember)
 	assert.Equal(t, DefaultDeployment+"/payments-002", mismatch.ApplyMember)
-	assert.Contains(t, err.Error(), "re-plan with target "+DefaultDeployment+"/payments-002")
+	assert.Contains(t, err.Error(), "Re-plan with target "+DefaultDeployment+"/payments-002")
 	assert.Nil(t, applies.apply, "no apply is stored for a mismatched member")
 }
 
@@ -264,7 +264,7 @@ func TestCreateStoredApply_RolloutWideApplyOfANonPrimaryPlanIsRefused(t *testing
 	require.ErrorAs(t, err, &mismatch)
 	assert.Equal(t, DefaultDeployment+"/payments-001", mismatch.ApplyMember, "a rollout-wide apply runs from the rollout primary's plan")
 	assert.Contains(t, err.Error(), "runs the whole rollout")
-	assert.Contains(t, err.Error(), "apply it with target "+DefaultDeployment+"/payments-002")
+	assert.Contains(t, err.Error(), "Apply it with target "+DefaultDeployment+"/payments-002")
 	assert.Nil(t, applies.apply)
 }
 
@@ -354,7 +354,7 @@ func TestCreateStoredApply_RolloutWideApplyOfAPlanNarrowedToThePrimaryIsRefused(
 	require.ErrorAs(t, err, &mismatch)
 	assert.True(t, mismatch.PlanNarrowed)
 	assert.Contains(t, err.Error(), "was narrowed to rollout member "+DefaultDeployment+"/payments-001")
-	assert.Contains(t, err.Error(), "apply it with target "+DefaultDeployment+"/payments-001")
+	assert.Contains(t, err.Error(), "Apply it with target "+DefaultDeployment+"/payments-001")
 	assert.Nil(t, applies.apply, "no apply is stored for a narrowed plan applied rollout-wide")
 
 	apply, _, err := svc.createStoredApply(t.Context(), plan,
@@ -482,7 +482,7 @@ func TestApplyHandler_RefusesMisnamedAndMismatchedTargetsAsInvalidRequests(t *te
 			name:        "target other than the plan's member",
 			planTarget:  "payments-001",
 			body:        `{"plan_id":"plan-payments-001","environment":"production","target":"payments-002"}`,
-			wantMessage: "re-plan with target " + DefaultDeployment + "/payments-002",
+			wantMessage: "Re-plan with target " + DefaultDeployment + "/payments-002",
 		},
 		{
 			name:        "narrowed plan applied rollout-wide",
@@ -577,7 +577,7 @@ func TestExecuteRollbackPlan_RefusedForAnyMultiTargetRollout(t *testing.T) {
 		}
 		return EnvironmentConfig{Deployments: deployments, DeploymentOrder: order}
 	}
-	const notSupported = "rollback isn't currently supported for schema changes across multiple targets; undo apply apply-rollout by applying schema files without the change"
+	const notSupported = "rollback isn't currently supported for schema changes across multiple targets. Undo apply apply-rollout by applying schema files without the change"
 	sharded := workOperations(apply.ID, primary, primary)
 	sharded[0].OperationKey, sharded[1].OperationKey = storage.TargetOperationKey("payments-001", "-80"), storage.TargetOperationKey("payments-001", "80-")
 	sharded = append(sharded, &storage.ApplyOperation{ID: 9, ApplyID: apply.ID, Deployment: DefaultDeployment, OperationKind: storage.ApplyOperationKindGroupFinalizer})

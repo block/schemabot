@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/cmd/commands"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/webhook"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
@@ -149,10 +152,7 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 			}
 		}
 		var names []string
-		for _, child := range cli.Model.Children {
-			if child.Type != kong.CommandNode {
-				continue
-			}
+		for _, child := range cliCommandsAndSubcommands(cli.Model.Node) {
 			names = append(names, child.Name)
 			kind, classified := cliCommandKinds[child.Name]
 			if !classified && slices.Contains(webhook.CommandNames(), child.Name) {
@@ -173,7 +173,7 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 					"the command policy must name %s --json as a safe snapshot", child.Name)
 				continue
 			}
-			if kind == cliChangesSchemaBot {
+			if kind == cliChangesSchemaBot || kind == cliChangesADatabase {
 				named := strings.Contains(handOverPart, "`"+child.Name+"`") || strings.Contains(handOverPart, "`"+child.Name+" ")
 				assert.True(t, named, "the command policy must tell an agent to hand over %q", child.Name)
 			}
@@ -213,6 +213,23 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 		assert.Contains(t, other, "treat anything you cannot confirm as shared")
 	})
 
+	t.Run("follows the database's agent policy", func(t *testing.T) {
+		agentPolicy := markdownSection(t, policy, "## The database's agent policy")
+		assert.Contains(t, agentPolicy, "from the repository's default branch, never from the PR")
+		assert.Contains(t, agentPolicy, "An approval of an earlier commit doesn't count")
+		assert.Contains(t, agentPolicy, "if no required check is left once SchemaBot's are set aside, the condition does not hold")
+		assert.Contains(t, agentPolicy, "it takes effect once that PR merges")
+		assert.Contains(t, agentPolicy, "Don't add it or widen it on your own")
+		assert.Contains(t, agentPolicy, "The policy decides `apply` only")
+		assert.Contains(t, agentPolicy, "never in production")
+		assert.Contains(t, agentPolicy, "If the user says they post every command themselves, that wins over the policy")
+		for _, condition := range schema.AgentApplyConditions() {
+			assert.Contains(t, agentPolicy, "**`"+condition+"`**",
+				"schemabot.yaml accepts the agents.apply.when condition %q, so the command policy must say how an agent checks it", condition)
+		}
+		assert.Contains(t, skill, "`agents.apply`")
+	})
+
 	t.Run("stops when SchemaBot refuses", func(t *testing.T) {
 		refused := markdownSection(t, policy, "## When SchemaBot blocks or refuses a change")
 		assert.Contains(t, refused, "Never get past a refusal by repeating the command, adding a flag, or trying another environment")
@@ -231,6 +248,25 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 	})
 }
 
+// An agent that changes a schemabot.yaml needs to know what each key does and
+// when it may touch it, and the file is parsed strictly, so a key the skill
+// leaves out is one an agent guesses at. Every key the CLI accepts must have a
+// row in the skill's schemabot.yaml reference.
+func TestAgentSkillExplainsEverySchemabotYAMLKey(t *testing.T) {
+	reference := readSkillFile(t, "references/schemabot-yaml.md")
+	keys := markdownSection(t, reference, "## The keys")
+	config := reflect.TypeFor[commands.CLIConfig]()
+	for field := range config.Fields() {
+		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		assert.Contains(t, keys, "| `"+name+"` |",
+			"schemabot.yaml accepts %q, so the skill's schemabot.yaml reference must say what it does and when an agent may change it", name)
+	}
+	assert.Contains(t, readSkillFile(t, "SKILL.md"), "(references/schemabot-yaml.md)")
+}
+
 // disposition is what an agent does with a command: the at-a-glance table in
 // the command policy states one per command per environment kind.
 type disposition string
@@ -242,7 +278,10 @@ const (
 	// byWhoItAffects posts or hands over depending on who else the database
 	// affects, and hands over when that cannot be confirmed.
 	byWhoItAffects disposition = "by who it affects"
-	inTerminal     disposition = "run in the terminal"
+	// byAgentPolicy posts or hands over as the database's schemabot.yaml
+	// agent policy says, and without one by who else the database affects.
+	byAgentPolicy disposition = "by the agent policy"
+	inTerminal    disposition = "run in the terminal"
 )
 
 // policyRule is one row of the command policy's at-a-glance table.
@@ -257,7 +296,7 @@ type policyRule struct {
 var expectedPolicy = map[string]policyRule{
 	"plan":             {production: postFreely, other: postFreely},
 	"help":             {production: postFreely, other: postFreely},
-	"apply":            {production: handOver, other: byWhoItAffects},
+	"apply":            {production: handOver, other: byAgentPolicy},
 	"stop":             {production: handOver, other: byWhoItAffects},
 	"start":            {production: handOver, other: byWhoItAffects},
 	"cutover":          {production: handOver, other: byWhoItAffects},
@@ -285,6 +324,7 @@ var policyNeutralFlags = map[string]string{
 	"-d":              "picks one database of the PR",
 	"-t":              "picks one tenant of the environment",
 	"--target":        "narrows the command to one rollout member",
+	"--shard":         "narrows the command to some shards of the target",
 	"--defer-cutover": "waits for a separate cutover, which has its own row",
 	"-y":              "is refused on a PR comment",
 }
@@ -316,34 +356,63 @@ const (
 	cliWorksLocally     cliKind = "works on the local machine or the worktree"
 	cliRunsAServer      cliKind = "runs a SchemaBot server"
 	cliChangesSchemaBot cliKind = "changes SchemaBot itself"
+	// cliChangesADatabase changes one team's live database outside the PR
+	// flow, as a data recovery does.
+	cliChangesADatabase cliKind = "changes one team's live database"
 )
+
+// cliCommandsAndSubcommands returns the CLI's top-level commands, and in place
+// of a command whose subcommands cliCommandKinds classifies one by one, those
+// subcommands, each named by its path, such as "pending-drops restore".
+func cliCommandsAndSubcommands(root *kong.Node) []*kong.Node {
+	var out []*kong.Node
+	for _, child := range root.Children {
+		if child.Type != kong.CommandNode {
+			continue
+		}
+		out = append(out, child)
+		for _, sub := range child.Children {
+			path := child.Name + " " + sub.Name
+			if _, ok := cliCommandKinds[path]; sub.Type == kong.CommandNode && ok {
+				named := *sub
+				named.Name = path
+				out = append(out, &named)
+			}
+		}
+	}
+	return out
+}
 
 // cliCommandKinds classifies each CLI command that has no PR comment form, or
 // whose CLI form does more than the comment. A command that changes SchemaBot
-// itself must be named in the command policy, which tells an agent to hand it
-// over; a new CLI command fails the test until it is classified here.
+// itself or a team's database must be named in the command policy, which tells
+// an agent to hand it over; a new CLI command fails the test until it is
+// classified here. A subcommand that does more than its command is classified
+// by its path.
 var cliCommandKinds = map[string]cliKind{
-	"init":       cliWorksLocally,
-	"onboard":    cliWorksLocally,
-	"pull":       cliReadsOnly,
-	"progress":   cliWatchHasControls,
-	"databases":  cliReadsOnly,
-	"locks":      cliReadsOnly,
-	"logs":       cliReadsOnly,
-	"status":     cliReadsOnly,
-	"list-plans": cliReadsOnly,
-	"preview":    cliWorksLocally,
-	"configure":  cliWorksLocally,
-	"login":      cliWorksLocally,
-	"version":    cliReadsOnly,
-	"freeze":     cliChangesSchemaBot,
-	"unfreeze":   cliChangesSchemaBot,
-	"settings":   cliChangesSchemaBot,
-	"checks":     cliChangesSchemaBot,
-	"storage":    cliChangesSchemaBot,
-	"github":     cliChangesSchemaBot,
-	"serve":      cliRunsAServer,
-	"local":      cliRunsAServer,
+	"init":                  cliWorksLocally,
+	"onboard":               cliWorksLocally,
+	"pull":                  cliReadsOnly,
+	"progress":              cliWatchHasControls,
+	"databases":             cliReadsOnly,
+	"locks":                 cliReadsOnly,
+	"logs":                  cliReadsOnly,
+	"status":                cliReadsOnly,
+	"list-plans":            cliReadsOnly,
+	"pending-drops":         cliReadsOnly,
+	"pending-drops restore": cliChangesADatabase,
+	"preview":               cliWorksLocally,
+	"configure":             cliWorksLocally,
+	"login":                 cliWorksLocally,
+	"version":               cliReadsOnly,
+	"freeze":                cliChangesSchemaBot,
+	"unfreeze":              cliChangesSchemaBot,
+	"settings":              cliChangesSchemaBot,
+	"checks":                cliChangesSchemaBot,
+	"storage":               cliChangesSchemaBot,
+	"github":                cliChangesSchemaBot,
+	"serve":                 cliRunsAServer,
+	"local":                 cliRunsAServer,
 }
 
 // policyRows reads the at-a-glance table into one rule per command or flag
@@ -376,6 +445,8 @@ func readDisposition(t *testing.T, cell string, production disposition) disposit
 	switch {
 	case strings.HasPrefix(text, "Same") && production != "":
 		return production
+	case strings.HasPrefix(text, "Post or hand over, by the database's [agent policy]"):
+		return byAgentPolicy
 	case strings.HasPrefix(text, "Post or hand over"):
 		return byWhoItAffects
 	case strings.HasPrefix(text, "Post freely"):
@@ -516,6 +587,8 @@ func assertParsesAsPRComment(t *testing.T, where string, args []string) {
 			assert.NotEmpty(t, result.Target, "%s: --target is not supported by %s", where, args[0])
 		case arg == "-d":
 			assert.NotEmpty(t, result.Database, "%s: -d is not supported by %s", where, args[0])
+		case strings.HasPrefix(arg, "--shard="):
+			assert.Equal(t, strings.Split(strings.TrimPrefix(arg, "--shard="), ","), result.Shards, "%s: --shard is not supported by %s", where, args[0])
 		case arg == "--defer-cutover":
 			assert.True(t, result.DeferCutover, "%s: --defer-cutover is not supported by %s", where, args[0])
 		case arg == "--allow-unsafe":

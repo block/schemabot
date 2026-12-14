@@ -52,7 +52,17 @@ func TestAuthoredErrorsReturnTheirWordsThroughWraps(t *testing.T) {
 		{
 			name: "plan refused because the pull request is closed",
 			err:  &closedPRRefreshError{repo: "octocat/hello-world", pr: 7},
-			want: "PR #7 in octocat/hello-world is closed; SchemaBot refreshes check state only for open PRs",
+			want: "PR #7 in octocat/hello-world is closed. SchemaBot refreshes check state only for open PRs",
+		},
+		{
+			name: "plan stopped because a commit was pushed while it ran",
+			err:  errPRSchemaHeadMoved,
+			want: "A new commit was pushed to the pull request during planning, so SchemaBot stopped. Run the command again.",
+		},
+		{
+			name: "rollback-confirm refused for a lock another pull request owns",
+			err:  rollbackConfirmRefusal("rollback lock for %s/%s belongs to %s, not %s", "orders", "mysql", "octocat/hello-world#2", "octocat/hello-world#1"),
+			want: "rollback lock for orders/mysql belongs to octocat/hello-world#2, not octocat/hello-world#1",
 		},
 	}
 	for _, tt := range tests {
@@ -88,6 +98,7 @@ var unmarkedErrorTypes = map[string]string{
 	"rollbackConfirmRejectionError":   "a transparent wrapper that renders the wrapped error verbatim, so the wrapped error is the one to mark",
 	"rollbackConfirmLockHeldError":    "a transparent wrapper that renders the wrapped storage error verbatim; the terminal answer renders its fields through the lock-held template and never its text",
 	"unlockRejectionError":            "a transparent wrapper that renders the wrapped error verbatim, so the wrapped error is the one to mark",
+	"closedPRLiveReadError":           "Error embeds GitHub's answer to the live PR read, and the error only reaches the durable driver's logs and inbox row, never a PR surface",
 }
 
 // Every type with an Error method either has AuthoredText or is listed in

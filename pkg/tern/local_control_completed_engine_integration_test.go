@@ -38,7 +38,7 @@ func TestLocalClient_CancelAfterEngineChangeCompletedSettlesCompleted(t *testing
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 	client, eng := newTasklessControlClient(t, dsn, stor)
-	eng.cancelErr = engine.NewAlreadyCompletedError("cancel deploy request #121 rejected: the deploy request completed before the cancel arrived")
+	eng.cancelErr = engine.NewAlreadyCompletedError("Cancel rejected: deploy request #121 on database `mydb` had already completed.")
 
 	apply := dispatchQueuedApply(t, stor, client, []storage.TableChange{{
 		Namespace: "testdb",

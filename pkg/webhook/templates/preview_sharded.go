@@ -37,7 +37,7 @@ func previewShardStatuses(applyState string, ops []presentation.Operation) []Sha
 		out = append(out, ShardStatus{
 			Shard: d.Shard, Emoji: d.Emoji, Label: d.Label, State: d.State, Error: d.Error,
 			StoppedAtCutover: d.Presentation == presentation.StateStoppedAtCutover, EndedBy: d.EndedBy,
-			Landed: d.Landed, CompetesForSlot: d.Presentation.CompetesForSlot(),
+			Landed: d.Landed, CompetesForSlot: d.Presentation.CompetesForSlot(), Presentation: d.Presentation,
 		})
 	}
 	return out
@@ -207,6 +207,22 @@ func PreviewCommentShardedApplyRunningPastFailure() string {
 		ApplyID: "apply-a1b2c3d4e5f6", RequestedBy: previewRequestedBy,
 		Keyspaces: []ShardedKeyspace{previewManyShards(state.Apply.Running, []presentation.Operation{
 			failed, failed, failed, running, running, running, running,
+		})},
+	})
+}
+
+// PreviewCommentShardedApplyPartlyRetrying renders a 16-shard apply where two
+// shards wait to retry a lock timeout while four others still copy: the apply
+// is stored as retrying, and its status line reads it as running with the
+// retries beside it.
+func PreviewCommentShardedApplyPartlyRetrying() string {
+	retrying := presentation.Operation{State: state.ApplyOperation.FailedRetryable, Error: "lock wait timeout exceeded"}
+	running := presentation.Operation{State: state.ApplyOperation.Running}
+	return RenderShardedApplyComment(ShardedApplyData{
+		State: state.Apply.FailedRetryable, Environment: "production", Database: "cdb_resolute",
+		ApplyID: "apply-a1b2c3d4e5f6", RequestedBy: previewRequestedBy,
+		Keyspaces: []ShardedKeyspace{previewManyShards(state.Apply.FailedRetryable, []presentation.Operation{
+			retrying, retrying, running, running, running, running,
 		})},
 	})
 }

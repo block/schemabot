@@ -380,6 +380,45 @@ func TestControlRequests(t *testing.T, h Harness) {
 		requireStopSentAt(t, store, applyID, t3)
 	})
 
+	// RequestPending_RearmingAFailedStopDropsItsSentTime verifies a stop that
+	// re-arms a stop request that failed records only its own sent time. The
+	// failed stop never took effect, so a start sent between the two stops is
+	// ordered against the stop that did, and is admitted.
+	t.Run("RequestPending_RearmingAFailedStopDropsItsSentTime", func(t *testing.T) {
+		store := h.NewStorage(t)
+		applyID := createControlRequestApply(t, store, "control_stop_rearm_failed_db", "apply_control_stop_rearm_failed")
+		_, _, err := store.ControlRequests().RequestPending(t.Context(), stopSentAt(t, applyID, "failed-operator", t3))
+		require.NoError(t, err)
+		require.NoError(t, store.ControlRequests().FailPending(t.Context(), applyID, storage.ControlOperationStop, "engine refused the stop"))
+
+		_, _, err = store.ControlRequests().RequestPending(t.Context(), stopSentAt(t, applyID, "late-operator", t1))
+		require.NoError(t, err)
+		requireStopSentAt(t, store, applyID, t1)
+		require.NoError(t, store.ControlRequests().CompletePending(t.Context(), applyID, storage.ControlOperationStop))
+		require.NoError(t, startSentAt(t, store, applyID, t2), "a start sent after the stop that took effect is admitted")
+	})
+
+	// StopQueuedStart_RecordingOverAFailedStopDropsItsSentTime verifies a stop
+	// that finds the apply stopped, with no start queued, and records itself
+	// over a stop request that failed keeps only its own sent time. The failed
+	// stop never took effect, so a start sent between the two stops is ordered
+	// against the stop that did, and is admitted.
+	t.Run("StopQueuedStart_RecordingOverAFailedStopDropsItsSentTime", func(t *testing.T) {
+		store := h.NewStorage(t)
+		applyID := createControlRequestApply(t, store, "control_stop_in_effect_failed_db", "apply_control_stop_in_effect_failed")
+		_, _, err := store.ControlRequests().RequestPending(t.Context(), stopSentAt(t, applyID, "failed-operator", t3))
+		require.NoError(t, err)
+		require.NoError(t, store.ControlRequests().FailPending(t.Context(), applyID, storage.ControlOperationStop, "engine refused the stop"))
+
+		_, outcome, err := store.ControlRequests().StopQueuedStart(t.Context(), stopSentAt(t, applyID, "late-operator", t1), true)
+		require.NoError(t, err)
+		assert.Equal(t, storage.QueuedStartNone, outcome)
+		row := requireStopSentAt(t, store, applyID, t1)
+		assert.Equal(t, storage.ControlRequestCompleted, row.Status)
+		assert.Equal(t, "late-operator", row.RequestedBy)
+		require.NoError(t, startSentAt(t, store, applyID, t2), "a start sent after the stop that took effect is admitted")
+	})
+
 	// StopQueuedStart_WritesNothingWithoutAQueuedStart verifies a stop on a
 	// stopped apply with no start waiting records nothing when it carries no
 	// sent time: there is nothing for it to stop, and it refuses no start.
@@ -495,6 +534,120 @@ func TestControlRequests(t *testing.T, h Harness) {
 		bound, err = rearmed.CutoverOperationID()
 		require.NoError(t, err)
 		assert.Equal(t, operationID, bound)
+	})
+
+	// RecordCommandOnObserved_RecordsOnTheObservedRequest verifies a command is
+	// recorded on the request the caller read, keeping the request's status,
+	// revision and the rest of its metadata, that only the latest command from
+	// an origin is recorded, that a request which settled since the read still
+	// takes the command so its re-send finds the request settled, and that an
+	// apply with no such request is reported as missing.
+	t.Run("RecordCommandOnObserved_RecordsOnTheObservedRequest", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		controls := store.ControlRequests()
+
+		applyID := createControlRequestApply(t, store, "control_record_observed_db", "apply_control_record_observed")
+		start, _, err := controls.RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending,
+			RequestedBy: "operator", Metadata: []byte(`{"started_count":1}`),
+		})
+		require.NoError(t, err)
+
+		recordedCommand := func(req *storage.ApplyControlRequest) string {
+			t.Helper()
+			commandID, err := req.ControlCommandID()
+			require.NoError(t, err)
+			return commandID
+		}
+
+		record, err := controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "7.1001")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRecorded, record.Outcome)
+		require.NotNil(t, record.Request)
+		assert.Equal(t, "7.1001", recordedCommand(record.Request))
+		assert.Equal(t, storage.ControlRequestPending, record.Request.Status)
+		assert.Equal(t, start.Revision, record.Request.Revision, "recording a command does not re-arm the request")
+		assert.JSONEq(t, `{"started_count":1,"command_id":"7.1001"}`, string(record.Request.Metadata), "recording keeps the rest of the metadata")
+
+		stored, err := controls.GetByOperation(ctx, applyID, storage.ControlOperationStart)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "7.1001", recordedCommand(stored))
+		assert.Equal(t, start.Revision, stored.Revision)
+
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "7.1002")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRecorded, record.Outcome, "a later command from the same origin replaces the recorded one")
+		assert.Equal(t, "7.1002", recordedCommand(record.Request))
+
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "7.1001")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandKept, record.Outcome, "an earlier command does not replace a later one")
+		assert.Equal(t, "7.1002", recordedCommand(record.Request))
+
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandKept, record.Outcome, "a send that names no command records nothing")
+		assert.Equal(t, "7.1002", recordedCommand(record.Request))
+
+		require.NoError(t, controls.FailPending(ctx, applyID, storage.ControlOperationStart, "no stopped tasks to resume"))
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, start.Revision, "7.1003")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRecorded, record.Outcome, "a request that settled since the read still takes the command")
+		assert.Equal(t, storage.ControlRequestFailed, record.Request.Status, "the caller answers with the outcome the request reached")
+		assert.Equal(t, "no stopped tasks to resume", record.Request.ErrorMessage)
+		assert.Equal(t, start.Revision, record.Request.Revision, "a settled request is not re-armed by recording")
+		assert.Equal(t, "7.1003", recordedCommand(record.Request))
+
+		record, err = controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStop, 1, "7.1001")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRequestMissing, record.Outcome)
+		assert.Nil(t, record.Request)
+	})
+
+	// RecordCommandOnObserved_LeavesARequestReArmedSinceTheRead verifies a
+	// request whose revision moved after the caller read it was re-armed by a
+	// later command: the call reports that and never overwrites the later
+	// request's command.
+	t.Run("RecordCommandOnObserved_LeavesARequestReArmedSinceTheRead", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		controls := store.ControlRequests()
+
+		applyID := createControlRequestApply(t, store, "control_record_moved_db", "apply_control_record_moved")
+		metadata, err := storage.WithControlCommandID([]byte(`{"started_count":1}`), "7.1001")
+		require.NoError(t, err)
+		first, _, err := controls.RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending,
+			RequestedBy: "operator", Metadata: metadata,
+		})
+		require.NoError(t, err)
+		require.NoError(t, controls.CompletePending(ctx, applyID, storage.ControlOperationStart))
+
+		rearmedMetadata, err := storage.WithControlCommandID([]byte(`{"started_count":1}`), "7.1002")
+		require.NoError(t, err)
+		rearmed, _, err := controls.RequestPendingCommand(ctx, &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending,
+			RequestedBy: "operator", Metadata: rearmedMetadata,
+		})
+		require.NoError(t, err)
+		require.Equal(t, first.Revision+1, rearmed.Revision)
+
+		record, err := controls.RecordCommandOnObserved(ctx, applyID, storage.ControlOperationStart, first.Revision, "7.1003")
+		require.NoError(t, err)
+		assert.Equal(t, storage.CommandRevisionMoved, record.Outcome)
+		require.NotNil(t, record.Request)
+		assert.Equal(t, rearmed.Revision, record.Request.Revision)
+
+		stored, err := controls.GetByOperation(ctx, applyID, storage.ControlOperationStart)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, "7.1002", commandID, "the re-armed request keeps the command that re-armed it")
+		assert.Equal(t, storage.ControlRequestPending, stored.Status)
+		assert.Equal(t, rearmed.Revision, stored.Revision)
 	})
 
 	t.Run("RequestPending_ConcurrentFirstRequests", func(t *testing.T) {
@@ -731,6 +884,124 @@ func TestControlRequests(t *testing.T, h Harness) {
 		assert.Equal(t, storage.ControlRequestPending, next.Status, "a new command re-arms the request")
 		assert.Equal(t, first.Revision+1, next.Revision)
 		assert.Equal(t, "7.1003", recordedCommand(next))
+	})
+
+	// RequestPendingCommand_RecordsACommandThatJoinsARequestWithNone verifies
+	// a command that joins a pending request recorded without one, such as a
+	// retry from the CLI, is recorded on it, so once the request fails a
+	// re-send of that command returns the failure instead of re-arming it.
+	t.Run("RequestPendingCommand_RecordsACommandThatJoinsARequestWithNone", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		applyID := createControlRequestApply(t, store, "control_join_commandless_db", "apply_control_join_commandless")
+		first, alreadyPending, err := store.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID:     applyID,
+			Operation:   storage.ControlOperationRelease,
+			Status:      storage.ControlRequestPending,
+			RequestedBy: "cli-operator",
+		})
+		require.NoError(t, err)
+		require.False(t, alreadyPending)
+
+		metadata, err := storage.WithControlCommandID(nil, "7.1002")
+		require.NoError(t, err)
+		send := func() (*storage.ApplyControlRequest, bool) {
+			t.Helper()
+			req, alreadyPending, err := store.ControlRequests().RequestPendingCommand(ctx, &storage.ApplyControlRequest{
+				ApplyID:     applyID,
+				Operation:   storage.ControlOperationRelease,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "octocat",
+				Metadata:    metadata,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, req)
+			return req, alreadyPending
+		}
+
+		joined, alreadyPending := send()
+		assert.True(t, alreadyPending)
+		assert.Equal(t, first.Revision, joined.Revision, "joining does not re-arm the request")
+		commandID, err := joined.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, "7.1002", commandID, "the request records the command that joined it")
+
+		require.NoError(t, store.ControlRequests().FailPending(ctx, applyID, storage.ControlOperationRelease, "deployment eu-west is still failing"))
+
+		resent, alreadyPending := send()
+		assert.False(t, alreadyPending)
+		assert.Equal(t, storage.ControlRequestFailed, resent.Status, "a re-send of the joining command returns the failure")
+		assert.Equal(t, first.Revision, resent.Revision, "a re-send of the joining command does not re-arm the request")
+	})
+
+	// RequestPendingCommand_ConcurrentJoinsAreAllAnswered verifies commands
+	// from one origin that join a pending request at the same time, as on
+	// several pods, are each answered once it settles: the row lock orders the
+	// joins and the request ends up recording the latest of them, which
+	// answers every earlier one. A re-send of any of them then returns the
+	// failure instead of re-arming the request.
+	t.Run("RequestPendingCommand_ConcurrentJoinsAreAllAnswered", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		applyID := createControlRequestApply(t, store, "control_concurrent_join_db", "apply_control_concurrent_join")
+		send := func(commandID string) (*storage.ApplyControlRequest, bool, error) {
+			metadata, err := storage.WithControlCommandID(nil, commandID)
+			if err != nil {
+				return nil, false, err
+			}
+			return store.ControlRequests().RequestPendingCommand(ctx, &storage.ApplyControlRequest{
+				ApplyID:     applyID,
+				Operation:   storage.ControlOperationRevert,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "octocat",
+				Metadata:    metadata,
+			})
+		}
+
+		first, alreadyPending, err := send("7.1001")
+		require.NoError(t, err)
+		require.False(t, alreadyPending)
+
+		joiners := []string{"7.1002", "7.1003", "7.1004", "7.1005", "7.1006", "7.1007", "7.1008"}
+		start := make(chan struct{})
+		errs := make(chan error, len(joiners))
+		var wg sync.WaitGroup
+		for _, commandID := range joiners {
+			wg.Go(func() {
+				<-start
+				req, alreadyPending, err := send(commandID)
+				switch {
+				case err != nil:
+					errs <- fmt.Errorf("join %s: %w", commandID, err)
+				case !alreadyPending || req.Revision != first.Revision:
+					errs <- fmt.Errorf("join %s re-armed the request: already pending %t, revision %d", commandID, alreadyPending, req.Revision)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+
+		stored, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationRevert)
+		require.NoError(t, err)
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, "7.1008", commandID, "the request records the latest command to join it, whatever order the joins committed in")
+
+		require.NoError(t, store.ControlRequests().FailPending(ctx, applyID, storage.ControlOperationRevert, "engine refused the revert"))
+
+		for _, commandID := range append([]string{"7.1001"}, joiners...) {
+			resent, alreadyPending, err := send(commandID)
+			require.NoError(t, err)
+			assert.False(t, alreadyPending)
+			assert.Equal(t, storage.ControlRequestFailed, resent.Status, "a re-send of %s returns the failure", commandID)
+			assert.Equal(t, first.Revision, resent.Revision, "a re-send of %s does not re-arm the request", commandID)
+		}
 	})
 
 	// RequestPendingCommand_DoesNotRecordACommandForOtherOperations verifies a

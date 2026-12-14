@@ -275,6 +275,9 @@ func snapshotPublicationTarget(ctx context.Context, client *ghclient.Installatio
 // Head coverage alone cannot prove the current target was evaluated. The scan
 // and check-suite recovery share both the target observation and the identity
 // of an already queued recovery, so concurrent signals converge on one delivery.
+// An observed delivery that no longer exists, such as one the retention purge
+// deleted, does not cover the target: the pull request is planned once more,
+// and the recovery that plans it becomes the observed delivery.
 func (h *Handler) recoveryTargetCovered(ctx context.Context, store storage.WebhookEventStore, repo string, pr int, headSHA, observation string) (bool, error) {
 	found, err := store.HasEventForHead(ctx, storage.ProviderGitHub, repo, pr, headSHA)
 	if err != nil {
@@ -320,7 +323,15 @@ func (h *Handler) recoveryTargetCovered(ctx context.Context, store storage.Webho
 		// records the actual target.
 		return observed == nil, nil
 	}
-	// Only work still queued or processing covers a context not yet observed.
-	// An older completed recovery cannot cover a later same-SHA return.
-	return queued.State == storage.WebhookEventPending || queued.State == storage.WebhookEventProcessing, nil
+	// Work still queued or processing covers a context not yet observed. An
+	// older completed recovery cannot cover a later same-SHA return. A
+	// dead-lettered recovery for this context covers it, as a dead letter
+	// covers its head: the driver ended its recoveries, and when that happened
+	// before the run recorded the target, reopening it here would undo that.
+	switch queued.State {
+	case storage.WebhookEventPending, storage.WebhookEventProcessing, storage.WebhookEventFailedPermanent:
+		return true, nil
+	default:
+		return false, nil
+	}
 }

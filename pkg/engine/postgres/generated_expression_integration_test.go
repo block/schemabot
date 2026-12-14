@@ -55,7 +55,7 @@ CREATE INDEX notes_search_idx ON notes USING gin (search);`,
 	for _, sc := range result.Changes {
 		changes = append(changes, sc.TableChanges...)
 	}
-	require.Len(t, changes, 2, "only the expression change and the column add are planned; the index is untouched")
+	require.Len(t, changes, 2, "only the expression change and the column add are planned. The index is untouched")
 
 	byDDL := map[string]engine.TableChange{}
 	for _, tc := range changes {
@@ -68,5 +68,5 @@ CREATE INDEX notes_search_idx ON notes USING gin (search);`,
 	setExpression, ok := byDDL["ALTER TABLE public.notes DROP search, ADD COLUMN search tsvector GENERATED ALWAYS AS (CASE WHEN kind = ANY(ARRAY[1, 2]) THEN to_tsvector('english'::regconfig, body) ELSE NULL::tsvector END) STORED"]
 	require.True(t, ok, "the expression change shows the drop and re-add this server can run, got %v", byDDL)
 	assert.Equal(t, engine.ExecutionModeBlocked, setExpression.ExecutionMode)
-	assert.Equal(t, `statement for table "notes" changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares`, setExpression.ModeReason)
+	assert.Equal(t, `statement for table "notes" changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it. To keep the live expression, declare it in the schema file and plan again. To change it, declare the live expression so the rest of the plan applies first, then run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file. PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table. That drops the column's indexes and constraints too, and it fails while a view, policy, trigger, rule or another table's foreign key depends on the column. The next plan adds back the indexes and constraints the file declares`, setExpression.ModeReason)
 }

@@ -77,7 +77,7 @@ func writeTargetRollup(sb *strings.Builder, data MultiDeploymentApplyData, g pre
 			// copy continues from its checkpoint is not known until a target
 			// reports it, so the line says the start is under way, as the
 			// single-deployment comment does (renderResumingTable).
-			fmt.Fprintf(sb, "**%s**: \U0001f504 Resuming…%s\n", inlineCode(line.table.TableName), coverage)
+			fmt.Fprintf(sb, "**%s**: \U0001f504 Resuming…%s\n", ui.CodeSpan(line.table.TableName), coverage)
 			writeDDL()
 		} else {
 			strip := targetStrip(line.listed, line.listedTargets)
@@ -104,12 +104,10 @@ func targetsThrottle(cells []TableProgressData) presentation.TableFacts {
 }
 
 // writeThrottleNote writes the reason the throttler gives for holding back a
-// table rolled up across targets (presentation.ThrottleNote), in the PR
+// table rolled up across targets (presentation.ThrottleNotes), in the PR
 // comment's markup for a note.
 func writeThrottleNote(sb *strings.Builder, throttle presentation.TableFacts) {
-	if note, ok := presentation.ThrottleNote(throttle); ok {
-		writeTableDetails(sb, []presentation.TableDetail{note})
-	}
+	writeTableDetails(sb, presentation.ThrottleNotes(throttle))
 }
 
 // lineRunsIndexBuild reports whether a target running the line's table is in
@@ -384,7 +382,7 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	}
 	parts := targetParts(cells)
 	rows := presentation.SumTargetRows(parts)
-	name := inlineCode(table)
+	name := ui.CodeSpan(table)
 	pending := queued
 	pendingWord := presentation.PendingWord(settled)
 	coverage := presentation.TargetCoverage(done, running, pending, failed, retrying, presentation.RunningCopying, pendingWord)

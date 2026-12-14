@@ -239,6 +239,8 @@ func TestParseTimestampRejectsInvalidNames(t *testing.T) {
 		"users",
 		"20260610143022123users",     // missing underscore separator
 		"2026061014302212x_users",    // non-numeric milliseconds
+		"20260610143022+12_users",    // signed milliseconds, which strconv.Atoi accepts
+		"20260610143022-00_users",    // signed zero milliseconds
 		"20261310143022123_users",    // month 13
 		"abcdefghijklmn123_users",    // non-numeric date
 		"_users_old_20260610_143022", // Spirit old-table naming, not quarantine naming
@@ -252,17 +254,4 @@ func TestParseTimestampRejectsInvalidNames(t *testing.T) {
 	// A bare prefix is parseable: age is known even if the original name was truncated away.
 	_, ok := ParseTimestamp("20260610143022123_")
 	assert.True(t, ok)
-}
-
-func TestTargetLockNameIncludesTargetIdentity(t *testing.T) {
-	base := targetLockName(Target{Database: "orders", Environment: "staging"})
-	same := targetLockName(Target{Database: "orders", Environment: "staging"})
-	differentDatabase := targetLockName(Target{Database: "customers", Environment: "staging"})
-	differentEnvironment := targetLockName(Target{Database: "orders", Environment: "production"})
-
-	assert.Equal(t, same, base)
-	assert.NotEqual(t, differentDatabase, base)
-	assert.NotEqual(t, differentEnvironment, base)
-	assert.LessOrEqual(t, len(base), 64)
-	assert.True(t, strings.HasPrefix(base, lockNamePrefix))
 }
