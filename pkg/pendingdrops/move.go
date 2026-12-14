@@ -98,10 +98,12 @@ func moveTablesTo(ctx context.Context, s *lockedSession, moved []QuarantinedTabl
 }
 
 // moveRenameLockWait bounds how long a move's rename waits for the metadata
-// locks of its source tables. It is longer than any caller waits for the
-// cleanup lock, so a rename that is only briefly queued still lands while a
-// settle that arrives meanwhile is refused, and short enough that a stuck
-// rename frees the lock, leaving its tables where they were.
+// locks of its source tables. It is longer than a settle, restore or drop
+// waits for the cleanup lock (restoreLockWait), so a rename that is only
+// briefly queued still lands while a settle that arrives meanwhile is
+// refused. It is short enough that a stuck rename frees the lock, leaving its
+// tables where they were, well before another move gives up waiting for it
+// (moveLockWait).
 var moveRenameLockWait = 30 * time.Second
 
 // Destinations returns the quarantine destination for each source table,
