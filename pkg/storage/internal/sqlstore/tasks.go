@@ -317,8 +317,8 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 		return s.checkTaskUpdate(s.db, task, result, err, verifyLeaseStillOwned)
 	}
 
-	// The write that records a DROP TABLE task's end also records the copies
-	// it moved, in one transaction, so the task never reads as finished
+	// The write that records the end of a task that holds copies also
+	// records them, in one transaction, so the task never reads as finished
 	// without the pending drop rows for what it moved.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1297,11 +1297,11 @@ func (s *taskStore) reapStrandedRetryableTask(ctx context.Context, task *storage
 }
 
 // settleTask runs a reaper's guarded write that ends one task and reports
-// whether it landed. A DROP TABLE task's end records the copies it moved in
-// the same transaction, as Update records them, so a reaped task never reads
-// as finished without its copies (OW-12).
+// whether it landed. The end of a task that holds copies records them in the
+// same transaction, as Update records them, so a reaped task never reads as
+// finished without its copies (OW-12).
 func (s *taskStore) settleTask(ctx context.Context, task *storage.Task, statement string, args ...any) (bool, error) {
-	if !isDropTableTask(task) {
+	if !holdsCopies(task) {
 		result, err := s.db.ExecContext(ctx, statement, args...)
 		if err != nil {
 			return false, err

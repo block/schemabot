@@ -43,6 +43,10 @@ const cancelledArtifactReleaseTimeout = 10 * time.Minute
 type namespaceArtifacts struct {
 	task   *storage.Task
 	tables []string
+	// tableTasks holds, per table, the first task of the plan that changes
+	// it, which records the copies a release preserves from its schema
+	// change.
+	tableTasks map[string]*storage.Task
 	// addedConstraints names, per table, the constraints the apply's
 	// completed tasks added.
 	addedConstraints map[string][]string
@@ -392,6 +396,7 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 	// that fails part-way has still moved the copy, and the entry naming where
 	// it went is what an operator follows to recover it.
 	reclaimed := c.recordReleaseResult(ctx, apply, namespace, kind.outcome, withoutReported(result, kind.reported), heldByQualifiedTable(physical, artifacts.heldConstraints))
+	c.recordPreservedCopies(ctx, apply, artifacts, result)
 	// Only the first release, which runs before the apply's outcome is
 	// recorded, marks the steps it undid: the summary posted with the outcome
 	// and the control plane's last read of the apply both carry the mark. A
@@ -411,6 +416,69 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 			append(apply.LogAttrs(), "namespace", namespace, "outcome", kind.outcome, "tables", artifacts.tables)...)
 	}
 	return reclaimed, remaining, nil
+}
+
+// recordPreservedCopies puts each copy the release preserved on the task whose
+// schema change made it, so the plane that admitted the apply records it as a
+// pending drop when the task ends and expires it as it does a dropped table's
+// copy. A task that has already ended has its copies marked now; one still open
+// has them marked by the settle that ends it. A copy that names no drop, or
+// whose table no task names, stays with the cleaners, as does every copy of an
+// apply whose admitting plane does not record preserved copies.
+func (c *LocalClient) recordPreservedCopies(ctx context.Context, apply *storage.Apply, artifacts *namespaceArtifacts, result *engine.ReleaseArtifactsResult) {
+	if result == nil || len(result.Preserved) == 0 {
+		return
+	}
+	if !apply.GetOptions().MarkPreservedCopies {
+		c.logger.Info("the plane that admitted this apply does not record preserved copies, so they stay with the cleaners",
+			append(apply.LogAttrs(), "preserved", len(result.Preserved))...)
+		return
+	}
+	changed := map[*storage.Task]bool{}
+	var order []*storage.Task
+	for _, preserved := range result.Preserved {
+		attrs := append(apply.LogAttrs(), "preserved", preserved.Destination, "table", preserved.Table)
+		if preserved.Copy.DropID == "" {
+			c.logger.Info("preserved copy names no drop, so no task records it; it stays with the cleaners", attrs...)
+			continue
+		}
+		task := artifacts.tableTasks[preserved.Table]
+		if task == nil {
+			c.logger.Warn("preserved copy's table has no task in this release, so no task records it; it stays with the cleaners", attrs...)
+			continue
+		}
+		if taskRecordsCopy(task, preserved.Copy) {
+			c.logger.Debug("task already records this preserved copy", append(task.LogAttrs(), "preserved", preserved.Destination)...)
+			continue
+		}
+		task.MovedCopies = append(task.MovedCopies, preserved.Copy)
+		if !changed[task] {
+			changed[task] = true
+			order = append(order, task)
+		}
+	}
+	for _, task := range order {
+		if err := c.storage.Tasks().Update(ctx, task); err != nil {
+			c.logger.Warn("the release preserved copies of this task's schema change, but the task could not record them; they stay unmarked, with the cleaners",
+				append(task.LogAttrs(), "copies", len(task.MovedCopies), "error", err)...)
+			continue
+		}
+		c.logger.Info("recorded the copies a release preserved on the task whose schema change made them",
+			append(task.LogAttrs(), "copies", len(task.MovedCopies))...)
+		copies := c.quarantineCopiesFor(apply)
+		copies.oweMark(task, task.State)
+		if err := copies.afterWrite(ctx, task); err != nil {
+			c.logger.Warn("the task records the copies a release preserved, but they could not be marked; they stay unmarked, with the cleaners",
+				append(task.LogAttrs(), "error", err)...)
+		}
+	}
+}
+
+// taskRecordsCopy reports whether the task already records the copy.
+func taskRecordsCopy(task *storage.Task, copied engine.MovedCopy) bool {
+	return slices.ContainsFunc(task.MovedCopies, func(recorded engine.MovedCopy) bool {
+		return recorded.QuarantineSchema == copied.QuarantineSchema && recorded.QuarantineTable == copied.QuarantineTable
+	})
 }
 
 // withoutReported returns what a retry's result adds to the apply log beyond
@@ -728,6 +796,10 @@ func (c *LocalClient) cancelledArtifactTables(apply *storage.Apply, tasks []*sto
 		entry := byNamespace[namespace]
 		if !slices.Contains(entry.tables, task.TableName) {
 			entry.tables = append(entry.tables, task.TableName)
+			if entry.tableTasks == nil {
+				entry.tableTasks = map[string]*storage.Task{}
+			}
+			entry.tableTasks[task.TableName] = task
 		}
 		constraints := c.taskConstraintChanges(apply, task)
 		entry.addedConstraints = appendTableNames(entry.addedConstraints, task.TableName, constraints.added)

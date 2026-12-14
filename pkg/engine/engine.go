@@ -491,6 +491,11 @@ type PreservedArtifact struct {
 	// DropID is the ID a restore takes to bring the copy back, or empty when
 	// the release recorded no apply for it.
 	DropID string
+	// Table is the table of the request whose schema change made the copy.
+	Table string
+	// Copy is the copy as a task records what it moved, so the plane that
+	// admitted the apply tracks and expires it as it does a dropped table's.
+	Copy MovedCopy
 }
 
 // ReleaseCancelledArtifacts reclaims eng's leftovers for the given target when

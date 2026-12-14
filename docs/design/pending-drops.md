@@ -228,8 +228,10 @@ such as `drop-3e9b0c7d21a4f586`.
   cutover the swapped-out table is the only copy of the table as it was before
   the change. Each copy gets a drop ID derived from the apply, the schema, and
   the table it was moved from, so the shadow table and the swapped-out original
-  are two drops. The cancel reports each copy it moved, as a `DROP TABLE` task
-  does, and the control plane records them the same way.
+  are two drops. The release puts each copy it moved on the task whose change
+  built it, as a `DROP TABLE` task records its own copy, and the plane that
+  admitted the apply records each one as a drop when that task ends, writing
+  the drop row then since admission had none for it.
 
 ## Decision: drive each pending drop like an apply
 
@@ -578,7 +580,10 @@ own expiry policy would act on a driver's drop, so a marked copy always has a
 driver that can expire it. It sets the mark when the task that moved the copy
 ends, whether a progress poll or a settle ends it, because the control plane
 records the copy only from an ended task; a stopped apply's copy stays unmarked
-until the apply ends. An absent mark is never read as one, so a control
+until the apply ends. A copy a cancel preserves is marked only when the
+control plane also asks for that separately, since a control plane that marks
+dropped tables' copies may predate recording preserved ones, and a marked copy
+with no row would never expire. An absent mark is never read as one, so a control
 plane from before the mark leaves every copy with the cleaners. No deployment
 has to upgrade first: a cleaner from before the mark treats a marked copy like
 any other and drops it once its own retention passes, which is what every

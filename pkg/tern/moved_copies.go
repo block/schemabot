@@ -2,6 +2,7 @@ package tern
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -131,18 +132,21 @@ func settleModeFor(settlesTo string) engine.PendingDropSettleMode {
 
 // recordOn puts the copy this apply moved from the task's table on a DROP task
 // about to settle to settlesTo. It only reads the target: what the settle
-// writes there waits for afterWrite. A task that is not a DROP, already
-// records its copies, or never started has nothing to read.
+// writes there waits for afterWrite. A task that already records its copies,
+// of any statement, owes their mark if the settle ends it. A task that is not a
+// DROP or never started has nothing to read.
 func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, settlesTo string) error {
 	c := q.c
 	delete(q.owed, task.TaskIdentifier)
-	if ddl.OpToStatementType(task.DDLAction) != ddl.StatementDropTable {
-		return nil
-	}
 	if len(task.MovedCopies) > 0 {
-		c.logger.Debug("DROP task settling without a poll already records its copies",
+		// A DROP's poll or an earlier settle put them there, or a release
+		// preserved a cancelled schema change's copies on the task.
+		c.logger.Debug("task settling without a poll already records its copies",
 			append(task.LogAttrs(), "settles_to", settlesTo, "copies", len(task.MovedCopies))...)
 		q.oweMark(task, settlesTo)
+		return nil
+	}
+	if ddl.OpToStatementType(task.DDLAction) != ddl.StatementDropTable {
 		return nil
 	}
 	if state.IsState(task.State, state.Task.Pending) {
@@ -343,26 +347,82 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 	}
 }
 
-// markRecorded marks the copy a settled task records as recorded, for a
-// control plane that expires recorded copies itself.
+// markRecorded marks every copy a settled task records as recorded, for a
+// control plane that expires recorded copies itself. Each copy is settled
+// under its own drop: a DROP's copy holds the task's table, and a copy a
+// release preserved holds a table the task's schema change made. A copy that
+// cannot be marked does not keep the others from being marked.
 func (q *quarantineCopies) markRecorded(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task, settledTo string) error {
-	result, err := q.settle(ctx, quarantine, task, engine.PendingDropSettleResume, true)
-	if err != nil {
-		return fmt.Errorf("DROP task %s on table %s settled to %s but the copy it records could not be marked recorded and stays with the cleaners: %w",
-			task.TaskIdentifier, task.TableName, settledTo, err)
+	var errs []error
+	for _, copied := range task.MovedCopies {
+		if err := q.markCopyRecorded(ctx, quarantine, task, copied, settledTo); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settled_to", settledTo)
+	return errors.Join(errs...)
+}
+
+// markCopyRecorded marks one copy the settled task records as recorded.
+func (q *quarantineCopies) markCopyRecorded(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task, copied engine.MovedCopy, settledTo string) error {
+	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settled_to", settledTo,
+		"quarantine_table", copied.QuarantineTable, "drop_id", copied.DropID)
+	if copied.DropID == "" {
+		q.c.logger.Info("a copy the task records names no drop, so no control plane records it; it stays unmarked, with the cleaners", attrs...)
+		return nil
+	}
+	result, err := q.settleCopy(ctx, quarantine, task, copied)
+	if err != nil {
+		return fmt.Errorf("task %s settled to %s but its copy %s.%s could not be marked recorded and stays with the cleaners: %w",
+			task.TaskIdentifier, settledTo, copied.QuarantineSchema, copied.QuarantineTable, err)
+	}
 	switch result.Outcome {
 	case engine.PendingDropSettleMoved:
-		q.c.logger.Info("marked the copy a settled DROP task records as recorded", attrs...)
+		q.c.logger.Info("marked a copy a settled task records as recorded", attrs...)
 		return nil
 	case engine.PendingDropSettleMissing:
-		q.c.logger.Warn("the copy a settled DROP task records is gone from the target, outside SchemaBot; nothing is marked", attrs...)
+		q.c.logger.Warn("a copy a settled task records is gone from the target, outside SchemaBot; nothing is marked", attrs...)
 		return nil
 	default:
-		return fmt.Errorf("mark the copy DROP task %s records as recorded: the engine reported outcome %d where the task records a landed copy",
-			task.TaskIdentifier, result.Outcome)
+		return fmt.Errorf("mark copy %s.%s of task %s as recorded: the engine reported outcome %d where the task records a landed copy",
+			copied.QuarantineSchema, copied.QuarantineTable, task.TaskIdentifier, result.Outcome)
 	}
+}
+
+// settleCopy marks a copy the task records, by the drop and source table the
+// copy names, in resume mode so nothing is fenced.
+func (q *quarantineCopies) settleCopy(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task, copied engine.MovedCopy) (*engine.SettlePendingDropResult, error) {
+	c := q.c
+	if err := q.loadApply(ctx, task); err != nil {
+		return nil, err
+	}
+	creds, err := c.credentialsForTask(task)
+	if err != nil {
+		return nil, fmt.Errorf("resolve credentials of task %s to mark copy %s: %w", task.TaskIdentifier, copied.QuarantineTable, err)
+	}
+	var operationKey string
+	if task.Shard != "" {
+		operationKey = storage.ShardOperationKey(task.Namespace, task.Shard, task.TableName)
+	}
+	result, err := quarantine.SettlePendingDrop(ctx, &engine.SettlePendingDropRequest{
+		Credentials:  creds,
+		Database:     c.config.Database,
+		Environment:  q.apply.Environment,
+		SourceSchema: copied.SourceSchema,
+		SourceTable:  copied.SourceTable,
+		OperationKey: operationKey,
+		DropID:       copied.DropID,
+		Mode:         engine.PendingDropSettleResume,
+		Record:       true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mark copy %s.%s of %s.%s for task %s on database %s: %w",
+			copied.QuarantineSchema, copied.QuarantineTable, copied.SourceSchema, copied.SourceTable, task.TaskIdentifier, c.config.Database, err)
+	}
+	if result == nil {
+		return nil, fmt.Errorf("mark copy %s.%s of %s.%s for task %s on database %s: the engine returned no result",
+			copied.QuarantineSchema, copied.QuarantineTable, copied.SourceSchema, copied.SourceTable, task.TaskIdentifier, c.config.Database)
+	}
+	return result, nil
 }
 
 // settle reads what became of the task's move on its target, under the server

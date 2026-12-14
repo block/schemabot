@@ -305,6 +305,73 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		assert.Empty(t, drops)
 	})
 
+	// A cancelled schema change's release preserves its shadow table, which
+	// is a table of its own and so a drop of its own that admission wrote no
+	// row for. Here `shop.orders` was being altered when the apply was
+	// cancelled, and the release moved `_orders_new`. The task's end writes
+	// the drop under the copy's own drop ID, with the copy quarantined, so the
+	// drivers expire it like any other drop. The apply keeps the admission
+	// flag in its stored options, since the write that ends the task is a
+	// later call.
+	t.Run("APreservedCopyOfACancelledChangeRecordsADropOfItsOwn", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-preserved", state.Apply.Running)
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", alterTask(apply, "t-preserved", "shop", "orders", state.Task.Running)),
+		})
+		stored, err := store.Applies().Get(ctx, applyID)
+		require.NoError(t, err)
+		assert.True(t, stored.GetOptions().RecordsPendingDrops, "the admitting plane stores the flag")
+		drops, err := store.PendingDrops().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		assert.Empty(t, drops, "an ALTER TABLE task gets no drop at admission")
+
+		dropID := engine.PendingDropID("apply-pd-preserved", "shop", "_orders_new")
+		finishDropTask(t, store, "t-preserved", state.Task.Cancelled, []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "_orders_new", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789__orders_new",
+			DropID: dropID,
+		}})
+		drops, err = store.PendingDrops().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		require.Len(t, drops, 1)
+		assert.Equal(t, dropID, drops[0].DropIdentifier)
+		assert.Equal(t, [2]string{"shop", "_orders_new"}, [2]string{drops[0].SchemaName, drops[0].TableName})
+		assert.Equal(t, storage.PendingDropRequestNone, drops[0].Request)
+		copies := pendingDropCopies(t, store, applyID)
+		require.Len(t, copies, 1)
+		assert.Equal(t, storage.PendingDropTargetQuarantined, copies[0].State)
+		assert.Equal(t, [2]string{"primary", "db-a"}, [2]string{copies[0].Deployment, copies[0].Target})
+		assert.Equal(t, "20261213040506789__orders_new", copies[0].QuarantineTable)
+	})
+
+	// A data plane's own apply carries no admission flag, so the preserved
+	// copy its task records writes no drop there: the control plane that
+	// admitted the apply records it from the task progress it reports.
+	t.Run("APreservedCopyOnAnApplyNotAdmittedHereWritesNoDrop", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-preserved-remote", state.Apply.Running)
+		apply.RecordsPendingDrops = false
+		applyID := createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", alterTask(apply, "t-preserved-remote", "shop", "orders", state.Task.Running)),
+		})
+		stored, err := store.Applies().Get(ctx, applyID)
+		require.NoError(t, err)
+		assert.False(t, stored.GetOptions().RecordsPendingDrops)
+
+		finishDropTask(t, store, "t-preserved-remote", state.Task.Cancelled, []engine.MovedCopy{{
+			SourceSchema: "shop", SourceTable: "_orders_new", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789__orders_new",
+			DropID: engine.PendingDropID("apply-pd-preserved-remote", "shop", "_orders_new"),
+		}})
+		task, err := store.Tasks().Get(ctx, "t-preserved-remote")
+		require.NoError(t, err)
+		assert.Equal(t, state.Task.Cancelled, task.State)
+		drops, err := store.PendingDrops().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		assert.Empty(t, drops)
+	})
+
 	// The confirm arm takes a drop only once its apply is settled and the
 	// drop's own DROP TABLE tasks are terminal. A pending, running, or
 	// stopped apply is not settled; a settled apply whose drop task still
@@ -678,6 +745,14 @@ func dropTask(apply *storage.Apply, identifier, schema, table, taskState string)
 	task.Namespace = schema
 	task.DDL = "DROP TABLE `" + table + "`"
 	task.DDLAction = "drop"
+	task.State = taskState
+	return task
+}
+
+// alterTask returns an ALTER TABLE task for schema.table in taskState.
+func alterTask(apply *storage.Apply, identifier, schema, table, taskState string) *storage.Task {
+	task := newTask(apply, identifier, table, time.Now())
+	task.Namespace = schema
 	task.State = taskState
 	return task
 }

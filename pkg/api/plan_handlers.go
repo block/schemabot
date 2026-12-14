@@ -2950,6 +2950,9 @@ func (s *Service) createStoredApply(
 	// the target to mark them and keep the cleaners off them. The value comes
 	// from this server's configuration alone, never from the caller's options.
 	applyOpts.MarkPendingDropCopies = s.config.PendingDropsEnabled()
+	// This plane also records the copies a cancelled schema change's release
+	// preserves, so the target may mark those too.
+	applyOpts.MarkPreservedCopies = s.config.PendingDropsEnabled()
 
 	// Attribute the apply to the authenticated caller when the request carried a
 	// real identity (API auth enabled); see resolveCaller.

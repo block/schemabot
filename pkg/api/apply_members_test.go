@@ -585,14 +585,18 @@ func TestCreateStoredApply_ConfirmedMemberUnsafeChangeNeedsOnlyTheOptIn(t *testi
 }
 
 // The plane that admits an apply asks its targets to mark the copies the apply
-// moves into pending drops exactly when its own quarantine is on, since its
-// drivers then expire them. A caller cannot set the mark through its options.
+// moves into pending drops, and the copies a cancel preserves, exactly when its
+// own quarantine is on, since its drivers then expire them. A caller cannot set
+// either mark through its options.
 func TestCreateStoredApply_MarksPendingDropCopiesFromTheServerConfig(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pending_drops.enabled=%t", enabled), func(t *testing.T) {
 			svc := multiTargetApplyService(t, &listingPlanStore{plans: []*storage.Plan{memberPlanRow("plan-second", "testapp-002", "plan-primary")}})
 			svc.config.PendingDrops.Enabled = &enabled
-			options := map[string]string{storage.MarkPendingDropCopiesOption: strconv.FormatBool(!enabled)}
+			options := map[string]string{
+				storage.MarkPendingDropCopiesOption: strconv.FormatBool(!enabled),
+				storage.MarkPreservedCopiesOption:   strconv.FormatBool(!enabled),
+			}
 
 			_, _, err := svc.createStoredApply(t.Context(), primaryPlanRow("testapp-001"), ApplyRequest{Environment: "production"}, options, "apply-mark-copies")
 			require.NoError(t, err)
@@ -600,6 +604,7 @@ func TestCreateStoredApply_MarksPendingDropCopiesFromTheServerConfig(t *testing.
 			require.True(t, ok)
 			require.NotNil(t, applies.apply)
 			assert.Equal(t, enabled, applies.apply.GetOptions().MarkPendingDropCopies)
+			assert.Equal(t, enabled, applies.apply.GetOptions().MarkPreservedCopies)
 		})
 	}
 }

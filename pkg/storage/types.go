@@ -2501,6 +2501,24 @@ type ApplyOptions struct {
 	// never sends it, leaves every copy with the cleaners as it always did.
 	MarkPendingDropCopies bool `json:"mark_pending_drop_copies,omitempty"`
 
+	// MarkPreservedCopies says the plane that admitted the apply also records
+	// the copies a cancelled schema change's release preserves, so the
+	// release puts each one on the task whose change built it and marks it as
+	// it marks a dropped table's copy. Unset, a preserved copy stays with the
+	// cleaners. It is separate from MarkPendingDropCopies because a plane
+	// that marks dropped tables' copies may predate recording preserved ones,
+	// and a preserved copy marked with no row would never expire. It reaches
+	// a data plane the same way.
+	MarkPreservedCopies bool `json:"mark_preserved_copies,omitempty"`
+
+	// RecordsPendingDrops says this plane admitted the apply and tracks its
+	// pending drops, so a copy one of its tasks records under a drop that
+	// admission did not write, such as a copy a cancelled schema change's
+	// release preserved, gets its drop written when the task ends.
+	// CreateWithGroupedOperations stores it from Apply.RecordsPendingDrops,
+	// and Map leaves it out, so a data plane's own apply writes no drop.
+	RecordsPendingDrops bool `json:"records_pending_drops,omitempty"`
+
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
 	AllowUnsafe bool `json:"allow_unsafe,omitempty"`
 
@@ -3257,6 +3275,10 @@ func (r *ApplyControlRequest) ReleasesPausedRollout() bool {
 // ApplyOptions.MarkPendingDropCopies from the control plane to a data plane.
 const MarkPendingDropCopiesOption = "mark_pending_drop_copies"
 
+// MarkPreservedCopiesOption is the apply option that carries
+// ApplyOptions.MarkPreservedCopies from the control plane to a data plane.
+const MarkPreservedCopiesOption = "mark_preserved_copies"
+
 // ApplyOptionsFromMap converts API/proto option strings into typed storage options.
 func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 	opts := ApplyOptions{
@@ -3272,6 +3294,7 @@ func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 		// the apply, so here the key only carries that decision to a data
 		// plane.
 		MarkPendingDropCopies: options[MarkPendingDropCopiesOption] == "true",
+		MarkPreservedCopies:   options[MarkPreservedCopiesOption] == "true",
 	}
 	opts.DirectExecution = directExecutionPolicyFromMap(options)
 	return opts
@@ -3369,6 +3392,9 @@ func (opts ApplyOptions) Map() map[string]string {
 	}
 	if opts.MarkPendingDropCopies {
 		options[MarkPendingDropCopiesOption] = "true"
+	}
+	if opts.MarkPreservedCopies {
+		options[MarkPreservedCopiesOption] = "true"
 	}
 	if policy := opts.DirectExecution; policy != nil {
 		// A disabled policy still states itself, so the drive can tell "the

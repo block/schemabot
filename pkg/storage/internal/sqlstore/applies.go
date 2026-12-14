@@ -1033,6 +1033,13 @@ func refusePendingDropRecording(apply *storage.Apply, opName string) error {
 // CreateWithGroupedOperations stores an apply with per-operation task groups in one transaction.
 func (s *applyStore) CreateWithGroupedOperations(ctx context.Context, apply *storage.Apply, groups []*storage.ApplyOperationWithTasks) (int64, error) {
 	const opName = "create apply with grouped operations"
+	if apply.RecordsPendingDrops {
+		// The stored option outlives this call, so a task's end can write
+		// the drop of a copy admission had no row for.
+		opts := apply.GetOptions()
+		opts.RecordsPendingDrops = true
+		apply.SetOptions(opts)
+	}
 	deployments := []string{apply.Deployment}
 	for _, group := range groups {
 		if group != nil && group.Operation != nil {

@@ -112,7 +112,8 @@ have spent days producing, so both go through the same quarantine as a table an
 operator deleted from a schema file, under the same retention. Each one is a
 pending drop of its own: `schemabot pending-drops` lists it with a drop ID,
 and `schemabot pending-drops restore` takes that ID to rename it back into its
-schema. The metadata describing where the copy had got to (the checkpoint
+schema. SchemaBot records it on the task whose change built it, so it expires
+on the same schedule as a dropped table. The metadata describing where the copy had got to (the checkpoint
 tables and the deferred cutover sentinel) is dropped outright, because a
 checkpoint whose shadow table is gone describes a copy that no longer exists.
 

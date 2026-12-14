@@ -48,6 +48,25 @@ func TestApplyOptionsCarryTheMarkPendingDropCopiesDecision(t *testing.T) {
 	assert.False(t, ApplyOptionsFromMap(map[string]string{"allow_unsafe": "true"}).MarkPendingDropCopies)
 }
 
+// Only the plane that admitted an apply writes the drops of the copies its
+// tasks record, so the admission flag stays in that plane's stored options
+// and is never sent to a data plane.
+// The admitting plane's decision to record preserved copies reaches a data
+// plane in the apply's options, and an older control plane, which never sends
+// the key, reads as unset.
+func TestApplyOptionsCarryTheMarkPreservedCopiesDecision(t *testing.T) {
+	marked := ApplyOptions{MarkPreservedCopies: true}
+	assert.Equal(t, map[string]string{MarkPreservedCopiesOption: "true"}, marked.Map())
+	assert.True(t, ApplyOptionsFromMap(marked.Map()).MarkPreservedCopies)
+	assert.False(t, ApplyOptionsFromMap(map[string]string{MarkPendingDropCopiesOption: "true"}).MarkPreservedCopies)
+}
+
+func TestApplyOptionsKeepTheAdmissionFlagOnTheAdmittingPlane(t *testing.T) {
+	admitted := ApplyOptions{RecordsPendingDrops: true}
+	assert.Empty(t, admitted.Map(), "the admission flag is not sent")
+	assert.True(t, ParseApplyOptions(MarshalApplyOptions(admitted)).RecordsPendingDrops, "the admitting plane stores it")
+}
+
 func TestPlanUnsafeDDLChanges(t *testing.T) {
 	plan := &Plan{Namespaces: map[string]*NamespacePlanData{
 		"testdb": {Tables: []TableChange{

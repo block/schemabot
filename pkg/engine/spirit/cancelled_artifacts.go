@@ -134,7 +134,7 @@ func (e *Engine) releaseArtifacts(ctx context.Context, db *sql.DB, database stri
 			return result, err
 		}
 	} else {
-		preserved, err := preserveArtifacts(ctx, db, logger, database, data, identity)
+		preserved, err := preserveArtifacts(ctx, db, logger, database, data, artifactTables(tables), identity)
 		if err != nil {
 			return result, err
 		}
@@ -254,7 +254,9 @@ func isReleasableArtifactName(name string) bool {
 // quarantine log before the RENAME, as a dropped table's is, so a copy never
 // lands in the quarantine without the record that names its apply and its
 // drop ID, and a restore can bring it back by that ID.
-func preserveArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, database string, names []string, identity *dropIdentity) ([]engine.PreservedArtifact, error) {
+//
+// tableOf names, per artifact name, the table whose schema change made it.
+func preserveArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, database string, names []string, tableOf map[string]string, identity *dropIdentity) ([]engine.PreservedArtifact, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
@@ -293,10 +295,25 @@ func preserveArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, dat
 
 	preserved := make([]engine.PreservedArtifact, 0, len(moved))
 	for _, table := range moved {
+		copied := engine.MovedCopy{
+			SourceSchema:     table.SchemaName,
+			SourceTable:      table.TableName,
+			QuarantineSchema: table.QuarantineSchema,
+			QuarantineTable:  table.QuarantineTable,
+			DropID:           table.DropID,
+		}
+		if quarantinedAt, ok := pendingdrops.ParseTimestamp(table.QuarantineTable); ok {
+			copied.QuarantinedAt = quarantinedAt
+		} else {
+			logger.Warn("preserved copy name carries no quarantine time; its pending drop is recorded without one",
+				"database", database, "table", table.TableName, "quarantine_table", table.QuarantineTable)
+		}
 		preserved = append(preserved, engine.PreservedArtifact{
 			Source:      database + "." + table.TableName,
 			Destination: table.QuarantineSchema + "." + table.QuarantineTable,
 			DropID:      table.DropID,
+			Table:       tableOf[table.TableName],
+			Copy:        copied,
 		})
 	}
 	return preserved, nil
@@ -326,6 +343,17 @@ func discardArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, data
 // dataBearingArtifacts names the tables that hold rows: the shadow table the
 // copy was written into, and the original table a completed cutover swapped
 // out. Both are preserved rather than dropped.
+// artifactTables maps each data-bearing artifact name to the table it was
+// derived from.
+func artifactTables(tables []string) map[string]string {
+	tableOf := make(map[string]string, len(tables)*2)
+	for _, table := range tables {
+		tableOf[utils.NewTableName(table)] = table
+		tableOf[utils.OldTableName(table)] = table
+	}
+	return tableOf
+}
+
 func dataBearingArtifacts(tables []string) []string {
 	names := make([]string, 0, len(tables)*2)
 	for _, table := range tables {

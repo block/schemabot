@@ -214,6 +214,12 @@ func TestEngine_ReleaseCancelledArtifacts_RecordsEachKeptCopyUnderItsDropID(t *t
 	dropIDs := map[string]string{}
 	for _, preserved := range result.Preserved {
 		dropIDs[preserved.Source] = preserved.DropID
+		assert.Equal(t, baseTable, preserved.Table, "each copy names the table whose schema change made it")
+		assert.Equal(t, "testdb", preserved.Copy.SourceSchema)
+		assert.Equal(t, preserved.Source, "testdb."+preserved.Copy.SourceTable)
+		assert.Equal(t, preserved.Destination, preserved.Copy.QuarantineSchema+"."+preserved.Copy.QuarantineTable)
+		assert.Equal(t, preserved.DropID, preserved.Copy.DropID)
+		assert.WithinDuration(t, time.Now(), preserved.Copy.QuarantinedAt, time.Minute, "the copy carries the time its name records")
 	}
 	assert.Equal(t, map[string]string{"testdb." + shadow: shadowDrop, "testdb." + original: originalDrop}, dropIDs)
 
