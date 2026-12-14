@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/block/spirit/pkg/dbconn/sqlescape"
+
 	"github.com/block/schemabot/pkg/namedlock"
 )
 
@@ -340,12 +342,41 @@ func checkRecordForDrop(req DropRequest, record *dropRecord) error {
 }
 
 // markDropState sets the status of the record of the copy the drop names,
-// only while the record still names the drop.
+// only while the record still names the drop. A write that changes no row
+// is a mark only when the record already says state, as a drop resumed after
+// a crash finds it. Otherwise the record no longer names the drop and the
+// mark fails, so the DROP never runs without its record saying dropping.
 func markDropState(ctx context.Context, session *lockedSession, req DropRequest, state string) error {
-	if err := session.exec(ctx,
+	result, err := session.execResult(ctx,
 		"UPDATE %n.%n SET "+statusColumn+" = %? WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %?",
-		Database, LogTable, state, req.Table, req.DropID); err != nil {
+		Database, LogTable, state, req.Table, req.DropID)
+	if err != nil {
 		return fmt.Errorf("mark the %s.%s record of %s %s: %w", Database, LogTable, req.Table, state, err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read the result of marking the %s.%s record of %s %s: %w", Database, LogTable, req.Table, state, err)
+	}
+	if changed > 0 {
+		return nil
+	}
+	query, err := sqlescape.EscapeSQL("SELECT "+statusColumn+" FROM %n.%n WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %?",
+		Database, LogTable, req.Table, req.DropID)
+	if err != nil {
+		return fmt.Errorf("format the read of the %s.%s record of %s: %w", Database, LogTable, req.Table, err)
+	}
+	var current string
+	err = session.QueryRowContext(ctx, query).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("mark the %s.%s record of %s %s: the log no longer records drop %s for it: %w",
+			Database, LogTable, req.Table, state, req.DropID, &RefusedError{Reason: ErrRecordChanged})
+	}
+	if err != nil {
+		return fmt.Errorf("read the %s.%s record of %s after marking it %s: %w", Database, LogTable, req.Table, state, err)
+	}
+	if current != state {
+		return fmt.Errorf("mark the %s.%s record of %s %s: the record says %s: %w",
+			Database, LogTable, req.Table, state, current, &RefusedError{Reason: ErrRecordChanged})
 	}
 	return nil
 }
