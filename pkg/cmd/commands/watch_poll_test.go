@@ -24,15 +24,17 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 const scriptedApplyID = "apply-a1b2c3d4e5f6"
 
-// pollStep is one scripted answer to a progress fetch: an apply state, or an
-// error in its place.
+// pollStep is one scripted answer to a progress fetch: an apply state, a whole
+// progress response, or an error in its place.
 type pollStep struct {
-	state string
-	err   error
+	state    string
+	progress *apitypes.ProgressResponse
+	err      error
 }
 
 // scriptedPoller answers each progress fetch with the next scripted step and
@@ -51,6 +53,9 @@ func scriptedPoller(t *testing.T, steps ...pollStep) (*progressPoller, *[]time.D
 			calls++
 			if step.err != nil {
 				return nil, step.err
+			}
+			if step.progress != nil {
+				return step.progress, nil
 			}
 			return &apitypes.ProgressResponse{
 				ApplyID:     scriptedApplyID,
@@ -204,7 +209,7 @@ func TestWatchAfterCutover_ExitsOnEveryTerminalState(t *testing.T) {
 
 			var err error
 			out := captureOutput(t, func() {
-				err = watchAfterCutover(poller)
+				err = watchAfterCutover(poller, nil)
 			})
 
 			if tc.wantErr == "" {
@@ -215,6 +220,127 @@ func TestWatchAfterCutover_ExitsOnEveryTerminalState(t *testing.T) {
 			require.EqualError(t, err, tc.wantErr)
 		})
 	}
+}
+
+// twoDeploymentRollout is an apply on deployments us and eu under
+// cutover_policy barrier, started with --defer-cutover, in applyState with
+// each deployment's operation in the state given for it.
+func twoDeploymentRollout(applyState, us, eu string) *apitypes.ProgressResponse {
+	operation := func(deployment, opState string) *apitypes.ProgressOperationResponse {
+		return &apitypes.ProgressOperationResponse{
+			Deployment:    deployment,
+			State:         opState,
+			CutoverPolicy: storage.CutoverPolicyBarrier,
+			OnFailure:     storage.OnFailureHalt,
+			StartedAt:     "2026-09-01T10:00:00Z",
+		}
+	}
+	return &apitypes.ProgressResponse{
+		ApplyID:     scriptedApplyID,
+		Environment: "staging",
+		State:       applyState,
+		Options:     map[string]string{"defer_cutover": "true"},
+		Operations:  []*apitypes.ProgressOperationResponse{operation("us", us), operation("eu", eu)},
+	}
+}
+
+// Under an ordered cutover policy each cutover runs one deployment's, and the
+// apply then waits for the next deployment's. The watch after a cutover ends
+// there and names the command for the next one, rather than polling an apply
+// that waits on the operator. An apply still waiting for the requested cutover
+// before the drive acts on it reads the same, so the watch keeps waiting until
+// it sees that the cutover ran.
+func TestWatchAfterCutover_ReturnsWhenTheNextDeploymentWaits(t *testing.T) {
+	waiting, cutting, completed := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.CuttingOver, state.ApplyOperation.Completed
+	cases := []struct {
+		name      string
+		before    *apitypes.ProgressResponse
+		steps     []pollStep
+		wantWaits int
+		wantOut   string
+	}{
+		{
+			name:   "the next deployment is named",
+			before: twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting),
+			steps: []pollStep{
+				{progress: twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting)},
+				{progress: twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting)},
+				{progress: twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting)},
+			},
+			wantWaits: 2,
+			wantOut:   "\nTo run the cutover for eu:\n  schemabot cutover " + scriptedApplyID + " -e staging\n",
+		},
+		{
+			name:   "the cutover finished between two polls",
+			before: twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting),
+			steps: []pollStep{
+				{progress: twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting)},
+			},
+			wantWaits: 0,
+			wantOut:   "\nTo run the cutover for eu:\n  schemabot cutover " + scriptedApplyID + " -e staging\n",
+		},
+		{
+			name: "the progress names no deployment",
+			steps: []pollStep{
+				{state: state.Apply.WaitingForCutover},
+				{state: state.Apply.CuttingOver},
+				{state: state.Apply.WaitingForCutover},
+			},
+			wantWaits: 2,
+			wantOut:   "\nThe next deployment is waiting for its cutover.\nTo run its cutover:\n  schemabot cutover " + scriptedApplyID + " -e staging\n",
+		},
+		{
+			name: "the next deployment waits for its deploy",
+			steps: []pollStep{
+				{state: state.Apply.CuttingOver},
+				{state: state.Apply.WaitingForDeploy},
+			},
+			wantWaits: 1,
+			wantOut:   "\nThe deploy request for the next deployment is ready for review.\nTo deploy it:\n  schemabot start " + scriptedApplyID + " -e staging\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			poller, waits := scriptedPoller(t, tc.steps...)
+			poller.environment = "staging"
+
+			var err error
+			out := stripANSI(captureOutput(t, func() {
+				err = watchAfterCutover(poller, tc.before)
+			}))
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantOut, out)
+			assert.Len(t, *waits, tc.wantWaits)
+		})
+	}
+}
+
+// A deferred PlanetScale apply holds its revert window after the cutover. The
+// watch names the commands that end the window once, however many polls the
+// window lasts, and keeps following the apply to its outcome.
+func TestWatchAfterCutover_NamesTheRevertWindowCommandsOnce(t *testing.T) {
+	poller, _ := scriptedPoller(t,
+		pollStep{state: state.Apply.CuttingOver},
+		pollStep{state: state.Apply.RevertWindow},
+		pollStep{state: state.Apply.RevertWindow},
+		pollStep{state: state.Apply.RevertWindow},
+		pollStep{state: state.Apply.Completed},
+	)
+	poller.environment = "staging"
+
+	var err error
+	out := stripANSI(captureOutput(t, func() {
+		err = watchAfterCutover(poller, nil)
+	}))
+
+	require.NoError(t, err)
+	revertWindow := "\nThe revert window is open.\n" +
+		"To undo the schema change:\n  schemabot revert " + scriptedApplyID + " -e staging\n" +
+		"To keep its changes and close the window:\n  schemabot skip-revert " + scriptedApplyID + " -e staging\n"
+	assert.Equal(t, 1, strings.Count(out, revertWindow), out)
+	assert.Equal(t, 1, strings.Count(out, "The revert window is open."), out)
+	assert.Contains(t, out, "✓ Complete")
 }
 
 // A watch rides out a run of transient failures one short of the limit,

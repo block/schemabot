@@ -955,6 +955,18 @@ $ schemabot cutover apply-example-73 -e staging
 Keep watching until the state is `Completed`; acceptance alone does not mean
 the swap has finished.
 
+Under `cutover_policy: barrier` or `parallel`, each `schemabot cutover` runs the
+cutover of one deployment. Once it has run and the next deployment waits, the
+command stops watching and prints the command for the next cutover:
+
+```console
+To run the cutover for eu:
+  schemabot cutover apply-example-73 -e staging
+```
+
+When the cutover opens a revert window, the command prints the `revert` and
+`skip-revert` commands once and keeps watching until the window closes.
+
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
 send no override reason, so the refusal names the exact command that asks for

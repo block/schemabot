@@ -654,13 +654,127 @@ func WatchApplyProgressWithFormat(ctx context.Context, endpoint, applyID, enviro
 // WatchApplyProgressAfterCutover polls the progress API after cutover has been triggered.
 // It waits for completion without showing the "waiting for cutover" instructions.
 func WatchApplyProgressAfterCutover(ctx context.Context, endpoint, applyID, environment string) error {
-	return watchAfterCutover(newProgressPoller(ctx, endpoint, applyID, environment))
+	return watchAfterCutover(newProgressPoller(ctx, endpoint, applyID, environment), nil)
 }
 
-func watchAfterCutover(poller *progressPoller) error {
+// cutoverWatch tracks whether the cutover an operator requested has taken
+// effect, so the watch can tell an apply that waits for the next deployment
+// from one that has not yet acted on the request.
+type cutoverWatch struct {
+	// requestedFor is the member whose cutover was next when it was
+	// requested, empty when the apply names none.
+	requestedFor string
+	// requestedForKnown is set once requestedFor has been read.
+	requestedForKnown bool
+	// started is set once the apply has been seen cutting over or past its
+	// cutover.
+	started bool
+	// revertWindowShown is set once the revert window's commands have been
+	// printed.
+	revertWindowShown bool
+}
+
+func newCutoverWatch(before *apitypes.ProgressResponse) *cutoverWatch {
+	w := &cutoverWatch{}
+	if before != nil {
+		w.requestedFor = nextCutoverMember(before)
+		w.requestedForKnown = true
+	}
+	return w
+}
+
+// observe records what one poll shows about the requested cutover.
+func (w *cutoverWatch) observe(result *apitypes.ProgressResponse) {
+	if !w.requestedForKnown {
+		w.requestedFor = nextCutoverMember(result)
+		w.requestedForKnown = true
+	}
+	if state.IsState(result.State, state.Apply.CuttingOver, state.Apply.RevertWindow, state.Apply.SkippingRevert) {
+		w.started = true
+	}
+}
+
+// nextTurnWaiting reports whether the apply waits on the operator again
+// because the requested cutover has taken effect. The apply is waiting for a
+// cutover or a deploy, and either it was seen cutting over since the request
+// or the cutover that is next is no longer the one requested, which catches a
+// cutover that finished between two polls. An apply still waiting for the
+// requested cutover reads the same before the drive acts on it, so the watch
+// keeps waiting then.
+func (w *cutoverWatch) nextTurnWaiting(result *apitypes.ProgressResponse) bool {
+	if !state.IsState(result.State, state.Apply.WaitingForCutover, state.Apply.WaitingForDeploy) {
+		return false
+	}
+	return w.started || nextCutoverMember(result) != w.requestedFor
+}
+
+// revertWindowOpened reports whether this poll is the first to show the
+// revert window open, so its commands print once.
+func (w *cutoverWatch) revertWindowOpened(result *apitypes.ProgressResponse) bool {
+	if w.revertWindowShown || !state.IsState(result.State, state.Apply.RevertWindow) {
+		return false
+	}
+	w.revertWindowShown = true
+	return true
+}
+
+// tableNameWidth is the width of the longest table name, for aligning the
+// completion bars.
+func tableNameWidth(tables []*apitypes.TableProgressResponse) int {
+	width := 0
+	for _, tbl := range tables {
+		width = max(width, len(ui.TerminalSafeLine(tbl.TableName)))
+	}
+	return width
+}
+
+// nextCutoverMember names the member whose cutover the rollout runs next, or
+// returns empty when no member is ready for its cutover.
+func nextCutoverMember(result *apitypes.ProgressResponse) string {
+	data := templates.ParseProgressResponse(result)
+	next := templates.DeriveRollout(data.State, data.Operations, data.Tables, data.Released).NextAction
+	if next.Kind != presentation.NextActionCutover {
+		return ""
+	}
+	return next.Name
+}
+
+// printNextTurn tells the operator what the apply waits on now that the
+// requested cutover has taken effect, and the command that moves it on.
+func printNextTurn(result *apitypes.ProgressResponse, applyID, environment string) {
+	if state.IsState(result.State, state.Apply.WaitingForDeploy) {
+		fmt.Printf("\nThe deploy request for the next deployment is ready for review.\n%s",
+			templates.FormatNextCommand("To deploy it", templates.ControlCommand("start", applyID, environment)))
+		return
+	}
+	data := templates.ParseProgressResponse(result)
+	view := templates.RolloutView{
+		ApplyID:      applyID,
+		Environment:  environment,
+		Model:        templates.DeriveRollout(data.State, data.Operations, data.Tables, data.Released),
+		DeferCutover: data.Options["defer_cutover"] == "true",
+	}
+	if next := templates.FormatNextCutover(view); next != "" {
+		fmt.Printf("\n%s", next)
+		return
+	}
+	fmt.Printf("\nThe next deployment is waiting for its cutover.\n%s",
+		templates.FormatNextCommand("To run its cutover", templates.ControlCommand("cutover", applyID, environment)))
+}
+
+// printRevertWindow names the commands that end an open revert window.
+func printRevertWindow(applyID, environment string) {
+	fmt.Printf("\nThe revert window is open.\n%s%s",
+		templates.FormatNextCommand("To undo the schema change", templates.ControlCommand("revert", applyID, environment)),
+		templates.FormatNextCommand("To keep its changes and close the window", templates.ControlCommand("skip-revert", applyID, environment)))
+}
+
+// watchAfterCutover follows an apply whose cutover was requested. before is
+// the apply's progress from before the request, or nil when it was not read,
+// in which case the first poll stands in for it.
+func watchAfterCutover(poller *progressPoller, before *apitypes.ProgressResponse) error {
 	applyID := poller.applyID
-	maxTableNameLen := 0
-	headerPrinted := false
+	watch := newCutoverWatch(before)
 
 	for {
 		result, err := poller.next(printProgressRetry)
@@ -672,21 +786,21 @@ func watchAfterCutover(poller *progressPoller) error {
 		if curState == "" {
 			return fmt.Errorf("unexpected response: missing state")
 		}
-
-		// Get tables for display
-		tables := result.Tables
-		if len(tables) > 0 && !headerPrinted {
-			// Calculate max table name length for alignment
-			for _, tbl := range tables {
-				if name := ui.TerminalSafeLine(tbl.TableName); len(name) > maxTableNameLen {
-					maxTableNameLen = len(name)
-				}
-			}
-			headerPrinted = true
-		}
+		watch.observe(result)
 
 		if state.IsTerminalApplyState(curState) {
-			return finishAfterCutover(result, tables, maxTableNameLen, applyID)
+			return finishAfterCutover(result, result.Tables, tableNameWidth(result.Tables), applyID)
+		}
+
+		// Under an ordered cutover policy each cutover runs one deployment's,
+		// and the apply then waits for the next one's cutover or deploy.
+		if watch.nextTurnWaiting(result) {
+			printNextTurn(result, applyID, poller.environment)
+			return nil
+		}
+
+		if watch.revertWindowOpened(result) {
+			printRevertWindow(applyID, poller.environment)
 		}
 
 		// Still processing - just wait (don't show waiting instructions since cutover was already triggered)

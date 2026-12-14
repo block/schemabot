@@ -818,14 +818,7 @@ func FormatRolloutFooter(v RolloutView) string {
 	next := v.Model.NextAction
 	switch next.Kind {
 	case presentation.NextActionCutover:
-		// Only an apply started with --defer-cutover waits for an operator at
-		// each cutover; otherwise SchemaBot cuts the ready member over itself,
-		// and offering the command would contradict that.
-		if !v.DeferCutover {
-			fmt.Fprintf(&b, "SchemaBot will run the cutover for %s next — no action needed.\n", next.Name)
-			break
-		}
-		writeRolloutCommand(&b, fmt.Sprintf("To run the cutover for %s", next.Name), applyCommand("cutover"))
+		b.WriteString(FormatNextCutover(v))
 	case presentation.NextActionResume:
 		writeRolloutCommand(&b, ResumeLabel, applyCommand("start"))
 	case presentation.NextActionReviewFailure:
@@ -860,6 +853,23 @@ func FormatRolloutFooter(v RolloutView) string {
 		fmt.Fprintf(&b, "%s\n", presentation.RetryOnceSettledNote)
 	}
 	return b.String()
+}
+
+// FormatNextCutover writes the cutover the rollout runs next, naming the
+// member whose turn it is. It is empty when no member is ready for its
+// cutover.
+func FormatNextCutover(v RolloutView) string {
+	next := v.Model.NextAction
+	if next.Kind != presentation.NextActionCutover {
+		return ""
+	}
+	// Only an apply started with --defer-cutover waits for an operator at
+	// each cutover; otherwise SchemaBot cuts the ready member over itself,
+	// and offering the command would contradict that.
+	if !v.DeferCutover {
+		return fmt.Sprintf("SchemaBot will run the cutover for %s next — no action needed.\n", next.Name)
+	}
+	return FormatNextCommand(fmt.Sprintf("To run the cutover for %s", next.Name), ControlCommand("cutover", v.ApplyID, v.Environment))
 }
 
 // writeRolloutCommand writes one labelled command of the rollout footer.
