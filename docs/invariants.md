@@ -327,7 +327,7 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`).
 
-### AV-8: Untrusted text never reaches operator surfaces raw
+### AV-8: Untrusted text never reaches PR or check markdown raw
 
 Error text SchemaBot did not author (dial failures, DSN fragments, hostnames, engine output) is
 never rendered into PR or check markdown as it arrived. Before reaching either surface it has
@@ -339,10 +339,6 @@ to a fixed line, since a Check Run has to carry some summary, while a comment si
 error block rather than rendering an empty quote.
 Text bound for a table cell is additionally flattened to one line with the cell separator
 neutralized, so it cannot break the layout around it.
-On the operator's terminal, text the server sent, including names and statements from the schema
-files it planned, reaches the CLI's human-readable output with its control and bidi-format
-characters removed, and a value that belongs on one line, such as a name, is held to it; only a
-statement, a diff or a message keeps its line breaks.
 
 Sanitizing is a property of the rendering boundary rather than of each call site, which is what
 makes it hold: the callers that pass an error through to a comment do not individually decide to
@@ -370,14 +366,7 @@ refusals, and throttle reasons
 summary sanitizer and its markup escaper (`pkg/webhook/check_publisher.go`); the drift summary
 clamp (`pkg/webhook/plan_drift.go`); the log-text sanitizer applied to every line, level, and
 group heading in the failed-summary log fold (`pkg/webhook/templates/failure_logs.go`); the
-request body limit (`pkg/webhook/handler.go`). On the terminal: the cleaners `TerminalSafe`,
-`TerminalSafeLine` and `TerminalSafeInline` (`pkg/ui/link.go`), applied at each site where the CLI
-prints the server's text, with `TestHumanOutputDropsTerminalEscapesFromServerText` and
-`TestTerminalOutputDropsControlRunesFromServerText` (`pkg/cmd/commands/terminal_safe_output_test.go`)
-rendering the human-readable surfaces they list from a response whose every string field carries
-control runes and a line break, and failing when one gets through; and
-`TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
-lines to `errorLine` (`pkg/cmd/cli/cli.go`).
+request body limit (`pkg/webhook/handler.go`).
 
 ### AV-9: SchemaBot never destroys its own storage to start
 
@@ -647,6 +636,27 @@ start with a window shorter than `ReconcileInboxCoverageWindow` (`pkg/webhook/du
 and `TestStorageRetentionPassPurgesOnlyOldFinishedRowsOnMySQL`,
 `TestStorageRetentionPassPurgesOnlyOldSettledApplyLogsOnMySQL`, and their PostgreSQL
 twins (`pkg/api/storage_retention_integration_test.go`).
+
+### AV-19: Server text reaches the operator's terminal only cleaned
+
+Text the server sent, including names and statements from the schema files it planned, reaches the
+CLI's human-readable output with its control and bidi-format characters removed. A value that
+belongs on one line, such as a name, is held to it. Only a statement, a diff or a message keeps its
+line breaks. A command the CLI suggests never names a value that cleaning would change: a name the
+operator could not paste back as the server sent it is left out of the command instead.
+
+*Enforced:* the cleaners `TerminalSafe`, `TerminalSafeLine` and `TerminalSafeInline`
+(`pkg/ui/link.go`), applied at each site where the CLI prints the server's text, with
+`TestHumanOutputDropsTerminalEscapesFromServerText` and
+`TestTerminalOutputDropsControlRunesFromServerText` (`pkg/cmd/commands/terminal_safe_output_test.go`)
+rendering the human-readable surfaces they list from a response whose every string field carries
+control runes and a line break, and failing when one gets through; the suggested commands leaving
+out such a value through `PrintsAsSent` (`pkg/ui/link.go`): `renderFlag` in
+`pkg/cmd/cliname/route.go` for a routing flag, and `blockRolloutApplyRefused` and
+`rolloutRefusalSummary` in `pkg/cmd/commands/apply.go` for a rollout member's target in the
+terminal and the JSON error; and
+`TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
+lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
 ## Merge gate (MG)
 
@@ -1919,7 +1929,7 @@ The bar is that an operator who reads only the message knows what to do next. It
 that the next step always exists: some situations genuinely need a decision only an operator can
 make, and saying so plainly is the actionable answer. What it rules out is a dead end, where a surface reports a
 condition and leaves the operator to infer the remedy from the code. This has a hard boundary in
-AV-8: guidance is written by SchemaBot, never assembled out of an untrusted error string.
+AV-8 and AV-19: guidance is written by SchemaBot, never assembled out of an untrusted error string.
 
 An error a surface shows reads as one prefix and then SchemaBot's own sentences, never a chain of
 the internal prefixes callers wrapped around it on the way up. An error that carries a message
