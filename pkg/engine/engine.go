@@ -441,6 +441,12 @@ type ReleaseArtifactsRequest struct {
 type ReleaseArtifactsResult struct {
 	// Preserved names each table whose data was kept, and where it was kept.
 	Preserved []PreservedArtifact
+	// AlreadyPreserved names each copy an earlier release of the same apply
+	// kept and that is still kept, such as the copy a running schema change's
+	// own cancel moved before this release ran. This release moved none of
+	// them, so they are reported apart from Preserved; the caller still
+	// tracks them as the copies of the apply's tasks.
+	AlreadyPreserved []PreservedArtifact
 	// Discarded names each table that was removed outright.
 	Discarded []string
 	// Retained names each artifact the release deliberately left on the target

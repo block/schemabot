@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -139,6 +140,11 @@ func (e *Engine) releaseArtifacts(ctx context.Context, db *sql.DB, database stri
 			return result, err
 		}
 		result.Preserved = append(result.Preserved, preserved...)
+		earlier, err := earlierPreservedArtifacts(ctx, db, logger, database, tables, data, identity)
+		if err != nil {
+			return result, err
+		}
+		result.AlreadyPreserved = earlier
 	}
 
 	// The copy is already gone from where it was by this point, so a failure
@@ -295,28 +301,86 @@ func preserveArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, dat
 
 	preserved := make([]engine.PreservedArtifact, 0, len(moved))
 	for _, table := range moved {
-		copied := engine.MovedCopy{
-			SourceSchema:     table.SchemaName,
-			SourceTable:      table.TableName,
-			QuarantineSchema: table.QuarantineSchema,
-			QuarantineTable:  table.QuarantineTable,
-			DropID:           table.DropID,
-		}
-		if quarantinedAt, ok := pendingdrops.ParseTimestamp(table.QuarantineTable); ok {
-			copied.QuarantinedAt = quarantinedAt
-		} else {
-			logger.Warn("preserved copy name carries no quarantine time; its pending drop is recorded without one",
-				"database", database, "table", table.TableName, "quarantine_table", table.QuarantineTable)
-		}
-		preserved = append(preserved, engine.PreservedArtifact{
-			Source:      database + "." + table.TableName,
-			Destination: table.QuarantineSchema + "." + table.QuarantineTable,
-			DropID:      table.DropID,
-			Table:       tableOf[table.TableName],
-			Copy:        copied,
-		})
+		preserved = append(preserved, preservedArtifact(logger, database, table, tableOf))
 	}
 	return preserved, nil
+}
+
+// preservedArtifact reports one copy in the quarantine as a release reports a
+// copy it kept.
+func preservedArtifact(logger *slog.Logger, database string, table pendingdrops.QuarantinedTable, tableOf map[string]string) engine.PreservedArtifact {
+	copied := engine.MovedCopy{
+		SourceSchema:     table.SchemaName,
+		SourceTable:      table.TableName,
+		QuarantineSchema: table.QuarantineSchema,
+		QuarantineTable:  table.QuarantineTable,
+		DropID:           table.DropID,
+	}
+	if quarantinedAt, ok := pendingdrops.ParseTimestamp(table.QuarantineTable); ok {
+		copied.QuarantinedAt = quarantinedAt
+	} else {
+		logger.Warn("preserved copy name carries no quarantine time; its pending drop is recorded without one",
+			"database", database, "table", table.TableName, "quarantine_table", table.QuarantineTable)
+	}
+	return engine.PreservedArtifact{
+		Source:      database + "." + table.TableName,
+		Destination: table.QuarantineSchema + "." + table.QuarantineTable,
+		DropID:      table.DropID,
+		Table:       tableOf[table.TableName],
+		Copy:        copied,
+	}
+}
+
+// earlierPreservedArtifacts reports the copies an earlier release of the same
+// apply already moved into the quarantine and that are still there. Cancelling
+// a running schema change releases its artifacts from the runner before the
+// caller's own release runs, so that release finds the copy gone from the
+// target. The quarantine log still names the apply and the source, which is
+// what lets the caller track the copy as if this release had kept it.
+//
+// present is the data-bearing artifacts this release found on the target: those
+// it moves itself, so it does not look for them. A release that names no apply
+// recorded nothing it could find again.
+func earlierPreservedArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, database string, tables, present []string, identity *dropIdentity) ([]engine.PreservedArtifact, error) {
+	if identity == nil {
+		return nil, nil
+	}
+	tableOf := artifactTables(tables)
+	var recorded []pendingdrops.QuarantinedTable
+	for _, name := range dataBearingArtifacts(tables) {
+		if slices.Contains(present, name) {
+			continue
+		}
+		records, err := pendingdrops.RecordedQuarantines(ctx, db, identity.applyIdentifier, database, name)
+		if err != nil {
+			return nil, fmt.Errorf("find copies of %s.%s an earlier release of apply %s preserved: %w", database, name, identity.applyIdentifier, err)
+		}
+		recorded = append(recorded, records...)
+	}
+	if len(recorded) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(recorded))
+	for _, table := range recorded {
+		names = append(names, table.QuarantineTable)
+	}
+	// A record says only that the move was set out on. A copy since restored
+	// or dropped is not there to track.
+	existing, err := existingTables(ctx, db, pendingdrops.Database, names)
+	if err != nil {
+		return nil, fmt.Errorf("find the copies an earlier release of apply %s preserved from database %s: %w", identity.applyIdentifier, database, err)
+	}
+	earlier := make([]engine.PreservedArtifact, 0, len(existing))
+	for _, table := range recorded {
+		if !slices.Contains(existing, table.QuarantineTable) {
+			logger.Info("an earlier release recorded this copy, but it is no longer in the quarantine",
+				"database", database, "table", table.TableName, "quarantine_table", table.QuarantineTable)
+			continue
+		}
+		table.DropID = identity.dropID(table.SchemaName, table.TableName)
+		earlier = append(earlier, preservedArtifact(logger, database, table, tableOf))
+	}
+	return earlier, nil
 }
 
 // discardArtifacts drops the given tables outright, reporting each by its full

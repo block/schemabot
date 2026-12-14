@@ -520,3 +520,75 @@ func TestLocalClient_CancelReportsAReleaseThatStoppedPartWay(t *testing.T) {
 	assert.Zero(t, countLogMessagesContaining(logs, "was not reclaimed because"),
 		"the copy moved, so the log must not say it was left in place")
 }
+
+// Cancelling a stopped apply whose admitting plane tracks preserved copies
+// moves the abandoned copy into the quarantine and records it on the task that
+// made it. The cancel then settles that task, and the settle is what marks the
+// copy in the quarantine log so the control plane can expire it. The settle
+// works from the tasks the cancel read before the release, so it has to carry
+// the copy the release recorded, or the copy would be left unmarked and never
+// expire.
+func TestLocalClient_CancelMarksTheCopyItPreservesFromAStoppedApply(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+	cleanupTestTables(t, dsn)
+
+	ctx := t.Context()
+	stor := createStorage(t, dsn)
+	defer spiritutils.CloseAndLog(stor)
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	client, err := NewLocalClient(LocalConfig{
+		Database:  "testdb",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: dsn,
+		Metadata: map[string]string{
+			"pending_drops":               "true",
+			PendingDropsExpiryMetadataKey: PendingDropsCleanupDrops,
+		},
+	}, stor, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { spiritutils.CloseAndLog(client) })
+
+	apply := dispatchQueuedApplyWithOptions(t, stor, client, map[string]string{
+		storage.MarkPendingDropCopiesOption: "true",
+		storage.MarkPreservedCopiesOption:   "true",
+	})
+	stopApplyAndTasks(t, stor, apply)
+	seedAbandonedCopy(t, dsn, "users", 6)
+
+	cancelResp, err := client.Cancel(ctx, &ternv1.CancelRequest{
+		ApplyId:     apply.ApplyIdentifier,
+		Environment: localClientTestEnvironment,
+	})
+	require.NoError(t, err)
+	require.True(t, cancelResp.Accepted)
+	driveCancelForStoppedApply(t, stor, client, apply.ID)
+
+	quarantined := quarantinedCopies(t, dsn, spiritutils.NewTableName("users"))
+	require.Len(t, quarantined, 1, "the copy must be preserved, not dropped")
+	var copyName string
+	for name := range quarantined {
+		copyName = name
+	}
+
+	tasks, err := stor.Tasks().GetByApplyID(ctx, apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	assert.Equal(t, state.Task.Cancelled, tasks[0].State)
+	require.Len(t, tasks[0].MovedCopies, 1, "the task records the copy its schema change made")
+	assert.Equal(t, copyName, tasks[0].MovedCopies[0].QuarantineTable)
+	assert.NotEmpty(t, tasks[0].MovedCopies[0].DropID)
+
+	db, err := sql.Open("block-mysql", dsn)
+	require.NoError(t, err)
+	defer spiritutils.CloseAndLog(db)
+	var marked int
+	require.NoError(t, db.QueryRowContext(ctx,
+		"SELECT recorded FROM `"+pendingdrops.Database+"`.`"+pendingdrops.LogTable+"` WHERE quarantine_table = ?", copyName).Scan(&marked))
+	assert.Equal(t, 1, marked, "the settle that ends the task marks the copy, so the control plane expires it")
+}

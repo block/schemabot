@@ -249,6 +249,70 @@ func TestEngine_ReleaseCancelledArtifacts_RecordsEachKeptCopyUnderItsDropID(t *t
 	assert.Equal(t, originalDrop, left[0].DropID)
 }
 
+// Cancelling a running schema change releases its copies from the runner,
+// before the caller's own release reads the target. That second release finds
+// the copies gone, so it reports the ones the apply's earlier release kept and
+// that are still in the quarantine, with the drop IDs they were recorded
+// under, so the caller can still track them on the apply's tasks. It moves
+// nothing, reports no copy another apply kept, and leaves out a copy that has
+// since been restored.
+func TestEngine_ReleaseCancelledArtifacts_ReportsCopiesAnEarlierReleaseKept(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+
+	const baseTable = "refunds"
+	shadow, original := utils.NewTableName(baseTable), utils.OldTableName(baseTable)
+	releaseTestCleanup(t, db, baseTable, shadow)
+	seedArtifact(t, db, baseTable, 2)
+	seedArtifact(t, db, shadow, 5)
+	seedArtifact(t, db, original, 9)
+
+	eng := New(Config{})
+	request := func(applyIdentifier string) *engine.ReleaseArtifactsRequest {
+		return &engine.ReleaseArtifactsRequest{
+			Database:              "testdb",
+			Tables:                []string{baseTable},
+			Credentials:           &engine.Credentials{DSN: dsn},
+			ApplyIdentifier:       applyIdentifier,
+			OriginApplyIdentifier: "apply-origin",
+		}
+	}
+	first, err := eng.ReleaseCancelledArtifacts(t.Context(), request("apply-dataplane"))
+	require.NoError(t, err, "first release")
+	require.Len(t, first.Preserved, 2)
+	assert.Empty(t, first.AlreadyPreserved, "nothing was kept before the first release")
+
+	second, err := eng.ReleaseCancelledArtifacts(t.Context(), request("apply-dataplane"))
+	require.NoError(t, err, "second release")
+	assert.Empty(t, second.Preserved, "the second release finds nothing on the target to move")
+	assert.ElementsMatch(t, first.Preserved, second.AlreadyPreserved, "the second release reports the copies the first kept, as the first reported them")
+
+	other, err := eng.ReleaseCancelledArtifacts(t.Context(), request("apply-other"))
+	require.NoError(t, err, "another apply's release")
+	assert.Empty(t, other.AlreadyPreserved, "another apply's release reports no copy this apply kept")
+
+	shadowDrop := engine.PendingDropID("apply-origin", "testdb", shadow)
+	req := pendingdrops.RestoreRequest{Database: "testdb", Environment: "staging", DropID: shadowDrop, CheckOnly: true}
+	checked, err := pendingdrops.Restore(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	require.Len(t, checked.Copies, 1)
+	req.CheckOnly = false
+	req.Tables = []string{checked.Copies[0].Table}
+	_, err = pendingdrops.Restore(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	// The restored shadow table is dropped so the next release does not move it again.
+	_, err = db.ExecContext(t.Context(), fmt.Sprintf("DROP TABLE %s", sqlescape.EscapeIdentifier(shadow)))
+	require.NoError(t, err, "drop the restored shadow table")
+
+	third, err := eng.ReleaseCancelledArtifacts(t.Context(), request("apply-dataplane"))
+	require.NoError(t, err, "release after a restore")
+	require.Len(t, third.AlreadyPreserved, 1, "a restored copy is no longer in the quarantine to report")
+	assert.Equal(t, "testdb."+original, third.AlreadyPreserved[0].Source)
+	assert.Equal(t, engine.PendingDropID("apply-origin", "testdb", original), third.AlreadyPreserved[0].DropID)
+	assert.Equal(t, baseTable, third.AlreadyPreserved[0].Table)
+}
+
 // A schema change that names no apply has no apply to record its copies
 // under, so the release keeps them in the quarantine as before, without a
 // record and without a drop ID.

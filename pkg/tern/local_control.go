@@ -1044,9 +1044,11 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 	c.wakeDriveForControl(ctx, applyCancel, engine.ErrCancelledByOperator, targetApply, "cancel")
 
 	if targetApply != nil {
-		if err := c.releaseCancelledArtifacts(ctx, eng, targetApply, c.tasksAfterCancel(ctx, targetApply, tasks)); err != nil {
+		released := c.tasksAfterCancel(ctx, targetApply, tasks)
+		if err := c.releaseCancelledArtifacts(ctx, eng, targetApply, released); err != nil {
 			c.logSkippedArtifactRelease(ctx, targetApply, cancelledRelease, err)
 		}
+		adoptReleasedCopies(tasks, released)
 		// The cancel is consumed at a drive checkpoint, where no engine call
 		// holds work the drive set up, so no drive's own cleanup reclaims work
 		// recorded in stored state. The stored state is handed to the engine
@@ -3819,6 +3821,28 @@ func (c *LocalClient) cutOverBoundOperation(ctx context.Context, apply *storage.
 		return false, fmt.Errorf("process pending cutover for apply %s operation %d: %s", apply.ApplyIdentifier, operationID, errorMessage)
 	}
 	return true, nil
+}
+
+// adoptReleasedCopies carries onto each task the copies the release recorded
+// on its re-read row. The cancel settles the tasks it read before the release,
+// and the settle is what records and marks a task's copies, so a copy the
+// release recorded only on the re-read row would otherwise reach neither.
+func adoptReleasedCopies(tasks, released []*storage.Task) {
+	byIdentifier := make(map[string]*storage.Task, len(released))
+	for _, task := range released {
+		byIdentifier[task.TaskIdentifier] = task
+	}
+	for _, task := range tasks {
+		current, ok := byIdentifier[task.TaskIdentifier]
+		if !ok || current == task {
+			continue
+		}
+		for _, copied := range current.MovedCopies {
+			if !taskRecordsCopy(task, copied) {
+				task.MovedCopies = append(task.MovedCopies, copied)
+			}
+		}
+	}
 }
 
 // tasksAfterCancel re-reads tasks once the cancel has reached the engine and

@@ -426,17 +426,24 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 // whose table no task names, stays with the cleaners, as does every copy of an
 // apply whose admitting plane does not record preserved copies.
 func (c *LocalClient) recordPreservedCopies(ctx context.Context, apply *storage.Apply, artifacts *namespaceArtifacts, result *engine.ReleaseArtifactsResult) {
-	if result == nil || len(result.Preserved) == 0 {
+	if result == nil {
+		return
+	}
+	// A copy an earlier release kept, such as the one a running schema
+	// change's own cancel moved, belongs to the same task as one this release
+	// kept, and is tracked the same way.
+	kept := slices.Concat(result.Preserved, result.AlreadyPreserved)
+	if len(kept) == 0 {
 		return
 	}
 	if !apply.GetOptions().MarkPreservedCopies {
 		c.logger.Info("the plane that admitted this apply does not record preserved copies, so they stay with the cleaners",
-			append(apply.LogAttrs(), "preserved", len(result.Preserved))...)
+			append(apply.LogAttrs(), "preserved", len(kept))...)
 		return
 	}
 	changed := map[*storage.Task]bool{}
 	var order []*storage.Task
-	for _, preserved := range result.Preserved {
+	for _, preserved := range kept {
 		attrs := append(apply.LogAttrs(), "preserved", preserved.Destination, "table", preserved.Table)
 		if preserved.Copy.DropID == "" {
 			c.logger.Info("preserved copy names no drop, so no task records it; it stays with the cleaners", attrs...)
