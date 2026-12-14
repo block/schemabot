@@ -159,6 +159,7 @@ type quarantineEngine struct {
 	restored *engine.RestorePendingDropRequest
 	dropped  *engine.DropPendingDropRequest
 	settled  *engine.SettlePendingDropRequest
+	pruned   *engine.PrunePendingDropRecordsRequest
 	// settleResult, when set, is what a settle returns.
 	settleResult *engine.SettlePendingDropResult
 	// err, when set, fails every call.
@@ -205,6 +206,18 @@ func (e *quarantineEngine) SettlePendingDrop(_ context.Context, req *engine.Sett
 		return e.settleResult, nil
 	}
 	return &engine.SettlePendingDropResult{ServerIdentity: "server-1", Outcome: engine.PendingDropSettleNeverMoved, Fenced: true}, nil
+}
+
+func (e *quarantineEngine) PrunePendingDropRecords(_ context.Context, req *engine.PrunePendingDropRecordsRequest) (*engine.PrunePendingDropRecordsResult, error) {
+	e.pruned = req
+	if e.err != nil {
+		return nil, e.err
+	}
+	out := &engine.PrunePendingDropRecordsResult{ServerIdentity: "server-1"}
+	for _, r := range req.Records {
+		out.Records = append(out.Records, engine.PrunedPendingDropRecord{Record: r, Outcome: engine.PendingDropPruneDeleted})
+	}
+	return out, nil
 }
 
 // Whether a target quarantines drops is its engine's to say, not its database
