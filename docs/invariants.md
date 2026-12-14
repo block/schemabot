@@ -1562,13 +1562,19 @@ inserts the apply.
 
 A table an apply drops is recorded as a pending drop only by the plane that admits the apply, in
 the transaction that creates it, so the drop and the apply exist together or not at all and a
-plane that runs a dispatched operation never records the drop. A driver changes a pending
+plane that runs a dispatched operation never records the drop. The same plane records each copy
+a task moved in the write that records the task's end, so a task never reads as finished without
+its copies, and that write changes only a copy no driver has settled. A driver changes a pending
 drop's copies only while it holds the drop's lease, proven under the drop's row lock, and a driver
 whose lease another has taken changes nothing. *Enforced:* `createStoredApply`
 (`pkg/api/plan_handlers.go`), which alone sets `RecordsPendingDrops`; `insertPendingDrops` in
 `CreateWithGroupedOperations`, the only create path that accepts `RecordsPendingDrops`
-(`pkg/storage/internal/sqlstore/applies.go`); and `ClaimNext` and
-`underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
+(`pkg/storage/internal/sqlstore/applies.go`); `recordPendingDropCopies`, which every write that ends a task runs in
+that write's transaction: the task `Update`, retryable expiry and ended-operation settlement through
+`recordCopiesOfEndedTasks`, and the stranded-task reapers through `settleTask`
+(`pkg/storage/internal/sqlstore/pending_drop_copies.go`, `tasks.go`, `applies.go`,
+`ended_operation_applies.go`); and
+`ClaimNext` and `underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
 
 ## Control operations (CO)
 

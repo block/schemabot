@@ -5053,7 +5053,11 @@ type MovedCopy struct {
 	QuarantineTable  string `protobuf:"bytes,4,opt,name=quarantine_table,json=quarantineTable,proto3" json:"quarantine_table,omitempty"`
 	// The drop the copy belongs to. Empty when the schema change names no apply
 	// to derive one from.
-	DropId        string `protobuf:"bytes,5,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	DropId string `protobuf:"bytes,5,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// When the copy was made, read from the timestamp its name carries, in RFC
+	// 3339 with milliseconds. Empty when the engine cannot tell, and from a data
+	// plane that predates the field.
+	QuarantinedAt string `protobuf:"bytes,6,opt,name=quarantined_at,json=quarantinedAt,proto3" json:"quarantined_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5119,6 +5123,13 @@ func (x *MovedCopy) GetQuarantineTable() string {
 func (x *MovedCopy) GetDropId() string {
 	if x != nil {
 		return x.DropId
+	}
+	return ""
+}
+
+func (x *MovedCopy) GetQuarantinedAt() string {
+	if x != nil {
+		return x.QuarantinedAt
 	}
 	return ""
 }
@@ -7513,13 +7524,14 @@ const file_tern_proto_rawDesc = "" +
 	"\x13constraints_removed\x18\x15 \x01(\bR\x12constraintsRemoved\x125\n" +
 	"\fmoved_copies\x18\x16 \x03(\v2\x12.tern.v1.MovedCopyR\vmovedCopiesB\x12\n" +
 	"\x10_estimated_bytesB\x11\n" +
-	"\x0f_estimated_rows\"\xc4\x01\n" +
+	"\x0f_estimated_rows\"\xeb\x01\n" +
 	"\tMovedCopy\x12#\n" +
 	"\rsource_schema\x18\x01 \x01(\tR\fsourceSchema\x12!\n" +
 	"\fsource_table\x18\x02 \x01(\tR\vsourceTable\x12+\n" +
 	"\x11quarantine_schema\x18\x03 \x01(\tR\x10quarantineSchema\x12)\n" +
 	"\x10quarantine_table\x18\x04 \x01(\tR\x0fquarantineTable\x12\x17\n" +
-	"\adrop_id\x18\x05 \x01(\tR\x06dropId\"\xb4\x01\n" +
+	"\adrop_id\x18\x05 \x01(\tR\x06dropId\x12%\n" +
+	"\x0equarantined_at\x18\x06 \x01(\tR\rquarantinedAt\"\xb4\x01\n" +
 	"\x15SettledControlRequest\x12\x1c\n" +
 	"\toperation\x18\x01 \x01(\tR\toperation\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12#\n" +
