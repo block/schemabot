@@ -6887,6 +6887,11 @@ Wait for the `SchemaBot (staging)` check on `abcdef1` to finish. Then retry:
 ```
 schemabot apply -e production
 ```
+
+If the check has not appeared on `abcdef1` within a few minutes, plan `staging` to create it:
+```
+schemabot plan -e staging
+```
 <!-- schemabot:offer-support-channel -->
 
 </details>

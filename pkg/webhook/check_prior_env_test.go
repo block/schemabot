@@ -1372,7 +1372,8 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			assert.Contains(t, body, "Wait for the `SchemaBot (staging)` check on `abc123` to finish.")
 			assert.Contains(t, body, "schemabot apply -e production -d orders --target us-east-1",
 				"the retry names the apply the operator sent, scope and options included")
-			assert.NotContains(t, body, "schemabot plan -e staging")
+			assert.Contains(t, body, "If the check has not appeared on `abc123` within a few minutes, plan `staging` to create it:")
+			assert.NotContains(t, body, "could not find a completed")
 		default:
 			require.FailNow(t, "expected a comment explaining the blocked apply")
 		}

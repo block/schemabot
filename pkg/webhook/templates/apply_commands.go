@@ -1248,9 +1248,10 @@ func RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv stri
 // blocked because the prior environment's check has not run on the PR's
 // latest commit yet, though it ran on an earlier commit of the PR. The
 // deployment that owns the prior environment checks every push, so a check on
-// the latest commit is on its way: the next step is to wait for it, not to
-// plan the prior environment by hand.
-func RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, headSHA string, retry RetryCommand) string {
+// the latest commit is normally on its way and the next step is to wait for
+// it. Planning the prior environment by hand is the fallback for a push that
+// deployment will not plan on its own, such as one its PR database limit holds.
+func RenderApplyBlockedByPriorEnvNotOnHead(database, environment, priorEnv, checkName, lastCheckedSHA, headSHA string, retry RetryCommand) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "⏳ Apply Blocked", environment)
@@ -1258,6 +1259,8 @@ func RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, las
 	sb.WriteString("\n")
 	fmt.Fprintf(&sb, "The `%s` check last ran on commit `%s`. It has not run on the latest commit `%s` yet. SchemaBot runs it again after every push.\n\n", checkName, shortSHA(lastCheckedSHA), shortSHA(headSHA))
 	writeRerunCommand(&sb, fmt.Sprintf("Wait for the `%s` check on `%s` to finish. Then retry", checkName, shortSHA(headSHA)), retry.Consent, retry.Command, "\n")
+	fmt.Fprintf(&sb, "\nIf the check has not appeared on `%s` within a few minutes, plan `%s` to create it:\n", shortSHA(headSHA), priorEnv)
+	fmt.Fprintf(&sb, "```\nschemabot plan -e %s\n```\n", priorEnv)
 
 	return offerSupportChannel(sb.String())
 }
