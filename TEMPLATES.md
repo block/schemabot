@@ -15327,7 +15327,7 @@ The quarantine belongs to the server, so it can hold other databases' tables.
   20260108123000000__line_items_new
     Source:      not recorded
     Quarantined: 7 days ago
-    Expires:     due now (2026-01-15 12:30 UTC). Nothing drops this copy, so drop it by hand when you no longer need it.
+    Expires:     due now (2026-01-15 12:30 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.
     Size:        ~0 rows, ~16.4 KB
 
 

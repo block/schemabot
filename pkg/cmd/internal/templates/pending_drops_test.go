@@ -42,7 +42,7 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 	assert.Contains(t, out, "Pending drops on the server for shop (staging): 3 quarantined tables\nThe quarantine belongs to the server, so it can hold other databases' tables.\n")
 	assert.Contains(t, out, "  20261208143022123_users\n    ID:          drop-3e9b0c7d21a4f586\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
 	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded\n")
-	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). Nothing drops this copy, so drop it by hand when you no longer need it.\n")
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.\n")
 	assert.Contains(t, out, "  hand_made\n    Source:      not recorded\n    Quarantined: unknown\n    Expires:     never. The name has no timestamp, so SchemaBot leaves it for you to drop.\n")
 	assert.NotContains(t, out, "RENAME TABLE", "the list never asks for a hand-run rename")
 	assert.NotContains(t, out, "Target ", "a single target is not labelled")
@@ -55,7 +55,7 @@ func TestDueCleanupNote(t *testing.T) {
 	for cleanup, want := range map[string]string{
 		apitypes.PendingDropsCleanupDrops:  ". The cleaner drops it on its next pass.",
 		apitypes.PendingDropsCleanupDryRun: ". This deployment's cleanup runs in dry-run mode, so it keeps the table.",
-		apitypes.PendingDropsCleanupOff:    ". Nothing drops this copy, so drop it by hand when you no longer need it.",
+		apitypes.PendingDropsCleanupOff:    ". This deployment does not drop it, so drop it by hand when you no longer need it.",
 		"":                                 "",
 	} {
 		assert.Equal(t, want, dueCleanupNote(cleanup), cleanup)
@@ -84,7 +84,7 @@ func TestWritePendingDropsReportsTheExpiryOfARecordedCopy(t *testing.T) {
 		})
 	})
 	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). This deployment drops it with the rest of its drop.\n")
-	assert.Contains(t, out, "    Expires:     due now (2026-12-08 08:00 UTC). Nothing drops this copy, so drop it by hand when you no longer need it.\n",
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 08:00 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.\n",
 		"a copy no control plane recorded reports the cleanup mode")
 }
 

@@ -388,22 +388,26 @@ the quarantine until someone drops it by hand. These are:
 - copies made before the upgrade to a release that records them, when a
   background cleaner on the SchemaBot server dropped expired copies;
 - copies made while the control plane ran a release older than the data
-  plane's, which does not ask the target to mark them;
-- copies of a cancelled schema change whose task could not record them, which
-  the data plane logs at warn.
+  plane's, which does not ask the target to mark them.
 
 `schemabot pending-drops` lists them with every other copy. Past its retention,
-such a copy reads `Nothing drops this copy, so drop it by hand when you no
-longer need it.` Check that no other pending drops operation holds the
-server's lock, then drop it:
+such a copy reads `This deployment does not drop it, so drop it by hand when
+you no longer need it.` Drop it while holding the server's pending drops lock,
+so no restore, drop, or settle works on the copy at the same time. Run all
+three statements in one session, and drop the table only if `GET_LOCK`
+returned 1:
 
 ```sql
-SELECT IS_USED_LOCK('schemabot_pending_drops');
+SELECT GET_LOCK('schemabot_pending_drops', 30);
 DROP TABLE `_pending_drops`.`20260601090000000__orders_new`;
+SELECT RELEASE_LOCK('schemabot_pending_drops');
 ```
 
-Its log row stays behind and is harmless: a restore reads a copy that is gone
-as not found. While a server still runs an older release's cleaner against
+A `GET_LOCK` that returns 0 means another pending drops operation holds the
+lock for longer than 30 seconds: try again later.
+
+The copy's log row stays behind and is harmless: a restore reads a copy that
+is gone as not found. While a server still runs an older release's cleaner against
 the same target, that cleaner keeps dropping these copies under its own
 retention.
 

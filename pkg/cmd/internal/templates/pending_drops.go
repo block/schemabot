@@ -176,7 +176,9 @@ func dueExpiryNote(expiry string) string {
 // dueCleanupNote says what becomes of an expired copy no control plane
 // recorded, from the cleanup mode the reporting deployment gives. An older
 // release still runs a cleaner and reports drops or dry run. A current one
-// reports off: nothing drops the copy, so the operator has to.
+// reports off: it does not drop the copy, so the operator has to, unless an
+// older release's cleaner still reaches the server. The note speaks only for
+// the reporting deployment, since it cannot see what other releases run.
 func dueCleanupNote(cleanup string) string {
 	switch cleanup {
 	case apitypes.PendingDropsCleanupDrops:
@@ -184,7 +186,7 @@ func dueCleanupNote(cleanup string) string {
 	case apitypes.PendingDropsCleanupDryRun:
 		return ". This deployment's cleanup runs in dry-run mode, so it keeps the table."
 	case apitypes.PendingDropsCleanupOff:
-		return ". Nothing drops this copy, so drop it by hand when you no longer need it."
+		return ". This deployment does not drop it, so drop it by hand when you no longer need it."
 	default:
 		return ""
 	}
