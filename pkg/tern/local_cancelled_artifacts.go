@@ -365,15 +365,12 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		added, leftDefinitions = retriedConstraints(physical, artifacts.addedConstraints, kind.left)
 	}
 	supported, result, err := kind.release(ctx, eng, &engine.ReleaseArtifactsRequest{
-		Database:              physical,
-		Tables:                artifacts.tables,
-		Credentials:           creds,
-		AddedConstraints:      added,
-		ValidatedConstraints:  artifacts.validatedConstraints,
-		LeftDefinitions:       leftDefinitions,
-		ApplyIdentifier:       apply.ApplyIdentifier,
-		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
-		CanonicalSchemas:      canonicalSchemaOf(physical, namespace),
+		Database:             physical,
+		Tables:               artifacts.tables,
+		Credentials:          creds,
+		AddedConstraints:     added,
+		ValidatedConstraints: artifacts.validatedConstraints,
+		LeftDefinitions:      leftDefinitions,
 	})
 	if !supported {
 		// The engine leaves nothing on the target that this way of stopping
@@ -539,12 +536,11 @@ func (c *LocalClient) recordReleaseResult(ctx context.Context, apply *storage.Ap
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
 			preexistingConstraintMessage(constraint, outcome), "", "")
 	}
-	reclaimed := len(result.Preserved) > 0 || len(result.Discarded) > 0 || len(result.RemovedConstraints) > 0
-	if len(result.Preserved) > 0 || len(result.Discarded) > 0 {
+	reclaimed := len(result.Discarded) > 0 || len(result.RemovedConstraints) > 0
+	if len(result.Discarded) > 0 {
 		c.logger.Info("reclaimed cancelled schema change artifacts",
 			append(apply.LogAttrs(),
 				"namespace", namespace,
-				"preserved", len(result.Preserved),
 				"discarded", len(result.Discarded))...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventInfo, storage.LogSourceSchemaBot,
 			releasedArtifactsMessage(result), "", "")
@@ -647,32 +643,9 @@ func heldConstraintMessage(constraint engine.EngineConstraint, outcome, heldBeca
 		constraint.Name, constraint.Table, outcome, heldBecause, constraint.Effect, constraint.Removal)
 }
 
-// canonicalSchemaOf maps physical to the schema repository's name for it when
-// the two differ, so a release derives the drop IDs of the copies it keeps
-// from the repository's name, as the apply's own DROP TABLE does.
-func canonicalSchemaOf(physical, namespace string) map[string]string {
-	if physical == namespace {
-		return nil
-	}
-	return map[string]string{physical: namespace}
-}
-
-// releasedArtifactsMessage describes a release for the apply log, naming where
-// preserved data was put so it can be found while it is still recoverable.
+// releasedArtifactsMessage describes a release for the apply log.
 func releasedArtifactsMessage(result *engine.ReleaseArtifactsResult) string {
-	if len(result.Preserved) == 0 {
-		return fmt.Sprintf("Reclaimed %s left by the cancelled schema change", pluralizeTables(len(result.Discarded)))
-	}
-
-	destinations := make([]string, 0, len(result.Preserved))
-	for _, artifact := range result.Preserved {
-		if artifact.DropID == "" {
-			destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s", artifact.Source, artifact.Destination))
-			continue
-		}
-		destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s as %s", artifact.Source, artifact.Destination, artifact.DropID))
-	}
-	return fmt.Sprintf("Reclaimed the cancelled schema change's copy: %s", strings.Join(destinations, ", "))
+	return fmt.Sprintf("Reclaimed %s left by the cancelled schema change", pluralizeTables(len(result.Discarded)))
 }
 
 // retainedArtifactsMessage names what the release deliberately left behind and
