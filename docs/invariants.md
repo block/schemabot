@@ -323,7 +323,8 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
 (`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
 (`resumeRollbackCommand`, `pkg/webhook/rollback.go`; `resumeApplyCommand`,
-`pkg/webhook/apply_redrive.go`).
+`resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
+`ApplyStore.GetByLockAndPendingPlan`).
 
 ### AV-8: Untrusted text never reaches operator surfaces raw
 
@@ -2334,7 +2335,12 @@ those changes: when that comment cannot be posted, `rollback` withdraws its pin 
 `LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
 posts that comment again from storage only when storage holds every statement and unsafe change
-apply-confirm would run, releasing the pin otherwise (`storedPendingConfirmationComment`). On the data plane, apply admission requires the opt-in for the
+apply-confirm would run, releasing the pin and answering that the plan is out of date otherwise
+(`storedPendingConfirmationComment`). A re-drive that cannot post that comment keeps its pin and
+its record across retries rather than planning again, so a delivery that exhausts its retries
+leaves the pin for `unlock` (`postRecordedPendingConfirmation`). A
+re-driven automatic apply with no apply stored against its pin asks for apply-confirm on that
+pin's plan rather than running it (`resumeUnconfirmedApply`, `pkg/webhook/apply_redrive.go`). On the data plane, apply admission requires the opt-in for the
 applying deployment's own re-planned unsafe verdicts, stamped onto the materialized plan and the
 dispatch scope, a shard dispatch attaching or creating from a stored plan row re-planned against
 its own shard and stamped with that shard's verdict, and a shard dispatch this deployment cannot
