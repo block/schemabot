@@ -7505,10 +7505,12 @@ func TestTernHealth(t *testing.T) {
 
 		assert.Equal(t, http.StatusNotFound, w.Code)
 
-		var resp map[string]string
-		err := json.NewDecoder(w.Body).Decode(&resp)
-		require.NoError(t, err, "failed to decode response")
-		assert.NotEmpty(t, resp["error"], "expected error message")
+		var resp apitypes.ErrorResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp), "failed to decode response")
+		assert.Equal(t, apitypes.ErrorResponse{
+			Error:     `The server configuration has no deployment "unknown" in environment "staging".`,
+			ErrorCode: apitypes.ErrCodeDeploymentNotFound,
+		}, resp)
 	})
 
 	t.Run("unknown environment", func(t *testing.T) {
