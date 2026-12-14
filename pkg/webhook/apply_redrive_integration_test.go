@@ -102,12 +102,31 @@ func (s *applyRedriveLocks) AcquireIfPendingPlanID(ctx context.Context, lock *st
 	return nil
 }
 
+// applyRedriveApplies delegates to the real apply store. beforeCreate, when
+// set, runs once in place of the next apply creation and returns its error,
+// so a test can end the run at the moment the apply would be stored.
+type applyRedriveApplies struct {
+	storage.ApplyStore
+	beforeCreate func(ctx context.Context) error
+}
+
+func (s *applyRedriveApplies) CreateWithGroupedOperations(ctx context.Context, apply *storage.Apply, groups []*storage.ApplyOperationWithTasks) (int64, error) {
+	if hook := s.beforeCreate; hook != nil {
+		s.beforeCreate = nil
+		return 0, hook(ctx)
+	}
+	return s.ApplyStore.CreateWithGroupedOperations(ctx, apply, groups)
+}
+
 type applyRedriveStorage struct {
 	storage.Storage
-	events *applyRedriveEvents
-	plans  *applyRedrivePlans
-	locks  *applyRedriveLocks
+	events  *applyRedriveEvents
+	plans   *applyRedrivePlans
+	locks   *applyRedriveLocks
+	applies *applyRedriveApplies
 }
+
+func (s *applyRedriveStorage) Applies() storage.ApplyStore { return s.applies }
 
 func (s *applyRedriveStorage) WebhookEvents() storage.WebhookEventStore { return s.events }
 
@@ -126,6 +145,7 @@ type applyRedriveFixture struct {
 	events     *applyRedriveEvents
 	plans      *applyRedrivePlans
 	locks      *applyRedriveLocks
+	applyStore *applyRedriveApplies
 	schemabot  *sql.DB
 	target     *sql.DB
 	dbName     string
@@ -140,7 +160,8 @@ func newApplyRedriveFixture(t *testing.T, dbName string) *applyRedriveFixture {
 		f.events.WebhookEventStore = st.WebhookEvents()
 		f.plans = &applyRedrivePlans{PlanStore: st.Plans()}
 		f.locks = &applyRedriveLocks{LockStore: st.Locks()}
-		return &applyRedriveStorage{Storage: st, events: f.events, plans: f.plans, locks: f.locks}
+		f.applyStore = &applyRedriveApplies{ApplyStore: st.Applies()}
+		return &applyRedriveStorage{Storage: st, events: f.events, plans: f.plans, locks: f.locks, applies: f.applyStore}
 	})
 	seedPreChangeEvents(t, dbName)
 	t.Cleanup(func() {
@@ -613,6 +634,75 @@ func TestE2EAutomaticApplyConfirmedAfterTheRedriveRunsOnce(t *testing.T) {
 	assert.False(t, retry)
 	assert.Len(t, f.applies(t), 1, "the re-drive runs no second apply")
 	assert.Equal(t, 1, f.pendingConfirmations(), "the re-drive posts nothing")
+}
+
+// applyConfirm runs one attempt of a durable apply-confirm under run.
+func (f *applyRedriveFixture) applyConfirm(run context.Context) (bool, error) {
+	return f.h.applyConfirmCommandCore(run, "octocat/hello-world", 1, "staging", "", 12345, "testuser", CommandResult{
+		Action:                action.ApplyConfirm,
+		Environment:           "staging",
+		SuppressRetryComments: true,
+	})
+}
+
+// applyFailedComment is the comment that tells the PR an apply failed to start.
+const applyFailedComment = "Failed to execute apply"
+
+// applyFailedComments counts the comments GitHub accepted that say an apply
+// failed to start.
+func (f *applyRedriveFixture) applyFailedComments() int {
+	f.result.postedMu.Lock()
+	defer f.result.postedMu.Unlock()
+	n := 0
+	for _, c := range f.result.postedComments {
+		if strings.Contains(c.Body, applyFailedComment) {
+			n++
+		}
+	}
+	return n
+}
+
+// The operator confirms a pending confirmation, and the durable driver's run
+// is cancelled, by shutdown or lease loss, at the moment the apply is being
+// stored. The attempt posts no failure comment, reports the delivery
+// retryable, and leaves the pin on the lock. The re-drive then runs the
+// confirmed apply once, so the PR never reads that the apply failed ahead of
+// the apply that runs.
+func TestE2EApplyConfirmCancelledWhileDispatchingPostsNoFailureAndTheRedriveRunsIt(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_confirm_cancelled_dispatch")
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	progress := f.progress(t)
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	require.False(t, retry)
+	f.requireConvertedConfirmation(t, progress.PlanID)
+	pinned := f.lock(t)
+	require.NotNil(t, pinned)
+
+	run, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	f.applyStore.beforeCreate = func(ctx context.Context) error {
+		cancelRun()
+		return fmt.Errorf("create apply: %w", ctx.Err())
+	}
+	retry, err = f.applyConfirm(run)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.True(t, retry, "a cancelled run is re-driven, and the re-drive gives the command's answer")
+	assert.Nil(t, f.applyStore.beforeCreate, "the cancel must land on the apply's creation")
+	assert.Empty(t, f.applies(t), "the interrupted dispatch stored no apply")
+	assert.Zero(t, f.applyFailedComments(), "no failure comment may precede the re-drive's answer")
+	lock := f.lock(t)
+	require.NotNil(t, lock, "the pin stays for the re-drive")
+	assert.Equal(t, pinned.PendingPlanID, lock.PendingPlanID)
+
+	retry, err = f.applyConfirm(t.Context())
+	require.NoError(t, err)
+	assert.False(t, retry)
+	applies := f.applies(t)
+	require.Len(t, applies, 1, "the re-drive runs the confirmed apply once")
+	awaitApplyState(t, f.svc, applies[0].ID, state.Apply.Completed)
+	assert.Zero(t, f.applyFailedComments(), "the PR never reads that the apply failed")
 }
 
 // An automatic apply runs and its apply is stored, and the delivery is

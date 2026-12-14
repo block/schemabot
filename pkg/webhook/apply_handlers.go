@@ -969,6 +969,10 @@ func (h *Handler) handleApplyConfirmCommand(repo string, pr int, environment, da
 // The parent context scopes the command beyond its own timeout: the
 // synchronous wrapper passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
+// The hand-off to executeApply is terminal unless the run was cancelled by
+// the time it returns: then the core reports retry=true, and a dispatch the
+// cancellation interrupted posts no failure comment, because the re-drive
+// gives the command's answer.
 //
 // The core logs each failure at its site, so the synchronous wrapper can discard
 // the result without losing observability.
@@ -1266,6 +1270,10 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	disclosedCopies := disclosureDescribesThisApply(existingLock, storedPlan, environment)
 
 	h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, nil, storedPlan, existingLock.PendingPlanID, disclosedCopies, nil)
+	if parent.Err() != nil {
+		return true, fmt.Errorf("apply-confirm command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
+			repo, pr, database, environment, context.Cause(parent))
+	}
 	return false, nil
 }
 

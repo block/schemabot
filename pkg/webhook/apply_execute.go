@@ -682,6 +682,19 @@ func (h *Handler) executeApply(
 	applyResp, applyID, err := h.service.ExecuteApply(ctx, applyReq)
 	if err != nil {
 		h.service.ClearPendingObserver(pendingObserver)
+		if run, cancelled := runCancelled(ctx); cancelled {
+			// The durable driver re-drives a cancelled run, and the re-drive
+			// gives the command's answer. A failure comment here would tell
+			// the PR the apply failed before that answer, which may be the
+			// apply starting. The error says nothing about whether the apply
+			// was stored, so the pin stays on the lock for the re-drive to
+			// read. The synchronous handler's run is never cancelled.
+			h.logger.Warn("apply dispatch was interrupted because the command's run was cancelled; posting no failure comment, because the durable driver re-drives the command",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+				"command", actionName, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID,
+				"cause", context.Cause(run), "error", err)
+			return
+		}
 		if handleAdmissionError(err) {
 			return
 		}
@@ -765,6 +778,18 @@ func (h *Handler) executeApply(
 		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyCheckUpdateFailedMessage(database, environment, err))
 		return
 	}
+}
+
+// runCancelled reports whether the run that started this command has ended,
+// as a durable delivery's run does on lease loss or shutdown, and returns that
+// run. The command's own work deadline does not count: a command that ran out
+// of time answers like any other failure, since nothing re-drives it for that.
+func runCancelled(ctx context.Context) (context.Context, bool) {
+	run, ok := runParent(ctx)
+	if !ok || run.Err() == nil {
+		return nil, false
+	}
+	return run, true
 }
 
 // rolloutPlansChangedCause heads the comment an automatic apply posts when a
