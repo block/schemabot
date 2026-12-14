@@ -73,9 +73,12 @@ func TestStartupTerminalReconciliationLeavesUnpublishedOutcomesToTheReconcilePas
 	})
 
 	t.Run("reconcile pass also publishes unpublished outcomes", func(t *testing.T) {
-		h, applies := newHandler()
+		applies := &finderCountingApplyStore{}
+		logger := slog.New(slog.DiscardHandler)
+		st := &durableWebhookTestStorage{applies: applies, webhookEvents: newRecordingWebhookEventStore(), settings: newMemorySettingsStore()}
+		h := &Handler{service: api.New(st, nonAggregateConfig(), nil, logger), logger: logger}
 
-		h.ReconcileTerminalApplyOutcomes(t.Context())
+		h.reconcileWebhookInbox(t.Context())
 
 		assert.Equal(t, int64(1), applies.missingSummary.Load())
 		assert.Equal(t, int64(1), applies.inProgress.Load())

@@ -28,7 +28,11 @@ func TestStartupTerminalReconciliationDoesNotPublishAnOwedOutcome(t *testing.T) 
 	// reconcile pass would take, not one that is merely too fresh.
 	require.Eventually(t, func() bool {
 		owed, err := f.store.Applies().FindTerminalWithUnpublishedCheck(t.Context(), terminalRefreshTestDeadline+time.Second, 0, terminalCheckReconcileBatch)
-		require.NoError(t, err)
+		if err != nil {
+			// The condition runs off the test goroutine, so a read error is
+			// retried here and reported by the deadline message.
+			return false
+		}
 		for _, a := range owed {
 			if a.ApplyIdentifier == f.apply.ApplyIdentifier {
 				return true

@@ -850,10 +850,11 @@ converges by the PR's next plan, for the same reason.
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
-terminal check reconciliation, which retries the aggregate fold for a stored apply outcome until
-the fold writes the Check Run or finds that SchemaBot gates nothing on the PR, for at most 24 hours
-after the outcome was stored (`ReconcileTerminalApplyChecks` in `pkg/webhook/handler.go`,
-`UnpublishedOutcomeLookback` in `pkg/storage/storage.go`),
+terminal check reconciliation, which on every webhook reconcile pass, and not at startup, retries
+the aggregate fold for a stored apply outcome until the fold writes the Check Run or finds that
+SchemaBot gates nothing on the PR, for at most 24 hours after the outcome was stored
+(`ReconcileTerminalApplyChecks` in `pkg/webhook/handler.go`, run by `reconcileWebhookInbox` in
+`pkg/webhook/durable_reconcile.go`, `UnpublishedOutcomeLookback` in `pkg/storage/storage.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
 `pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
@@ -2210,10 +2211,7 @@ expiry pass, which publishes for each apply it moves to failed (`runRetryableExp
 completes stored check state a terminal apply left in progress, both at startup and on every
 webhook reconcile pass (`ReconcileInterruptedTerminalApplyOutcomes` and
 `ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, the second run from
-`pkg/webhook/durable_reconcile.go`). Only the webhook reconcile pass publishes a stored outcome
-whose Check Run write was lost: each is an aggregate fold against GitHub, and a rolling deploy
-would send every starting replica's folds at the same rows, so the startup pass leaves them to
-the next interval. The outcome stays owed until then, because its row keeps the publish token.
+`pkg/webhook/durable_reconcile.go`).
 
 ## Review integrity and data safety (RV)
 

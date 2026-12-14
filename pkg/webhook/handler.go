@@ -1175,6 +1175,12 @@ func (h *Handler) ReconcileInterruptedTerminalApplyOutcomes(ctx context.Context)
 	}
 	h.ReconcileMissingSummaryComments(ctx)
 	h.reconcileTerminalApplyChecksInProgress(ctx)
+	if !h.webhookReconciler {
+		h.logger.Warn("startup terminal outcome reconciliation left stored outcomes whose Check Run write was lost unpublished, and this replica runs no webhook reconcile pass to publish them; another replica's pass or the merge gate request publishes them")
+		return
+	}
+	h.logger.Info("startup terminal outcome reconciliation left stored outcomes whose Check Run write was lost to the webhook reconcile pass, which publishes them within one interval",
+		"interval", h.webhookReconcileInterval)
 }
 
 // ReconcileTerminalApplyOutcomes repairs what a terminal apply owes its PR when
