@@ -258,7 +258,8 @@ as an error instead of writing (`storedTerminalApply`, `pkg/tern/local_apply_fai
 resume's refusal to record a failure over an outcome it already stored (the no-remaining-work
 branches of `resumeApplyWithTasks` and `launchAtomicResume` return a `postTerminalReconcileError`
 that `handleGroupedResumeFailure` passes through, `pkg/tern/local_control_resume.go`), the
-progress-poll error budget in the grouped drive and the resume's handling of a failed reattach to
+progress-poll error budget in the grouped drive and the group_finalizer drive's outage allowance
+(`driveFinalizerToTerminal`, `pkg/tern/local_control_resume.go`), the resume's handling of a failed reattach to
 accepted engine work, whose pause disposition is `shouldPauseAcceptedWork`
 (`pkg/tern/local_apply_sequential.go`), the remote progress error
 limit (`pkg/tern/grpc_client.go`), and the PlanetScale engine's re-read of a deploy request whose
@@ -1146,7 +1147,9 @@ no deploy request to reattach to (`pkg/tern/local_control_resume.go`), the recov
 re-plan an apply outside its revert phase or an absent deferred cutover signal, which pauses it
 for retry so each attempt is charged against the budget instead of leaving it running and claimable
 forever (`pauseForReplanFailure`, same file), the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
-retrying can cure instead of failing it (`driveGroupFinalizer`, same file), the conflict check,
+retrying can cure instead of failing it (`driveGroupFinalizer`, same file) and keeps polling
+through a progress outage without pausing only until a fixed allowance from the operation's
+first start runs out (`finalizerProgressOutageAllowance`, same file), the conflict check,
 which pauses a stale apply for retry when its engine reports a retryable failure so the next
 recovery is charged against the budget (`pauseStaleApplyForRetry` in `pkg/tern/local_apply.go`),
 and the expiry sweep (`pkg/api/reaper.go`, `pkg/storage/internal/sqlstore/applies.go`), with the
