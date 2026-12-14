@@ -250,7 +250,7 @@ func (e *invalidConfigError) Unwrap() []error { return []error{ErrInvalidConfig,
 // ErrInvalidConfig. A file GitHub could not return is a *ConfigReadError,
 // which a retry can fix, and never matches ErrInvalidConfig.
 func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath, ref string) (*SchemabotConfig, error) {
-	content, err := ic.FetchFileContent(ctx, repo, configPath, ref)
+	content, err := ic.fetchConfigContent(ctx, repo, configPath, ref)
 	if err != nil {
 		if IsNotFoundError(err) {
 			return nil, ErrNoConfig
@@ -293,6 +293,38 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 	}
 
 	return &config, nil
+}
+
+// fetchConfigContent reads the file at configPath on ref. Once a read at a
+// full commit SHA has returned a file, a later read of the same path at the
+// same commit is served from the installation's blob cache without a request.
+// A file GitHub did not return, missing or failed, is read again every time:
+// GitHub can briefly answer not-found for a commit it has just received.
+func (ic *InstallationClient) fetchConfigContent(ctx context.Context, repo, configPath, ref string) (string, error) {
+	if sha, ok := ic.configBlobs.get(repo, ref, configPath); ok {
+		if content, ok := ic.blobs.get(repo, sha); ok {
+			return content, nil
+		}
+		ic.logger.Debug("config blob left the blob cache; reading the config from GitHub again",
+			"repo", repo, "ref", ref, "path", configPath, "blob_sha", sha)
+	}
+	result, err := ic.getRepositoryContents(ctx, repo, configPath, ref, "fetch file content")
+	if err != nil {
+		return "", err
+	}
+	if result.fileContent == nil {
+		return "", fmt.Errorf("file not found: %s", configPath)
+	}
+	content, err := result.fileContent.GetContent()
+	if err != nil {
+		return "", fmt.Errorf("decode file content: %w", err)
+	}
+	// The blob cache keeps content only under the SHA it hashes to, so a
+	// read whose SHA does not name its content is never served from it.
+	sha := result.fileContent.GetSHA()
+	ic.blobs.put(repo, sha, content)
+	ic.configBlobs.put(repo, ref, configPath, sha)
+	return content, nil
 }
 
 // FindAllConfigsResult contains both valid and invalid config information.

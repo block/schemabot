@@ -406,6 +406,7 @@ func (c *Client) forInstallation(ctx context.Context, installationID int64) (*In
 		treeLevels:              newTreeLevelCache(),
 		prETags:                 newPRETagCache(),
 		blobs:                   newBlobContentCache(),
+		configBlobs:             newConfigBlobIndex(),
 	}
 	ic.storeAppSlug(slug)
 	c.installations[installationID] = ic
@@ -582,6 +583,7 @@ func NewInstallationClientWithSlug(client *gh.Client, logger *slog.Logger, appSl
 		treeLevels:           newTreeLevelCache(),
 		prETags:              newPRETagCache(),
 		blobs:                newBlobContentCache(),
+		configBlobs:          newConfigBlobIndex(),
 	}
 	ic.storeAppSlug(appSlug)
 	return ic
@@ -643,6 +645,11 @@ type InstallationClient struct {
 	// between the callers that miss on the same blob at the same time.
 	blobs     *blobContentCache
 	blobReads singleflight.Group
+
+	// configBlobs records which blob each schemabot.yaml read at a commit
+	// held, so FetchConfig serves a repeat read of that path at that commit
+	// from blobs.
+	configBlobs *configBlobIndex
 }
 
 // InstallationID returns the GitHub App installation this client is scoped
