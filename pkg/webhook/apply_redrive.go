@@ -94,7 +94,7 @@ func (h *Handler) postRecordedPendingConfirmation(
 		// Marked before the plan's own posting record: a displaced attempt
 		// that cleared that record on its way out would erase the mark of the
 		// attempt that holds the delivery.
-		if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken); err != nil {
+		if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandCommentPendingConfirmation); err != nil {
 			return notPosted(fmt.Errorf("mark pending confirmation comment posting on delivery %s: %w", delivery.DeliveryID, err))
 		}
 	}

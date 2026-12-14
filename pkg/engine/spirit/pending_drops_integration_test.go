@@ -698,12 +698,19 @@ func TestEngine_ResumeDropPhase_RecognizesItsCopyAfterARestart(t *testing.T) {
 	host, username, password, database, err := parseDSN(dsn)
 	require.NoError(t, err, "parse DSN")
 
+	var eng *Engine
 	attempt := func(applyIdentifier string) error {
-		eng := engineForApply(t, dsn, applyIdentifier)
+		eng = engineForApply(t, dsn, applyIdentifier)
 		return eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `durable_orders`")
+	}
+	reportedCopies := func() []engine.MovedCopy {
+		progress, err := eng.Progress(t.Context(), &engine.ProgressRequest{Database: database})
+		require.NoError(t, err)
+		return progress.MovedCopies
 	}
 
 	require.NoError(t, attempt("apply-orders"), "the first attempt quarantines the table")
+	firstReport := reportedCopies()
 	copies := listQuarantinedTables(t, db)
 	require.Len(t, copies, 2, "the copy and the quarantine log: %v", copies)
 	recorded, err := pendingdrops.RecordedQuarantines(t.Context(), db, "apply-orders", database, "durable_orders")
@@ -711,8 +718,18 @@ func TestEngine_ResumeDropPhase_RecognizesItsCopyAfterARestart(t *testing.T) {
 	require.Len(t, recorded, 1, "the log names the copy before anything else reads it")
 	assert.Contains(t, copies, recorded[0].QuarantineTable)
 
+	want := []engine.MovedCopy{{
+		SourceSchema:     database,
+		SourceTable:      "durable_orders",
+		QuarantineSchema: pendingdrops.Database,
+		QuarantineTable:  recorded[0].QuarantineTable,
+		DropID:           engine.PendingDropID("apply-orders", database, "durable_orders"),
+	}}
+	assert.Equal(t, want, firstReport, "the attempt that moved the table reports its copy")
+
 	require.NoError(t, attempt("apply-orders"), "a fresh engine for the same apply skips the table it already quarantined")
 	assert.Len(t, listQuarantinedTables(t, db), 2, "the table is quarantined exactly once")
+	assert.Equal(t, want, reportedCopies(), "the replay reports the copy it found, with the drop ID the record was written with")
 
 	err = attempt("apply-other")
 	require.Error(t, err)
@@ -841,6 +858,23 @@ func TestEngine_Apply_RecordsWhichApplyQuarantinedTheTable(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, recorded, 1)
 	assert.Contains(t, listQuarantinedTables(t, db), recorded[0].QuarantineTable, "the record names the copy that holds the table")
+
+	want := []engine.MovedCopy{{
+		SourceSchema:     "testdb",
+		SourceTable:      "apply_drops_me",
+		QuarantineSchema: pendingdrops.Database,
+		QuarantineTable:  recorded[0].QuarantineTable,
+		DropID:           engine.PendingDropID("apply-drops-me", "testdb", "apply_drops_me"),
+	}}
+	progress, err := eng.Progress(t.Context(), &engine.ProgressRequest{Database: "testdb"})
+	require.NoError(t, err)
+	assert.Equal(t, want, progress.MovedCopies, "progress reports the copy the drop moved")
+
+	eng.Drain()
+	drained, err := eng.Progress(t.Context(), &engine.ProgressRequest{Database: "testdb"})
+	require.NoError(t, err)
+	assert.Equal(t, engine.StateCompleted, drained.State)
+	assert.Equal(t, want, drained.MovedCopies, "the drained outcome still reports the copy")
 }
 
 // waitFor polls condition until it holds or the deadline passes.

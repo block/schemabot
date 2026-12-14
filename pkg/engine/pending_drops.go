@@ -30,12 +30,23 @@ type PendingDropQuarantine interface {
 	// apply runs while it restores; the engine keeps its own cleanup off the
 	// copies.
 	RestorePendingDrop(ctx context.Context, req *RestorePendingDropRequest) (*RestorePendingDropResult, error)
+
+	// DropPendingDrop drops one expired copy from the quarantine, under the
+	// lock every restore and cleaner on the server takes. When the copy
+	// cannot be dropped, it changes nothing and returns a
+	// *PendingDropRefusedError whose reason is one of the ErrPendingDrop...
+	// errors. It returns a result whenever it reached the server, with an
+	// error too when it refused, so the caller always learns the server it
+	// reached.
+	DropPendingDrop(ctx context.Context, req *DropPendingDropRequest) (*DropPendingDropResult, error)
 }
 
 // PendingDrop is one table held in a target's quarantine.
 type PendingDrop struct {
-	// Table is the table's name in the quarantine.
-	Table string
+	// QuarantineSchema is the schema that holds the table, and Table its
+	// name there.
+	QuarantineSchema string
+	Table            string
 	// DropID is the drop the table belongs to, from NewPendingDropID, or
 	// empty for a table the quarantine has no record of.
 	DropID string
@@ -51,6 +62,20 @@ type PendingDrop struct {
 	// Rows and Bytes are the engine's estimates of the table's size.
 	Rows  int64
 	Bytes int64
+}
+
+// MovedCopy is one table a schema change moved into its target's quarantine
+// instead of dropping it: where the table was, where its data is now, and the
+// drop it belongs to. An engine reports a copy only once the move has landed,
+// so each one is a table SchemaBot holds the data of.
+type MovedCopy struct {
+	SourceSchema     string
+	SourceTable      string
+	QuarantineSchema string
+	QuarantineTable  string
+	// DropID is the drop the copy belongs to, from PendingDropID, or empty
+	// when the schema change names no apply to derive one from.
+	DropID string
 }
 
 // RestorePendingDropRequest names a drop and the schemas its copies may be
@@ -95,6 +120,75 @@ type RestorePendingDropResult struct {
 	AlreadyRestored []PendingDrop
 }
 
+// PendingDropsCleanup is what the deployment that executes against a target
+// does with a quarantined copy once its retention expires.
+type PendingDropsCleanup int
+
+const (
+	// PendingDropsCleanupUnreported is a deployment that does not say. It
+	// drops nothing.
+	PendingDropsCleanupUnreported PendingDropsCleanup = iota
+	// PendingDropsCleanupDrops drops expired copies.
+	PendingDropsCleanupDrops
+	// PendingDropsCleanupDryRun logs expired copies and keeps them.
+	PendingDropsCleanupDryRun
+	// PendingDropsCleanupOff drops nothing.
+	PendingDropsCleanupOff
+)
+
+// DropPendingDropRequest names one expired copy to drop and the policy of the
+// deployment that governs it.
+type DropPendingDropRequest struct {
+	Credentials *Credentials
+	// Database and Environment are the database and environment the drop is
+	// authorized against.
+	Database    string
+	Environment string
+	// SourceSchema is the schema the copy came from, as the move reported it,
+	// Table the copy's name in the quarantine, and DropID the drop the
+	// caller expects it to belong to.
+	SourceSchema string
+	Table        string
+	DropID       string
+	// Retention is how long the deployment keeps a copy, and Cleanup what it
+	// does with one past it. Only PendingDropsCleanupDrops drops.
+	Retention time.Duration
+	Cleanup   PendingDropsCleanup
+}
+
+// DropPendingDropResult is what a drop removed.
+type DropPendingDropResult struct {
+	// ServerIdentity names the server the drop reached.
+	ServerIdentity string
+	// Copy is the copy, as the quarantine recorded it.
+	Copy PendingDrop
+	// AlreadyDropped reports a copy an earlier drop removed, as a retry after
+	// a lost response or a crash finds.
+	AlreadyDropped bool
+	// LogRecordKept reports a dropped copy whose quarantine record could not
+	// be marked dropped.
+	LogRecordKept bool
+}
+
+// The reasons DropPendingDrop refuses, besides ErrPendingDropNotFound and
+// ErrPendingDropCleanupRunning, which it shares with RestorePendingDrop.
+var (
+	// ErrPendingDropRecordChanged is a copy the quarantine no longer records
+	// as the caller's recorded copy of the drop.
+	ErrPendingDropRecordChanged = errors.New("the quarantine no longer records the copy as expected")
+	// ErrPendingDropAgeUnknown is a copy whose age the quarantine cannot
+	// tell, which is never dropped automatically.
+	ErrPendingDropAgeUnknown = errors.New("the copy's age is unknown")
+	// ErrPendingDropNotExpired is a copy younger than the retention, by the
+	// target's clock.
+	ErrPendingDropNotExpired = errors.New("the copy has not passed its retention")
+	// ErrPendingDropCleanupOff is a deployment that drops no expired copy.
+	ErrPendingDropCleanupOff = errors.New("pending drops cleanup is off for this deployment")
+	// ErrPendingDropCleanupDryRun is a deployment that logs expired copies
+	// and keeps them.
+	ErrPendingDropCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
+)
+
 // The reasons RestorePendingDrop refuses. An engine wraps its own failure in
 // the one that says what kept the drop from being restored, so every operator
 // surface explains it the same way whatever the engine.
@@ -112,11 +206,12 @@ var (
 	ErrPendingDropSourceSchemaMissing = errors.New("the source schema does not exist")
 	// ErrPendingDropSourceTableExists is a source name another table holds.
 	ErrPendingDropSourceTableExists = errors.New("a table with the source name already exists")
-	// ErrPendingDropCleanupRunning is a restore that met a cleanup pass.
+	// ErrPendingDropCleanupRunning is a restore or drop that met a cleanup
+	// pass, or another restore or drop, holding the server's lock.
 	ErrPendingDropCleanupRunning = errors.New("a pending drops cleanup pass is running")
 )
 
-// PendingDropRefusedError is a restore the engine refused. Reason is one of
+// PendingDropRefusedError is a restore or drop the engine refused. Reason is one of
 // the ErrPendingDrop... refusals, and Copy the copy it is about, when the
 // refusal names one.
 type PendingDropRefusedError struct {
