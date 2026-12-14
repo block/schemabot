@@ -229,6 +229,9 @@ var (
 	// ErrPendingDropServerChanged is a target that reached a server other
 	// than the one the caller expects to hold the copy.
 	ErrPendingDropServerChanged = errors.New("the target reached a server other than the expected one")
+	// ErrPendingDropRestored is a copy a restore renamed back to its source,
+	// as the quarantine records.
+	ErrPendingDropRestored = errors.New("a restore renamed the copy back to its source")
 )
 
 // PendingDropSettleMode says what a settle may conclude about a move that
@@ -274,6 +277,10 @@ type SettlePendingDropRequest struct {
 	OperationKey string
 	DropID       string
 	Mode         PendingDropSettleMode
+	// Record marks the quarantine log record of a move that landed recorded,
+	// so every cleaner leaves its copy to the caller. Only a caller whose
+	// plane expires recorded copies sets it.
+	Record bool
 	// ExpectedServerIdentity, when set, is the server identity the caller
 	// expects the move's server to have. The settle is refused with
 	// ErrPendingDropServerChanged, changing nothing, when the target reaches

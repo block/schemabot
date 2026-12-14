@@ -426,20 +426,28 @@ const (
 	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING DropPendingDropRefusal = 7
 	// The target reached a server other than expected_server_identity.
 	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED DropPendingDropRefusal = 8
+	// The quarantine holds no such copy because a restore renamed it back to
+	// its source, as the quarantine log records.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED DropPendingDropRefusal = 9
+	// The deployment drops expired copies but reports no retention, so it has
+	// no age to tell the copy's expiry against.
+	DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION DropPendingDropRefusal = 10
 )
 
 // Enum value maps for DropPendingDropRefusal.
 var (
 	DropPendingDropRefusal_name = map[int32]string{
-		0: "DROP_PENDING_DROP_REFUSAL_UNSPECIFIED",
-		1: "DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND",
-		2: "DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED",
-		3: "DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN",
-		4: "DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED",
-		5: "DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF",
-		6: "DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN",
-		7: "DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING",
-		8: "DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED",
+		0:  "DROP_PENDING_DROP_REFUSAL_UNSPECIFIED",
+		1:  "DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND",
+		2:  "DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED",
+		3:  "DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN",
+		4:  "DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED",
+		5:  "DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF",
+		6:  "DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN",
+		7:  "DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING",
+		8:  "DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED",
+		9:  "DROP_PENDING_DROP_REFUSAL_RESTORED",
+		10: "DROP_PENDING_DROP_REFUSAL_NO_RETENTION",
 	}
 	DropPendingDropRefusal_value = map[string]int32{
 		"DROP_PENDING_DROP_REFUSAL_UNSPECIFIED":     0,
@@ -451,6 +459,8 @@ var (
 		"DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN": 6,
 		"DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING": 7,
 		"DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED":  8,
+		"DROP_PENDING_DROP_REFUSAL_RESTORED":        9,
+		"DROP_PENDING_DROP_REFUSAL_NO_RETENTION":    10,
 	}
 )
 
@@ -1930,8 +1940,12 @@ type DropPendingDropResponse struct {
 	LogRecordKept bool `protobuf:"varint,4,opt,name=log_record_kept,json=logRecordKept,proto3" json:"log_record_kept,omitempty"`
 	// server_identity names the server the target runs on.
 	ServerIdentity string `protobuf:"bytes,5,opt,name=server_identity,json=serverIdentity,proto3" json:"server_identity,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// retention_seconds is the retention of the deployment that answered, the
+	// age past which it drops a copy, so the caller can tell when the copy is
+	// due. It is 0 from a deployment that reports no retention.
+	RetentionSeconds int64 `protobuf:"varint,6,opt,name=retention_seconds,json=retentionSeconds,proto3" json:"retention_seconds,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *DropPendingDropResponse) Reset() {
@@ -1999,6 +2013,13 @@ func (x *DropPendingDropResponse) GetServerIdentity() string {
 	return ""
 }
 
+func (x *DropPendingDropResponse) GetRetentionSeconds() int64 {
+	if x != nil {
+		return x.RetentionSeconds
+	}
+	return 0
+}
+
 // SettlePendingDropRequest names one table's move by the drop that made it.
 type SettlePendingDropRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2027,8 +2048,13 @@ type SettlePendingDropRequest struct {
 	// expects the move's server to have. The settle is refused with
 	// SERVER_CHANGED, changing nothing, when the target reaches another server.
 	ExpectedServerIdentity string `protobuf:"bytes,10,opt,name=expected_server_identity,json=expectedServerIdentity,proto3" json:"expected_server_identity,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// record marks the log record of a move that landed recorded, so every
+	// cleaner leaves its copy to the caller. Only a caller whose plane expires
+	// recorded copies sets it: a copy marked for a plane that never expires it
+	// stays in the quarantine forever.
+	Record        bool `protobuf:"varint,11,opt,name=record,proto3" json:"record,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SettlePendingDropRequest) Reset() {
@@ -2129,6 +2155,13 @@ func (x *SettlePendingDropRequest) GetExpectedServerIdentity() string {
 		return x.ExpectedServerIdentity
 	}
 	return ""
+}
+
+func (x *SettlePendingDropRequest) GetRecord() bool {
+	if x != nil {
+		return x.Record
+	}
+	return false
 }
 
 type SettlePendingDropResponse struct {
@@ -8320,13 +8353,14 @@ const file_tern_proto_rawDesc = "" +
 	"\rsource_schema\x18\x05 \x01(\tR\fsourceSchema\x12\x14\n" +
 	"\x05table\x18\x06 \x01(\tR\x05table\x12\x17\n" +
 	"\adrop_id\x18\a \x01(\tR\x06dropId\x128\n" +
-	"\x18expected_server_identity\x18\b \x01(\tR\x16expectedServerIdentity\"\xfc\x01\n" +
+	"\x18expected_server_identity\x18\b \x01(\tR\x16expectedServerIdentity\"\xa9\x02\n" +
 	"\x17DropPendingDropResponse\x129\n" +
 	"\arefusal\x18\x01 \x01(\x0e2\x1f.tern.v1.DropPendingDropRefusalR\arefusal\x12,\n" +
 	"\x04copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12'\n" +
 	"\x0falready_dropped\x18\x03 \x01(\bR\x0ealreadyDropped\x12&\n" +
 	"\x0flog_record_kept\x18\x04 \x01(\bR\rlogRecordKept\x12'\n" +
-	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\"\xf8\x02\n" +
+	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\x12+\n" +
+	"\x11retention_seconds\x18\x06 \x01(\x03R\x10retentionSeconds\"\x90\x03\n" +
 	"\x18SettlePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -8338,7 +8372,8 @@ const file_tern_proto_rawDesc = "" +
 	"\adrop_id\x18\b \x01(\tR\x06dropId\x122\n" +
 	"\x04mode\x18\t \x01(\x0e2\x1e.tern.v1.SettlePendingDropModeR\x04mode\x128\n" +
 	"\x18expected_server_identity\x18\n" +
-	" \x01(\tR\x16expectedServerIdentity\"\xc1\x02\n" +
+	" \x01(\tR\x16expectedServerIdentity\x12\x16\n" +
+	"\x06record\x18\v \x01(\bR\x06record\"\xc1\x02\n" +
 	"\x19SettlePendingDropResponse\x12;\n" +
 	"\arefusal\x18\x01 \x01(\x0e2!.tern.v1.SettlePendingDropRefusalR\arefusal\x12;\n" +
 	"\frefused_copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\vrefusedCopy\x12;\n" +
@@ -8932,7 +8967,7 @@ const file_tern_proto_rawDesc = "" +
 	"-RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES\x10\x03\x126\n" +
 	"2RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING\x10\x04\x124\n" +
 	"0RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS\x10\x05\x120\n" +
-	",RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\x06*\xac\x03\n" +
+	",RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\x06*\x80\x04\n" +
 	"\x16DropPendingDropRefusal\x12)\n" +
 	"%DROP_PENDING_DROP_REFUSAL_UNSPECIFIED\x10\x00\x12,\n" +
 	"(DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND\x10\x01\x12,\n" +
@@ -8942,7 +8977,10 @@ const file_tern_proto_rawDesc = "" +
 	"%DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF\x10\x05\x12-\n" +
 	")DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN\x10\x06\x12-\n" +
 	")DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\a\x12,\n" +
-	"(DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED\x10\b*\x8a\x01\n" +
+	"(DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED\x10\b\x12&\n" +
+	"\"DROP_PENDING_DROP_REFUSAL_RESTORED\x10\t\x12*\n" +
+	"&DROP_PENDING_DROP_REFUSAL_NO_RETENTION\x10\n" +
+	"*\x8a\x01\n" +
 	"\x15SettlePendingDropMode\x12(\n" +
 	"$SETTLE_PENDING_DROP_MODE_UNSPECIFIED\x10\x00\x12#\n" +
 	"\x1fSETTLE_PENDING_DROP_MODE_RESUME\x10\x01\x12\"\n" +

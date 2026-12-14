@@ -26,6 +26,7 @@ func settleRequest(schema, table, dropID string, mode SettleMode) SettleRequest 
 		SourceTable:  table,
 		DropID:       dropID,
 		Mode:         mode,
+		Record:       true,
 	}
 }
 
@@ -100,6 +101,23 @@ func TestSettleRecordsAMoveThatLanded(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A caller whose plane does not expire recorded copies settles a landed move
+// without marking it, so every cleaner keeps expiring the copy.
+func TestSettleLeavesALandedCopyUnmarkedWhenNotAskedToRecordIt(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, name := quarantineCopyAt(t, db, "settle_eu", "settle_orders", dayAgo())
+	req := settleRequest("settle_eu", "settle_orders", dropID, SettleResume)
+	req.Record = false
+
+	result, err := Settle(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.Equal(t, SettleMoved, result.Outcome)
+	assert.Equal(t, name, result.Copy.Table)
+	assert.Equal(t, dropID, result.Copy.DropID)
+	assert.False(t, recordedMark(t, db, name), "the copy stays with the cleaners")
+	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name))
 }
 
 // A move that crashed after writing its intent and before its rename left the

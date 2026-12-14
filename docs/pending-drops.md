@@ -360,12 +360,53 @@ waiting. A move that names no apply, as when a cancelled schema change's
 copied table is preserved, takes the lock too, but writes no log row and checks
 no fence.
 
+A `DROP` task that closes without a progress poll to report it, such as one a
+cancel, a stop, a failure, or a resume after a restart closes, one a later
+apply's conflict check finds stale, or one whose drive adopts the engine's
+terminal outcome, reads what became of its move under the same lock. A read
+that cannot reach the target keeps the task open. A task whose move landed
+records the copy it made, so the copy is never lost track of. The read changes
+nothing on the target: what the settle writes there waits until the task's own
+write has landed, so a writer whose write is refused, such as a driver whose
+lease another has taken, leaves the target as it found it. Once the write has
+landed, a task the apply cancelled or failed fences a move that has not run,
+so it can never land after the apply ended, and a move that landed in the
+meantime has its copy recorded on the task. A stopped task fences nothing, so
+its move still runs when the apply starts again. The copy is marked `recorded`
+only when the control plane that admitted the apply expires recorded copies
+itself; otherwise the copy stays with the cleaners.
+
 The cleaner reads the quarantine log before it drops anything, so its database
 account needs `SELECT` on `_pending_drops`.`schemabot_quarantine_log`, or on
 the whole `_pending_drops` database. An account granted only the quarantined
 tables is refused that read (MySQL error 1142), even on a target that has no
 log yet. The pass then stops before it drops anything and counts a
 `log_error`, and the copies stay until the account can read the log.
+
+### Copies a control plane expires
+
+A copy a control plane records as a pending drop is expired by that control
+plane, not by a cleaner. Every 15 minutes a driver on a control plane with the
+quarantine enabled reads storage for copies that are due: past their
+deployment's retention, or not yet told it. The retention is the one the
+deployment reported on its last answer, so after a deployment lowers its
+retention a copy still waits out the old, longer one before its next call.
+It claims one drop at a time under
+the drop's lease and asks each due copy's target to drop it. The target checks
+the age again by its own clock, so a control plane whose clock runs ahead
+drops nothing early.
+
+Each answer is recorded on the copy. A dropped copy is recorded `dropped`. A
+copy a restore renamed back to its source is recorded `restored`, and is never
+expired. A copy the target no longer holds for any other reason is recorded
+`missing`. Any other answer keeps
+the copy and records why, along with the retention the deployment reported.
+The copy then waits before it is due again: about one poll after a refusal
+that may soon pass, such as `NOT_EXPIRED`. It waits six hours after one that
+only an operator can change, such as cleanup being off or a copy whose age is
+unknown. A restore holds the database's apply target while it checks and
+renames the copies, and the driver drops each copy under that same hold, so a
+copy is never dropped while a restore is working on it.
 
 ## Configuration
 
