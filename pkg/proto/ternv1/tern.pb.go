@@ -603,6 +603,8 @@ const (
 	// A cleanup pass, restore, or drop held the server's lock for the whole
 	// wait.
 	SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING SettlePendingDropRefusal = 2
+	// The target reached a server other than expected_server_identity.
+	SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED SettlePendingDropRefusal = 3
 )
 
 // Enum value maps for SettlePendingDropRefusal.
@@ -611,11 +613,13 @@ var (
 		0: "SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED",
 		1: "SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED",
 		2: "SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING",
+		3: "SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED",
 	}
 	SettlePendingDropRefusal_value = map[string]int32{
 		"SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED":     0,
 		"SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED":  1,
 		"SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING": 2,
+		"SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED":  3,
 	}
 )
 
@@ -1850,9 +1854,13 @@ type SettlePendingDropRequest struct {
 	// drop_id names the drop the move belonged to.
 	DropId string `protobuf:"bytes,8,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
 	// mode says what the settle may conclude about a move that has not run.
-	Mode          SettlePendingDropMode `protobuf:"varint,9,opt,name=mode,proto3,enum=tern.v1.SettlePendingDropMode" json:"mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Mode SettlePendingDropMode `protobuf:"varint,9,opt,name=mode,proto3,enum=tern.v1.SettlePendingDropMode" json:"mode,omitempty"`
+	// expected_server_identity, when set, is the server_identity the caller
+	// expects the move's server to have. The settle is refused with
+	// SERVER_CHANGED, changing nothing, when the target reaches another server.
+	ExpectedServerIdentity string `protobuf:"bytes,10,opt,name=expected_server_identity,json=expectedServerIdentity,proto3" json:"expected_server_identity,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *SettlePendingDropRequest) Reset() {
@@ -1946,6 +1954,13 @@ func (x *SettlePendingDropRequest) GetMode() SettlePendingDropMode {
 		return x.Mode
 	}
 	return SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_UNSPECIFIED
+}
+
+func (x *SettlePendingDropRequest) GetExpectedServerIdentity() string {
+	if x != nil {
+		return x.ExpectedServerIdentity
+	}
+	return ""
 }
 
 type SettlePendingDropResponse struct {
@@ -5925,14 +5940,23 @@ type ProgressResponse struct {
 	// reads an empty moved_copies as "moved nothing" only when this is set: a
 	// data plane that predates the field leaves both unset.
 	ReportsMovedCopies bool `protobuf:"varint,15,opt,name=reports_moved_copies,json=reportsMovedCopies,proto3" json:"reports_moved_copies,omitempty"`
-	// Set while every operator the data plane has heard from within its live
-	// window moves into the pending drops quarantine honoring the fence
-	// SettlePendingDrop writes: a move that finds its drop fenced renames
-	// nothing and fails its task. During a rolling deploy an operator from an
-	// older release keeps it unset until it stops, as does a data plane with no
-	// live operator or one that predates the fence. While it is unset the
-	// caller fences nothing and waits for the data plane to report the task
-	// terminal instead.
+	// Set only on positive evidence that every driver holding the apply or one
+	// of its drop tasks moves into the pending drops quarantine honoring the
+	// fence SettlePendingDrop writes: a move that finds its drop fenced renames
+	// nothing and fails its task. The evidence is that each lease holder's
+	// operator process has a live row saying it honors the fence, and no live
+	// operator says otherwise. It is unset for an apply with no drop task, an
+	// engine with no quarantine, an apply no driver holds, a lease holder whose
+	// process has no live row, an operator from a release that writes no row,
+	// and a data plane that predates the fence. While it is unset the caller
+	// fences nothing and waits for the data plane to report the task terminal
+	// instead.
+	//
+	// It is a snapshot of this poll. An operator that deregistered while a
+	// drive it abandoned still runs, or whose first heartbeat failed, has no
+	// row, so its leases leave the flag unset only while it holds them. A
+	// rollback to a release that ignores the fence after this poll is not seen
+	// until the next one, so a caller fences only on the poll it acts on.
 	MovesHonorPendingDropFence bool `protobuf:"varint,16,opt,name=moves_honor_pending_drop_fence,json=movesHonorPendingDropFence,proto3" json:"moves_honor_pending_drop_fence,omitempty"`
 	unknownFields              protoimpl.UnknownFields
 	sizeCache                  protoimpl.SizeCache
@@ -7868,7 +7892,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x04copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12'\n" +
 	"\x0falready_dropped\x18\x03 \x01(\bR\x0ealreadyDropped\x12&\n" +
 	"\x0flog_record_kept\x18\x04 \x01(\bR\rlogRecordKept\x12'\n" +
-	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\"\xbe\x02\n" +
+	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\"\xf8\x02\n" +
 	"\x18SettlePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -7878,7 +7902,9 @@ const file_tern_proto_rawDesc = "" +
 	"\fsource_table\x18\x06 \x01(\tR\vsourceTable\x12#\n" +
 	"\roperation_key\x18\a \x01(\tR\foperationKey\x12\x17\n" +
 	"\adrop_id\x18\b \x01(\tR\x06dropId\x122\n" +
-	"\x04mode\x18\t \x01(\x0e2\x1e.tern.v1.SettlePendingDropModeR\x04mode\"\xc1\x02\n" +
+	"\x04mode\x18\t \x01(\x0e2\x1e.tern.v1.SettlePendingDropModeR\x04mode\x128\n" +
+	"\x18expected_server_identity\x18\n" +
+	" \x01(\tR\x16expectedServerIdentity\"\xc1\x02\n" +
 	"\x19SettlePendingDropResponse\x12;\n" +
 	"\arefusal\x18\x01 \x01(\x0e2!.tern.v1.SettlePendingDropRefusalR\arefusal\x12;\n" +
 	"\frefused_copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\vrefusedCopy\x12;\n" +
@@ -8473,11 +8499,12 @@ const file_tern_proto_rawDesc = "" +
 	"'SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED\x10\x00\x12%\n" +
 	"!SETTLE_PENDING_DROP_OUTCOME_MOVED\x10\x01\x12+\n" +
 	"'SETTLE_PENDING_DROP_OUTCOME_NEVER_MOVED\x10\x02\x12'\n" +
-	"#SETTLE_PENDING_DROP_OUTCOME_MISSING\x10\x03*\xa8\x01\n" +
+	"#SETTLE_PENDING_DROP_OUTCOME_MISSING\x10\x03*\xd8\x01\n" +
 	"\x18SettlePendingDropRefusal\x12+\n" +
 	"'SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED\x10\x00\x12.\n" +
 	"*SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED\x10\x01\x12/\n" +
-	"+SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\x02*T\n" +
+	"+SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\x02\x12.\n" +
+	"*SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED\x10\x03*T\n" +
 	"\x11PullCatalogDetail\x12\x1d\n" +
 	"\x19PULL_CATALOG_DETAIL_BASIC\x10\x00\x12 \n" +
 	"\x1cPULL_CATALOG_DETAIL_DETAILED\x10\x01*|\n" +

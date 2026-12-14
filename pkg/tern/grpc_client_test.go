@@ -11251,16 +11251,12 @@ func TestGRPCClient_MirrorsTheCopiesADataPlaneDropMoved(t *testing.T) {
 		storage: &exactProgressStorage{
 			applies: &exactProgressApplyStore{apply: remoteApply},
 			tasks:   &exactProgressTaskStore{tasks: []*storage.Task{remoteTask}},
-			driverPools: &liveOperators{live: []*storage.DriverPool{
-				{ServerID: "host-a/1/operator", Drivers: 4, MovesHonorPendingDropFence: true},
-			}},
 		},
 		logger: slog.Default(),
 	}
 	served, err := dataPlane.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: remoteApply.ApplyIdentifier, Environment: "staging"})
 	require.NoError(t, err)
 	assert.True(t, served.ReportsMovedCopies, "a data plane that records copies says so")
-	assert.True(t, served.MovesHonorPendingDropFence, "a data plane whose moves honor a settle's fence says so")
 	require.Len(t, served.Tables, 1)
 
 	storedApply := &storage.Apply{ID: 32, ApplyIdentifier: remoteApply.ApplyIdentifier, State: state.Apply.Running}

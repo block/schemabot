@@ -82,6 +82,10 @@ type SettleRequest struct {
 	SourceTable  string
 	DropID       string
 	Mode         SettleMode
+	// ExpectedServerIdentity, when set, is the server identity the caller
+	// expects the move's server to have. The settle is refused with
+	// ErrServerChanged, changing nothing, when it reaches another server.
+	ExpectedServerIdentity string
 }
 
 // SettleResult is what a settle concluded.
@@ -130,6 +134,9 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 			req.SourceSchema, req.SourceTable, restoreLockWait, serverLockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	defer releaseSettleLock(ctx, logger, conn, locker, req)
+	if err := checkServer(ctx, conn, req.ExpectedServerIdentity, fmt.Sprintf("settle the move of %s.%s", req.SourceSchema, req.SourceTable)); err != nil {
+		return nil, err
+	}
 	session, err := newLockedSession(ctx, db, conn, logger)
 	if err != nil {
 		return nil, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)

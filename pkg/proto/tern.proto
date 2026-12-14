@@ -168,10 +168,14 @@ service Tern {
   // run is fenced, so it can never land afterwards; resume mode writes no
   // fence.
   //
+  // The caller should pin the server it expects with
+  // expected_server_identity.
+  //
   // A refusal changes nothing and is reported in the response, not as an
-  // error. A target whose engine has no pending drops quarantine returns
-  // FAILED_PRECONDITION, and a data plane that predates this RPC returns
-  // UNIMPLEMENTED.
+  // error. A request that does not name one move, or names no mode, returns
+  // INVALID_ARGUMENT, a target whose engine has no pending drops quarantine
+  // returns FAILED_PRECONDITION, and a data plane that predates this RPC
+  // returns UNIMPLEMENTED.
   rpc SettlePendingDrop(SettlePendingDropRequest) returns (SettlePendingDropResponse) {
     option (google.api.http) = {
       post: "/v1/pending-drops/settle"
@@ -751,6 +755,10 @@ message SettlePendingDropRequest {
   string drop_id = 8;
   // mode says what the settle may conclude about a move that has not run.
   SettlePendingDropMode mode = 9;
+  // expected_server_identity, when set, is the server_identity the caller
+  // expects the move's server to have. The settle is refused with
+  // SERVER_CHANGED, changing nothing, when the target reaches another server.
+  string expected_server_identity = 10;
 }
 enum SettlePendingDropMode {
   // No mode; the settle is rejected.
@@ -782,6 +790,8 @@ enum SettlePendingDropRefusal {
   // A cleanup pass, restore, or drop held the server's lock for the whole
   // wait.
   SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 2;
+  // The target reached a server other than expected_server_identity.
+  SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED = 3;
 }
 message SettlePendingDropResponse {
   // refusal is set when nothing changed.
@@ -1715,14 +1725,23 @@ message ProgressResponse {
   // reads an empty moved_copies as "moved nothing" only when this is set: a
   // data plane that predates the field leaves both unset.
   bool reports_moved_copies = 15;
-  // Set while every operator the data plane has heard from within its live
-  // window moves into the pending drops quarantine honoring the fence
-  // SettlePendingDrop writes: a move that finds its drop fenced renames
-  // nothing and fails its task. During a rolling deploy an operator from an
-  // older release keeps it unset until it stops, as does a data plane with no
-  // live operator or one that predates the fence. While it is unset the
-  // caller fences nothing and waits for the data plane to report the task
-  // terminal instead.
+  // Set only on positive evidence that every driver holding the apply or one
+  // of its drop tasks moves into the pending drops quarantine honoring the
+  // fence SettlePendingDrop writes: a move that finds its drop fenced renames
+  // nothing and fails its task. The evidence is that each lease holder's
+  // operator process has a live row saying it honors the fence, and no live
+  // operator says otherwise. It is unset for an apply with no drop task, an
+  // engine with no quarantine, an apply no driver holds, a lease holder whose
+  // process has no live row, an operator from a release that writes no row,
+  // and a data plane that predates the fence. While it is unset the caller
+  // fences nothing and waits for the data plane to report the task terminal
+  // instead.
+  //
+  // It is a snapshot of this poll. An operator that deregistered while a
+  // drive it abandoned still runs, or whose first heartbeat failed, has no
+  // row, so its leases leave the flag unset only while it holds them. A
+  // rollback to a release that ignores the fence after this poll is not seen
+  // until the next one, so a caller fences only on the poll it acts on.
   bool moves_honor_pending_drop_fence = 16;
 }
 

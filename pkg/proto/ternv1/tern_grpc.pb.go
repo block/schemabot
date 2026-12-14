@@ -164,10 +164,14 @@ type TernClient interface {
 	// run is fenced, so it can never land afterwards; resume mode writes no
 	// fence.
 	//
+	// The caller should pin the server it expects with
+	// expected_server_identity.
+	//
 	// A refusal changes nothing and is reported in the response, not as an
-	// error. A target whose engine has no pending drops quarantine returns
-	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
-	// UNIMPLEMENTED.
+	// error. A request that does not name one move, or names no mode, returns
+	// INVALID_ARGUMENT, a target whose engine has no pending drops quarantine
+	// returns FAILED_PRECONDITION, and a data plane that predates this RPC
+	// returns UNIMPLEMENTED.
 	SettlePendingDrop(ctx context.Context, in *SettlePendingDropRequest, opts ...grpc.CallOption) (*SettlePendingDropResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
@@ -665,10 +669,14 @@ type TernServer interface {
 	// run is fenced, so it can never land afterwards; resume mode writes no
 	// fence.
 	//
+	// The caller should pin the server it expects with
+	// expected_server_identity.
+	//
 	// A refusal changes nothing and is reported in the response, not as an
-	// error. A target whose engine has no pending drops quarantine returns
-	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
-	// UNIMPLEMENTED.
+	// error. A request that does not name one move, or names no mode, returns
+	// INVALID_ARGUMENT, a target whose engine has no pending drops quarantine
+	// returns FAILED_PRECONDITION, and a data plane that predates this RPC
+	// returns UNIMPLEMENTED.
 	SettlePendingDrop(context.Context, *SettlePendingDropRequest) (*SettlePendingDropResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
