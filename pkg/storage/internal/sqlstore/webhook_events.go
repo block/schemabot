@@ -750,14 +750,16 @@ func (s *webhookEventStore) ClearCommandPlan(ctx context.Context, id int64, leas
 // MarkCommandCommentPosting sets command_comment_posting_at and
 // command_comment_kind while the lease token still matches and the delivery
 // has a current plan recorded. Each attempt overwrites both, so they date and
-// name the latest attempt to post.
+// name the latest attempt to post, and clears command_comment_posted_at and
+// command_comment_id, which describe a comment an earlier attempt posted.
 func (s *webhookEventStore) MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string, kind storage.WebhookCommandCommentKind) error {
 	if !kind.Valid() {
 		return fmt.Errorf("mark command comment posting for webhook event %d: unknown comment kind %q", id, kind)
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events
-		SET command_comment_posting_at = NOW(), command_comment_kind = ?, updated_at = NOW()
+		SET command_comment_posting_at = NOW(), command_comment_kind = ?,
+			command_comment_posted_at = NULL, command_comment_id = NULL, updated_at = NOW()
 		WHERE id = ? AND lease_token = ? AND `+commandPlanIsCurrent+`
 	`, string(kind), id, leaseToken)
 	if err != nil {
