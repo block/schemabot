@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"sync/atomic"
@@ -83,6 +84,24 @@ func TestStartupTerminalReconciliationLeavesUnpublishedOutcomesToTheReconcilePas
 		assert.Equal(t, int64(1), applies.missingSummary.Load())
 		assert.Equal(t, int64(1), applies.inProgress.Load())
 		assert.Equal(t, int64(1), applies.unpublished.Load(), "the reconcile pass publishes unpublished outcomes")
+	})
+
+	t.Run("startup pass log states the policy, not owed rows", func(t *testing.T) {
+		for _, reconciler := range []bool{true, false} {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			applies := &finderCountingApplyStore{}
+			h := &Handler{
+				service:           api.New(&finderCountingStorage{applies: applies}, nonAggregateConfig(), nil, logger),
+				logger:            logger,
+				webhookReconciler: reconciler,
+			}
+
+			h.ReconcileInterruptedTerminalApplyOutcomes(t.Context())
+
+			assert.Contains(t, logs.String(), "does not publish stored outcomes whose Check Run write was lost", "reconciler=%t", reconciler)
+			assert.NotContains(t, logs.String(), "left stored outcomes", "with nothing owed, the log must not say outcomes were left (reconciler=%t)", reconciler)
+		}
 	})
 
 	t.Run("startup pass without a service does nothing", func(t *testing.T) {
