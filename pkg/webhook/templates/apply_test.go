@@ -2625,7 +2625,8 @@ func TestRenderApplyBlockedByStalePriorEnvCheck(t *testing.T) {
 
 func TestRenderApplyBlockedByPriorEnvNotOnHead(t *testing.T) {
 	result := RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
-		"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12")
+		"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12",
+		ApplyRetry("production", "", ApplyCommandOptions{}))
 
 	assert.Contains(t, result, "⏳ Apply Blocked")
 	assert.Contains(t, result, "`orders`")
@@ -2635,6 +2636,41 @@ func TestRenderApplyBlockedByPriorEnvNotOnHead(t *testing.T) {
 	assert.NotContains(t, result, "schemabot plan",
 		"the check on the latest commit is already on its way, so a manual plan is not the next step")
 	assert.NotContains(t, result, "could not find a completed")
+}
+
+// A prior-environment block asks the operator to send their command again once
+// the prior environment is ready. On a PR that changes several databases an
+// unscoped retry is refused as ambiguous, and one without the operator's
+// options would run with defaults they did not choose, so every such block
+// retries the command scoped and optioned as it was sent. --allow-unsafe is
+// not copied: the consent clause asks the operator to type it again.
+func TestPriorEnvBlocksRetryTheCommandAsSent(t *testing.T) {
+	opts := ApplyCommandOptions{Target: "us-east-1", AllowUnsafe: true, DeferCutover: true}
+	renderers := map[string]func(RetryCommand) string{
+		"prior environment in progress": func(r RetryCommand) string {
+			return RenderApplyBlockedByPriorEnvInProgress("orders", "production", "staging", r)
+		},
+		"prior environment stopped": func(r RetryCommand) string {
+			return RenderApplyBlockedByStoppedPriorEnvApply("orders", "production", "staging", r)
+		},
+		"prior environment check not on the latest commit": func(r RetryCommand) string {
+			return RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
+				"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12", r)
+		},
+	}
+	for name, render := range renderers {
+		t.Run(name+": apply", func(t *testing.T) {
+			result := render(ApplyRetry("production", "orders", opts))
+			assert.Contains(t, result, "retry with `--allow-unsafe` to confirm unsafe changes:\n")
+			assert.Contains(t, result, "```\nschemabot apply -e production -d orders --target us-east-1 --defer-cutover\n```")
+			assert.NotContains(t, result, "schemabot apply -e production --allow-unsafe")
+		})
+		t.Run(name+": apply-confirm", func(t *testing.T) {
+			result := render(ApplyConfirmRetry("production", "orders", ApplyCommandOptions{Target: "us-east-1"}))
+			assert.Contains(t, result, "retry:\n```\nschemabot apply-confirm -e production -d orders --target us-east-1\n```")
+			assert.NotContains(t, result, "--allow-unsafe")
+		})
+	}
 }
 
 func TestRenderApplyBlockedByUntrustedPriorEnvCheck(t *testing.T) {

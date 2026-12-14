@@ -51,6 +51,7 @@ func (h *Handler) checkPriorEnvironments(
 	environments []string,
 	installationID int64,
 	suppressRetryComments bool,
+	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	config := h.service.Config()
 
@@ -95,7 +96,7 @@ func (h *Handler) checkPriorEnvironments(
 
 		if config.IsEnvironmentAllowed(priorEnv) {
 			// This instance owns the prior environment — check local database
-			blocked, err := h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, suppressRetryComments)
+			blocked, err := h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, suppressRetryComments, retry)
 			if err != nil {
 				return false, err
 			}
@@ -104,7 +105,7 @@ func (h *Handler) checkPriorEnvironments(
 			}
 		} else {
 			// Another instance owns this environment — check GitHub Checks API
-			blocked, err := h.checkPriorEnvViaGitHub(ctx, repo, pr, database, environment, priorEnv, installationID, suppressRetryComments)
+			blocked, err := h.checkPriorEnvViaGitHub(ctx, repo, pr, database, environment, priorEnv, installationID, suppressRetryComments, retry)
 			if err != nil {
 				return false, err
 			}
@@ -168,6 +169,7 @@ func (h *Handler) checkPriorEnvViaLocal(
 	database, dbType, environment, priorEnv string,
 	installationID int64,
 	suppressRetryComments bool,
+	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	if headSHA == "" {
 		h.logger.Error("PR head commit is unknown, cannot verify prior environment check, stopping apply",
@@ -230,7 +232,7 @@ func (h *Handler) checkPriorEnvViaLocal(
 			"check_status", check.Status, "check_conclusion", check.Conclusion,
 			"attempts", h.priorEnvCheckMaxAttemptCount())
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv))
+			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry))
 		return true, nil
 	case !storedPriorEnvCheckIsForHead(check, headSHA):
 		h.logger.Warn("prior environment check was recorded on a commit other than the PR head, blocking apply",
@@ -353,6 +355,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 	database, environment, priorEnv string,
 	installationID int64,
 	suppressRetryComments bool,
+	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	client, err := h.clientForRepo(repo, installationID)
 	if err != nil {
@@ -422,7 +425,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 				"check_name", checkName,
 				"attempts", h.priorEnvCheckMaxAttemptCount())
 			h.postComment(repo, pr, installationID,
-				templates.RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, prInfo.HeadSHA))
+				templates.RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, prInfo.HeadSHA, retry))
 			return true, nil
 		}
 		h.logger.Warn("no GitHub check found for prior environment, blocking apply",
@@ -453,7 +456,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"check_status", checkResult.Status, "check_conclusion", checkResult.Conclusion,
 			"attempts", h.priorEnvCheckMaxAttemptCount())
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv))
+			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry))
 		return true, nil
 	case isStoppedAppliesAggregate(checkResult):
 		h.logger.Info("prior environment GitHub check is held by a stopped apply, blocking apply",
@@ -462,7 +465,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"environment", environment, "prior_environment", priorEnv,
 			"check_name", checkName, "check_title", checkResult.Title)
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv))
+			templates.RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv, retry))
 		return true, nil
 	case checkResult.Conclusion == checkConclusionActionRequired:
 		details := readPendingDatabaseMarker(checkResult.Summary, priorEnv)

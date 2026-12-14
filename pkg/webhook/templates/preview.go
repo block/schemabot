@@ -2472,7 +2472,7 @@ func PreviewCommentApplyBlockedByPriorEnvFailed() string {
 
 // PreviewCommentApplyBlockedByPriorEnvInProgress renders a sample "production blocked by in-progress staging" comment.
 func PreviewCommentApplyBlockedByPriorEnvInProgress() string {
-	return RenderApplyBlockedByPriorEnvInProgress("testapp", "production", "staging")
+	return RenderApplyBlockedByPriorEnvInProgress("testapp", "production", "staging", ApplyRetry("production", "", ApplyCommandOptions{}))
 }
 
 // PreviewCommentApplyBlockedByCheckStatusError renders a sample fail-closed
@@ -2490,13 +2490,13 @@ func PreviewCommentApplyBlockedByCheckStatusError() string {
 // PreviewCommentApplyBlockedByPriorEnvNotOnHead renders a sample "production
 // blocked until staging checks the latest commit" comment.
 func PreviewCommentApplyBlockedByPriorEnvNotOnHead() string {
-	return RenderApplyBlockedByPriorEnvNotOnHead("testapp", "production", "SchemaBot (staging)", previewStaleSHA, previewHeadSHA)
+	return RenderApplyBlockedByPriorEnvNotOnHead("testapp", "production", "SchemaBot (staging)", previewStaleSHA, previewHeadSHA, ApplyRetry("production", "", ApplyCommandOptions{}))
 }
 
 // PreviewCommentApplyBlockedByStoppedPriorEnvApply renders a sample "production
 // blocked by a stopped staging apply" comment.
 func PreviewCommentApplyBlockedByStoppedPriorEnvApply() string {
-	return RenderApplyBlockedByStoppedPriorEnvApply("testapp", "production", "staging")
+	return RenderApplyBlockedByStoppedPriorEnvApply("testapp", "production", "staging", ApplyRetry("production", "", ApplyCommandOptions{}))
 }
 
 // PreviewCommentApplyBlockedByPriorEnvCheckError renders a sample fail-closed

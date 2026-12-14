@@ -1205,17 +1205,41 @@ func RenderApplyBlockedByUntrustedPriorEnvCheck(priorEnv, checkName string, untr
 	return offerSupportChannel(sb.String())
 }
 
+// RetryCommand is the command a blocked apply or apply-confirm asks the
+// operator to send again once the block clears, scoped and optioned as they
+// sent it. Consent leads into it when the original carried --allow-unsafe,
+// which the operator types again rather than having it copied.
+type RetryCommand struct {
+	Command string
+	Consent string
+}
+
+// ApplyRetry is the RetryCommand for a blocked apply.
+func ApplyRetry(environment, database string, opts ApplyCommandOptions) RetryCommand {
+	return RetryCommand{Command: ApplyCommand(environment, database, opts), Consent: UnsafeReconsent(opts)}
+}
+
+// ApplyConfirmRetry is the RetryCommand for a blocked apply-confirm. The block
+// keeps the pending confirmation, so the same apply-confirm runs it.
+func ApplyConfirmRetry(environment, database string, opts ApplyCommandOptions) RetryCommand {
+	confirmOptions := opts
+	confirmOptions.AllowUnsafe = false
+	return RetryCommand{
+		Command: scopedApplyCommand("schemabot apply-confirm", environment, database, confirmOptions),
+		Consent: UnsafeReconsent(opts),
+	}
+}
+
 // RenderApplyBlockedByPriorEnvInProgress renders a comment when an apply is blocked
 // because a prior environment's apply is currently running.
-func RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv string) string {
+func RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv string, retry RetryCommand) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "⏳ Apply Blocked", environment)
 	writeDBLine(&sb, database)
 	sb.WriteString("\n")
 	fmt.Fprintf(&sb, "%s is currently in progress. Wait for it to complete before applying to %s.\n\n", capitalizeFirst(priorEnv), environment)
-	fmt.Fprintf(&sb, "Once %s completes, retry:\n", priorEnv)
-	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
+	writeRerunCommand(&sb, fmt.Sprintf("Once %s completes, retry", priorEnv), retry.Consent, retry.Command, "\n")
 
 	return offerSupportChannel(sb.String())
 }
@@ -1226,15 +1250,14 @@ func RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv stri
 // deployment that owns the prior environment checks every push, so a check on
 // the latest commit is on its way: the next step is to wait for it, not to
 // plan the prior environment by hand.
-func RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, headSHA string) string {
+func RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, headSHA string, retry RetryCommand) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "⏳ Apply Blocked", environment)
 	writeDBLine(&sb, database)
 	sb.WriteString("\n")
 	fmt.Fprintf(&sb, "The `%s` check last ran on commit `%s`. It has not run on the latest commit `%s` yet. SchemaBot runs it again after every push.\n\n", checkName, shortSHA(lastCheckedSHA), shortSHA(headSHA))
-	fmt.Fprintf(&sb, "Wait for the `%s` check on `%s` to finish. Then retry:\n", checkName, shortSHA(headSHA))
-	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
+	writeRerunCommand(&sb, fmt.Sprintf("Wait for the `%s` check on `%s` to finish. Then retry", checkName, shortSHA(headSHA)), retry.Consent, retry.Command, "\n")
 
 	return offerSupportChannel(sb.String())
 }
@@ -1243,15 +1266,14 @@ func RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, las
 // blocked because a prior environment's apply is stopped: it holds the prior
 // environment until it is started again, so it is the operator's move, not
 // something to wait for.
-func RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv string) string {
+func RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv string, retry RetryCommand) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
 	writeDBLine(&sb, database)
 	sb.WriteString("\n")
 	fmt.Fprintf(&sb, "%s has a stopped apply. Start it again with the command on its progress comment.\n\n", capitalizeFirst(priorEnv))
-	fmt.Fprintf(&sb, "Once %s completes, retry:\n", priorEnv)
-	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
+	writeRerunCommand(&sb, fmt.Sprintf("Once %s completes, retry", priorEnv), retry.Consent, retry.Command, "\n")
 
 	return offerSupportChannel(sb.String())
 }
