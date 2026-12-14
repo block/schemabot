@@ -35,6 +35,14 @@ func (e *quarantineListingEngine) DropPendingDrop(context.Context, *engine.DropP
 	return nil, errors.New("drop is not used by these tests")
 }
 
+func (e *quarantineListingEngine) SettlePendingDrop(context.Context, *engine.SettlePendingDropRequest) (*engine.SettlePendingDropResult, error) {
+	return nil, errors.New("settle is not used by these tests")
+}
+
+func (e *quarantineListingEngine) PrunePendingDropRecords(context.Context, *engine.PrunePendingDropRecordsRequest) (*engine.PrunePendingDropRecordsResult, error) {
+	return nil, errors.New("prune is not used by these tests")
+}
+
 // The settle reads the quarantine only through an engine that implements it,
 // so a fake that stops implementing it must fail to build, not read nothing.
 var _ engine.PendingDropQuarantine = (*quarantineListingEngine)(nil)

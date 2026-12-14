@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
-	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/namedlock"
 )
@@ -44,7 +43,7 @@ var (
 	// them.
 	ErrCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
 	// ErrServerChanged means the target reached a server other than the one
-	// the caller expects to hold the copy.
+	// the caller expects to hold the copy or the move.
 	ErrServerChanged = errors.New("the target reached a server other than the expected one")
 )
 
@@ -133,7 +132,7 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 	if err != nil {
 		return nil, fmt.Errorf("acquire connection to drop %s.%s: %w", Database, req.Table, err)
 	}
-	defer utils.CloseAndLog(conn)
+	defer closeLockConn(logger, conn)
 
 	locker := namedlock.MySQL{}
 	lockName := serverLockName
@@ -145,7 +144,7 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 		return nil, fmt.Errorf("drop %s.%s after waiting %s for the cleanup lock %s: %w", Database, req.Table, restoreLockWait, lockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	defer releaseDropLock(ctx, logger, conn, locker, lockName, req)
-	if err := checkDropServer(ctx, conn, req); err != nil {
+	if err := checkServer(ctx, conn, req.ExpectedServerIdentity, fmt.Sprintf("drop %s.%s", Database, req.Table)); err != nil {
 		return nil, err
 	}
 	session, err := newLockedSession(ctx, db, conn, logger)
@@ -217,19 +216,19 @@ func validateDropRetention(req DropRequest) error {
 	return nil
 }
 
-// checkDropServer refuses a drop whose caller expects another server than the
-// one conn reached. conn holds the cleanup lock and the drop runs on it, so
-// the check names the server the drop would change.
-func checkDropServer(ctx context.Context, conn rowQuerier, req DropRequest) error {
-	if req.ExpectedServerIdentity == "" {
+// checkServer refuses an operation whose caller expects another server than
+// the one conn reached. It runs under the cleanup lock, before anything is
+// read or changed, and expected names no server when it is empty.
+func checkServer(ctx context.Context, conn rowQuerier, expected, operation string) error {
+	if expected == "" {
 		return nil
 	}
 	var identity string
 	if err := conn.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&identity); err != nil {
-		return fmt.Errorf("read the server identity to drop %s.%s: %w", Database, req.Table, err)
+		return fmt.Errorf("read the server identity to %s: %w", operation, err)
 	}
-	if identity != req.ExpectedServerIdentity {
-		return fmt.Errorf("drop %s.%s: expected server %s, reached %s: %w", Database, req.Table, req.ExpectedServerIdentity, identity, &RefusedError{Reason: ErrServerChanged})
+	if identity != expected {
+		return fmt.Errorf("%s: expected server %s, reached %s: %w", operation, expected, identity, &RefusedError{Reason: ErrServerChanged})
 	}
 	return nil
 }
@@ -422,17 +421,6 @@ func markDropState(ctx context.Context, session *lockedSession, req DropRequest,
 }
 
 func releaseDropLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, req DropRequest) {
-	// Release on a context that outlives a cancelled request, so the lock is
-	// not left held on a pooled session.
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, lockName)
-	switch {
-	case err != nil:
-		logger.Warn("pending drops: could not release the cleanup lock after a drop; it is freed when the connection closes",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "lock_name", lockName, "error", err)
-	case !released:
-		logger.Warn("pending drops: the cleanup lock was not held at release after a drop",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "lock_name", lockName)
-	}
+	releaseServerLock(ctx, logger, conn, locker, lockName,
+		"operation", "drop", "database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table)
 }

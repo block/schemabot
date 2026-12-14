@@ -256,8 +256,22 @@ type LockStore interface {
 	// holding, only while both its owner and pending plan still match: the lock
 	// stays held with no pending plan and no disclosure record. It reports
 	// whether it cleared the plan; a mismatch is a no-op so a newer intent
-	// pinned since stays intact. An empty pendingPlanID never matches.
+	// pinned since stays intact. An empty pendingPlanID never matches. A
+	// rollback pin (RollbackPendingPlanPrefix) whose plan already produced an
+	// apply is not cleared: it returns false and ErrRollbackPlanAlreadyApplied,
+	// since that apply was created from the pin and later confirms find it
+	// through it (ST-2).
 	ClearPendingPlanID(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error)
+
+	// ReleaseUnconsumedRollbackPin releases a lock only while its owner and
+	// rollback pin (RollbackPendingPlanPrefix) still match and no apply was
+	// stored from the pinned plan. A mismatch is a no-op that reports false. A
+	// plan that already produced an apply returns false and
+	// ErrRollbackPlanAlreadyApplied, naming the apply, and the lock stays held.
+	// The apply check and the release are decided under the lock row's lock, so a
+	// rollback-confirm storing its apply concurrently either commits first and
+	// the release refuses, or finds the lock gone.
+	ReleaseUnconsumedRollbackPin(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error)
 
 	// ForceRelease releases a lock regardless of owner (admin override).
 	// Used by `schemabot unlock` command and --force flag.
@@ -2383,9 +2397,20 @@ type PlanCommentStore interface {
 	// succeeded. An already-minimized row is not an error.
 	MarkMinimized(ctx context.Context, id int64) error
 
-	// MarkDeleted stamps deleted_at after the GitHub delete call succeeded.
-	// An already-deleted row is not an error.
-	MarkDeleted(ctx context.Context, id int64) error
+	// MarkDeleted stamps deleted_at. The sweep stamps it before it calls the
+	// GitHub delete, so every reader that lists unretired comments stops
+	// treating the comment as shown while the delete is in flight. It reports
+	// whether this call stamped the row: a row already marked, by another
+	// sweep or an earlier delete, or a missing row, reports false and is not
+	// an error, so only the sweep that stamped the row goes on to delete it
+	// or clear the mark.
+	MarkDeleted(ctx context.Context, id int64) (bool, error)
+
+	// UnmarkDeleted clears deleted_at on a comment whose GitHub delete did not
+	// happen, so the comment is listed as unretired again and a later sweep
+	// retries it. Only the sweep whose MarkDeleted stamped the row calls it.
+	// A row that is not marked deleted is not an error.
+	UnmarkDeleted(ctx context.Context, id int64) error
 }
 
 // ApplyOperationStore manages per-(apply, deployment, operation_key) child rows

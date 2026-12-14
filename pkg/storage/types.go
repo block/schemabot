@@ -2158,8 +2158,13 @@ type DriverPool struct {
 	// ServerID identifies one run of a server's operator.
 	ServerID string
 	// Drivers is how many drivers the operator runs.
-	Drivers   int
-	CreatedAt time.Time
+	Drivers int
+	// MovesHonorPendingDropFence says the operator's drivers move a dropped
+	// table into the pending drops quarantine only under the server lock, and
+	// rename nothing once a settle fenced the drop. A row an older release
+	// wrote reads false.
+	MovesHonorPendingDropFence bool
+	CreatedAt                  time.Time
 	// UpdatedAt is the server's last heartbeat, at the database's clock.
 	UpdatedAt time.Time
 }

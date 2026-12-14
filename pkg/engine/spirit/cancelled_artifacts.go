@@ -271,25 +271,25 @@ func preserveArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, dat
 	if err != nil {
 		return nil, fmt.Errorf("name the quarantine destinations of cancelled schema change data from database %s: %w", database, err)
 	}
+	applyIdentifier := ""
 	if identity != nil {
+		applyIdentifier = identity.applyIdentifier
 		for i := range moved {
 			moved[i].DropID = identity.dropID(moved[i].SchemaName, moved[i].TableName)
 		}
-		recorded, err := pendingdrops.RecordQuarantines(ctx, db, logger, identity.applyIdentifier, moved, now)
-		if err != nil {
-			return nil, fmt.Errorf("record which apply quarantines cancelled schema change data from database %s before moving it: %w", database, err)
-		}
-		moved = recorded
 	} else {
 		logger.Info("cancelled schema change names no apply, so its copies move into the quarantine without a record",
 			"database", database, "tables", names)
 	}
 	// One atomic RENAME covers every table, so a name that no longer exists
 	// would fail the whole move — which is why only tables just confirmed
-	// present are passed.
-	if err := pendingdrops.MoveTablesTo(ctx, db, logger, moved); err != nil {
+	// present are passed. The record and the rename run under one hold of the
+	// server's cleanup lock.
+	recorded, err := pendingdrops.Quarantine(ctx, db, logger, applyIdentifier, moved, now)
+	if err != nil {
 		return nil, fmt.Errorf("preserve cancelled schema change data from database %s: %w", database, err)
 	}
+	moved = recorded
 
 	preserved := make([]engine.PreservedArtifact, 0, len(moved))
 	for _, table := range moved {

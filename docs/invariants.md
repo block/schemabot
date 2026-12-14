@@ -1056,7 +1056,10 @@ produced an apply names that apply instead of storing another (`answerRollbackAl
 (`rollbackCommandCore` and `resumeRollbackCommand`, `pkg/webhook/rollback.go`); storage refuses
 a second apply from a pinned rollback plan in the
 transaction that creates it, so two concurrent confirms store one apply between them
-(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
+(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`); and a rollback pin
+whose plan already produced an apply is never withdrawn, under the same lock row that apply's
+creation holds, so a failed plan comment cannot take back the pin its apply ran from
+(`withdrawUnconsumedRollbackPin`, `pkg/storage/internal/sqlstore/locks.go`).
 An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
 predicate, stops a drive that has ended or lost its lease from writing over a terminal operation
 (`operationWriteGuard`,
@@ -1495,8 +1498,9 @@ default, not a substitute for the direct endpoint.
 *Breaks if violated:* two pods converge the same storage schema, and later drive the same apply,
 each believing it holds the lock. *Enforced:* the session affinity probe
 (`Postgres.VerifySessionAffinity`, `pkg/namedlock/postgres_affinity.go`), refused at bootstrap
-(`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`) and, for the pending drops
-cleanup lock, on every pass, which then skips that target (`cleanTarget`,
+(`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`), and the engine's own check
+while the bootstrap plans and applies storage, refused the same way (`pooledStorageError`, same file);
+for the pending drops cleanup lock, on every pass, which then skips that target (`cleanTarget`,
 `pkg/pendingdrops/cleaner.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
@@ -2085,8 +2089,12 @@ on is collapsed at most, so the PR keeps the plan its author saw before the appl
 resolves toward keeping the comment: when a record SchemaBot needs cannot be read, it leaves the
 comment as it is, and when recorded times cannot order the comment, the apply and a newer comment,
 it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned`, called
-from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through
-(`pkg/webhook/plan_comment_retire.go`), and the scenarios in
+from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through, and called
+again by `deleteUnactionedPlanComment` after it marks the comment deleted and before it deletes
+it, so an apply stored since the sweep first read the PR's applies is found
+(`pkg/webhook/plan_comment_retire.go`). An apply that found the comment before the mark and is
+stored only after that second read is not found, so the sweep narrows that window but does not
+close it. The scenarios are in
 `pkg/webhook/plan_comment_retire_integration_test.go`.
 
 ### UX-12: A previewed message says one thing per sentence
@@ -2416,18 +2424,22 @@ without explicit approval (RV-3). Whether the dropped data is *also* recoverable
 depends on the engine and the configuration, so read this entry as two separate guarantees.
 
 On Vitess the drop rides Vitess's native table lifecycle, which holds dropped tables before
-purging them. On MySQL the Spirit quarantine is **opt-in and off by default**: unless pending
-drops is enabled in server config, a `DROP TABLE` executes and the data is gone, which is
-exactly why the consent gate rather than the recovery window is the protection you can count
+purging them. On MySQL and PostgreSQL the quarantine is **opt-in and off by default**: unless
+pending drops is enabled in server config, a `DROP TABLE` executes and the data is gone, which
+is exactly why the consent gate rather than the recovery window is the protection you can count
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
-rename into `_pending_drops` carrying a UTC timestamp prefix, a table without a valid timestamp
-prefix is never auto-dropped because its age cannot be established, and cleanup passes are
-serialized per server under an advisory lock.
+move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
+MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
+never auto-dropped because its age cannot be established, and cleanup passes on one cleanup
+target are serialized under an advisory lock (held per server on MySQL, per database on
+PostgreSQL).
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
-lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)) on Spirit,
-gated on `PendingDropsEnabled()` (`pkg/api/config.go`); the table lifecycle native to Vitess
-online DDL on PlanetScale.
+lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on
+`PendingDropsEnabled()` (`pkg/api/config.go`), on Spirit and on the PostgreSQL engine
+(`quarantineTable` in `pkg/engine/postgres/table_drop.go`, reaped by `cleanPostgresTarget` in
+`pkg/pendingdrops/cleaner_postgres.go`); the table lifecycle native to Vitess online DDL on
+PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error
 
