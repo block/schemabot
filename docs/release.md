@@ -135,6 +135,13 @@ the release notes spell out anything a release asks of an operator: a config edi
 a changed default, a deploy ordering constraint, a storage schema change. Read the
 notes as the contract.
 
+Nothing makes an install take the releases in order, either. An install can skip
+from any release straight to the latest one, and in gRPC mode it can roll its
+planes in either order. Every release is built to be safe for that upgrade: a
+change never relies on an earlier release having been rolled out first. The
+release boundaries below keep a rollback decision about one change from dragging
+others along; they are never what makes an upgrade safe.
+
 ## Cadence and release boundaries
 
 A release usually carries several merged commits. Every tag has to be rolled out
@@ -169,7 +176,10 @@ before tagging, and look for:
   plane
 
 Found one? Tag the commit before it and let that release roll out, then give the
-constrained change a tag of its own.
+constrained change a tag of its own. That keeps our own rollout simple, but it
+does not make the change safe for an install that skips both tags. A change that
+is only safe after another release has rolled out is not ready to merge: make it
+safe on its own first, as the checks below describe.
 
 Column renames deserve special care: do them as expand/contract across several
 releases rather than one. Add the new column and teach the code to tolerate both
@@ -277,15 +287,17 @@ hard startup error. Remove or rename a key here and every deployed config that
 still sets it becomes a crashloop at boot, before the process can report anything
 useful.
 
-Diff the config structs. Additions are safe. Removals and renames need a
-deprecation path, and the release notes have to name the exact key so operators
-can grep their own configs.
+Diff the config structs. Additions are safe. A removal or rename retires the old
+key rather than deleting it, because an install can upgrade straight from a
+release that still documented it. A retired key keeps parsing: the server ignores
+it and logs a startup warning that names the key and says to delete it. The
+release notes name the exact key so operators can grep their own configs.
 
-A key is never removed in the release that adds it or changes its default.
-Operators need one release in which the key still parses, so they can delete it
-from their configs before upgrading. When a removal does land, the release notes
-list deleting the key as an upgrade step, and the parse error names the key and
-says to delete it, as the removed `spirit` keys do.
+Startup fails on a retired key only when ignoring it would quietly replace a
+choice the operator made about how their databases are changed. The error then
+names the key and says what to do instead, as the removed `spirit` run settings
+do: Spirit's defaults would otherwise replace the thread and checksum behavior
+the operator asked for.
 
 ### 2. Storage schema changes
 
@@ -397,6 +409,12 @@ different versions during a rollout. Protobuf changes must be additive: new
 fields with new numbers, no removals, no renumbering, no type changes. Diff the
 `.proto` sources rather than the generated code, where regeneration noise buries
 the field-level change.
+
+Additive is not enough on its own when the field decides whether data is kept.
+A plane older than the field never sends it, and a false bool or an empty string
+looks the same as a field never sent. Check that a new plane can tell "not
+stated" from both answers, and that on "not stated" it keeps the behavior the
+older plane expected. Apply options stored as JSON follow the same rule.
 
 ### 6. New GitHub App permissions
 
