@@ -182,6 +182,120 @@ func TestSettleReportsACopyRemovedOutsideSchemaBotMissing(t *testing.T) {
 	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name))
 }
 
+// waitForMetadataLockWait waits until a statement containing fragment is
+// queued for a metadata lock on the server.
+func waitForMetadataLockWait(t *testing.T, db *sql.DB, fragment string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var waiting int
+		err := db.QueryRowContext(t.Context(),
+			"SELECT COUNT(*) FROM information_schema.processlist WHERE state = 'Waiting for table metadata lock' AND info LIKE ?",
+			"%"+fragment+"%").Scan(&waiting)
+		return err == nil && waiting > 0
+	}, 10*time.Second, 20*time.Millisecond, "a statement containing %q waits for a metadata lock", fragment)
+}
+
+// queueMoveRename queues the move's rename of schema.table to the copy name
+// behind a transaction that has read the source table, so the rename waits
+// until the transaction ends. It returns the transaction and the rename's
+// result.
+func queueMoveRename(t *testing.T, db *sql.DB, schema, table, name string) (*sql.Tx, <-chan error) {
+	t.Helper()
+	holder, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(holder) })
+	tx, err := holder.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	rows, err := tx.QueryContext(t.Context(), "SELECT id FROM `"+schema+"`.`"+table+"`")
+	require.NoError(t, err)
+	require.NoError(t, rows.Close())
+
+	renamed := make(chan error, 1)
+	go func() {
+		_, err := db.ExecContext(t.Context(), "RENAME TABLE `"+schema+"`.`"+table+"` TO `"+Database+"`.`"+name+"`")
+		renamed <- err
+	}()
+	waitForMetadataLockWait(t, db, "RENAME TABLE `"+schema+"`")
+	return tx, renamed
+}
+
+// A settle whose probe of the source waits behind a rename that never lands
+// gives up after the cleanup lock's wait, instead of holding the server's
+// lock for the server's default lock wait, and a restore, drop or cleaner can
+// take the lock as soon as it returns.
+func TestSettleBoundsItsWaitBehindAQueuedRename(t *testing.T) {
+	original := restoreLockWait
+	restoreLockWait = time.Second
+	t.Cleanup(func() { restoreLockWait = original })
+	db := setupCleanerTest(t)
+	const schema, table = "0settle_stuck", "settle_orders"
+	dropID, name := writeMoveIntent(t, db, schema, table)
+	tx, _ := queueMoveRename(t, db, schema, table, name)
+	defer func() { require.NoError(t, tx.Rollback()) }()
+
+	started := time.Now()
+	result, err := Settle(t.Context(), db, slog.Default(), settleRequest(schema, table, dropID, SettleFinal))
+	require.ErrorContains(t, err, "Lock wait timeout exceeded")
+	assert.Nil(t, result)
+	assert.Less(t, time.Since(started), cleanerTestDeadline, "the settle gives up after its bounded wait")
+
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(conn)
+	acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, serverLockName, time.Second)
+	require.NoError(t, err)
+	assert.True(t, acquired, "the settle left the cleanup lock free")
+	_, err = namedlock.MySQL{}.Release(t.Context(), conn, serverLockName)
+	require.NoError(t, err)
+}
+
+// A move's rename can still be queued on the server when a final settle
+// starts, here behind a transaction that has read the source table. The
+// settle finds no copy at first, then probes the source, which waits behind
+// the queued rename. Once the rename lands the settle reads the copies again
+// and records the copy, instead of reading the source as gone and the move
+// as missing and leaving the copy unrecorded for a cleaner to drop. The
+// source schema sorts before the quarantine's, so the rename holds no lock on
+// the copy's name while it waits, which is what lets the first read miss it.
+func TestSettleRecordsACopyWhoseRenameWasQueued(t *testing.T) {
+	db := setupCleanerTest(t)
+	const schema, table = "0settle_queued", "settle_orders"
+	dropID, name := writeMoveIntent(t, db, schema, table)
+
+	tx, renamed := queueMoveRename(t, db, schema, table, name)
+
+	type settled struct {
+		result *SettleResult
+		err    error
+	}
+	done := make(chan settled, 1)
+	go func() {
+		result, err := Settle(t.Context(), db, slog.Default(), settleRequest(schema, table, dropID, SettleFinal))
+		done <- settled{result, err}
+	}()
+	waitForMetadataLockWait(t, db, "FROM `"+schema+"`.`"+table+"` LIMIT 0")
+	require.NoError(t, tx.Commit())
+
+	select {
+	case err := <-renamed:
+		require.NoError(t, err)
+	case <-time.After(cleanerTestDeadline):
+		require.FailNow(t, "the queued rename never landed")
+	}
+	var out settled
+	select {
+	case out = <-done:
+	case <-time.After(cleanerTestDeadline):
+		require.FailNow(t, "the settle never returned")
+	}
+	require.NoError(t, out.err)
+	assert.Equal(t, SettleMoved, out.result.Outcome)
+	assert.False(t, out.result.Fenced)
+	assert.Equal(t, name, out.result.Copy.Table)
+	assert.True(t, recordedMark(t, db, name), "the copy the queued rename made is recorded")
+	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name))
+}
+
 // A settle refuses, changing nothing, when there is no move left to settle or
 // the server lock is held.
 func TestSettleRefusals(t *testing.T) {
