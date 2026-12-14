@@ -420,8 +420,12 @@ pending_drops:
 
 `retention` must be at least `1m`, the interval at which control planes look
 for expired copies. A shorter value fails config validation at startup. The
-minimum is there so a test can watch a copy expire within minutes: a recorded
-copy is dropped within about a minute of its retention, while a copy only the
+minimum is there so a test can watch a copy expire within minutes. A recorded
+copy is dropped within about a minute after its retention passes, with one
+exception for a retention under about five minutes. A driver calls a new
+copy's target before the deployment has reported its retention, the target
+refuses it as not yet expired, and the copy then waits the five-minute retry,
+so it is dropped about six minutes after it was quarantined. A copy only the
 cleaner reaps waits for the cleaner's next pass, every six hours. Keep a
 deployment's retention long enough for an operator to notice a wrong drop and
 restore the table.

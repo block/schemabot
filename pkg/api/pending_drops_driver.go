@@ -17,10 +17,10 @@ import (
 
 const (
 	// PendingDropsClaimInterval is how often a driver polls storage for
-	// pending drops due for expiry. It also sets MinPendingDropsRetention, so
-	// a copy kept for the shortest retention expires within a minute of it.
-	// A poll reads storage only: one indexed claim query per server process
-	// when nothing is due, and no target is called until a copy is due.
+	// pending drops due for expiry, and it sets MinPendingDropsRetention: a
+	// shorter retention would expire no copy sooner. A poll reads storage
+	// only: one indexed claim query per server process when nothing is due,
+	// and no target is called until a copy is due.
 	PendingDropsClaimInterval = 1 * time.Minute
 
 	// pendingDropTargetCallTimeout bounds each call a driver makes to one
