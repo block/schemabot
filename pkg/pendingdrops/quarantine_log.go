@@ -126,11 +126,14 @@ type rowQuerier interface {
 // refuses a move a settle has fenced with ErrMoveFenced, as Quarantine does;
 // Quarantine records and renames under one hold of the lock.
 //
-// Record before the RENAME, not after it returns: a RENAME a stopped schema
-// change abandoned can still land on the server, and a record written only on
-// success would leave that copy unexplained. A record whose RENAME never landed
-// names a copy that does not exist, which every reader checks for, and the
-// cleaner removes it once the copy's retention has passed.
+// It renames nothing, and its hold of the lock ends when it returns, so it
+// must never be paired with a rename: a settle could run between the record
+// and the rename and read the move as never run. A move goes through
+// Quarantine, which records and renames under one hold. This records an
+// attempt whose rename SchemaBot does not issue itself, such as an earlier
+// attempt's rename a test replays. A record whose rename never landed names a
+// copy that does not exist, which every reader checks for, and the cleaner
+// removes it once the copy's retention has passed.
 //
 // Recording the same destinations again is accepted when each existing record
 // names the same apply and source, so a caller that retries after an ambiguous
