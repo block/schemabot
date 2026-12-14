@@ -23,8 +23,8 @@ import (
 // A PR author who is in neither the deployment's admin team nor the
 // database's operator team opens a PR that changes `orders`, on a deployment
 // that turns on PR command authorization. The auto-plan comment tells them,
-// right under its header and before the DDL, that they cannot run the apply
-// and which teams can, and its footer does not repeat it. Finding that out
+// directly under the apply command, that they cannot run it and which teams
+// can, and says it nowhere else. Finding that out
 // costs one membership request per configured team, whatever the team's
 // size. When GitHub cannot answer the membership question, the plan still
 // posts and says only who can run the apply, which stays true.
@@ -70,16 +70,13 @@ func TestE2EAutoPlanTellsUnauthorizedAuthorWhoCanApply(t *testing.T) {
 		}
 	}
 
-	assertNoticeLeadsThePlan := func(t *testing.T, body, notice string) {
+	assertNoticeFollowsTheApplyCommand := func(t *testing.T, body, notice string) {
 		t.Helper()
 		assert.Equal(t, 1, strings.Count(body, "🔐"), body)
-		header, rest, found := strings.Cut(body, notice)
+		plan, footer, found := strings.Cut(body, "\n---\n")
 		require.True(t, found, body)
-		assert.True(t, strings.HasPrefix(header, "## Schema Change Plan — Staging\n"), body)
-		assert.NotContains(t, header, "CREATE TABLE", "the notice comes before the DDL")
-		assert.Contains(t, rest, "CREATE TABLE `orders`", body)
-		_, footer, _ := strings.Cut(rest, "\n---\n")
-		assert.Equal(t, "\n▶️ **To apply**, comment:\n```\nschemabot apply -e staging\n```\n", footer, "the footer keeps only the apply command")
+		assert.Contains(t, plan, "CREATE TABLE `orders`", body)
+		assert.Equal(t, "\n▶️ **To apply**, comment:\n```\nschemabot apply -e staging\n```\n\n"+notice, footer, "the notice follows the apply command and ends the comment")
 	}
 
 	t.Run("author outside every team", func(t *testing.T) {
@@ -91,7 +88,7 @@ func TestE2EAutoPlanTellsUnauthorizedAuthorWhoCanApply(t *testing.T) {
 			})
 		})
 
-		assertNoticeLeadsThePlan(t, body, "🔐 **`"+author+"` cannot run `schemabot apply` for `webhook_who_can_apply_denied`.** Only these teams can. Ask a member of one of them to run it:\n"+
+		assertNoticeFollowsTheApplyCommand(t, body, "🔐 **`"+author+"` cannot run `schemabot apply` for `webhook_who_can_apply_denied`.** Only these teams can. Ask a member of one of them to run it:\n"+
 			"- Operators: `octocat/orders-operators`\n"+
 			"- Admins: `octocat/schema-admins`\n")
 
@@ -116,7 +113,7 @@ func TestE2EAutoPlanTellsUnauthorizedAuthorWhoCanApply(t *testing.T) {
 			}
 		})
 
-		assertNoticeLeadsThePlan(t, body, "🔐 Only these teams can run `schemabot apply` for `webhook_who_can_apply_unreadable`. Ask a member of one of them to run it:\n"+
+		assertNoticeFollowsTheApplyCommand(t, body, "🔐 Only these teams can run `schemabot apply` for `webhook_who_can_apply_unreadable`. Ask a member of one of them to run it:\n"+
 			"- Operators: `octocat/orders-operators`\n"+
 			"- Admins: `octocat/schema-admins`\n")
 		assert.NotContains(t, body, "cannot run", "a reader whose authorization was never checked is not told they cannot apply")

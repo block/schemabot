@@ -408,6 +408,16 @@ func CapitalizeFirst(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
+// JoinWithAnd joins items as English prose: "a", "a and b", "a, b and c".
+// Every list a reader sees goes through it, so one message never lists names
+// in two styles.
+func JoinWithAnd(items []string) string {
+	if len(items) <= 1 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+}
+
 // Pluralize returns singular+"s" when count != 1.
 func Pluralize(singular string, count int) string {
 	if count == 1 {
@@ -487,8 +497,9 @@ func cleanSingleLintReason(reason string) string {
 }
 
 // Lint and safety messages quote SQL identifiers and types with double
-// quotes ("idx_category", "varchar"). The token pattern is restricted to
-// identifier and type characters — including the comma and single quote that
+// quotes ("idx_category", "varchar", "orders-001"). The token pattern is
+// restricted to identifier and type characters — including the hyphen that
+// target and database names carry, and the comma and single quote that
 // parameterised and enumerated types carry ("decimal(10,2)",
 // "enum('active','archived')") — so prose in quotes ("should not be
 // dropped") is left alone. Two quoted shapes carry spaces and are still
@@ -498,22 +509,64 @@ func cleanSingleLintReason(reason string) string {
 // double quote inside a token is how PostgreSQL spells a quote in a name
 // ("a""b"), so it stays part of the one identifier.
 var (
-	doubleQuotedIdentifier = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),']|"")+)"`)
+	doubleQuotedIdentifier = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),'-]|"")+)"`)
 	quotedSQLFragment      = regexp.MustCompile(`"((?:ALTER|CREATE|DROP|RENAME|TRUNCATE|DISCARD|COALESCE)\b[^"]*)"`)
-	quotedTokenWithSuffix  = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),']|"")+(?: (?:unsigned|signed|zerofill|precision|varying|DESC))+)"`)
+	quotedTokenWithSuffix  = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),'-]|"")+(?: (?:unsigned|signed|zerofill|precision|varying|DESC))+)"`)
 )
 
-// CodeSpan wraps content in a markdown inline code span. Content that itself
+// ansiEscapeRe matches ANSI terminal escape sequences (colors, cursor
+// movement) that some tools embed in their error output.
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+
+// StripControlText removes ANSI escape sequences and control and format
+// characters (including bidi overrides usable for visual spoofing) from
+// untrusted text, keeping newlines and tabs.
+func StripControlText(msg string) string {
+	msg = ansiEscapeRe.ReplaceAllString(msg, "")
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, msg)
+}
+
+// CodeSpan writes a name as a markdown inline code span that the name cannot
+// break out of. Control and format characters are removed and whitespace runs,
+// line breaks included, collapse to one space, so the name stays on one line
+// and cannot start a fence or a heading of its own. Content that itself
 // contains backticks (SQL fragments quote identifiers with them, doubling any
 // backtick embedded in a name) needs a delimiter run longer than the longest
-// backtick run in the content, plus padding spaces, or the span would close
-// mid-content.
+// backtick run in the content, plus a padding space on each side, or the span
+// would close mid-content. A name with nothing left renders as a span holding
+// one space, because a bare pair of backticks reads as literal text rather
+// than as an empty span.
 func CodeSpan(content string) string {
+	content = strings.Join(strings.Fields(StripControlText(content)), " ")
+	if content == "" {
+		return "` `"
+	}
 	if !strings.Contains(content, "`") {
 		return "`" + content + "`"
 	}
 	delimiter := strings.Repeat("`", longestBacktickRun(content)+1)
 	return delimiter + " " + content + " " + delimiter
+}
+
+// ShardList names shards the way every surface names them: "shard `-80`" for
+// one, "shards `-80`, `80-`" for several.
+func ShardList(shards []string) string {
+	spans := make([]string, len(shards))
+	for i, shard := range shards {
+		spans[i] = CodeSpan(shard)
+	}
+	if len(spans) == 1 {
+		return "shard " + spans[0]
+	}
+	return "shards " + strings.Join(spans, ", ")
 }
 
 // longestBacktickRun returns the length of the longest consecutive run of

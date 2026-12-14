@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // RenderRollbackPlanComment renders the rollback plan comment markdown.
@@ -476,7 +477,7 @@ func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*api
 	}
 	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackLeavesAlone("`"+applyID+"`"))
 	for _, table := range tables[:min(len(tables), maxRollbackKeptListed)] {
-		sb.WriteString("- " + inlineCode(table.Namespace+"."+table.Name) + "\n")
+		sb.WriteString("- " + ui.CodeSpan(table.Namespace+"."+table.Name) + "\n")
 	}
 	if rest := len(tables) - maxRollbackKeptListed; rest > 0 {
 		fmt.Fprintf(sb, "- and %d more\n", rest)
@@ -486,11 +487,11 @@ func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*api
 
 // rollbackKeptChange names one kept change in the PR comment.
 func rollbackKeptChange(change *apitypes.RollbackKeptChange) string {
-	typeName := inlineCode(change.Namespace + "." + change.Name)
+	typeName := ui.CodeSpan(change.Namespace + "." + change.Name)
 	if change.Label == "" {
 		return presentation.RollbackKeptTypeItem(typeName)
 	}
-	return presentation.RollbackKeptLabelItem(inlineCode(change.Label), typeName)
+	return presentation.RollbackKeptLabelItem(ui.CodeSpan(change.Label), typeName)
 }
 
 // writeRejectedRollbackLabels names the enum labels the apply of a rejected
@@ -510,12 +511,12 @@ func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackK
 	}
 	if len(labels) == 1 {
 		fmt.Fprintf(sb, "\n%s %s\n", glyph.Attention,
-			presentation.RejectedRollbackKeptLabel(inlineCode(labels[0].Label), inlineCode(labels[0].Namespace+"."+labels[0].Name)))
+			presentation.RejectedRollbackKeptLabel(ui.CodeSpan(labels[0].Label), ui.CodeSpan(labels[0].Namespace+"."+labels[0].Name)))
 		return
 	}
 	fmt.Fprintf(sb, "\n%s %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabels)
 	for _, change := range labels[:min(len(labels), maxRollbackKeptListed)] {
-		sb.WriteString("- " + presentation.RollbackKeptLabel(inlineCode(change.Label), inlineCode(change.Namespace+"."+change.Name)) + "\n")
+		sb.WriteString("- " + presentation.RollbackKeptLabel(ui.CodeSpan(change.Label), ui.CodeSpan(change.Namespace+"."+change.Name)) + "\n")
 	}
 	if rest := len(labels) - maxRollbackKeptListed; rest > 0 {
 		fmt.Fprintf(sb, "- and %d more\n", rest)

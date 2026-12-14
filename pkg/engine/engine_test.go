@@ -47,7 +47,7 @@ func TestBlockedCausesDropsEmptyParts(t *testing.T) {
 // A cause with a recipe decodes as its headline and its steps in order, and
 // a cause beside it stays a cause of its own.
 func TestBlockedCauseWithSteps(t *testing.T) {
-	recipe := BlockedCauseWithSteps("it changes a column a view reads; outside SchemaBot, in one transaction:", []string{
+	recipe := BlockedCauseWithSteps("it changes a column a view reads. Outside SchemaBot, in one transaction:", []string{
 		"Drop the view.", " ", "Change the column.", "Recreate the view.",
 	})
 	reason := JoinBlockedCauses([]string{recipe, "the table is over the size limit"})
@@ -55,11 +55,11 @@ func TestBlockedCauseWithSteps(t *testing.T) {
 	causes := BlockedCauses(reason)
 	require.Len(t, causes, 2)
 	assert.Equal(t, BlockedCause{
-		Headline: "it changes a column a view reads; outside SchemaBot, in one transaction:",
+		Headline: "it changes a column a view reads. Outside SchemaBot, in one transaction:",
 		Steps:    []string{"Drop the view.", "Change the column.", "Recreate the view."},
 	}, DecodeBlockedCause(causes[0]))
 	assert.Equal(t, BlockedCause{Headline: "the table is over the size limit"}, DecodeBlockedCause(causes[1]))
-	assert.Equal(t, "it changes a column a view reads; outside SchemaBot, in one transaction:\n  1. Drop the view.\n  2. Change the column.\n  3. Recreate the view.",
+	assert.Equal(t, "it changes a column a view reads. Outside SchemaBot, in one transaction:\n  1. Drop the view.\n  2. Change the column.\n  3. Recreate the view.",
 		BlockedCauseText(causes[0], "  "))
 	assert.Equal(t, "the table is over the size limit", BlockedCauseText(causes[1], "  "))
 }

@@ -107,7 +107,9 @@ func TestPlanCommentScopedDatabasePrecedesTenant(t *testing.T) {
 
 // The locked plan footer's apply-confirm command repeats every option the apply
 // was requested with, after the target and tenant, so the operator confirms
-// the plan they were shown rather than a default one.
+// the plan they were shown rather than a default one. --allow-unsafe is among
+// them once a comparison proved the plan has no unsafe change the plan the
+// flag was given against lacked.
 func TestLockedPlanCommentConfirmCommandCarriesApplyOptions(t *testing.T) {
 	data := planWithChanges()
 	data.ScopedDatabase = "orders"
@@ -115,6 +117,7 @@ func TestLockedPlanCommentConfirmCommandCarriesApplyOptions(t *testing.T) {
 	data.IsLocked = true
 	data.PendingManualConfirmation = true
 	data.AllowUnsafe = true
+	data.UnsafeConsentComparedWith = UnsafeConsentGivenOnPRPlan
 	data.DeferCutover = true
 	data.SkipRevert = true
 
@@ -141,7 +144,7 @@ func TestRenderConfirmationPlanForOtherEnvironmentScopesRecoveryCommands(t *test
 		Options:              ApplyCommandOptions{Tenant: "acme", DeferCutover: true},
 	})
 	assert.True(t, strings.HasPrefix(scoped, "## "+glyph.Refused+" Apply-confirm Refused — Production\n\n**Database**: `orders`\n\n"), scoped)
-	assert.Contains(t, scoped, "The pending confirmation is for `staging`, not `production`; nothing was applied.\n\n")
+	assert.Contains(t, scoped, "The pending confirmation is for `staging`, not `production`. Nothing was applied.\n\n")
 	assert.Contains(t, scoped, "To apply the `staging` plan:\n\n```\nschemabot apply-confirm -e staging -d orders --tenant acme --defer-cutover\n```\n")
 	assert.Contains(t, scoped, applyConsequences+"```\nschemabot apply -e production -d orders --tenant acme --defer-cutover\n```\n")
 	assert.Contains(t, scoped, "\n_Requested by @hubot_\n")
@@ -172,7 +175,7 @@ func TestRenderConfirmationPlanUnavailableScopesRecoveryCommand(t *testing.T) {
 		Options:              ApplyCommandOptions{Tenant: "acme", AllowUnsafe: true},
 	})
 	assert.True(t, strings.HasPrefix(scoped, "## "+glyph.Refused+" Apply-confirm Refused — Production\n\n**Database**: `orders`\n\n"), scoped)
-	assert.Contains(t, scoped, "The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed; nothing was applied.\n\n")
+	assert.Contains(t, scoped, "The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed. Nothing was applied.\n\n")
 	assert.Contains(t, scoped, strings.TrimSuffix(applyConsequences, ":\n\n")+reconsent+"\n\n```\nschemabot apply -e production -d orders --tenant acme\n```\n",
 		"the fresh plan's unsafe changes are confirmed by typing the flag, not by pasting it")
 	assert.Contains(t, scoped, "\n_Requested by @hubot_\n")

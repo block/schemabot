@@ -171,6 +171,19 @@ type Storage interface {
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
 
+	// PendingDrops returns the tables admitted applies drop, tracked until
+	// every copy of each is settled.
+	PendingDrops() PendingDropStore
+
+	// WriteCutoff returns a time on the database's clock that splits row
+	// writes by their updated_at: a row whose updated_at is before the
+	// returned time was last written before WriteCutoff returned, and a write
+	// that starts after it returns stamps updated_at at or after it. Where
+	// writes stamp updated_at more coarsely than the clock, it waits for the
+	// clock to reach the next stamp value, so it can take up to one stamp
+	// interval.
+	WriteCutoff(ctx context.Context) (time.Time, error)
+
 	// Ping verifies the database connection is alive.
 	Ping(ctx context.Context) error
 
@@ -403,6 +416,15 @@ type CheckStore interface {
 	// exists for the target.
 	MarkCancelledApplyFailed(ctx context.Context, check *Check, apply *Apply) (bool, error)
 
+	// ClearOutcomePublishToken records that the apply outcome the row's
+	// OutcomePublishToken names is owed no further publish: the GitHub Check
+	// Run shows it, or nothing gates the PR on it. It clears the token
+	// only while the row still carries the one given, so an outcome written
+	// after the caller read the row stays owed. Stored check state is
+	// otherwise unchanged, updated_at included. Returns true when the token
+	// was cleared.
+	ClearOutcomePublishToken(ctx context.Context, check *Check, token string) (bool, error)
+
 	// Get returns stored check state by its unique key (PR + env + database), or nil if not found.
 	Get(ctx context.Context, repo string, pr int, environment, dbType, database string) (*Check, error)
 
@@ -496,12 +518,13 @@ type CheckStore interface {
 	ListRemovableOnPRClose(ctx context.Context, repo string, pr int, merged bool) ([]*Check, error)
 
 	// DeleteListedIfUnchanged deletes each row ListRemovableOnPRClose listed
-	// only while every column it was listed with, updated_at included, is
-	// unchanged, and returns the rows it kept because they were written since
-	// the listing. A row is compared and deleted under its row lock, so a
-	// write after the comparison cannot be deleted. A listed row already gone
-	// is neither deleted nor kept, and a row inserted since the listing is
-	// never touched.
+	// only while every column it was listed with, updated_at and the write
+	// revision included, is unchanged, and returns the rows it kept because
+	// they were written since the listing, even when a write stored the values
+	// the row already held. A row is compared and deleted under its row lock,
+	// so a write after the comparison cannot be deleted. A listed row already
+	// gone is neither deleted nor kept, and a row inserted since the listing
+	// is never touched.
 	DeleteListedIfUnchanged(ctx context.Context, listed []*Check) (kept []*Check, err error)
 }
 
@@ -901,6 +924,62 @@ type WebhookEventStore interface {
 	// the record, since the reopened delivery runs afresh.
 	RecordQuotaWaitNote(ctx context.Context, id int64, leaseToken string) (bool, error)
 
+	// RecordCommandPlan records the plan a PR comment command pinned on a
+	// lock while driving this delivery, and clears any comment progress and
+	// hand-over mark, since a newly recorded plan has no comment yet and has
+	// not been handed over to an apply. The caller records it after
+	// pinning and before posting the plan comment. FindNext and
+	// GetByDeliveryID return what was recorded as the event's
+	// CommandProgress, so a later attempt at the delivery can compare it with
+	// the live lock instead of planning again. The record is a hint to check
+	// against the live lock, not proof the pin still holds. The write is
+	// guarded by the lease token: it returns ErrWebhookEventLeaseLost when the
+	// token is stale, leaving the row unchanged, and ErrWebhookEventNotFound
+	// when the row is gone. The record belongs to the delivery's current
+	// receipt: after a Redeliver reopen it is no longer returned, since the
+	// reopened delivery runs afresh, even when the pod that reopened it left
+	// the record on the row.
+	RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan WebhookCommandPlan) error
+
+	// ClearCommandPlan clears the plan, comment progress, and hand-over mark
+	// recorded on this delivery, so a later attempt finds no record and starts
+	// the command afresh. A command calls it when the recorded plan stops
+	// describing what a later attempt should resume, such as when it moves on
+	// to running the apply. It is guarded by the lease token like
+	// RecordCommandPlan and returns the same errors.
+	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
+
+	// MarkCommandCommentPosting records that the command is about to post
+	// its plan comment. The caller posts only after it returns nil. The
+	// lease token guard stops an attempt from posting once another driver has
+	// claimed the delivery, but it narrows the window for a double post rather
+	// than closing it: an attempt whose lease expired before anyone reclaimed
+	// the delivery still passes the guard, and an attempt that loses its lease
+	// after the guard still posts. It returns ErrWebhookEventLeaseLost when
+	// the token is stale, ErrWebhookCommandPlanNotRecorded when no plan is
+	// recorded for the delivery's current receipt, leaving the row unchanged
+	// in both cases, and ErrWebhookEventNotFound when the row is gone. The
+	// record precedes the post, so it means a post was attempted, not that a
+	// comment reached the PR. The same write records kind, what the comment
+	// asks of the operator, so a later attempt can tell which comment it may
+	// find on the PR. A kind that is not Valid is refused.
+	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string, kind WebhookCommandCommentKind) error
+
+	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
+	// command posted. It is guarded like MarkCommandCommentPosting and
+	// returns the same errors.
+	MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error
+
+	// MarkCommandHandedOver records that the command is about to hand its
+	// recorded plan over to run as an apply. The caller creates the apply
+	// only after it returns nil, so like MarkCommandCommentPosting the lease
+	// token guard stops a displaced attempt from creating it, and it returns
+	// the same errors. The record precedes the apply, so it means an apply
+	// may have been created against the recorded pin, not that one was;
+	// ApplyStore.GetByLockAndPendingPlan tells which. RecordCommandPlan,
+	// ClearCommandPlan, and a Redeliver reopen clear it.
+	MarkCommandHandedOver(ctx context.Context, id int64, leaseToken string) error
+
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the
 	// delivery can never succeed for its head, so no retry, reconciler
 	// synthesis, or attempt-budget reset may revive it. The row counts as head
@@ -1221,6 +1300,16 @@ type PlanStore interface {
 	DeleteByPR(ctx context.Context, repo string, pr int) error
 }
 
+// UnsettledWork names an apply whose work can still change its target. The
+// operation fields are set when the apply has settled and one of its
+// operations has not.
+type UnsettledWork struct {
+	ApplyIdentifier     string
+	ApplyState          string
+	OperationDeployment string
+	OperationState      string
+}
+
 // ApplyStore manages schema change execution state.
 // Applies are created when Apply() is called and updated during execution.
 // Methods accepting *Apply canonicalize repository, database, database type,
@@ -1298,6 +1387,15 @@ type ApplyStore interface {
 
 	// GetByLock returns applies for a lock (0-2: staging + production).
 	GetByLock(ctx context.Context, lockID int64) ([]*Apply, error)
+
+	// GetByLockAndPendingPlan returns the applies created on a lock against
+	// the pending plan pin pendingPlanID, newest first: the applies whose
+	// create verified the lock still pinned that plan. It answers whether a
+	// command that pinned the plan already created its apply. An apply
+	// created without an expected pin, or by a release that did not record
+	// it, is never returned. An empty pendingPlanID is refused, since no
+	// apply records an empty pin.
+	GetByLockAndPendingPlan(ctx context.Context, lockID int64, pendingPlanID string) ([]*Apply, error)
 
 	// GetByDatabase returns applies for a specific database and environment.
 	// Used for checking active schema changes before starting a new one.
@@ -1601,6 +1699,16 @@ type ApplyStore interface {
 	// because every apply competing for the target waits behind it.
 	WithTargetHeld(ctx context.Context, database, dbType, environment string, fn func(context.Context) error) error
 
+	// UnsettledWorkOnTarget returns an apply of the target named by database,
+	// dbType, and environment whose work can still change the target, or nil
+	// when there is none. That is an apply that has not settled, stopped
+	// included because it can be started again, or a settled apply with an
+	// operation that has not settled: a sibling's failure can settle the parent
+	// while an operation is still under way, and its drive can reopen the
+	// parent (ST-1, OW-5). Read it under WithTargetHeld, so no apply is created
+	// or claimed between the read and the held work's last statement.
+	UnsettledWorkOnTarget(ctx context.Context, database, dbType, environment string) (*UnsettledWork, error)
+
 	// ExpireRetryable transitions failed_retryable applies that exhausted their
 	// retry budget or recovery freshness window to permanent failed, settling
 	// their task and operation rows against that verdict. Returns the applies
@@ -1725,6 +1833,20 @@ type ApplyStore interface {
 	// terminal check refresh never landed. Returns at most limit applies, most
 	// recently updated first.
 	FindTerminalWithInProgressCheck(ctx context.Context, limit int) ([]*Apply, error)
+
+	// FindTerminalWithUnpublishedCheck returns GitHub-backed applies in a
+	// terminal state (stopped excluded) that are the newest apply for a
+	// target whose completed stored check state still carries an
+	// OutcomePublishToken: the outcome is stored, but no aggregate fold is
+	// known to have published it on the GitHub Check Run. A row qualifies
+	// once it has gone unchanged for settledFor, so a publisher still
+	// delivering the outcome is not raced, and only within
+	// UnpublishedOutcomeLookback of that write. Zero settledFor disables the
+	// floor. Returns at most limit applies with an ID above afterApplyID, in
+	// ID order, so a caller that passes the last ID of a full page and zero
+	// after a short one gives every owed row a turn, however many keep
+	// failing to publish. Zero afterApplyID starts from the first.
+	FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, afterApplyID int64, limit int) ([]*Apply, error)
 
 	// GetByPR returns all applies for a PR.
 	GetByPR(ctx context.Context, repo string, pr int) ([]*Apply, error)
@@ -2212,9 +2334,17 @@ const SummaryClaimStaleAfter = 2 * time.Minute
 // during a long GitHub outage still be posted once GitHub recovers.
 const MissingSummaryLookback = 24 * time.Hour
 
+// UnpublishedOutcomeLookback is how long after its outcome was stored a check
+// whose GitHub Check Run never showed that outcome stays eligible for terminal
+// check reconciliation. The window lets the outcome publish once a long GitHub
+// outage ends. Past it the Check Run keeps what it last showed, which for a
+// finished apply is still "in progress" and still blocks merge, until the next
+// fold of the PR's aggregate.
+const UnpublishedOutcomeLookback = 24 * time.Hour
+
 // PlanCommentStore tracks plan comments posted on PRs so a newer plan comment
 // for the same database can retire the ones it supersedes — minimizing a
-// comment whose head an apply owns, deleting one no apply acted on. Rows exist
+// comment an apply acted on, deleting one no apply acted on. Rows exist
 // only for comments actually posted; minimized_at and deleted_at are set only
 // after the corresponding GitHub call succeeded, so an unretired row is always
 // retried by the next supersede.
@@ -2231,6 +2361,13 @@ type PlanCommentStore interface {
 	// ascending. The caller decides which of them a newly posted comment
 	// supersedes.
 	ListUnretiredForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
+
+	// ListForSlot returns every comment recorded for a (repository,
+	// pull_request, database) slot, minimized and deleted ones included,
+	// ordered by id ascending. A caller reconstructing which comment the PR
+	// showed at an earlier moment needs the comments retired since, with the
+	// times they were retired.
+	ListForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
 
 	// ListUnretiredForRepoPR returns the comments neither minimized nor
 	// deleted for a whole pull request, across every database, ordered by id
@@ -2384,11 +2521,13 @@ type ApplyOperationStore interface {
 	//
 	// A remote apply this control plane did not start is the ordinary empty
 	// answer, not an error — another control plane or a direct engine run owns
-	// it, and there is no handle to offer. The correlation is read from the
-	// operation rows because a multi-operation apply has no single authoritative
-	// remote identifier; every operation carrying one remote apply id belongs to
-	// the same parent, so more than one parent matching means the correlation
-	// itself is broken and the store refuses to guess.
+	// it, and there is no handle to offer. A whole-apply drive records the
+	// remote identifier on the apply row, and an operation-scoped drive on each
+	// operation row, because a multi-operation apply has no single
+	// authoritative remote identifier, so both are read. Every row carrying one
+	// remote apply id belongs to the same parent, so more than one parent
+	// matching means the correlation itself is broken and the store refuses to
+	// guess.
 	ApplyIdentifierForRemoteApply(ctx context.Context, externalID string) (string, error)
 
 	// SaveEngineResumeState stores opaque engine resume state on the operation.
@@ -2470,9 +2609,11 @@ type ApplyOperationStore interface {
 	// re-leased without changing its state — recovering an in-flight cutover whose
 	// driver died, which carries no ordering gate.
 	//
-	// owner identifies the claiming driver and is required. Returns the claimed
-	// row, or nil if nothing is ready to cut over.
-	FindNextApplyOperationCutover(ctx context.Context, owner string) (*ApplyOperation, error)
+	// owner identifies the claiming driver and is required. opts carry the
+	// deployment caps (CapDeploymentDrivers) that also bound how many of a
+	// deployment's operations cut over at once. Returns the claimed row, or nil
+	// if nothing is ready to cut over.
+	FindNextApplyOperationCutover(ctx context.Context, owner string, opts ...OperationClaimOption) (*ApplyOperation, error)
 
 	// CutoverBlocker returns the earliest earlier operation of another rollout
 	// member (deployment, target) that holds the operation's cutover, or nil
@@ -2745,6 +2886,24 @@ type ControlRequestStore interface {
 	// write, so it must decide from the request it is given. The request's
 	// status and timestamps are left as they are.
 	UpdateMetadata(ctx context.Context, applyID int64, operation ControlOperation, update func(*ApplyControlRequest) ([]byte, error)) (found bool, err error)
+
+	// RecordCommandOnObserved records the operator command commandID on the
+	// apply's request for operation, the one the caller read at revision
+	// observed, when it is the latest command to reach that request
+	// (ApplyControlRequest.TakesControlCommand). The check and the write are
+	// made under the request's row lock and change only its metadata: the
+	// request keeps its status and revision, so recording a command never
+	// re-arms a request, and the driver that settles the request settles the
+	// same one that now answers one more command.
+	//
+	// A request that settled after the caller read it still records the
+	// command, so a re-send of the command finds the request settled
+	// (ApplyControlRequest.SettledByControlCommand); CommandRecord.Request
+	// carries its status for the caller to answer with. A request whose
+	// revision is no longer observed was re-armed by a later command and is
+	// never written: the outcome is CommandRevisionMoved. A commandID that
+	// names no command records nothing and is CommandKept.
+	RecordCommandOnObserved(ctx context.Context, applyID int64, operation ControlOperation, observed int64, commandID string) (CommandRecord, error)
 
 	// GetPending returns the pending request for an apply operation.
 	GetPending(ctx context.Context, applyID int64, operation ControlOperation) (*ApplyControlRequest, error)

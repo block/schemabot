@@ -27,6 +27,7 @@ type ApplyCmd struct {
 	SchemaDir    string        `short:"s" required:"" help:"Schema directory with schemabot.yaml and .sql files" name:"schema_dir"`
 	Environment  string        `short:"e" required:"" help:"Target environment"`
 	Target       string        `help:"Plan and apply only this rollout member of the environment: its target, or deployment/target when the name is ambiguous" name:"target"`
+	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first; apply again without --shard to finish; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -" name:"shard"`
 	Repository   string        `help:"Repository name (optional, for tracking)"`
 	PullRequest  int           `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
@@ -51,10 +52,18 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	deferDeploy := reviewsDeploy(cmd.DeferDeploy, cmd.Watch, cmd.Output)
 	cmd.Output = cmd.Output.forTerminal(watchTerminal())
 	if cmd.NoLock && cmd.Force {
-		return fmt.Errorf("--force requires locking to break an existing lock; remove --no-lock to use it")
+		return fmt.Errorf("--force requires locking to break an existing lock. Remove --no-lock to use it")
 	}
 	if cmd.NoLock && cmd.Yield {
-		return fmt.Errorf("--yield requires locking to release after completion; remove --no-lock to use it")
+		return fmt.Errorf("--yield requires locking to release after completion. Remove --no-lock to use it")
+	}
+	shards, err := normalizeShardNames(cmd.Shards)
+	if err != nil {
+		return err
+	}
+	cmd.Shards = shards
+	if err := refuseShardsOfPullRequest("apply", cmd.Environment, cmd.Shards, cmd.Repository, cmd.PullRequest); err != nil {
+		return err
 	}
 
 	// Load config from schema directory
@@ -102,7 +111,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 			// The apply refuses the members its rollout lists as needing
 			// attention or as refused, and shows every member's plan before
 			// it prompts.
-			storage.GroupsEngineExecution(cfg.Type, cmd.DeferCutover), cmd.Target, true)
+			storage.GroupsEngineExecution(cfg.Type, cmd.DeferCutover), client.PlanNarrowing{Target: cmd.Target, Shards: cmd.Shards}, true)
 		return planErr
 	})
 	if err != nil {
@@ -137,10 +146,10 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		if cmd.Output == OutputFormatJSON {
 			// JSON output prints no member list, so the error itself names
 			// each member and what it needs.
-			return fmt.Errorf("%d of %d rollout members cannot be applied as planned; resolve each one, then apply again: %s", len(rollout.Attention), rollout.Members, rolloutAttentionSummary(rollout.Attention))
+			return fmt.Errorf("%d of %d rollout members cannot be applied as planned. Resolve each one, then apply again: %s", len(rollout.Attention), rollout.Members, rolloutAttentionSummary(rollout.Attention))
 		}
 		templates.WriteRolloutAttention(templates.RolloutNoun(rollout), rollout.Attention)
-		return fmt.Errorf("%d of %d rollout members cannot be applied as planned; resolve each one listed above, then apply again", len(rollout.Attention), rollout.Members)
+		return fmt.Errorf("%d of %d rollout members cannot be applied as planned. Resolve each one listed above, then apply again", len(rollout.Attention), rollout.Members)
 	}
 
 	// Check if there are any changes (DDL or VSchema) on any rollout member
@@ -171,7 +180,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// so the server refuses --defer-cutover there; refusing it before the
 	// prompt saves confirming an apply that will not start.
 	if rollout := planResult.WholeRollout(); cmd.DeferCutover && rollout != nil && rollout.MultiTarget {
-		return fmt.Errorf("--defer-cutover is not supported on an apply to more than one target; apply again without --defer-cutover, or apply one target with --target")
+		return fmt.Errorf("--defer-cutover is not supported on an apply to more than one target. Apply again without --defer-cutover, or apply one target with --target")
 	}
 
 	// A targeted apply's preflight: the plan has resolved its member, and has
@@ -710,9 +719,9 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 	case state.IsState(curState, state.Apply.Stopped):
 		return fmt.Errorf("schema change was stopped during cutover")
 	case state.IsState(curState, state.Apply.Cancelled):
-		return fmt.Errorf("schema change was cancelled during cutover; start a new apply to retry")
+		return fmt.Errorf("schema change was cancelled during cutover. Start a new apply to retry")
 	case state.IsState(curState, state.Apply.Reverted):
-		return fmt.Errorf("schema change was reverted after cutover; start a new apply to make it again")
+		return fmt.Errorf("schema change was reverted after cutover. Start a new apply to make it again")
 	default:
 		return fmt.Errorf("schema change ended in state %s after cutover", curState)
 	}
@@ -720,8 +729,9 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 
 // blockUnsafeApply displays the plan and an error when unsafe changes are detected without --allow-unsafe.
 // A plan narrowed to one rollout member keeps its target in the retry command,
-// so following the advice re-runs the change on that member and not across the
-// whole rollout.
+// and a plan narrowed to some shards keeps its shards, so following the advice
+// re-runs the change on what the plan was narrowed to and not across the whole
+// rollout.
 //
 // A freeze in effect would refuse that retry next, so the retry also carries
 // --override: the operator's own reason when this command gave one, or a
@@ -735,6 +745,16 @@ func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, 
 	retry := []string{"apply", "-s", initShellArg(schemaDir), "-e", initShellArg(environment)}
 	if target != "" {
 		retry = append(retry, "--target", initShellArg(target))
+	}
+	if len(planResult.NarrowedToShards) > 0 {
+		// Each name is quoted on its own, so a comma, which the shell leaves
+		// alone, still separates them. The names are the server's echo, so
+		// each loses any control rune before it reaches the terminal.
+		shards := make([]string, len(planResult.NarrowedToShards))
+		for i, shard := range planResult.NarrowedToShards {
+			shards[i] = initShellArg(ui.TerminalSafeLine(shard))
+		}
+		retry = append(retry, "--shard="+strings.Join(shards, ","))
 	}
 	retry = append(retry, "--allow-unsafe")
 	switch {
@@ -826,10 +846,10 @@ func rolloutRefusalSummary(refused []*apitypes.PlanMemberRefusalResponse, enviro
 	entries := make([]string, 0, len(refused))
 	for _, r := range refused {
 		if r.Reason == apitypes.PlanMemberBlocked {
-			entries = append(entries, fmt.Sprintf("%s (%s; no apply runs it, so change the schema files)", r.Member, r.Detail))
+			entries = append(entries, fmt.Sprintf("%s (%s. No apply runs it, so change the schema files)", r.Member, r.Detail))
 			continue
 		}
-		entries = append(entries, fmt.Sprintf("%s (%s; run it with: %s)", r.Member, r.Detail, cliname.Command(narrowedApplyRerun(r, environment, schemaDir)...)))
+		entries = append(entries, fmt.Sprintf("%s (%s. Run it with: %s)", r.Member, r.Detail, cliname.Command(narrowedApplyRerun(r, environment, schemaDir)...)))
 	}
 	return strings.Join(entries, "; ")
 }

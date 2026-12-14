@@ -57,6 +57,24 @@ func (s *planCommentStore) ListUnretiredForSlot(ctx context.Context, repo string
 	return collectPlanComments(rows, fmt.Sprintf("%s#%d database %s", repo, pr, database))
 }
 
+// ListForSlot returns every comment recorded for a (repository, pull_request,
+// database) slot, retired ones included, ordered by id ascending.
+func (s *planCommentStore) ListForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*storage.PlanComment, error) {
+	repo = storage.CanonicalKey(repo)
+	database = storage.CanonicalKey(database)
+	databaseType = storage.CanonicalKey(databaseType)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+planCommentColumns+`
+		FROM plan_comments
+		WHERE repository = ? AND pull_request = ? AND database_name = ? AND database_type = ?
+		ORDER BY id
+	`, repo, pr, database, databaseType)
+	if err != nil {
+		return nil, fmt.Errorf("query plan comments for %s#%d database %s: %w", repo, pr, database, err)
+	}
+	return collectPlanComments(rows, fmt.Sprintf("%s#%d database %s", repo, pr, database))
+}
+
 // ListUnretiredForRepoPR returns the comments neither minimized nor deleted
 // for a whole pull request, across every database, ordered by id ascending.
 // The slot query above answers "what did this database's newest comment

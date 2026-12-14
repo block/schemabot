@@ -64,8 +64,23 @@ func TestErrorDetailMarkdown(t *testing.T) {
 		},
 		{
 			name: "HTML is still escaped",
-			in:   `<b>bold</b> & 'single' "double"`,
-			want: "&lt;b&gt;bold&lt;/b&gt; &amp; &#39;single&#39; &#34;double&#34;",
+			in:   `<b>bold</b> & 'single' "double quoted"`,
+			want: "&lt;b&gt;bold&lt;/b&gt; &amp; &#39;single&#39; &#34;double quoted&#34;",
+		},
+		{
+			name: "a quoted identifier reads as code",
+			in:   "existing rows in \"orders\" hold `NULL` in column \"coupon_code\"",
+			want: "existing rows in `orders` hold `NULL` in column `coupon_code`",
+		},
+		{
+			name: "a quoted schema-qualified name reads as code",
+			in:   `index "public"."users_email_idx" was not built`,
+			want: "index `public`.`users_email_idx` was not built",
+		},
+		{
+			name: "an identifier inside a code span is left as written",
+			in:   "list them with `SELECT * FROM \"orders\" LIMIT 20`",
+			want: "list them with `SELECT * FROM \"orders\" LIMIT 20`",
 		},
 		{
 			name: "a character reference stays text",
@@ -275,7 +290,6 @@ var escapesOfNonErrorText = map[string]string{
 	"writeShardStatuses: html.EscapeString(g.label)":                                    "a status label SchemaBot writes",
 	"shardStatusCell: html.EscapeString(s.Label)":                                       "a status label SchemaBot writes",
 	"writeExemptTablesGroup: html.EscapeString(capitalizeFirst(env))":                   "an environment name from config",
-	"writeExemptTablesGroup: html.EscapeString(flattenIdentifier(group.Namespace))":     "a namespace name from the target's catalog",
 	"exemptCauseHTML: html.EscapeString(cause.Text)":                                    "wording SchemaBot writes for a known exemption reason",
 	"exemptCauseHTML: html.EscapeString(cause.Setting)":                                 "a configuration key SchemaBot names",
 	"summaryCode: html.EscapeString(flattenIdentifier(name))":                           "an identifier set in a code element",

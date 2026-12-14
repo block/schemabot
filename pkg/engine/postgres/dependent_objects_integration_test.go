@@ -32,7 +32,7 @@ func TestEnginePlanBlocksADropOfAColumnAPublicationNames(t *testing.T) {
 	change := plan.Changes[0].TableChanges[0]
 	assert.Equal(t, "ALTER TABLE public.orders DROP note", change.DDL)
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
-	assert.Equal(t, `statement for table "orders" is refused: it drops a column that publication "orders_pub" names in a column list or row filter, which PostgreSQL refuses; take the column out of the publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, then plan again`, change.ModeReason)
+	assert.Equal(t, `statement for table "orders" is refused: it drops a column that publication "orders_pub" names in a column list or row filter, which PostgreSQL refuses. Take the column out of the publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, then plan again`, change.ModeReason)
 }
 
 // A publication that names a column in its column list is created after the
@@ -62,7 +62,7 @@ func TestEngineApplyDropOfAColumnAPublicationNames(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.False(t, outcomes[0].Retryable, "the reviewed plan no longer matches the target, so a retry meets the same refusal")
-	assert.Equal(t, `the object the planned drop on "orders" removes changed after planning; re-plan against the current schema`, outcomes[0].ErrorMessage)
+	assert.Equal(t, `the object the planned drop on "orders" removes changed after planning. Re-plan against the current schema`, outcomes[0].ErrorMessage)
 
 	var columns int
 	require.NoError(t, db.QueryRowContext(t.Context(),

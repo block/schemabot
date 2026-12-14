@@ -262,13 +262,13 @@ type beforeCutoverJoinControlStore struct {
 	beforeJoin func(ctx context.Context, applyID int64) error
 }
 
-func (s *beforeCutoverJoinControlStore) UpdateMetadata(ctx context.Context, applyID int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+func (s *beforeCutoverJoinControlStore) RecordCommandOnObserved(ctx context.Context, applyID int64, op storage.ControlOperation, observed int64, commandID string) (storage.CommandRecord, error) {
 	if op == storage.ControlOperationCutover {
 		if err := s.beforeJoin(ctx, applyID); err != nil {
-			return false, err
+			return storage.CommandRecord{}, err
 		}
 	}
-	return s.memoryControlRequestStore.UpdateMetadata(ctx, applyID, op, update)
+	return s.memoryControlRequestStore.RecordCommandOnObserved(ctx, applyID, op, observed, commandID)
 }
 
 // A second comment reads the first comment's cutover as pending, and the
@@ -337,7 +337,7 @@ func TestExecuteCutover_JoinLeavesACutoverReArmedSinceTheRead(t *testing.T) {
 	assert.Equal(t, readRevision+1, stored.Revision)
 	recorded, err := stored.ControlCommandID()
 	require.NoError(t, err)
-	assert.Empty(t, recorded, "the re-armed cutover keeps the metadata its own sender gave it")
+	assert.Equal(t, first, recorded, "the re-armed cutover keeps the command it carried and does not take the joining one")
 }
 
 // A command that cannot be recorded on the pending cutover it joins is an

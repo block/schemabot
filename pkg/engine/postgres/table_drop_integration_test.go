@@ -117,7 +117,7 @@ func TestEngineApplyRefusesATableDropWhoseTableChangedAfterReview(t *testing.T) 
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.False(t, outcomes[0].Retryable, "a retry would meet the same changed table")
-	assert.Contains(t, outcomes[0].ErrorMessage, `the object the planned drop on "legacy_users" removes changed after planning; re-plan against the current schema`)
+	assert.Contains(t, outcomes[0].ErrorMessage, `the object the planned drop on "legacy_users" removes changed after planning. Re-plan against the current schema`)
 	assert.True(t, testutil.PostgresTableExists(t, db, "public", "legacy_users"), "the changed table must be left in place")
 }
 
@@ -196,7 +196,7 @@ func TestEnginePlanBlocksATableDropTheRoleCannotRun(t *testing.T) {
 	changes := planUndeclared(t, limitedRoleDSN(t, dsn, "table_drop_privilege_plan")).Changes[0].TableChanges
 	require.Len(t, changes, 1)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-	assert.Contains(t, changes[0].ModeReason, "the engine role cannot drop it, because only the table's owner can drop a table")
+	assert.Contains(t, changes[0].ModeReason, "The engine role cannot drop it, because only the table's owner can drop a table")
 	assert.Contains(t, changes[0].ModeReason, `provision with: GRANT "app_owner" TO "drop_limited"`, "the provisioning statement grants the owner's access to the engine role")
 }
 
@@ -216,7 +216,7 @@ func TestEngineApplyRefusesATableDropTheRoleCannotRun(t *testing.T) {
 	outcomes := applyPlannedSteps(t, New(), limitedRoleDSN(t, dsn, "table_drop_privilege"), result)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
-	assert.Contains(t, outcomes[0].ErrorMessage, `provision with: GRANT "app_owner" TO "drop_limited"`)
+	assert.Contains(t, outcomes[0].ErrorMessage, `Provision with: GRANT "app_owner" TO "drop_limited"`)
 	assert.Equal(t, "1", outcomes[0].Metadata["steps_total"], "the refused drop reports the one step it would have run")
 	assert.True(t, testutil.PostgresTableExists(t, db, "public", "legacy_users"))
 }
@@ -363,7 +363,7 @@ func TestEnginePlanBlocksATableDropADeclaredForeignKeyReferences(t *testing.T) {
 			}
 			require.NotNil(t, usersDrop, "the undeclared table is planned as a drop")
 			assert.Equal(t, engine.ExecutionModeBlocked, usersDrop.ExecutionMode)
-			assert.Contains(t, usersDrop.ModeReason, `the schema file of table "orders" declares a foreign key that references it, so PostgreSQL refuses to drop it`)
+			assert.Contains(t, usersDrop.ModeReason, `The schema file of table "orders" declares a foreign key that references it, so PostgreSQL refuses to drop it`)
 		})
 	}
 }

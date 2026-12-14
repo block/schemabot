@@ -173,7 +173,7 @@ func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 	return check, ok
 }
 
-// detailWithFinder joins a row fault's cause, the clause handing the owner
+// detailWithFinder joins a row fault's cause, the sentence handing the owner
 // the finder query, and the fix into the failure's detail. Every surface
 // sanitizes and clamps the detail, so the clause stays only when the query
 // comes through as the query it is, with the fix after it: one that the
@@ -187,11 +187,11 @@ func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 // owner still learns how to find the rows; an empty fallback leaves the cause
 // and fix to name them.
 func detailWithFinder(cause, finder, fallback, fix string, budget int) string {
+	clause := ". List them with `" + finder + "`"
 	plain := sanitizeReasonText(cause + fallback + fix)
 	if finder == "" || strings.Contains(finder, "`") {
 		return plain
 	}
-	clause := "; list them with `" + finder + "`"
 	full := sanitizeReasonText(cause + clause + fix)
 	if len([]rune(full)) > budget || !strings.Contains(presentation.RedactError(full, budget), clause) {
 		slog.Debug("finder query left out of the row fault detail: it does not reach the surfaces intact", "finder", finder)

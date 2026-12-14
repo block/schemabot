@@ -1369,6 +1369,35 @@ func TestFindAllConfigsTruncatedTreeFallsBackToConfigDirHints(t *testing.T) {
 	assert.Empty(t, result.InvalidConfigs)
 }
 
+// The repository tree is truncated and the configured schema directory is
+// itself too large for GitHub to list. Discovery cannot bound where a config
+// may live, so it fails as config discovery, whose remedy is an operator
+// narrowing allowed_dirs, rather than as a schema-file listing the author
+// could fix by moving files.
+func TestFindAllConfigsTruncatedTreeFailsAsDiscoveryWhenHintDirIsTruncated(t *testing.T) {
+	client, mux := setupConfigTestGitHubServer(t)
+	// Every recursive listing, of the repository and of apps, is truncated.
+	for _, tree := range []string{"abc123", "tree-apps"} {
+		mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/"+tree, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("recursive") == "1" {
+				require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"truncated": true, "tree": []any{}}))
+				return
+			}
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": []any{
+				map[string]any{"path": "apps", "type": "tree", "sha": "tree-apps"},
+			}}))
+		})
+	}
+
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ic.SetConfigDirHints(widgetsConfigDirHints(t, "apps"))
+
+	_, err := ic.FindAllConfigs(t.Context(), "octocat/hello-world", "abc123")
+
+	require.ErrorIs(t, err, ErrConfigDiscoveryTruncated)
+	assert.ErrorIs(t, err, ErrGitTreeTruncated)
+}
+
 func TestFindAllConfigsTruncatedTreeFindsConfigNestedBelowHintDir(t *testing.T) {
 	client, mux := setupConfigTestGitHubServer(t)
 	registerTruncatedRepoWithSchemaSubtree(t, mux, []map[string]any{
@@ -1697,6 +1726,39 @@ func TestFetchConfigRejectsUnusableExclusionEntries(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.want)
 		})
 	}
+}
+
+// A schemabot.yaml can carry the database's agent policy. The server reads it
+// like any other key and does not act on it, and refuses one an agent could
+// misread at the commit that carries it, so the team sees the mistake on its
+// pull request instead of an agent guessing.
+func TestFetchConfigReadsAndValidatesTheAgentPolicy(t *testing.T) {
+	t.Run("accepts a policy", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml",
+			"database: orders\ntype: mysql\nagents:\n  apply:\n    environments:\n      - staging\n    when:\n      - approved\n      - checks_passed\n")
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		config, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
+
+		require.NoError(t, err)
+		require.NotNil(t, config.Agents)
+		require.NotNil(t, config.Agents.Apply)
+		assert.Equal(t, []string{"staging"}, config.Agents.Apply.Environments)
+		assert.Equal(t, []string{"approved", "checks_passed"}, config.Agents.Apply.When)
+	})
+
+	t.Run("refuses an unknown condition", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml",
+			"database: orders\ntype: mysql\nagents:\n  apply:\n    environments:\n      - production\n    when:\n      - reviewed\n")
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		_, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
+
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		assert.Contains(t, err.Error(), `invalid schemabot.yaml at schema/schemabot.yaml: agents.apply.when has unknown condition "reviewed"`)
+	})
 }
 
 // A schemabot.yaml that was read and is not a valid config is the answer for

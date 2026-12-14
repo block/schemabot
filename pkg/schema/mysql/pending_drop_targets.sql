@@ -1,0 +1,20 @@
+CREATE TABLE `pending_drop_targets` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `pending_drop_id` bigint unsigned NOT NULL,
+  `deployment` varchar(255) NOT NULL,
+  `target` varchar(255) NOT NULL DEFAULT '',
+  `operation_key` varchar(255) NOT NULL DEFAULT '',
+  `source_schema` varchar(255) NOT NULL DEFAULT '',
+  `quarantine_table` varchar(64) NOT NULL DEFAULT '',
+  `quarantined_at` datetime(3) DEFAULT NULL,
+  `retention_seconds` bigint NOT NULL DEFAULT '0',
+  `state` varchar(32) NOT NULL,
+  `outcome` varchar(255) NOT NULL DEFAULT '',
+  `outcome_at` datetime DEFAULT NULL,
+  `record_pruned_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `idx_pending_drop_target` (`pending_drop_id`,`deployment`,`target`,`operation_key`),
+  KEY `idx_pending_drop_target_state` (`state`,`pending_drop_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci

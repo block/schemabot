@@ -30,6 +30,14 @@ func (s *emptyStorage) Checks() storage.CheckStore {
 	return &emptyCheckStore{}
 }
 
+// emptyStorageWriteCutoff is the write cutoff every emptyStorage reports. Its
+// fake rows carry no updated_at, so all of them were written before it.
+var emptyStorageWriteCutoff = time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+func (s *emptyStorage) WriteCutoff(context.Context) (time.Time, error) {
+	return emptyStorageWriteCutoff, nil
+}
+
 func (s *emptyStorage) Applies() storage.ApplyStore {
 	return &emptyApplyStore{}
 }
@@ -109,6 +117,10 @@ func (s *emptyApplyStore) FindMissingSummaryComment(context.Context, time.Durati
 }
 
 func (s *emptyApplyStore) FindTerminalWithInProgressCheck(context.Context, int) ([]*storage.Apply, error) {
+	return nil, nil
+}
+
+func (s *emptyApplyStore) FindTerminalWithUnpublishedCheck(context.Context, time.Duration, int64, int) ([]*storage.Apply, error) {
 	return nil, nil
 }
 

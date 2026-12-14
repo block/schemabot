@@ -120,9 +120,9 @@ func planProblemLocation(problem engine.PlanProblem) string {
 	file := flattenIdentifier(problem.File)
 	switch {
 	case file != "" && problem.Line > 0:
-		return fmt.Sprintf("%s, line %d", inlineCode(file), problem.Line)
+		return fmt.Sprintf("%s, line %d", ui.CodeSpan(file), problem.Line)
 	case file != "":
-		return inlineCode(file)
+		return ui.CodeSpan(file)
 	case problem.Line > 0:
 		return fmt.Sprintf("Line %d", problem.Line)
 	default:

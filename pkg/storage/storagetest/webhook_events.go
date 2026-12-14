@@ -418,6 +418,47 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		assert.Nil(t, reopened.CompletedAt)
 	})
 
+	// Each reopen resets the attempt count, so the row keeps its own count of
+	// reopens. It survives every reopen and every finish, which is what lets
+	// the driver bound how many attempt budgets a delivery spends in total. A
+	// duplicate of a delivery still in flight is not a reopen and is not
+	// counted.
+	t.Run("Create_CountsEveryReopen", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		createEvent(t, store, newEvent("delivery-reopen-count"))
+		created, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-reopen-count")
+		require.NoError(t, err)
+		require.NotNil(t, created)
+		assert.Zero(t, created.Reopens, "a fresh delivery has not been reopened")
+
+		inserted, err := store.WebhookEvents().Create(ctx, newEvent("delivery-reopen-count"))
+		require.NoError(t, err)
+		require.False(t, inserted, "a duplicate of a pending delivery is deduplicated")
+
+		for reopen := 1; reopen <= 3; reopen++ {
+			claimed := claimExpecting(t, store, "delivery-reopen-count")
+			require.Equal(t, reopen-1, claimed.Reopens, "the claim carries the reopen count to the driver")
+			if reopen%2 == 0 {
+				require.NoError(t, store.WebhookEvents().MarkFailedPermanent(ctx, claimed.ID, claimed.LeaseToken, "dead-lettered"))
+			} else {
+				require.NoError(t, store.WebhookEvents().MarkFailed(ctx, claimed.ID, claimed.LeaseToken, "attempts exhausted", nil))
+			}
+
+			inserted, err := store.WebhookEvents().Create(ctx, newEvent("delivery-reopen-count"))
+			require.NoError(t, err)
+			require.True(t, inserted)
+
+			reopened, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-reopen-count")
+			require.NoError(t, err)
+			require.NotNil(t, reopened)
+			assert.Equal(t, storage.WebhookEventPending, reopened.State)
+			assert.Zero(t, reopened.Attempts, "a reopen starts a fresh attempt budget")
+			assert.Equal(t, reopen, reopened.Reopens)
+		}
+	})
+
 	t.Run("ConcurrentClaim_SingleClaimerWins", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -759,6 +800,259 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 
 		_, err = store.WebhookEvents().RecordQuotaWaitNote(ctx, reopened.ID+1000, reopened.LeaseToken)
 		require.ErrorIs(t, err, storage.ErrWebhookEventNotFound)
+	})
+
+	rollbackPlan := storage.WebhookCommandPlan{
+		PlanID:    "plan-p1",
+		LockOwner: "block/example#123",
+	}
+
+	// A command records the plan it pinned, then that it is about to post the
+	// plan comment and which kind of comment it is, then the posted comment's
+	// ID, then that it handed the plan over to an apply. A later claim of the
+	// same delivery sees all of it, which is what lets a re-drive tell whether
+	// its plan comment reached the PR and whether it may already have created
+	// the apply. Recording a plan again starts the comment progress and
+	// hand-over over, and a Redeliver reopen clears everything.
+	t.Run("CommandProgress_RoundTripsAcrossClaims", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		events := store.WebhookEvents()
+
+		createEvent(t, store, newEvent("delivery-command-progress"))
+		first := claimExpecting(t, store, "delivery-command-progress")
+		assert.Nil(t, first.CommandProgress, "a fresh delivery has recorded no plan")
+		require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken, storage.WebhookCommandCommentPendingConfirmation), storage.ErrWebhookCommandPlanNotRecorded,
+			"a comment cannot be marked before its plan is recorded")
+		require.ErrorIs(t, events.MarkCommandHandedOver(ctx, first.ID, first.LeaseToken), storage.ErrWebhookCommandPlanNotRecorded,
+			"a hand-over cannot be marked before its plan is recorded")
+		require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 4242), storage.ErrWebhookCommandPlanNotRecorded)
+		unmarked, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
+		require.NoError(t, err)
+		assert.Nil(t, unmarked.CommandProgress, "the refused marks left nothing on the row")
+
+		require.NoError(t, events.RecordCommandPlan(ctx, first.ID, first.LeaseToken, rollbackPlan))
+		loaded, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
+		require.NoError(t, err)
+		require.NotNil(t, loaded.CommandProgress)
+		assert.Equal(t, rollbackPlan, loaded.CommandProgress.WebhookCommandPlan)
+		assert.Nil(t, loaded.CommandProgress.CommentPostingAt)
+		assert.Nil(t, loaded.CommandProgress.CommentPostedAt)
+		assert.Zero(t, loaded.CommandProgress.CommentID)
+		assert.Empty(t, loaded.CommandProgress.CommentKind)
+		assert.Nil(t, loaded.CommandProgress.HandedOverAt)
+
+		require.Error(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken, ""), "a comment kind is required")
+		require.Error(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken, "rollback_plan"), "an unknown comment kind is refused")
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken, storage.WebhookCommandCommentPendingConfirmation))
+		loaded, err = events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
+		require.NoError(t, err)
+		require.NotNil(t, loaded.CommandProgress)
+		assert.NotNil(t, loaded.CommandProgress.CommentPostingAt, "the post is recorded as attempted")
+		assert.Nil(t, loaded.CommandProgress.CommentPostedAt, "an attempted post is not a posted comment")
+		assert.Zero(t, loaded.CommandProgress.CommentID)
+		assert.Equal(t, storage.WebhookCommandCommentPendingConfirmation, loaded.CommandProgress.CommentKind)
+
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken, storage.WebhookCommandCommentAutomaticApply))
+		loaded, err = events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
+		require.NoError(t, err)
+		require.NotNil(t, loaded.CommandProgress)
+		assert.Equal(t, storage.WebhookCommandCommentAutomaticApply, loaded.CommandProgress.CommentKind,
+			"the latest attempt to post names the comment")
+
+		require.NoError(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 4242))
+		require.NoError(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 4242),
+			"repeating the write under the same claim is a no-op, not a lost lease")
+		require.Error(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 0), "a comment ID must be positive")
+		require.NoError(t, events.MarkCommandHandedOver(ctx, first.ID, first.LeaseToken))
+		require.NoError(t, events.MarkCommandHandedOver(ctx, first.ID, first.LeaseToken),
+			"repeating the hand-over under the same claim is not a lost lease")
+
+		past := time.Now().UTC().Add(-time.Hour)
+		require.NoError(t, events.MarkFailed(ctx, first.ID, first.LeaseToken, "re-drive", &past))
+		second := claimExpecting(t, store, "delivery-command-progress")
+		require.NotNil(t, second.CommandProgress, "the next claim carries what the earlier attempt recorded")
+		assert.Equal(t, rollbackPlan, second.CommandProgress.WebhookCommandPlan)
+		assert.NotNil(t, second.CommandProgress.CommentPostingAt)
+		assert.NotNil(t, second.CommandProgress.CommentPostedAt)
+		assert.Equal(t, int64(4242), second.CommandProgress.CommentID)
+		assert.Equal(t, storage.WebhookCommandCommentAutomaticApply, second.CommandProgress.CommentKind)
+		assert.NotNil(t, second.CommandProgress.HandedOverAt, "the next claim sees the hand-over to the apply")
+
+		replanned := storage.WebhookCommandPlan{PlanID: "plan-p2", LockOwner: "block/example#123"}
+		require.NoError(t, events.RecordCommandPlan(ctx, second.ID, second.LeaseToken, replanned))
+		loaded, err = events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
+		require.NoError(t, err)
+		require.NotNil(t, loaded.CommandProgress)
+		assert.Equal(t, replanned, loaded.CommandProgress.WebhookCommandPlan, "a re-recorded plan replaces the earlier one")
+		assert.Nil(t, loaded.CommandProgress.CommentPostingAt, "a newly recorded plan has no comment yet")
+		assert.Nil(t, loaded.CommandProgress.CommentPostedAt)
+		assert.Zero(t, loaded.CommandProgress.CommentID)
+		assert.Empty(t, loaded.CommandProgress.CommentKind, "a newly recorded plan has no comment kind")
+		assert.Nil(t, loaded.CommandProgress.HandedOverAt, "a newly recorded plan has not been handed over")
+
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, second.ID, second.LeaseToken, storage.WebhookCommandCommentAutomaticApply))
+		require.NoError(t, events.MarkCommandHandedOver(ctx, second.ID, second.LeaseToken))
+		require.NoError(t, events.MarkCompleted(ctx, second.ID, second.LeaseToken))
+		inserted, err := events.Create(ctx, newEvent("delivery-command-progress"))
+		require.NoError(t, err)
+		require.True(t, inserted, "Redeliver reopens the completed delivery")
+		reopened := claimExpecting(t, store, "delivery-command-progress")
+		assert.Nil(t, reopened.CommandProgress, "the reopen clears the recorded plan, comment progress, and hand-over")
+		require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandCommentPendingConfirmation), storage.ErrWebhookCommandPlanNotRecorded,
+			"the reopened delivery records a plan before it marks a comment")
+		require.ErrorIs(t, events.MarkCommandHandedOver(ctx, reopened.ID, reopened.LeaseToken), storage.ErrWebhookCommandPlanNotRecorded,
+			"the reopened delivery records a plan before it marks a hand-over")
+
+		require.Error(t, events.RecordCommandPlan(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandPlan{LockOwner: "block/example#123"}),
+			"a plan ID is required")
+		require.Error(t, events.RecordCommandPlan(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandPlan{PlanID: "plan-p3"}),
+			"a lock owner is required")
+	})
+
+	// An attempt whose lease expired and was reclaimed by another driver can
+	// no longer record a plan or comment progress: each write under its stale
+	// token returns ErrWebhookEventLeaseLost and leaves what the current
+	// claimant recorded unchanged. Refusing MarkCommandCommentPosting is what
+	// stops the displaced attempt from posting its plan comment.
+	t.Run("CommandProgress_StaleTokenChangesNothing", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		events := store.WebhookEvents()
+
+		createEvent(t, store, newEvent("delivery-command-fence"))
+		displaced, err := events.FindNext(ctx, "driver-a", time.Millisecond)
+		require.NoError(t, err)
+		require.NotNil(t, displaced)
+		var current *storage.WebhookEvent
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			current, err = events.FindNext(ctx, "driver-b", time.Minute)
+			if !assert.NoError(collect, err) {
+				return
+			}
+			assert.NotNil(collect, current)
+		}, pollDeadline, pollInterval)
+		require.Equal(t, displaced.ID, current.ID)
+		require.NotEqual(t, displaced.LeaseToken, current.LeaseToken)
+
+		currentPlan := storage.WebhookCommandPlan{PlanID: "plan-p2", LockOwner: "block/example#123"}
+		require.NoError(t, events.RecordCommandPlan(ctx, current.ID, current.LeaseToken, currentPlan))
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, current.ID, current.LeaseToken, storage.WebhookCommandCommentPendingConfirmation))
+		require.NoError(t, events.MarkCommandCommentPosted(ctx, current.ID, current.LeaseToken, 2002))
+		before, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-fence")
+		require.NoError(t, err)
+		require.NotNil(t, before.CommandProgress)
+
+		require.ErrorIs(t, events.RecordCommandPlan(ctx, displaced.ID, displaced.LeaseToken, rollbackPlan), storage.ErrWebhookEventLeaseLost)
+		require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, displaced.ID, displaced.LeaseToken, storage.WebhookCommandCommentAutomaticApply), storage.ErrWebhookEventLeaseLost)
+		require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, displaced.ID, displaced.LeaseToken, 1001), storage.ErrWebhookEventLeaseLost)
+		require.ErrorIs(t, events.MarkCommandHandedOver(ctx, displaced.ID, displaced.LeaseToken), storage.ErrWebhookEventLeaseLost,
+			"a displaced attempt cannot hand the plan over, so it never creates the apply")
+
+		after, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-fence")
+		require.NoError(t, err)
+		require.NotNil(t, after.CommandProgress)
+		assert.Equal(t, currentPlan, after.CommandProgress.WebhookCommandPlan)
+		assert.Equal(t, int64(2002), after.CommandProgress.CommentID)
+		assert.Equal(t, storage.WebhookCommandCommentPendingConfirmation, after.CommandProgress.CommentKind,
+			"the stale posting mark did not rename the comment")
+		assert.Nil(t, after.CommandProgress.HandedOverAt, "the stale hand-over changed nothing")
+		require.NotNil(t, after.CommandProgress.CommentPostingAt, "the stale plan record did not clear the comment progress")
+		require.NotNil(t, after.CommandProgress.CommentPostedAt, "the stale plan record did not clear the comment progress")
+		assert.WithinDuration(t, *before.CommandProgress.CommentPostingAt, *after.CommandProgress.CommentPostingAt, 0)
+		assert.WithinDuration(t, *before.CommandProgress.CommentPostedAt, *after.CommandProgress.CommentPostedAt, 0)
+
+		missingID := current.ID + 1000
+		require.ErrorIs(t, events.RecordCommandPlan(ctx, missingID, current.LeaseToken, currentPlan), storage.ErrWebhookEventNotFound)
+		require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, missingID, current.LeaseToken, storage.WebhookCommandCommentPendingConfirmation), storage.ErrWebhookEventNotFound)
+		require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, missingID, current.LeaseToken, 2002), storage.ErrWebhookEventNotFound)
+		require.ErrorIs(t, events.MarkCommandHandedOver(ctx, missingID, current.LeaseToken), storage.ErrWebhookEventNotFound)
+	})
+
+	// A command that moves on from its recorded plan clears it, so a later
+	// claim finds no record and starts the command afresh. Only the current
+	// claimant can clear it: a displaced attempt's stale token changes
+	// nothing, and a row that is gone reports not found.
+	t.Run("ClearCommandPlan_FencedByLease", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		events := store.WebhookEvents()
+
+		createEvent(t, store, newEvent("delivery-command-clear"))
+		displaced, err := events.FindNext(ctx, "driver-a", time.Millisecond)
+		require.NoError(t, err)
+		require.NotNil(t, displaced)
+		var current *storage.WebhookEvent
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			current, err = events.FindNext(ctx, "driver-b", time.Minute)
+			if !assert.NoError(collect, err) {
+				return
+			}
+			assert.NotNil(collect, current)
+		}, pollDeadline, pollInterval)
+		require.Equal(t, displaced.ID, current.ID)
+
+		require.NoError(t, events.RecordCommandPlan(ctx, current.ID, current.LeaseToken, rollbackPlan))
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, current.ID, current.LeaseToken, storage.WebhookCommandCommentPendingConfirmation))
+		require.NoError(t, events.MarkCommandCommentPosted(ctx, current.ID, current.LeaseToken, 5005))
+		require.NoError(t, events.MarkCommandHandedOver(ctx, current.ID, current.LeaseToken))
+
+		require.ErrorIs(t, events.ClearCommandPlan(ctx, displaced.ID, displaced.LeaseToken), storage.ErrWebhookEventLeaseLost)
+		kept, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-clear")
+		require.NoError(t, err)
+		require.NotNil(t, kept.CommandProgress, "a stale token leaves the record in place")
+		assert.Equal(t, rollbackPlan, kept.CommandProgress.WebhookCommandPlan)
+		assert.Equal(t, int64(5005), kept.CommandProgress.CommentID)
+		assert.Equal(t, storage.WebhookCommandCommentPendingConfirmation, kept.CommandProgress.CommentKind)
+		assert.NotNil(t, kept.CommandProgress.HandedOverAt, "a stale token leaves the hand-over in place")
+
+		require.NoError(t, events.ClearCommandPlan(ctx, current.ID, current.LeaseToken))
+		require.NoError(t, events.ClearCommandPlan(ctx, current.ID, current.LeaseToken),
+			"clearing again under the same claim is a no-op, not a lost lease")
+		cleared, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-clear")
+		require.NoError(t, err)
+		assert.Nil(t, cleared.CommandProgress, "the current claimant's clear removes the plan, comment progress, and hand-over")
+
+		past := time.Now().UTC().Add(-time.Hour)
+		require.NoError(t, events.MarkFailed(ctx, current.ID, current.LeaseToken, "re-drive", &past))
+		next := claimExpecting(t, store, "delivery-command-clear")
+		assert.Nil(t, next.CommandProgress, "the next claim finds no record")
+
+		require.ErrorIs(t, events.ClearCommandPlan(ctx, next.ID+1000, next.LeaseToken), storage.ErrWebhookEventNotFound)
+	})
+
+	// The command progress lives on the delivery's row, so the retention
+	// purge that deletes a finished row deletes its progress with it and
+	// leaves nothing behind for a later delivery to read.
+	t.Run("CommandProgress_DeletedWithTheRow", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		events := store.WebhookEvents()
+
+		createEvent(t, store, &storage.WebhookEvent{
+			DeliveryID:  "delivery-command-purge",
+			Event:       "issue_comment",
+			Action:      "created",
+			Repository:  "block/example",
+			PullRequest: 123,
+			Payload:     []byte(`{}`),
+			ReceivedAt:  time.Now().UTC().Add(-2 * time.Hour),
+		})
+		claimed := claimExpecting(t, store, "delivery-command-purge")
+		require.NoError(t, events.RecordCommandPlan(ctx, claimed.ID, claimed.LeaseToken, rollbackPlan))
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, claimed.ID, claimed.LeaseToken, storage.WebhookCommandCommentAutomaticApply))
+		require.NoError(t, events.MarkCommandCommentPosted(ctx, claimed.ID, claimed.LeaseToken, 3003))
+		require.NoError(t, events.MarkCommandHandedOver(ctx, claimed.ID, claimed.LeaseToken))
+		require.NoError(t, events.MarkCompleted(ctx, claimed.ID, claimed.LeaseToken))
+
+		deleted, _, err := events.DeleteTerminalOlderThan(ctx, time.Hour, 10, storage.WebhookEventPurgeCursor{})
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+		gone, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-purge")
+		require.NoError(t, err)
+		assert.Nil(t, gone, "the purge took the row and its command progress")
+		require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, claimed.ID, claimed.LeaseToken, 3003), storage.ErrWebhookEventNotFound)
+		require.ErrorIs(t, events.MarkCommandHandedOver(ctx, claimed.ID, claimed.LeaseToken), storage.ErrWebhookEventNotFound)
 	})
 
 	// A dead-lettered delivery is terminal and sticky: MarkFailedPermanent
@@ -1491,6 +1785,31 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		store := h.NewUnreachableStorage(t)
 		_, err := store.WebhookEvents().RecordQuotaWaitNote(t.Context(), 1, "token")
 		require.Error(t, err)
+	})
+
+	t.Run("RecordCommandPlan_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		require.Error(t, store.WebhookEvents().RecordCommandPlan(t.Context(), 1, "token", rollbackPlan))
+	})
+
+	t.Run("ClearCommandPlan_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		require.Error(t, store.WebhookEvents().ClearCommandPlan(t.Context(), 1, "token"))
+	})
+
+	t.Run("MarkCommandCommentPosting_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		require.Error(t, store.WebhookEvents().MarkCommandCommentPosting(t.Context(), 1, "token", storage.WebhookCommandCommentPendingConfirmation))
+	})
+
+	t.Run("MarkCommandCommentPosted_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		require.Error(t, store.WebhookEvents().MarkCommandCommentPosted(t.Context(), 1, "token", 1))
+	})
+
+	t.Run("MarkCommandHandedOver_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		require.Error(t, store.WebhookEvents().MarkCommandHandedOver(t.Context(), 1, "token"))
 	})
 
 	t.Run("MarkFailedPermanent_DBError", func(t *testing.T) {

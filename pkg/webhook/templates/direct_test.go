@@ -223,13 +223,13 @@ func TestRenderBlockedChangesApplyRejected(t *testing.T) {
 			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY"},
 		}},
 		BlockedChanges: []BlockedChangeData{
-			{Table: "users", Reason: "dropping primary key is not supported; direct execution is enabled but the table has ~2,400,000 rows, above the configured limit of 1,000,000"},
+			{Table: "users", Reason: "dropping primary key is not supported. Direct execution only changes tables up to 1,000,000 rows. Raise `direct_execution.max_table_rows` to change a table this size, then plan again."},
 		},
 	})
 
 	assert.Contains(t, out, "**⛔ Apply rejected**: 1 planned change the engine refuses to execute")
 	assert.Contains(t, out, "`users`: dropping primary key is not supported")
-	assert.Contains(t, out, "above the configured limit of 1,000,000")
+	assert.Contains(t, out, "Direct execution only changes tables up to 1,000,000 rows.")
 	assert.NotContains(t, out, "--allow-unsafe", "a guaranteed failure must not coach an unsafe override")
 	assert.NotContains(t, out, "retry", "no retry of this command can succeed")
 }
@@ -375,12 +375,12 @@ func TestRenderPlanComment_BlockedForeignKeyRebuild(t *testing.T) {
 		}},
 		BlockedChanges: []BlockedChangeData{{
 			Table: "feed_items",
-			Reason: "tables with existing foreign key constraints are not supported, and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `type`; " +
-				"direct execution is enabled but the table is above the configured limit of 100.0 MiB of data and indexes",
+			Reason: "tables with existing foreign key constraints are not supported. The schema change engine can't run it as native MySQL DDL either, because it moves column `type`. " +
+				"Direct execution only changes tables up to 100.0 MiB of data and indexes. Raise `direct_execution.max_table_bytes` to change a table this size, then plan again.",
 		}},
 	})
 
-	assert.Contains(t, out, "`feed_items`: tables with existing foreign key constraints are not supported, "+
-		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `type`; "+
-		"direct execution is enabled but the table is above the configured limit of 100.0 MiB of data and indexes")
+	assert.Contains(t, out, "`feed_items`: tables with existing foreign key constraints are not supported. "+
+		"The schema change engine can't run it as native MySQL DDL either, because it moves column `type`. "+
+		"Direct execution only changes tables up to 100.0 MiB of data and indexes. Raise `direct_execution.max_table_bytes` to change a table this size, then plan again.")
 }

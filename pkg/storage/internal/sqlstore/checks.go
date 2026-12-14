@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/spirit/pkg/utils"
+	"github.com/google/uuid"
 )
 
 // checkColumns lists all columns for SELECT queries.
@@ -21,12 +22,18 @@ const checkColumns = `id, repository, pull_request, head_sha,
 	environment, database_type, database_name,
 	check_run_id, apply_id, has_changes, status, conclusion,
 	blocking_reason, error_message, change_summary, rollout_targets, rollout_targets_with_work,
-	plan_refused, planned_through_request_id, created_at, updated_at`
+	plan_refused, planned_through_request_id, created_at, updated_at, outcome_publish_token`
 
-// removableCheckColumns is checkColumns with the aggregate render, for the
-// close cleanup listing and its delete. The render is compared with the rest,
-// so a rewrite that changes only an aggregate's render is kept.
-const removableCheckColumns = checkColumns + `, aggregate_render`
+// removableCheckColumns is checkColumns with the aggregate render and the
+// write revision, for the close cleanup listing and its delete. Both are
+// compared with the rest, so a rewrite that changes only an aggregate's
+// render, or that stores exactly the values the row already held, is kept.
+const removableCheckColumns = checkColumns + `, aggregate_render, write_revision`
+
+// bumpWriteRevision is the SET assignment every UPDATE of a checks row
+// carries, so DeleteListedIfUnchanged sees each write, including one that
+// stores the values the row already holds in the same second.
+const bumpWriteRevision = `write_revision = write_revision + 1`
 
 const (
 	checkStatusInProgress         = "in_progress"
@@ -104,6 +111,7 @@ func (s *checkStore) Upsert(ctx context.Context, check *storage.Check) error {
 			{Column: "rollout_targets_with_work", Expr: "CASE WHEN COALESCE(" + s.dialect.ExcludedValue("change_summary") + ", '') = '' THEN checks.rollout_targets_with_work ELSE " + s.dialect.ExcludedValue("rollout_targets_with_work") + " END"},
 			{Column: "plan_refused", Expr: "CASE WHEN COALESCE(" + s.dialect.ExcludedValue("change_summary") + ", '') = '' THEN checks.plan_refused ELSE " + s.dialect.ExcludedValue("plan_refused") + " END"},
 			{Column: "aggregate_render"},
+			{Column: "write_revision", Expr: "checks.write_revision + 1"},
 			{Column: "updated_at", Expr: s.dialect.CurrentTimestamp(TimestampPrecisionDefault)},
 		},
 	)
@@ -215,13 +223,11 @@ func (s *checkStore) upsertPlanResultPreserving(ctx context.Context, check *stor
 //
 // The ownership read and the write share one transaction, with the row held
 // under FOR UPDATE. That is what makes the answer trustworthy, because the
-// UPDATE's own row count cannot supply it: stored rows carry whole-second
-// timestamps, so a repeated plan rewriting a row with the values it already
-// holds reports no changed rows on MySQL's default row-count semantics despite
-// having matched. Asking afterwards, outside the write, answers a question
-// about a later moment — an apply that terminates in between turns a refusal
-// into a reported success, silencing the refusal precisely when applies are
-// ending and it is most worth counting.
+// UPDATE's own row count cannot supply it: the UPDATEs carry no ownership
+// guard, so their row count says only that the row exists. Asking afterwards,
+// outside the write, answers a question about a later moment — an apply that
+// terminates in between turns a refusal into a reported success, silencing
+// the refusal precisely when applies are ending and it is most worth counting.
 //
 // Holding the row also makes the ownership check the single decision point, so
 // the UPDATEs below carry no guard clause of their own.
@@ -325,6 +331,7 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 			    rollout_targets_with_work = CASE WHEN `+kept+` THEN rollout_targets_with_work ELSE ? END,
 			    plan_refused    = CASE WHEN `+kept+` THEN plan_refused    ELSE ? END,
 			    blocking_reason = CASE WHEN `+kept+` THEN blocking_reason ELSE ? END,
+			    `+bumpWriteRevision+`,
 			    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 			WHERE repository = ? AND pull_request = ?
 			  AND environment = ? AND database_type = ? AND database_name = ?
@@ -345,6 +352,7 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 			    rollout_targets_with_work = ?,
 			    plan_refused = ?,
 			    planned_through_request_id = ?,
+			    `+bumpWriteRevision+`,
 			    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 			WHERE repository = ? AND pull_request = ?
 			  AND environment = ? AND database_type = ? AND database_name = ?
@@ -391,6 +399,7 @@ func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, che
 		    error_message = ?,
 		    change_summary = COALESCE(NULLIF(?, ''), change_summary),`+rolloutTargetsKeptWithSummarySet+`
 		    planned_through_request_id = GREATEST(planned_through_request_id, ?),
+		    `+bumpWriteRevision+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
@@ -464,6 +473,7 @@ func (s *checkStore) MarkStalePlanSuccessful(ctx context.Context, check *storage
 		    rollout_targets = ?,
 		    rollout_targets_with_work = ?,
 		    plan_refused = ?,
+		    `+bumpWriteRevision+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
@@ -486,11 +496,12 @@ func (s *checkStore) MarkStalePlanSuccessful(ctx context.Context, check *storage
 		return true, nil
 	}
 
-	// Under changed-rows semantics, RowsAffected is 0 both when the guard
-	// excluded the row (an apply claimed it, or a newer write moved it) and when
-	// the row already held the exact plan-only success values this call would
-	// have written. Re-read the row to tell these apart so an already-successful
-	// row is treated as success rather than left blocking.
+	// The update raises the write revision, so a row that already held the
+	// plan-only success values still counts as changed, and RowsAffected is 0
+	// only when the guard excluded the row (an apply claimed it, or a newer
+	// write moved it) or the row is gone. Re-read the row rather than trust
+	// the count alone, so a row already in the plan-only success state for
+	// this head is treated as success rather than left blocking.
 	current, err := s.Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
 	if err != nil {
 		return false, fmt.Errorf("re-read stale plan check after no-op update for %s#%d %s/%s/%s: %w",
@@ -575,6 +586,7 @@ func (s *checkStore) BlockStaleStartedApply(ctx context.Context, check *storage.
 			    conclusion = ?,
 			    blocking_reason = ?,
 			    error_message = ?,
+			    `+bumpWriteRevision+`,
 			    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 			WHERE repository = ? AND pull_request = ?
 			  AND environment = ? AND database_type = ? AND database_name = ?
@@ -623,6 +635,7 @@ func (s *checkStore) MarkPlanPending(ctx context.Context, check *storage.Check) 
 			{Column: "has_changes", Expr: pending("has_changes", s.dialect.ExcludedValue("has_changes"))},
 			{Column: "change_summary", Expr: pending("change_summary", s.dialect.ExcludedValue("change_summary"))},
 			{Column: "updated_at", Expr: pending("updated_at", s.dialect.CurrentTimestamp(TimestampPrecisionDefault))},
+			{Column: "write_revision", Expr: "checks.write_revision + 1"},
 			{Column: "conclusion", Expr: pending("conclusion", s.dialect.ExcludedValue("conclusion"))},
 		},
 	)
@@ -651,6 +664,7 @@ func (s *checkStore) ClearAggregateBlock(ctx context.Context, check *storage.Che
 		UPDATE checks
 		SET blocking_reason = '',
 		    error_message = '',
+		    `+bumpWriteRevision+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
@@ -716,7 +730,7 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 	leasePredicate := ""
 	args := []any{
 		removed, check.HeadSHA,
-		checkRunID, apply.ID,
+		checkRunID, apply.ID, newOutcomePublishToken(),
 		removed, check.HasChanges,
 		check.Status,
 		removed, removedConclusion, check.Conclusion,
@@ -745,12 +759,14 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 		SET head_sha        = CASE WHEN COALESCE(blocking_reason, '') = ? THEN head_sha ELSE ? END,
 		    check_run_id = ?,
 		    apply_id = ?,
+		    outcome_publish_token = ?,
 		    has_changes     = CASE WHEN COALESCE(blocking_reason, '') = ? THEN TRUE ELSE ? END,
 		    status = ?,
 		    conclusion      = CASE WHEN COALESCE(blocking_reason, '') = ? THEN ? ELSE ? END,
 		    error_message   = CASE WHEN COALESCE(blocking_reason, '') = ? THEN error_message ELSE ? END,
 		    change_summary = COALESCE(NULLIF(?, ''), change_summary),`+rolloutTargetsKeptWithSummarySet+`
 		    blocking_reason = CASE WHEN COALESCE(blocking_reason, '') = ? THEN blocking_reason ELSE ? END,
+		    `+bumpWriteRevision+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
@@ -843,7 +859,7 @@ func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *stor
 	}
 	leasePredicate := ""
 	completedTaskPredicate := ""
-	args := []any{check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
+	args := []any{check.HeadSHA, checkRunID, newOutcomePublishToken(), check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		apply.ID, apply.ID}
 	if state.IsState(apply.State, state.Apply.Cancelled) && !apply.IsRollback() {
@@ -867,12 +883,14 @@ func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *stor
 		SET head_sha = ?,
 		    check_run_id = ?,
 		    apply_id = NULL,
+		    outcome_publish_token = ?,
 		    has_changes = ?,
 		    status = ?,
 		    conclusion = ?,
 		    blocking_reason = ?,
 		    error_message = ?,
 		    change_summary = COALESCE(NULLIF(?, ''), change_summary),`+rolloutTargetsKeptWithSummarySet+`
+		    `+bumpWriteRevision+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
@@ -921,7 +939,7 @@ func (s *checkStore) MarkCancelledApplyFailed(ctx context.Context, check *storag
 		checkRunID = check.CheckRunID
 	}
 	leasePredicate := ""
-	args := []any{check.HeadSHA, checkRunID, apply.ID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
+	args := []any{check.HeadSHA, checkRunID, apply.ID, newOutcomePublishToken(), check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		apply.ID, apply.ID, apply.ID, state.Task.Completed}
 	lease := apply.Lease()
@@ -935,12 +953,14 @@ func (s *checkStore) MarkCancelledApplyFailed(ctx context.Context, check *storag
 		SET head_sha = ?,
 		    check_run_id = ?,
 		    apply_id = ?,
+		    outcome_publish_token = ?,
 		    has_changes = ?,
 		    status = ?,
 		    conclusion = ?,
 		    blocking_reason = ?,
 		    error_message = ?,
 		    change_summary = COALESCE(NULLIF(?, ''), change_summary),`+rolloutTargetsKeptWithSummarySet+`
+		    `+bumpWriteRevision+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
@@ -968,6 +988,38 @@ func (s *checkStore) MarkCancelledApplyFailed(ctx context.Context, check *storag
 		if err := ensureApplyLeaseStillOwned(ctx, s.db, lease); err != nil {
 			return false, err
 		}
+	}
+	return rows > 0, nil
+}
+
+// newOutcomePublishToken names one write of an apply's terminal outcome, so
+// clearing the token after a publish never clears one a later write set.
+func newOutcomePublishToken() string {
+	return uuid.NewString()
+}
+
+// ClearOutcomePublishToken clears the row's outcome publish token while it is
+// still the one the caller read. The token is bookkeeping for the GitHub Check
+// Run, not stored check state, so updated_at keeps its value: the merge gate
+// orders rows by it, and the close cleanup compares it.
+func (s *checkStore) ClearOutcomePublishToken(ctx context.Context, check *storage.Check, token string) (bool, error) {
+	if token == "" {
+		return false, nil
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE checks
+		SET outcome_publish_token = NULL,
+		    `+bumpWriteRevision+`,
+		    updated_at = updated_at
+		WHERE id = ? AND outcome_publish_token = ?
+	`, check.ID, token)
+	if err != nil {
+		return false, fmt.Errorf("clear outcome publish token on check %d for %s#%d %s/%s/%s: %w",
+			check.ID, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read rows affected clearing outcome publish token on check %d: %w", check.ID, err)
 	}
 	return rows > 0, nil
 }
@@ -1204,6 +1256,7 @@ func (s *checkStore) MarkBlockedForFailedRefresh(ctx context.Context, check *sto
 		_, err = tx.ExecContext(ctx, `
 			UPDATE checks
 			SET planned_through_request_id = GREATEST(planned_through_request_id, ?),
+			    `+bumpWriteRevision+`,
 			    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 			WHERE repository = ? AND pull_request = ?
 			  AND environment = ? AND database_type = ? AND database_name = ?
@@ -1227,6 +1280,7 @@ func (s *checkStore) MarkBlockedForFailedRefresh(ctx context.Context, check *sto
 		    error_message = ?,
 		    change_summary = ?,
 		    planned_through_request_id = GREATEST(planned_through_request_id, ?),
+		    `+bumpWriteRevision+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
@@ -1310,6 +1364,7 @@ func (s *checkStore) RaiseMergeGateBlockPosition(ctx context.Context, check *sto
 	_, err = tx.ExecContext(ctx, `
 		UPDATE checks
 		SET planned_through_request_id = GREATEST(planned_through_request_id, ?),
+		    `+bumpWriteRevision+`,
 		    updated_at = updated_at
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
@@ -1458,13 +1513,13 @@ func (s *checkStore) ListRemovableOnPRClose(ctx context.Context, repo string, pr
 // reaches the row after the comparison waits on the row lock and then finds it
 // deleted, rather than being deleted itself.
 //
-// The comparison covers every column the listing read, updated_at included,
-// rather than updated_at alone: updated_at is whole-second on MySQL, so a
-// rewrite in the same second as the listed write keeps its timestamp and would
-// look unchanged. A rewrite is kept when it changed any column, or when it
-// landed in a later second; only a rewrite in the same second that stores
-// exactly the listed values is deleted, and that row says nothing the listed
-// row did not.
+// The comparison covers every column the listing read, the write revision
+// included, rather than updated_at alone: updated_at is whole-second on MySQL,
+// so a rewrite in the same second as the listed write keeps its timestamp and
+// would look unchanged. Every write raises the write revision, so a rewrite is
+// kept even when it lands in the same second and stores exactly the listed
+// values, such as a reopened PR's plan of the same commit; deleting that row
+// would leave the reopened PR without it until its next plan.
 //
 // A listed row already gone is what the caller wanted and is neither deleted
 // nor kept. A row inserted since the listing has an ID the listing does not
@@ -1544,6 +1599,8 @@ func checkRowUnchanged(listed, current *storage.Check) bool {
 		listed.PlanRefused == current.PlanRefused &&
 		listed.PlannedThroughRequestID == current.PlannedThroughRequestID &&
 		bytes.Equal(listed.AggregateRender, current.AggregateRender) &&
+		listed.OutcomePublishToken == current.OutcomePublishToken &&
+		listed.WriteRevision == current.WriteRevision &&
 		listed.CreatedAt.Equal(current.CreatedAt) &&
 		listed.UpdatedAt.Equal(current.UpdatedAt)
 }
@@ -1586,10 +1643,12 @@ func scanRemovableChecks(rows *sql.Rows) ([]*storage.Check, error) {
 // scanRemovableCheck scans a row selected with removableCheckColumns.
 func scanRemovableCheck(s scanner) (*storage.Check, error) {
 	var render sql.NullString
-	check, err := scanCheckInto(s, &render)
+	var revision int64
+	check, err := scanCheckInto(s, &render, &revision)
 	if err != nil {
 		return nil, err
 	}
+	check.WriteRevision = revision
 	if render.Valid && render.String != "" {
 		check.AggregateRender = []byte(render.String)
 	}
@@ -1601,14 +1660,14 @@ func scanRemovableCheck(s scanner) (*storage.Check, error) {
 func scanCheckInto(s scanner, extra ...any) (*storage.Check, error) {
 	var check storage.Check
 	var checkRunID, applyID sql.NullInt64
-	var conclusion, blockingReason, errorMessage, changeSummary sql.NullString
+	var conclusion, blockingReason, errorMessage, changeSummary, outcomePublishToken sql.NullString
 
 	dest := []any{
 		&check.ID, &check.Repository, &check.PullRequest, &check.HeadSHA,
 		&check.Environment, &check.DatabaseType, &check.DatabaseName,
 		&checkRunID, &applyID, &check.HasChanges, &check.Status, &conclusion,
 		&blockingReason, &errorMessage, &changeSummary, &check.RolloutTargets, &check.RolloutTargetsWithWork,
-		&check.PlanRefused, &check.PlannedThroughRequestID, &check.CreatedAt, &check.UpdatedAt,
+		&check.PlanRefused, &check.PlannedThroughRequestID, &check.CreatedAt, &check.UpdatedAt, &outcomePublishToken,
 	}
 	err := s.Scan(append(dest, extra...)...)
 	if err != nil {
@@ -1632,6 +1691,9 @@ func scanCheckInto(s scanner, extra ...any) (*storage.Check, error) {
 	}
 	if changeSummary.Valid {
 		check.ChangeSummary = changeSummary.String
+	}
+	if outcomePublishToken.Valid {
+		check.OutcomePublishToken = outcomePublishToken.String
 	}
 
 	return &check, nil

@@ -60,7 +60,7 @@ func TestPlanTableDropsKeepsATableReferencedFromAnotherSchema(t *testing.T) {
 	}, nil)
 	assert.Equal(t, []string{"orders"}, plan.order)
 	assert.Contains(t, plan.blocked["accounts"][0],
-		`foreign key "billing.orders.orders_user_fkey" in another namespace references it, and drops in different namespaces have no guaranteed order`)
+		`Foreign key "billing.orders.orders_user_fkey" in another namespace references it, and drops in different namespaces have no guaranteed order`)
 }
 
 // A table that a kept table references is blocked, and blocking it keeps
@@ -72,7 +72,7 @@ func TestPlanTableDropsBlocksTablesThatStayReferenced(t *testing.T) {
 		"tags":   referencing("tags", "tags_color_fkey", fk("posts", "posts_tag_fkey")),
 	}, nil)
 	assert.Empty(t, plan.order)
-	assert.Contains(t, plan.blocked["tags"][0], `foreign key "posts.posts_tag_fkey" of a table that stays references it`)
+	assert.Contains(t, plan.blocked["tags"][0], `Foreign key "posts.posts_tag_fkey" of a table that stays references it`)
 	assert.Contains(t, plan.blocked["colors"][0], `"tags.tags_color_fkey"`)
 }
 
@@ -86,7 +86,7 @@ func TestPlanTableDropsBlocksATableTheTargetRefuses(t *testing.T) {
 	}, map[string][]string{"orders": {"view public.open_orders depends on it", "the engine role cannot drop it"}})
 	assert.Empty(t, plan.order)
 	assert.Equal(t, []string{
-		`table "orders" exists on the target but no schema file in namespace "public" declares it; view public.open_orders depends on it`,
+		`table "orders" exists on the target but no schema file in namespace "public" declares it. View public.open_orders depends on it`,
 		"the engine role cannot drop it",
 	}, plan.blocked["orders"])
 	assert.Contains(t, plan.blocked["users"][0], `"orders.orders_user_fkey"`)
@@ -113,9 +113,9 @@ func TestPlanTableDropsBlocksHierarchiesAndCycles(t *testing.T) {
 	assert.Equal(t, `SchemaBot does not drop table "base": other tables inherit from it, and dropping it reaches them. Drop it through a separately reviewed process.`, plan.blocked["base"][0])
 	assert.Equal(t, `SchemaBot does not drop table "derived": it inherits from another table, and dropping it removes rows that table returns. Drop it through a separately reviewed process.`, plan.blocked["derived"][0])
 	for _, table := range []string{"ping", "pong"} {
-		assert.Contains(t, plan.blocked[table][0], "its foreign keys form a cycle", table)
+		assert.Contains(t, plan.blocked[table][0], "Its foreign keys form a cycle", table)
 	}
-	assert.Contains(t, plan.blocked["colors"][0], `foreign key "ping.ping_color_fkey" of a table that stays references it`)
+	assert.Contains(t, plan.blocked["colors"][0], `Foreign key "ping.ping_color_fkey" of a table that stays references it`)
 }
 
 // The apply admits a DROP TABLE only when it is exactly the plan's drop of
@@ -250,6 +250,6 @@ func TestPrivilegeDropReason(t *testing.T) {
 		privilegeDropReason(privilege))
 
 	privilege.Hint = "the grant targets the owning role"
-	assert.Equal(t, `the engine role cannot drop it, because only the table's owner can drop a table — provision with: GRANT "app_owner" TO "drop_limited"; the grant targets the owning role`,
+	assert.Equal(t, `the engine role cannot drop it, because only the table's owner can drop a table — provision with: GRANT "app_owner" TO "drop_limited". The grant targets the owning role`,
 		privilegeDropReason(privilege))
 }

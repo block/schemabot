@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/presentation"
@@ -282,7 +284,7 @@ func (c *LocalClient) sendCutover(ctx context.Context, req *ternv1.CutoverReques
 			"apply_state", apply.State)
 		return &ternv1.CutoverResponse{
 			Accepted:     false,
-			ErrorMessage: "Schema change is recovering after restart; cutover will be available once recovery completes.",
+			ErrorMessage: "Schema change is recovering after restart. Cutover will be available once recovery completes.",
 		}, nil
 	}
 	if controlReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
@@ -727,7 +729,7 @@ func (c *LocalClient) requestStop(ctx context.Context, req *ternv1.StopRequest, 
 	c.logger.Info("Stop requested", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
 	if c.config.Type == storage.DatabaseTypeVitess {
 		c.logger.Warn("stop rejected because this engine supports cancel instead", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
-		return nil, fmt.Errorf("stop not supported for this schema change; use cancel to permanently cancel it")
+		return nil, fmt.Errorf("stop not supported for this schema change. Use cancel to permanently cancel it")
 	}
 	apply, err := c.resolveControlApply(ctx, req.ApplyId, "stop")
 	if err != nil {
@@ -800,7 +802,7 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	c.logger.Info("Stop requested", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
 	if c.config.Type == storage.DatabaseTypeVitess {
 		c.logger.Warn("stop rejected because this engine supports cancel instead", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
-		return nil, fmt.Errorf("stop not supported for this schema change; use cancel to permanently cancel it")
+		return nil, fmt.Errorf("stop not supported for this schema change. Use cancel to permanently cancel it")
 	}
 	tasks, err := c.storage.Tasks().GetByDatabase(ctx, c.config.Database)
 	if err != nil {
@@ -879,18 +881,20 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	// this is permanent (not resumable). Use "cancelled" instead of "stopped".
 	terminalState := state.Task.Stopped
 	var engineTableProgress StatementIndex[engine.TableProgress]
+	var movedCopies []engine.MovedCopy
 	if StopTerminatesChange(c.config.Type) {
 		terminalState = state.Task.Cancelled
 	} else {
-		// Snapshot progress AFTER Spirit has fully stopped to preserve row copy progress.
-		engineTableProgress = c.snapshotEngineProgress(ctx, eng, stopCreds)
+		// Snapshot progress AFTER Spirit has fully stopped to preserve row copy
+		// progress, and the copies its DROPs moved before the stop.
+		engineTableProgress, movedCopies = c.snapshotEngineProgress(ctx, eng, stopCreds)
 	}
 
 	// The log and the response count tables, as the PR comment and the CLI
 	// do, read before the tasks move: a table can carry several tasks, such as
 	// the steps of a staged change or one task per shard.
 	stoppedTables, skippedTables := c.controlTableCounts(ctx, tasksOfApply(tasks, targetApplyID), "stop")
-	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, terminalState)
+	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, movedCopies, terminalState)
 	if err != nil {
 		// Fail the stop rather than settling the apply on top of task rows that
 		// never moved. An operator re-issuing a stop is a recoverable outcome;
@@ -1061,7 +1065,7 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 	}
 
 	cancelledTables, skippedTables := c.controlTableCounts(ctx, tasksOfApply(tasks, targetApplyID), "cancel")
-	cancelledCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled)
+	cancelledCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, StatementIndex[engine.TableProgress]{}, nil, state.Task.Cancelled)
 	if err != nil {
 		// Same reasoning as the stop: an apply recorded as cancelled over task
 		// rows that never moved detaches the apply from its own tasks.
@@ -2122,6 +2126,7 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 		return nil, fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	eachTarget := engineRunsEachTargetSeparately(eng)
+	completedCopies := c.quarantineCopiesFor(nil)
 	var stopped []*storage.Task
 	endSweep := func(task *storage.Task, sweepErr error) (*engine.Credentials, error) {
 		return nil, c.settleTargetsBeforeSweepFailure(ctx, stopped, task, targetApplyID, state.Task.Stopped, "stop", sweepErr)
@@ -2149,7 +2154,7 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 		}
 		if _, stopErr := eng.Stop(ctx, req); stopErr != nil {
 			if eachTarget && engine.IsAlreadyCompleted(stopErr) {
-				if err := c.settleTaskCompletedOnEngine(ctx, task, "stop", time.Now()); err != nil {
+				if err := c.settleTaskCompletedOnEngine(ctx, task, "stop", time.Now(), completedCopies); err != nil {
 					return endSweep(task, err)
 				}
 				continue
@@ -2230,7 +2235,7 @@ func (c *LocalClient) settleTargetsBeforeSweepFailure(ctx context.Context, settl
 	}
 	c.logger.Warn("a target ended the sweep with an error after earlier targets took effect on the engine; those targets are recorded first",
 		append(failed.LogAttrs(), "operation", operation, "settled_targets", len(settled), "target_state", newState, "error", sweepErr)...)
-	if _, _, _, err := c.markTasksWithState(ctx, settled, targetApplyID, StatementIndex[engine.TableProgress]{}, newState); err != nil {
+	if _, _, _, err := c.markTasksWithState(ctx, settled, targetApplyID, StatementIndex[engine.TableProgress]{}, nil, newState); err != nil {
 		// The later target's error is carried as text, not wrapped, so its
 		// typed refusal cannot resolve the request over the unrecorded rows.
 		return fmt.Errorf("record the %d targets the %s already reached as %s: %w; the %s then failed on task %s: %s",
@@ -2250,6 +2255,7 @@ func (c *LocalClient) cancelEngineForTasks(ctx context.Context, eng engine.Engin
 		return fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	eachTarget := engineRunsEachTargetSeparately(eng)
+	completedCopies := c.quarantineCopiesFor(nil)
 	var cancelled []*storage.Task
 	endSweep := func(task *storage.Task, sweepErr error) error {
 		return c.settleTargetsBeforeSweepFailure(ctx, cancelled, task, targetApplyID, state.Task.Cancelled, "cancel", sweepErr)
@@ -2280,7 +2286,7 @@ func (c *LocalClient) cancelEngineForTasks(ctx context.Context, eng engine.Engin
 				return c.resolveFailedEngineCancel(ctx, eng, task, creds, req.ResumeState, cancelErr)
 			}
 			if engine.IsAlreadyCompleted(cancelErr) {
-				if err := c.settleTaskCompletedOnEngine(ctx, task, "cancel", time.Now()); err != nil {
+				if err := c.settleTaskCompletedOnEngine(ctx, task, "cancel", time.Now(), completedCopies); err != nil {
 					return endSweep(task, err)
 				}
 				continue
@@ -2368,7 +2374,7 @@ func (c *LocalClient) resolveFailedEngineCancel(ctx context.Context, eng engine.
 		c.logger.Warn("engine cancel failed and the provider reports the schema change already failed with no retry path; the cancel is refused so the failure stands",
 			append(task.LogAttrs(), "engine_state", string(progress.State), "error", cancelErr)...)
 		return fmt.Errorf("cancel engine for task %s: %w", task.TaskIdentifier,
-			engine.NewSettledOutcomeError("cancel rejected: the provider reports the schema change on database %s already failed with no retry path; the failure stands and a cancel cannot replace it", c.config.Database))
+			engine.NewSettledOutcomeError("Cancel rejected: the provider reports that the schema change on database %s had already failed with no retry path. The failure stands.", ui.CodeSpan(c.config.Database)))
 	}
 	if engineProgressShowsLiveWork(eng, progress) {
 		engineState := ""
@@ -2581,16 +2587,18 @@ func providerSettledChangeAsFailed(eng engine.Engine, progress *engine.ProgressR
 	return failureIsSettled(progress.State, progress.Retryable)
 }
 
-// snapshotEngineProgress captures per-table progress from the engine after stopping.
-func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Engine, creds *engine.Credentials) StatementIndex[engine.TableProgress] {
+// snapshotEngineProgress captures per-table progress from the engine after
+// stopping, and the copies the stopped schema change moved into its target's
+// quarantine.
+func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Engine, creds *engine.Credentials) (StatementIndex[engine.TableProgress], []engine.MovedCopy) {
 	var none StatementIndex[engine.TableProgress]
 	if eng == nil {
 		c.logger.Error("snapshotEngineProgress: engine is nil")
-		return none
+		return none, nil
 	}
 	if creds == nil {
 		c.logger.Debug("skipping apply-wide engine progress snapshot: no live engine work was stopped, or each stopped target recorded its own progress", "database", c.config.Database, "type", c.config.Type)
-		return none
+		return none, nil
 	}
 	progress, err := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
 		Database:    c.config.Database,
@@ -2599,12 +2607,14 @@ func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Eng
 	if err != nil {
 		c.logger.Warn("failed to snapshot engine progress after stop",
 			"database", c.config.Database, "type", c.config.Type, "error", err)
-		return none
+		return none, nil
 	}
 	if progress != nil {
-		return indexEngineTableProgress(progress.Tables)
+		return indexEngineTableProgress(progress.Tables), progress.MovedCopies
 	}
-	return none
+	c.logger.Warn("engine returned no progress after stop; the stopped tasks keep their stored progress",
+		"database", c.config.Database, "type", c.config.Type)
+	return none, nil
 }
 
 // tasksOfApply returns the tasks markTasksWithState moves for targetApplyID:
@@ -2667,10 +2677,11 @@ func (c *LocalClient) controlTableCounts(ctx context.Context, tasks []*storage.T
 // apply settled on top of task rows that never moved detaches the apply from
 // its own tasks. Every task is still attempted, so an operator retrying the
 // command has only the refused ones left to write.
-func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.Task, targetApplyID int64, engineProgress StatementIndex[engine.TableProgress], newState string) (int64, int64, int64, error) {
+func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.Task, targetApplyID int64, engineProgress StatementIndex[engine.TableProgress], movedCopies []engine.MovedCopy, newState string) (int64, int64, int64, error) {
 	var stoppedCount, skippedCount int64
 	var applyID int64
 	var refused []error
+	copies := c.quarantineCopiesFor(nil)
 
 	for _, task := range tasks {
 		if targetApplyID > 0 && task.ApplyID != targetApplyID {
@@ -2689,6 +2700,17 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 		// during Start() will detect which tables truly completed.
 		if et, ok := engineProgress.ForTask(task); ok {
 			applyTableProgress(task, et)
+		}
+		// A stop can cover several tasks, so each takes the copies of its own
+		// table, as a grouped poll's tasks do.
+		recordTaskMovedCopies(c.logger, task, movedCopies, true)
+		// A DROP whose copy the snapshot did not name, or that settles with no
+		// snapshot at all, takes it from the quarantine.
+		if err := copies.recordOn(ctx, task, newState); err != nil {
+			c.logger.Error("failed to read the copy a DROP moved; the task keeps its previous state",
+				append(task.LogAttrs(), "target_state", newState, "error", err)...)
+			refused = append(refused, err)
+			continue
 		}
 
 		if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, newState,
@@ -3113,7 +3135,8 @@ func (c *LocalClient) markApplyCancelled(ctx context.Context, applyID int64) err
 
 // settleTaskCompletedOnEngine records one task completed after the engine
 // rejected a stop or cancel because the task's schema change had already
-// completed.
+// completed. A DROP's copy is read from the quarantine first (see
+// quarantineCopies), since no poll follows to report it.
 //
 // The completed state must durably land before the settle proceeds: resolving
 // the durable control request and terminalizing the apply over a refused write
@@ -3121,7 +3144,10 @@ func (c *LocalClient) markApplyCancelled(ctx context.Context, applyID int64) err
 // settle as done while the task row durably stays non-terminal. Failing the
 // settle keeps the request pending so a later claim redoes it under a current
 // lease.
-func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *storage.Task, operation string, now time.Time) error {
+func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *storage.Task, operation string, now time.Time, copies *quarantineCopies) error {
+	if err := copies.recordOn(ctx, task, state.Task.Completed); err != nil {
+		return fmt.Errorf("settle task %s completed after the engine rejected the %s as already completed: %w", task.TaskIdentifier, operation, err)
+	}
 	task.ProgressPercent = 100
 	task.CompletedAt = &now
 	if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, state.Task.Completed,
@@ -3152,6 +3178,7 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 	if targetApply != nil {
 		applyID = targetApply.ID
 	}
+	copies := c.quarantineCopiesFor(targetApply)
 	for _, task := range tasks {
 		if targetApplyID > 0 && task.ApplyID != targetApplyID {
 			continue
@@ -3167,7 +3194,7 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 			queuedCount++
 			continue
 		}
-		if err := c.settleTaskCompletedOnEngine(ctx, task, operation, now); err != nil {
+		if err := c.settleTaskCompletedOnEngine(ctx, task, operation, now, copies); err != nil {
 			return 0, 0, err
 		}
 		completedCount++

@@ -119,7 +119,7 @@ func PreviewAggregateCheckRollout() string {
 	narrowed := &storage.Check{
 		DatabaseType: "mysql", DatabaseName: "orders", HasChanges: true,
 		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired,
-		BlockingReason: narrowedApplyBlock.blockingReason, ChangeSummary: narrowedApplyCompletedSummary("shop-002"),
+		BlockingReason: narrowedApplyBlock.blockingReason, ChangeSummary: narrowedApplyCompletedSummary(targetScope("shop-002")),
 	}
 	const applyID = 7
 	running := row(checkStatusInProgress, "", reviewDriftOutcome{state: driftClean, work: rest, dispatchesApply: true})
@@ -154,9 +154,9 @@ func PreviewAggregateCheckFileCapBlocked() string {
 
 // PreviewAggregateCheckQuotaReserved renders the failing aggregate-check
 // output published when the GitHub quota reserve refused the reads that
-// discover a PR's schema changes: once for a delivery SchemaBot retries at the
-// reset, and once for a path that is not retried, where the author re-runs
-// the check.
+// discover a PR's schema changes: once for when SchemaBot plans the PR again
+// at the reset, and once for when it could not queue that plan, such as on a
+// server without durable webhook dispatch, where the author re-runs the check.
 func PreviewAggregateCheckQuotaReserved() string {
 	resetAt := time.Date(2026, 1, 15, 15, 4, 30, 0, time.UTC)
 	render := func(retriedAtReset bool) string {

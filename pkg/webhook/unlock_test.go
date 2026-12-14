@@ -145,7 +145,7 @@ func TestUnlockRefusedWhenActiveApplyLookupFails(t *testing.T) {
 	select {
 	case body := <-comments:
 		assert.Contains(t, body, "Failed to verify active applies for database `orders`")
-		assert.Contains(t, body, "No locks were released; retry the command.")
+		assert.Contains(t, body, "No locks were released. Retry the command.")
 		assert.NotContains(t, body, "storage read failed",
 			"the raw storage error stays in the server log, out of the PR comment")
 	case <-time.After(2 * time.Second):

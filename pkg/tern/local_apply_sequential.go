@@ -272,7 +272,7 @@ func (c *LocalClient) checkTaskReady(ctx context.Context, logger *slog.Logger, t
 // drive paths already set TargetShards via taskTargetShards; this is the
 // single-task path's equivalent. The identity-bound drive logger rides along
 // so engine lines for this task inherit the apply's triage identity.
-func sequentialEngineApplyRequest(applyIdentifier string, task *storage.Task, options map[string]string, creds *engine.Credentials, logger *slog.Logger) *engine.ApplyRequest {
+func sequentialEngineApplyRequest(applyIdentifier, originApplyIdentifier string, task *storage.Task, options map[string]string, creds *engine.Credentials, logger *slog.Logger) *engine.ApplyRequest {
 	change := engine.SchemaChange{
 		Namespace:    task.Namespace,
 		TableChanges: []engine.TableChange{{Table: task.TableName, DDL: task.DDL}},
@@ -281,13 +281,14 @@ func sequentialEngineApplyRequest(applyIdentifier string, task *storage.Task, op
 		change.Shard = engine.Shard{Name: task.Shard}
 	}
 	req := &engine.ApplyRequest{
-		ApplyIdentifier: applyIdentifier,
-		Database:        task.Database,
-		Changes:         []engine.SchemaChange{change},
-		Options:         options,
-		ResumeState:     sequentialDriveResumeState(task),
-		Credentials:     creds,
-		Logger:          logger,
+		ApplyIdentifier:       applyIdentifier,
+		OriginApplyIdentifier: originApplyIdentifier,
+		Database:              task.Database,
+		Changes:               []engine.SchemaChange{change},
+		Options:               options,
+		ResumeState:           sequentialDriveResumeState(task),
+		Credentials:           creds,
+		Logger:                logger,
 	}
 	if task.Shard != "" {
 		req.TargetShards = []string{task.Shard}
@@ -670,7 +671,7 @@ func (c *LocalClient) runEngineTaskAttempt(ctx context.Context, apply *storage.A
 	// Sequential mode: one DDL per engine call. The task identifier is used as the
 	// engine resume key (ResumeState.MigrationContext) so each table's schema
 	// change is tracked independently.
-	request := sequentialEngineApplyRequest(apply.ApplyIdentifier, task, options, taskCreds, logger)
+	request := sequentialEngineApplyRequest(apply.ApplyIdentifier, apply.GetOptions().OriginApplyIdentifier, task, options, taskCreds, logger)
 	metadata, err := c.taskChangeMetadata(ctx, apply, task, plan, planMetadata)
 	if err != nil {
 		logger.Error("task failed to read the engine metadata its plan stored",
@@ -1398,7 +1399,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 					c.logger.Warn("engine reports no active schema change for an in-flight task and target verification failed; the drive re-verifies at the next poll",
 						append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "engine_state", result.State, "consecutive_errors", consecutiveErrors, "next_poll_in", nextPollWait, "error", settleErr)...)
 					if consecutiveErrors >= maxConsecutiveProgressPollErrors {
-						return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskRetryable(ctx, task, fmt.Sprintf("engine reports no active schema change for an in-flight task and the target could not be verified; %d consecutive errors across progress polls and target verification; see server logs", consecutiveErrors)))
+						return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskRetryable(ctx, task, fmt.Sprintf("engine reports no active schema change for an in-flight task and the target could not be verified after %d consecutive errors across progress polls and target verification. See server logs", consecutiveErrors)))
 					}
 					continue
 				}
@@ -1433,6 +1434,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 			if tp != nil {
 				applyEngineTableDisplayFields(task, tp)
 			}
+			recordTaskMovedCopies(logger, task, result.MovedCopies, false)
 
 			if result.State.IsTerminal() {
 				if retryableFailure {
@@ -1712,7 +1714,7 @@ func (c *LocalClient) settleLostEngineWork(ctx context.Context, apply *storage.A
 		return taskContinue, fmt.Errorf("verify target schema for task %s table %s: %w", task.TaskIdentifier, task.TableName, err)
 	}
 	verdict, _ := replanVerdictForTask(replanDDL, c.enginePlansEachShard(), task)
-	if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState); err != nil {
+	if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState, c.quarantineCopiesFor(apply)); err != nil {
 		return taskAbort, err
 	}
 	if verdict == replanChangeLanded {
@@ -1750,11 +1752,17 @@ func (c *LocalClient) settleLostRevertPhaseTask(ctx context.Context, apply *stor
 // broken. A re-plan that cannot speak for the task's scope settles nothing, so
 // that task rests retryable too: completion is the one direction a schema read
 // must never be guessed in, since it reports the change as made.
-func (c *LocalClient) settleLostVerifiedTask(ctx context.Context, apply *storage.Apply, task *storage.Task, verdict replanVerdict, engineState engine.State) error {
+func (c *LocalClient) settleLostVerifiedTask(ctx context.Context, apply *storage.Apply, task *storage.Task, verdict replanVerdict, engineState engine.State, copies *quarantineCopies) error {
 	previous := *task
 	var targetState, logMessage string
 	switch verdict {
 	case replanChangeLanded:
+		// A landed DROP is gone from the target, and no poll will report the
+		// copy it moved, so the copy is read from the quarantine first.
+		if err := copies.recordOn(ctx, task, state.Task.Completed); err != nil {
+			*task = previous
+			return fmt.Errorf("settle lost task %s whose change landed: %w", task.TaskIdentifier, err)
+		}
 		now := time.Now()
 		task.ProgressPercent = 100
 		task.CompletedAt = &now
@@ -1989,7 +1997,7 @@ func (c *LocalClient) cancelTasksQueuedBehindSiblingFailure(ctx context.Context,
 	if !ok {
 		return fmt.Errorf("cancel tasks of apply %s queued behind a failed sibling: the drive holds no operation lease", apply.ApplyIdentifier)
 	}
-	if _, _, _, err := c.markTasksWithState(ctx, tasksForOperation(tasks, opLease.OperationID), apply.ID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled); err != nil {
+	if _, _, _, err := c.markTasksWithState(ctx, tasksForOperation(tasks, opLease.OperationID), apply.ID, StatementIndex[engine.TableProgress]{}, nil, state.Task.Cancelled); err != nil {
 		// A refused write leaves the operation's tasks partly settled; the
 		// error keeps the operation row claimable so the next drive finishes.
 		return fmt.Errorf("%w: cancel tasks of apply %s operation %d queued behind a failed sibling: %w", ErrTaskVerdictRefused, apply.ApplyIdentifier, opLease.OperationID, err)

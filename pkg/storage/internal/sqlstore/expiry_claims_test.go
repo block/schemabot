@@ -489,7 +489,9 @@ func testRetryableExpiryOperationFence(t *testing.T, newStore func(*testing.T) *
 					return store.ApplyOperations().FindNextApplyOperation(ctx, owner)
 				}
 				if scenario == "expiry blocks cutover" {
-					claim = store.ApplyOperations().FindNextApplyOperationCutover
+					claim = func(ctx context.Context, owner string) (*storage.ApplyOperation, error) {
+						return store.ApplyOperations().FindNextApplyOperationCutover(ctx, owner)
+					}
 				}
 				claimed, err := claim(ctx, "new-driver")
 				require.NoError(t, err)
@@ -716,9 +718,9 @@ func TestPostgresBatchedLeaseRecheckStaysIndexed(t *testing.T) {
 		"the lease lookup must ride the per-apply index: %s", plan)
 }
 
-func explainPlan(ctx context.Context, t *testing.T, db *sql.DB, stmt string) string {
+func explainPlan(ctx context.Context, t *testing.T, db *sql.DB, stmt string, args ...any) string {
 	t.Helper()
-	rows, err := db.QueryContext(ctx, "EXPLAIN "+stmt)
+	rows, err := db.QueryContext(ctx, "EXPLAIN "+stmt, args...)
 	require.NoError(t, err)
 	defer utils.CloseAndLog(rows)
 	var b strings.Builder

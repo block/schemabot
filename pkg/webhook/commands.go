@@ -51,6 +51,13 @@ type CommandSpec struct {
 	// be narrowed to one rollout member of the environment `-e` names.
 	SupportsTarget bool
 
+	// SupportsShards means `--shard <shards>` is recognized, as a
+	// comma-separated list or as often as the command names shards: the
+	// command can be narrowed to some shards of the environment's one target.
+	// A shard name that opens with a dash, such as `-80`, is written
+	// `--shard=-80`.
+	SupportsShards bool
+
 	// SupportsOverride means `--override "<reason>"` is recognized: the
 	// command asks for a freeze override when a freeze refuses it. Rollback,
 	// revert and the pinned rollback skip the freeze gate, so they never take
@@ -73,10 +80,10 @@ type CommandSpec struct {
 // the start of "apply-confirm".
 var commandSpecs = []CommandSpec{
 	{Name: action.Help},
-	{Name: action.Plan, RequiresEnv: true, SupportsDB: true, SupportsTarget: true},
+	{Name: action.Plan, RequiresEnv: true, SupportsDB: true, SupportsTarget: true, SupportsShards: true},
 	{Name: action.Apply, RequiresEnv: true, SupportsDB: true,
 		SupportsSkipRevert: true, SupportsDeferCutover: true,
-		SupportsAllowUnsafe: true, SupportsTarget: true, SupportsOverride: true},
+		SupportsAllowUnsafe: true, SupportsTarget: true, SupportsShards: true, SupportsOverride: true},
 	{Name: action.ApplyConfirm, RequiresEnv: true, SupportsDB: true,
 		SupportsSkipRevert: true, SupportsDeferCutover: true, SupportsAllowUnsafe: true, SupportsOverride: true},
 	{Name: action.Unlock, SupportsDB: true, SupportsForce: true},
@@ -124,6 +131,7 @@ func CommandFlags() []string {
 			}
 		}
 	}
+	flags = append(flags, shardFlag)
 	slices.Sort(flags)
 	return flags
 }
@@ -145,6 +153,11 @@ func commandSupportsDatabaseFlag(actionName string) bool {
 func commandSupportsTargetFlag(actionName string) bool {
 	spec, ok := specByName[actionName]
 	return ok && spec.SupportsTarget
+}
+
+func commandSupportsShardFlag(actionName string) bool {
+	spec, ok := specByName[actionName]
+	return ok && spec.SupportsShards
 }
 
 func commandSupportsOverrideFlag(actionName string) bool {
@@ -185,6 +198,11 @@ type CommandResult struct {
 	// the single terminal answer after exhaustion; synchronous handling leaves
 	// it false.
 	SuppressRetryComments bool
+	// Delivery is the claimed inbox row the durable driver is driving the
+	// command from. A command that records its progress on the delivery, so a
+	// later attempt resumes rather than repeats it, writes under this row's
+	// lease token. Nil under synchronous handling.
+	Delivery *storage.WebhookEvent
 	// CommentID is the PR comment that carried this command. Handlers
 	// acknowledge it with a reaction once they commit to acting, so on a
 	// fan-out only the deployments actually doing work acknowledge.
@@ -204,6 +222,10 @@ type CommandResult struct {
 	// environment a plan or apply is narrowed to, by its target name or as
 	// deployment/target.
 	Target string
+	// Shards are the --shard values, in the order typed: the shards of the
+	// environment's one target a plan or apply is narrowed to. The server
+	// checks each one against the plan.
+	Shards []string
 	// Override is the raw --override value, a reason for a freeze override;
 	// OverrideGiven reports the flag was present, so a blank one can be
 	// refused. The dispatcher validates it (api.ValidateOverrideReason).
@@ -307,6 +329,9 @@ type directive struct {
 	// overrideID is the positional word of a command that takes an override
 	// request, as typed.
 	overrideID string
+	// shards holds every shard the --shard lists name, in the order typed.
+	// Unlike a value flag, --shard may be given more than once.
+	shards []string
 }
 
 // booleanFlags maps every accepted spelling of a flag that takes no value to
@@ -363,13 +388,20 @@ func (p *CommandParser) firstDirective(body string) (d directive, ok, prose bool
 // parses as it always did.
 const overrideFlag = "--override"
 
+// shardFlag names the shards a plan or apply is narrowed to, as a
+// comma-separated list, and may be given more than once. A shard name can open
+// with a dash, as `-80` does, so the value can be bound with `=` as
+// `--shard=-80,80-c0`; after a space it would read as a flag.
+const shardFlag = "--shard"
+
 // splitCommandWords splits the text after `schemabot` into words exactly as
 // strings.Fields does, except that the value of --override may be wrapped in
 // double or straight single quotes, as `--override "fix the index"` or
 // `--override="fix the index"`, and then comes out as one word, unquoted.
 // bound marks the index of each such value, quoted or after `=`, so a reason
 // that opens with a dash stays the reason instead of reading as a flag.
-// badQuote reports a quote that never closes, or text glued to its close.
+// `--shard=<shard>` splits the same way, unquoted, so a shard named `-80`
+// stays the shard. badQuote reports a quote that never closes, or text glued to its close.
 func splitCommandWords(s string) (words []string, bound map[int]bool, badQuote bool) {
 	bound = map[int]bool{}
 	for rest := strings.TrimLeftFunc(s, unicode.IsSpace); rest != ""; rest = strings.TrimLeftFunc(rest, unicode.IsSpace) {
@@ -386,6 +418,10 @@ func splitCommandWords(s string) (words []string, bound map[int]bool, badQuote b
 				bound[len(words)] = true
 				words, rest, badQuote = append(words, value), after, badQuote || bad
 			}
+		case strings.HasPrefix(lower, shardFlag+"="):
+			words = append(words, word[:len(shardFlag)])
+			bound[len(words)] = true
+			words = append(words, word[len(shardFlag)+1:])
 		case strings.HasPrefix(lower, overrideFlag+"="):
 			words = append(words, word[:len(overrideFlag)])
 			value := word[len(overrideFlag)+1:]
@@ -435,7 +471,7 @@ func cutQuoted(s string) (value, after string, ok, bad bool) {
 // exactly it (a punctuated command word, an unknown, punctuated, or
 // autocorrected flag, a punctuated apply ID, optional-argument brackets copied
 // from usage text, an invalid database or target, a missing environment,
-// database, or target), or when it is ambiguous (a value flag given twice, two
+// database, target, or shard), or when it is ambiguous (a value flag given twice, two
 // apply IDs). A present -e or -t value is checked later, where an invalid one gets its own
 // usage answer.
 //
@@ -473,6 +509,26 @@ func (p *CommandParser) parseDirective(words []string, bound map[int]bool) direc
 		if flag, ok := autocorrectedValueFlag(lower); ok {
 			lower = flag
 			malformed = true
+		}
+		if lower == shardFlag {
+			// A shard named by a word that reads as a flag, such as `-80`
+			// after a space, is missing: the line is refused, and the usage
+			// answer shows `--shard=-80`.
+			if i+1 >= len(words) || (!bound[i+1] && looksLikeFlag(words[i+1])) {
+				malformed = true
+				continue
+			}
+			i++
+			// A list with an empty name in it, as a doubled or trailing
+			// comma leaves, names no shard, so the line is refused rather
+			// than narrowed to the shards around it.
+			names := strings.Split(words[i], ",")
+			if slices.Contains(names, "") {
+				malformed = true
+				continue
+			}
+			d.shards = append(d.shards, names...)
+			continue
 		}
 		if flag, ok := valueFlags[lower]; ok {
 			if _, given := d.values[flag]; given {
@@ -557,7 +613,7 @@ func autocorrectedValueFlag(word string) (string, bool) {
 		return "", false
 	}
 	for _, flag := range []string{"-" + word[size:], "--" + word[size:]} {
-		if _, ok := valueFlags[flag]; ok {
+		if _, ok := valueFlags[flag]; ok || flag == shardFlag {
 			return flag, true
 		}
 	}
@@ -802,6 +858,10 @@ func (p *CommandParser) applySpec(spec CommandSpec, d directive, tenant string, 
 	if spec.SupportsTarget {
 		result.Target = d.values["--target"]
 	}
+	// Shard names, like target names, are matched exactly by the server.
+	if spec.SupportsShards {
+		result.Shards = d.shards
+	}
 	if spec.SupportsOverride {
 		result.Override, result.OverrideGiven = d.values[overrideFlag]
 	}
@@ -890,6 +950,14 @@ func (p *CommandParser) HasDatabaseFlag(body string) bool {
 func (p *CommandParser) HasTargetFlag(body string) bool {
 	d, ok := p.commandDirective(body)
 	return ok && d.values["--target"] != ""
+}
+
+// HasShardFlag reports whether the command carries a `--shard <shard>` flag,
+// regardless of which command it accompanies. Read off the directive line for
+// the same reason as HasDatabaseFlag.
+func (p *CommandParser) HasShardFlag(body string) bool {
+	d, ok := p.commandDirective(body)
+	return ok && len(d.shards) > 0
 }
 
 // HasOverrideFlag reports whether the command carries `--override`, regardless
