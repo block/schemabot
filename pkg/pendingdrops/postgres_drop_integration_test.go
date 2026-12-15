@@ -5,6 +5,7 @@ package pendingdrops
 import (
 	"database/sql"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -118,6 +119,12 @@ func TestDropPostgresRefusals(t *testing.T) {
 			_, err = db.ExecContext(t.Context(), "UPDATE _pending_drops.schemabot_quarantine_log SET status = 'restored' WHERE quarantine_schema = $1", schema)
 			require.NoError(t, err)
 		}, reason: ErrCopyRestored},
+		{name: "another table in the schema", table: "replaced", at: expired, setup: func(t *testing.T, schema string) {
+			_, err := db.ExecContext(t.Context(), "DROP TABLE "+pgx.Identifier{schema, "replaced"}.Sanitize())
+			require.NoError(t, err)
+			_, err = db.ExecContext(t.Context(), "CREATE TABLE "+pgx.Identifier{schema, "replacement"}.Sanitize()+" (id int)")
+			require.NoError(t, err)
+		}, change: func(req *DropRequest) { req.Table = "replacement" }, reason: ErrRecordChanged},
 		{name: "no record", table: "unlogged", at: expired, setup: func(t *testing.T, schema string) {
 			_, err := db.ExecContext(t.Context(), "DELETE FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", schema)
 			require.NoError(t, err)
@@ -174,10 +181,19 @@ func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 		SchemaName: "public", TableName: "ghost", QuarantineSchema: QuarantineSchemaName("public", "ghost", now, 0), QuarantineTable: "ghost",
 		DropID: engine.PendingDropID("apply-1", "public", "ghost"),
 	}, now))
+	_, err = db.ExecContext(t.Context(), "CREATE TABLE "+pgx.Identifier{orders, "scratch"}.Sanitize()+" (id int)")
+	require.NoError(t, err)
 
 	copies, err := ListPostgres(t.Context(), db)
 	require.NoError(t, err)
-	require.Len(t, copies, 2)
+	require.Len(t, copies, 3)
+	scratch := slices.IndexFunc(copies, func(c Copy) bool { return c.Table == "scratch" })
+	require.GreaterOrEqual(t, scratch, 0)
+	assert.Equal(t, orders, copies[scratch].Schema)
+	assert.Empty(t, copies[scratch].SourceTable, "the log never recorded a table the move did not put there")
+	assert.Empty(t, copies[scratch].DropID)
+	assert.False(t, copies[scratch].Recorded)
+	copies = slices.Delete(copies, scratch, scratch+1)
 
 	assert.Equal(t, users, copies[0].Schema)
 	assert.Equal(t, "users", copies[0].Table)

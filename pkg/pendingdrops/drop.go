@@ -367,10 +367,22 @@ func restoreLanded(req DropRequest, record *dropRecord) bool {
 	return record.status == statusRestoring || record.status == statusRestored
 }
 
-// recordMatches reports whether the record names the caller's drop and the
-// source schema the move reported.
+// recordMatches reports whether the record names the caller's drop, the
+// source schema the move reported and the table the request names.
 func recordMatches(req DropRequest, record *dropRecord) bool {
-	return record.copied.DropID == req.DropID && record.copied.SourceSchema == req.SourceSchema
+	return record.copied.DropID == req.DropID && record.copied.SourceSchema == req.SourceSchema && recordNamesTable(req, record)
+}
+
+// recordNamesTable reports whether the record is of the table the request
+// names. A MySQL record is read by its copy's name, so it always is. A
+// PostgreSQL record is read by its quarantine schema, and only the table
+// that keeps the source's name is its copy: any other table in the schema
+// is not one the log recorded.
+func recordNamesTable(req DropRequest, record *dropRecord) bool {
+	if req.QuarantineSchema == "" {
+		return true
+	}
+	return record.copied.Table == req.Table
 }
 
 // checkDroppable refuses a copy that is present but that the log does not
@@ -404,6 +416,10 @@ func checkDroppable(ctx context.Context, req DropRequest, record *dropRecord, qu
 func checkRecordForDrop(req DropRequest, record *dropRecord) error {
 	if record == nil {
 		return fmt.Errorf("drop %s: the quarantine log has no record of it: %w", req.copyName(), &RefusedError{Reason: ErrRecordChanged})
+	}
+	if !recordNamesTable(req, record) {
+		return fmt.Errorf("drop %s: the log records schema %s as the copy of table %s: %w",
+			req.copyName(), req.QuarantineSchema, record.copied.Table, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	if !recordMatches(req, record) {
 		return fmt.Errorf("drop %s: the log records drop %s from schema %s, the request names drop %s from schema %s: %w",

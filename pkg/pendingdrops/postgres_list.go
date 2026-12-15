@@ -28,7 +28,10 @@ func ListPostgres(ctx context.Context, db *sql.DB) ([]Copy, error) {
 		return nil, err
 	}
 	for i := range copies {
-		if source, ok := sources[copies[i].Schema]; ok {
+		// A record is of the table that keeps its source's name. Any other
+		// table in the schema was not put there by the move, and is listed
+		// with no source, drop or recorded mark.
+		if source, ok := sources[copies[i].Schema]; ok && source.table == copies[i].Table {
 			copies[i].SourceSchema = source.schema
 			copies[i].SourceTable = source.table
 			copies[i].ApplyIdentifier = source.applyIdentifier
