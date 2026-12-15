@@ -1495,6 +1495,13 @@ checks that fails does not stop the sweep either: the PRs' checks are still
 recreated, the groups in that request are reported as failed, and the run
 exits nonzero.
 
+A request to recreate a batch of PRs' checks that fails does not stop the
+sweep. The remaining batches are still sent, and the report lists every PR in
+the failed batch as failed, because the server may have recreated some of
+their Check Runs before the request failed. The run prints the full report and
+then exits nonzero. Run the command again to recreate the Check Runs still
+missing.
+
 `--skip-repo` leaves repositories out of an `--all-repos` sweep, for example
 one you have already backfilled by hand. Separate names with commas or repeat
 the flag. A name the server does not declare stops the sweep, so a typo

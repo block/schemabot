@@ -1466,6 +1466,9 @@ type backfillServer struct {
 	// failMergeQueueSynthesize, when set, fails every synthesize request
 	// that posts merge queue checks with a 502.
 	failMergeQueueSynthesize bool
+	// failSynthesizeCall, when set, is the 1-based synthesize request that
+	// answers with a 500.
+	failSynthesizeCall int
 }
 
 func (s *backfillServer) scanRequests() []apitypes.ChecksScanRequest {
@@ -1520,10 +1523,16 @@ func newBackfillServer(t *testing.T, missing []int, synthesize func(call int, re
 			server.synthesizes = append(server.synthesizes, req)
 			call := len(server.synthesizes)
 			failMergeQueue := server.failMergeQueueSynthesize
+			failCall := server.failSynthesizeCall
 			server.mu.Unlock()
 			if failMergeQueue && len(req.MergeQueueHeads) > 0 {
 				w.WriteHeader(http.StatusBadGateway)
 				assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "upstream unavailable"}))
+				return
+			}
+			if call == failCall {
+				w.WriteHeader(http.StatusInternalServerError)
+				assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "storage unavailable"}))
 				return
 			}
 			assert.NoError(t, json.NewEncoder(w).Encode(synthesize(call, req)))
@@ -1850,6 +1859,42 @@ func TestChecksBackfillRecreatesPRChecksWhenAMergeQueueRequestFails(t *testing.T
 	assert.Contains(t, groupCells[3], "failed: request failed before the server answered, so the check may or may not have been posted")
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/7", "SchemaBot (production)", "created 1 Check Run"},
 		renderedCells(lineContaining(t, output, "/pull/7 ")))
+}
+
+// A sweep of 25 PRs sends them in three batches, and the request for the
+// second batch fails with a 500. The sweep still sends the third batch and
+// prints the full report: the first and third batches are recreated, and the
+// second batch's PRs are failed, since the server may have recreated some of
+// their Check Runs before failing. The run then exits nonzero for them.
+func TestChecksBackfillReportsEveryBatchWhenAPRBatchRequestFails(t *testing.T) {
+	missing := make([]int, 25)
+	for i := range missing {
+		missing[i] = i + 1
+	}
+	server := newBackfillServer(t, missing, createdForEach)
+	server.failSynthesizeCall = 2
+
+	cmd := &ChecksBackfillCmd{Repo: "octo/repo", StuckAfter: "1h"}
+	var runErr error
+	output := captureStdout(func() {
+		runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL})
+	})
+
+	require.EqualError(t, runErr, "checks backfill left 10 failed Check Run recreations needing attention")
+	synthesizes := server.synthesizeRequests()
+	require.Len(t, synthesizes, 3)
+	assert.Equal(t, missing[10:20], synthesizes[1].PRs)
+	assert.Equal(t, missing[20:], synthesizes[2].PRs, "the batch after the failed one is still sent")
+	for _, pr := range []int{1, 10, 21, 25} {
+		assert.Equal(t, []string{"https://github.com/octo/repo/pull/" + strconv.Itoa(pr), "SchemaBot (production)", "created 1 Check Run"},
+			renderedCells(lineContaining(t, output, "/pull/"+strconv.Itoa(pr)+" ")))
+	}
+	for _, pr := range []int{11, 20} {
+		cells := renderedCells(lineContaining(t, output, "/pull/"+strconv.Itoa(pr)+" "))
+		require.Len(t, cells, 3)
+		assert.Contains(t, cells[2], "failed: request failed before the server answered, so the Check Run may or may not have been recreated")
+		assert.Contains(t, cells[2], "storage unavailable")
+	}
 }
 
 // The backfill posts the merge queue checks before it recreates any PR's
