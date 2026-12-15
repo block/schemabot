@@ -6183,8 +6183,12 @@ func scopedCommand(baseCommand, environment, database, tenant string) string {
 // every rollout member instead of the one the operator narrowed to.
 // --allow-unsafe is the exception: it is repeated only in an apply-confirm
 // hint for the plan the operator consented to, and every other hint leaves it
-// out and asks for it with UnsafeReconsent. Target is set only for apply
-// hints: apply-confirm takes its target from the plan it confirms.
+// out and asks for it with UnsafeReconsent. --override is repeated with a
+// placeholder reason rather than the operator's own: a reason is given against
+// the comment the operator reads, never pasted back, and a hint that drops the
+// flag is refused by the freeze it was sent to get past. Target and Shards are
+// set only for apply hints: apply-confirm takes its target from the plan it
+// confirms and refuses both flags.
 type ApplyCommandOptions struct {
 	Target       string
 	Shards       []string
@@ -6192,6 +6196,17 @@ type ApplyCommandOptions struct {
 	AllowUnsafe  bool
 	DeferCutover bool
 	SkipRevert   bool
+	Override     bool
+}
+
+// confirmCommandOptions are the options an apply-confirm hint repeats: those
+// of the apply, without --allow-unsafe, which the operator types again, and
+// without the narrowing flags apply-confirm refuses.
+func confirmCommandOptions(opts ApplyCommandOptions) ApplyCommandOptions {
+	opts.AllowUnsafe = false
+	opts.Target = ""
+	opts.Shards = nil
+	return opts
 }
 
 // ApplyCommand renders a pasteable apply command for one environment, carrying
@@ -6242,6 +6257,9 @@ func scopedApplyCommand(baseCommand, environment, database string, opts ApplyCom
 	}
 	if opts.SkipRevert {
 		command += " --skip-revert"
+	}
+	if opts.Override {
+		command += " " + overridePlaceholder
 	}
 	return command
 }
@@ -6304,10 +6322,8 @@ func RenderConfirmationPlanForOtherEnvironment(data ConfirmationRefusalData) str
 
 	writeConfirmationRefusalHeader(&sb, data)
 	fmt.Fprintf(&sb, "The pending confirmation is for `%s`, not `%s`. Nothing was applied.\n\n", data.PlanEnvironment, data.RequestedEnvironment)
-	confirmOptions := data.Options
-	confirmOptions.AllowUnsafe = false
 	writeRerunCommand(&sb, fmt.Sprintf("To apply the `%s` plan", data.PlanEnvironment), UnsafeReconsent(data.Options),
-		scopedApplyCommand("schemabot apply-confirm", data.PlanEnvironment, data.Database, confirmOptions), "\n\n")
+		scopedApplyCommand("schemabot apply-confirm", data.PlanEnvironment, data.Database, confirmCommandOptions(data.Options)), "\n\n")
 	writeApplyCommandBlock(&sb, fmt.Sprintf("\nTo apply `%s` instead, dropping the pending `%s` confirmation and planning and applying `%s` in one step, subject to the environment ordering gate and pausing for `apply-confirm` only if its plan needs it",
 		data.RequestedEnvironment, data.PlanEnvironment, data.RequestedEnvironment), data.RequestedEnvironment, data.Database, data.Options)
 	writeConfirmationRefusalFooter(&sb, data)

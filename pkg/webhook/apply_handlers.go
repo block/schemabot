@@ -1393,6 +1393,7 @@ func applyCommandOptionsOf(result CommandResult) templates.ApplyCommandOptions {
 		AllowUnsafe:  result.AllowUnsafe,
 		DeferCutover: result.DeferCutover,
 		SkipRevert:   result.SkipRevert,
+		Override:     result.OverrideGiven,
 	}
 }
 

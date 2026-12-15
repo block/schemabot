@@ -2666,9 +2666,15 @@ func TestPriorEnvBlocksRetryTheCommandAsSent(t *testing.T) {
 			assert.NotContains(t, result, "schemabot apply -e production --allow-unsafe")
 		})
 		t.Run(name+": apply-confirm", func(t *testing.T) {
-			result := render(ApplyConfirmRetry("production", "orders", ApplyCommandOptions{Target: "us-east-1"}))
-			assert.Contains(t, result, "retry:\n```\nschemabot apply-confirm -e production -d orders --target us-east-1\n```")
+			result := render(ApplyConfirmRetry("production", "orders", ApplyCommandOptions{Target: "us-east-1", Shards: []string{"-80"}, SkipRevert: true}))
+			assert.Contains(t, result, "retry:\n```\nschemabot apply-confirm -e production -d orders --skip-revert\n```")
 			assert.NotContains(t, result, "--allow-unsafe")
+			assert.NotContains(t, result, "--target", "apply-confirm refuses --target")
+			assert.NotContains(t, result, "--shard", "apply-confirm refuses --shard")
+		})
+		t.Run(name+": apply with a freeze override", func(t *testing.T) {
+			result := render(ApplyRetry("production", "orders", ApplyCommandOptions{Override: true}))
+			assert.Contains(t, result, "```\nschemabot apply -e production -d orders --override \"<why it can't wait>\"\n```")
 		})
 	}
 }

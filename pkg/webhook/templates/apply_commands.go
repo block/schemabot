@@ -1222,10 +1222,8 @@ func ApplyRetry(environment, database string, opts ApplyCommandOptions) RetryCom
 // ApplyConfirmRetry is the RetryCommand for a blocked apply-confirm. The block
 // keeps the pending confirmation, so the same apply-confirm runs it.
 func ApplyConfirmRetry(environment, database string, opts ApplyCommandOptions) RetryCommand {
-	confirmOptions := opts
-	confirmOptions.AllowUnsafe = false
 	return RetryCommand{
-		Command: scopedApplyCommand("schemabot apply-confirm", environment, database, confirmOptions),
+		Command: scopedApplyCommand("schemabot apply-confirm", environment, database, confirmCommandOptions(opts)),
 		Consent: UnsafeReconsent(opts),
 	}
 }
