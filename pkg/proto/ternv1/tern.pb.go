@@ -1473,7 +1473,9 @@ func (x *ListPendingDropsResponse) GetExpiry() PendingDropsCleanup {
 // PendingDropCopy is one table in a server's pending drops quarantine.
 type PendingDropCopy struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// table is the copy's name in the pending drops database.
+	// table is the copy's name in its quarantine namespace. A copy is named by
+	// quarantine_namespace and table together: copies in different quarantine
+	// namespaces can share a table name.
 	Table string `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
 	// quarantined_at is when the copy was made, read from its name, in RFC 3339
 	// UTC. It is empty for a name without a timestamp, which the cleaner never
@@ -1851,8 +1853,9 @@ type DropPendingDropRequest struct {
 	// source_namespace is the namespace the copy came from, as the move
 	// reported it.
 	SourceNamespace string `protobuf:"bytes,5,opt,name=source_namespace,json=sourceNamespace,proto3" json:"source_namespace,omitempty"`
-	// table is the copy's name in the pending drops database, unique on its
-	// server.
+	// table is the copy's name in quarantine_namespace. The two together name
+	// the copy: copies in different quarantine namespaces can share a table
+	// name.
 	Table string `protobuf:"bytes,6,opt,name=table,proto3" json:"table,omitempty"`
 	// drop_id names the drop the caller expects the copy to belong to.
 	DropId string `protobuf:"bytes,7,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
@@ -2295,7 +2298,8 @@ func (x *SettlePendingDropResponse) GetServerIdentity() string {
 // the caller expects it to belong to.
 type PendingDropRecord struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// table is the copy's name in the pending drops database.
+	// table is the copy's name in quarantine_namespace. The two together name
+	// the copy.
 	Table string `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
 	// drop_id names the drop the caller expects the record to belong to.
 	DropId string `protobuf:"bytes,2,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`

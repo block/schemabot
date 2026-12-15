@@ -85,8 +85,18 @@ func targetsShareACopy(targets []apitypes.PendingDropsTarget) bool {
 	return false
 }
 
+// pendingDropCopyName names a copy by its quarantine namespace and table, so
+// two copies of one table in different quarantine namespaces read apart. A
+// data plane that does not report the namespace leaves the table alone.
+func pendingDropCopyName(copied apitypes.PendingDropCopy) string {
+	if copied.QuarantineNamespace == "" {
+		return copied.Table
+	}
+	return copied.QuarantineNamespace + "." + copied.Table
+}
+
 func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) {
-	fmt.Printf("  %s\n", ui.TerminalSafeLine(copied.Table))
+	fmt.Printf("  %s\n", ui.TerminalSafeLine(pendingDropCopyName(copied)))
 	if copied.DropID != "" {
 		fmt.Printf("    ID:          %s\n", ui.TerminalSafeLine(copied.DropID))
 	}

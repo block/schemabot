@@ -601,7 +601,9 @@ enum PendingDropsCleanup {
 
 // PendingDropCopy is one table in a server's pending drops quarantine.
 message PendingDropCopy {
-  // table is the copy's name in the pending drops database.
+  // table is the copy's name in its quarantine namespace. A copy is named by
+  // quarantine_namespace and table together: copies in different quarantine
+  // namespaces can share a table name.
   string table = 1;
   // quarantined_at is when the copy was made, read from its name, in RFC 3339
   // UTC. It is empty for a name without a timestamp, which the cleaner never
@@ -713,8 +715,9 @@ message DropPendingDropRequest {
   // source_namespace is the namespace the copy came from, as the move
   // reported it.
   string source_namespace = 5;
-  // table is the copy's name in the pending drops database, unique on its
-  // server.
+  // table is the copy's name in quarantine_namespace. The two together name
+  // the copy: copies in different quarantine namespaces can share a table
+  // name.
   string table = 6;
   // drop_id names the drop the caller expects the copy to belong to.
   string drop_id = 7;
@@ -862,7 +865,8 @@ message SettlePendingDropResponse {
 // PendingDropRecord names one quarantine log record by its copy and the drop
 // the caller expects it to belong to.
 message PendingDropRecord {
-  // table is the copy's name in the pending drops database.
+  // table is the copy's name in quarantine_namespace. The two together name
+  // the copy.
   string table = 1;
   // drop_id names the drop the caller expects the record to belong to.
   string drop_id = 2;

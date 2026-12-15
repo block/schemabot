@@ -1,5 +1,10 @@
 package apitypes
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 // PendingDropsResponse is the response for GET /api/pending-drops/{database}:
 // the tables held in the pending drops quarantine of each server the
 // database's environment executes against.
@@ -80,6 +85,42 @@ type PendingDropCopy struct {
 	// expires itself, so the target's Expiry, not its Cleanup, says what
 	// happens to it.
 	Recorded bool `json:"recorded,omitempty"`
+}
+
+// pendingDropCopyFields is PendingDropCopy without its JSON methods, so they
+// can encode its fields without calling themselves.
+type pendingDropCopyFields PendingDropCopy
+
+// pendingDropCopyJSON is a copy as it travels between server and CLI. Its
+// source namespace is also sent and read under source_schema, the key it had
+// before it was named a namespace, so a CLI and a server on either side of
+// that rename still agree on where a copy came from.
+type pendingDropCopyJSON struct {
+	pendingDropCopyFields
+	SourceSchema string `json:"source_schema,omitempty"`
+}
+
+// MarshalJSON encodes the copy with its source namespace under both keys.
+func (c PendingDropCopy) MarshalJSON() ([]byte, error) {
+	encoded, err := json.Marshal(pendingDropCopyJSON{pendingDropCopyFields: pendingDropCopyFields(c), SourceSchema: c.SourceNamespace})
+	if err != nil {
+		return nil, fmt.Errorf("encode pending drop copy %s: %w", c.Table, err)
+	}
+	return encoded, nil
+}
+
+// UnmarshalJSON decodes a copy, reading its source namespace from
+// source_schema when a server older than the rename sent only that key.
+func (c *PendingDropCopy) UnmarshalJSON(data []byte) error {
+	var decoded pendingDropCopyJSON
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("decode pending drop copy: %w", err)
+	}
+	*c = PendingDropCopy(decoded.pendingDropCopyFields)
+	if c.SourceNamespace == "" {
+		c.SourceNamespace = decoded.SourceSchema
+	}
+	return nil
 }
 
 // PendingDropRestoreRequest asks to restore a drop on every target of the
