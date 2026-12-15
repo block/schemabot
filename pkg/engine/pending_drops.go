@@ -210,7 +210,8 @@ type DropPendingDropResult struct {
 var (
 	// ErrPendingDropRecordChanged is a copy the quarantine no longer records
 	// as the caller's recorded copy of the drop, or a move a settle finds
-	// already acted on.
+	// already acted on. A restore refuses with it too when a copy's record
+	// changes before the restore can mark it restored.
 	ErrPendingDropRecordChanged = errors.New("the quarantine no longer records the copy as expected")
 	// ErrPendingDropAgeUnknown is a copy whose age the quarantine cannot
 	// tell, which is never dropped automatically.
@@ -375,8 +376,9 @@ var (
 	// ErrPendingDropSourceSchemaMissing is a source schema that no longer
 	// exists.
 	ErrPendingDropSourceSchemaMissing = errors.New("the source schema does not exist")
-	// ErrPendingDropSourceTableExists is a source name another table holds.
-	ErrPendingDropSourceTableExists = errors.New("a table with the source name already exists")
+	// ErrPendingDropSourceTableExists is a name the restored table needs, its
+	// own or one that moves with it, that the source schema already holds.
+	ErrPendingDropSourceTableExists = errors.New("the source schema already holds a name the restored table needs")
 	// ErrPendingDropCleanupRunning is a restore or drop that met another
 	// pending drops operation, or an older release's cleaner, holding the
 	// server's lock.

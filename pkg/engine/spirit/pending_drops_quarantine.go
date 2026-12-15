@@ -406,6 +406,7 @@ var restoreRefusals = []struct {
 	{pendingdrops.ErrSourceSchemaMissing, engine.ErrPendingDropSourceSchemaMissing},
 	{pendingdrops.ErrSourceTableExists, engine.ErrPendingDropSourceTableExists},
 	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning},
+	{pendingdrops.ErrRecordChanged, engine.ErrPendingDropRecordChanged},
 }
 
 // restoreRefusal returns a refusal as the engine refusal that says the same
