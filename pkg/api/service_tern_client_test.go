@@ -246,6 +246,88 @@ func TestService_RegisterTernClientClearsCachedFailure(t *testing.T) {
 	assert.False(t, remembered, "registering clears the remembered failure")
 }
 
+// Registering a client over one the service built does not close the built
+// client, because a drive may still be using the one it got from TernClient.
+// Close then closes both the retired client and the registered one, once each.
+func TestService_RegisterTernClientRetiresClientTheServiceBuilt(t *testing.T) {
+	resolver := newTernResolver()
+	svc := newTernClientTestService(t, resolver, "orders")
+
+	built, err := svc.TernClient("orders", "staging")
+	require.NoError(t, err)
+
+	registered := &closeCountingTernClient{}
+	svc.RegisterTernClient("orders", "staging", registered)
+
+	resolver.mu.Lock()
+	require.Len(t, resolver.built, 1)
+	retired := resolver.built[0]
+	resolver.mu.Unlock()
+	assert.Same(t, built, tern.Client(retired))
+	assert.Equal(t, int32(0), retired.closes.Load(), "the replaced client stays open for work still using it")
+	assert.Equal(t, int32(0), registered.closes.Load())
+
+	client, err := svc.TernClient("orders", "staging")
+	require.NoError(t, err)
+	assert.Same(t, tern.Client(registered), client)
+
+	require.NoError(t, svc.Close())
+	assert.Equal(t, int32(1), retired.closes.Load(), "Close closes the retired client once")
+	assert.Equal(t, int32(1), registered.closes.Load(), "Close closes the registered client once")
+}
+
+// A client an embedder registered is not closed when another client replaces
+// it, because the embedder may still use it. A client from the map passed to New
+// is treated the same way.
+func TestService_RegisterTernClientLeavesEmbedderClientOpen(t *testing.T) {
+	initial := &closeCountingTernClient{}
+	svc := New(&mockStorage{}, &ServerConfig{}, map[string]tern.Client{"orders/staging": initial}, slog.New(slog.DiscardHandler))
+
+	first := &closeCountingTernClient{}
+	svc.RegisterTernClient("orders", "staging", first)
+	second := &closeCountingTernClient{}
+	svc.RegisterTernClient("orders", "staging", second)
+
+	assert.Equal(t, int32(0), initial.closes.Load())
+	assert.Equal(t, int32(0), first.closes.Load())
+	assert.Equal(t, int32(0), second.closes.Load())
+}
+
+// Registering the client the service built for the key again keeps it open and
+// cached without also retiring it, so Close closes it exactly once.
+func TestService_RegisterTernClientKeepsBuiltClientRegisteredAgain(t *testing.T) {
+	resolver := newTernResolver()
+	svc := newTernClientTestService(t, resolver, "orders")
+
+	built, err := svc.TernClient("orders", "staging")
+	require.NoError(t, err)
+	svc.RegisterTernClient("orders", "staging", built)
+
+	resolver.mu.Lock()
+	require.Len(t, resolver.built, 1)
+	only := resolver.built[0]
+	resolver.mu.Unlock()
+	assert.Equal(t, int32(0), only.closes.Load())
+
+	require.NoError(t, svc.Close())
+	assert.Equal(t, int32(1), only.closes.Load(), "Close closes the client once")
+}
+
+// A client registered after Close is closed and not installed, since Close has
+// already run and nothing would close it later.
+func TestService_RegisterTernClientAfterCloseClosesClient(t *testing.T) {
+	svc := New(&mockStorage{}, &ServerConfig{}, nil, slog.New(slog.DiscardHandler))
+	require.NoError(t, svc.Close())
+
+	registered := &closeCountingTernClient{}
+	svc.RegisterTernClient("orders", "staging", registered)
+
+	assert.Equal(t, int32(1), registered.closes.Load())
+	svc.ternMu.Lock()
+	defer svc.ternMu.Unlock()
+	assert.NotContains(t, svc.ternClients, "orders/staging")
+}
+
 // A resolution cancelled with its context says nothing about the deployment, so
 // the next call resolves again instead of receiving a cached failure.
 func TestService_TernClientCancelledResolutionIsNotCached(t *testing.T) {
