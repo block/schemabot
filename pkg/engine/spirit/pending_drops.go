@@ -99,9 +99,10 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 	// landed the source table still exists and is quarantined again under a
 	// new destination; if it landed the recorded copy exists and the replay
 	// skips the table. A new destination is added to the record rather than
-	// replacing it, because the abandoned RENAME can still be queued on the
-	// server when the replay records its own, and then lands at the older
-	// destination while the replay's RENAME finds no table.
+	// replacing it, so a retry never loses the destination of a RENAME that
+	// may yet land. A move holds the cleanup lock until its RENAME ends, so
+	// the replay's record waits for an abandoned RENAME on the same server to
+	// finish, and the earlier destination stays recorded in case it landed.
 	moved, err := pendingdrops.Destinations(tables, time.Now())
 	if err != nil {
 		return fmt.Errorf("quarantine DROP TABLE targets: %w", err)
@@ -110,28 +111,29 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 		e.recordQuarantinedDrop(table)
 	}
 	// The durable record follows the same rule as the one in memory: it is
-	// written before the RENAME. A drop that cannot record which apply moved
-	// the table does not run, so no copy lands in pending drops that a later
-	// attempt cannot recognize as its own.
+	// written before the RENAME, under the same hold of the server's cleanup
+	// lock. A drop that cannot record which apply moved the table does not
+	// run, so no copy lands in pending drops that a later attempt cannot
+	// recognize as its own, and a drop a settle has fenced renames nothing.
+	applyIdentifier := ""
 	if running := e.runningDropIdentity(); running != nil {
-		applyIdentifier := running.applyIdentifier
+		applyIdentifier = running.applyIdentifier
 		for i := range moved {
 			moved[i].DropID = running.dropID(moved[i].SchemaName, moved[i].TableName)
 		}
-		recorded, err := pendingdrops.RecordQuarantines(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now())
-		if err != nil {
-			return fmt.Errorf("record which apply quarantines the DROP TABLE targets before moving them: %w", err)
-		}
-		// The same destinations, each with the drop identifier its record
-		// carries.
-		moved = recorded
 	} else {
 		e.changeLogger().Debug("schema change names no apply; the quarantine is recorded in this process only and a replay in another process will not recognize the copies",
 			"database", database,
 			"tables", quarantinedSourceTables(moved),
 		)
 	}
-	if err := pendingdrops.MoveTablesTo(ctx, db, e.changeLogger(), moved); err != nil {
+	recorded, err := pendingdrops.Quarantine(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now())
+	if recorded != nil {
+		// The same destinations, each with the drop identifier its record
+		// carries.
+		moved = recorded
+	}
+	if err != nil {
 		// ER_NO_SUCH_TABLE is what the RENAME returns when a source table is
 		// gone by the time the server runs it.
 		if !mysqlerr.Is(err, mysqlerr.NoSuchTable) {
@@ -348,6 +350,15 @@ func (e *Engine) recordMovedCopy(table pendingdrops.QuarantinedTable) {
 		QuarantineSchema: table.QuarantineSchema,
 		QuarantineTable:  table.QuarantineTable,
 		DropID:           dropID,
+	}
+	if quarantinedAt, ok := pendingdrops.ParseTimestamp(table.QuarantineTable); ok {
+		moved.QuarantinedAt = quarantinedAt
+	} else {
+		e.logger.Warn("moved copy name carries no quarantine time; its pending drop is recorded without one",
+			"database", table.SchemaName,
+			"table", table.TableName,
+			"quarantine_table", table.QuarantineTable,
+		)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()

@@ -1802,13 +1802,13 @@ schemabot status -e production
 ```
 
 ```text
-2 active schema changes
+2 active applies
 
   APPLY ID          DATABASE  ENV         STATE                STARTED         SOURCE
   apply-example-73  shop      production  Running              20 minutes ago  example/store#42
   apply-example-72  billing   production  Waiting for cutover  2 hours ago     example/billing#73
 
-Recent schema changes
+Recent applies
 1 total: 1 Completed
 
   APPLY ID          DATABASE  ENV         STATE      STARTED     SOURCE
@@ -1863,7 +1863,7 @@ request set it; a server that predates `active=false` omits the echo.
 
 Without `--state` or `--failed`, `schemabot status` makes one request for each
 half. It lists every active apply first, newest first, then the finished ones a
-page at a time under **Recent schema changes**. `--limit` and `--after` page
+page at a time under **Recent applies**. `--limit` and `--after` page
 the finished applies; a page reached with `--after` lists only finished
 applies.
 
@@ -1894,12 +1894,12 @@ schemabot status -e staging -n 1000
 Output excerpt (illustrative values):
 
 ```text
-1 active schema change
+1 active apply
 
   APPLY ID            DATABASE  ENV      STATE    STARTED         SOURCE
   apply-example-1171  shop      staging  Running  20 minutes ago  example/store#42
 
-Recent schema changes
+Recent applies
 1170 total: 1150 Completed · 20 Failed
 
   APPLY ID            DATABASE  ENV      STATE      STARTED         SOURCE
@@ -1907,7 +1907,7 @@ Recent schema changes
   ...
   apply-example-172   billing   staging  Completed  9 days ago      example/billing#75
 
-Showing the 1000 most recent schema changes. Add --after apply-example-172 for the next 1000.
+Showing the 1000 most recent applies. Add --after apply-example-172 for the next 1000.
 Use 'schemabot status <apply_id>' to view details
 ```
 
@@ -1918,7 +1918,7 @@ schemabot status -e staging -n 1000 --after apply-example-172
 Output excerpt (illustrative values):
 
 ```text
-Recent schema changes
+Recent applies
 1170 total: 1150 Completed · 20 Failed
 
   APPLY ID           DATABASE  ENV      STATE      STARTED      SOURCE

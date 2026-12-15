@@ -51,6 +51,19 @@ type controlTestTaskStore struct {
 	tasks []*storage.Task
 }
 
+// Get returns a copy of the stored task, as a read from storage would, so a
+// poll that re-reads its task sees what was written rather than its own
+// in-memory edits.
+func (s *controlTestTaskStore) Get(_ context.Context, taskIdentifier string) (*storage.Task, error) {
+	for _, task := range s.tasks {
+		if task.TaskIdentifier == taskIdentifier {
+			stored := *task
+			return &stored, nil
+		}
+	}
+	return nil, storage.ErrTaskNotFound
+}
+
 func (s *controlTestTaskStore) GetByApplyID(_ context.Context, _ int64) ([]*storage.Task, error) {
 	return s.tasks, nil
 }

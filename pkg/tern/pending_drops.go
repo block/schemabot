@@ -24,7 +24,16 @@ const PendingDropsRetentionMetadataKey = "pending_drops_retention"
 // with this target's expired copies, as one of the PendingDropsCleanup values.
 const PendingDropsCleanupMetadataKey = "pending_drops_cleanup"
 
-// The values of PendingDropsCleanupMetadataKey. Off means this deployment
+// PendingDropsExpiryMetadataKey carries what the deployment does with an
+// expired copy a control plane recorded, as one of the PendingDropsCleanup
+// values. Unlike PendingDropsCleanupMetadataKey it does not depend on whether
+// the deployment's cleaner reaps the target: cleaners skip recorded copies,
+// and a drop of one is checked against this policy wherever the target came
+// from.
+const PendingDropsExpiryMetadataKey = "pending_drops_expiry"
+
+// The values of PendingDropsCleanupMetadataKey and
+// PendingDropsExpiryMetadataKey. Off means this deployment
 // does not reap the target. The quarantine belongs to the server, so another
 // deployment's cleaner, or this one's for another target on the server, can
 // still drop its copies.
@@ -75,6 +84,7 @@ func (c *LocalClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPend
 		QuarantineEnabled: !pendingDropsDisabled(c.config.Metadata),
 		RetentionSeconds:  int64(c.pendingDropsRetention().Seconds()),
 		Cleanup:           c.pendingDropsCleanup(),
+		Expiry:            c.pendingDropsExpiry(),
 		Copies:            make([]*ternv1.PendingDropCopy, 0, len(copies)),
 	}
 	for _, copied := range copies {
@@ -86,6 +96,7 @@ func (c *LocalClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPend
 		"copies", len(copies),
 		"quarantine_enabled", resp.QuarantineEnabled,
 		"cleanup", resp.Cleanup.String(),
+		"expiry", resp.Expiry.String(),
 	)
 	return resp, nil
 }
@@ -123,10 +134,22 @@ func (c *LocalClient) pendingDropsRetention() time.Duration {
 // pendingDropsCleanup returns what the deployment's cleaner does with this
 // target's expired copies, or UNSPECIFIED when the metadata does not say.
 func (c *LocalClient) pendingDropsCleanup() ternv1.PendingDropsCleanup {
-	raw, ok := c.config.Metadata[PendingDropsCleanupMetadataKey]
+	return c.pendingDropsMode(PendingDropsCleanupMetadataKey)
+}
+
+// pendingDropsExpiry returns what the deployment does with an expired copy a
+// control plane recorded, or UNSPECIFIED when the metadata does not say.
+func (c *LocalClient) pendingDropsExpiry() ternv1.PendingDropsCleanup {
+	return c.pendingDropsMode(PendingDropsExpiryMetadataKey)
+}
+
+// pendingDropsMode reads one of the PendingDropsCleanup values from the
+// client's metadata under key, or UNSPECIFIED when it is absent or unknown.
+func (c *LocalClient) pendingDropsMode(key string) ternv1.PendingDropsCleanup {
+	raw, ok := c.config.Metadata[key]
 	switch {
 	case !ok:
-		c.logger.Debug("local client metadata carries no pending drops cleanup; copies are listed without it", "database", c.config.Database)
+		c.logger.Debug("local client metadata does not report this pending drops mode", "database", c.config.Database, "key", key)
 		return ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_UNSPECIFIED
 	case raw == PendingDropsCleanupDrops:
 		return ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS
@@ -135,8 +158,8 @@ func (c *LocalClient) pendingDropsCleanup() ternv1.PendingDropsCleanup {
 	case raw == PendingDropsCleanupOff:
 		return ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_OFF
 	default:
-		c.logger.Warn("local client metadata carries an unknown pending drops cleanup; copies are listed without it",
-			"database", c.config.Database, "cleanup", raw)
+		c.logger.Warn("local client metadata carries an unknown pending drops mode; it is read as unreported",
+			"database", c.config.Database, "key", key, "value", raw)
 		return ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_UNSPECIFIED
 	}
 }
@@ -150,6 +173,7 @@ func pendingDropCopyProto(copied engine.PendingDrop) *ternv1.PendingDropCopy {
 		ApplyIdentifier: copied.ApplyIdentifier,
 		Rows:            copied.Rows,
 		Bytes:           copied.Bytes,
+		Recorded:        copied.Recorded,
 	}
 	if !copied.QuarantinedAt.IsZero() {
 		out.QuarantinedAt = copied.QuarantinedAt.UTC().Format(time.RFC3339Nano)

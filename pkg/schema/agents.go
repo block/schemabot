@@ -25,7 +25,8 @@ type Agents struct {
 // apply in, and the conditions under which it may do so without being asked.
 type AgentApply struct {
 	// Environments lists the environments an agent may post an apply in.
-	// Production is never one of them.
+	// Production is off until a team lists it: the policy is the team's own,
+	// and the agent skill warns and asks before adding it.
 	Environments []string `yaml:"environments"`
 	// When lists the conditions that must all hold before an agent posts an
 	// apply nobody asked for. Without it, an agent posts an apply in a listed
@@ -50,14 +51,9 @@ func AgentApplyConditions() []string {
 	return []string{AgentApplyWhenApproved, AgentApplyWhenChecksPassed}
 }
 
-// productionEnvironment is the environment name a schemabot.yaml may not
-// list. A server can name its production environment something else; the
-// agent skill never applies to production whatever it is called.
-const productionEnvironment = "production"
-
 // ValidateAgents rejects an agents section an agent could misread: one
 // without an apply section, an apply section with no environments, an
-// environment entry that is blank, padded, repeated, or production, a when
+// environment entry that is blank, padded, or repeated, a when
 // list that is present but empty, and a condition that is unknown or
 // repeated. A nil section is valid: the file declares no agent policy.
 func ValidateAgents(agents *Agents) error {
@@ -85,9 +81,6 @@ func validateAgentApplyEnvironments(environments []string) error {
 		}
 		if strings.TrimSpace(environment) != environment {
 			return fmt.Errorf("agents.apply.environments entry %q has spaces around it", environment)
-		}
-		if strings.EqualFold(environment, productionEnvironment) {
-			return fmt.Errorf("agents.apply.environments lists %q. An agent never posts a production apply, so remove it", environment)
 		}
 		if seen[environment] {
 			return fmt.Errorf("agents.apply.environments lists %q twice", environment)

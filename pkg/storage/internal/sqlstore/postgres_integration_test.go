@@ -91,6 +91,14 @@ func TestPostgresStorageParity(t *testing.T) {
 	t.Run("ApplyCommentClaimConversionRestartsStaleWindow", func(t *testing.T) { testPostgresApplyCommentClaimConversionRestartsStaleWindow(t, h) })
 	t.Run("ApplyCommentProgressAuthorityStaleTakeover", func(t *testing.T) { testPostgresApplyCommentProgressAuthorityStaleTakeover(t, h) })
 	t.Run("PendingDropStaleLeaseIsTakenOver", func(t *testing.T) { testPostgresPendingDropStaleLeaseIsTakenOver(t, h) })
+	t.Run("PendingDropExpiryClaimSkipsADropWithAnOpenRequest", func(t *testing.T) {
+		storagetest.TestExpiryClaimSkipsADropWithAnOpenRequest(t, h.NewStorage(t), func(t *testing.T, pendingDropID int64) {
+			t.Helper()
+			_, err := h.db.ExecContext(t.Context(), `UPDATE pending_drops SET request = $1 WHERE id = $2`,
+				storage.PendingDropRequestRestore, pendingDropID)
+			require.NoError(t, err)
+		})
+	})
 	t.Run("ApplyUpdateRefusesReopenAcrossSnapshotRace", func(t *testing.T) { testPostgresApplyUpdateRefusesReopenAcrossSnapshotRace(t, h) })
 	t.Run("AttachSeesSuccessorAdmittedWhileWaiting", func(t *testing.T) { testPostgresAttachSeesSuccessorAdmittedWhileWaiting(t, h) })
 	t.Run("LeaseFencedWritesFailClosedAgainstConcurrentSteal", func(t *testing.T) {
@@ -99,6 +107,20 @@ func TestPostgresStorageParity(t *testing.T) {
 			clearPostgresTables(t, h.db)
 			return NewPostgres(h.db)
 		}, postgresLockWaiter(h.db))
+	})
+	t.Run("PlanPostingClaimWaitsForANewerPlanBeginningToPost", func(t *testing.T) {
+		testPlanPostingClaimWaitsForANewerPlanBeginningToPost(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		}, postgresLockWaiter(h.db))
+	})
+	t.Run("ConcurrentPlanPostingClaimsDoNotDeadlock", func(t *testing.T) {
+		testConcurrentPlanPostingClaimsDoNotDeadlock(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		})
 	})
 	t.Run("FreezeCreateWaitsForAnAdmissionWrite", func(t *testing.T) {
 		testFreezeCreateWaitsForAnAdmissionWrite(t, func(t *testing.T) *Storage {
@@ -109,6 +131,20 @@ func TestPostgresStorageParity(t *testing.T) {
 	})
 	t.Run("ReleaseByIDIfUnusedWaitsForApplyCreate", func(t *testing.T) {
 		testReleaseByIDIfUnusedWaitsForApplyCreate(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		}, postgresLockWaiter(h.db))
+	})
+	t.Run("RollbackPinWithdrawalWaitsForApplyCreate", func(t *testing.T) {
+		testRollbackPinWithdrawalWaitsForApplyCreate(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		}, postgresLockWaiter(h.db))
+	})
+	t.Run("ApplyCreateWaitsForRollbackPinWithdrawal", func(t *testing.T) {
+		testApplyCreateWaitsForRollbackPinWithdrawal(t, func(t *testing.T) *Storage {
 			t.Helper()
 			clearPostgresTables(t, h.db)
 			return NewPostgres(h.db)
@@ -724,7 +760,7 @@ func testPostgresMarkDeletedPreservesStamp(t *testing.T, h postgresHarness) {
 
 	comment := storagetest.InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha1", 100)
 
-	require.NoError(t, store.PlanComments().MarkDeleted(ctx, comment.ID))
+	require.True(t, storagetest.MarkPlanCommentDeleted(t, store, comment.ID), "the first mark stamps the row")
 
 	var deletedAt *time.Time
 	require.NoError(t, h.db.QueryRowContext(ctx,
@@ -739,7 +775,7 @@ func testPostgresMarkDeletedPreservesStamp(t *testing.T, h postgresHarness) {
 		`SELECT deleted_at FROM plan_comments WHERE id = $1`, comment.ID).Scan(&backdated))
 	require.NotNil(t, backdated)
 
-	require.NoError(t, store.PlanComments().MarkDeleted(ctx, comment.ID))
+	assert.False(t, storagetest.MarkPlanCommentDeleted(t, store, comment.ID), "a repeat mark stamps nothing")
 
 	var afterRepeat *time.Time
 	require.NoError(t, h.db.QueryRowContext(ctx,

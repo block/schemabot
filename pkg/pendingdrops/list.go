@@ -32,6 +32,9 @@ type Copy struct {
 	// space its data and indexes take on disk.
 	Rows  int64
 	Bytes int64
+	// Recorded is true when a control plane marked the copy's log record
+	// recorded: it expires the copy itself, and every cleaner skips it.
+	Recorded bool
 }
 
 // ExpiresAt is when the cleaner drops the copy under retention. It is zero for
@@ -76,6 +79,7 @@ func List(ctx context.Context, db *sql.DB) ([]Copy, error) {
 			copies[i].SourceTable = source.table
 			copies[i].ApplyIdentifier = source.applyIdentifier
 			copies[i].DropID = source.dropID
+			copies[i].Recorded = source.recorded
 		}
 	}
 	slices.SortFunc(copies, newestFirst)
@@ -126,6 +130,7 @@ func listCopies(ctx context.Context, db *sql.DB) ([]Copy, error) {
 
 type recordedSource struct {
 	schema, table, applyIdentifier, dropID string
+	recorded                               bool
 }
 
 // recordedSources reads the quarantine log, keyed by lower-cased copy name. A
@@ -137,10 +142,19 @@ func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource
 	if err != nil {
 		return nil, err
 	}
+	hasRecorded, err := logHasColumn(ctx, db, recordedColumn)
+	if err != nil {
+		return nil, err
+	}
+	// A log from before the recorded mark has no recorded copy.
+	recordedSelect := "0"
+	if hasRecorded {
+		recordedSelect = recordedColumn
+	}
 	rows, err := db.QueryContext(ctx,
-		"SELECT quarantine_table, source_schema, source_table, apply_identifier, "+dropIdentifierSelect(hasDropID)+
+		"SELECT quarantine_table, source_schema, source_table, apply_identifier, "+dropIdentifierSelect(hasDropID)+", "+recordedSelect+
 			" FROM `"+Database+"`.`"+LogTable+"`")
-	if isMissingLog(err) {
+	if isMissingTable(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -152,7 +166,7 @@ func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource
 		var name string
 		var source recordedSource
 		var dropID sql.NullString
-		if err := rows.Scan(&name, &source.schema, &source.table, &source.applyIdentifier, &dropID); err != nil {
+		if err := rows.Scan(&name, &source.schema, &source.table, &source.applyIdentifier, &dropID, &source.recorded); err != nil {
 			return nil, fmt.Errorf("scan %s.%s record: %w", Database, LogTable, err)
 		}
 		source.dropID = dropID.String

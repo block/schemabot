@@ -46,9 +46,8 @@ func quarantineCopyAt(t *testing.T, db *sql.DB, schema, table string, at time.Ti
 	moved, err := Destinations([]TableMove{{SchemaName: schema, TableName: table}}, at)
 	require.NoError(t, err)
 	moved[0].DropID = dropID
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-drop", moved, at)
+	_, err = Quarantine(t.Context(), db, slog.Default(), "apply-drop", moved, at)
 	require.NoError(t, err)
-	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
 	return dropID, moved[0].QuarantineTable
 }
 
@@ -89,6 +88,30 @@ func TestDropRemovesAnExpiredRecordedCopy(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, retry.AlreadyDropped)
 	assert.Equal(t, name, retry.Copy.Table)
+}
+
+// A caller that pins the server it expects drops only there. A target that
+// reaches another server is refused before anything changes, and the server
+// it expected is the one that drops.
+func TestDropRefusesAnotherServerThanExpected(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, name := quarantineRecordedCopy(t, db, "drop_pinned", "drop_users", dayAgo())
+	identity, err := ServerIdentity(t.Context(), db)
+	require.NoError(t, err)
+
+	req := dropRequest("drop_pinned", name, dropID)
+	req.ExpectedServerIdentity = "00000000-0000-0000-0000-000000000000"
+	result, err := Drop(t.Context(), db, slog.Default(), req)
+	require.ErrorIs(t, err, ErrServerChanged)
+	assert.Nil(t, result)
+	assert.True(t, tableExists(t, db, Database, name), "the copy stays")
+	assert.Equal(t, statusQuarantined, recordedStatus(t, db, name), "its record is unchanged")
+
+	req.ExpectedServerIdentity = identity
+	result, err = Drop(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.Equal(t, name, result.Copy.Table)
+	assert.False(t, tableExists(t, db, Database, name))
 }
 
 // A crash can fall between a drop's statements. A record that says dropping
@@ -176,6 +199,16 @@ func TestDropRefusals(t *testing.T) {
 		refused(t, db, dropRequest("drop_restoring", name, dropID), ErrRecordChanged)
 		assert.True(t, tableExists(t, db, Database, name))
 		assert.Equal(t, statusRestoring, recordedStatus(t, db, name))
+	})
+
+	t.Run("a restore renamed the copy back", func(t *testing.T) {
+		db := setupCleanerTest(t)
+		dropID, name := quarantineRecordedCopy(t, db, "drop_restored", "drop_users", dayAgo())
+		_, err := checkThenRestore(t, db, RestoreRequest{Database: "shop", Environment: "staging", DropID: dropID})
+		require.NoError(t, err)
+		refused(t, db, dropRequest("drop_restored", name, dropID), ErrCopyRestored)
+		assert.True(t, tableExists(t, db, "drop_restored", "drop_users"), "the restored table stays")
+		assert.Equal(t, statusRestored, recordedStatus(t, db, name))
 	})
 
 	t.Run("the log has no record of the copy", func(t *testing.T) {

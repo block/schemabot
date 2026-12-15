@@ -741,6 +741,11 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// waits the same way rather than skipping the comparison, and so does a PR
 	// plan whose comment began posting but was never recorded as posted.
 	shown, shownErr := h.planThisPRShowedBefore(ctx, storedPlan)
+	var changedTargets []changedRoundTarget
+	var changedTargetsErr error
+	if shown != nil && shownErr == nil && !publicationUnrecorded(shown) {
+		changedTargets, changedTargetsErr = h.prRoundOtherTargetsChanged(ctx, shown, storedPlan, environment)
+	}
 	switch {
 	case errors.Is(shownErr, errShownPlanCommentUntracked):
 		h.logger.Warn("automatic apply downgraded: this PR showed a plan of an earlier head that no tracked plan comment accounts for, so which plan the PR shows is unknown",
@@ -772,34 +777,48 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		}
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan publication unrecorded")
-	case shown != nil && prPlanChanged(shown, storedPlan):
+	case changedTargetsErr != nil:
+		h.logger.Warn("automatic apply downgraded: could not read the other targets' plans of the plan this PR showed or of this apply",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA, "error", changedTargetsErr)
+		commentData.PendingManualConfirmation = true
+		commentData.PausedApplyCause = &templates.PausedApplyCauseData{
+			Heading: "The other targets' plans this PR showed before this apply could not be read",
+		}
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "PR plan read failure")
+	case shown != nil && (prPlanChanged(shown, storedPlan) || len(changedTargets) > 0):
 		// The apply's --allow-unsafe was given against the plan the PR showed,
 		// so it does not consent to an unsafe change that plan did not have:
 		// the comment names each one and its apply-confirm asks for the flag
 		// again. This is the one pause here that can make the comparison;
-		// every other one leaves the flag out (see withholdsUnsafeConsent).
-		notShown := unsafeChangesNotShown(shown, storedPlan)
+		// every other one leaves the flag out (see withholdsUnsafeConsent), as
+		// does this one when a target's plans cannot be compared.
+		notShown, compareErr := h.roundUnsafeChangesNotShown(ctx, shown, storedPlan, environment)
 		h.logger.Info("automatic apply downgraded: the database changed since the plan this PR showed",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA,
-			"unsafe_changes_not_shown", len(notShown))
+			"unsafe_changes_not_shown", len(notShown), "unsafe_comparison_failed", compareErr != nil, "changed_targets", len(changedTargets))
 		commentData.PendingManualConfirmation = true
 		commentData.PausedApplyCause = planChangedSincePRPlanCause(shown, storedPlan)
-		commentData.UnsafeConsentComparedWith = templates.UnsafeConsentGivenOnPRPlan
-		commentData.UnsafeChangesNotShown = notShown
+		if len(changedTargets) > 0 {
+			commentData.PausedApplyCause.Entries = changedRoundTargetEntries(changedTargets, true)
+		}
+		if compareErr != nil {
+			h.logger.Warn("automatic apply leaves --allow-unsafe out of its apply-confirm: could not compare every target's unsafe changes with the plan this PR showed",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+				"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "error", compareErr)
+			commentData.UnsafeConsentUnplannedTargets = unsafeConsentUnplannedTargets(compareErr)
+		} else {
+			commentData.UnsafeConsentComparedWith = templates.UnsafeConsentGivenOnPRPlan
+			commentData.UnsafeChangesNotShown = notShown
+		}
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan drift")
 	case shown == nil:
 		h.logger.Info("automatic apply has no earlier plan of this head to compare against; its own comment discloses the plan",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"plan_id", planResp.PlanID, "head_sha", storedPlan.HeadSHA)
-	}
-
-	// From here the delivery runs the apply rather than waiting for
-	// apply-confirm, so a later attempt must plan from the top as this one
-	// did, never resume from a recorded confirmation.
-	if err := h.handOverDeliveryToApply(ctx, repo, pr, database, dbType, environment, planResp.PlanID, result.Delivery); err != nil {
-		return true, err
 	}
 
 	// Store the check record before anything runs: the merge gate must block on
@@ -825,6 +844,16 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	if headSHA != "" {
 		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
 	}
+
+	// From here the delivery announces and runs the apply. A durable delivery
+	// records the plan first, so an attempt that stops before the apply is
+	// stored is resumed as a pending confirmation of this plan rather than
+	// planned and run again; the check state stored above already blocks merge
+	// on it.
+	if err := h.recordAutomaticApplyPlan(ctx, repo, pr, database, dbType, environment, planResp.PlanID, result.Delivery); err != nil {
+		return true, err
+	}
+
 	// This comment is what discloses the other targets' plans an automatic
 	// apply runs without a confirmation, so that work dispatches only once it
 	// lands. A failed post releases the lock and stays retryable, as a pending
@@ -833,30 +862,59 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// The comment's ID and data ride into executeApply so a change gate that
 	// refuses the apply can edit the footer this comment posts, which promises
 	// an apply that then never starts.
+	// On a durable delivery the post is marked first, under the delivery's
+	// lease, so an attempt another driver displaced announces nothing. The
+	// mark comes before the plan's own posting record, so a displaced attempt
+	// never writes or clears that record under the attempt that holds the
+	// delivery.
 	var autoComment *autoApplyComment
 	shownAttrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planResp.PlanID}
+	if markErr := h.markAutomaticApplyCommentPosting(ctx, result.Delivery); markErr != nil {
+		if isWebhookEventLeaseGone(markErr) {
+			h.logger.Warn("automatic apply not announced or run: another driver owns the delivery and asks for apply-confirm instead; the pin stays",
+				append(shownAttrs, "error", markErr)...)
+			return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
+		}
+		h.logger.Error("automatic apply not announced or run: could not record on the delivery that its comment was posting; releasing the lock",
+			append(shownAttrs, "error", markErr)...)
+		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply comment posting mark failure")
+		h.clearDeliveryCommandPlan(ctx, result.Delivery, shownAttrs)
+		return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
+	}
+	var commentID int64
+	var postErr error
 	if runsMemberWork {
-		commentID, postErr := h.publishPlans(ctx, []string{planResp.PlanID}, func() (int64, error) {
+		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
 			return h.postCommentReportingID(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		}, shownAttrs...)
-		if postErr != nil {
-			h.logger.Error("failed to post the comment disclosing the other targets' plans, so nothing was dispatched; releasing the lock",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
-				"environment", environment, "plan_id", planResp.PlanID, "error", postErr)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply disclosure post failure")
-			return true, fmt.Errorf("apply command disclosure of the other targets' plans %s#%d: %w", repo, pr, postErr)
-		}
-		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
-	} else if commentID, postErr := h.publishPlans(ctx, []string{planResp.PlanID}, func() (int64, error) {
-		if id := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); id != 0 {
-			return id, nil
-		}
-		return 0, errCommentNotPosted
-	}, shownAttrs...); postErr == nil {
-		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
 	} else {
+		commentID, postErr = h.publishPlans(ctx, []string{planResp.PlanID}, nil, func() (int64, error) {
+			if id := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); id != 0 {
+				return id, nil
+			}
+			return 0, errCommentNotPosted
+		}, shownAttrs...)
+	}
+	switch {
+	case postErr != nil && runsMemberWork:
+		h.logger.Error("failed to post the comment disclosing the other targets' plans, so nothing was dispatched; releasing the lock",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+			"environment", environment, "plan_id", planResp.PlanID, "error", postErr)
+		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply disclosure post failure")
+		h.clearDeliveryCommandPlan(ctx, result.Delivery, shownAttrs)
+		return true, fmt.Errorf("apply command disclosure of the other targets' plans %s#%d: %w", repo, pr, postErr)
+	case postErr != nil:
 		h.logger.Warn("automatic apply proceeds without its plan comment",
 			append(shownAttrs, "error", postErr)...)
+	default:
+		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
+	}
+
+	// The apply runs only once the delivery records that it is handed over,
+	// so a re-drive that finds no apply stored against this pin knows the
+	// apply never started and asks for apply-confirm instead of running it.
+	if err := h.handOverDeliveryToApply(ctx, repo, pr, database, dbType, environment, planResp.PlanID, result.Delivery, commentID); err != nil {
+		return true, err
 	}
 
 	// Check 2 (DDL drift) happens inside executeApply after re-plan

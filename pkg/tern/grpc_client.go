@@ -1455,9 +1455,6 @@ func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply
 	if err != nil {
 		return true, fmt.Errorf("sync remote gRPC stop for apply %s remote %s: %w", apply.ApplyIdentifier, remoteID, err)
 	}
-	if progress.State == ternv1.State_STATE_NO_ACTIVE_CHANGE {
-		return true, fmt.Errorf("sync remote gRPC stop for apply %s remote %s: no active schema change", apply.ApplyIdentifier, remoteID)
-	}
 	remoteState := remoteProgressApplyState(progress.State, progress.Tables)
 	if remoteState == "" {
 		return true, fmt.Errorf("sync remote gRPC stop for apply %s remote %s: unmapped remote state %s", apply.ApplyIdentifier, remoteID, remoteApplyStateDescription(progress.State))
@@ -1572,9 +1569,6 @@ func (c *GRPCClient) processPendingCancelControlRequest(ctx context.Context, app
 	progress, err := c.controlPathProgress(ctx, apply, remoteID, scope)
 	if err != nil {
 		return true, fmt.Errorf("sync remote gRPC cancel for apply %s remote %s: %w", apply.ApplyIdentifier, remoteID, err)
-	}
-	if progress.State == ternv1.State_STATE_NO_ACTIVE_CHANGE {
-		return true, fmt.Errorf("sync remote gRPC cancel for apply %s remote %s: no active schema change", apply.ApplyIdentifier, remoteID)
 	}
 	remoteState := remoteProgressApplyState(progress.State, progress.Tables)
 	if remoteState == "" {
@@ -1692,13 +1686,55 @@ func (c *GRPCClient) settleUndispatchedControlRequest(ctx context.Context, apply
 // reconciles a terminal remote ends the drive, so the regular poll loop never
 // runs again: a rejection the data plane settled after the last regular poll
 // reaches the operator only if it is mirrored from here.
+//
+// A progress read that proves the data plane no longer has the remote apply
+// fails the apply, as the poll loop does for the same answers: NotFound, or no
+// active schema change for the exact apply id. The control processors run
+// before the poll loop's own check, so without this a pending stop or cancel
+// exits the drive on every claim and the request never resolves (CO-2). The
+// failed apply is terminal, which is what lets the terminal sweep settle the
+// request. The error wraps errControlPathRemoteApplyMissing so a caller that
+// would otherwise retry the request can tell the apply is already settled. A
+// cancel can be pending on an apply that is already stopped, so a stopped apply
+// is failed with the variant that may supersede the stopped row, as the
+// stopped-state check does for the same answers.
+//
+// Only this read decides, never the control RPC's own error: Cancel answers a
+// plain Internal for failures that leave the remote apply alive. Any other
+// progress error, such as Unavailable or DeadlineExceeded, means the remote is
+// unreachable rather than gone and stays retryable.
 func (c *GRPCClient) controlPathProgress(ctx context.Context, apply *storage.Apply, remoteID string, scope applyTaskScope) (*ternv1.ProgressResponse, error) {
 	progress, err := c.remoteProgress(ctx, apply, scope, remoteID)
+	if message, missing := missingRemoteApplyMessage(remoteID, progress, err); missing {
+		failMissing := c.failMissingRemoteApply
+		if state.IsState(apply.State, state.Apply.Stopped) {
+			failMissing = c.failMissingStoppedRemoteApply
+		}
+		failErr := failMissing(ctx, apply, message, err, scope)
+		return nil, fmt.Errorf("%w: %w", errControlPathRemoteApplyMissing, failErr)
+	}
 	if err != nil {
 		return nil, err
 	}
 	c.mirrorRemoteControlRejections(ctx, apply, remoteID, progress.SettledControlRequests)
 	return progress, nil
+}
+
+// errControlPathRemoteApplyMissing marks an error from controlPathProgress as
+// the data plane no longer having the remote apply.
+var errControlPathRemoteApplyMissing = errors.New("the data plane no longer has the remote apply")
+
+// missingRemoteApplyMessage reports whether a progress read proves the data
+// plane no longer has the remote apply, with the reason to record on the
+// failed apply.
+func missingRemoteApplyMessage(remoteID string, progress *ternv1.ProgressResponse, err error) (message string, missing bool) {
+	if status.Code(err) == codes.NotFound {
+		return fmt.Sprintf("remote apply %s was not found by data plane while processing a pending control request", remoteID), true
+	}
+	if err == nil && progress.GetState() == ternv1.State_STATE_NO_ACTIVE_CHANGE {
+		return fmt.Sprintf("remote apply %s returned no active schema change while processing a pending control request", remoteID), true
+	}
+	return "", false
 }
 
 // processPendingCancelOrStopControlRequest consumes whichever of the two the
@@ -1719,6 +1755,9 @@ func (c *GRPCClient) completeRemoteStopFromTerminalProgress(ctx context.Context,
 	// ExternalID.
 	remoteID := scope.remoteApplyID(apply)
 	progress, err := c.controlPathProgress(ctx, apply, remoteID, scope)
+	if errors.Is(err, errControlPathRemoteApplyMissing) {
+		return false, err
+	}
 	if err != nil {
 		logger.WarnContext(ctx, "remote gRPC stop error could not be reconciled from progress",
 			append(apply.MutableLogAttrs(),
@@ -1727,7 +1766,7 @@ func (c *GRPCClient) completeRemoteStopFromTerminalProgress(ctx context.Context,
 				"error", err)...)
 		return false, nil
 	}
-	if progress.State == ternv1.State_STATE_NO_ACTIVE_CHANGE || !remoteProgressIsTerminal(progress.State, progress.Tables) {
+	if !remoteProgressIsTerminal(progress.State, progress.Tables) {
 		logger.WarnContext(ctx, "remote gRPC stop error found nonterminal progress; durable stop request remains pending for operator retry",
 			append(apply.MutableLogAttrs(),
 				"remote_apply_id", remoteID,
@@ -1787,6 +1826,9 @@ func (c *GRPCClient) completeRemoteCancelFromTerminalProgress(ctx context.Contex
 	// ExternalID.
 	remoteID := scope.remoteApplyID(apply)
 	progress, err := c.controlPathProgress(ctx, apply, remoteID, scope)
+	if errors.Is(err, errControlPathRemoteApplyMissing) {
+		return false, err
+	}
 	if err != nil {
 		logger.WarnContext(ctx, "remote gRPC cancel error could not be reconciled from progress",
 			append(apply.MutableLogAttrs(),
@@ -1795,7 +1837,7 @@ func (c *GRPCClient) completeRemoteCancelFromTerminalProgress(ctx context.Contex
 				"error", err)...)
 		return false, nil
 	}
-	if progress.State == ternv1.State_STATE_NO_ACTIVE_CHANGE || !remoteProgressIsTerminal(progress.State, progress.Tables) {
+	if !remoteProgressIsTerminal(progress.State, progress.Tables) {
 		logger.WarnContext(ctx, "remote gRPC cancel error found nonterminal progress; durable cancel request remains pending for operator retry",
 			append(apply.MutableLogAttrs(),
 				"remote_apply_id", remoteID,
@@ -4508,29 +4550,54 @@ func explainApplySizeRefusal(err error) error {
 // over the limit anyway is still refused when it is sent (explainApplySizeRefusal).
 const ApplyDispatchReserveBytes = 64 << 10 // 64 KiB
 
-// ApplyRequestSize is the encoded size of the request that dispatches plan as
-// one apply, built the way the dispatch builds it: the plan's schema files, all
-// of its changes, and the fields the plan itself decides. It leaves out what a
-// dispatch adds when it is sent (see ApplyDispatchReserveBytes). A dispatch of
-// part of the plan, such as one shard's operation, carries fewer changes and is
-// no larger; a rollout's table step also restates the plan's changes, which
+// ApplyRequestSize is the encoded size of the largest request that dispatches
+// plan, built the way the dispatch builds it: the plan's schema files, the
+// changes the dispatch carries, and the fields the plan itself decides. It
+// leaves out what a dispatch adds when it is sent (see
+// ApplyDispatchReserveBytes).
+//
+// A dispatch of the whole plan carries every change the plan's namespaces
+// record. A sharded plan is dispatched one shard and table at a time instead,
+// and each of those carries that shard's own change, which can be longer than
+// the change the namespace records when the shards' schemas differ. So the
+// size is the larger of the whole-plan request and the largest one-shard
+// request. A rollout's table step also restates the plan's changes, which
 // this does not count.
 func ApplyRequestSize(plan *storage.Plan) int {
 	target := plan.Target
 	if target == "" {
 		target = plan.Database
 	}
-	return proto.Size(&ternv1.ApplyRequest{
+	// Every field of an apply request encodes on its own, so a request's size
+	// is the size of everything but its changes plus the size of its changes.
+	withoutChanges := proto.Size(&ternv1.ApplyRequest{
 		PlanId:       plan.PlanIdentifier,
 		Database:     plan.Database,
 		Type:         plan.DatabaseType,
-		DdlChanges:   planToProtoTableChanges(plan),
 		SchemaFiles:  schemaFilesToProto(plan.SchemaFiles),
 		Environment:  plan.Environment,
 		Target:       target,
 		IgnoreTables: plan.IgnoreTables(),
 		DropTables:   plan.DropTables(),
 	})
+	largestChanges := proto.Size(&ternv1.ApplyRequest{DdlChanges: planToProtoTableChanges(plan)})
+	for _, shard := range plan.Shards {
+		for _, change := range shard.Changes {
+			namespace := change.Namespace
+			if namespace == "" {
+				namespace = shard.Namespace
+			}
+			size := proto.Size(&ternv1.ApplyRequest{DdlChanges: []*ternv1.TableChange{{
+				TableName:  change.Table,
+				Ddl:        change.DDL,
+				ChangeType: ternconv.OpToChangeType(change.Operation),
+				Namespace:  namespace,
+				Metadata:   change.Metadata,
+			}}})
+			largestChanges = max(largestChanges, size)
+		}
+	}
+	return withoutChanges + largestChanges
 }
 
 func isTerminalRemoteProgressError(err error) bool {

@@ -44,9 +44,8 @@ func quarantineDrop(t *testing.T, db *sql.DB, table string, schemas ...string) (
 	for i := range moved {
 		moved[i].DropID = dropID
 	}
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-restore", moved, now)
+	_, err = Quarantine(t.Context(), db, slog.Default(), "apply-restore", moved, now)
 	require.NoError(t, err)
-	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
 	copies := make(map[string]string, len(moved))
 	for _, copied := range moved {
 		copies[copied.SchemaName] = copied.QuarantineTable

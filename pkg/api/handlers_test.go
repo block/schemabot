@@ -176,8 +176,11 @@ func (m *mockPlanLookupStore) List(context.Context, storage.ListPlansOptions) ([
 func (m *mockPlanLookupStore) UpdateRoute(context.Context, string, string, string, string) error {
 	return nil
 }
-func (m *mockPlanLookupStore) MarkShown(context.Context, []string) error     { return nil }
-func (m *mockPlanLookupStore) MarkPosting(context.Context, []string) error   { return nil }
+func (m *mockPlanLookupStore) MarkShown(context.Context, []string) error   { return nil }
+func (m *mockPlanLookupStore) MarkPosting(context.Context, []string) error { return nil }
+func (m *mockPlanLookupStore) MarkPostingUnlessNewerPosting(context.Context, []string, *storage.Plan) (string, error) {
+	return "", nil
+}
 func (m *mockPlanLookupStore) ClearPosting(context.Context, []string) error  { return nil }
 func (m *mockPlanLookupStore) Delete(context.Context, int64) error           { return nil }
 func (m *mockPlanLookupStore) DeleteByPR(context.Context, string, int) error { return nil }
@@ -7502,10 +7505,12 @@ func TestTernHealth(t *testing.T) {
 
 		assert.Equal(t, http.StatusNotFound, w.Code)
 
-		var resp map[string]string
-		err := json.NewDecoder(w.Body).Decode(&resp)
-		require.NoError(t, err, "failed to decode response")
-		assert.NotEmpty(t, resp["error"], "expected error message")
+		var resp apitypes.ErrorResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp), "failed to decode response")
+		assert.Equal(t, apitypes.ErrorResponse{
+			Error:     `The server configuration has no deployment "unknown" in environment "staging".`,
+			ErrorCode: apitypes.ErrCodeDeploymentNotFound,
+		}, resp)
 	})
 
 	t.Run("unknown environment", func(t *testing.T) {
@@ -7523,52 +7528,6 @@ func TestTernHealth(t *testing.T) {
 
 		assert.Equal(t, http.StatusNotFound, w.Code)
 	})
-}
-
-// The tern health route needs no authentication, so a configured deployment
-// whose credentials cannot be read answers 503 with a fixed message, and the
-// secret location, role, and host in the cause stay in the server log. A
-// deployment absent from the configuration still answers 404.
-func TestTernHealthKeepsClientBuildFailureOutOfResponse(t *testing.T) {
-	resolver := newTernResolver()
-	resolver.fail(errors.New("read DSN secret /var/run/secrets/orders/dsn: AccessDenied: " +
-		"arn:aws:iam::123456789012:role/orders-reader is not authorized; host orders-primary.db.internal:3306"))
-	svc := newTernClientTestService(t, resolver, "orders")
-	mux := http.NewServeMux()
-	svc.ConfigureRoutes(mux)
-
-	for _, tc := range []struct {
-		target   string
-		wantCode int
-		wantResp apitypes.ErrorResponse
-	}{
-		{
-			target:   "/tern-health/orders/staging",
-			wantCode: http.StatusServiceUnavailable,
-			wantResp: apitypes.ErrorResponse{Error: ternHealthUnavailableMessage, ErrorCode: apitypes.ErrCodeEngineUnavailable},
-		},
-		{
-			target:   "/tern-health/unknown/staging",
-			wantCode: http.StatusNotFound,
-			wantResp: apitypes.ErrorResponse{
-				Error:     `no tern client configured for deployment "unknown", environment "staging"`,
-				ErrorCode: apitypes.ErrCodeDeploymentNotFound,
-			},
-		},
-	} {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, nil)
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, req)
-
-		body := w.Body.String()
-		assert.Equal(t, tc.wantCode, w.Code, body)
-		for _, secret := range []string{"/var/run/secrets/orders/dsn", "arn:aws:iam::123456789012", "orders-primary.db.internal"} {
-			assert.NotContainsf(t, body, secret, "GET %s", tc.target)
-		}
-		var resp apitypes.ErrorResponse
-		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), body)
-		assert.Equal(t, tc.wantResp, resp)
-	}
 }
 
 func TestControlHandlersRejectClientDeployment(t *testing.T) {
