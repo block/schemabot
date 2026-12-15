@@ -160,3 +160,44 @@ func countRecords(t *testing.T, db *sql.DB, quarantineSchema string) int {
 		"SELECT count(*) FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", quarantineSchema).Scan(&n))
 	return n
 }
+
+// The session holding the cleanup lock ends while a move runs on another
+// connection, as an idle_session_timeout or an operator's
+// pg_terminate_backend would end it. The keepalive finds the lock gone and
+// cancels the move, so a move never runs on after its exclusion is gone, and
+// the lock is free for the next caller.
+func TestQuarantinePostgresCancelsTheMoveWhenItsLockIsLost(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_lock_lost")
+	keepalive := postgresLockKeepalive
+	postgresLockKeepalive = 100 * time.Millisecond
+	t.Cleanup(func() { postgresLockKeepalive = keepalive })
+
+	err := QuarantinePostgres(t.Context(), db, slog.Default(), "apply-drop", postgresMoveIntent("orders"), pgMoveNow, func(ctx context.Context) error {
+		var terminated int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM (
+			SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_locks
+			WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()
+			  AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())) AS t`).Scan(&terminated); err != nil {
+			return err
+		}
+		if terminated != 1 {
+			return errors.New("the test found no session holding the cleanup lock to end")
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(pgLockLostDeadline):
+			return errors.New("the move ran on after its cleanup lock was lost")
+		}
+	})
+	require.ErrorIs(t, err, ErrCleanupLockLost)
+
+	conn, release, err := takePostgresLock(t.Context(), db, slog.Default(), 0, "take the lock after it was lost")
+	require.NoError(t, err, "the ended session freed the lock")
+	require.NotNil(t, conn)
+	release()
+}
+
+// pgLockLostDeadline bounds how long a test waits for a lost lock to cancel
+// the work it guards.
+const pgLockLostDeadline = 30 * time.Second

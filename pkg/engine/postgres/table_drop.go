@@ -506,9 +506,11 @@ const quarantineNameAttempts = 8
 // gives another table, or a schema that already exists, moves nothing, and
 // the next name is tried.
 func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, logger *slog.Logger, now time.Time) error {
-	// The lock is a session advisory lock, held on a connection of the
-	// apply's own pool while pg-sprite moves the table on another.
-	lockDB := stdlib.OpenDBFromPool(pool)
+	// The lock is a session advisory lock, held while pg-sprite moves the
+	// table on the apply's pool. It gets connections of its own to the same
+	// target, so it never holds a slot the move waits for, and closing one
+	// really ends its session, which frees a lock a failed release left held.
+	lockDB := stdlib.OpenDB(*pool.Config().ConnConfig.Copy())
 	defer utils.CloseAndLog(lockDB)
 	for attempt := range quarantineNameAttempts {
 		quarantine := pendingdrops.QuarantinedTable{

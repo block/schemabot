@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -85,7 +86,10 @@ type postgresSession interface {
 // what says which apply put the table there.
 //
 // db must reach one server session per connection, which the lock needs; a
-// transaction-mode pooler is refused before anything is written.
+// transaction-mode pooler is refused before anything is written. db's
+// connections should be the lock's own, not the pool move runs on: the lock
+// holds one for the whole move, and a release that fails closes it to end
+// its session, which a connection borrowed from another pool cannot do.
 func QuarantinePostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, applyIdentifier string, table QuarantinedTable, now time.Time, move func(context.Context) error) error {
 	if applyIdentifier != "" && table.DropID == "" {
 		return fmt.Errorf("move %s.%s into pending drops for apply %s: the move names no drop", table.SchemaName, table.TableName, applyIdentifier)
@@ -101,7 +105,77 @@ func QuarantinePostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, ap
 			return fmt.Errorf("record which apply quarantines %s.%s before moving it: %w", table.SchemaName, table.TableName, err)
 		}
 	}
-	return move(ctx)
+	// The move runs on another connection while the lock's session sits idle,
+	// so nothing on the move's connection notices that session ending. The
+	// move runs under a context the keepalive cancels when the lock is lost.
+	moveCtx, unbind := bindPostgresLock(ctx, logger, conn, fmt.Sprintf("move %s.%s into schema %s", table.SchemaName, table.TableName, table.QuarantineSchema))
+	err = move(moveCtx)
+	lost := context.Cause(moveCtx)
+	unbind()
+	if !errors.Is(lost, ErrCleanupLockLost) {
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("%w (move: %w)", lost, err)
+	}
+	// A move is one transaction, so one that committed landed whole. The lock
+	// only kept a settle from reading it in flight, and a settle that ran
+	// while the lock was gone waited on the table, which the move held.
+	logger.Warn("pending drops: the cleanup lock was lost while a move ran, and the move committed anyway",
+		"source_schema", table.SchemaName, "source_table", table.TableName, "quarantine_schema", table.QuarantineSchema,
+		"apply_id", applyIdentifier, "error", lost)
+	return nil
+}
+
+// postgresLockKeepalive is how often a move confirms the cleanup lock it runs
+// under. It also keeps the lock's session from sitting idle long enough for
+// an idle_session_timeout to end it.
+var postgresLockKeepalive = 5 * time.Second
+
+// ErrCleanupLockLost means the session holding the cleanup lock ended or no
+// longer holds the lock while the work it guards was running.
+var ErrCleanupLockLost = errors.New("the pending drops cleanup lock was lost")
+
+// bindPostgresLock returns a context derived from ctx that is cancelled, with
+// a cause wrapping ErrCleanupLockLost, once conn's session can no longer show
+// it holds the cleanup lock. The returned stop ends the keepalive and cancels
+// the context; nothing else may use conn until it returns.
+func bindPostgresLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, operation string) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ticker := time.NewTicker(postgresLockKeepalive)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			checkCtx, cancelCheck := context.WithTimeout(ctx, postgresLockKeepalive)
+			held, err := namedlock.Postgres{}.HeldBySession(checkCtx, conn, serverLockName)
+			cancelCheck()
+			switch {
+			case err != nil && ctx.Err() != nil:
+				// The work finished while the check ran.
+				return
+			case err != nil:
+				logger.Error("pending drops: could not confirm the cleanup lock; cancelling the work it guards",
+					"operation", operation, "lock_name", serverLockName, "error", err)
+				cancel(fmt.Errorf("%s: confirm the cleanup lock %s: %w: %w", operation, serverLockName, ErrCleanupLockLost, err))
+				return
+			case !held:
+				logger.Error("pending drops: the cleanup lock's session no longer holds it; cancelling the work it guards",
+					"operation", operation, "lock_name", serverLockName)
+				cancel(fmt.Errorf("%s: the session no longer holds the cleanup lock %s: %w", operation, serverLockName, ErrCleanupLockLost))
+				return
+			}
+		}
+	})
+	return ctx, func() {
+		cancel(nil)
+		wg.Wait()
+	}
 }
 
 // RecordPostgresQuarantine records, under the database's cleanup lock, that
