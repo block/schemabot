@@ -906,7 +906,10 @@ Press **Esc** to detach while copying; the apply keeps running and the
 command exits 130, the status that tells a script the watch ended without an
 outcome. **s** requests a stop for this MySQL example. At deferred cutover,
 **Enter** requests the swap. During cutover, the watcher asks you to wait and
-disables Esc/stop.
+disables Esc/stop. When a rollout then waits for its next cutover, the keys
+work again and **Enter** requests it, even when the cutover ran between two
+refreshes. If the apply refuses the cutover, the watcher says why and
+**Enter** asks again.
 
 For progress bar colors, phase labels, and keyboard controls, see the
 [progress display reference](#progress-display-reference).
@@ -973,7 +976,8 @@ the command keeps watching.
 When the cutover opens a revert window, the command prints the `revert` and
 `skip-revert` commands once and keeps watching until the window closes. When a
 deployment fails under `on_failure: pause`, the command prints the `release`
-command and exits with an error.
+command and exits with an error. If the apply refused the cutover, the command
+fails, says why the cutover did not run, and names the command to try again.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
