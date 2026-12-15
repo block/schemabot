@@ -353,7 +353,8 @@ Pending drops on the server that hosts orders (staging): 2 quarantined tables
 ```
 
 `Source` and `Apply` come from the quarantine log. A copy with no log row, such
-as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
+as a cancelled apply's shadow table that a release from before cancels dropped
+their copies quarantined, shows `not recorded`. Once a copy is
 past retention, `Expires` says whether the cleaner drops it, keeps it in
 dry-run mode, or does not reap this target. The quarantine belongs to the
 server, so the list shows every database's copies there, and targets that
