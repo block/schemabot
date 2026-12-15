@@ -166,15 +166,15 @@ func (c *LocalClient) pendingDropsMode(key string) ternv1.PendingDropsCleanup {
 
 func pendingDropCopyProto(copied engine.PendingDrop) *ternv1.PendingDropCopy {
 	out := &ternv1.PendingDropCopy{
-		QuarantineSchema: copied.QuarantineSchema,
-		Table:            copied.Table,
-		DropId:           copied.DropID,
-		SourceSchema:     copied.SourceSchema,
-		SourceTable:      copied.SourceTable,
-		ApplyIdentifier:  copied.ApplyIdentifier,
-		Rows:             copied.Rows,
-		Bytes:            copied.Bytes,
-		Recorded:         copied.Recorded,
+		QuarantineNamespace: copied.QuarantineNamespace,
+		Table:               copied.Table,
+		DropId:              copied.DropID,
+		SourceNamespace:     copied.SourceNamespace,
+		SourceTable:         copied.SourceTable,
+		ApplyIdentifier:     copied.ApplyIdentifier,
+		Rows:                copied.Rows,
+		Bytes:               copied.Bytes,
+		Recorded:            copied.Recorded,
 	}
 	if !copied.QuarantinedAt.IsZero() {
 		out.QuarantinedAt = copied.QuarantinedAt.UTC().Format(time.RFC3339Nano)

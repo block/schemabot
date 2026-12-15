@@ -91,7 +91,7 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.Pendi
 		fmt.Printf("    ID:          %s\n", ui.TerminalSafeLine(copied.DropID))
 	}
 	if copied.SourceTable != "" {
-		fmt.Printf("    Source:      %s.%s\n", ui.TerminalSafeLine(copied.SourceSchema), ui.TerminalSafeLine(copied.SourceTable))
+		fmt.Printf("    Source:      %s.%s\n", ui.TerminalSafeLine(copied.SourceNamespace), ui.TerminalSafeLine(copied.SourceTable))
 		fmt.Printf("    Apply:       %s\n", ui.TerminalSafeLine(copied.ApplyID))
 	} else {
 		fmt.Println("    Source:      not recorded")

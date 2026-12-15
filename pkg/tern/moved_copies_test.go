@@ -17,11 +17,11 @@ import (
 // schema's copy. A sequential drive runs one statement, so its task takes
 // every copy, and a poll that reports none leaves the recorded copies alone.
 func TestRecordTaskMovedCopies(t *testing.T) {
-	ordersApp := engine.MovedCopy{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_pd", QuarantineTable: "_orders_1", DropID: "drop_app"}
-	ordersBilling := engine.MovedCopy{SourceSchema: "billing", SourceTable: "orders", QuarantineSchema: "_pd", QuarantineTable: "_orders_2", DropID: "drop_billing"}
-	users := engine.MovedCopy{SourceSchema: "app", SourceTable: "users", QuarantineSchema: "_pd", QuarantineTable: "_users_1", DropID: "drop_users"}
-	ordersUpper := engine.MovedCopy{SourceSchema: "app", SourceTable: "Orders", QuarantineSchema: "_pd", QuarantineTable: "_Orders_1", DropID: "drop_upper"}
-	recorded := engine.MovedCopy{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_pd", QuarantineTable: "_orders_0"}
+	ordersApp := engine.MovedCopy{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_pd", QuarantineTable: "_orders_1", DropID: "drop_app"}
+	ordersBilling := engine.MovedCopy{SourceNamespace: "billing", SourceTable: "orders", QuarantineNamespace: "_pd", QuarantineTable: "_orders_2", DropID: "drop_billing"}
+	users := engine.MovedCopy{SourceNamespace: "app", SourceTable: "users", QuarantineNamespace: "_pd", QuarantineTable: "_users_1", DropID: "drop_users"}
+	ordersUpper := engine.MovedCopy{SourceNamespace: "app", SourceTable: "Orders", QuarantineNamespace: "_pd", QuarantineTable: "_Orders_1", DropID: "drop_upper"}
+	recorded := engine.MovedCopy{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_pd", QuarantineTable: "_orders_0"}
 
 	tests := []struct {
 		name    string

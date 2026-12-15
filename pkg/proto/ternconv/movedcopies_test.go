@@ -15,8 +15,8 @@ import (
 func TestMovedCopiesRoundTrip(t *testing.T) {
 	movedAt := time.Date(2026, 12, 13, 4, 5, 6, 789*int(time.Millisecond), time.UTC)
 	copies := []engine.MovedCopy{
-		{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders", DropID: "drop-1", QuarantinedAt: movedAt},
-		{SourceSchema: "app", SourceTable: "sessions", QuarantineSchema: "_pending_drops", QuarantineTable: "_sessions_1"},
+		{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders", DropID: "drop-1", QuarantinedAt: movedAt},
+		{SourceNamespace: "app", SourceTable: "sessions", QuarantineNamespace: "_pending_drops", QuarantineTable: "_sessions_1"},
 	}
 	wire := MovedCopiesToProto(copies)
 	assert.Equal(t, "2026-12-13T04:05:06.789Z", wire[0].GetQuarantinedAt(), "the time keeps the milliseconds the copy's name records")
@@ -30,10 +30,10 @@ func TestMovedCopiesRoundTrip(t *testing.T) {
 // recorded, without a time.
 func TestMovedCopiesFromProtoKeepsACopyWithAnUnreadableTime(t *testing.T) {
 	got := MovedCopiesFromProto([]*ternv1.MovedCopy{{
-		SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+		SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders",
 		DropId: "drop-1", QuarantinedAt: "yesterday",
 	}})
 	assert.Equal(t, []engine.MovedCopy{{
-		SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders", DropID: "drop-1",
+		SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders", DropID: "drop-1",
 	}}, got)
 }

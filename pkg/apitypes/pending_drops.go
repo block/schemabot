@@ -50,11 +50,11 @@ const (
 
 // PendingDropCopy is one quarantined table.
 type PendingDropCopy struct {
-	// QuarantineSchema is the schema that holds the copy, and Table the
-	// copy's name in it. QuarantineSchema is empty from a data plane that
+	// QuarantineNamespace is the namespace that holds the copy, and Table the
+	// copy's name in it. QuarantineNamespace is empty from a data plane that
 	// does not report it.
-	QuarantineSchema string `json:"quarantine_schema,omitempty"`
-	Table            string `json:"table"`
+	QuarantineNamespace string `json:"quarantine_namespace,omitempty"`
+	Table               string `json:"table"`
 	// DropID is the copy's drop identifier. It is empty for a copy the
 	// quarantine log has no record of, and for one recorded before drop
 	// identifiers existed.
@@ -65,13 +65,13 @@ type PendingDropCopy struct {
 	// the retention is unknown.
 	QuarantinedAt string `json:"quarantined_at,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
-	// SourceSchema and SourceTable name the table the copy was made from, and
+	// SourceNamespace and SourceTable name the table the copy was made from, and
 	// ApplyID the apply that made it. They are empty when the quarantine log
 	// has no record of the copy, as for the shadow table a cancelled schema
 	// change leaves.
-	SourceSchema string `json:"source_schema,omitempty"`
-	SourceTable  string `json:"source_table,omitempty"`
-	ApplyID      string `json:"apply_id,omitempty"`
+	SourceNamespace string `json:"source_namespace,omitempty"`
+	SourceTable     string `json:"source_table,omitempty"`
+	ApplyID         string `json:"apply_id,omitempty"`
 	// Rows is the server's estimate of the copy's row count, and Bytes the
 	// space its data and indexes take on disk.
 	Rows  int64 `json:"rows"`

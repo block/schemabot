@@ -7077,8 +7077,8 @@ func (s *finishingTaskStore) GetByApplyID(context.Context, int64) ([]*storage.Ta
 // holds for an answer scoped to one operation, in Progress and BatchProgress.
 func TestLocalClient_ProgressServesFinalTasksUnderATerminalVerdict(t *testing.T) {
 	ordersCopy := engine.MovedCopy{
-		SourceSchema: "testdb", SourceTable: "orders",
-		QuarantineSchema: "_pending_drops", QuarantineTable: "_orders_20261212", DropID: "drop-orders",
+		SourceNamespace: "testdb", SourceTable: "orders",
+		QuarantineNamespace: "_pending_drops", QuarantineTable: "_orders_20261212", DropID: "drop-orders",
 	}
 	operationID := int64(3)
 	newTask := func(taskState string, copies []engine.MovedCopy) *storage.Task {

@@ -345,11 +345,11 @@ func (e *Engine) recordMovedCopy(table pendingdrops.QuarantinedTable) {
 		}
 	}
 	moved := engine.MovedCopy{
-		SourceSchema:     table.SchemaName,
-		SourceTable:      table.TableName,
-		QuarantineSchema: table.QuarantineSchema,
-		QuarantineTable:  table.QuarantineTable,
-		DropID:           dropID,
+		SourceNamespace:     table.SchemaName,
+		SourceTable:         table.TableName,
+		QuarantineNamespace: table.QuarantineSchema,
+		QuarantineTable:     table.QuarantineTable,
+		DropID:              dropID,
 	}
 	if quarantinedAt, ok := pendingdrops.ParseTimestamp(table.QuarantineTable); ok {
 		moved.QuarantinedAt = quarantinedAt
@@ -368,16 +368,16 @@ func (e *Engine) recordMovedCopy(table pendingdrops.QuarantinedTable) {
 		// quarantine is in flight. The copy is in place and in the
 		// quarantine log; only this attempt's report of it is lost.
 		e.logger.Warn("no running schema change to report the moved copy on; the copy stays in pending drops but this attempt's progress does not list it",
-			"database", moved.SourceSchema,
+			"database", moved.SourceNamespace,
 			"table", moved.SourceTable,
 			"quarantine_table", moved.QuarantineTable,
 		)
 		return
 	}
 	for _, existing := range rm.movedCopies {
-		if existing.QuarantineSchema == moved.QuarantineSchema && existing.QuarantineTable == moved.QuarantineTable {
+		if existing.QuarantineNamespace == moved.QuarantineNamespace && existing.QuarantineTable == moved.QuarantineTable {
 			e.logger.Debug("moved copy already reported by this schema change",
-				"database", moved.SourceSchema,
+				"database", moved.SourceNamespace,
 				"table", moved.SourceTable,
 				"quarantine_table", moved.QuarantineTable,
 			)

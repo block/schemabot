@@ -100,7 +100,7 @@ func TestPrunedRecordsSayTheSameThing(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, records, 3)
-	assert.Equal(t, engine.PendingDropRecord{QuarantineSchema: pendingdrops.Database, Table: "a", DropID: "drop-a"}, records[0].Record)
+	assert.Equal(t, engine.PendingDropRecord{QuarantineNamespace: pendingdrops.Database, Table: "a", DropID: "drop-a"}, records[0].Record)
 	assert.Equal(t, engine.PendingDropPruneDeleted, records[0].Outcome)
 	assert.Equal(t, engine.PendingDropPruneAlreadyGone, records[1].Outcome)
 	assert.Equal(t, engine.PendingDropPruneKept, records[2].Outcome)
@@ -118,27 +118,33 @@ func TestPruneCapMatchesTheQuarantines(t *testing.T) {
 }
 
 // Every MySQL copy lives in the server's pending drops database, so a request
-// that names any other quarantine schema is about a copy this engine never
+// that names any other quarantine namespace is about a copy this engine never
 // made, and it fails before the engine connects. A request that names no
-// schema comes from a caller that predates the field and names the copy by
+// namespace comes from a caller that predates the field and names the copy by
 // its table alone.
-func TestMySQLQuarantineSchemaIsThePendingDropsDatabase(t *testing.T) {
-	require.NoError(t, checkMySQLQuarantineSchema(""))
-	require.NoError(t, checkMySQLQuarantineSchema(pendingdrops.Database))
+func TestMySQLQuarantineNamespaceIsThePendingDropsDatabase(t *testing.T) {
+	require.NoError(t, checkMySQLQuarantineNamespace(""))
+	require.NoError(t, checkMySQLQuarantineNamespace(pendingdrops.Database))
 
 	eng := New(Config{})
 	creds := &engine.Credentials{DSN: "tern:secret@tcp(127.0.0.1:1)/"}
 	other := "_pending_drops_20261203140509123_refunds"
 
 	_, err := eng.DropPendingDrop(t.Context(), &engine.DropPendingDropRequest{Credentials: creds, Database: "shop",
-		SourceSchema: "shop", QuarantineSchema: other, Table: "refunds", DropID: "drop-3e9b0c7d21a4f586"})
-	require.ErrorContains(t, err, "quarantine schema "+other+" holds no MySQL copy")
+		SourceNamespace: "shop", QuarantineNamespace: other, Table: "refunds", DropID: "drop-3e9b0c7d21a4f586"})
+	require.ErrorContains(t, err, "quarantine namespace "+other+" holds no MySQL copy")
 
 	_, err = eng.RestorePendingDrop(t.Context(), &engine.RestorePendingDropRequest{Credentials: creds, Database: "shop",
-		DropID: "drop-3e9b0c7d21a4f586", Tables: []string{"refunds"}, QuarantineSchemas: []string{other}})
-	require.ErrorContains(t, err, "quarantine schema "+other+" holds no MySQL copy")
+		DropID: "drop-3e9b0c7d21a4f586", Tables: []string{"refunds"}, QuarantineNamespaces: []string{other}})
+	require.ErrorContains(t, err, "quarantine namespace "+other+" holds no MySQL copy")
+
+	// A check ignores the request's namespaces, so it goes on to connect.
+	_, err = eng.RestorePendingDrop(t.Context(), &engine.RestorePendingDropRequest{Credentials: creds, Database: "shop",
+		DropID: "drop-3e9b0c7d21a4f586", CheckOnly: true, Tables: []string{"refunds"}, QuarantineNamespaces: []string{other}})
+	require.ErrorContains(t, err, "connect to database shop to restore pending drop")
+	assert.NotContains(t, err.Error(), "holds no MySQL copy")
 
 	_, err = eng.PrunePendingDropRecords(t.Context(), &engine.PrunePendingDropRecordsRequest{Credentials: creds, Database: "shop",
-		Records: []engine.PendingDropRecord{{QuarantineSchema: other, Table: "refunds", DropID: "drop-3e9b0c7d21a4f586"}}})
-	require.ErrorContains(t, err, "quarantine schema "+other+" holds no MySQL copy")
+		Records: []engine.PendingDropRecord{{QuarantineNamespace: other, Table: "refunds", DropID: "drop-3e9b0c7d21a4f586"}}})
+	require.ErrorContains(t, err, "quarantine namespace "+other+" holds no MySQL copy")
 }

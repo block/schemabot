@@ -109,9 +109,9 @@ func prunedRecordsProto(records []engine.PrunedPendingDropRecord) ([]*ternv1.Pru
 	out := make([]*ternv1.PrunedPendingDropRecord, 0, len(records))
 	for _, r := range records {
 		pruned := &ternv1.PrunedPendingDropRecord{Record: &ternv1.PendingDropRecord{
-			QuarantineSchema: r.Record.QuarantineSchema,
-			Table:            r.Record.Table,
-			DropId:           r.Record.DropID,
+			QuarantineNamespace: r.Record.QuarantineNamespace,
+			Table:               r.Record.Table,
+			DropId:              r.Record.DropID,
 		}}
 		switch r.Outcome {
 		case engine.PendingDropPruneDeleted:
@@ -159,7 +159,7 @@ func (c *LocalClient) PrunePendingDropRecords(ctx context.Context, req *ternv1.P
 	}
 	records := make([]engine.PendingDropRecord, 0, len(req.GetRecords()))
 	for _, r := range req.GetRecords() {
-		records = append(records, engine.PendingDropRecord{QuarantineSchema: r.GetQuarantineSchema(), Table: r.GetTable(), DropID: r.GetDropId()})
+		records = append(records, engine.PendingDropRecord{QuarantineNamespace: r.GetQuarantineNamespace(), Table: r.GetTable(), DropID: r.GetDropId()})
 	}
 	result, err := quarantine.PrunePendingDropRecords(ctx, &engine.PrunePendingDropRecordsRequest{
 		Credentials: c.credentials(),

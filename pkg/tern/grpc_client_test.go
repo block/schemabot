@@ -11228,11 +11228,11 @@ func TestRemoteTaskStateChangeMessageCarriesTheFailureCause(t *testing.T) {
 // predates the field carries no copies, and the mirrored record stays.
 func TestGRPCClient_MirrorsTheCopiesADataPlaneDropMoved(t *testing.T) {
 	ordersCopy := engine.MovedCopy{
-		SourceSchema:     "testdb",
-		SourceTable:      "orders",
-		QuarantineSchema: "_pending_drops",
-		QuarantineTable:  "_orders_20261212",
-		DropID:           "drop-orders",
+		SourceNamespace:     "testdb",
+		SourceTable:         "orders",
+		QuarantineNamespace: "_pending_drops",
+		QuarantineTable:     "_orders_20261212",
+		DropID:              "drop-orders",
 	}
 	remoteApply := &storage.Apply{
 		ID:              46,

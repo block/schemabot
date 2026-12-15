@@ -607,10 +607,10 @@ message PendingDropCopy {
   // UTC. It is empty for a name without a timestamp, which the cleaner never
   // drops.
   string quarantined_at = 2;
-  // source_schema and source_table name the table the copy was made from, and
+  // source_namespace and source_table name the table the copy was made from, and
   // apply_identifier the apply that made it, as the quarantine log records
   // them. They are empty when the log has no record of the copy.
-  string source_schema = 3;
+  string source_namespace = 3;
   string source_table = 4;
   string apply_identifier = 5;
   // rows is the server's estimate of the copy's row count.
@@ -624,11 +624,11 @@ message PendingDropCopy {
   // recorded is true when a control plane recorded the copy as one it
   // expires itself, so the deployment's expiry, not its cleaner, drops it.
   bool recorded = 9;
-  // quarantine_schema is the schema that holds the copy. Where every copy
-  // keeps its source table's name in a schema of its own, the schema is what
-  // tells two copies of one table apart. Empty from a data plane that
-  // predates the field.
-  string quarantine_schema = 10;
+  // quarantine_namespace is the namespace that holds the copy. Where every
+  // copy keeps its source table's name in a namespace of its own, the
+  // namespace is what tells two copies of one table apart. Empty from a data
+  // plane that predates the field.
+  string quarantine_namespace = 10;
 }
 
 // RestorePendingDropRequest names the copy to restore and the quarantine log
@@ -650,11 +650,11 @@ message RestorePendingDropRequest {
   // restore is refused unless they are exactly the drop's copies on the
   // target. Ignored with check_only.
   repeated string tables = 7;
-  // quarantine_schemas are the quarantine schemas of the copies a check
-  // returned, in the order of tables, so a copy is named by its schema and
+  // quarantine_namespaces are the quarantine namespaces of the copies a check
+  // returned, in the order of tables, so a copy is named by its namespace and
   // table together. Empty from a caller that predates the field. Ignored with
   // check_only.
-  repeated string quarantine_schemas = 8;
+  repeated string quarantine_namespaces = 8;
 }
 enum RestorePendingDropRefusal {
   // The restore was not refused.
@@ -710,8 +710,9 @@ message DropPendingDropRequest {
   string environment = 3;
   // Opaque target a data plane resolves; empty for a local target.
   string target = 4;
-  // source_schema is the schema the copy came from, as the move reported it.
-  string source_schema = 5;
+  // source_namespace is the namespace the copy came from, as the move
+  // reported it.
+  string source_namespace = 5;
   // table is the copy's name in the pending drops database, unique on its
   // server.
   string table = 6;
@@ -721,9 +722,9 @@ message DropPendingDropRequest {
   // expects the copy's server to have. The drop is refused with
   // SERVER_CHANGED, changing nothing, when the target reaches another server.
   string expected_server_identity = 8;
-  // quarantine_schema is the schema that holds the copy, as the move reported
-  // it. Empty from a caller that predates the field.
-  string quarantine_schema = 9;
+  // quarantine_namespace is the namespace that holds the copy, as the move
+  // reported it. Empty from a caller that predates the field.
+  string quarantine_namespace = 9;
 }
 enum DropPendingDropRefusal {
   // The drop was not refused.
@@ -785,10 +786,10 @@ message SettlePendingDropRequest {
   string environment = 3;
   // Opaque target a data plane resolves; empty for a local target.
   string target = 4;
-  // source_schema and source_table name the table the move took, as the move
+  // source_namespace and source_table name the table the move took, as the move
   // reported it. With no quarantine log record, the target cannot recover
   // them from the drop ID, and the fence it writes needs them.
-  string source_schema = 5;
+  string source_namespace = 5;
   string source_table = 6;
   // operation_key names the operation that ran the move, which routes the
   // settle on an engine that runs one target's operations on several
@@ -865,9 +866,9 @@ message PendingDropRecord {
   string table = 1;
   // drop_id names the drop the caller expects the record to belong to.
   string drop_id = 2;
-  // quarantine_schema is the schema that holds the copy. Empty from a caller
-  // that predates the field.
-  string quarantine_schema = 3;
+  // quarantine_namespace is the namespace that holds the copy. Empty from a
+  // caller that predates the field.
+  string quarantine_namespace = 3;
 }
 // PrunePendingDropRecordsRequest names the records of copies the caller has
 // finished with.
@@ -1782,11 +1783,11 @@ message TableProgress {
 
 // A table a DROP moved into the pending drops quarantine.
 message MovedCopy {
-  // The schema and name the table had before the move.
-  string source_schema = 1;
+  // The namespace and name the table had before the move.
+  string source_namespace = 1;
   string source_table = 2;
-  // The schema and name the table has in the quarantine.
-  string quarantine_schema = 3;
+  // The namespace and name the table has in the quarantine.
+  string quarantine_namespace = 3;
   string quarantine_table = 4;
   // The drop the copy belongs to. Empty when the schema change names no apply
   // to derive one from.

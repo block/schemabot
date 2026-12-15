@@ -141,9 +141,9 @@ func newExpiryFixtureWithTargets(t *testing.T, client *droppingTernClient) (*Ser
 			Environment: "staging", SchemaName: "shop", TableName: "orders", LeaseToken: "token-1",
 		},
 		targets: []*storage.PendingDropTarget{
-			{ID: 1, PendingDropID: 7, Deployment: "primary", Target: "db-a", SourceSchema: "shop", QuarantineTable: "_20261203T140509Z_orders",
+			{ID: 1, PendingDropID: 7, Deployment: "primary", Target: "db-a", SourceNamespace: "shop", QuarantineTable: "_20261203T140509Z_orders",
 				QuarantinedAt: &eightDaysAgo, State: storage.PendingDropTargetQuarantined},
-			{ID: 2, PendingDropID: 7, Deployment: "primary", Target: "db-b", SourceSchema: "shop", QuarantineTable: "_20261210T091500Z_orders",
+			{ID: 2, PendingDropID: 7, Deployment: "primary", Target: "db-b", SourceNamespace: "shop", QuarantineTable: "_20261210T091500Z_orders",
 				QuarantinedAt: &yesterday, RetentionSeconds: weekSeconds, State: storage.PendingDropTargetQuarantined},
 		},
 		request: storage.PendingDropRequestNone,
@@ -170,7 +170,7 @@ func TestPendingDropExpiryPassDropsTheCopyThatIsDue(t *testing.T) {
 	assert.Equal(t, storage.DatabaseTypeMySQL, call.GetType())
 	assert.Equal(t, "staging", call.GetEnvironment())
 	assert.Equal(t, "db-a", call.GetTarget())
-	assert.Equal(t, "shop", call.GetSourceSchema())
+	assert.Equal(t, "shop", call.GetSourceNamespace())
 	assert.Equal(t, "_20261203T140509Z_orders", call.GetTable())
 	assert.Equal(t, "drop-3e9b0c7d21a4f586", call.GetDropId())
 

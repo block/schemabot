@@ -1479,10 +1479,10 @@ type PendingDropCopy struct {
 	// UTC. It is empty for a name without a timestamp, which the cleaner never
 	// drops.
 	QuarantinedAt string `protobuf:"bytes,2,opt,name=quarantined_at,json=quarantinedAt,proto3" json:"quarantined_at,omitempty"`
-	// source_schema and source_table name the table the copy was made from, and
+	// source_namespace and source_table name the table the copy was made from, and
 	// apply_identifier the apply that made it, as the quarantine log records
 	// them. They are empty when the log has no record of the copy.
-	SourceSchema    string `protobuf:"bytes,3,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
+	SourceNamespace string `protobuf:"bytes,3,opt,name=source_namespace,json=sourceNamespace,proto3" json:"source_namespace,omitempty"`
 	SourceTable     string `protobuf:"bytes,4,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
 	ApplyIdentifier string `protobuf:"bytes,5,opt,name=apply_identifier,json=applyIdentifier,proto3" json:"apply_identifier,omitempty"`
 	// rows is the server's estimate of the copy's row count.
@@ -1496,13 +1496,13 @@ type PendingDropCopy struct {
 	// recorded is true when a control plane recorded the copy as one it
 	// expires itself, so the deployment's expiry, not its cleaner, drops it.
 	Recorded bool `protobuf:"varint,9,opt,name=recorded,proto3" json:"recorded,omitempty"`
-	// quarantine_schema is the schema that holds the copy. Where every copy
-	// keeps its source table's name in a schema of its own, the schema is what
-	// tells two copies of one table apart. Empty from a data plane that
-	// predates the field.
-	QuarantineSchema string `protobuf:"bytes,10,opt,name=quarantine_schema,json=quarantineSchema,proto3" json:"quarantine_schema,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// quarantine_namespace is the namespace that holds the copy. Where every
+	// copy keeps its source table's name in a namespace of its own, the
+	// namespace is what tells two copies of one table apart. Empty from a data
+	// plane that predates the field.
+	QuarantineNamespace string `protobuf:"bytes,10,opt,name=quarantine_namespace,json=quarantineNamespace,proto3" json:"quarantine_namespace,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PendingDropCopy) Reset() {
@@ -1549,9 +1549,9 @@ func (x *PendingDropCopy) GetQuarantinedAt() string {
 	return ""
 }
 
-func (x *PendingDropCopy) GetSourceSchema() string {
+func (x *PendingDropCopy) GetSourceNamespace() string {
 	if x != nil {
-		return x.SourceSchema
+		return x.SourceNamespace
 	}
 	return ""
 }
@@ -1598,9 +1598,9 @@ func (x *PendingDropCopy) GetRecorded() bool {
 	return false
 }
 
-func (x *PendingDropCopy) GetQuarantineSchema() string {
+func (x *PendingDropCopy) GetQuarantineNamespace() string {
 	if x != nil {
-		return x.QuarantineSchema
+		return x.QuarantineNamespace
 	}
 	return ""
 }
@@ -1625,13 +1625,13 @@ type RestorePendingDropRequest struct {
 	// restore is refused unless they are exactly the drop's copies on the
 	// target. Ignored with check_only.
 	Tables []string `protobuf:"bytes,7,rep,name=tables,proto3" json:"tables,omitempty"`
-	// quarantine_schemas are the quarantine schemas of the copies a check
-	// returned, in the order of tables, so a copy is named by its schema and
+	// quarantine_namespaces are the quarantine namespaces of the copies a check
+	// returned, in the order of tables, so a copy is named by its namespace and
 	// table together. Empty from a caller that predates the field. Ignored with
 	// check_only.
-	QuarantineSchemas []string `protobuf:"bytes,8,rep,name=quarantine_schemas,json=quarantineSchemas,proto3" json:"quarantine_schemas,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	QuarantineNamespaces []string `protobuf:"bytes,8,rep,name=quarantine_namespaces,json=quarantineNamespaces,proto3" json:"quarantine_namespaces,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *RestorePendingDropRequest) Reset() {
@@ -1713,9 +1713,9 @@ func (x *RestorePendingDropRequest) GetTables() []string {
 	return nil
 }
 
-func (x *RestorePendingDropRequest) GetQuarantineSchemas() []string {
+func (x *RestorePendingDropRequest) GetQuarantineNamespaces() []string {
 	if x != nil {
-		return x.QuarantineSchemas
+		return x.QuarantineNamespaces
 	}
 	return nil
 }
@@ -1848,8 +1848,9 @@ type DropPendingDropRequest struct {
 	Environment string `protobuf:"bytes,3,opt,name=environment,proto3" json:"environment,omitempty"`
 	// Opaque target a data plane resolves; empty for a local target.
 	Target string `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
-	// source_schema is the schema the copy came from, as the move reported it.
-	SourceSchema string `protobuf:"bytes,5,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
+	// source_namespace is the namespace the copy came from, as the move
+	// reported it.
+	SourceNamespace string `protobuf:"bytes,5,opt,name=source_namespace,json=sourceNamespace,proto3" json:"source_namespace,omitempty"`
 	// table is the copy's name in the pending drops database, unique on its
 	// server.
 	Table string `protobuf:"bytes,6,opt,name=table,proto3" json:"table,omitempty"`
@@ -1859,11 +1860,11 @@ type DropPendingDropRequest struct {
 	// expects the copy's server to have. The drop is refused with
 	// SERVER_CHANGED, changing nothing, when the target reaches another server.
 	ExpectedServerIdentity string `protobuf:"bytes,8,opt,name=expected_server_identity,json=expectedServerIdentity,proto3" json:"expected_server_identity,omitempty"`
-	// quarantine_schema is the schema that holds the copy, as the move reported
-	// it. Empty from a caller that predates the field.
-	QuarantineSchema string `protobuf:"bytes,9,opt,name=quarantine_schema,json=quarantineSchema,proto3" json:"quarantine_schema,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// quarantine_namespace is the namespace that holds the copy, as the move
+	// reported it. Empty from a caller that predates the field.
+	QuarantineNamespace string `protobuf:"bytes,9,opt,name=quarantine_namespace,json=quarantineNamespace,proto3" json:"quarantine_namespace,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *DropPendingDropRequest) Reset() {
@@ -1924,9 +1925,9 @@ func (x *DropPendingDropRequest) GetTarget() string {
 	return ""
 }
 
-func (x *DropPendingDropRequest) GetSourceSchema() string {
+func (x *DropPendingDropRequest) GetSourceNamespace() string {
 	if x != nil {
-		return x.SourceSchema
+		return x.SourceNamespace
 	}
 	return ""
 }
@@ -1952,9 +1953,9 @@ func (x *DropPendingDropRequest) GetExpectedServerIdentity() string {
 	return ""
 }
 
-func (x *DropPendingDropRequest) GetQuarantineSchema() string {
+func (x *DropPendingDropRequest) GetQuarantineNamespace() string {
 	if x != nil {
-		return x.QuarantineSchema
+		return x.QuarantineNamespace
 	}
 	return ""
 }
@@ -2065,11 +2066,11 @@ type SettlePendingDropRequest struct {
 	Environment string `protobuf:"bytes,3,opt,name=environment,proto3" json:"environment,omitempty"`
 	// Opaque target a data plane resolves; empty for a local target.
 	Target string `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
-	// source_schema and source_table name the table the move took, as the move
+	// source_namespace and source_table name the table the move took, as the move
 	// reported it. With no quarantine log record, the target cannot recover
 	// them from the drop ID, and the fence it writes needs them.
-	SourceSchema string `protobuf:"bytes,5,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
-	SourceTable  string `protobuf:"bytes,6,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
+	SourceNamespace string `protobuf:"bytes,5,opt,name=source_namespace,json=sourceNamespace,proto3" json:"source_namespace,omitempty"`
+	SourceTable     string `protobuf:"bytes,6,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
 	// operation_key names the operation that ran the move, which routes the
 	// settle on an engine that runs one target's operations on several
 	// servers.
@@ -2149,9 +2150,9 @@ func (x *SettlePendingDropRequest) GetTarget() string {
 	return ""
 }
 
-func (x *SettlePendingDropRequest) GetSourceSchema() string {
+func (x *SettlePendingDropRequest) GetSourceNamespace() string {
 	if x != nil {
-		return x.SourceSchema
+		return x.SourceNamespace
 	}
 	return ""
 }
@@ -2298,11 +2299,11 @@ type PendingDropRecord struct {
 	Table string `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
 	// drop_id names the drop the caller expects the record to belong to.
 	DropId string `protobuf:"bytes,2,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
-	// quarantine_schema is the schema that holds the copy. Empty from a caller
-	// that predates the field.
-	QuarantineSchema string `protobuf:"bytes,3,opt,name=quarantine_schema,json=quarantineSchema,proto3" json:"quarantine_schema,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// quarantine_namespace is the namespace that holds the copy. Empty from a
+	// caller that predates the field.
+	QuarantineNamespace string `protobuf:"bytes,3,opt,name=quarantine_namespace,json=quarantineNamespace,proto3" json:"quarantine_namespace,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PendingDropRecord) Reset() {
@@ -2349,9 +2350,9 @@ func (x *PendingDropRecord) GetDropId() string {
 	return ""
 }
 
-func (x *PendingDropRecord) GetQuarantineSchema() string {
+func (x *PendingDropRecord) GetQuarantineNamespace() string {
 	if x != nil {
-		return x.QuarantineSchema
+		return x.QuarantineNamespace
 	}
 	return ""
 }
@@ -6247,12 +6248,12 @@ func (x *TableProgress) GetMovedCopies() []*MovedCopy {
 // A table a DROP moved into the pending drops quarantine.
 type MovedCopy struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The schema and name the table had before the move.
-	SourceSchema string `protobuf:"bytes,1,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
-	SourceTable  string `protobuf:"bytes,2,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
-	// The schema and name the table has in the quarantine.
-	QuarantineSchema string `protobuf:"bytes,3,opt,name=quarantine_schema,json=quarantineSchema,proto3" json:"quarantine_schema,omitempty"`
-	QuarantineTable  string `protobuf:"bytes,4,opt,name=quarantine_table,json=quarantineTable,proto3" json:"quarantine_table,omitempty"`
+	// The namespace and name the table had before the move.
+	SourceNamespace string `protobuf:"bytes,1,opt,name=source_namespace,json=sourceNamespace,proto3" json:"source_namespace,omitempty"`
+	SourceTable     string `protobuf:"bytes,2,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
+	// The namespace and name the table has in the quarantine.
+	QuarantineNamespace string `protobuf:"bytes,3,opt,name=quarantine_namespace,json=quarantineNamespace,proto3" json:"quarantine_namespace,omitempty"`
+	QuarantineTable     string `protobuf:"bytes,4,opt,name=quarantine_table,json=quarantineTable,proto3" json:"quarantine_table,omitempty"`
 	// The drop the copy belongs to. Empty when the schema change names no apply
 	// to derive one from.
 	DropId string `protobuf:"bytes,5,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
@@ -6294,9 +6295,9 @@ func (*MovedCopy) Descriptor() ([]byte, []int) {
 	return file_tern_proto_rawDescGZIP(), []int{52}
 }
 
-func (x *MovedCopy) GetSourceSchema() string {
+func (x *MovedCopy) GetSourceNamespace() string {
 	if x != nil {
-		return x.SourceSchema
+		return x.SourceNamespace
 	}
 	return ""
 }
@@ -6308,9 +6309,9 @@ func (x *MovedCopy) GetSourceTable() string {
 	return ""
 }
 
-func (x *MovedCopy) GetQuarantineSchema() string {
+func (x *MovedCopy) GetQuarantineNamespace() string {
 	if x != nil {
-		return x.QuarantineSchema
+		return x.QuarantineNamespace
 	}
 	return ""
 }
@@ -8358,19 +8359,19 @@ const file_tern_proto_rawDesc = "" +
 	"\x12quarantine_enabled\x18\x02 \x01(\bR\x11quarantineEnabled\x12+\n" +
 	"\x11retention_seconds\x18\x03 \x01(\x03R\x10retentionSeconds\x126\n" +
 	"\acleanup\x18\x04 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\acleanup\x124\n" +
-	"\x06expiry\x18\x05 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\x06expiry\"\xcd\x02\n" +
+	"\x06expiry\x18\x05 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\x06expiry\"\xd9\x02\n" +
 	"\x0fPendingDropCopy\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12%\n" +
-	"\x0equarantined_at\x18\x02 \x01(\tR\rquarantinedAt\x12#\n" +
-	"\rsource_schema\x18\x03 \x01(\tR\fsourceSchema\x12!\n" +
+	"\x0equarantined_at\x18\x02 \x01(\tR\rquarantinedAt\x12)\n" +
+	"\x10source_namespace\x18\x03 \x01(\tR\x0fsourceNamespace\x12!\n" +
 	"\fsource_table\x18\x04 \x01(\tR\vsourceTable\x12)\n" +
 	"\x10apply_identifier\x18\x05 \x01(\tR\x0fapplyIdentifier\x12\x12\n" +
 	"\x04rows\x18\x06 \x01(\x03R\x04rows\x12\x14\n" +
 	"\x05bytes\x18\a \x01(\x03R\x05bytes\x12\x17\n" +
 	"\adrop_id\x18\b \x01(\tR\x06dropId\x12\x1a\n" +
-	"\brecorded\x18\t \x01(\bR\brecorded\x12+\n" +
-	"\x11quarantine_schema\x18\n" +
-	" \x01(\tR\x10quarantineSchema\"\x84\x02\n" +
+	"\brecorded\x18\t \x01(\bR\brecorded\x121\n" +
+	"\x14quarantine_namespace\x18\n" +
+	" \x01(\tR\x13quarantineNamespace\"\x8a\x02\n" +
 	"\x19RestorePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -8379,8 +8380,8 @@ const file_tern_proto_rawDesc = "" +
 	"\adrop_id\x18\x05 \x01(\tR\x06dropId\x12\x1d\n" +
 	"\n" +
 	"check_only\x18\x06 \x01(\bR\tcheckOnly\x12\x16\n" +
-	"\x06tables\x18\a \x03(\tR\x06tables\x12-\n" +
-	"\x12quarantine_schemas\x18\b \x03(\tR\x11quarantineSchemas\"\xa4\x03\n" +
+	"\x06tables\x18\a \x03(\tR\x06tables\x123\n" +
+	"\x15quarantine_namespaces\x18\b \x03(\tR\x14quarantineNamespaces\"\xa4\x03\n" +
 	"\x1aRestorePendingDropResponse\x12<\n" +
 	"\arefusal\x18\x01 \x01(\x0e2\".tern.v1.RestorePendingDropRefusalR\arefusal\x12;\n" +
 	"\frefused_copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\vrefusedCopy\x120\n" +
@@ -8391,30 +8392,30 @@ const file_tern_proto_rawDesc = "" +
 	"\ffailed_table\x18\x05 \x01(\tR\vfailedTable\x12(\n" +
 	"\x10log_records_kept\x18\x06 \x03(\tR\x0elogRecordsKept\x12'\n" +
 	"\x0fserver_identity\x18\a \x01(\tR\x0eserverIdentity\x12C\n" +
-	"\x10already_restored\x18\b \x03(\v2\x18.tern.v1.PendingDropCopyR\x0falreadyRestored\"\xbd\x02\n" +
+	"\x10already_restored\x18\b \x03(\v2\x18.tern.v1.PendingDropCopyR\x0falreadyRestored\"\xc9\x02\n" +
 	"\x16DropPendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
 	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x16\n" +
-	"\x06target\x18\x04 \x01(\tR\x06target\x12#\n" +
-	"\rsource_schema\x18\x05 \x01(\tR\fsourceSchema\x12\x14\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\x12)\n" +
+	"\x10source_namespace\x18\x05 \x01(\tR\x0fsourceNamespace\x12\x14\n" +
 	"\x05table\x18\x06 \x01(\tR\x05table\x12\x17\n" +
 	"\adrop_id\x18\a \x01(\tR\x06dropId\x128\n" +
-	"\x18expected_server_identity\x18\b \x01(\tR\x16expectedServerIdentity\x12+\n" +
-	"\x11quarantine_schema\x18\t \x01(\tR\x10quarantineSchema\"\xa9\x02\n" +
+	"\x18expected_server_identity\x18\b \x01(\tR\x16expectedServerIdentity\x121\n" +
+	"\x14quarantine_namespace\x18\t \x01(\tR\x13quarantineNamespace\"\xa9\x02\n" +
 	"\x17DropPendingDropResponse\x129\n" +
 	"\arefusal\x18\x01 \x01(\x0e2\x1f.tern.v1.DropPendingDropRefusalR\arefusal\x12,\n" +
 	"\x04copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12'\n" +
 	"\x0falready_dropped\x18\x03 \x01(\bR\x0ealreadyDropped\x12&\n" +
 	"\x0flog_record_kept\x18\x04 \x01(\bR\rlogRecordKept\x12'\n" +
 	"\x0fserver_identity\x18\x05 \x01(\tR\x0eserverIdentity\x12+\n" +
-	"\x11retention_seconds\x18\x06 \x01(\x03R\x10retentionSeconds\"\x90\x03\n" +
+	"\x11retention_seconds\x18\x06 \x01(\x03R\x10retentionSeconds\"\x96\x03\n" +
 	"\x18SettlePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
 	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x16\n" +
-	"\x06target\x18\x04 \x01(\tR\x06target\x12#\n" +
-	"\rsource_schema\x18\x05 \x01(\tR\fsourceSchema\x12!\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\x12)\n" +
+	"\x10source_namespace\x18\x05 \x01(\tR\x0fsourceNamespace\x12!\n" +
 	"\fsource_table\x18\x06 \x01(\tR\vsourceTable\x12#\n" +
 	"\roperation_key\x18\a \x01(\tR\foperationKey\x12\x17\n" +
 	"\adrop_id\x18\b \x01(\tR\x06dropId\x122\n" +
@@ -8428,11 +8429,11 @@ const file_tern_proto_rawDesc = "" +
 	"\aoutcome\x18\x03 \x01(\x0e2!.tern.v1.SettlePendingDropOutcomeR\aoutcome\x12,\n" +
 	"\x04copy\x18\x04 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12\x16\n" +
 	"\x06fenced\x18\x05 \x01(\bR\x06fenced\x12'\n" +
-	"\x0fserver_identity\x18\x06 \x01(\tR\x0eserverIdentity\"o\n" +
+	"\x0fserver_identity\x18\x06 \x01(\tR\x0eserverIdentity\"u\n" +
 	"\x11PendingDropRecord\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12\x17\n" +
-	"\adrop_id\x18\x02 \x01(\tR\x06dropId\x12+\n" +
-	"\x11quarantine_schema\x18\x03 \x01(\tR\x10quarantineSchema\"\xc0\x01\n" +
+	"\adrop_id\x18\x02 \x01(\tR\x06dropId\x121\n" +
+	"\x14quarantine_namespace\x18\x03 \x01(\tR\x13quarantineNamespace\"\xc0\x01\n" +
 	"\x1ePrunePendingDropRecordsRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -8812,11 +8813,11 @@ const file_tern_proto_rawDesc = "" +
 	"\x13constraints_removed\x18\x15 \x01(\bR\x12constraintsRemoved\x125\n" +
 	"\fmoved_copies\x18\x16 \x03(\v2\x12.tern.v1.MovedCopyR\vmovedCopiesB\x12\n" +
 	"\x10_estimated_bytesB\x11\n" +
-	"\x0f_estimated_rows\"\xeb\x01\n" +
-	"\tMovedCopy\x12#\n" +
-	"\rsource_schema\x18\x01 \x01(\tR\fsourceSchema\x12!\n" +
-	"\fsource_table\x18\x02 \x01(\tR\vsourceTable\x12+\n" +
-	"\x11quarantine_schema\x18\x03 \x01(\tR\x10quarantineSchema\x12)\n" +
+	"\x0f_estimated_rows\"\xf7\x01\n" +
+	"\tMovedCopy\x12)\n" +
+	"\x10source_namespace\x18\x01 \x01(\tR\x0fsourceNamespace\x12!\n" +
+	"\fsource_table\x18\x02 \x01(\tR\vsourceTable\x121\n" +
+	"\x14quarantine_namespace\x18\x03 \x01(\tR\x13quarantineNamespace\x12)\n" +
 	"\x10quarantine_table\x18\x04 \x01(\tR\x0fquarantineTable\x12\x17\n" +
 	"\adrop_id\x18\x05 \x01(\tR\x06dropId\x12%\n" +
 	"\x0equarantined_at\x18\x06 \x01(\tR\rquarantinedAt\"\xb4\x01\n" +

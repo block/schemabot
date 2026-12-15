@@ -132,17 +132,17 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 				"table", copied.GetTable(), "error", err)
 		}
 		out.Copies = append(out.Copies, apitypes.PendingDropCopy{
-			QuarantineSchema: copied.GetQuarantineSchema(),
-			Table:            copied.GetTable(),
-			DropID:           copied.GetDropId(),
-			QuarantinedAt:    copied.GetQuarantinedAt(),
-			ExpiresAt:        expiresAt,
-			SourceSchema:     copied.GetSourceSchema(),
-			SourceTable:      copied.GetSourceTable(),
-			ApplyID:          copied.GetApplyIdentifier(),
-			Rows:             copied.GetRows(),
-			Bytes:            copied.GetBytes(),
-			Recorded:         copied.GetRecorded(),
+			QuarantineNamespace: copied.GetQuarantineNamespace(),
+			Table:               copied.GetTable(),
+			DropID:              copied.GetDropId(),
+			QuarantinedAt:       copied.GetQuarantinedAt(),
+			ExpiresAt:           expiresAt,
+			SourceNamespace:     copied.GetSourceNamespace(),
+			SourceTable:         copied.GetSourceTable(),
+			ApplyID:             copied.GetApplyIdentifier(),
+			Rows:                copied.GetRows(),
+			Bytes:               copied.GetBytes(),
+			Recorded:            copied.GetRecorded(),
 		})
 	}
 	return out, nil
