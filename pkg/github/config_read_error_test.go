@@ -94,6 +94,30 @@ func TestFindConfigInRepoFailsWhenAConfigCannotBeRead(t *testing.T) {
 		require.Len(t, invalid, 1)
 		assert.Equal(t, "orders/schemabot.yaml", invalid[0].Path)
 	})
+
+	// A file the tree lists and GitHub answers with not-found is an answer
+	// about the file, not a failed read, so it is listed as invalid and the
+	// discovery carries on.
+	t.Run("a listed config GitHub answers not-found", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/orders/schemabot.yaml", "database: orders\ntype: mysql\n")
+		mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": []any{
+				map[string]any{"path": "orders/schemabot.yaml", "type": "blob", "sha": "blob-orders"},
+				map[string]any{"path": "billing/schemabot.yaml", "type": "blob", "sha": "blob-billing"},
+			}}))
+		})
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		result, err := ic.FindAllConfigs(t.Context(), "octocat/hello-world", "abc123")
+
+		require.NoError(t, err)
+		require.Len(t, result.ValidConfigs, 1)
+		assert.Equal(t, "orders/schemabot.yaml", result.ValidConfigs[0].Path)
+		require.Len(t, result.InvalidConfigs, 1)
+		assert.Equal(t, "billing/schemabot.yaml", result.InvalidConfigs[0].Path)
+		assert.Equal(t, ErrNoConfig.Error(), result.InvalidConfigs[0].Error)
+	})
 }
 
 // A lookup by database name fails with the read error when the only config

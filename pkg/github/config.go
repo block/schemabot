@@ -205,14 +205,13 @@ func (e *DatabaseNotFoundError) Error() string {
 		e.DatabaseName, strings.Join(e.AvailableDatabases, ", "))
 }
 
-// InvalidConfigInfo holds information about an invalid config file.
+// InvalidConfigInfo holds information about an invalid config file: one that
+// failed to parse or validate, or that the tree lists and GitHub answers with
+// not-found. A file GitHub failed to serve with any other error is never
+// recorded here, because a retry can fix it.
 type InvalidConfigInfo struct {
 	Path  string
 	Error string
-	// Err is the error that made the config unusable, such as a parse or
-	// validation failure. A file GitHub could not return is never recorded
-	// here, because a retry can fix it.
-	Err error
 }
 
 // ConfigReadError reports that a schemabot.yaml could not be read from GitHub,
@@ -247,7 +246,8 @@ func (e *invalidConfigError) Unwrap() []error { return []error{ErrInvalidConfig,
 
 // FetchConfig fetches and parses the schemabot.yaml config file from a specific path.
 // A file that was read and is not a valid config returns an error matching
-// ErrInvalidConfig. A file GitHub could not return is a *ConfigReadError,
+// ErrInvalidConfig. A file GitHub answers with not-found returns ErrNoConfig.
+// A file GitHub failed to serve with any other error is a *ConfigReadError,
 // which a retry can fix, and never matches ErrInvalidConfig.
 func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath, ref string) (*SchemabotConfig, error) {
 	content, err := ic.FetchFileContent(ctx, repo, configPath, ref)
@@ -340,7 +340,8 @@ func (ic *InstallationClient) FindAllConfigs(ctx context.Context, repo, ref stri
 
 // collectConfigsFromTree fetches and parses every schemabot.yaml among the
 // given tree entries. Unparseable configs are reported as invalid rather than
-// failing the whole discovery. A file GitHub could not return says nothing
+// failing the whole discovery, and so is a listed file GitHub answers with
+// not-found. A file GitHub failed to serve with any other error says nothing
 // about the config, so it fails the walk instead of being reported as invalid.
 func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, ref string, entries []TreeEntry) (*FindAllConfigsResult, error) {
 	result := &FindAllConfigsResult{}
@@ -367,7 +368,8 @@ type configFile struct {
 
 // readConfigFile reads the schemabot.yaml at configPath. A file that was read
 // and failed to parse or validate is an outcome of the read, kept in the
-// result. A file GitHub could not return, such as a refused read or a server
+// result, as is a listed file GitHub answers with not-found. A file GitHub
+// failed to serve with any other error, such as a refused read or a server
 // error, says nothing about the config, so it is returned as an error that
 // wraps the *ConfigReadError: recording it as invalid would let a caller act on
 // a partial list as if the file were known to be bad.
@@ -389,7 +391,6 @@ func (r *FindAllConfigsResult) addConfig(file configFile) {
 		r.InvalidConfigs = append(r.InvalidConfigs, InvalidConfigInfo{
 			Path:  file.path,
 			Error: file.invalid.Error(),
-			Err:   file.invalid,
 		})
 		return
 	}
