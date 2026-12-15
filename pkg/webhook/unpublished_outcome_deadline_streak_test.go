@@ -1,12 +1,15 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -167,6 +170,23 @@ func (f *streakFixture) passWith(t *testing.T, ctx context.Context) []int {
 	return slices.Sorted(maps.Keys(f.seen))
 }
 
+// leftOutWarnings sends the handler's logs to a buffer and returns a function
+// that reads back the warnings a pass logged for an installation whose rows it
+// left out, one line each.
+func (f *streakFixture) leftOutWarnings() func() []string {
+	var buf bytes.Buffer
+	f.handler.logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	return func() []string {
+		var lines []string
+		for line := range strings.Lines(buf.String()) {
+			if strings.Contains(line, "left out an installation's remaining stored check outcomes") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+}
+
 // GitHub accepts the request for each owed outcome's pull request head and
 // never answers, and more outcomes are owed than the streak limit. A pass
 // publishes only the streak limit's worth of rows before it stops, so the inbox
@@ -198,17 +218,24 @@ func TestUnpublishedOutcomePassStreakResetsWhenARowPublishes(t *testing.T) {
 // Two installations owe outcomes in one page. GitHub never answers for the
 // first and answers for the second. Once the first installation's rows reach
 // the streak limit the pass skips its remaining row and still publishes the
-// second installation's rows behind it. The next pass starts at the row it
-// skipped.
+// second installation's rows behind it. The pass warns once for the first
+// installation, counting the rows it left out, and the next pass starts at the
+// first of them.
 func TestUnpublishedOutcomePassSkipsOnlyTheInstallationThatStopsAnswering(t *testing.T) {
-	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs, rowAnswers, rowHangs, rowAnswers})
-	for i, installationID := range []int64{1, 1, 1, 2, 1, 2} {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs, rowAnswers, rowHangs, rowAnswers, rowHangs})
+	for i, installationID := range []int64{1, 1, 1, 2, 1, 2, 1} {
 		f.applies.owed[i].InstallationID = installationID
 	}
+	leftOut := f.leftOutWarnings()
 
-	assert.Equal(t, []int{1, 2, 3, 4, 6}, f.pass(t), "the pass skips installation 1's row 5 and publishes installation 2's row 6 behind it")
+	assert.Equal(t, []int{1, 2, 3, 4, 6}, f.pass(t), "the pass skips installation 1's rows 5 and 7 and publishes installation 2's row 6 between them")
 	assert.Equal(t, []int{4, 6}, f.checks.cleared, "installation 2's rows are published in the same pass")
-	assert.Equal(t, []int{5, 6}, f.pass(t), "the next pass starts at the row the last one skipped")
+	warns := leftOut()
+	require.Len(t, warns, 1, "one warning for the one installation left out")
+	assert.Contains(t, warns[0], "apply_id=apply-streak-5", "the warning names the first row left out")
+	assert.Contains(t, warns[0], "installation_id=1")
+	assert.Contains(t, warns[0], "skipped=2")
+	assert.Equal(t, []int{5, 6, 7}, f.pass(t), "the next pass starts at the first row the last one skipped")
 	assert.Equal(t, []int64{0, 4}, f.applies.cursors)
 }
 
@@ -225,11 +252,14 @@ func TestUnpublishedOutcomePassStreakResetsWhenARowFailsFast(t *testing.T) {
 
 // The streak limit's worth of deadline rows ends on the last row of a short
 // page. The pass has nothing left to stop before, so it ends as any short page
-// does, and the next pass starts over from the first row.
+// does, warns about no rows left out, and the next pass starts over from the
+// first row.
 func TestUnpublishedOutcomePassStreakOnTheLastRowEndsThePassNormally(t *testing.T) {
 	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs})
+	leftOut := f.leftOutWarnings()
 
 	assert.Equal(t, []int{1, 2, 3}, f.pass(t))
+	assert.Empty(t, leftOut(), "no row was left out, so the pass reports none")
 	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "a short page resets the cursor, so the next pass starts over")
 	assert.Equal(t, []int64{0, 0}, f.applies.cursors)
 	assert.Empty(t, f.checks.cleared)

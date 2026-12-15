@@ -1264,6 +1264,14 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 	}
 	h.logger.Info("found terminal applies whose stored check outcome no Check Run shows", "count", len(applies))
 	deadlineStreaks := map[int64]int{}
+	// skipped holds, per installation in the order its first row was skipped,
+	// that row and how many rows this pass left out.
+	type skippedRows struct {
+		first *storage.Apply
+		count int
+	}
+	var skippedOrder []int64
+	skipped := map[int64]*skippedRows{}
 	firstSkipped := -1
 	for i, apply := range applies {
 		if deadlineStreaks[apply.InstallationID] >= unpublishedOutcomeDeadlineStreakLimit {
@@ -1272,6 +1280,11 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 			if firstSkipped < 0 {
 				firstSkipped = i
 			}
+			if skipped[apply.InstallationID] == nil {
+				skipped[apply.InstallationID] = &skippedRows{first: apply}
+				skippedOrder = append(skippedOrder, apply.InstallationID)
+			}
+			skipped[apply.InstallationID].count++
 			continue
 		}
 		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
@@ -1280,13 +1293,15 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 			continue
 		}
 		deadlineStreaks[apply.InstallationID]++
-		if deadlineStreaks[apply.InstallationID] == unpublishedOutcomeDeadlineStreakLimit {
-			h.logger.Warn("unpublished terminal check reconciliation stopped publishing for this installation this pass after consecutive refresh deadlines; its remaining stored check outcomes stay owed a publish and the next pass starts at the first one left out",
-				append(apply.LogAttrs(),
-					"installation_id", apply.InstallationID,
-					"consecutive_deadlines", deadlineStreaks[apply.InstallationID],
-					"deadline", h.terminalCheckRefreshDeadline())...)
-		}
+	}
+	for _, installationID := range skippedOrder {
+		rows := skipped[installationID]
+		h.logger.Warn("unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines; they stay owed a publish and the next pass starts at the first one left out",
+			append(rows.first.LogAttrs(),
+				"installation_id", installationID,
+				"consecutive_deadlines", unpublishedOutcomeDeadlineStreakLimit,
+				"deadline", h.terminalCheckRefreshDeadline(),
+				"skipped", rows.count)...)
 	}
 	if firstSkipped > 0 {
 		// The next pass reads the rows after the cursor, so it starts at the
