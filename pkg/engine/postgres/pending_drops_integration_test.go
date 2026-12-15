@@ -118,8 +118,9 @@ func TestQuarantineTableTriesTheNextNameWhenOneIsTaken(t *testing.T) {
 	}
 	_, err = db.ExecContext(t.Context(), `CREATE SCHEMA "`+names[0]+`"`)
 	require.NoError(t, err)
-	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-other", pendingdrops.QuarantinedTable{
+	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-other", pendingdrops.QuarantinedTable{
 		SchemaName: "billing", TableName: "legacy_users", QuarantineSchema: names[1], QuarantineTable: "legacy_users",
+		DropID: engine.PendingDropID("apply-other", "billing", "legacy_users"),
 	}, now))
 
 	tracker, err := progress.NewTracker(progress.WallClock{})
@@ -139,9 +140,16 @@ func TestQuarantineTableTriesTheNextNameWhenOneIsTaken(t *testing.T) {
 		"SELECT apply_identifier FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", names[2]).Scan(&recordedApply))
 	assert.Equal(t, "apply-quarantine-2", recordedApply)
 
-	moved := pendingdrops.QuarantinedTable{SchemaName: "public", TableName: "legacy_users", QuarantineSchema: names[2], QuarantineTable: "legacy_users"}
-	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-quarantine-2", moved, now), "a retry of the same record converges")
-	require.ErrorIs(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-other", moved, now), pendingdrops.ErrQuarantineNameTaken)
+	moved := pendingdrops.QuarantinedTable{SchemaName: "public", TableName: "legacy_users", QuarantineSchema: names[2], QuarantineTable: "legacy_users",
+		DropID: engine.PendingDropID("apply-quarantine-2", "public", "legacy_users")}
+	var recordedDropID string
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT drop_identifier FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", names[2]).Scan(&recordedDropID))
+	assert.Equal(t, moved.DropID, recordedDropID, "the move records the drop it belongs to")
+	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-quarantine-2", moved, now), "a retry of the same record converges")
+	other := moved
+	other.DropID = engine.PendingDropID("apply-other", "public", "legacy_users")
+	require.ErrorIs(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-other", other, now), pendingdrops.ErrQuarantineNameTaken)
 }
 
 // legacyUsersQuarantine plans the drop of public.legacy_users, the one table

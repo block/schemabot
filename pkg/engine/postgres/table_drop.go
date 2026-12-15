@@ -13,8 +13,10 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/spirit/pkg/utils"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
@@ -497,11 +499,17 @@ const quarantineNameAttempts = 8
 // own instead of dropping it, through pg-sprite, which makes every check the
 // drop makes and refuses in exactly the cases the drop would be refused.
 //
-// The quarantine is recorded in the target's quarantine log before the move,
-// so a move whose outcome the apply never learns is still tied to the apply
-// that made it. A name the log already gives another table, or a schema that
-// already exists, moves nothing, and the next name is tried.
+// The move runs under the database's cleanup lock, with its intent recorded
+// in the target's quarantine log first (pendingdrops.QuarantinePostgres), so
+// a move whose outcome the apply never learns is still tied to the apply that
+// made it, and a settle never reads a move in flight. A name the log already
+// gives another table, or a schema that already exists, moves nothing, and
+// the next name is tried.
 func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, logger *slog.Logger, now time.Time) error {
+	// The lock is a session advisory lock, held on a connection of the
+	// apply's own pool while pg-sprite moves the table on another.
+	lockDB := stdlib.OpenDBFromPool(pool)
+	defer utils.CloseAndLog(lockDB)
 	for attempt := range quarantineNameAttempts {
 		quarantine := pendingdrops.QuarantinedTable{
 			SchemaName:       change.namespace,
@@ -514,37 +522,39 @@ func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply
 				"database", change.database, "namespace", change.namespace, "table", change.table,
 				"quarantine_schema", quarantine.QuarantineSchema)
 		} else {
-			err := pendingdrops.RecordPostgresQuarantine(ctx, pool, change.applyIdentifier, quarantine, now)
-			if errors.Is(err, pendingdrops.ErrQuarantineNameTaken) {
-				logger.Info("quarantine schema name is already recorded for another table; trying the next name",
-					"database", change.database, "namespace", change.namespace, "table", change.table,
-					"quarantine_schema", quarantine.QuarantineSchema, "error", err)
-				continue
-			}
-			if err != nil {
-				refused := fmt.Errorf("record which apply quarantines the table before moving it: %w", err)
-				// pg-sprite starts and finishes the tracker once the move
-				// runs, so a refusal before it records the step it would
-				// have run.
-				tracker.Start(1, progress.OperationOptimistic)
-				tracker.Finish(refused)
-				return refused
-			}
+			quarantine.DropID = engine.PendingDropID(change.applyIdentifier, change.namespace, change.table)
 		}
-		err := executor.ExecuteQuarantineTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable,
-			quarantine.QuarantineSchema, tableDropBudget, executor.DefaultRetryPolicy(), tracker)
+		moveRan := false
+		err := pendingdrops.QuarantinePostgres(ctx, lockDB, logger, change.applyIdentifier, quarantine, now, func(ctx context.Context) error {
+			moveRan = true
+			return executor.ExecuteQuarantineTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable,
+				quarantine.QuarantineSchema, tableDropBudget, executor.DefaultRetryPolicy(), tracker)
+		})
+		if errors.Is(err, pendingdrops.ErrQuarantineNameTaken) {
+			logger.Info("quarantine schema name is already recorded for another table; trying the next name",
+				"database", change.database, "namespace", change.namespace, "table", change.table,
+				"quarantine_schema", quarantine.QuarantineSchema, "error", err)
+			continue
+		}
 		if errors.Is(err, executor.ErrQuarantineSchemaExists) {
 			logger.Info("quarantine schema already exists; trying the next name",
 				"database", change.database, "namespace", change.namespace, "table", change.table,
 				"quarantine_schema", quarantine.QuarantineSchema)
 			continue
 		}
+		if err != nil && !moveRan {
+			// pg-sprite starts and finishes the tracker once the move runs,
+			// so a refusal before it records the step it would have run.
+			tracker.Start(1, progress.OperationOptimistic)
+			tracker.Finish(err)
+			return err
+		}
 		if err != nil {
 			return err
 		}
 		logger.Info("DROP TABLE intercepted: table quarantined in pending drops and recoverable until the retention period expires",
 			"database", change.database, "namespace", change.namespace, "table", change.table,
-			"quarantine_schema", quarantine.QuarantineSchema)
+			"quarantine_schema", quarantine.QuarantineSchema, "drop_id", quarantine.DropID)
 		metrics.RecordPendingDropMoved(ctx, change.database)
 		return nil
 	}
