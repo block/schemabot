@@ -48,7 +48,6 @@ var _ engine.PendingDropQuarantine = (*ServerQuarantine)(nil)
 // statements that read and change its quarantine, and how a quarantine
 // namespace names a copy there.
 type quarantineDialect struct {
-	name           string
 	list           func(ctx context.Context, db *sql.DB) ([]Copy, error)
 	restore        func(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRequest) (*RestoreResult, error)
 	drop           func(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest) (*DropResult, error)
@@ -68,7 +67,6 @@ type quarantineDialect struct {
 // database.
 func NewMySQLServerQuarantine(server Server, logger *slog.Logger) *ServerQuarantine {
 	return &ServerQuarantine{server: server, logger: logger, dialect: quarantineDialect{
-		name:           "MySQL",
 		list:           List,
 		restore:        Restore,
 		drop:           Drop,
