@@ -127,6 +127,11 @@ type Engine struct {
 	// for the runner it interrupted to return. New sets it to
 	// interruptedRunnerSettleCeiling; it is a field so tests can shorten it.
 	interruptedRunnerSettleTimeout time.Duration
+
+	// cancelledArtifactReleaseTimeout bounds how long a cancel that reached a
+	// running schema change spends dropping what it left. New sets it to
+	// cancelledArtifactReleaseCeiling; it is a field so tests can shorten it.
+	cancelledArtifactReleaseTimeout time.Duration
 }
 
 // runningSchemaChange tracks the state of an in-progress schema change.
@@ -352,8 +357,9 @@ func New(cfg Config) *Engine {
 		disablePendingDrops: cfg.DisablePendingDrops,
 		checkpointMaxAge:    checkpointMaxAge,
 
-		dropTablesQuietPeriod:          defaultDropTablesQuietPeriod,
-		interruptedRunnerSettleTimeout: interruptedRunnerSettleCeiling,
+		dropTablesQuietPeriod:           defaultDropTablesQuietPeriod,
+		interruptedRunnerSettleTimeout:  interruptedRunnerSettleCeiling,
+		cancelledArtifactReleaseTimeout: cancelledArtifactReleaseCeiling,
 	}
 	eng.debugLogs.Store(cfg.DebugLogs)
 

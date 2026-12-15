@@ -353,7 +353,8 @@ Pending drops on the server that hosts orders (staging): 2 quarantined tables
 ```
 
 `Source` and `Apply` come from the quarantine log. A copy with no log row, such
-as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
+as a cancelled apply's shadow table that a release from before cancels dropped
+their copies quarantined, shows `not recorded`. Once a copy is
 past retention, `Expires` says whether the cleaner drops it, keeps it in
 dry-run mode, or does not reap this target. The quarantine belongs to the
 server, so the list shows every database's copies there, and targets that
@@ -953,6 +954,25 @@ $ schemabot cutover apply-example-73 -e staging
 
 Keep watching until the state is `Completed`; acceptance alone does not mean
 the swap has finished.
+
+On an apply started with `--defer-cutover` under `cutover_policy: barrier` or
+`parallel`, each `schemabot cutover` runs the cutover of every deployment whose
+turn it is. Once those have all run and the next deployment waits, the command
+stops watching and prints the command for the next cutover:
+
+```console
+To run the cutover for eu:
+  schemabot cutover apply-example-73 -e staging
+```
+
+It does the same when the next deployment's deploy request is ready for
+review. Without `--defer-cutover`, SchemaBot runs the next cutover itself and
+the command keeps watching.
+
+When the cutover opens a revert window, the command prints the `revert` and
+`skip-revert` commands once and keeps watching until the window closes. When a
+deployment fails under `on_failure: pause`, the command prints the `release`
+command and exits with an error.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
