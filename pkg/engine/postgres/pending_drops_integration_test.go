@@ -17,6 +17,7 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/pendingdrops"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/testutil"
 )
 
@@ -98,6 +99,40 @@ func TestEngineApplyQuarantinesADroppedTableWithPendingDrops(t *testing.T) {
 		DropID:              engine.PendingDropID("apply-quarantine-1", "public", "legacy_users"),
 		QuarantinedAt:       quarantinedAt,
 	}}, outcome.MovedCopies, "the apply reports the copy, so the control plane records and expires it")
+}
+
+// A developer deletes the schema file of legacy_users on a deployment with
+// pending drops on. The plan still marks the drop unsafe, since the
+// application loses the table at once, but says the rows are kept in
+// quarantine and can be restored, not that every row is deleted. The same
+// plan on a deployment with pending drops off says the rows are deleted.
+func TestEnginePlanSaysAQuarantinedDropKeepsItsRows(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_plan_reason")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	plan := func(eng *Engine) engine.TableChange {
+		t.Helper()
+		result, err := eng.Plan(t.Context(), &engine.PlanRequest{
+			Database: "app",
+			SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY)",
+			}}},
+			Credentials: &engine.Credentials{DSN: dsn},
+		})
+		require.NoError(t, err)
+		require.Len(t, result.Changes, 1)
+		require.Len(t, result.Changes[0].TableChanges, 1)
+		return result.Changes[0].TableChanges[0]
+	}
+
+	quarantined := plan(New().WithPendingDrops(true))
+	assert.True(t, quarantined.IsUnsafe)
+	assert.Equal(t, `statement drops table "legacy_users": the application loses the table at once, and its rows are kept in quarantine, where they can be restored until its retention ends`, quarantined.UnsafeReason)
+
+	dropped := plan(New())
+	assert.Equal(t, `statement drops table "legacy_users": every row in it is deleted, and reverting the schema file creates the table again empty`, dropped.UnsafeReason)
 }
 
 // A data plane drives the apply under an apply identifier of its own, and its

@@ -194,8 +194,10 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 		err     error
 		state   storage.PendingDropTargetState
 		outcome string
-		// backsOff is an outcome that only an operator can change, so the
-		// copy waits the long backoff rather than the short retry.
+		// backsOff is an outcome that only an operator's change to the
+		// deployment or the record can clear, so the copy waits the long
+		// backoff rather than the short retry. An object that blocks the
+		// drop is retried soon, so the drop follows its removal.
 		backsOff bool
 	}{
 		{name: "not expired by the target's clock", answer: &ternv1.DropPendingDropResponse{
@@ -221,10 +223,10 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNoRetention, backsOff: true},
 		{name: "a quarantine schema that holds other objects", answer: &ternv1.DropPendingDropResponse{
 			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS,
-		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNamespaceHoldsOtherObjects, backsOff: true},
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNamespaceHoldsOtherObjects},
 		{name: "a copy another object depends on", answer: &ternv1.DropPendingDropResponse{
 			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS,
-		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeCopyHasDependents, backsOff: true},
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeCopyHasDependents},
 		{name: "a data plane that predates the call", err: tern.ErrPendingDropDropUnimplemented,
 			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeUnimplemented, backsOff: true},
 		{name: "a target with no quarantine", err: tern.ErrPendingDropsUnsupported,

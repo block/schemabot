@@ -91,6 +91,15 @@ type PendingDrop struct {
 	// Recorded is true when a control plane recorded the table as a copy it
 	// expires itself, so the deployment's expiry drops it.
 	Recorded bool
+	// NamespaceObjects are the other objects in the table's quarantine
+	// namespace, and Dependents the objects that depend on the table, each as
+	// the engine describes it. Either keeps a drop of the table from going
+	// ahead. Both are empty on an engine whose drop refuses on neither.
+	NamespaceObjects []string
+	Dependents       []string
+	// BlockersReported is true when the engine read NamespaceObjects and
+	// Dependents, so empty lists mean nothing keeps the table.
+	BlockersReported bool
 }
 
 // MovedCopy is one table a schema change moved into its target's quarantine

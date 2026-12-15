@@ -112,17 +112,8 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.Pendi
 	} else {
 		fmt.Println("    Quarantined: unknown")
 	}
-	expiresAt, expiresOK := parsePendingDropTime(copied.ExpiresAt)
-	switch {
-	case !quarantinedOK:
-		fmt.Println("    Expires:     never. The name has no timestamp, so SchemaBot leaves it for you to drop.")
-	case !expiresOK:
-		fmt.Println("    Expires:     unknown")
-	case !expiresAt.After(ui.NowFunc()):
-		fmt.Printf("    Expires:     due now (%s)%s\n", ui.FormatUTCMinute(expiresAt), dueNote(copied, target))
-	default:
-		fmt.Printf("    Expires:     in %s (%s)\n", ui.FormatHumanDuration(expiresAt.Sub(ui.NowFunc())), ui.FormatUTCMinute(expiresAt))
-	}
+	writePendingDropExpiry(copied, target, quarantinedOK)
+	writeKeptBy(copied)
 	fmt.Printf("    Size:        %s %s, %s\n", ui.FormatApproxRows(copied.Rows), ui.Pluralize("row", int(copied.Rows)), ui.FormatApproxBytes(copied.Bytes))
 	fmt.Println()
 }
@@ -180,31 +171,100 @@ func targetSuffix(resp *apitypes.PendingDropsResponse, target apitypes.PendingDr
 	return ""
 }
 
-// dueNote says what the reporting deployment does with a copy whose retention
-// has expired. A control plane expires a copy it recorded, so the expiry
-// policy speaks for it. Any other copy is one only a background cleaner could
-// drop, which runs only on an older release.
-func dueNote(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) string {
-	if copied.Recorded {
-		if note := dropRefusalNote(copied.DropRefusal); note != "" {
-			return note
-		}
-		return dueExpiryNote(target.Expiry)
+// writePendingDropExpiry writes when the copy's retention ends and what the
+// reporting deployment then does with it. A copy is "due now" only when
+// something will drop it. One that nothing will drop, or that other objects
+// keep, says its retention ended and why it stays.
+func writePendingDropExpiry(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget, quarantinedOK bool) {
+	expiresAt, expiresOK := parsePendingDropTime(copied.ExpiresAt)
+	switch {
+	case !quarantinedOK:
+		fmt.Println("    Expires:     never. The name has no timestamp, so SchemaBot leaves it for you to drop.")
+		return
+	case !expiresOK:
+		fmt.Println("    Expires:     unknown")
+		return
+	case expiresAt.After(ui.NowFunc()):
+		fmt.Printf("    Expires:     in %s (%s)\n", ui.FormatHumanDuration(expiresAt.Sub(ui.NowFunc())), ui.FormatUTCMinute(expiresAt))
+		return
 	}
-	return dueCleanupNote(target.Cleanup)
+	note, drops := expiredNote(copied, target)
+	if drops {
+		fmt.Printf("    Expires:     due now (%s)%s\n", ui.FormatUTCMinute(expiresAt), note)
+		return
+	}
+	fmt.Printf("    Expires:     retention ended %s%s\n", ui.FormatUTCMinute(expiresAt), note)
 }
 
-// dropRefusalNote says why the reporting deployment's drop of an expired copy
-// keeps being refused and what clears it, or returns "" when nothing refuses
-// it.
-func dropRefusalNote(refusal string) string {
+// expiredNote says what the reporting deployment does with a copy whose
+// retention has ended, and whether that is to drop it. A control plane
+// expires a copy it recorded, so its expiry policy speaks for it, unless
+// other objects keep the copy. Any other copy is one only a background
+// cleaner could drop, which runs only on an older release.
+func expiredNote(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) (string, bool) {
+	if !copied.Recorded {
+		return dueCleanupNote(target.Cleanup), target.Cleanup == apitypes.PendingDropsCleanupDrops
+	}
+	if target.Expiry != apitypes.PendingDropsCleanupDrops {
+		return dueExpiryNote(target.Expiry), false
+	}
+	if keptByAnything(copied) {
+		return ". The objects below keep it. Remove them, and " + nextDropAttempt(copied) + " drops it.", false
+	}
+	if copied.DropRefusal != "" && !copied.BlockersReported {
+		return ". " + dropRefusalCause(copied.DropRefusal) + " This deployment does not say which objects, so check for them, remove them, and " + nextDropAttempt(copied) + " drops it.", false
+	}
+	if copied.DropRefusal != "" {
+		return ". " + dropRefusalCause(copied.DropRefusal) + " Nothing keeps it now, so " + nextDropAttempt(copied) + " drops it.", true
+	}
+	return dueExpiryNote(target.Expiry), true
+}
+
+// dropRefusalCause says why the reporting deployment's last attempt to drop
+// the copy was refused.
+func dropRefusalCause(refusal string) string {
 	switch refusal {
 	case apitypes.PendingDropRefusalNamespaceHoldsOtherObjects:
-		return ". This deployment cannot drop it because other objects share its quarantine namespace. Move or drop those objects, and a later attempt drops it."
+		return "The last attempt to drop it was refused because other objects shared its quarantine namespace."
 	case apitypes.PendingDropRefusalCopyHasDependents:
-		return ". This deployment cannot drop it because other objects depend on it. Remove those dependencies, and a later attempt drops it."
+		return "The last attempt to drop it was refused because other objects depended on it."
 	default:
-		return ""
+		return "The last attempt to drop it was refused."
+	}
+}
+
+// nextDropAttempt names the reporting deployment's next attempt to drop the
+// copy, with its time when that is still ahead.
+func nextDropAttempt(copied apitypes.PendingDropCopy) string {
+	next, ok := parsePendingDropTime(copied.NextDropAttemptAt)
+	if !ok || !next.After(ui.NowFunc()) {
+		return "this deployment's next pass"
+	}
+	return "the next attempt, at " + ui.FormatUTCMinute(next) + ","
+}
+
+// keptByAnything reports whether any object keeps a drop of the copy from
+// going ahead.
+func keptByAnything(copied apitypes.PendingDropCopy) bool {
+	return len(copied.Dependents) > 0 || len(copied.NamespaceObjects) > 0
+}
+
+// writeKeptBy names each object that keeps a drop of the copy from going
+// ahead, and why, so the operator knows what to remove.
+func writeKeptBy(copied apitypes.PendingDropCopy) {
+	var lines []string
+	for _, name := range copied.Dependents {
+		lines = append(lines, ui.TerminalSafeLine(name)+", which depends on it")
+	}
+	for _, name := range copied.NamespaceObjects {
+		lines = append(lines, ui.TerminalSafeLine(name)+", which shares its quarantine namespace")
+	}
+	for i, line := range lines {
+		label := "Kept by:"
+		if i > 0 {
+			label = ""
+		}
+		fmt.Printf("    %-12s %s\n", label, line)
 	}
 }
 
