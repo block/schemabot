@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"log/slog"
 	"testing"
@@ -118,8 +119,9 @@ func TestQuarantineTableTriesTheNextNameWhenOneIsTaken(t *testing.T) {
 	}
 	_, err = db.ExecContext(t.Context(), `CREATE SCHEMA "`+names[0]+`"`)
 	require.NoError(t, err)
-	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-other", pendingdrops.QuarantinedTable{
+	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-other", pendingdrops.QuarantinedTable{
 		SchemaName: "billing", TableName: "legacy_users", QuarantineSchema: names[1], QuarantineTable: "legacy_users",
+		DropID: engine.PendingDropID("apply-other", "billing", "legacy_users"),
 	}, now))
 
 	tracker, err := progress.NewTracker(progress.WallClock{})
@@ -139,9 +141,16 @@ func TestQuarantineTableTriesTheNextNameWhenOneIsTaken(t *testing.T) {
 		"SELECT apply_identifier FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", names[2]).Scan(&recordedApply))
 	assert.Equal(t, "apply-quarantine-2", recordedApply)
 
-	moved := pendingdrops.QuarantinedTable{SchemaName: "public", TableName: "legacy_users", QuarantineSchema: names[2], QuarantineTable: "legacy_users"}
-	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-quarantine-2", moved, now), "a retry of the same record converges")
-	require.ErrorIs(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-other", moved, now), pendingdrops.ErrQuarantineNameTaken)
+	moved := pendingdrops.QuarantinedTable{SchemaName: "public", TableName: "legacy_users", QuarantineSchema: names[2], QuarantineTable: "legacy_users",
+		DropID: engine.PendingDropID("apply-quarantine-2", "public", "legacy_users")}
+	var recordedDropID string
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT drop_identifier FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", names[2]).Scan(&recordedDropID))
+	assert.Equal(t, moved.DropID, recordedDropID, "the move records the drop it belongs to")
+	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-quarantine-2", moved, now), "a retry of the same record converges")
+	other := moved
+	other.DropID = engine.PendingDropID("apply-other", "public", "legacy_users")
+	require.ErrorIs(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-other", other, now), pendingdrops.ErrQuarantineNameTaken)
 }
 
 // legacyUsersQuarantine plans the drop of public.legacy_users, the one table
@@ -268,4 +277,29 @@ func TestQuarantineTableWithNoApplyIdentifierMovesTheTableUnrecorded(t *testing.
 	var logTable sql.NullString
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT to_regclass('_pending_drops.schemabot_quarantine_log')::text").Scan(&logTable))
 	assert.False(t, logTable.Valid, "no quarantine log is created when no apply is named")
+}
+
+// The apply's pool allows one connection. The cleanup lock takes connections
+// of its own, so the quarantine still runs: the lock never holds the only
+// slot the move needs.
+func TestQuarantineTableRunsOnAOneConnectionPool(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_one_conn")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	change, _ := legacyUsersQuarantine(t, dsn, "apply-quarantine-one-conn")
+	config, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	config.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(t.Context(), config)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, executeTableDrop(ctx, pool, change, newDropTracker(t), slog.Default()))
+	schemas := quarantineSchemas(t, db)
+	require.Len(t, schemas, 1)
+	assert.True(t, testutil.PostgresTableExists(t, db, schemas[0], "legacy_users"))
 }

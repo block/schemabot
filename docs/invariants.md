@@ -1525,7 +1525,8 @@ each believing it holds the lock. *Enforced:* the session affinity probe
 while the bootstrap plans and applies storage, refused the same way (`pooledStorageError`, same file);
 for the pending drops lock, by holding it and every statement under it on one connection
 (`takeServerLock`, `pkg/pendingdrops/quarantine.go`; `lockedSession`,
-`pkg/pendingdrops/locked_session.go`); the release-answer
+`pkg/pendingdrops/locked_session.go`), and before every move into a PostgreSQL quarantine, which is
+then refused (`takePostgresLock`, `pkg/pendingdrops/postgres_quarantine_log.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
 lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseServerLock`,

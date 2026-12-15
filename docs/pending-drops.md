@@ -265,7 +265,9 @@ plan: DROP TABLE app.users  record in _pending_drops.schemabot_quarantine_log,
    The move is metadata-only.
 2. **Record** — before the move, SchemaBot writes a row to
    `_pending_drops.schemabot_quarantine_log` on the target, naming the
-   quarantine schema, the source schema and table, and the apply. The
+   quarantine schema, the source schema and table, the apply, and the drop ID.
+   The record and the move run under the database's cleanup lock, the same
+   lock every restore and drop takes, so nothing reads a move half done. The
    `_pending_drops` schema holds only this log.
 3. **Expiry** — SchemaBot does not drop an expired PostgreSQL quarantine
    schema yet: a control plane cannot record or drop a PostgreSQL copy. Each

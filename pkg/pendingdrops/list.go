@@ -13,8 +13,11 @@ import (
 
 // Copy is one table held in the pending drops database of a target server.
 type Copy struct {
-	// Table is the copy's name in the pending drops database.
-	Table string
+	// Table is the copy's name in the pending drops database. A PostgreSQL
+	// copy keeps its source table's name in a quarantine schema of its own,
+	// which Schema names.
+	Table  string
+	Schema string
 	// DropID is the copy's drop identifier from the quarantine log. It is
 	// empty for a copy the log has no record of, and for a record written
 	// before drop identifiers existed.
