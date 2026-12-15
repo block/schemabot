@@ -1490,7 +1490,7 @@ and a read path that builds progress from stored rows without writing them
 
 Every guarantee SchemaBot has across instances that is not a lease predicate is one advisory
 lock: the storage bootstrap, the apply target lock behind OW-5, reaper election, the pending
-drops cleanup lock behind RV-5, and, on a PostgreSQL target, the table lock a drive holds on the
+drops lock behind RV-5, and, on a PostgreSQL target, the table lock a drive holds on the
 table it changes, which is the only one two instances with separate storage share. All five are
 session-scoped, so all five are exclusion only while a connection keeps reaching the same server
 session.
@@ -1517,12 +1517,13 @@ each believing it holds the lock. *Enforced:* the session affinity probe
 (`Postgres.VerifySessionAffinity`, `pkg/namedlock/postgres_affinity.go`), refused at bootstrap
 (`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`), and the engine's own check
 while the bootstrap plans and applies storage, refused the same way (`pooledStorageError`, same file);
-for the pending drops cleanup lock, on every pass, which then skips that target (`cleanTarget`,
-`pkg/pendingdrops/cleaner.go`); the release-answer
+for the pending drops lock, by holding it and every statement under it on one connection
+(`takeServerLock`, `pkg/pendingdrops/quarantine.go`; `lockedSession`,
+`pkg/pendingdrops/locked_session.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
-lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
-`pkg/pendingdrops/cleaner.go`); for the target table lock, pg-sprite's own proof on the lock's
+lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseServerLock`,
+`pkg/pendingdrops/locked_session.go`); for the target table lock, pg-sprite's own proof on the lock's
 dedicated session, confirmed from the work pool before any DDL (`lockApplyTable` and
 `confirmApplyTableLock`, `pkg/engine/postgres/table_lock.go`).
 
@@ -2453,15 +2454,14 @@ is exactly why the consent gate rather than the recovery window is the protectio
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
 move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
 MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
-never auto-dropped because its age cannot be established, and cleanup passes on one cleanup
-target are serialized under an advisory lock (held per server on MySQL, per database on
-PostgreSQL).
+never auto-dropped because its age cannot be established, and every move, restore and drop of
+a quarantined copy on one MySQL server is serialized under one advisory lock.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on
 `PendingDropsEnabled()` (`pkg/api/config.go`), on Spirit and on the PostgreSQL engine
-(`quarantineTable` in `pkg/engine/postgres/table_drop.go`, reaped by `cleanPostgresTarget` in
-`pkg/pendingdrops/cleaner_postgres.go`); the table lifecycle native to Vitess online DDL on
+(`quarantineTable` in `pkg/engine/postgres/table_drop.go`); expiry by the control plane's
+pending drops drivers (`pkg/api/pending_drops_driver.go`); the table lifecycle native to Vitess online DDL on
 PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error

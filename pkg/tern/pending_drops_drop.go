@@ -108,8 +108,8 @@ func engineCleanup(cleanup ternv1.PendingDropsCleanup) engine.PendingDropsCleanu
 // DropPendingDrop drops one expired copy from the quarantine of the server
 // this client executes against, through its engine, under this deployment's
 // own pending drops policy: the retention and expiry its metadata reports,
-// never values the caller sends. Expiry, not the cleaner's mode for this
-// target, decides, because cleaners skip the recorded copies a drop names.
+// never values the caller sends. The expiry policy decides, not the cleanup
+// mode, which describes a background cleaner that no longer runs.
 // The client cannot see a control plane's leases, so the caller must hold the
 // drop's lease for the whole call. A request that names no copy fails with
 // ErrInvalidPendingDropDropRequest before the target is opened, and an engine

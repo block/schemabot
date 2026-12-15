@@ -2493,12 +2493,13 @@ type ApplyOptions struct {
 
 	// MarkPendingDropCopies says the plane that admitted the apply records
 	// each copy the apply moves into pending drops and expires it, so the
-	// copy's quarantine log record is marked recorded and every cleaner leaves
-	// it alone. Unset, the copy stays with the cleaners: a marked copy that no
-	// plane expires would stay in the quarantine forever. The admitting plane
-	// sets it from its own configuration, and it reaches a data plane in the
-	// apply's options. Absent means unset, so an older control plane, which
-	// never sends it, leaves every copy with the cleaners as it always did.
+	// copy's quarantine log record is marked recorded: the drivers drop only
+	// a marked copy, and an older release's cleaner leaves one alone. Unset,
+	// the copy stays unmarked, since a marked copy that no plane expires would
+	// stay in the quarantine forever. The admitting plane sets it from its own
+	// configuration, and it reaches a data plane in the apply's options.
+	// Absent means unset, so an older control plane, which never sends it,
+	// leaves every copy unmarked.
 	MarkPendingDropCopies bool `json:"mark_pending_drop_copies,omitempty"`
 
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).

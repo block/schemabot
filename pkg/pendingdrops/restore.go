@@ -16,10 +16,10 @@ import (
 	"github.com/block/schemabot/pkg/namedlock"
 )
 
-// restoreLockWait is how long a restore waits for a cleanup pass on the same
-// server to finish before refusing. A pass is a few
-// metadata statements, so waiting longer means the cleaner is stuck rather
-// than busy. Tests shorten it.
+// restoreLockWait is how long a restore waits for another pending drops
+// operation on the same server to finish before refusing. Each is a few
+// metadata statements, so waiting longer means the holder is stuck rather than
+// busy. Tests shorten it.
 var restoreLockWait = 10 * time.Second
 
 // Restore refusals. Each is a state of the target that makes a rename unsafe
@@ -27,7 +27,7 @@ var restoreLockWait = 10 * time.Second
 // returned.
 var (
 	// ErrCopyNotFound means the server holds no copy of the drop in the
-	// schemas the caller may restore into: the cleaner dropped it, it was
+	// schemas the caller may restore into: it expired and was dropped, it was
 	// restored already, or the drop never reached this server.
 	ErrCopyNotFound = errors.New("no copy of the drop is in the pending drops database")
 	// ErrCopyChanged means a copy the caller checked is no longer a copy of
@@ -42,9 +42,9 @@ var (
 	// so the rename would fail and the existing table must be dealt with
 	// first.
 	ErrSourceTableExists = errors.New("a table with the source name already exists")
-	// ErrCleanupRunning means a cleanup pass held the server's cleanup lock
-	// for the whole wait.
-	ErrCleanupRunning = errors.New("a pending drops cleanup pass is running")
+	// ErrCleanupRunning means another pending drops operation held the
+	// server lock for the whole wait.
+	ErrCleanupRunning = errors.New("another pending drops operation holds the server lock")
 )
 
 // RefusedError is a restore refusal and the copy it is about, when it is
@@ -102,14 +102,13 @@ type RestoreResult struct {
 	Failed Copy
 	// LogRecordsKept names the restored copies whose quarantine log records
 	// could not be marked restored. Those tables are restored, their records
-	// still say restoring, which a later restore reads as restored, and the
-	// cleaner deletes the records once they are past retention.
+	// still say restoring, which a later restore reads as restored.
 	LogRecordsKept []string
 	// AlreadyRestored are the copies of the drop in the request's schemas
 	// that an earlier restore renamed back: the copy is gone and its record
 	// says so. A retry after a lost response or a crash between a rename and
-	// its mark reports them here, so it can tell them from copies the cleaner
-	// dropped, which leave ErrCopyNotFound.
+	// its mark reports them here, so it can tell them from copies a drop
+	// removed, which leave ErrCopyNotFound.
 	AlreadyRestored []Copy
 }
 
@@ -117,8 +116,8 @@ type RestoreResult struct {
 // tables the quarantine log records they came from. It marks each record
 // restoring before the rename and restored after, so a record whose copy is
 // gone says whether a restore moved it. It holds the server's cleanup lock
-// throughout, the one every cleaner on the server takes, so no cleanup pass
-// can drop a copy between the checks and the renames. It checks every copy
+// throughout, the one every drop on the server takes, so no drop can remove a
+// copy between the checks and the renames. It checks every copy
 // before it renames any, and refuses, changing nothing, when the server holds
 // no copy and no record of a restore, a schema holds two, the copies are not
 // the ones the caller checked, a source schema is gone, or a table already
