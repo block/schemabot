@@ -94,10 +94,7 @@ type DropRequest struct {
 // copyName names the copy the request is about, the way the logs and
 // refusals name it.
 func (r DropRequest) copyName() string {
-	if r.QuarantineSchema != "" {
-		return r.QuarantineSchema + "." + r.Table
-	}
-	return Database + "." + r.Table
+	return Copy{Schema: r.QuarantineSchema, Table: r.Table}.name()
 }
 
 // quarantined is the copy the request names, as the quarantine holds it.
@@ -201,9 +198,15 @@ func checkDropRequest(req DropRequest) error {
 
 // dropAttrs are the log attributes that name the drop and its copy.
 func dropAttrs(req DropRequest) []any {
-	attrs := []any{"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table}
-	if req.QuarantineSchema != "" {
-		attrs = append(attrs, "quarantine_schema", req.QuarantineSchema)
+	return append([]any{"database", req.Database, "environment", req.Environment, "drop_id", req.DropID}, copyAttrs(req.quarantined())...)
+}
+
+// copyAttrs are the log attributes that name a copy: its table, and on
+// PostgreSQL the quarantine schema of its own that holds it.
+func copyAttrs(copied Copy) []any {
+	attrs := []any{"quarantine_table", copied.Table}
+	if copied.Schema != "" {
+		attrs = append(attrs, "quarantine_schema", copied.Schema)
 	}
 	return attrs
 }

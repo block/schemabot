@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-
-	"github.com/block/schemabot/pkg/namedlock"
 )
 
 // MaxPruneRecords is the most records one prune names, so one call holds the
@@ -38,9 +36,17 @@ type PruneRequest struct {
 // PruneRecord names one record of the quarantine log.
 type PruneRecord struct {
 	// Table is the copy's name in the pending drops database, and DropID the
-	// drop the caller expects it to belong to.
+	// drop the caller expects it to belong to. A PostgreSQL copy keeps its
+	// source table's name in a quarantine schema of its own, which Schema
+	// names, and the schema is what its record is kept under.
 	Table  string
+	Schema string
 	DropID string
+}
+
+// name names the record's copy the way the logs and reasons name it.
+func (r PruneRecord) name() string {
+	return Copy{Schema: r.Schema, Table: r.Table}.name()
 }
 
 // PruneOutcome is what a prune did with one record.
@@ -85,10 +91,11 @@ type PruneResult struct {
 
 // pruneRecordRow is the quarantine log's record of a copy a prune names.
 type pruneRecordRow struct {
-	// table is the copy's name as the log stores it. The log compares names
-	// without case, so a request can find a record under another spelling;
-	// the presence check and the delete use this one, the copy's real name.
-	table    string
+	// copied is the copy as the log stores its name. The MySQL log compares
+	// names without case, so a request can find a record under another
+	// spelling; the presence check and the delete use this one, the copy's
+	// real name.
+	copied   Copy
 	dropID   string
 	status   string
 	recorded bool
@@ -110,32 +117,37 @@ func Prune(ctx context.Context, db *sql.DB, logger *slog.Logger, req PruneReques
 	if err := validatePruneRequest(req); err != nil {
 		return nil, err
 	}
+	for i, record := range req.Records {
+		if record.Schema != "" {
+			return nil, fmt.Errorf("prune pending drop records: record %d, %s: a MySQL copy has no quarantine schema of its own", i, record.name())
+		}
+	}
 	if err := checkCleanupPrunes(req); err != nil {
 		return nil, err
 	}
-	conn, err := db.Conn(ctx)
+	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, pruneOperation(req), "", pruneAttrs(req)...)
 	if err != nil {
-		return nil, fmt.Errorf("acquire connection to prune %d quarantine log records: %w", len(req.Records), err)
+		return nil, err
 	}
-	defer closeLockConn(logger, conn)
+	defer release()
+	return pruneUnderLock(ctx, logger, req, q)
+}
 
-	locker := namedlock.MySQL{}
-	acquired, err := locker.Acquire(ctx, conn, serverLockName, restoreLockWait)
-	if err != nil {
-		return nil, fmt.Errorf("acquire pending drops cleanup lock %s to prune quarantine log records: %w", serverLockName, err)
-	}
-	if !acquired {
-		return nil, fmt.Errorf("prune quarantine log records after waiting %s for the cleanup lock %s: %w",
-			restoreLockWait, serverLockName, &RefusedError{Reason: ErrCleanupRunning})
-	}
-	defer releaseServerLock(ctx, logger, conn, locker, serverLockName,
-		"operation", "prune", "database", req.Database, "environment", req.Environment, "records", len(req.Records))
-	session, err := newLockedSession(ctx, db, conn, logger)
-	if err != nil {
-		return nil, fmt.Errorf("prune quarantine log records: %w", err)
-	}
+// pruneAttrs are the log attributes that name a prune.
+func pruneAttrs(req PruneRequest) []any {
+	return []any{"database", req.Database, "environment", req.Environment, "records", len(req.Records)}
+}
 
-	ready, err := logReadyForPrune(ctx, session, logger, req)
+// pruneOperation names the prune in errors.
+func pruneOperation(req PruneRequest) string {
+	return fmt.Sprintf("prune %d quarantine log records", len(req.Records))
+}
+
+// pruneUnderLock prunes the records on q, whose session holds the cleanup
+// lock. Both engines prune through it, so they keep and delete the same
+// records for the same reasons.
+func pruneUnderLock(ctx context.Context, logger *slog.Logger, req PruneRequest, q lockedQuarantine) (*PruneResult, error) {
+	ready, err := q.logReadyForPrune(ctx, logger, req)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +157,7 @@ func Prune(ctx context.Context, db *sql.DB, logger *slog.Logger, req PruneReques
 			result.Records = append(result.Records, PrunedRecord{Record: record, Outcome: PruneAlreadyGone})
 			continue
 		}
-		pruned, err := pruneOne(ctx, session, logger, req, record)
+		pruned, err := pruneOne(ctx, q, logger, req, record)
 		if err != nil {
 			return result, err
 		}
@@ -168,7 +180,7 @@ func validatePruneRequest(req PruneRequest) error {
 		case record.Table == "":
 			return fmt.Errorf("prune pending drop records: record %d: quarantine table is required", i)
 		case record.DropID == "":
-			return fmt.Errorf("prune pending drop records: record %d, %s.%s: drop identifier is required", i, Database, record.Table)
+			return fmt.Errorf("prune pending drop records: record %d, %s: drop identifier is required", i, record.name())
 		}
 	}
 	return nil
@@ -194,7 +206,8 @@ func checkCleanupPrunes(req PruneRequest) error {
 // plane recorded it. A server without one holds no record a control plane
 // recorded, so every record the caller names is already gone. It reads the
 // log as it is and adds no column.
-func logReadyForPrune(ctx context.Context, session *lockedSession, logger *slog.Logger, req PruneRequest) (bool, error) {
+func (m mysqlQuarantine) logReadyForPrune(ctx context.Context, logger *slog.Logger, req PruneRequest) (bool, error) {
+	session := m.session
 	hasLog, err := serverHasTable(ctx, session, Database, LogTable)
 	if err != nil {
 		return false, err
@@ -217,9 +230,9 @@ func logReadyForPrune(ctx context.Context, session *lockedSession, logger *slog.
 }
 
 // pruneOne deletes one record when it may, and says why when it may not.
-func pruneOne(ctx context.Context, session *lockedSession, logger *slog.Logger, req PruneRequest, record PruneRecord) (PrunedRecord, error) {
-	attrs := []any{"database", req.Database, "environment", req.Environment, "drop_id", record.DropID, "quarantine_table", record.Table}
-	row, err := readPruneRecord(ctx, session, record)
+func pruneOne(ctx context.Context, q lockedQuarantine, logger *slog.Logger, req PruneRequest, record PruneRecord) (PrunedRecord, error) {
+	attrs := append([]any{"database", req.Database, "environment", req.Environment, "drop_id", record.DropID}, copyAttrs(Copy{Schema: record.Schema, Table: record.Table})...)
+	row, err := q.readPruneRecord(ctx, record)
 	if err != nil {
 		return PrunedRecord{}, err
 	}
@@ -232,30 +245,24 @@ func pruneOne(ctx context.Context, session *lockedSession, logger *slog.Logger, 
 		return PrunedRecord{Record: record, Outcome: PruneKept, Reason: reason}, nil
 	}
 	if row.status == statusQuarantined || row.status == statusDropping {
-		present, err := serverHasTable(ctx, session, Database, row.table)
+		present, err := q.copyPresent(ctx, row.copied)
 		if err != nil {
 			return PrunedRecord{}, err
 		}
 		if present {
-			reason := fmt.Errorf("%s.%s is still present and its record says %s: %w", Database, row.table, row.status, ErrCopyStillPresent)
+			reason := fmt.Errorf("%s is still present and its record says %s: %w", row.copied.name(), row.status, ErrCopyStillPresent)
 			logger.Warn("pending drops: kept a quarantine log record a prune named, because its copy is still present", append(attrs, "status", row.status)...)
 			return PrunedRecord{Record: record, Outcome: PruneKept, Reason: reason}, nil
 		}
 	}
 	// The status read above guards the delete, so a record the lock holder
 	// itself changed since is not deleted on a stale read.
-	deleted, err := session.execResult(ctx,
-		"DELETE FROM %n.%n WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %? AND "+statusColumn+" = %? AND `"+recordedColumn+"` = 1",
-		Database, LogTable, row.table, record.DropID, row.status)
+	deleted, err := q.deletePruneRecord(ctx, record, row)
 	if err != nil {
-		return PrunedRecord{}, fmt.Errorf("delete the %s.%s record of %s: %w", Database, LogTable, row.table, err)
+		return PrunedRecord{}, err
 	}
-	rows, err := deleted.RowsAffected()
-	if err != nil {
-		return PrunedRecord{}, fmt.Errorf("count the %s.%s records of %s the prune deleted: %w", Database, LogTable, row.table, err)
-	}
-	if rows == 0 {
-		return prunedNothing(ctx, session, logger, record, row, attrs)
+	if !deleted {
+		return prunedNothing(ctx, q, logger, record, row, attrs)
 	}
 	logger.Info("pending drops: pruned a quarantine log record", append(attrs, "status", row.status)...)
 	return PrunedRecord{Record: record, Outcome: PruneDeleted}, nil
@@ -265,8 +272,8 @@ func pruneOne(ctx context.Context, session *lockedSession, logger *slog.Logger, 
 // record changed between the read and the delete. It reads the record again,
 // so a record that is gone reads as gone and one that changed is kept for
 // its reason, never reported as deleted while it stays in the log.
-func prunedNothing(ctx context.Context, session *lockedSession, logger *slog.Logger, record PruneRecord, read *pruneRecordRow, attrs []any) (PrunedRecord, error) {
-	row, err := readPruneRecord(ctx, session, record)
+func prunedNothing(ctx context.Context, q lockedQuarantine, logger *slog.Logger, record PruneRecord, read *pruneRecordRow, attrs []any) (PrunedRecord, error) {
+	row, err := q.readPruneRecord(ctx, record)
 	if err != nil {
 		return PrunedRecord{}, err
 	}
@@ -274,8 +281,8 @@ func prunedNothing(ctx context.Context, session *lockedSession, logger *slog.Log
 		logger.Info("pending drops: the quarantine log record to prune went away before its delete", attrs...)
 		return PrunedRecord{Record: record, Outcome: PruneAlreadyGone}, nil
 	}
-	reason := fmt.Errorf("the record of %s.%s read %s and recorded, and changed before the prune deleted it: %w",
-		Database, read.table, read.status, ErrRecordChanged)
+	reason := fmt.Errorf("the record of %s read %s and recorded, and changed before the prune deleted it: %w",
+		read.copied.name(), read.status, ErrRecordChanged)
 	logger.Warn("pending drops: kept a quarantine log record a prune named, because it changed before its delete",
 		append(attrs, "read_status", read.status, "status", row.status)...)
 	return PrunedRecord{Record: record, Outcome: PruneKept, Reason: reason}, nil
@@ -283,7 +290,8 @@ func prunedNothing(ctx context.Context, session *lockedSession, logger *slog.Log
 
 // readPruneRecord reads the log's record of the copy, or nil when it has
 // none.
-func readPruneRecord(ctx context.Context, q rowQuerier, record PruneRecord) (*pruneRecordRow, error) {
+func (m mysqlQuarantine) readPruneRecord(ctx context.Context, record PruneRecord) (*pruneRecordRow, error) {
+	q := m.session
 	var (
 		row    pruneRecordRow
 		dropID sql.NullString
@@ -291,7 +299,7 @@ func readPruneRecord(ctx context.Context, q rowQuerier, record PruneRecord) (*pr
 	)
 	err := q.QueryRowContext(ctx,
 		"SELECT quarantine_table, "+dropIdentifierColumn+", "+statusColumn+", `"+recordedColumn+"` FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?",
-		record.Table).Scan(&row.table, &dropID, &row.status, &marked)
+		record.Table).Scan(&row.copied.Table, &dropID, &row.status, &marked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -309,17 +317,22 @@ func readPruneRecord(ctx context.Context, q rowQuerier, record PruneRecord) (*pr
 // finished with, or one whose copy decides.
 func recordNotPrunable(record PruneRecord, row *pruneRecordRow) error {
 	switch {
+	case record.Schema != "" && row.copied.Table != record.Table:
+		// A PostgreSQL record is kept under its quarantine schema, and the
+		// table it holds is the one the record's source names.
+		return fmt.Errorf("the log records schema %s as the copy of table %s, the request names table %s: %w",
+			record.Schema, row.copied.Table, record.Table, ErrRecordChanged)
 	case row.dropID != record.DropID:
-		return fmt.Errorf("the log records %s.%s for drop %q, the request names drop %q: %w", Database, record.Table, row.dropID, record.DropID, ErrRecordChanged)
+		return fmt.Errorf("the log records %s for drop %q, the request names drop %q: %w", record.name(), row.dropID, record.DropID, ErrRecordChanged)
 	case !row.recorded:
-		return fmt.Errorf("no control plane recorded %s.%s: %w", Database, record.Table, ErrRecordChanged)
+		return fmt.Errorf("no control plane recorded %s: %w", record.name(), ErrRecordChanged)
 	}
 	switch row.status {
 	case statusRestored, statusDropped, statusQuarantined, statusDropping:
 		return nil
 	case statusFenced:
-		return fmt.Errorf("the record of %s.%s is a fence, which is never pruned: %w", Database, record.Table, ErrRecordChanged)
+		return fmt.Errorf("the record of %s is a fence, which is never pruned: %w", record.name(), ErrRecordChanged)
 	default:
-		return fmt.Errorf("the log records %s.%s %s: %w", Database, record.Table, row.status, ErrRecordChanged)
+		return fmt.Errorf("the log records %s %s: %w", record.name(), row.status, ErrRecordChanged)
 	}
 }

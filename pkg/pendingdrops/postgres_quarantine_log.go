@@ -94,7 +94,8 @@ func QuarantinePostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, ap
 	if applyIdentifier != "" && table.DropID == "" {
 		return fmt.Errorf("move %s.%s into pending drops for apply %s: the move names no drop", table.SchemaName, table.TableName, applyIdentifier)
 	}
-	conn, release, err := takePostgresLock(ctx, db, logger, moveLockWait, "move a table into pending drops")
+	conn, release, err := takePostgresLock(ctx, db, logger, moveLockWait, "move a table into pending drops",
+		"apply_id", applyIdentifier, "source_schema", table.SchemaName, "source_table", table.TableName, "quarantine_schema", table.QuarantineSchema, "quarantine_table", table.QuarantineTable)
 	if err != nil {
 		return err
 	}
