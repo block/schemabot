@@ -1284,10 +1284,6 @@ func TestEngine_CancelledArtifactCleanupEndsAtItsDeadline(t *testing.T) {
 	require.NoError(t, err)
 	_, err = holder.ExecContext(t.Context(), fmt.Sprintf("SELECT * FROM %s", sqlescape.EscapeIdentifier(shadow)))
 	require.NoError(t, err, "take a metadata lock on the shadow table")
-	defer func() {
-		_, err := holder.ExecContext(t.Context(), "ROLLBACK")
-		assert.NoError(t, err, "release the metadata lock")
-	}()
 
 	host, username, password, database, err := parseDSN(dsn)
 	require.NoError(t, err)
@@ -1305,8 +1301,13 @@ func TestEngine_CancelledArtifactCleanupEndsAtItsDeadline(t *testing.T) {
 	assert.Contains(t, err.Error(), "within 2s")
 	assert.Less(t, time.Since(started), blockedReleaseDeadline, "the release must end at its deadline")
 
+	// Release the lock before looking: a DROP still queued behind it would
+	// run now, so the shadow table surviving shows the DROP was killed.
+	_, err = holder.ExecContext(t.Context(), "ROLLBACK")
+	require.NoError(t, err, "release the metadata lock")
 	assert.True(t, tableExists(t, db, baseTable), "the live table is never touched")
-	assert.True(t, tableExists(t, db, shadow), "the killed DROP must not take effect")
+	assert.Never(t, func() bool { return !tableExists(t, db, shadow) }, time.Second, 50*time.Millisecond,
+		"the killed DROP must not take effect once the lock is released")
 }
 
 // Archive tables are maintained outside declarative schema files, so a plan

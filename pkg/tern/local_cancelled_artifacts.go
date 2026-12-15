@@ -343,8 +343,8 @@ func (e *artifactReleaseError) Error() string {
 
 func (e *artifactReleaseError) Unwrap() error { return e.err }
 
-// releaseNamespaceArtifacts reclaims one schema's artifacts and records where
-// its data went, so an operator can answer "where did my copy go" from the pull
+// releaseNamespaceArtifacts reclaims one schema's artifacts and records what it
+// dropped, so an operator can answer "what happened to my copy" from the pull
 // request timeline rather than a server-log dig. It reports whether anything
 // was reclaimed, including by a release that then failed, and the constraints
 // the apply added that it could not drop.
@@ -386,8 +386,8 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 	}
 	kind.markSettled(result)
 	// What the release did is recorded before its error is returned: a release
-	// that fails part-way has still moved the copy, and the entry naming where
-	// it went is what an operator follows to recover it.
+	// that fails part-way may already have dropped some tables, and the entry
+	// naming each one tells an operator what is already gone.
 	reclaimed := c.recordReleaseResult(ctx, apply, namespace, kind.outcome, withoutReported(result, kind.reported), heldByQualifiedTable(physical, artifacts.heldConstraints))
 	// Only the first release, which runs before the apply's outcome is
 	// recorded, marks the steps it undid: the summary posted with the outcome

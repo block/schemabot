@@ -354,7 +354,8 @@ The quarantine belongs to the server, so it can hold other databases' tables.
 ```
 
 `Source` and `Apply` come from the quarantine log. A copy with no log row, such
-as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
+as a cancelled apply's shadow table that a release from before cancels dropped
+their copies quarantined, shows `not recorded`. Once a copy is
 past retention, `Expires` says whether the control plane drops it or keeps it
 in dry-run mode. A copy no control plane recorded is one SchemaBot never
 drops, so `Expires` says to drop it by hand. The quarantine belongs to the
