@@ -112,7 +112,7 @@ func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait t
 		return nil, nil, fmt.Errorf("%s after waiting %s for the cleanup lock %s: %w", operation, wait, serverLockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	release := func() {
-		releaseServerLock(ctx, logger, conn, locker, serverLockName, append([]any{"operation", operation}, attrs...)...)
+		releaseServerLock(ctx, logger, conn, locker, append([]any{"operation", operation}, attrs...)...)
 		closeLockConn(logger, conn)
 	}
 	session, err := newLockedSession(ctx, db, conn, logger)

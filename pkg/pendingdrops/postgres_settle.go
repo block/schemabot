@@ -63,7 +63,7 @@ func PrunePostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, req Pru
 }
 
 func (p postgresQuarantine) settleRecords(ctx context.Context, logger *slog.Logger, req SettleRequest) ([]settleRecord, error) {
-	hasLog, err := postgresHasLog(ctx, p.conn)
+	hasLog, err := postgresHasLog(ctx, p.session)
 	if err != nil {
 		return nil, err
 	}
@@ -71,10 +71,10 @@ func (p postgresQuarantine) settleRecords(ctx context.Context, logger *slog.Logg
 		logger.Info("pending drops: the database has no quarantine log, so the move wrote no intent", settleAttrs(req)...)
 		return nil, nil
 	}
-	if err := ensurePostgresLog(ctx, p.conn, logger); err != nil {
+	if err := ensurePostgresLog(ctx, p.session, logger); err != nil {
 		return nil, fmt.Errorf("upgrade the quarantine log to settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
 	}
-	rows, err := p.conn.QueryContext(ctx,
+	rows, err := p.session.QueryContext(ctx,
 		"SELECT quarantine_schema, apply_identifier, "+statusColumn+" FROM "+postgresLogTable+
 			" WHERE "+dropIdentifierColumn+" = $1 AND source_schema = $2 AND source_table = $3 ORDER BY quarantine_schema",
 		req.DropID, req.SourceSchema, req.SourceTable)
@@ -105,7 +105,7 @@ func (p postgresQuarantine) settleRecords(ctx context.Context, logger *slog.Logg
 // still in place.
 func (p postgresQuarantine) sourcePresent(ctx context.Context, schema, table string) (bool, error) {
 	var probe int
-	err := p.conn.QueryRowContext(ctx, "SELECT 1 FROM "+pgx.Identifier{schema, table}.Sanitize()+" LIMIT 0").Scan(&probe)
+	err := p.session.QueryRowContext(ctx, "SELECT 1 FROM "+pgx.Identifier{schema, table}.Sanitize()+" LIMIT 0").Scan(&probe)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return true, nil
@@ -128,7 +128,7 @@ func isMissingPostgresTable(err error) bool {
 // quarantined. PostgreSQL counts every row an UPDATE matches, marked before
 // or not, so one row is the mark landing and none is a record that changed.
 func (p postgresQuarantine) markRecorded(ctx context.Context, req SettleRequest, record settleRecord) error {
-	result, err := p.conn.ExecContext(ctx,
+	result, err := p.session.ExecContext(ctx,
 		"UPDATE "+postgresLogTable+" SET "+recordedColumn+" = true WHERE quarantine_schema = $1 AND "+dropIdentifierColumn+" = $2 AND "+statusColumn+" = $3",
 		record.copied.Schema, req.DropID, statusQuarantined)
 	if err != nil {
@@ -154,7 +154,7 @@ func (p postgresQuarantine) fence(ctx context.Context, logger *slog.Logger, req 
 		// Every record was read quarantined under the lock, so the fence must
 		// change each one. Fewer means the log changed under the lock, and
 		// the move is not reported fenced.
-		result, err := p.conn.ExecContext(ctx,
+		result, err := p.session.ExecContext(ctx,
 			"UPDATE "+postgresLogTable+" SET "+statusColumn+" = $1 WHERE "+dropIdentifierColumn+" = $2 AND source_schema = $3 AND source_table = $4 AND "+statusColumn+" = $5",
 			statusFenced, req.DropID, req.SourceSchema, req.SourceTable, statusQuarantined)
 		if err != nil {
@@ -170,14 +170,14 @@ func (p postgresQuarantine) fence(ctx context.Context, logger *slog.Logger, req 
 		}
 		return nil
 	}
-	if err := ensurePostgresLog(ctx, p.conn, logger); err != nil {
+	if err := ensurePostgresLog(ctx, p.session, logger); err != nil {
 		return fmt.Errorf("create the quarantine log to fence the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
 	}
-	now, err := postgresClock(ctx, p.conn)
+	now, err := postgresClock(ctx, p.session)
 	if err != nil {
 		return fmt.Errorf("fence the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
 	}
-	if _, err := p.conn.ExecContext(ctx,
+	if _, err := p.session.ExecContext(ctx,
 		"INSERT INTO "+postgresLogTable+" (quarantine_schema, source_schema, source_table, apply_identifier, quarantined_at, "+
 			dropIdentifierColumn+", "+statusColumn+") VALUES ($1, $2, $3, '', $4, $5, $6)",
 		QuarantineSchemaName(req.SourceSchema, req.SourceTable, now, 0), req.SourceSchema, req.SourceTable, now, req.DropID, statusFenced); err != nil {
@@ -187,7 +187,7 @@ func (p postgresQuarantine) fence(ctx context.Context, logger *slog.Logger, req 
 }
 
 func (p postgresQuarantine) logReadyForPrune(ctx context.Context, logger *slog.Logger, req PruneRequest) (bool, error) {
-	hasLog, err := postgresHasLog(ctx, p.conn)
+	hasLog, err := postgresHasLog(ctx, p.session)
 	if err != nil {
 		return false, err
 	}
@@ -197,7 +197,7 @@ func (p postgresQuarantine) logReadyForPrune(ctx context.Context, logger *slog.L
 		return false, nil
 	}
 	for _, column := range []string{dropIdentifierColumn, statusColumn, recordedColumn} {
-		has, err := postgresLogHasColumn(ctx, p.conn, column)
+		has, err := postgresLogHasColumn(ctx, p.session, column)
 		if err != nil {
 			return false, fmt.Errorf("check the quarantine log's columns to prune its records: %w", err)
 		}
@@ -217,7 +217,7 @@ func (p postgresQuarantine) readPruneRecord(ctx context.Context, record PruneRec
 		row    pruneRecordRow
 		dropID sql.NullString
 	)
-	err := p.conn.QueryRowContext(ctx,
+	err := p.session.QueryRowContext(ctx,
 		"SELECT quarantine_schema, source_table, "+dropIdentifierColumn+", "+statusColumn+", "+recordedColumn+" FROM "+postgresLogTable+" WHERE quarantine_schema = $1",
 		record.Schema).Scan(&row.copied.Schema, &row.copied.Table, &dropID, &row.status, &row.recorded)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -231,7 +231,7 @@ func (p postgresQuarantine) readPruneRecord(ctx context.Context, record PruneRec
 }
 
 func (p postgresQuarantine) deletePruneRecord(ctx context.Context, record PruneRecord, row *pruneRecordRow) (bool, error) {
-	deleted, err := p.conn.ExecContext(ctx,
+	deleted, err := p.session.ExecContext(ctx,
 		"DELETE FROM "+postgresLogTable+" WHERE quarantine_schema = $1 AND "+dropIdentifierColumn+" = $2 AND "+statusColumn+" = $3 AND "+recordedColumn,
 		row.copied.Schema, record.DropID, row.status)
 	if err != nil {

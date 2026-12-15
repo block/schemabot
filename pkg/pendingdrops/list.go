@@ -71,14 +71,27 @@ func (c Copy) ExpiresAt(retention time.Duration) time.Time {
 // its RENAME never landed or the copy was dropped, is not listed: there is
 // nothing to restore.
 func List(ctx context.Context, db *sql.DB) ([]Copy, error) {
+	return listMySQL(ctx, db)
+}
+
+// logReader is the part of a pool, a connection or a session holding the
+// cleanup lock that the quarantine's readers use.
+type logReader interface {
+	rowQuerier
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// listMySQL lists the copies through s, so a restore reads them on the
+// session that holds the cleanup lock.
+func listMySQL(ctx context.Context, s logReader) ([]Copy, error) {
 	// The log is read even when no copy is listed: information_schema hides
 	// the tables an account cannot access, so an empty inventory alone could
 	// be a permission gap, and reading the log surfaces it as an error.
-	sources, err := recordedSources(ctx, db)
+	sources, err := recordedSources(ctx, s)
 	if err != nil {
 		return nil, err
 	}
-	copies, err := listCopies(ctx, db)
+	copies, err := listCopies(ctx, s)
 	if err != nil {
 		return nil, err
 	}
@@ -128,8 +141,8 @@ func newestFirst(a, b Copy) int {
 	}
 }
 
-func listCopies(ctx context.Context, db *sql.DB) ([]Copy, error) {
-	rows, err := db.QueryContext(ctx,
+func listCopies(ctx context.Context, s logReader) ([]Copy, error) {
+	rows, err := s.QueryContext(ctx,
 		"SELECT table_name, COALESCE(table_rows, 0), COALESCE(data_length, 0) + COALESCE(index_length, 0) "+
 			"FROM information_schema.tables WHERE table_schema = ? AND table_name <> ?",
 		Database, LogTable)
@@ -163,12 +176,12 @@ type recordedSource struct {
 // server with no log has no records; a log that exists but cannot be read is
 // an error, so a copy is never shown as unrecorded because its record was
 // unreadable.
-func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource, error) {
-	hasDropID, err := logHasColumn(ctx, db, dropIdentifierColumn)
+func recordedSources(ctx context.Context, s logReader) (map[string]recordedSource, error) {
+	hasDropID, err := logHasColumn(ctx, s, dropIdentifierColumn)
 	if err != nil {
 		return nil, err
 	}
-	hasRecorded, err := logHasColumn(ctx, db, recordedColumn)
+	hasRecorded, err := logHasColumn(ctx, s, recordedColumn)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +190,7 @@ func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource
 	if hasRecorded {
 		recordedSelect = recordedColumn
 	}
-	rows, err := db.QueryContext(ctx,
+	rows, err := s.QueryContext(ctx,
 		"SELECT quarantine_table, source_schema, source_table, apply_identifier, "+dropIdentifierSelect(hasDropID)+", "+recordedSelect+
 			" FROM `"+Database+"`.`"+LogTable+"`")
 	if isMissingTable(err) {

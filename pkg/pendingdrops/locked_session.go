@@ -224,17 +224,17 @@ func missingOwnershipColumn(ctx context.Context, q rowQuerier) (string, error) {
 	return "", nil
 }
 
-// releaseServerLock releases lockName on conn, on a context that outlives a
+// releaseServerLock releases the cleanup lock on conn, on a context that outlives a
 // cancelled caller. A release that fails leaves the session possibly holding
 // the lock, and closing a pooled connection would only return that session
 // to the pool with the lock still on it, so the connection is discarded: its
 // session ends, and the lock with it. Nothing is returned, because the
 // operation's outcome is already decided; attrs name it in the logs.
-func releaseServerLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, attrs ...any) {
+func releaseServerLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, attrs ...any) {
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
 	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, lockName)
-	attrs = append(attrs, "lock_name", lockName)
+	released, err := locker.Release(releaseCtx, conn, serverLockName)
+	attrs = append(attrs, "lock_name", serverLockName)
 	switch {
 	case err != nil:
 		if discardErr := discardSession(conn); discardErr != nil {

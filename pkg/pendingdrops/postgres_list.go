@@ -18,11 +18,17 @@ import (
 // schema's copies. A log record whose schema is gone, because its move never
 // landed or the copy was dropped, is not listed: there is nothing to restore.
 func ListPostgres(ctx context.Context, db *sql.DB) ([]Copy, error) {
-	sources, err := postgresRecordedSources(ctx, db)
+	return listPostgres(ctx, db)
+}
+
+// listPostgres lists the copies through s, so a restore reads them in the
+// transaction that moves them back.
+func listPostgres(ctx context.Context, s postgresSession) ([]Copy, error) {
+	sources, err := postgresRecordedSources(ctx, s)
 	if err != nil {
 		return nil, err
 	}
-	copies, err := listPostgresCopies(ctx, db)
+	copies, err := listPostgresCopies(ctx, s)
 	if err != nil {
 		return nil, err
 	}
@@ -39,8 +45,8 @@ func ListPostgres(ctx context.Context, db *sql.DB) ([]Copy, error) {
 // listPostgresCopies lists the tables in every quarantine schema, with the
 // server's estimate of each one's rows and size. It reads the catalog, which
 // every role can read, so a copy the role cannot access is still listed.
-func listPostgresCopies(ctx context.Context, db *sql.DB) ([]Copy, error) {
-	rows, err := db.QueryContext(ctx, `
+func listPostgresCopies(ctx context.Context, s postgresSession) ([]Copy, error) {
+	rows, err := s.QueryContext(ctx, `
 SELECT n.nspname, c.relname,
        GREATEST(c.reltuples, 0)::bigint,
        pg_catalog.pg_total_relation_size(c.oid)
@@ -75,23 +81,23 @@ WHERE pg_catalog.starts_with(n.nspname, $1)
 // be read is an error, so a copy is never shown as unrecorded because its
 // record was unreadable. A log from before drop identifiers or the recorded
 // mark reads those as empty and not recorded.
-func postgresRecordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource, error) {
-	hasLog, err := postgresHasLog(ctx, db)
+func postgresRecordedSources(ctx context.Context, s postgresSession) (map[string]recordedSource, error) {
+	hasLog, err := postgresHasLog(ctx, s)
 	if err != nil {
 		return nil, err
 	}
 	if !hasLog {
 		return nil, nil
 	}
-	dropIDSelect, err := postgresLogColumnOr(ctx, db, dropIdentifierColumn, "NULL::text")
+	dropIDSelect, err := postgresLogColumnOr(ctx, s, dropIdentifierColumn, "NULL::text")
 	if err != nil {
 		return nil, err
 	}
-	recordedSelect, err := postgresLogColumnOr(ctx, db, recordedColumn, "false")
+	recordedSelect, err := postgresLogColumnOr(ctx, s, recordedColumn, "false")
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx,
+	rows, err := s.QueryContext(ctx,
 		"SELECT quarantine_schema, source_schema, source_table, apply_identifier, "+dropIDSelect+", "+recordedSelect+" FROM "+postgresLogTable)
 	if err != nil {
 		return nil, fmt.Errorf("read %s.%s: %w", Database, LogTable, err)
@@ -106,8 +112,8 @@ func identity(name string) string { return name }
 
 // postgresLogColumnOr selects column when the log has it, and otherwise
 // fallback, the value a log created before the column reads as.
-func postgresLogColumnOr(ctx context.Context, db *sql.DB, column, fallback string) (string, error) {
-	has, err := postgresLogHasColumn(ctx, db, column)
+func postgresLogColumnOr(ctx context.Context, s postgresSession, column, fallback string) (string, error) {
+	has, err := postgresLogHasColumn(ctx, s, column)
 	if err != nil {
 		return "", err
 	}

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -61,6 +63,24 @@ type lockedQuarantine interface {
 	// logRecordKept when the copy is gone but its record could not be
 	// marked, which a later drop reads the same.
 	dropCopy(ctx context.Context, logger *slog.Logger, req DropRequest, copied Copy) (logRecordKept bool, err error)
+
+	// list lists the quarantine's copies with the sources the log records
+	// for them, newest first.
+	list(ctx context.Context) ([]Copy, error)
+	// restoreRecords reads the log's records of the drop that a restore
+	// marked restoring or restored.
+	restoreRecords(ctx context.Context, logger *slog.Logger, req RestoreRequest) ([]restoreRecord, error)
+	// schemaPresent reports whether the server has the schema.
+	schemaPresent(ctx context.Context, schema string) (bool, error)
+	// nameTaken reports whether schema holds an object named name that
+	// moving a copy back to that name would collide with.
+	nameTaken(ctx context.Context, schema, name string) (bool, error)
+	// checkedName is the name a restore check reports a copy by, as the
+	// server compares names.
+	checkedName(copied Copy) string
+	// checkedNames are the names of the copies the request's check
+	// returned, as the server compares names.
+	checkedNames(req RestoreRequest) []string
 }
 
 // mysqlQuarantine is the MySQL quarantine: one pending drops database for the
@@ -165,11 +185,59 @@ func (m mysqlQuarantine) deletePruneRecord(ctx context.Context, record PruneReco
 	return rows > 0, nil
 }
 
+func (m mysqlQuarantine) list(ctx context.Context) ([]Copy, error) {
+	return listMySQL(ctx, m.session)
+}
+
+func (m mysqlQuarantine) restoreRecords(ctx context.Context, logger *slog.Logger, req RestoreRequest) ([]restoreRecord, error) {
+	return readRestoreRecords(ctx, m.session, logger, req)
+}
+
+func (m mysqlQuarantine) schemaPresent(ctx context.Context, schema string) (bool, error) {
+	var found int
+	if err := m.session.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", schema).Scan(&found); err != nil {
+		return false, fmt.Errorf("look up schema %s: %w", schema, err)
+	}
+	return found > 0, nil
+}
+
+// nameTaken probes the table itself: RENAME TABLE refuses a name any table
+// or view of the schema holds.
+func (m mysqlQuarantine) nameTaken(ctx context.Context, schema, name string) (bool, error) {
+	return serverHasTable(ctx, m.session, schema, name)
+}
+
+// checkedName is the copy's table name, folded: MySQL may fold table names,
+// so a check and a restore compare them without case.
+func (m mysqlQuarantine) checkedName(copied Copy) string {
+	return strings.ToLower(copied.Table)
+}
+
+func (m mysqlQuarantine) checkedNames(req RestoreRequest) []string {
+	names := make([]string, 0, len(req.Tables))
+	for _, table := range req.Tables {
+		names = append(names, strings.ToLower(table))
+	}
+	return names
+}
+
 // postgresQuarantine is a PostgreSQL database's quarantine: each copy keeps
 // its source table's name in a quarantine schema of its own, and the log
 // keys each record by that schema.
 type postgresQuarantine struct {
+	// conn holds the cleanup lock, and begins the transactions a drop and a
+	// restore run in.
 	conn *sql.Conn
+	// session runs every statement: conn itself, or a transaction begun on
+	// it.
+	session postgresSession
+}
+
+// inTx returns the quarantine with its statements run in tx, a transaction
+// begun on the connection that holds the lock.
+func (p postgresQuarantine) inTx(tx *sql.Tx) postgresQuarantine {
+	p.session = tx
+	return p
 }
 
 // lockPostgresQuarantine takes the database's cleanup lock and returns the
@@ -186,11 +254,11 @@ func lockPostgresQuarantine(ctx context.Context, db *sql.DB, logger *slog.Logger
 	if err != nil {
 		return postgresQuarantine{}, nil, err
 	}
-	return postgresQuarantine{conn: conn}, release, nil
+	return postgresQuarantine{conn: conn, session: conn}, release, nil
 }
 
 func (p postgresQuarantine) copyPresent(ctx context.Context, copied Copy) (bool, error) {
-	return postgresHasTable(ctx, p.conn, copied.Schema, copied.Table)
+	return postgresHasTable(ctx, p.session, copied.Schema, copied.Table)
 }
 
 // quarantinedAt reads the time from the copy's quarantine schema name, which
@@ -200,19 +268,50 @@ func (p postgresQuarantine) quarantinedAt(copied Copy) (time.Time, bool) {
 }
 
 func (p postgresQuarantine) clock(ctx context.Context) (time.Time, error) {
-	return postgresClock(ctx, p.conn)
+	return postgresClock(ctx, p.session)
 }
 
 func (p postgresQuarantine) dropRecord(ctx context.Context, logger *slog.Logger, req DropRequest) (*dropRecord, error) {
-	return readPostgresDropRecord(ctx, p.conn, logger, req)
+	return readPostgresDropRecord(ctx, p.session, logger, req)
 }
 
 func (p postgresQuarantine) markDropped(ctx context.Context, req DropRequest) error {
-	return markPostgresDropped(ctx, p.conn, req)
+	return markPostgresDropped(ctx, p.session, req)
 }
 
 // dropCopy drops the copy, its schema and marks its record in one
 // transaction, so the record is never left saying dropping.
 func (p postgresQuarantine) dropCopy(ctx context.Context, logger *slog.Logger, req DropRequest, copied Copy) (bool, error) {
 	return false, dropPostgresCopy(ctx, p.conn, logger, req, copied)
+}
+
+func (p postgresQuarantine) list(ctx context.Context) ([]Copy, error) {
+	return listPostgres(ctx, p.session)
+}
+
+func (p postgresQuarantine) restoreRecords(ctx context.Context, logger *slog.Logger, req RestoreRequest) ([]restoreRecord, error) {
+	return readPostgresRestoreRecords(ctx, p.session, logger, req)
+}
+
+func (p postgresQuarantine) schemaPresent(ctx context.Context, schema string) (bool, error) {
+	var found bool
+	if err := p.session.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname OPERATOR(pg_catalog.=) $1)",
+		schema).Scan(&found); err != nil {
+		return false, fmt.Errorf("look up schema %s: %w", schema, err)
+	}
+	return found, nil
+}
+
+func (p postgresQuarantine) nameTaken(ctx context.Context, schema, name string) (bool, error) {
+	return postgresNameTaken(ctx, p.session, schema, name)
+}
+
+// checkedName is the copy's quarantine schema, which names a PostgreSQL copy:
+// the table keeps its source's name. The server compares names exactly.
+func (p postgresQuarantine) checkedName(copied Copy) string {
+	return copied.Schema
+}
+
+func (p postgresQuarantine) checkedNames(req RestoreRequest) []string {
+	return slices.Clone(req.QuarantineSchemas)
 }
