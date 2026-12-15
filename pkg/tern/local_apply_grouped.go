@@ -2024,7 +2024,7 @@ func (c *LocalClient) syncAtomicTaskProgress(ctx context.Context, logger *slog.L
 			c.unrecognizedStatuses.observeTaskStatus(ctx, logger, task, tp.State)
 		}
 		c.refreshTaskDisplayFromEngine(ctx, logger, task, tp, poll)
-		recordTaskMovedCopies(logger, task, c.withExpiry(result.MovedCopies), true)
+		c.recordTaskMovedCopies(logger, task, result.MovedCopies, true)
 		prevState := task.State
 		if err := c.advanceTaskFromEngineProgress(ctx, task, tp, poll); err != nil {
 			logger.Warn("failed to persist task progress", append(task.LogAttrs(), "error", err)...)

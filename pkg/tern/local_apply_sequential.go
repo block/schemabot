@@ -1434,7 +1434,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 			if tp != nil {
 				applyEngineTableDisplayFields(task, tp)
 			}
-			recordTaskMovedCopies(logger, task, c.withExpiry(result.MovedCopies), false)
+			c.recordTaskMovedCopies(logger, task, result.MovedCopies, false)
 
 			if result.State.IsTerminal() {
 				if retryableFailure {

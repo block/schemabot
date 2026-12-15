@@ -23,7 +23,10 @@ import (
 // A sequential drive runs one statement per engine call, so every copy the
 // poll reports is its task's. A grouped drive runs several, and each task takes
 // the copies of its own table; see copiesOfTaskTable.
-func recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []engine.MovedCopy, groupedPoll bool) {
+//
+// Every copy is recorded with its expiry (withExpiry), so no path that
+// records the engine's copies can leave the PR without the deadline.
+func (c *LocalClient) recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []engine.MovedCopy, groupedPoll bool) {
 	if len(copies) == 0 {
 		return
 	}
@@ -33,7 +36,7 @@ func recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []eng
 			return
 		}
 	}
-	task.MovedCopies = copies
+	task.MovedCopies = c.withExpiry(copies)
 }
 
 // withExpiry returns copies with each one's ExpiresAt set from this

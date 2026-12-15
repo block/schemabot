@@ -9827,14 +9827,9 @@ ALTER TABLE `orders`
 ```sql
 DROP TABLE `legacy_sessions`;
 ```
+_Kept in quarantine until 2026-03-22 14:30 UTC (`drop-3e9b0c7d21a4f586`)._
 
 </details>
-
-**The dropped table is kept in quarantine.** Its rows can be restored until its copy expires.
-
-| Table | Drop ID | Expires |
-|-------|---------|---------|
-| `testapp.legacy_sessions` | `drop-3e9b0c7d21a4f586` | 2026-03-22 14:30 UTC |
 
 </details>
 

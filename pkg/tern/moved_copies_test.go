@@ -40,12 +40,31 @@ func TestRecordTaskMovedCopies(t *testing.T) {
 		{name: "sequential task takes every copy", task: storage.Task{Namespace: "app", TableName: "orders"}, copies: []engine.MovedCopy{ordersApp, ordersBilling}, want: []engine.MovedCopy{ordersApp, ordersBilling}},
 		{name: "a poll with no copies keeps the recorded ones", task: storage.Task{Namespace: "app", TableName: "orders", MovedCopies: []engine.MovedCopy{recorded}}, want: []engine.MovedCopy{recorded}},
 	}
+	client := newResolveTestClient("examplesql", "examplesql://shop", nil)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			task := tt.task
-			recordTaskMovedCopies(slog.Default(), &task, tt.copies, tt.grouped)
+			client.recordTaskMovedCopies(slog.Default(), &task, tt.copies, tt.grouped)
 			assert.Equal(t, tt.want, task.MovedCopies)
 		})
+	}
+}
+
+// Every path that records the engine's copies on a task, a stop's snapshot
+// included, records each copy with its expiry, so the summary can say when
+// the dropped table's rows go.
+func TestRecordTaskMovedCopiesStampsTheExpiry(t *testing.T) {
+	movedAt := time.Date(2026, 12, 13, 4, 5, 6, 0, time.UTC)
+	copied := engine.MovedCopy{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_pd", QuarantineTable: "20261213040506000_orders", DropID: "drop-1", QuarantinedAt: movedAt}
+	client := newResolveTestClient("examplesql", "examplesql://shop", nil)
+	client.config.Metadata = map[string]string{PendingDropsRetentionMetadataKey: "168h0m0s"}
+
+	for _, grouped := range []bool{false, true} {
+		task := storage.Task{Namespace: "app", TableName: "orders"}
+		client.recordTaskMovedCopies(slog.Default(), &task, []engine.MovedCopy{copied}, grouped)
+		if assert.Len(t, task.MovedCopies, 1, "grouped=%v", grouped) {
+			assert.Equal(t, movedAt.Add(7*24*time.Hour), task.MovedCopies[0].ExpiresAt, "grouped=%v", grouped)
+		}
 	}
 }
 
