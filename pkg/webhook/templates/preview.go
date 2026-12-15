@@ -4601,6 +4601,25 @@ func PreviewCommentSummaryCompleted() string {
 	return RenderApplySummaryComment(sampleSummaryData(state.Apply.Completed, tables))
 }
 
+// PreviewCommentSummaryCompletedDroppedTable renders a completed summary for
+// a schema change that dropped a table the pending drops quarantine kept.
+func PreviewCommentSummaryCompletedDroppedTable() string {
+	tables := sampleApplyTables()[:1]
+	tables = append(tables, TableProgressData{
+		Namespace:  "testapp",
+		TableName:  "legacy_sessions",
+		DDL:        "DROP TABLE `legacy_sessions`",
+		ChangeType: "drop",
+		Quarantine: &QuarantinedCopy{DropID: "drop-3e9b0c7d21a4f586", ExpiresAt: sampleTime().Add(7 * 24 * time.Hour)},
+	})
+	for i := range tables {
+		tables[i].Status = state.Task.Completed
+	}
+	data := sampleSummaryData(state.Apply.Completed, tables)
+	data.Tables[len(data.Tables)-1].Quarantine.Environment = data.Environment
+	return RenderApplySummaryComment(data)
+}
+
 // sampleRollbackTables returns reverse-DDL table rows for rollback previews.
 func sampleRollbackTables(status string) []TableProgressData {
 	return []TableProgressData{

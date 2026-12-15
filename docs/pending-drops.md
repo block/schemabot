@@ -123,10 +123,13 @@ is refused while the window is open.
 Within the retention period, restore a quarantined table with
 `schemabot pending-drops restore`. `schemabot pending-drops` lists each
 quarantined copy with its ID, its source table, the apply that moved it, and
-when it expires, so start there. The apply is one `schemabot status` and
-`schemabot logs` find, even when a data plane ran the drop. Only a copy made
-before the upgrade that moved expiry to the control plane names the data
-plane's own apply:
+when it expires, so start there. The PR's summary comment for the apply that
+dropped the table also notes, under the table's statement in its apply
+details, when the copy expires and the restore command with its drop ID, as of
+when the apply finished. The expiry there is the one the list shows. The apply
+is one `schemabot status` and `schemabot logs` find, even when a data plane ran
+the drop. Only a copy made before the upgrade that moved expiry to the control
+plane names the data plane's own apply:
 
 ```console
 $ schemabot pending-drops -d app -e staging

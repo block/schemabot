@@ -6306,6 +6306,10 @@ type MovedCopy struct {
 	// 3339 with milliseconds. Empty when the engine cannot tell, and from a data
 	// plane that predates the field.
 	QuarantinedAt string `protobuf:"bytes,6,opt,name=quarantined_at,json=quarantinedAt,proto3" json:"quarantined_at,omitempty"`
+	// When the deployment that holds the copy may drop it, in the same form as
+	// quarantined_at. Empty when the deployment reports no retention or the copy
+	// has no quarantine time, and from a data plane that predates the field.
+	ExpiresAt     string `protobuf:"bytes,7,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6378,6 +6382,13 @@ func (x *MovedCopy) GetDropId() string {
 func (x *MovedCopy) GetQuarantinedAt() string {
 	if x != nil {
 		return x.QuarantinedAt
+	}
+	return ""
+}
+
+func (x *MovedCopy) GetExpiresAt() string {
+	if x != nil {
+		return x.ExpiresAt
 	}
 	return ""
 }
@@ -8863,14 +8874,16 @@ const file_tern_proto_rawDesc = "" +
 	"\x13constraints_removed\x18\x15 \x01(\bR\x12constraintsRemoved\x125\n" +
 	"\fmoved_copies\x18\x16 \x03(\v2\x12.tern.v1.MovedCopyR\vmovedCopiesB\x12\n" +
 	"\x10_estimated_bytesB\x11\n" +
-	"\x0f_estimated_rows\"\xf7\x01\n" +
+	"\x0f_estimated_rows\"\x96\x02\n" +
 	"\tMovedCopy\x12)\n" +
 	"\x10source_namespace\x18\x01 \x01(\tR\x0fsourceNamespace\x12!\n" +
 	"\fsource_table\x18\x02 \x01(\tR\vsourceTable\x121\n" +
 	"\x14quarantine_namespace\x18\x03 \x01(\tR\x13quarantineNamespace\x12)\n" +
 	"\x10quarantine_table\x18\x04 \x01(\tR\x0fquarantineTable\x12\x17\n" +
 	"\adrop_id\x18\x05 \x01(\tR\x06dropId\x12%\n" +
-	"\x0equarantined_at\x18\x06 \x01(\tR\rquarantinedAt\"\xb4\x01\n" +
+	"\x0equarantined_at\x18\x06 \x01(\tR\rquarantinedAt\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\a \x01(\tR\texpiresAt\"\xb4\x01\n" +
 	"\x15SettledControlRequest\x12\x1c\n" +
 	"\toperation\x18\x01 \x01(\tR\toperation\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12#\n" +

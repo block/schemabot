@@ -185,15 +185,15 @@ func writePendingDropExpiry(copied apitypes.PendingDropCopy, target apitypes.Pen
 		fmt.Println("    Expires:     unknown")
 		return
 	case expiresAt.After(ui.NowFunc()):
-		fmt.Printf("    Expires:     in %s (%s)\n", ui.FormatHumanDuration(expiresAt.Sub(ui.NowFunc())), formatPendingDropTime(expiresAt))
+		fmt.Printf("    Expires:     in %s (%s)\n", ui.FormatHumanDuration(expiresAt.Sub(ui.NowFunc())), ui.FormatUTCMinute(expiresAt))
 		return
 	}
 	note, drops := expiredNote(copied, target)
 	if drops {
-		fmt.Printf("    Expires:     due now (%s)%s\n", formatPendingDropTime(expiresAt), note)
+		fmt.Printf("    Expires:     due now (%s)%s\n", ui.FormatUTCMinute(expiresAt), note)
 		return
 	}
-	fmt.Printf("    Expires:     retention ended %s%s\n", formatPendingDropTime(expiresAt), note)
+	fmt.Printf("    Expires:     retention ended %s%s\n", ui.FormatUTCMinute(expiresAt), note)
 }
 
 // expiredNote says what the reporting deployment does with a copy whose
@@ -240,7 +240,7 @@ func nextDropAttempt(copied apitypes.PendingDropCopy) string {
 	if !ok || !next.After(ui.NowFunc()) {
 		return "this deployment's next pass"
 	}
-	return "the next attempt, at " + formatPendingDropTime(next) + ","
+	return "the next attempt, at " + ui.FormatUTCMinute(next) + ","
 }
 
 // keptByAnything reports whether any object keeps a drop of the copy from
@@ -266,10 +266,6 @@ func writeKeptBy(copied apitypes.PendingDropCopy) {
 		}
 		fmt.Printf("    %-12s %s\n", label, line)
 	}
-}
-
-func formatPendingDropTime(at time.Time) string {
-	return at.UTC().Format("2006-01-02 15:04 UTC")
 }
 
 // dueExpiryNote says what the reporting deployment does with an expired copy

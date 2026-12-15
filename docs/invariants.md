@@ -2034,7 +2034,7 @@ one rollout has got. The table's state across its targets is likewise derived on
 least finished state any target is in (`RollupTaskStatus`), so a table that failed on one target
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
-`AcrossTargetsPercent`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
+`AcrossTargetsPercent`, `TableChangeKeys`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
 `ThrottleAcrossTargets` in `pkg/presentation`, and whether the table keeps its bar or reads as its halt,
 the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
@@ -2130,6 +2130,16 @@ items of a list only. Text another program wrote, such as a database server's er
 that program wrote it. *Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolonChains` in
 `pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
 current with the renderers.
+
+### UX-13: A kept copy's expiry reads the same on every surface
+
+A copy of a dropped table that pending drops keeps has one expiry, its quarantine time plus the
+deployment's retention, and every surface that names it shows that one time: the pending drops
+list and the note under the DROP in the PR summary. *Enforced:* `PendingDropExpiresAt` in
+`pkg/presentation`, from which the data plane stamps each recorded copy (`pkg/tern/moved_copies.go`)
+and the list reads each copy's expiry (`pkg/api/pending_drops_handlers.go`), `ui.FormatUTCMinute`,
+which both surfaces print it with, and `TestPendingDropExpiryReadsTheSameOnEverySurface` in
+`pkg/cmd/internal/templates`.
 
 ## Recovery (RC)
 

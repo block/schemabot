@@ -30,6 +30,9 @@ func MovedCopiesToProto(copies []engine.MovedCopy) []*ternv1.MovedCopy {
 		if !c.QuarantinedAt.IsZero() {
 			moved.QuarantinedAt = c.QuarantinedAt.UTC().Format(movedCopyTimeFormat)
 		}
+		if !c.ExpiresAt.IsZero() {
+			moved.ExpiresAt = c.ExpiresAt.UTC().Format(movedCopyTimeFormat)
+		}
 		out = append(out, moved)
 	}
 	return out
@@ -65,6 +68,20 @@ func MovedCopiesFromProto(copies []*ternv1.MovedCopy) []engine.MovedCopy {
 					"error", err)
 			} else {
 				moved.QuarantinedAt = quarantinedAt.UTC()
+			}
+		}
+		if raw := c.GetExpiresAt(); raw != "" {
+			expiresAt, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				slog.Warn("moved copy reported an unreadable expiry; recording the copy without one",
+					"source_namespace", moved.SourceNamespace,
+					"source_table", moved.SourceTable,
+					"quarantine_table", moved.QuarantineTable,
+					"drop_id", moved.DropID,
+					"expires_at", raw,
+					"error", err)
+			} else {
+				moved.ExpiresAt = expiresAt.UTC()
 			}
 		}
 		out = append(out, moved)

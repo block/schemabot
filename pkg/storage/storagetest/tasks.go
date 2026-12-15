@@ -454,7 +454,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		require.NoError(t, err)
 
 		copies := []engine.MovedCopy{
-			{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010203", DropID: "drop_orders", QuarantinedAt: now},
+			{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010203", DropID: "drop_orders", QuarantinedAt: now, ExpiresAt: now.Add(7 * 24 * time.Hour)},
 			{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010305"},
 		}
 		got, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
@@ -1245,6 +1245,18 @@ func referencingSet(i int) string {
 CREATE TABLE app.notes_%d (id bigint PRIMARY KEY, kind app.note_kind_%d, refund_id bigint REFERENCES app.refunds (id));`, i, i, i)
 }
 
+// assertSameCopyTime asserts a moved copy's time survived storage: unset
+// stays unset, and a set time keeps its milliseconds.
+func assertSameCopyTime(t *testing.T, want, got time.Time, what string, args ...any) {
+	t.Helper()
+	label := fmt.Sprintf(what, args...)
+	if want.IsZero() {
+		assert.True(t, got.IsZero(), "%s is unset, got %s", label, got)
+		return
+	}
+	assert.WithinDuration(t, want, got, time.Millisecond, label)
+}
+
 // assertMovedCopies checks that got holds the copies in want, in order. A
 // copy's time is compared within a millisecond, the precision its name
 // records, since a stored time need not round-trip exactly.
@@ -1255,10 +1267,7 @@ func assertMovedCopies(t *testing.T, want, got []engine.MovedCopy) {
 		w, g := want[i], got[i]
 		assert.Equal(t, [5]string{w.SourceNamespace, w.SourceTable, w.QuarantineNamespace, w.QuarantineTable, w.DropID},
 			[5]string{g.SourceNamespace, g.SourceTable, g.QuarantineNamespace, g.QuarantineTable, g.DropID}, "copy %d", i)
-		if w.QuarantinedAt.IsZero() {
-			assert.True(t, g.QuarantinedAt.IsZero(), "copy %d has no quarantine time, got %s", i, g.QuarantinedAt)
-			continue
-		}
-		assert.WithinDuration(t, w.QuarantinedAt, g.QuarantinedAt, time.Millisecond, "copy %d", i)
+		assertSameCopyTime(t, w.QuarantinedAt, g.QuarantinedAt, "copy %d quarantine time", i)
+		assertSameCopyTime(t, w.ExpiresAt, g.ExpiresAt, "copy %d expiry", i)
 	}
 }
