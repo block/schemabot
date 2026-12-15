@@ -210,7 +210,8 @@ type DropPendingDropResult struct {
 var (
 	// ErrPendingDropRecordChanged is a copy the quarantine no longer records
 	// as the caller's recorded copy of the drop, or a move a settle finds
-	// already acted on.
+	// already acted on. A restore refuses with it too when a copy's record
+	// changes before the restore can mark it restored.
 	ErrPendingDropRecordChanged = errors.New("the quarantine no longer records the copy as expected")
 	// ErrPendingDropAgeUnknown is a copy whose age the quarantine cannot
 	// tell, which is never dropped automatically.

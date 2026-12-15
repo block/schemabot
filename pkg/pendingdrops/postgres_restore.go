@@ -20,7 +20,10 @@ import (
 // PostgreSQL checks every copy, moves each one back, drops each emptied
 // quarantine schema and marks each record restored in one transaction, so a
 // restore lands whole or not at all. A record never says restoring, and the
-// result is never Incomplete and keeps no log record unmarked.
+// result is never Incomplete and keeps no log record unmarked. Since the mark
+// runs in that transaction, a record another writer changed after the checks
+// refuses the restore with ErrRecordChanged, a reason MySQL's restore, which
+// marks after it moves, never returns.
 //
 // It does not know about applies. A caller must make sure no apply on the
 // database can run while it restores, because a DROP phase that resumes
@@ -66,9 +69,14 @@ func RestorePostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, req R
 	if req.CheckOnly {
 		return &RestoreResult{Copies: copies, AlreadyRestored: landed.copies}, nil
 	}
+	var keptSchemas []Copy
 	for _, copied := range copies {
-		if err := restorePostgresCopy(ctx, tx, logger, req, copied); err != nil {
+		keptSchema, err := restorePostgresCopy(ctx, tx, req, copied)
+		if err != nil {
 			return nil, err
+		}
+		if keptSchema {
+			keptSchemas = append(keptSchemas, copied)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -85,6 +93,11 @@ func RestorePostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, req R
 			"source_table", copied.SourceTable,
 			"apply_id", copied.ApplyIdentifier,
 		)
+	}
+	for _, copied := range keptSchemas {
+		logger.Warn("pending drops: kept a quarantine schema after restoring its copy, because it holds objects the quarantine did not put there",
+			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID,
+			"quarantine_schema", copied.Schema, "source_schema", copied.SourceSchema, "source_table", copied.SourceTable)
 	}
 	return &RestoreResult{Copies: copies, AlreadyRestored: landed.copies}, nil
 }
@@ -166,58 +179,59 @@ func readPostgresRestoreRecords(ctx context.Context, s postgresSession, logger *
 // transaction. The table keeps its name, which is its source's, and its
 // indexes, constraints and owned sequences move with it. The mark changes the
 // record only while it still names the drop, so a record another writer
-// changed rolls the whole restore back.
-func restorePostgresCopy(ctx context.Context, tx *sql.Tx, logger *slog.Logger, req RestoreRequest, copied Copy) error {
+// changed rolls the whole restore back. It reports whether the quarantine
+// schema was kept because it holds other objects, which the caller logs once
+// the restore commits.
+func restorePostgresCopy(ctx context.Context, tx *sql.Tx, req RestoreRequest, copied Copy) (keptSchema bool, err error) {
 	// ALTER TABLE ... SET SCHEMA refuses on its own when the source schema
 	// holds a relation of the name, so a table created after the check fails
 	// the restore instead of being replaced.
 	if _, err := tx.ExecContext(ctx, "ALTER TABLE "+pgx.Identifier{copied.Schema, copied.Table}.Sanitize()+
 		" SET SCHEMA "+pgx.Identifier{copied.SourceSchema}.Sanitize()); err != nil {
-		return fmt.Errorf("move %s.%s back to %s.%s: %w", copied.Schema, copied.Table, copied.SourceSchema, copied.SourceTable, err)
+		return false, fmt.Errorf("move %s.%s back to %s.%s: %w", copied.Schema, copied.Table, copied.SourceSchema, copied.SourceTable, err)
 	}
-	if err := dropEmptiedQuarantineSchema(ctx, tx, logger, req, copied); err != nil {
-		return err
+	keptSchema, err = dropEmptiedQuarantineSchema(ctx, tx, copied)
+	if err != nil {
+		return false, err
 	}
 	var marked int
-	err := tx.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		"UPDATE "+postgresLogTable+" SET "+statusColumn+" = $1 WHERE quarantine_schema = $2 AND "+dropIdentifierColumn+" = $3 RETURNING 1",
 		statusRestored, copied.Schema, req.DropID).Scan(&marked)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("mark the %s.%s record of schema %s restored: the log no longer records drop %s for it: %w",
+		return false, fmt.Errorf("mark the %s.%s record of schema %s restored: the log no longer records drop %s for it: %w",
 			Database, LogTable, copied.Schema, req.DropID, &RefusedError{Copy: copied, Reason: ErrRecordChanged})
 	}
 	if err != nil {
-		return fmt.Errorf("mark the %s.%s record of schema %s restored: %w", Database, LogTable, copied.Schema, err)
+		return false, fmt.Errorf("mark the %s.%s record of schema %s restored: %w", Database, LogTable, copied.Schema, err)
 	}
-	return nil
+	return keptSchema, nil
 }
 
 // dropEmptiedQuarantineSchema drops a copy's quarantine schema once the copy
 // has moved out. The drop does not cascade, and runs under a savepoint: a
 // schema that still holds an object the quarantine did not put there is
 // kept, with that object, and the restore goes on, since the copy is already
-// back where it came from.
-func dropEmptiedQuarantineSchema(ctx context.Context, tx *sql.Tx, logger *slog.Logger, req RestoreRequest, copied Copy) error {
+// back where it came from. It reports whether the schema was kept.
+func dropEmptiedQuarantineSchema(ctx context.Context, tx *sql.Tx, copied Copy) (kept bool, err error) {
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT pending_drops_restore_schema"); err != nil {
-		return fmt.Errorf("mark a savepoint before dropping quarantine schema %s: %w", copied.Schema, err)
+		return false, fmt.Errorf("mark a savepoint before dropping quarantine schema %s: %w", copied.Schema, err)
 	}
-	_, err := tx.ExecContext(ctx, "DROP SCHEMA "+pgx.Identifier{copied.Schema}.Sanitize())
+	_, dropErr := tx.ExecContext(ctx, "DROP SCHEMA "+pgx.Identifier{copied.Schema}.Sanitize())
 	switch {
-	case err == nil:
-	case hasDependentObjects(err):
-		if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pending_drops_restore_schema"); rollbackErr != nil {
-			return fmt.Errorf("keep quarantine schema %s, which holds other objects: %w", copied.Schema, rollbackErr)
+	case dropErr == nil:
+	case hasDependentObjects(dropErr):
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pending_drops_restore_schema"); err != nil {
+			return false, fmt.Errorf("keep quarantine schema %s, which holds other objects: %w", copied.Schema, err)
 		}
-		logger.Warn("pending drops: kept a quarantine schema after restoring its copy, because it holds objects the quarantine did not put there",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID,
-			"quarantine_schema", copied.Schema, "source_schema", copied.SourceSchema, "source_table", copied.SourceTable, "error", err)
+		kept = true
 	default:
-		return fmt.Errorf("drop quarantine schema %s after moving its copy back: %w", copied.Schema, err)
+		return false, fmt.Errorf("drop quarantine schema %s after moving its copy back: %w", copied.Schema, dropErr)
 	}
 	if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT pending_drops_restore_schema"); err != nil {
-		return fmt.Errorf("release the savepoint after dropping quarantine schema %s: %w", copied.Schema, err)
+		return false, fmt.Errorf("release the savepoint after dropping quarantine schema %s: %w", copied.Schema, err)
 	}
-	return nil
+	return kept, nil
 }
 
 // postgresNameTaken returns the object in the copy's source schema whose name
