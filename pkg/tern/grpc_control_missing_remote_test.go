@@ -23,6 +23,7 @@ type controlMissingRemoteFixture struct {
 	task            *storage.Task
 	controlRequests *testControlRequestStore
 	operation       storage.ControlOperation
+	scope           applyTaskScope
 }
 
 func newControlMissingRemoteFixture(t *testing.T, server *capturingTernServer, operation storage.ControlOperation) *controlMissingRemoteFixture {
@@ -69,15 +70,16 @@ func newControlMissingRemoteFixture(t *testing.T, server *capturingTernServer, o
 		task:            task,
 		controlRequests: controlRequests,
 		operation:       operation,
+		scope:           wholeApplyTaskScope(),
 	}
 }
 
 func (f *controlMissingRemoteFixture) process(t *testing.T) (bool, error) {
 	t.Helper()
 	if f.operation == storage.ControlOperationStop {
-		return f.client.processPendingStopControlRequest(t.Context(), f.apply, wholeApplyTaskScope())
+		return f.client.processPendingStopControlRequest(t.Context(), f.apply, f.scope)
 	}
-	return f.client.processPendingCancelControlRequest(t.Context(), f.apply, wholeApplyTaskScope())
+	return f.client.processPendingCancelControlRequest(t.Context(), f.apply, f.scope)
 }
 
 func (f *controlMissingRemoteFixture) pending(t *testing.T) *storage.ApplyControlRequest {
@@ -152,6 +154,7 @@ func TestGRPCClient_ControlRequestFailsApplyWhenRemoteApplyIsMissing(t *testing.
 
 					standDown, err := f.process(t)
 					require.Error(t, err)
+					assert.ErrorIs(t, err, errControlPathRemoteApplyMissing, "the caller must be able to tell the apply is already settled")
 					assert.Contains(t, err.Error(), "remote-grpc-missing")
 					assert.True(t, standDown, "the drive must end once the apply has failed")
 
@@ -168,6 +171,44 @@ func TestGRPCClient_ControlRequestFailsApplyWhenRemoteApplyIsMissing(t *testing.
 				})
 			}
 		}
+	}
+}
+
+// A drive scoped to one deployment of a multi-deployment apply owns only that
+// deployment's operation. When the data plane no longer has that deployment's
+// remote apply, the drive fails the operation's own task and leaves the parent
+// apply, the sibling deployment's task, and the pending request to the rollout
+// projection, which owns the parent verdict.
+func TestGRPCClient_OperationScopedControlRequestFailsOnlyItsOperation(t *testing.T) {
+	for _, operation := range []storage.ControlOperation{storage.ControlOperationStop, storage.ControlOperationCancel} {
+		t.Run(string(operation), func(t *testing.T) {
+			server := &capturingTernServer{progressErr: status.Error(codes.NotFound, "apply not found")}
+			f := newControlMissingRemoteFixture(t, server, operation)
+			const ownOperation, siblingOperation = int64(42), int64(43)
+			f.task.ApplyOperationID = new(ownOperation)
+			sibling := &storage.Task{
+				ID: 12, TaskIdentifier: "task-orders", ApplyID: f.apply.ID, ApplyOperationID: new(siblingOperation),
+				Namespace: "default", TableName: "orders", State: state.Task.Running,
+			}
+			f.client.storage.(*mockStorage).tasks = &mockTaskStore{tasks: []*storage.Task{f.task, sibling}}
+			f.scope = applyTaskScope{
+				applyOperationID:   ownOperation,
+				operation:          &storage.ApplyOperation{ID: ownOperation, ApplyID: f.apply.ID, Deployment: "deployment-a", ExternalID: "remote-grpc-missing-a"},
+				multiOperation:     true,
+				operationLeaseOnly: true,
+			}
+
+			standDown, err := f.process(t)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errControlPathRemoteApplyMissing)
+			assert.Contains(t, err.Error(), "remote-grpc-missing-a", "the drive reads its own deployment's remote apply")
+			assert.True(t, standDown)
+
+			assert.Equal(t, state.Task.Failed, f.task.State, "the operation's own task fails")
+			assert.Equal(t, state.Task.Running, sibling.State, "the sibling deployment's task is left alone")
+			assert.Equal(t, state.Apply.Running, f.storedApply.apply.State, "the rollout projection owns the parent verdict")
+			assert.NotNil(t, f.pending(t), "the projection settles the %s request once the parent is terminal", operation)
+		})
 	}
 }
 
