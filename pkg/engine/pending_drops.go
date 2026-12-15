@@ -239,6 +239,13 @@ var (
 	// ErrPendingDropRestored is a copy a restore renamed back to its source,
 	// as the quarantine records.
 	ErrPendingDropRestored = errors.New("a restore renamed the copy back to its source")
+	// ErrPendingDropNamespaceHoldsOtherObjects is a copy whose quarantine
+	// namespace holds objects the quarantine did not put there, so the copy
+	// is left as it is.
+	ErrPendingDropNamespaceHoldsOtherObjects = errors.New("the copy's quarantine namespace holds other objects")
+	// ErrPendingDropHasDependents is a copy another object, such as a view,
+	// depends on, so dropping it would remove or break that object.
+	ErrPendingDropHasDependents = errors.New("another object depends on the copy")
 )
 
 // PendingDropSettleMode says what a settle may conclude about a move that

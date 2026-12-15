@@ -33,6 +33,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
@@ -41,6 +42,10 @@ import (
 
 // Engine implements engine.Engine for PostgreSQL databases.
 type Engine struct {
+	// ServerQuarantine lists, restores and expires the copies in the
+	// quarantine of the database behind a target.
+	*pendingdrops.ServerQuarantine
+
 	mu              sync.Mutex
 	wg              sync.WaitGroup
 	pullDatabase    string
@@ -219,6 +224,7 @@ func NewWithOptions(tableSizeLimit int64, concurrentIndexMaxDuration time.Durati
 		concurrentIndexMaxDuration = MaxConcurrentIndexMaxDuration
 	}
 	return &Engine{
+		ServerQuarantine:           pendingdrops.NewPostgresServerQuarantine(postgresServer{}, slog.Default()),
 		tableSizeLimit:             tableSizeLimit,
 		optimisticApplyCeiling:     optimisticApplyCeiling,
 		concurrentIndexMaxDuration: concurrentIndexMaxDuration,

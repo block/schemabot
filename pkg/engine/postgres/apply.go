@@ -192,6 +192,18 @@ type nativeApply struct {
 	// statement in one transaction (see Engine.cancelStepAwaitingLock). Nil
 	// in tests that run the executor without an engine.
 	enterSingleTransactionStep func()
+	// reportMovedCopy records, for the drive's terminal result, a copy the
+	// change moved into pending drops instead of dropping its table. Nil in
+	// tests that run the executor without an engine.
+	reportMovedCopy func(engine.MovedCopy)
+}
+
+// movedCopy reports a copy the change moved into pending drops, so the
+// control plane records the copy that holds the dropped table's data.
+func (c nativeApply) movedCopy(copied engine.MovedCopy) {
+	if c.reportMovedCopy != nil {
+		c.reportMovedCopy(copied)
+	}
 }
 
 // markSingleTransactionStep records that the change has reached its single
@@ -663,6 +675,10 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		change.validateMaxDuration = e.validateMaxDuration
 	}
 	change.enterSingleTransactionStep = func() { e.markSingleTransactionStep(key) }
+	// The executor runs on this goroutine and returns before any terminal
+	// result is published, so the copies need no lock of their own.
+	var movedCopies []engine.MovedCopy
+	change.reportMovedCopy = func(copied engine.MovedCopy) { movedCopies = append(movedCopies, copied) }
 	ctx, cancel := context.WithTimeout(ctx, ceiling)
 	defer cancel()
 	execute := e.execute
@@ -689,6 +705,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		if result.State == engine.StateFailed && pooledTarget {
 			result.NoSessionAffinity = true
 		}
+		result.MovedCopies = slices.Clone(movedCopies)
 		if err := executorProgressMetadata(ctx, tracker, result); err != nil {
 			logger.Warn("PostgreSQL apply terminal progress reports the last-known executor position",
 				"namespace", change.namespace, "table", change.table, "task_id", key, "error", err)
@@ -4175,6 +4192,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 	result := *source
 	result.Metadata = cloneMetadata(source.Metadata)
 	result.Tables = cloneTables(source.Tables)
+	result.MovedCopies = slices.Clone(source.MovedCopies)
 	tracker, logger := tracked.tracker, tracked.logger
 	build, single, bound := tracked.cancellableBuild, tracked.singleTransactionStep, tracked.validationBound
 	e.mu.Unlock()

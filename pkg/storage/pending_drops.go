@@ -83,6 +83,12 @@ const (
 	// PendingDropOutcomeRestored is the refusal of a target whose copy a
 	// restore renamed back to its source.
 	PendingDropOutcomeRestored = "RESTORED"
+	// PendingDropOutcomeNamespaceHoldsOtherObjects is the refusal of a target
+	// whose copy shares its quarantine namespace with other objects.
+	PendingDropOutcomeNamespaceHoldsOtherObjects = "NAMESPACE_HOLDS_OTHER_OBJECTS"
+	// PendingDropOutcomeCopyHasDependents is the refusal of a target where
+	// another object depends on the copy.
+	PendingDropOutcomeCopyHasDependents = "COPY_HAS_DEPENDENTS"
 	// PendingDropOutcomeError is a call that failed without an answer.
 	PendingDropOutcomeError = "ERROR"
 )
@@ -98,8 +104,9 @@ const (
 	// later poll would only repeat: the deployment's cleanup is off or a dry
 	// run or reports no retention, the target has no quarantine, the log no
 	// longer records the copy as this drop's, the copy's age is unknown, or
-	// the data plane predates the call. Each changes only when an operator
-	// acts.
+	// the data plane predates the call, or the copy shares its quarantine
+	// namespace with other objects or has dependents. Each changes only when
+	// an operator acts.
 	PendingDropBackoff = 6 * time.Hour
 )
 
@@ -113,6 +120,8 @@ var PendingDropBackoffOutcomes = []string{
 	PendingDropOutcomeAgeUnknown,
 	PendingDropOutcomeNoRetention,
 	PendingDropOutcomeNoQuarantine,
+	PendingDropOutcomeNamespaceHoldsOtherObjects,
+	PendingDropOutcomeCopyHasDependents,
 }
 
 // PendingDrop is one table an apply drops, tracked from the apply's admission

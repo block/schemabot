@@ -2462,13 +2462,15 @@ on. Where the quarantine *is* enabled, its own rules are invariant: the drop bec
 move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
 MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
 never auto-dropped because its age cannot be established, and every move, restore and drop of
-a quarantined copy on one MySQL server is serialized under one advisory lock.
+a quarantined copy is serialized under one lock that covers the whole quarantine: a named lock
+per server on MySQL, an advisory lock per database on PostgreSQL.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on
 `PendingDropsEnabled()` (`pkg/api/config.go`), on Spirit and on the PostgreSQL engine
 (`quarantineTable` in `pkg/engine/postgres/table_drop.go`); expiry by the control plane's
-pending drops drivers (`pkg/api/pending_drops_driver.go`); the table lifecycle native to Vitess online DDL on
+pending drops drivers (`pkg/api/pending_drops_driver.go`) through the engines' shared quarantine
+(`pkg/pendingdrops/server_quarantine.go`); the table lifecycle native to Vitess online DDL on
 PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error

@@ -125,7 +125,7 @@ func TestDropRefusalOfCoversEveryRefusal(t *testing.T) {
 // A local client whose engine has no quarantine refuses to drop rather than
 // open its target.
 func TestLocalClientDropPendingDropRefusesEnginesWithoutAQuarantine(t *testing.T) {
-	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
+	for _, databaseType := range []string{storage.DatabaseTypeVitess} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
 			_, err := client.DropPendingDrop(t.Context(), &ternv1.DropPendingDropRequest{Database: "shop", SourceNamespace: "shop_eu", Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"})

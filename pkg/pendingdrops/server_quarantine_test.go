@@ -134,3 +134,20 @@ func TestMySQLQuarantineSchemaIsThePendingDropsDatabase(t *testing.T) {
 	require.ErrorContains(t, err, "holds no MySQL copy")
 	assert.Equal(t, Database, mysql.dialect.namespace(Copy{Table: "20261203140509123_refunds"}))
 }
+
+// A PostgreSQL copy lives in a quarantine schema of its own, so the
+// PostgreSQL quarantine names each copy by that schema and refuses a request
+// that names none, since no other name tells two copies of one table apart.
+func TestPostgresQuarantineNamesEachCopyByItsSchema(t *testing.T) {
+	postgres := NewPostgresServerQuarantine(nil, slog.Default())
+	quarantineSchema, err := postgres.dialect.quarantineSchema("_pending_drops_20261203140509123_refunds")
+	require.NoError(t, err)
+	assert.Equal(t, "_pending_drops_20261203140509123_refunds", quarantineSchema)
+	_, err = postgres.dialect.quarantineSchema("")
+	require.ErrorContains(t, err, "a quarantine namespace is required")
+	assert.Equal(t, "_pending_drops_20261203140509123_refunds",
+		postgres.dialect.namespace(Copy{Schema: "_pending_drops_20261203140509123_refunds", Table: "refunds"}))
+	identity, err := postgres.dialect.serverIdentity(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Empty(t, identity, "a PostgreSQL target reports no server identity")
+}
