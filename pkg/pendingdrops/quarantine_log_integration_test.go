@@ -227,7 +227,8 @@ func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
 		_, err := db.ExecContext(context.WithoutCancel(t.Context()), "DROP TABLE IF EXISTS `testdb`.`cafe`, `testdb`.`café`")
 		assert.NoError(t, err, "drop accent tables")
 	})
-	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
+	_, err = Quarantine(t.Context(), db, slog.Default(), "", moved, now)
+	require.NoError(t, err)
 	assert.Contains(t, quarantinedTables(t, db), moved[0].QuarantineTable)
 	assert.Contains(t, quarantinedTables(t, db), moved[1].QuarantineTable)
 

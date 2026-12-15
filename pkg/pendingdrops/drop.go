@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
-	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/namedlock"
 )
@@ -43,6 +42,12 @@ var (
 	// ErrCleanupDryRun means the deployment logs expired copies and keeps
 	// them.
 	ErrCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
+	// ErrServerChanged means the target reached a server other than the one
+	// the caller expects to hold the copy or the move.
+	ErrServerChanged = errors.New("the target reached a server other than the expected one")
+	// ErrCopyRestored means the copy is gone because a restore renamed it
+	// back to its source, as the quarantine log records.
+	ErrCopyRestored = errors.New("a restore renamed the copy back to its source")
 )
 
 // CleanupMode is what a deployment does with a copy once its retention
@@ -78,6 +83,10 @@ type DropRequest struct {
 	// Cleanup is what the deployment does with an expired copy. Only
 	// CleanupDrops drops one.
 	Cleanup CleanupMode
+	// ExpectedServerIdentity, when set, is the server identity the caller
+	// expects the copy's server to have. The drop refuses on any other
+	// server, checked on the connection that holds the cleanup lock.
+	ExpectedServerIdentity string
 }
 
 // DropResult reports what a drop did.
@@ -108,19 +117,25 @@ type dropRecord struct {
 // drop. It refuses, changing nothing, when the deployment's cleanup is not
 // drops, the quarantine holds no such copy, the log does not record it as
 // the caller's recorded copy of the drop, its name carries no quarantine time,
-// or it is younger than the retention by the server's clock.
+// or it is younger than the retention by the server's clock. It also refuses
+// when the caller expects another server than the one the lock is held on.
 func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest) (*DropResult, error) {
 	if err := validateDropRequest(req); err != nil {
 		return nil, err
 	}
+	// Cleanup is checked before retention, so a deployment that drops
+	// nothing is refused as such even when it reports no retention.
 	if err := checkCleanupDrops(req); err != nil {
+		return nil, err
+	}
+	if err := validateDropRetention(req); err != nil {
 		return nil, err
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire connection to drop %s.%s: %w", Database, req.Table, err)
 	}
-	defer utils.CloseAndLog(conn)
+	defer closeLockConn(logger, conn)
 
 	locker := namedlock.MySQL{}
 	lockName := serverLockName
@@ -132,6 +147,9 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 		return nil, fmt.Errorf("drop %s.%s after waiting %s for the cleanup lock %s: %w", Database, req.Table, restoreLockWait, lockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	defer releaseDropLock(ctx, logger, conn, locker, lockName, req)
+	if err := checkServer(ctx, conn, req.ExpectedServerIdentity, fmt.Sprintf("drop %s.%s", Database, req.Table)); err != nil {
+		return nil, err
+	}
 	session, err := newLockedSession(ctx, db, conn, logger)
 	if err != nil {
 		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
@@ -179,8 +197,7 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 	return result, nil
 }
 
-// validateDropRequest rejects a request that does not name one copy, or that
-// carries no retention to tell its age against.
+// validateDropRequest rejects a request that does not name one copy.
 func validateDropRequest(req DropRequest) error {
 	switch {
 	case req.Table == "":
@@ -189,8 +206,32 @@ func validateDropRequest(req DropRequest) error {
 		return fmt.Errorf("drop pending drop %s.%s: drop identifier is required", Database, req.Table)
 	case req.SourceSchema == "":
 		return fmt.Errorf("drop pending drop %s.%s: source schema is required", Database, req.Table)
-	case req.Retention <= 0:
+	}
+	return nil
+}
+
+// validateDropRetention rejects a request that carries no retention to tell
+// the copy's age against.
+func validateDropRetention(req DropRequest) error {
+	if req.Retention <= 0 {
 		return fmt.Errorf("drop pending drop %s.%s: a positive retention is required, got %s", Database, req.Table, req.Retention)
+	}
+	return nil
+}
+
+// checkServer refuses an operation whose caller expects another server than
+// the one conn reached. It runs under the cleanup lock, before anything is
+// read or changed, and expected names no server when it is empty.
+func checkServer(ctx context.Context, conn rowQuerier, expected, operation string) error {
+	if expected == "" {
+		return nil
+	}
+	var identity string
+	if err := conn.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&identity); err != nil {
+		return fmt.Errorf("read the server identity to %s: %w", operation, err)
+	}
+	if identity != expected {
+		return fmt.Errorf("%s: expected server %s, reached %s: %w", operation, expected, identity, &RefusedError{Reason: ErrServerChanged})
 	}
 	return nil
 }
@@ -261,9 +302,13 @@ func readDropRecord(ctx context.Context, q rowQuerier, logger *slog.Logger, req 
 }
 
 // copyGone answers a drop whose copy is no longer in the pending drops
-// database: a retry of a drop that landed when the record says so, and a
-// refusal otherwise.
+// database: a retry of a drop that landed when the record says so, a refusal
+// that names the restore when one renamed the copy back, and a refusal
+// otherwise.
 func copyGone(ctx context.Context, session *lockedSession, logger *slog.Logger, req DropRequest, record *dropRecord) (*DropResult, error) {
+	if restoreLanded(req, record) {
+		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCopyRestored})
+	}
 	if !dropLanded(req, record) {
 		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCopyNotFound})
 	}
@@ -288,6 +333,16 @@ func dropLanded(req DropRequest, record *dropRecord) bool {
 		return false
 	}
 	return record.status == statusDropping || record.status == statusDropped
+}
+
+// restoreLanded reports whether the record says a restore renamed the copy
+// back. A record still restoring with its copy gone is one whose rename
+// landed and whose mark after it did not.
+func restoreLanded(req DropRequest, record *dropRecord) bool {
+	if record == nil || !recordMatches(req, record) {
+		return false
+	}
+	return record.status == statusRestoring || record.status == statusRestored
 }
 
 // recordMatches reports whether the record names the caller's drop and the
@@ -383,17 +438,6 @@ func markDropState(ctx context.Context, session *lockedSession, req DropRequest,
 }
 
 func releaseDropLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, req DropRequest) {
-	// Release on a context that outlives a cancelled request, so the lock is
-	// not left held on a pooled session.
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, lockName)
-	switch {
-	case err != nil:
-		logger.Warn("pending drops: could not release the cleanup lock after a drop; it is freed when the connection closes",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "lock_name", lockName, "error", err)
-	case !released:
-		logger.Warn("pending drops: the cleanup lock was not held at release after a drop",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "lock_name", lockName)
-	}
+	releaseServerLock(ctx, logger, conn, locker, lockName,
+		"operation", "drop", "database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table)
 }

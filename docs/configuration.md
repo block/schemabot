@@ -1050,7 +1050,7 @@ A deferred apply of a single operation is never refused, since one cutover comma
 
 **Deployments on a remote data plane.** When a deployment runs its operations on a remote data plane, each operation holds a driver there too. So for a deferred apply of two or more operations, SchemaBot also asks each such deployment how many drivers its servers run, how many of those can wait, and what its own `max_drivers_per_apply` is. It refuses the apply the same way if the operations it would send to that deployment are more than either, and the refusal names the deployment. The data plane gives drivers to deferred applies in the order they started, the same way. SchemaBot asks once per check, with the same time limit as a health check but separately from it, so a deployment that doesn't answer only refuses deferred applies and keeps running every other apply. A deployment on an older SchemaBot doesn't answer, so deferred applies to it are refused until it is upgraded.
 
-Upgrade the data planes before the control plane. A control plane only defers the cutover of operations it sends to a deployment that answers, because answering also tells it that the deployment runs the cutover of every operation a cutover command names and records each command only once.
+Either plane can be upgraded first. Until a deployment's data plane is upgraded, deferred applies to it are refused, and every other apply runs as before. A control plane only defers the cutover of operations it sends to a deployment that answers, because answering also tells it that the deployment runs the cutover of every operation a cutover command names and records each command only once.
 
 **If a server goes away later.** SchemaBot counts the drivers when the apply starts. If a server stops after that, the apply has fewer drivers than it counted on, and its waiting operations move to the other servers' drivers. If those aren't enough, no cutover runs: the apply waits until someone cancels it or the waiting-for-cutover timeout ends it.
 
@@ -1379,9 +1379,10 @@ installation, App, remaining quota, reserve, and reset time.
 
 ## Pending Drops
 
-For MySQL databases executed by the Spirit engine, `DROP TABLE` statements can
-be quarantined instead of executed: the table is renamed into a
-`_pending_drops` database on the target server with a timestamp prefix, and the
+For MySQL and PostgreSQL databases, `DROP TABLE` statements can be quarantined
+instead of executed. On MySQL the table is renamed into a `_pending_drops`
+database on the target server with a timestamp prefix; on PostgreSQL it is
+moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. The
 data stays recoverable until a background cleaner permanently drops it after
 the retention period. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
@@ -1393,9 +1394,15 @@ TABLE` executes as written.
 pending_drops:
   enabled: true          # default: false (the quarantine is opt-in)
   cleanup_enabled: true  # default: true when enabled is true
-  retention: 168h        # default: 168h (7 days)
+  retention: 168h        # default: 168h (7 days); minimum: 1m
   dry_run: false         # default: false — set true to log instead of dropping
 ```
+
+`retention` must be at least `1m`, the interval at which control planes look
+for expired copies; a shorter value fails config validation at startup. Use a
+retention that short to watch a copy expire in a test. See
+[Pending Drops](pending-drops.md#configuration) for how soon each kind of copy
+is dropped.
 
 Set `enabled: true` only on a deployment whose cleaner can reach its own
 targets: the quarantine leaves tables on the target server that only the
@@ -1408,11 +1415,11 @@ deployment owns cleanup for the same targets.
 it would drop without dropping them, which is useful when previewing a retention
 change.
 
-The cleaner only runs against local-mode MySQL databases (environments with a
-`dsn`). For databases routed to a remote deployment over gRPC, the control-plane
-process has no target DSN and cannot clean that target. Cleanup runs only if the
-remote deployment is also a SchemaBot server with the target configured as
-local-mode MySQL and `cleanup_enabled: true`.
+The cleaner only runs against local-mode MySQL and PostgreSQL databases
+(environments with a `dsn`). For databases routed to a remote deployment over
+gRPC, the control-plane process has no target DSN and cannot clean that target.
+Cleanup runs only if the remote deployment is also a SchemaBot server with the
+target configured in local mode and `cleanup_enabled: true`.
 
 ## Direct Execution
 

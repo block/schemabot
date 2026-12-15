@@ -39,6 +39,32 @@ type PendingDropQuarantine interface {
 	// error too when it refused, so the caller always learns the server it
 	// reached.
 	DropPendingDrop(ctx context.Context, req *DropPendingDropRequest) (*DropPendingDropResult, error)
+
+	// SettlePendingDrop reads what became of one table's move, under the
+	// same server lock, and concludes that it landed, never ran, or lost its
+	// copy outside SchemaBot. A landed move's copy is marked recorded, so
+	// every cleaner leaves it to the caller. In final mode a move that has
+	// not run is fenced. A fence covers only a move that starts after it
+	// and reads the fence; a rename the server already has queued can still
+	// land, so the caller settles again before it treats the move as never
+	// run for good. A settle with no
+	// move left to settle, or that meets the lock held, changes nothing and
+	// returns a *PendingDropRefusedError. It returns a result whenever it
+	// reached the server, with an error too when it refused.
+	SettlePendingDrop(ctx context.Context, req *SettlePendingDropRequest) (*SettlePendingDropResult, error)
+
+	// PrunePendingDropRecords deletes the quarantine's records of copies the
+	// caller has finished with, under the same server lock. It deletes a
+	// record only when a restore or drop finished with its copy or the copy
+	// is gone, and keeps any other, saying why. A prune the deployment's
+	// cleanup does not allow, or that meets the lock held, changes nothing
+	// and returns a *PendingDropRefusedError. It returns a result whenever it
+	// reached the server, with an error too when it refused. A prune that
+	// fails part-way returns the records it finished with the error, in
+	// request order: their outcomes are final, and the records after them
+	// are untouched and safe to name again. A request names at most
+	// MaxPrunePendingDropRecords records.
+	PrunePendingDropRecords(ctx context.Context, req *PrunePendingDropRecordsRequest) (*PrunePendingDropRecordsResult, error)
 }
 
 // PendingDrop is one table held in a target's quarantine.
@@ -62,6 +88,9 @@ type PendingDrop struct {
 	// Rows and Bytes are the engine's estimates of the table's size.
 	Rows  int64
 	Bytes int64
+	// Recorded is true when a control plane recorded the table as a copy it
+	// expires itself, so the deployment's expiry, not its cleaner, drops it.
+	Recorded bool
 }
 
 // MovedCopy is one table a schema change moved into its target's quarantine
@@ -76,6 +105,9 @@ type MovedCopy struct {
 	// DropID is the drop the copy belongs to, from PendingDropID, or empty
 	// when the schema change names no apply to derive one from.
 	DropID string
+	// QuarantinedAt is when the copy was made, read from the timestamp its
+	// name carries, or zero when the engine cannot tell.
+	QuarantinedAt time.Time
 }
 
 // RestorePendingDropRequest names a drop and the schemas its copies may be
@@ -154,6 +186,9 @@ type DropPendingDropRequest struct {
 	// does with one past it. Only PendingDropsCleanupDrops drops.
 	Retention time.Duration
 	Cleanup   PendingDropsCleanup
+	// ExpectedServerIdentity, when set, is the server the caller expects the
+	// copy to be on. The drop refuses, changing nothing, on any other server.
+	ExpectedServerIdentity string
 }
 
 // DropPendingDropResult is what a drop removed.
@@ -174,7 +209,8 @@ type DropPendingDropResult struct {
 // ErrPendingDropCleanupRunning, which it shares with RestorePendingDrop.
 var (
 	// ErrPendingDropRecordChanged is a copy the quarantine no longer records
-	// as the caller's recorded copy of the drop.
+	// as the caller's recorded copy of the drop, or a move a settle finds
+	// already acted on.
 	ErrPendingDropRecordChanged = errors.New("the quarantine no longer records the copy as expected")
 	// ErrPendingDropAgeUnknown is a copy whose age the quarantine cannot
 	// tell, which is never dropped automatically.
@@ -187,7 +223,142 @@ var (
 	// ErrPendingDropCleanupDryRun is a deployment that logs expired copies
 	// and keeps them.
 	ErrPendingDropCleanupDryRun = errors.New("pending drops cleanup is a dry run for this deployment")
+	// ErrPendingDropCopyPresent is a record a prune keeps because its copy
+	// is still in the quarantine and nothing has finished with it.
+	ErrPendingDropCopyPresent = errors.New("the copy is still in the quarantine")
+	// ErrPendingDropServerChanged is a target that reached a server other
+	// than the one the caller expects to hold the copy.
+	ErrPendingDropServerChanged = errors.New("the target reached a server other than the expected one")
+	// ErrPendingDropRestored is a copy a restore renamed back to its source,
+	// as the quarantine records.
+	ErrPendingDropRestored = errors.New("a restore renamed the copy back to its source")
 )
+
+// PendingDropSettleMode says what a settle may conclude about a move that
+// has not run.
+type PendingDropSettleMode int
+
+const (
+	// PendingDropSettleResume is the read of a driver that takes over a live
+	// apply. It writes no fence, because the apply's replay still owns the
+	// move.
+	PendingDropSettleResume PendingDropSettleMode = iota + 1
+	// PendingDropSettleFinal is the read made before an apply settles, or
+	// after it did. It fences a move that has not run.
+	PendingDropSettleFinal
+)
+
+// PendingDropSettleOutcome is what a settle concluded about a move.
+type PendingDropSettleOutcome int
+
+const (
+	// PendingDropSettleMoved is a move that landed. Its copy is now recorded.
+	PendingDropSettleMoved PendingDropSettleOutcome = iota + 1
+	// PendingDropSettleNeverMoved is a move whose rename never ran.
+	PendingDropSettleNeverMoved
+	// PendingDropSettleMissing is a move whose copy and source table are both
+	// gone, removed outside SchemaBot.
+	PendingDropSettleMissing
+)
+
+// SettlePendingDropRequest names one table's move by the drop that made it.
+type SettlePendingDropRequest struct {
+	Credentials *Credentials
+	// Database and Environment are the database and environment the settle
+	// is authorized against.
+	Database    string
+	Environment string
+	// SourceSchema and SourceTable name the table the move took, as the move
+	// reported it, and DropID the drop it belonged to. OperationKey names
+	// the operation that ran the move, which routes the settle on an engine
+	// that runs one target's operations on several servers.
+	SourceSchema string
+	SourceTable  string
+	OperationKey string
+	DropID       string
+	Mode         PendingDropSettleMode
+	// Record marks the quarantine log record of a move that landed recorded,
+	// so every cleaner leaves its copy to the caller. Only a caller whose
+	// plane expires recorded copies sets it.
+	Record bool
+	// ExpectedServerIdentity, when set, is the server identity the caller
+	// expects the move's server to have. The settle is refused with
+	// ErrPendingDropServerChanged, changing nothing, when the target reaches
+	// another server.
+	ExpectedServerIdentity string
+}
+
+// SettlePendingDropResult is what a settle concluded.
+type SettlePendingDropResult struct {
+	// ServerIdentity names the server the settle reached.
+	ServerIdentity string
+	Outcome        PendingDropSettleOutcome
+	// Copy is the copy a landed move made. It is zero for any other outcome.
+	Copy PendingDrop
+	// Fenced reports that this settle wrote or marked the fence. A fence
+	// covers only a move that starts after it and reads the fence.
+	Fenced bool
+}
+
+// PendingDropRecord names one record of a target's quarantine by its copy
+// and the drop the caller expects it to belong to.
+type PendingDropRecord struct {
+	Table  string
+	DropID string
+}
+
+// MaxPrunePendingDropRecords is the most records one prune may name, so one
+// call holds the server's cleanup lock for a bounded time. A caller with more
+// records splits them across calls.
+const MaxPrunePendingDropRecords = 500
+
+// PrunePendingDropRecordsRequest names the records of copies the caller has
+// finished with, and the policy of the deployment that governs them. It
+// names at most MaxPrunePendingDropRecords records.
+type PrunePendingDropRecordsRequest struct {
+	Credentials *Credentials
+	// Database and Environment are the database and environment the prune
+	// is authorized against.
+	Database    string
+	Environment string
+	Records     []PendingDropRecord
+	// Cleanup is what the deployment does with an expired copy. Only
+	// PendingDropsCleanupDrops prunes, so a deployment that keeps its copies
+	// keeps their records too.
+	Cleanup PendingDropsCleanup
+}
+
+// PendingDropPruneOutcome is what a prune did with one record.
+type PendingDropPruneOutcome int
+
+const (
+	// PendingDropPruneDeleted is a record the prune deleted.
+	PendingDropPruneDeleted PendingDropPruneOutcome = iota + 1
+	// PendingDropPruneAlreadyGone is a record the quarantine no longer
+	// holds, as a retry after a lost response finds.
+	PendingDropPruneAlreadyGone
+	// PendingDropPruneKept is a record the prune left, for its reason.
+	PendingDropPruneKept
+)
+
+// PrunedPendingDropRecord is what a prune did with one record.
+type PrunedPendingDropRecord struct {
+	Record  PendingDropRecord
+	Outcome PendingDropPruneOutcome
+	// Reason says why a kept record was kept: a *PendingDropRefusedError
+	// whose reason is ErrPendingDropRecordChanged or
+	// ErrPendingDropCopyPresent.
+	Reason error
+}
+
+// PrunePendingDropRecordsResult reports each record in the order the
+// request named them. With an error that is not a refusal, it holds only the
+// records the prune finished with before it failed.
+type PrunePendingDropRecordsResult struct {
+	// ServerIdentity names the server the prune reached.
+	ServerIdentity string
+	Records        []PrunedPendingDropRecord
+}
 
 // The reasons RestorePendingDrop refuses. An engine wraps its own failure in
 // the one that says what kept the drop from being restored, so every operator

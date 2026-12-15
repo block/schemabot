@@ -600,7 +600,7 @@ func (c *LocalClient) resumeApplySequential(ctx context.Context, apply *storage.
 			// DDL.
 			logger.Error("resume aborting task: the re-plan no longer includes the task's reviewed DDL",
 				"task_id", task.TaskIdentifier, "table", task.TableName, "state", task.State, "error", err)
-			if verdictAction := c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, err.Error())); verdictAction != taskFailed {
+			if verdictAction := c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, err.Error())); verdictAction != taskFailed {
 				return nil
 			}
 			failedTask = task
@@ -1065,6 +1065,10 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 			if err := c.persistTaskStateTransition(ctx, task, apply.ID, state.Task.Completed,
 				fmt.Sprintf("Task %s already completed (live schema matches the reviewed target)", task.TaskIdentifier)); err != nil {
 				return nil, fmt.Errorf("persist completed state for task %s whose table left the resume re-plan diff: %w", task.TaskIdentifier, err)
+			}
+			if err := resumeCopies.afterWrite(ctx, task); err != nil {
+				c.logger.Error("completed a DROP task whose table left the resume re-plan diff but could not finish its settle on the target",
+					append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
 			}
 			completedCount++
 		} else {
@@ -2338,7 +2342,8 @@ func finalizerNamespaceFromKey(operationKey, target string, targetQualified bool
 // rejected apply, a permanent progress poll failure, or a non-success terminal
 // state fails it for good, and the drive returns that cause. An error retrying
 // can cure, whether a storage read or a retryable engine error, including
-// progress polls that kept failing for a full budget, pauses it as
+// progress polls that kept failing for a full budget once the finalizer's
+// progress outage allowance is spent (driveFinalizerToTerminal), pauses it as
 // failed_retryable with the error recorded: the claim re-drives it under the
 // parent apply's retry budget, and the re-drive is safe because the VSchema
 // apply is idempotent and a stored handoff makes it reattach to work already
@@ -2349,6 +2354,7 @@ func finalizerNamespaceFromKey(operationKey, target string, targetQualified bool
 // drive withdraws the handoff it wrote, so the re-drive starts fresh and honors
 // a cancel or stop the operator issued in between.
 func (c *LocalClient) driveGroupFinalizer(ctx context.Context, apply *storage.Apply, op *storage.ApplyOperation) error {
+	driveStart := time.Now()
 	planID, err := storage.PlanIDForOperation(apply, op)
 	if err != nil {
 		return fmt.Errorf("resolve plan for group_finalizer apply_operation %d (apply %s): %w", op.ID, apply.ApplyIdentifier, err)
@@ -2572,7 +2578,7 @@ func (c *LocalClient) driveGroupFinalizer(ctx context.Context, apply *storage.Ap
 		// a retryable error pauses the row under the accepted-work policy and a
 		// permanent one fails it for good; a cancelled drive records nothing, as
 		// settleFailure decides.
-		finalState, err := c.driveFinalizerToTerminal(ctx, eng, apply, creds, result.ResumeState, persistResume)
+		finalState, err := c.driveFinalizerToTerminal(ctx, eng, apply, op, creds, result.ResumeState, persistResume, c.finalizerOutageAllowanceEnds(op, driveStart))
 		if err != nil {
 			return settleFailure(fmt.Errorf("await group_finalizer %s (apply %s): %w", work, apply.ApplyIdentifier, err), c.shouldRetryAcceptedWorkError(err), false)
 		}
@@ -2803,8 +2809,25 @@ func finalizerVSchemaApplied(s engine.State) bool {
 // task rows to mirror, so this budget is what bounds the drive. The wait
 // between polls grows while they fail (progressPollWait), so a provider that
 // throttles the drive is not polled through the budget in a few seconds.
-func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.Engine, apply *storage.Apply, creds *engine.Credentials, resumeState *engine.ResumeState, persistResume func(*engine.ResumeState)) (engine.State, error) {
+//
+// A run of failures that are all transport or rate-limit errors
+// (engine.IsTransientTransportError) is an outage of the progress endpoint,
+// not a fault in the deploy, which keeps running without the drive. Until
+// outageAllowanceEnds such a run does not end the drive at the budget: the
+// drive keeps polling at the capped wait, so the outage costs the finalizer no
+// recovery attempt. Once the allowance has run out, or as soon as one failure
+// in the run is of any other kind, the budget ends the drive as before. A zero
+// outageAllowanceEnds grants no allowance. Past the budget the drive logs every
+// maxConsecutiveProgressPollErrors-th failed poll rather than each one, and it
+// logs when the endpoint answers again.
+func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.Engine, apply *storage.Apply, op *storage.ApplyOperation, creds *engine.Credentials, resumeState *engine.ResumeState, persistResume func(*engine.ResumeState), outageAllowanceEnds time.Time) (engine.State, error) {
+	// A sharded apply has one finalizer per namespace, so every line names
+	// the operation as well as the apply.
+	logAttrs := slices.Clip(append(apply.LogAttrs(), "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "operation_key", op.OperationKey))
 	consecutiveErrors := 0
+	// failuresAreOutage reports that every failure in the current run is a
+	// transport or rate-limit error.
+	failuresAreOutage := true
 	var nextPollWait time.Duration
 	for {
 		tickStart := time.Now()
@@ -2819,14 +2842,34 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 				return "", fmt.Errorf("group_finalizer progress poll failed permanently: %w", err)
 			}
 			consecutiveErrors++
+			if !engine.IsTransientTransportError(err) {
+				failuresAreOutage = false
+			}
 			nextPollWait = c.progressPollWait(consecutiveErrors)
-			c.logger.Warn("group_finalizer: transient progress error",
-				append(apply.LogAttrs(), "error", err, "consecutive_errors", consecutiveErrors, "next_poll_in", nextPollWait)...)
+			if consecutiveErrors <= maxConsecutiveProgressPollErrors || consecutiveErrors%maxConsecutiveProgressPollErrors == 0 {
+				c.logger.Warn("group_finalizer: transient progress error",
+					append(logAttrs, "error", err, "consecutive_errors", consecutiveErrors, "next_poll_in", nextPollWait)...)
+			}
 			if consecutiveErrors >= maxConsecutiveProgressPollErrors {
-				return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors: %w", consecutiveErrors, err)
+				if !failuresAreOutage {
+					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, not all of them connection or rate-limit errors: %w", consecutiveErrors, err)
+				}
+				if !time.Now().Before(outageAllowanceEnds) {
+					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, and the progress outage allowance ended at %s: %w",
+						consecutiveErrors, outageAllowanceEnds.UTC().Format(time.RFC3339), err)
+				}
+				if consecutiveErrors == maxConsecutiveProgressPollErrors {
+					c.logger.Warn("group_finalizer: progress endpoint is unreachable. The drive keeps polling without spending a recovery attempt until the outage allowance runs out, and a pending stop or cancel waits for it",
+						append(logAttrs, "error", err, "consecutive_errors", consecutiveErrors, "outage_allowance_ends", outageAllowanceEnds)...)
+				}
 			}
 		} else {
+			if consecutiveErrors >= maxConsecutiveProgressPollErrors {
+				c.logger.Info("group_finalizer: progress endpoint answered again. The drive follows the deploy without having spent a recovery attempt",
+					append(logAttrs, "failed_polls", consecutiveErrors)...)
+			}
 			consecutiveErrors = 0
+			failuresAreOutage = true
 			nextPollWait = c.progressPollWait(0)
 			if res.ResumeState != nil {
 				persistResume(res.ResumeState)
@@ -2842,6 +2885,35 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 		case <-time.After(max(0, nextPollWait-time.Since(tickStart))):
 		}
 	}
+}
+
+// finalizerProgressOutageAllowance is how long after a group_finalizer first
+// starts its drives keep polling a progress endpoint that answers only with
+// transport or rate-limit errors, without pausing and so without spending a
+// recovery attempt. Without it the operation's retry budget bounds the outage:
+// each attempt spends one run of failed polls at the capped backoff plus the
+// wait for the next claim, so the whole budget lasts minutes, and a finalizer
+// whose deploy is still running would fail for good during a short provider
+// outage. The allowance is measured from the operation's first start, which no
+// re-drive resets, so every drive of the finalizer shares one allowance and the
+// longest an outage can keep it active is this allowance plus the retry budget
+// (ST-9).
+const finalizerProgressOutageAllowance = time.Hour
+
+// finalizerOutageAllowanceEnds returns when op's progress outage allowance
+// runs out: finalizerProgressOutageAllowance after the operation first
+// started. A row that carries no start time yet is being started by this
+// drive, so the allowance runs from driveStart.
+func (c *LocalClient) finalizerOutageAllowanceEnds(op *storage.ApplyOperation, driveStart time.Time) time.Time {
+	allowance := finalizerProgressOutageAllowance
+	if c.finalizerOutageAllowanceOverride > 0 {
+		allowance = c.finalizerOutageAllowanceOverride
+	}
+	started := driveStart
+	if op.StartedAt != nil {
+		started = *op.StartedAt
+	}
+	return started.Add(allowance)
 }
 
 // drivePlanID resolves the plan a drive runs. An operation-scoped drive runs the

@@ -352,9 +352,9 @@ type DeferredCutoverSignalRequest struct {
 // from the caller rather than from anything held in memory.
 type CancelledArtifactReleaser interface {
 	// ReleaseCancelledArtifacts reclaims what a cancelled schema change left on
-	// the target and reports what it reclaimed. Data the schema change copied
-	// is kept somewhere recoverable where the deployment offers one; the
-	// metadata describing where the copy had got to is always discarded.
+	// the target and reports what it reclaimed. A cancel is final, so the
+	// release drops the data the schema change copied and the metadata
+	// describing where the copy had got to, and keeps nothing to restore.
 	//
 	// Callers must hold the mechanisms that keep another writer off the target
 	// for as long as the release runs — the claim on the apply being cancelled,
@@ -380,8 +380,8 @@ type CancelledArtifactReleaser interface {
 	// A release that fails part-way returns what it reclaimed before failing
 	// alongside the error, or nil when it failed before reclaiming anything. A
 	// caller must not read the error as nothing having been reclaimed: by then
-	// the copy may already be in quarantine, and an operator told it was left
-	// in place would look for it where it no longer is.
+	// the copy may already be dropped, and an operator told it was left in
+	// place would look for a table that is gone.
 	ReleaseCancelledArtifacts(ctx context.Context, req *ReleaseArtifactsRequest) (*ReleaseArtifactsResult, error)
 }
 
@@ -415,17 +415,6 @@ type ReleaseArtifactsRequest struct {
 	// unchanged, and reports one that differs as preexisting: it was replaced
 	// under the name since, so it is not the one the apply added.
 	LeftDefinitions map[string]map[string]string
-	// ApplyIdentifier names the cancelled apply, as ApplyRequest's does. An
-	// engine that keeps what the schema change built, by moving it into a
-	// quarantine, records each copy it moves under this apply on the target
-	// before it moves it, so the copy is listed, restored, and expired as the
-	// apply's. Empty when the caller drives no stored apply.
-	ApplyIdentifier string
-	// OriginApplyIdentifier and CanonicalSchemas are ApplyRequest's. An engine
-	// derives each kept copy's drop ID from them, as it does a dropped
-	// table's, so the copy has one ID on every target of the apply.
-	OriginApplyIdentifier string
-	CanonicalSchemas      map[string]string
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
@@ -439,8 +428,6 @@ type ReleaseArtifactsRequest struct {
 // schema from context — including the lines naming tables that left the schema
 // the release ran against.
 type ReleaseArtifactsResult struct {
-	// Preserved names each table whose data was kept, and where it was kept.
-	Preserved []PreservedArtifact
 	// Discarded names each table that was removed outright.
 	Discarded []string
 	// Retained names each artifact the release deliberately left on the target
@@ -481,16 +468,6 @@ type EngineConstraint struct {
 	// Removal is the statement that drops the constraint by hand. Set only
 	// on a remaining or preexisting constraint.
 	Removal string
-}
-
-// PreservedArtifact records where a cancelled schema change's copied data was
-// put, so an operator can find it while it is still recoverable.
-type PreservedArtifact struct {
-	Source      string
-	Destination string
-	// DropID is the ID a restore takes to bring the copy back, or empty when
-	// the release recorded no apply for it.
-	DropID string
 }
 
 // ReleaseCancelledArtifacts reclaims eng's leftovers for the given target when
@@ -1550,6 +1527,14 @@ type ProgressResult struct {
 	// change failing. The drive waits for the holder instead of recording a
 	// failure.
 	TargetHeld bool
+
+	// NoSessionAffinity reports that a failed result is the engine finding
+	// that its connection to the target does not keep one database session,
+	// as behind a transaction-mode pooler, so a lock or a session setting it
+	// relied on did not survive from one statement to the next. Retrying
+	// through the same endpoint finds the same pooler; the caller points the
+	// connection at a direct session endpoint instead.
+	NoSessionAffinity bool
 
 	// Metadata carries engine-specific display fields for the progress response
 	// (e.g. PlanetScale branch_name, deploy_request_url, is_instant). It lets the

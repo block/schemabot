@@ -16,12 +16,12 @@ import (
 func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 	database := ui.TerminalSafeLine(resp.Database)
 	environment := ui.TerminalSafeLine(resp.Environment)
-	servers := "the server"
+	servers := "the server that hosts"
 	if len(resp.Targets) > 1 {
-		servers = "the servers"
+		servers = "the servers that host"
 	}
 	if !anyPendingDropCopies(resp) {
-		fmt.Printf("No quarantined tables on %s for %s (%s).\n", servers, database, environment)
+		fmt.Printf("No quarantined tables on %s %s (%s).\n", servers, database, environment)
 		for _, target := range resp.Targets {
 			if !target.QuarantineEnabled {
 				fmt.Printf("Pending drops is off%s, so DROP TABLE runs as written.\n", targetSuffix(resp, target))
@@ -30,13 +30,17 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 		return
 	}
 
+	// The header names the server rather than the database: its quarantine
+	// holds every database's copies, and each copy's Source line says which
+	// database it came from.
 	if len(resp.Targets) == 1 {
 		copies := len(resp.Targets[0].Copies)
-		fmt.Printf("Pending drops on the server for %s (%s): %d %s\n", database, environment, copies, quarantinedTables(copies))
-		fmt.Println("The quarantine belongs to the server, so it can hold other databases' tables.")
+		fmt.Printf("Pending drops on %s %s (%s): %d %s\n", servers, database, environment, copies, quarantinedTables(copies))
 	} else {
-		fmt.Printf("Pending drops on the servers for %s (%s)\n", database, environment)
-		fmt.Println("The quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.")
+		fmt.Printf("Pending drops on %s %s (%s)\n", servers, database, environment)
+		if targetsShareACopy(resp.Targets) {
+			fmt.Println("Targets on the same server list the same tables, so a table listed under two targets is one copy.")
+		}
 	}
 	for i, target := range resp.Targets {
 		// Each copy ends with a blank line, so a target after one that listed
@@ -57,12 +61,31 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 			fmt.Println()
 		}
 		for _, copied := range target.Copies {
-			writePendingDropCopy(copied, target.Cleanup)
+			writePendingDropCopy(copied, target)
 		}
 	}
 }
 
-func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
+// targetsShareACopy reports whether two targets list a copy with the same drop
+// ID, which happens when they run on the same server: its quarantine is one
+// list, and each target reports all of it.
+func targetsShareACopy(targets []apitypes.PendingDropsTarget) bool {
+	listedBy := map[string]int{}
+	for i, target := range targets {
+		for _, copied := range target.Copies {
+			if copied.DropID == "" {
+				continue
+			}
+			if first, ok := listedBy[copied.DropID]; ok && first != i {
+				return true
+			}
+			listedBy[copied.DropID] = i
+		}
+	}
+	return false
+}
+
+func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) {
 	fmt.Printf("  %s\n", ui.TerminalSafeLine(copied.Table))
 	if copied.DropID != "" {
 		fmt.Printf("    ID:          %s\n", ui.TerminalSafeLine(copied.DropID))
@@ -86,7 +109,7 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
 	case !expiresOK:
 		fmt.Println("    Expires:     unknown")
 	case !expiresAt.After(ui.NowFunc()):
-		fmt.Printf("    Expires:     due now (%s)%s\n", expiresAt.UTC().Format("2006-01-02 15:04 UTC"), dueCleanupNote(cleanup))
+		fmt.Printf("    Expires:     due now (%s)%s\n", expiresAt.UTC().Format("2006-01-02 15:04 UTC"), dueNote(copied, target))
 	default:
 		fmt.Printf("    Expires:     in %s (%s)\n", ui.FormatHumanDuration(expiresAt.Sub(ui.NowFunc())), expiresAt.UTC().Format("2006-01-02 15:04 UTC"))
 	}
@@ -147,8 +170,33 @@ func targetSuffix(resp *apitypes.PendingDropsResponse, target apitypes.PendingDr
 	return ""
 }
 
-// dueCleanupNote says what the reporting deployment does with a copy whose
-// retention has expired. It speaks only for that deployment.
+// dueNote says what the reporting deployment does with a copy whose retention
+// has expired. Cleaners skip a recorded copy, so its expiry policy speaks for
+// it instead of the cleaner's mode.
+func dueNote(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) string {
+	if copied.Recorded {
+		return dueExpiryNote(target.Expiry)
+	}
+	return dueCleanupNote(target.Cleanup)
+}
+
+// dueExpiryNote says what the reporting deployment does with an expired copy
+// a control plane recorded. It speaks only for that deployment.
+func dueExpiryNote(expiry string) string {
+	switch expiry {
+	case apitypes.PendingDropsCleanupDrops:
+		return ". This deployment drops it with the rest of its drop."
+	case apitypes.PendingDropsCleanupDryRun:
+		return ". This deployment's expiry runs in dry-run mode, so it keeps the table."
+	case apitypes.PendingDropsCleanupOff:
+		return ". This deployment does not drop it."
+	default:
+		return ""
+	}
+}
+
+// dueCleanupNote says what the reporting deployment's cleaner does with a copy
+// whose retention has expired. It speaks only for that deployment.
 func dueCleanupNote(cleanup string) string {
 	switch cleanup {
 	case apitypes.PendingDropsCleanupDrops:
