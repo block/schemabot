@@ -91,7 +91,7 @@ func List(ctx context.Context, db *sql.DB) ([]Copy, error) {
 }
 
 // newestFirst orders copies by when they were made, newest first, and puts the
-// copies whose age is unknown last, ordered by name.
+// copies whose age is unknown last, ordered by schema and name.
 func newestFirst(a, b Copy) int {
 	switch {
 	case a.QuarantinedAt.IsZero() != b.QuarantinedAt.IsZero():
@@ -101,6 +101,8 @@ func newestFirst(a, b Copy) int {
 		return -1
 	case !a.QuarantinedAt.Equal(b.QuarantinedAt):
 		return b.QuarantinedAt.Compare(a.QuarantinedAt)
+	case a.Schema != b.Schema:
+		return strings.Compare(a.Schema, b.Schema)
 	default:
 		return strings.Compare(a.Table, b.Table)
 	}

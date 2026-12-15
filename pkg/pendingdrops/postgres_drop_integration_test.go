@@ -1,0 +1,205 @@
+//go:build integration
+
+package pendingdrops
+
+import (
+	"database/sql"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/testutil"
+)
+
+// pgDropRetention is the retention every PostgreSQL drop in these tests runs
+// under.
+const pgDropRetention = 7 * 24 * time.Hour
+
+// quarantineRecordedPostgresCopy moves public.<table> into its quarantine
+// schema as of at, the way a PostgreSQL DROP moves it, and marks its record
+// recorded, as a control plane's settle does. It returns the schema.
+func quarantineRecordedPostgresCopy(t *testing.T, db *sql.DB, table string, at time.Time) string {
+	t.Helper()
+	schema := quarantinePostgresTable(t, db, table, at)
+	_, err := db.ExecContext(t.Context(), "UPDATE _pending_drops.schemabot_quarantine_log SET recorded = true WHERE quarantine_schema = $1", schema)
+	require.NoError(t, err)
+	return schema
+}
+
+func postgresDropRequest(schema, table string) DropRequest {
+	return DropRequest{
+		Database:         "app",
+		Environment:      "staging",
+		SourceSchema:     "public",
+		Table:            table,
+		QuarantineSchema: schema,
+		DropID:           engine.PendingDropID("apply-1", "public", table),
+		Retention:        pgDropRetention,
+		Cleanup:          CleanupDrops,
+	}
+}
+
+func postgresRecordStatus(t *testing.T, db *sql.DB, schema string) string {
+	t.Helper()
+	var status string
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT status FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", schema).Scan(&status))
+	return status
+}
+
+// A PostgreSQL target holds public.orders, quarantined eight days ago and
+// recorded by a control plane. The drop removes the table and its quarantine
+// schema and marks the record dropped in one step. A retry after a lost
+// response finds the copy gone and reports it already dropped, changing
+// nothing.
+func TestDropPostgresRemovesAnExpiredRecordedCopy(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_drop")
+	schema := quarantineRecordedPostgresCopy(t, db, "orders", time.Now().UTC().Add(-8*24*time.Hour))
+	req := postgresDropRequest(schema, "orders")
+
+	result, err := DropPostgres(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.False(t, result.AlreadyDropped)
+	assert.False(t, result.LogRecordKept)
+	assert.Equal(t, schema, result.Copy.Schema)
+	assert.Equal(t, "orders", result.Copy.Table)
+	assert.Equal(t, "public", result.Copy.SourceSchema)
+	assert.Equal(t, "orders", result.Copy.SourceTable)
+	assert.Equal(t, "apply-1", result.Copy.ApplyIdentifier)
+	assert.Equal(t, req.DropID, result.Copy.DropID)
+	assert.False(t, schemaExists(t, db, schema), "the quarantine schema goes with its table")
+	assert.Equal(t, statusDropped, postgresRecordStatus(t, db, schema))
+
+	retried, err := DropPostgres(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.True(t, retried.AlreadyDropped)
+	assert.Equal(t, schema, retried.Copy.Schema)
+}
+
+// A drop refuses, changing nothing, every PostgreSQL copy that is not the
+// caller's expired recorded copy, with the reason a MySQL drop gives for the
+// same state.
+func TestDropPostgresRefusals(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_drop_refusals")
+	expired := time.Now().UTC().Add(-8 * 24 * time.Hour)
+
+	tests := []struct {
+		name   string
+		table  string
+		at     time.Time
+		setup  func(t *testing.T, schema string)
+		change func(req *DropRequest)
+		reason error
+	}{
+		{name: "cleanup off", table: "off", at: expired, change: func(req *DropRequest) { req.Cleanup = CleanupOff }, reason: ErrCleanupOff},
+		{name: "cleanup dry run", table: "dry", at: expired, change: func(req *DropRequest) { req.Cleanup = CleanupDryRun }, reason: ErrCleanupDryRun},
+		{name: "another drop", table: "other", at: expired, change: func(req *DropRequest) { req.DropID = "drop_someone_else" }, reason: ErrRecordChanged},
+		{name: "another source schema", table: "source", at: expired, change: func(req *DropRequest) { req.SourceSchema = "billing" }, reason: ErrRecordChanged},
+		{name: "not recorded", table: "unrecorded", at: expired, setup: func(t *testing.T, schema string) {
+			_, err := db.ExecContext(t.Context(), "UPDATE _pending_drops.schemabot_quarantine_log SET recorded = false WHERE quarantine_schema = $1", schema)
+			require.NoError(t, err)
+		}, reason: ErrRecordChanged},
+		{name: "not expired", table: "young", at: time.Now().UTC().Add(-24 * time.Hour), reason: ErrCopyNotExpired},
+		{name: "expected server", table: "server", at: expired, change: func(req *DropRequest) { req.ExpectedServerIdentity = "server-a" }, reason: ErrServerChanged},
+		{name: "schema holds another table", table: "crowded", at: expired, setup: func(t *testing.T, schema string) {
+			_, err := db.ExecContext(t.Context(), "CREATE TABLE "+pgx.Identifier{schema, "intruder"}.Sanitize()+" (id int)")
+			require.NoError(t, err)
+		}, reason: ErrQuarantineSchemaHoldsOtherObjects},
+		{name: "restored", table: "restored", at: expired, setup: func(t *testing.T, schema string) {
+			_, err := db.ExecContext(t.Context(), "ALTER TABLE "+pgx.Identifier{schema, "restored"}.Sanitize()+" SET SCHEMA public")
+			require.NoError(t, err)
+			_, err = db.ExecContext(t.Context(), "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize())
+			require.NoError(t, err)
+			_, err = db.ExecContext(t.Context(), "UPDATE _pending_drops.schemabot_quarantine_log SET status = 'restored' WHERE quarantine_schema = $1", schema)
+			require.NoError(t, err)
+		}, reason: ErrCopyRestored},
+		{name: "no record", table: "unlogged", at: expired, setup: func(t *testing.T, schema string) {
+			_, err := db.ExecContext(t.Context(), "DELETE FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", schema)
+			require.NoError(t, err)
+		}, reason: ErrRecordChanged},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			schema := quarantineRecordedPostgresCopy(t, db, tt.table, tt.at)
+			if tt.setup != nil {
+				tt.setup(t, schema)
+			}
+			before := postgresRecordStatusIfAny(t, db, schema)
+			req := postgresDropRequest(schema, tt.table)
+			if tt.change != nil {
+				tt.change(&req)
+			}
+
+			result, err := DropPostgres(t.Context(), db, slog.Default(), req)
+			require.ErrorIs(t, err, tt.reason)
+			assert.Nil(t, result)
+			assert.Equal(t, before, postgresRecordStatusIfAny(t, db, schema), "a refused drop leaves the record as it was")
+		})
+	}
+}
+
+// postgresRecordStatusIfAny returns the status of the schema's record, or ""
+// when the log has none.
+func postgresRecordStatusIfAny(t *testing.T, db *sql.DB, schema string) string {
+	t.Helper()
+	var status string
+	err := db.QueryRowContext(t.Context(),
+		"SELECT status FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", schema).Scan(&status)
+	if err == sql.ErrNoRows {
+		return ""
+	}
+	require.NoError(t, err)
+	return status
+}
+
+// A PostgreSQL target holds public.orders quarantined two days ago and
+// recorded by a control plane, and public.users quarantined yesterday with a
+// record no control plane marked. Its log also records a move whose schema
+// never appeared. The list shows the two copies, newest first, each with its
+// quarantine schema, its source and drop from the log, and whether it is
+// recorded; the move that never landed is not listed.
+func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_list")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	orders := quarantineRecordedPostgresCopy(t, db, "orders", now.Add(-48*time.Hour))
+	users := quarantinePostgresTable(t, db, "users", now.Add(-24*time.Hour))
+	_, err := db.ExecContext(t.Context(), "INSERT INTO "+pgx.Identifier{users, "users"}.Sanitize()+" (email) SELECT 'u' || g FROM generate_series(1, 50) AS g")
+	require.NoError(t, err)
+	require.NoError(t, RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-1", QuarantinedTable{
+		SchemaName: "public", TableName: "ghost", QuarantineSchema: QuarantineSchemaName("public", "ghost", now, 0), QuarantineTable: "ghost",
+		DropID: engine.PendingDropID("apply-1", "public", "ghost"),
+	}, now))
+
+	copies, err := ListPostgres(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, copies, 2)
+
+	assert.Equal(t, users, copies[0].Schema)
+	assert.Equal(t, "users", copies[0].Table)
+	assert.Equal(t, "public", copies[0].SourceSchema)
+	assert.Equal(t, "users", copies[0].SourceTable)
+	assert.Equal(t, engine.PendingDropID("apply-1", "public", "users"), copies[0].DropID)
+	assert.False(t, copies[0].Recorded)
+	assert.Equal(t, now.Add(-24*time.Hour), copies[0].QuarantinedAt)
+	assert.Positive(t, copies[0].Bytes)
+
+	assert.Equal(t, orders, copies[1].Schema)
+	assert.Equal(t, "orders", copies[1].Table)
+	assert.Equal(t, engine.PendingDropID("apply-1", "public", "orders"), copies[1].DropID)
+	assert.True(t, copies[1].Recorded)
+	assert.Equal(t, now.Add(-48*time.Hour), copies[1].QuarantinedAt)
+}
+
+// A PostgreSQL database that never quarantined a table has no log and no
+// quarantine schema, and lists no copy.
+func TestListPostgresWithNoQuarantine(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_list_empty")
+	copies, err := ListPostgres(t.Context(), db)
+	require.NoError(t, err)
+	assert.Empty(t, copies)
+}
