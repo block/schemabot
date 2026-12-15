@@ -133,12 +133,12 @@ func Prune(ctx context.Context, db *sql.DB, logger *slog.Logger, req PruneReques
 	return pruneUnderLock(ctx, logger, req, q)
 }
 
-// pruneOperation names the prune in errors.
 // pruneAttrs are the log attributes that name a prune.
 func pruneAttrs(req PruneRequest) []any {
 	return []any{"database", req.Database, "environment", req.Environment, "records", len(req.Records)}
 }
 
+// pruneOperation names the prune in errors.
 func pruneOperation(req PruneRequest) string {
 	return fmt.Sprintf("prune %d quarantine log records", len(req.Records))
 }
