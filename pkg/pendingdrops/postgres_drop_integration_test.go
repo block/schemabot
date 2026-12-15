@@ -229,3 +229,29 @@ func TestListPostgresWithNoQuarantine(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, copies)
 }
+
+// quarantinePostgresTable moves public.<table> into the quarantine schema
+// the apply would name for it at quarantinedAt, records the move in the
+// quarantine log, and returns the schema.
+func quarantinePostgresTable(t *testing.T, db *sql.DB, table string, quarantinedAt time.Time) string {
+	t.Helper()
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE "+pgx.Identifier{"public", table}.Sanitize()+" (id bigserial PRIMARY KEY, email text)")
+	require.NoError(t, err)
+	quarantine := QuarantineSchemaName("public", table, quarantinedAt, 0)
+	require.NoError(t, RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-1", QuarantinedTable{
+		SchemaName: "public", TableName: table, QuarantineSchema: quarantine, QuarantineTable: table,
+		DropID: engine.PendingDropID("apply-1", "public", table),
+	}, quarantinedAt))
+	_, err = db.ExecContext(t.Context(), "CREATE SCHEMA "+pgx.Identifier{quarantine}.Sanitize()+
+		"; ALTER TABLE "+pgx.Identifier{"public", table}.Sanitize()+" SET SCHEMA "+pgx.Identifier{quarantine}.Sanitize())
+	require.NoError(t, err)
+	return quarantine
+}
+
+func schemaExists(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	var exists bool
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)", name).Scan(&exists))
+	return exists
+}

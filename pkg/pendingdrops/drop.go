@@ -142,7 +142,7 @@ func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest)
 	if err := checkDropRequest(req); err != nil {
 		return nil, err
 	}
-	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, "drop "+req.copyName(), req.ExpectedServerIdentity)
+	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, "drop "+req.copyName(), req.ExpectedServerIdentity, dropAttrs(req)...)
 	if err != nil {
 		return nil, err
 	}

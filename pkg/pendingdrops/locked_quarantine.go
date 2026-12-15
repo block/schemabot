@@ -46,9 +46,10 @@ type mysqlQuarantine struct {
 // lockMySQLQuarantine takes the server's cleanup lock, as takeServerLock
 // does, and returns the quarantine on the lock's session with its release. A
 // server other than the one expectedServer names, when it names one, is
-// refused with ErrServerChanged before anything is read.
-func lockMySQLQuarantine(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation, expectedServer string) (mysqlQuarantine, func(), error) {
-	session, release, err := takeServerLock(ctx, db, logger, wait, operation)
+// refused with ErrServerChanged before anything is read. attrs name the work
+// the lock guards in the release's log.
+func lockMySQLQuarantine(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation, expectedServer string, attrs ...any) (mysqlQuarantine, func(), error) {
+	session, release, err := takeServerLock(ctx, db, logger, wait, operation, attrs...)
 	if err != nil {
 		return mysqlQuarantine{}, nil, err
 	}
@@ -110,13 +111,14 @@ type postgresQuarantine struct {
 // lockPostgresQuarantine takes the database's cleanup lock and returns the
 // quarantine on the lock's session with its release. A PostgreSQL target
 // reports no server identity, so a caller that expects one is refused with
-// ErrServerChanged before anything is locked.
-func lockPostgresQuarantine(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation, expectedServer string) (postgresQuarantine, func(), error) {
+// ErrServerChanged before anything is locked. attrs name the work the lock
+// guards in the release's log.
+func lockPostgresQuarantine(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation, expectedServer string, attrs ...any) (postgresQuarantine, func(), error) {
 	if expectedServer != "" {
 		return postgresQuarantine{}, nil, fmt.Errorf("%s: expected server %s, and a PostgreSQL target reports no server identity to confirm it: %w",
 			operation, expectedServer, &RefusedError{Reason: ErrServerChanged})
 	}
-	conn, release, err := takePostgresLock(ctx, db, logger, wait, operation)
+	conn, release, err := takePostgresLock(ctx, db, logger, wait, operation, attrs...)
 	if err != nil {
 		return postgresQuarantine{}, nil, err
 	}

@@ -94,8 +94,9 @@ func checkFences(ctx context.Context, q rowQuerier, moved []QuarantinedTable) er
 // takeServerLock takes the server lock on a connection of its own, waiting up
 // to wait, and returns the locked session with a release that frees the lock
 // and the connection. A lock another caller still holds after wait is refused
-// with ErrCleanupRunning.
-func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation string) (*lockedSession, func(), error) {
+// with ErrCleanupRunning. attrs name the work the lock guards in the
+// release's log.
+func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation string, attrs ...any) (*lockedSession, func(), error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("acquire connection to %s: %w", operation, err)
@@ -111,7 +112,7 @@ func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait t
 		return nil, nil, fmt.Errorf("%s after waiting %s for the cleanup lock %s: %w", operation, wait, serverLockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	release := func() {
-		releaseServerLock(ctx, logger, conn, locker, serverLockName, "operation", operation)
+		releaseServerLock(ctx, logger, conn, locker, serverLockName, append([]any{"operation", operation}, attrs...)...)
 		closeLockConn(logger, conn)
 	}
 	session, err := newLockedSession(ctx, db, conn, logger)

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/block/spirit/pkg/utils"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -36,7 +37,7 @@ func DropPostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, req Drop
 	if err := checkDropRequest(req); err != nil {
 		return nil, err
 	}
-	q, release, err := lockPostgresQuarantine(ctx, db, logger, restoreLockWait, "drop "+req.copyName(), req.ExpectedServerIdentity)
+	q, release, err := lockPostgresQuarantine(ctx, db, logger, restoreLockWait, "drop "+req.copyName(), req.ExpectedServerIdentity, dropAttrs(req)...)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +96,16 @@ func readPostgresDropRecord(ctx context.Context, s postgresSession, logger *slog
 	record.copied.DropID = dropID.String
 	return &record, nil
 }
+
+// postgresDropLockTimeout bounds how long one drop or restore waits for a
+// lock. A quarantined table has no regular readers, so a wait names a session
+// an operator should look at, and the copy stays as it is rather than queue
+// ahead of that session.
+const postgresDropLockTimeout = "5s"
+
+// ErrQuarantineSchemaHoldsOtherObjects means a quarantine schema holds more
+// than the one table a quarantine puts there, so it is left as it is.
+var ErrQuarantineSchemaHoldsOtherObjects = errors.New("the quarantine schema holds objects other than its quarantined table")
 
 // ErrCopyHasDependents means another object, such as a view, depends on a
 // quarantined copy, so dropping it would remove or break that object.
@@ -217,4 +228,33 @@ func postgresClock(ctx context.Context, s postgresSession) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("read the server's clock: %w", err)
 	}
 	return now.UTC(), nil
+}
+
+// quarantineSchemaTables lists the ordinary and partitioned tables in a
+// quarantine schema that are not partitions, in name order.
+func quarantineSchemaTables(ctx context.Context, tx *sql.Tx, schemaName string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT c.relname
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE n.nspname OPERATOR(pg_catalog.=) $1
+  AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p']::"char"[])
+  AND NOT c.relispartition
+ORDER BY c.relname`, schemaName)
+	if err != nil {
+		return nil, fmt.Errorf("list the tables in quarantine schema %s: %w", schemaName, err)
+	}
+	defer utils.CloseAndLog(rows)
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan a table in quarantine schema %s: %w", schemaName, err)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate the tables in quarantine schema %s: %w", schemaName, err)
+	}
+	return tables, nil
 }
