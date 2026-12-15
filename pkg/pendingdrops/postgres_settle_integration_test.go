@@ -254,3 +254,44 @@ func postgresLogRecordNames(t *testing.T, db *sql.DB) []string {
 	require.NoError(t, rows.Err())
 	return names
 }
+
+// A settle fences two moves that never ran: one whose intent the log holds
+// and one with no record at all. A control plane that marks both fences
+// recorded and then asks to prune them gets both kept, so a replay of either
+// move is still refused and its table stays where it is.
+func TestPostgresFencesOutliveAPrune(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_fence_prune")
+	now := time.Now().UTC()
+	recordPostgresMoveIntent(t, db, "intended", now)
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.unintended (id int)")
+	require.NoError(t, err)
+	tables := []string{"intended", "unintended"}
+	var records []PruneRecord
+	for _, table := range tables {
+		result, err := SettlePostgres(t.Context(), db, slog.Default(), postgresSettleRequest(table, SettleFinal))
+		require.NoError(t, err)
+		require.True(t, result.Fenced, "the settle fences %s", table)
+		var schema string
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			"UPDATE _pending_drops.schemabot_quarantine_log SET recorded = true WHERE source_table = $1 RETURNING quarantine_schema", table).Scan(&schema))
+		records = append(records, PruneRecord{Schema: schema, Table: table, DropID: engine.PendingDropID("apply-1", "public", table)})
+	}
+
+	result, err := PrunePostgres(t.Context(), db, slog.Default(), postgresPruneRequest(records...))
+	require.NoError(t, err)
+	require.Len(t, result.Records, len(records))
+	for i, pruned := range result.Records {
+		assert.Equal(t, PruneKept, pruned.Outcome, "the fence of %s is kept", tables[i])
+		require.ErrorIs(t, pruned.Reason, ErrRecordChanged)
+		assert.ErrorContains(t, pruned.Reason, "is a fence, which is never pruned")
+	}
+
+	for _, table := range tables {
+		err := QuarantinePostgres(t.Context(), db, slog.Default(), "apply-1", QuarantinedTable{
+			SchemaName: "public", TableName: table, QuarantineSchema: QuarantineSchemaName("public", table, now, 1), QuarantineTable: table,
+			DropID: engine.PendingDropID("apply-1", "public", table),
+		}, now, func(context.Context) error { return errors.New("the fenced move ran") })
+		require.ErrorIs(t, err, ErrMoveFenced, "the replay of %s is still fenced", table)
+		assert.True(t, testutil.PostgresTableExists(t, db, "public", table))
+	}
+}

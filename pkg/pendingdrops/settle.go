@@ -122,7 +122,7 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 	if err := validateSettleRequest(req); err != nil {
 		return nil, err
 	}
-	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, settleOperation(req), req.ExpectedServerIdentity)
+	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, settleOperation(req), req.ExpectedServerIdentity, settleAttrs(req)...)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +301,7 @@ func landedCopy(ctx context.Context, q lockedQuarantine, req SettleRequest, reco
 // settleLanded marks the record of a landed move recorded when the request
 // asks, so the control plane can drop its copy.
 func settleLanded(ctx context.Context, q lockedQuarantine, logger *slog.Logger, req SettleRequest, record settleRecord) (*SettleResult, error) {
-	attrs := append(settleAttrs(req), "copy", record.copied.name(), "apply_id", record.copied.ApplyIdentifier)
+	attrs := append(append(settleAttrs(req), copyAttrs(record.copied)...), "apply_id", record.copied.ApplyIdentifier)
 	if !req.Record {
 		logger.Info("pending drops: settled a move that landed; its copy stays unmarked, since the caller does not expire recorded copies", attrs...)
 		return &SettleResult{Outcome: SettleMoved, Copy: record.copied}, nil

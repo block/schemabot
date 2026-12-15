@@ -28,7 +28,7 @@ func SettlePostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, req Se
 	if err := validateSettleRequest(req); err != nil {
 		return nil, err
 	}
-	q, release, err := lockPostgresQuarantine(ctx, db, logger, restoreLockWait, settleOperation(req), req.ExpectedServerIdentity)
+	q, release, err := lockPostgresQuarantine(ctx, db, logger, restoreLockWait, settleOperation(req), req.ExpectedServerIdentity, settleAttrs(req)...)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func PrunePostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, req Pru
 	if err := checkCleanupPrunes(req); err != nil {
 		return nil, err
 	}
-	q, release, err := lockPostgresQuarantine(ctx, db, logger, restoreLockWait, pruneOperation(req), "")
+	q, release, err := lockPostgresQuarantine(ctx, db, logger, restoreLockWait, pruneOperation(req), "", pruneAttrs(req)...)
 	if err != nil {
 		return nil, err
 	}

@@ -125,7 +125,7 @@ func Prune(ctx context.Context, db *sql.DB, logger *slog.Logger, req PruneReques
 	if err := checkCleanupPrunes(req); err != nil {
 		return nil, err
 	}
-	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, pruneOperation(req), "")
+	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, pruneOperation(req), "", pruneAttrs(req)...)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +134,11 @@ func Prune(ctx context.Context, db *sql.DB, logger *slog.Logger, req PruneReques
 }
 
 // pruneOperation names the prune in errors.
+// pruneAttrs are the log attributes that name a prune.
+func pruneAttrs(req PruneRequest) []any {
+	return []any{"database", req.Database, "environment", req.Environment, "records", len(req.Records)}
+}
+
 func pruneOperation(req PruneRequest) string {
 	return fmt.Sprintf("prune %d quarantine log records", len(req.Records))
 }
@@ -226,7 +231,7 @@ func (m mysqlQuarantine) logReadyForPrune(ctx context.Context, logger *slog.Logg
 
 // pruneOne deletes one record when it may, and says why when it may not.
 func pruneOne(ctx context.Context, q lockedQuarantine, logger *slog.Logger, req PruneRequest, record PruneRecord) (PrunedRecord, error) {
-	attrs := []any{"database", req.Database, "environment", req.Environment, "drop_id", record.DropID, "copy", record.name()}
+	attrs := append([]any{"database", req.Database, "environment", req.Environment, "drop_id", record.DropID}, copyAttrs(Copy{Schema: record.Schema, Table: record.Table})...)
 	row, err := q.readPruneRecord(ctx, record)
 	if err != nil {
 		return PrunedRecord{}, err
