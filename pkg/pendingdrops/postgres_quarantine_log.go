@@ -212,8 +212,9 @@ func RecordPostgresQuarantine(ctx context.Context, db *sql.DB, logger *slog.Logg
 // takePostgresLock takes the database's cleanup lock on a connection of its
 // own, waiting up to wait, and returns the connection with a release that
 // frees the lock and the connection. A lock another session still holds
-// after wait is refused with ErrCleanupRunning.
-func takePostgresLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation string) (*sql.Conn, func(), error) {
+// after wait is refused with ErrCleanupRunning. attrs name the work the lock
+// guards in the release's log.
+func takePostgresLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation string, attrs ...any) (*sql.Conn, func(), error) {
 	locker := namedlock.Postgres{}
 	if err := locker.VerifySessionAffinity(ctx, db); err != nil {
 		return nil, nil, fmt.Errorf("%s: verify the target keeps one session per connection for the cleanup lock: %w", operation, err)
@@ -232,7 +233,7 @@ func takePostgresLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait
 		return nil, nil, fmt.Errorf("%s after waiting %s for the cleanup lock %s: %w", operation, wait, serverLockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	release := func() {
-		releaseServerLock(ctx, logger, conn, locker, serverLockName, "operation", operation)
+		releaseServerLock(ctx, logger, conn, locker, serverLockName, append([]any{"operation", operation}, attrs...)...)
 		closeLockConn(logger, conn)
 	}
 	return conn, release, nil
