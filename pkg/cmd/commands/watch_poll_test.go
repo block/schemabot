@@ -244,6 +244,28 @@ func twoDeploymentRollout(applyState, us, eu string) *apitypes.ProgressResponse 
 	}
 }
 
+// withCutoverRequest records the apply's latest cutover request on progress
+// with the given status.
+func withCutoverRequest(progress *apitypes.ProgressResponse, status storage.ControlRequestStatus) *apitypes.ProgressResponse {
+	progress.ControlRequests = []apitypes.ControlRequestOutcome{{
+		Operation: string(storage.ControlOperationCutover),
+		Status:    string(status),
+		Revision:  1,
+	}}
+	return progress
+}
+
+// deferredApply is an apply started with --defer-cutover in applyState whose
+// progress names no deployment.
+func deferredApply(applyState string) *apitypes.ProgressResponse {
+	return &apitypes.ProgressResponse{
+		ApplyID:     scriptedApplyID,
+		Environment: "staging",
+		State:       applyState,
+		Options:     map[string]string{"defer_cutover": "true"},
+	}
+}
+
 // Under an ordered cutover policy each cutover runs one deployment's, and the
 // apply then waits for the next deployment's. The watch after a cutover ends
 // there and names the command for the next one, rather than polling an apply
@@ -282,12 +304,62 @@ func TestWatchAfterCutover_ReturnsWhenTheNextDeploymentWaits(t *testing.T) {
 		{
 			name: "the progress names no deployment",
 			steps: []pollStep{
-				{state: state.Apply.WaitingForCutover},
-				{state: state.Apply.CuttingOver},
-				{state: state.Apply.WaitingForCutover},
+				{progress: deferredApply(state.Apply.WaitingForCutover)},
+				{progress: deferredApply(state.Apply.CuttingOver)},
+				{progress: deferredApply(state.Apply.WaitingForCutover)},
 			},
 			wantWaits: 2,
 			wantOut:   "\nThe next deployment is waiting for its cutover.\nTo run its cutover:\n  schemabot cutover " + scriptedApplyID + " -e staging\n",
+		},
+		{
+			// A poll can name no next deployment while the apply still
+			// waits for the requested one, which is not a sign that the
+			// cutover ran.
+			name:   "a poll names no deployment before the cutover runs",
+			before: twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting),
+			steps: []pollStep{
+				{progress: deferredApply(state.Apply.WaitingForCutover)},
+				{progress: twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting)},
+				{progress: twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting)},
+			},
+			wantWaits: 2,
+			wantOut:   "\nTo run the cutover for eu:\n  schemabot cutover " + scriptedApplyID + " -e staging\n",
+		},
+		{
+			// The request was answered "already in progress": the apply was
+			// cutting over before it, so the cutover has started.
+			name:   "the apply was cutting over before the request",
+			before: twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting),
+			steps: []pollStep{
+				{progress: twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting)},
+			},
+			wantWaits: 0,
+			wantOut:   "\nTo run the cutover for eu:\n  schemabot cutover " + scriptedApplyID + " -e staging\n",
+		},
+		{
+			// Without a read from before the request, the deployment next
+			// while the request is still pending is the one requested.
+			name: "no read from before the request",
+			steps: []pollStep{
+				{progress: withCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting), storage.ControlRequestPending)},
+				{progress: withCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting), storage.ControlRequestCompleted)},
+			},
+			wantWaits: 1,
+			wantOut:   "\nTo run the cutover for eu:\n  schemabot cutover " + scriptedApplyID + " -e staging\n",
+		},
+		{
+			// A cutover that held a revert window has run, even when the
+			// progress names no deployment to tell the turns apart.
+			name: "the cutover held a revert window",
+			steps: []pollStep{
+				{progress: deferredApply(state.Apply.RevertWindow)},
+				{progress: deferredApply(state.Apply.WaitingForCutover)},
+			},
+			wantWaits: 1,
+			wantOut: "\nThe revert window is open.\n" +
+				"To undo the schema change:\n  schemabot revert " + scriptedApplyID + " -e staging\n" +
+				"To keep its changes and close the window:\n  schemabot skip-revert " + scriptedApplyID + " -e staging\n" +
+				"\nThe next deployment is waiting for its cutover.\nTo run its cutover:\n  schemabot cutover " + scriptedApplyID + " -e staging\n",
 		},
 		{
 			name: "the next deployment waits for its deploy",
@@ -314,6 +386,125 @@ func TestWatchAfterCutover_ReturnsWhenTheNextDeploymentWaits(t *testing.T) {
 			assert.Len(t, *waits, tc.wantWaits)
 		})
 	}
+}
+
+// The watch after a cutover follows the apply to its outcome when the next
+// cutover is not the operator's to run. Without --defer-cutover SchemaBot runs
+// it itself, and while the one request is still pending its other members
+// have yet to run theirs, so an apply waiting for a cutover then is no reason
+// to stop.
+func TestWatchAfterCutover_FollowsCutoversTheOperatorDoesNotRun(t *testing.T) {
+	waiting, cutting, completed := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.CuttingOver, state.ApplyOperation.Completed
+	notDeferred := func(applyState, us, eu string) *apitypes.ProgressResponse {
+		progress := twoDeploymentRollout(applyState, us, eu)
+		progress.Options = nil
+		return progress
+	}
+	cases := []struct {
+		name   string
+		before *apitypes.ProgressResponse
+		steps  []pollStep
+	}{
+		{
+			name:   "the apply was not started with --defer-cutover",
+			before: notDeferred(state.Apply.WaitingForCutover, waiting, waiting),
+			steps: []pollStep{
+				{progress: notDeferred(state.Apply.CuttingOver, cutting, waiting)},
+				{progress: notDeferred(state.Apply.WaitingForCutover, completed, waiting)},
+				{progress: notDeferred(state.Apply.CuttingOver, completed, cutting)},
+				{progress: notDeferred(state.Apply.Completed, completed, completed)},
+			},
+		},
+		{
+			name:   "the request released a member that has not run its cutover yet",
+			before: twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting),
+			steps: []pollStep{
+				{progress: withCutoverRequest(twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting), storage.ControlRequestPending)},
+				{progress: withCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting), storage.ControlRequestPending)},
+				{progress: withCutoverRequest(twoDeploymentRollout(state.Apply.CuttingOver, completed, cutting), storage.ControlRequestPending)},
+				{progress: withCutoverRequest(twoDeploymentRollout(state.Apply.Completed, completed, completed), storage.ControlRequestCompleted)},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			poller, waits := scriptedPoller(t, tc.steps...)
+			poller.environment = "staging"
+
+			var err error
+			out := stripANSI(captureOutput(t, func() {
+				err = watchAfterCutover(poller, tc.before)
+			}))
+
+			require.NoError(t, err)
+			assert.Len(t, *waits, len(tc.steps)-1)
+			assert.Equal(t, "\n\n✓ Apply complete! Apply ID: "+scriptedApplyID+"\n", out)
+		})
+	}
+}
+
+// A deployment that fails under on_failure: pause holds the rest of the
+// rollout until the operator releases it. The watch after a cutover ends
+// there with the release command, rather than polling an apply that will not
+// move on its own.
+func TestWatchAfterCutover_NamesTheReleaseCommandWhenPaused(t *testing.T) {
+	poller, waits := scriptedPoller(t,
+		pollStep{state: state.Apply.CuttingOver},
+		pollStep{state: state.Apply.Paused},
+	)
+	poller.environment = "staging"
+
+	var err error
+	out := stripANSI(captureOutput(t, func() {
+		err = watchAfterCutover(poller, nil)
+	}))
+
+	require.EqualError(t, err, "schema change paused after a deployment failed during cutover")
+	assert.Equal(t, "\nThe rollout is paused after a deployment failed.\n"+
+		"To let the held deployments proceed:\n  schemabot release "+scriptedApplyID+" -e staging\n", out)
+	assert.Len(t, *waits, 1)
+}
+
+// cutover reads the apply's progress before it sends the request, and the
+// watch after it starts from that read. The cutover for us finished before
+// the watch's first poll, which reads the same as an apply that has not acted
+// on the request yet except for the deployment named next, so only the read
+// from before the request tells the watch that eu waits now.
+func TestCutoverCmd_WatchStartsFromTheProgressReadBeforeTheRequest(t *testing.T) {
+	waiting, completed := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.Completed
+	progress := []*apitypes.ProgressResponse{
+		twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting),
+		twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting),
+	}
+	fetches := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/cutover":
+			writeTestJSON(t, w, []byte(`{"accepted":true}`))
+		case "/api/progress/apply/" + scriptedApplyID:
+			if !assert.Less(t, fetches, len(progress), "the watch kept polling after eu began to wait") {
+				writeTestJSON(t, w, []byte(`{"apply_id":"`+scriptedApplyID+`","state":"failed"}`))
+				return
+			}
+			body, err := json.Marshal(progress[fetches])
+			require.NoError(t, err)
+			fetches++
+			writeTestJSON(t, w, body)
+		default:
+			assert.Fail(t, "unexpected request", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	cmd := CutoverCmd{ControlFlags: ControlFlags{ApplyID: scriptedApplyID, Environment: "staging"}, Watch: true}
+
+	var err error
+	out := stripANSI(captureStdout(func() { err = cmd.Run(t.Context(), &Globals{Endpoint: srv.URL}) }))
+
+	require.NoError(t, err)
+	assert.Equal(t, len(progress), fetches)
+	assert.Contains(t, out, "\nTo run the cutover for eu:\n  schemabot cutover "+scriptedApplyID+" -e staging\n")
 }
 
 // A deferred PlanetScale apply holds its revert window after the cutover. The

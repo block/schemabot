@@ -651,21 +651,13 @@ func WatchApplyProgressWithFormat(ctx context.Context, endpoint, applyID, enviro
 	return watchControlledApply(endpoint, applyID, environment, allowControlActions)
 }
 
-// WatchApplyProgressAfterCutover polls the progress API after cutover has been triggered.
-// It waits for completion without showing the "waiting for cutover" instructions.
-func WatchApplyProgressAfterCutover(ctx context.Context, endpoint, applyID, environment string) error {
-	return watchAfterCutover(newProgressPoller(ctx, endpoint, applyID, environment), nil)
-}
-
 // cutoverWatch tracks whether the cutover an operator requested has taken
 // effect, so the watch can tell an apply that waits for the next deployment
 // from one that has not yet acted on the request.
 type cutoverWatch struct {
 	// requestedFor is the member whose cutover was next when it was
-	// requested, empty when the apply names none.
+	// requested, empty while it is not known.
 	requestedFor string
-	// requestedForKnown is set once requestedFor has been read.
-	requestedForKnown bool
 	// started is set once the apply has been seen cutting over or past its
 	// cutover.
 	started bool
@@ -674,20 +666,25 @@ type cutoverWatch struct {
 	revertWindowShown bool
 }
 
+// newCutoverWatch starts a watch from before, the apply's progress read just
+// before the request, or nil when it could not be read. An apply already
+// cutting over then counts as started.
 func newCutoverWatch(before *apitypes.ProgressResponse) *cutoverWatch {
 	w := &cutoverWatch{}
 	if before != nil {
 		w.requestedFor = nextCutoverMember(before)
-		w.requestedForKnown = true
+		w.observe(before)
 	}
 	return w
 }
 
-// observe records what one poll shows about the requested cutover.
+// observe records what one poll shows about the requested cutover. Without a
+// read from before the request, the member whose cutover was requested is the
+// one next while the request is still pending, since the drive has not yet
+// acted on it.
 func (w *cutoverWatch) observe(result *apitypes.ProgressResponse) {
-	if !w.requestedForKnown {
+	if w.requestedFor == "" && cutoverRequestPending(result) {
 		w.requestedFor = nextCutoverMember(result)
-		w.requestedForKnown = true
 	}
 	if state.IsState(result.State, state.Apply.CuttingOver, state.Apply.RevertWindow, state.Apply.SkippingRevert) {
 		w.started = true
@@ -695,17 +692,32 @@ func (w *cutoverWatch) observe(result *apitypes.ProgressResponse) {
 }
 
 // nextTurnWaiting reports whether the apply waits on the operator again
-// because the requested cutover has taken effect. The apply is waiting for a
-// cutover or a deploy, and either it was seen cutting over since the request
-// or the cutover that is next is no longer the one requested, which catches a
-// cutover that finished between two polls. An apply still waiting for the
-// requested cutover reads the same before the drive acts on it, so the watch
-// keeps waiting then.
+// because the requested cutover has taken effect. Three things must hold:
+//   - The apply waits on the operator: its next deploy request is ready, or
+//     it waits for a cutover the operator runs, which only an apply started
+//     with --defer-cutover does. Without it SchemaBot runs the next cutover
+//     itself, so the watch follows it.
+//   - The cutover request is no longer pending. One request releases every
+//     member free to cut over and stays pending until each of them has, so a
+//     member that finished first does not end the watch early.
+//   - The apply was seen cutting over since the request, or the member whose
+//     cutover is next is another than the one requested, which catches a
+//     cutover that finished between two polls.
 func (w *cutoverWatch) nextTurnWaiting(result *apitypes.ProgressResponse) bool {
-	if !state.IsState(result.State, state.Apply.WaitingForCutover, state.Apply.WaitingForDeploy) {
+	waitsOnOperator := state.IsState(result.State, state.Apply.WaitingForDeploy) ||
+		(state.IsState(result.State, state.Apply.WaitingForCutover) && result.Options["defer_cutover"] == "true")
+	if !waitsOnOperator || cutoverRequestPending(result) {
 		return false
 	}
-	return w.started || nextCutoverMember(result) != w.requestedFor
+	next := nextCutoverMember(result)
+	return w.started || (w.requestedFor != "" && next != "" && next != w.requestedFor)
+}
+
+// cutoverRequestPending reports whether the apply's cutover request is still
+// waiting for the schema change to act on it.
+func cutoverRequestPending(result *apitypes.ProgressResponse) bool {
+	req := result.ControlRequest(string(storage.ControlOperationCutover))
+	return req != nil && req.Status == string(storage.ControlRequestPending)
 }
 
 // revertWindowOpened reports whether this poll is the first to show the
@@ -770,8 +782,7 @@ func printRevertWindow(applyID, environment string) {
 }
 
 // watchAfterCutover follows an apply whose cutover was requested. before is
-// the apply's progress from before the request, or nil when it was not read,
-// in which case the first poll stands in for it.
+// the apply's progress from before the request, or nil when it was not read.
 func watchAfterCutover(poller *progressPoller, before *apitypes.ProgressResponse) error {
 	applyID := poller.applyID
 	watch := newCutoverWatch(before)
@@ -797,6 +808,15 @@ func watchAfterCutover(poller *progressPoller, before *apitypes.ProgressResponse
 		if watch.nextTurnWaiting(result) {
 			printNextTurn(result, applyID, poller.environment)
 			return nil
+		}
+
+		// A deployment that failed under on_failure: pause holds the rest of
+		// the rollout until the operator releases it, so the watch ends there
+		// rather than polling an apply that will not move on its own.
+		if state.IsState(curState, state.Apply.Paused) {
+			fmt.Printf("\nThe rollout is paused after a deployment failed.\n%s",
+				templates.FormatNextCommand("To let the held deployments proceed", templates.ControlCommand("release", applyID, poller.environment)))
+			return fmt.Errorf("schema change paused after a deployment failed during cutover")
 		}
 
 		if watch.revertWindowOpened(result) {
