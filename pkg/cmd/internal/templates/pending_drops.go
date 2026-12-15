@@ -186,9 +186,26 @@ func targetSuffix(resp *apitypes.PendingDropsResponse, target apitypes.PendingDr
 // drop, which runs only on an older release.
 func dueNote(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) string {
 	if copied.Recorded {
+		if note := dropRefusalNote(copied.DropRefusal); note != "" {
+			return note
+		}
 		return dueExpiryNote(target.Expiry)
 	}
 	return dueCleanupNote(target.Cleanup)
+}
+
+// dropRefusalNote says why the reporting deployment's drop of an expired copy
+// keeps being refused and what clears it, or returns "" when nothing refuses
+// it.
+func dropRefusalNote(refusal string) string {
+	switch refusal {
+	case apitypes.PendingDropRefusalNamespaceHoldsOtherObjects:
+		return ". This deployment cannot drop it because other objects share its quarantine namespace. Move or drop those objects, and a later attempt drops it."
+	case apitypes.PendingDropRefusalCopyHasDependents:
+		return ". This deployment cannot drop it because other objects depend on it. Remove those dependencies, and a later attempt drops it."
+	default:
+		return ""
+	}
 }
 
 // dueExpiryNote says what the reporting deployment does with an expired copy

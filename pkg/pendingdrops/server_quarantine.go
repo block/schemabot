@@ -85,6 +85,31 @@ func NewMySQLServerQuarantine(server Server, logger *slog.Logger) *ServerQuarant
 	}}
 }
 
+// NewPostgresServerQuarantine returns the quarantine of the PostgreSQL
+// database that server reaches: every copy is the one table in a quarantine
+// schema of its own, which is its quarantine namespace. A PostgreSQL target
+// reports no server identity, so a request that expects one is refused with
+// ErrPendingDropServerChanged.
+func NewPostgresServerQuarantine(server Server, logger *slog.Logger) *ServerQuarantine {
+	return &ServerQuarantine{server: server, logger: logger, dialect: quarantineDialect{
+		list:           ListPostgres,
+		restore:        RestorePostgres,
+		drop:           DropPostgres,
+		settle:         SettlePostgres,
+		prune:          PrunePostgres,
+		serverIdentity: func(context.Context, *sql.DB) (string, error) { return "", nil },
+		namespace:      func(copied Copy) string { return copied.Schema },
+		quarantineSchema: func(namespace string) (string, error) {
+			// A PostgreSQL copy keeps its source table's name, so only its
+			// quarantine schema tells two copies apart.
+			if namespace == "" {
+				return "", errors.New("a quarantine namespace is required: a PostgreSQL copy is named by its quarantine schema")
+			}
+			return namespace, nil
+		},
+	}}
+}
+
 // ListPendingDrops lists every copy in the quarantine of the server creds
 // reach.
 func (q *ServerQuarantine) ListPendingDrops(ctx context.Context, creds *engine.Credentials) ([]engine.PendingDrop, error) {
@@ -118,7 +143,7 @@ func (q *ServerQuarantine) RestorePendingDrop(ctx context.Context, req *engine.R
 		// A check ignores the request's namespaces, so only a rename refuses
 		// one that cannot hold a copy.
 		var err error
-		quarantineSchemas, err = q.quarantineSchemas(req.QuarantineNamespaces)
+		quarantineSchemas, err = q.quarantineSchemas(req.Tables, req.QuarantineNamespaces)
 		if err != nil {
 			return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.DropID, req.Database, err)
 		}
@@ -313,11 +338,18 @@ func (q *ServerQuarantine) PrunePendingDropRecords(ctx context.Context, req *eng
 }
 
 // quarantineSchemas returns the schemas a restore's quarantine namespaces
-// name to the dialect's statements, or none when no namespace names one.
-func (q *ServerQuarantine) quarantineSchemas(namespaces []string) ([]string, error) {
-	schemas := make([]string, 0, len(namespaces))
+// name to the dialect's statements, one for each table, or none when no
+// namespace names one. A caller that predates the namespace names none, and
+// each table then has an empty one, which a dialect whose copies need a
+// namespace refuses.
+func (q *ServerQuarantine) quarantineSchemas(tables, namespaces []string) ([]string, error) {
+	schemas := make([]string, 0, len(tables))
 	named := false
-	for _, namespace := range namespaces {
+	for i := range tables {
+		var namespace string
+		if i < len(namespaces) {
+			namespace = namespaces[i]
+		}
 		quarantineSchema, err := q.dialect.quarantineSchema(namespace)
 		if err != nil {
 			return nil, err
@@ -417,6 +449,8 @@ var dropRefusals = []mappedRefusal{
 	{ErrCopyStillPresent, engine.ErrPendingDropCopyPresent},
 	{ErrServerChanged, engine.ErrPendingDropServerChanged},
 	{ErrCopyRestored, engine.ErrPendingDropRestored},
+	{ErrQuarantineSchemaHoldsOtherObjects, engine.ErrPendingDropNamespaceHoldsOtherObjects},
+	{ErrCopyHasDependents, engine.ErrPendingDropHasDependents},
 }
 
 // restoreRefusals maps each refusal a restore returns to the engine refusal

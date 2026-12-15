@@ -90,7 +90,7 @@ func TestGRPCClientListPendingDrops(t *testing.T) {
 // A local client whose engine has no quarantine refuses to list one rather
 // than open its target.
 func TestLocalClientListPendingDropsRefusesEnginesWithoutAQuarantine(t *testing.T) {
-	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
+	for _, databaseType := range []string{storage.DatabaseTypeVitess} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
 			_, err := client.ListPendingDrops(t.Context(), &ternv1.ListPendingDropsRequest{Database: "shop"})

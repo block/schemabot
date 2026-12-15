@@ -758,6 +758,12 @@ enum DropPendingDropRefusal {
   // The deployment drops expired copies but reports no retention, so it has
   // no age to tell the copy's expiry against.
   DROP_PENDING_DROP_REFUSAL_NO_RETENTION = 10;
+  // The copy's quarantine namespace holds objects the quarantine did not
+  // put there, so the copy is left as it is.
+  DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS = 11;
+  // Another object, such as a view, depends on the copy, so dropping it
+  // would remove or break that object.
+  DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS = 12;
 }
 message DropPendingDropResponse {
   // refusal is set when nothing changed.

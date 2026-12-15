@@ -69,6 +69,8 @@ var dropRefusals = []struct {
 	{engine.ErrPendingDropCleanupRunning, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING},
 	{engine.ErrPendingDropServerChanged, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED},
 	{engine.ErrPendingDropRestored, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED},
+	{engine.ErrPendingDropNamespaceHoldsOtherObjects, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS},
+	{engine.ErrPendingDropHasDependents, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS},
 }
 
 // dropRefusalOf returns the refusal err reports and the copy it is about, or

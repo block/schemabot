@@ -135,7 +135,7 @@ func TestRestoreRefusalOfCoversEveryRefusal(t *testing.T) {
 // A local client whose engine has no quarantine refuses to restore rather
 // than open its target.
 func TestLocalClientRestorePendingDropRefusesEnginesWithoutAQuarantine(t *testing.T) {
-	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
+	for _, databaseType := range []string{storage.DatabaseTypeVitess} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
 			_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop"})

@@ -204,7 +204,7 @@ type runningSchemaChange struct {
 	// empty when applyIdentifier is itself the origin. canonicalSchemas maps
 	// each physical schema to the schema repository's name for it
 	// (engine.ApplyRequest.CanonicalSchemas). A quarantined table's drop ID
-	// derives from both (dropIdentity), so one ID names the copy on every
+	// derives from both (engine.DropIdentity), so one ID names the copy on every
 	// target.
 	originApplyIdentifier string
 	canonicalSchemas      map[string]string

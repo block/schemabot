@@ -88,6 +88,29 @@ func TestWritePendingDropsReportsTheExpiryOfARecordedCopy(t *testing.T) {
 		"a copy no control plane recorded reports the cleanup mode")
 }
 
+// A recorded copy whose drop the deployment keeps refusing says why and what
+// clears it, in place of the drop the expiry policy would promise.
+func TestWritePendingDropsNamesTheRefusalThatKeepsACopy(t *testing.T) {
+	pinPendingDropsNow(t)
+	out := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{
+			Database: "shop", Environment: "staging",
+			Targets: []apitypes.PendingDropsTarget{{
+				QuarantineEnabled: true,
+				Expiry:            apitypes.PendingDropsCleanupDrops,
+				Copies: []apitypes.PendingDropCopy{{
+					QuarantineNamespace: "_pending_drops_20261201090000000_users", Table: "users", DropID: "drop-3e9b0c7d21a4f586",
+					QuarantinedAt: "2026-12-01T09:00:00Z", ExpiresAt: "2026-12-08T09:00:00Z",
+					SourceNamespace: "shop", SourceTable: "users", ApplyID: "apply_abc", Recorded: true,
+					DropRefusal: apitypes.PendingDropRefusalCopyHasDependents,
+				}},
+			}},
+		})
+	})
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). This deployment cannot drop it because other objects depend on it. Remove those dependencies, and a later attempt drops it.\n")
+	assert.NotContains(t, out, "drops it with the rest of its drop")
+}
+
 // A recorded copy past its retention says what the deployment's expiry will do
 // with it.
 func TestDueExpiryNote(t *testing.T) {

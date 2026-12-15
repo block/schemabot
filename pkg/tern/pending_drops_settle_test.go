@@ -168,7 +168,7 @@ func TestSettleRefusalOfCoversEveryRefusal(t *testing.T) {
 // A local client whose engine has no quarantine refuses to settle rather than
 // open its target.
 func TestLocalClientSettlePendingDropRefusesEnginesWithoutAQuarantine(t *testing.T) {
-	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
+	for _, databaseType := range []string{storage.DatabaseTypeVitess} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
 			_, err := client.SettlePendingDrop(t.Context(), settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_FINAL))

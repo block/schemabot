@@ -33,6 +33,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
@@ -41,6 +42,10 @@ import (
 
 // Engine implements engine.Engine for PostgreSQL databases.
 type Engine struct {
+	// ServerQuarantine lists, restores and expires the copies in the
+	// quarantine of the database behind a target.
+	*pendingdrops.ServerQuarantine
+
 	mu              sync.Mutex
 	wg              sync.WaitGroup
 	pullDatabase    string
@@ -219,6 +224,7 @@ func NewWithOptions(tableSizeLimit int64, concurrentIndexMaxDuration time.Durati
 		concurrentIndexMaxDuration = MaxConcurrentIndexMaxDuration
 	}
 	return &Engine{
+		ServerQuarantine:           pendingdrops.NewPostgresServerQuarantine(postgresServer{}, slog.Default()),
 		tableSizeLimit:             tableSizeLimit,
 		optimisticApplyCeiling:     optimisticApplyCeiling,
 		concurrentIndexMaxDuration: concurrentIndexMaxDuration,
@@ -263,8 +269,8 @@ func (e *Engine) WithTableOwner(owner string) *Engine {
 
 // WithPendingDrops makes a planned DROP TABLE move the table into a
 // quarantine schema of its own, recorded in the target's quarantine log,
-// instead of dropping it, so it stays recoverable. Nothing expires the copy
-// yet: it stays until an operator drops it. Off, the table is dropped.
+// instead of dropping it, so it stays recoverable until the control plane
+// drops it after the retention period. Off, the table is dropped.
 func (e *Engine) WithPendingDrops(enabled bool) *Engine {
 	e.pendingDrops = enabled
 	return e

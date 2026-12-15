@@ -304,13 +304,14 @@ func (s *Service) pendingDropSearchRoutes(environment, dropID string) ([]pending
 func (s *Service) searchQuarantines(ctx context.Context, routes []pendingDropSearchRoute, environment, dropID string) ([]apitypes.PendingDropsTarget, []error) {
 	listed := make([]apitypes.PendingDropsTarget, len(routes))
 	failures := make([]error, len(routes))
+	recorded := &recordedDrops{}
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, pendingDropsListConcurrency)
 	for i, route := range routes {
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			out, err := s.listTargetPendingDrops(ctx, route.database, environment, route.target)
+			out, err := s.listTargetPendingDrops(ctx, route.database, environment, route.target, recorded)
 			if errors.Is(err, tern.ErrPendingDropsUnsupported) {
 				s.logger.Debug("left a server out of the pending drop search: its engine has no quarantine",
 					"database", route.database, "environment", environment, "deployment", route.target.Deployment, "target", route.target.Target,

@@ -171,7 +171,7 @@ func TestPruneRefusalsAndKeptReasonsCoverEveryValue(t *testing.T) {
 // A local client whose engine has no quarantine refuses to prune rather than
 // open its target.
 func TestLocalClientPrunePendingDropRecordsRefusesEnginesWithoutAQuarantine(t *testing.T) {
-	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
+	for _, databaseType := range []string{storage.DatabaseTypeVitess} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
 			_, err := client.PrunePendingDropRecords(t.Context(), pruneRequestFor(&ternv1.PendingDropRecord{Table: "t", DropId: "d"}))

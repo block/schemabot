@@ -126,6 +126,12 @@ type nativeApply struct {
 	// sessions report it as their application_name, so another apply refused
 	// on the same table is told which apply holds it.
 	applyIdentifier string
+	// originApplyIdentifier and canonicalSchemas name the apply and its
+	// namespaces as the admitting control plane does (see
+	// engine.ApplyRequest). With applyIdentifier they derive the drop ID of
+	// the table this change quarantines (dropID).
+	originApplyIdentifier string
+	canonicalSchemas      map[string]string
 	// extensionSchemas are the extension schemas the plan resolved the
 	// table file's unqualified names against. An apply that rebuilds the
 	// table from its file confirms the target still has exactly these, then
@@ -192,6 +198,18 @@ type nativeApply struct {
 	// statement in one transaction (see Engine.cancelStepAwaitingLock). Nil
 	// in tests that run the executor without an engine.
 	enterSingleTransactionStep func()
+	// reportMovedCopy records, for the drive's terminal result, a copy the
+	// change moved into pending drops instead of dropping its table. Nil in
+	// tests that run the executor without an engine.
+	reportMovedCopy func(engine.MovedCopy)
+}
+
+// movedCopy reports a copy the change moved into pending drops, so the
+// control plane records the copy that holds the dropped table's data.
+func (c nativeApply) movedCopy(copied engine.MovedCopy) {
+	if c.reportMovedCopy != nil {
+		c.reportMovedCopy(copied)
+	}
 }
 
 // markSingleTransactionStep records that the change has reached its single
@@ -356,6 +374,8 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 	}
 	conn := targetConn{dsn: req.Credentials.DSN, caCertPath: caPath}
 	change.applyIdentifier = req.ApplyIdentifier
+	change.originApplyIdentifier = req.OriginApplyIdentifier
+	change.canonicalSchemas = maps.Clone(req.CanonicalSchemas)
 	change.quarantineDrop = change.droppedTable != "" && e.pendingDrops
 	e.wg.Go(func() {
 		defer close(done)
@@ -663,6 +683,10 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		change.validateMaxDuration = e.validateMaxDuration
 	}
 	change.enterSingleTransactionStep = func() { e.markSingleTransactionStep(key) }
+	// The executor runs on this goroutine and returns before any terminal
+	// result is published, so the copies need no lock of their own.
+	var movedCopies []engine.MovedCopy
+	change.reportMovedCopy = func(copied engine.MovedCopy) { movedCopies = append(movedCopies, copied) }
 	ctx, cancel := context.WithTimeout(ctx, ceiling)
 	defer cancel()
 	execute := e.execute
@@ -689,6 +713,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		if result.State == engine.StateFailed && pooledTarget {
 			result.NoSessionAffinity = true
 		}
+		result.MovedCopies = slices.Clone(movedCopies)
 		if err := executorProgressMetadata(ctx, tracker, result); err != nil {
 			logger.Warn("PostgreSQL apply terminal progress reports the last-known executor position",
 				"namespace", change.namespace, "table", change.table, "task_id", key, "error", err)
@@ -4175,6 +4200,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 	result := *source
 	result.Metadata = cloneMetadata(source.Metadata)
 	result.Tables = cloneTables(source.Tables)
+	result.MovedCopies = slices.Clone(source.MovedCopies)
 	tracker, logger := tracked.tracker, tracked.logger
 	build, single, bound := tracked.cancellableBuild, tracked.singleTransactionStep, tracked.validationBound
 	e.mu.Unlock()
