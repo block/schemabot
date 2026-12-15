@@ -209,6 +209,7 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 		"target", target.Target,
 		"operation_key", target.OperationKey,
 		"source_schema", target.SourceSchema,
+		"quarantine_schema", target.QuarantineSchema,
 		"quarantine_table", target.QuarantineTable,
 	)
 	now := time.Now().UTC()
@@ -228,13 +229,14 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 			return err
 		}
 		resp, err = tern.DropPendingDropWith(heldCtx, client, &ternv1.DropPendingDropRequest{
-			Database:     drop.Database,
-			Type:         drop.DatabaseType,
-			Environment:  drop.Environment,
-			Target:       target.Target,
-			SourceSchema: target.SourceSchema,
-			Table:        target.QuarantineTable,
-			DropId:       drop.DropIdentifier,
+			Database:         drop.Database,
+			Type:             drop.DatabaseType,
+			Environment:      drop.Environment,
+			Target:           target.Target,
+			SourceSchema:     target.SourceSchema,
+			QuarantineSchema: target.QuarantineSchema,
+			Table:            target.QuarantineTable,
+			DropId:           drop.DropIdentifier,
 		})
 		return err
 	})

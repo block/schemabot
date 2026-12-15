@@ -23,8 +23,8 @@ import (
 const pendingDropColumns = `id, drop_identifier, apply_id, database_name, database_type, environment, schema_name, table_name,
 	request, requested_by, requested_at, lease_owner, lease_token, lease_heartbeat, created_at, updated_at`
 
-const pendingDropTargetColumns = `id, pending_drop_id, deployment, target, operation_key, source_schema, quarantine_table,
-	quarantined_at, retention_seconds, state, outcome, outcome_at, record_pruned_at, created_at, updated_at`
+const pendingDropTargetColumns = `id, pending_drop_id, deployment, target, operation_key, source_schema, quarantine_schema,
+	quarantine_table, quarantined_at, retention_seconds, state, outcome, outcome_at, record_pruned_at, created_at, updated_at`
 
 // pendingDropStore implements storage.PendingDropStore.
 type pendingDropStore struct {
@@ -352,10 +352,10 @@ func (s *pendingDropStore) UpdateTarget(ctx context.Context, drop *storage.Pendi
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE pending_drop_targets
-			SET source_schema = ?, quarantine_table = ?, quarantined_at = ?, retention_seconds = ?, state = ?, outcome = ?, outcome_at = ?,
-				record_pruned_at = ?, updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+			SET source_schema = ?, quarantine_schema = ?, quarantine_table = ?, quarantined_at = ?, retention_seconds = ?, state = ?, outcome = ?,
+				outcome_at = ?, record_pruned_at = ?, updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 			WHERE id = ? AND pending_drop_id = ?`,
-			target.SourceSchema, target.QuarantineTable, utcNullTime(target.QuarantinedAt), target.RetentionSeconds, target.State, target.Outcome,
+			target.SourceSchema, target.QuarantineSchema, target.QuarantineTable, utcNullTime(target.QuarantinedAt), target.RetentionSeconds, target.State, target.Outcome,
 			utcNullTime(target.OutcomeAt), utcNullTime(target.RecordPrunedAt), target.ID, drop.ID); err != nil {
 			return fmt.Errorf("update copy %d of pending drop %s on %s/%s: %w", target.ID, drop.DropIdentifier, target.Deployment, target.Target, err)
 		}
@@ -424,7 +424,7 @@ func scanPendingDropTarget(row pendingDropScanner) (*storage.PendingDropTarget, 
 	var targetState string
 	var quarantinedAt, outcomeAt, prunedAt sql.NullTime
 	if err := row.Scan(&target.ID, &target.PendingDropID, &target.Deployment, &target.Target, &target.OperationKey, &target.SourceSchema,
-		&target.QuarantineTable, &quarantinedAt, &target.RetentionSeconds, &targetState, &target.Outcome, &outcomeAt, &prunedAt,
+		&target.QuarantineSchema, &target.QuarantineTable, &quarantinedAt, &target.RetentionSeconds, &targetState, &target.Outcome, &outcomeAt, &prunedAt,
 		&target.CreatedAt, &target.UpdatedAt); err != nil {
 		return nil, err
 	}

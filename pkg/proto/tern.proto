@@ -624,6 +624,11 @@ message PendingDropCopy {
   // recorded is true when a control plane recorded the copy as one it
   // expires itself, so the deployment's expiry, not its cleaner, drops it.
   bool recorded = 9;
+  // quarantine_schema is the schema that holds the copy. Where every copy
+  // keeps its source table's name in a schema of its own, the schema is what
+  // tells two copies of one table apart. Empty from a data plane that
+  // predates the field.
+  string quarantine_schema = 10;
 }
 
 // RestorePendingDropRequest names the copy to restore and the quarantine log
@@ -645,6 +650,11 @@ message RestorePendingDropRequest {
   // restore is refused unless they are exactly the drop's copies on the
   // target. Ignored with check_only.
   repeated string tables = 7;
+  // quarantine_schemas are the quarantine schemas of the copies a check
+  // returned, in the order of tables, so a copy is named by its schema and
+  // table together. Empty from a caller that predates the field. Ignored with
+  // check_only.
+  repeated string quarantine_schemas = 8;
 }
 enum RestorePendingDropRefusal {
   // The restore was not refused.
@@ -711,6 +721,9 @@ message DropPendingDropRequest {
   // expects the copy's server to have. The drop is refused with
   // SERVER_CHANGED, changing nothing, when the target reaches another server.
   string expected_server_identity = 8;
+  // quarantine_schema is the schema that holds the copy, as the move reported
+  // it. Empty from a caller that predates the field.
+  string quarantine_schema = 9;
 }
 enum DropPendingDropRefusal {
   // The drop was not refused.
@@ -852,6 +865,9 @@ message PendingDropRecord {
   string table = 1;
   // drop_id names the drop the caller expects the record to belong to.
   string drop_id = 2;
+  // quarantine_schema is the schema that holds the copy. Empty from a caller
+  // that predates the field.
+  string quarantine_schema = 3;
 }
 // PrunePendingDropRecordsRequest names the records of copies the caller has
 // finished with.

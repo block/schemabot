@@ -134,14 +134,15 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 		return &ternv1.DropPendingDropResponse{Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION}, nil
 	}
 	result, err := quarantine.DropPendingDrop(ctx, &engine.DropPendingDropRequest{
-		Credentials:  c.credentials(),
-		Database:     c.config.Database,
-		Environment:  req.GetEnvironment(),
-		SourceSchema: req.GetSourceSchema(),
-		Table:        req.GetTable(),
-		DropID:       req.GetDropId(),
-		Retention:    retention,
-		Cleanup:      engineCleanup(cleanup),
+		Credentials:      c.credentials(),
+		Database:         c.config.Database,
+		Environment:      req.GetEnvironment(),
+		SourceSchema:     req.GetSourceSchema(),
+		QuarantineSchema: req.GetQuarantineSchema(),
+		Table:            req.GetTable(),
+		DropID:           req.GetDropId(),
+		Retention:        retention,
+		Cleanup:          engineCleanup(cleanup),
 
 		ExpectedServerIdentity: req.GetExpectedServerIdentity(),
 	})
@@ -152,7 +153,8 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 	if refusal, about, refused := dropRefusalOf(err); refused {
 		c.logger.Info("refused to drop pending drop",
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
-			"quarantine_table", req.GetTable(), "source_schema", req.GetSourceSchema(), "refusal", refusal.String(), "reason", err)
+			"quarantine_schema", req.GetQuarantineSchema(), "quarantine_table", req.GetTable(), "source_schema", req.GetSourceSchema(),
+			"refusal", refusal.String(), "reason", err)
 		return &ternv1.DropPendingDropResponse{Refusal: refusal, Copy: about, ServerIdentity: serverIdentity, RetentionSeconds: int64(retention.Seconds())}, nil
 	}
 	if err != nil {

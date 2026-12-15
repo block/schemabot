@@ -106,11 +106,13 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		assert.Equal(t, "-80", recorded.OperationKey)
 		assert.Equal(t, storage.PendingDropTargetQuarantined, recorded.State)
 		assert.Equal(t, "shop_-80", recorded.SourceSchema)
+		assert.Equal(t, "_pending_drops", recorded.QuarantineSchema)
 		assert.Equal(t, "20261213040506789_orders", recorded.QuarantineTable)
 		require.NotNil(t, recorded.QuarantinedAt)
 		assert.WithinDuration(t, movedAt, *recorded.QuarantinedAt, time.Millisecond, "quarantined_at is the copy's own time")
 		assert.Equal(t, "80-", running.OperationKey)
 		assert.Equal(t, storage.PendingDropTargetExpected, running.State, "a task still running records nothing")
+		assert.Empty(t, running.QuarantineSchema)
 		assert.Empty(t, running.QuarantineTable)
 	})
 
@@ -461,6 +463,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		quarantinedAt := time.Now().UTC().Truncate(time.Second)
 		copies[0].State = storage.PendingDropTargetQuarantined
 		copies[0].SourceSchema = "shop_0"
+		copies[0].QuarantineSchema = "_pending_drops"
 		copies[0].QuarantineTable = "_20261210T010203Z_orders"
 		copies[0].QuarantinedAt = &quarantinedAt
 		copies[0].RetentionSeconds = 604800
@@ -472,6 +475,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		require.Len(t, after, 1)
 		assert.Equal(t, storage.PendingDropTargetQuarantined, after[0].State)
 		assert.Equal(t, "shop_0", after[0].SourceSchema)
+		assert.Equal(t, "_pending_drops", after[0].QuarantineSchema)
 		assert.Equal(t, "_20261210T010203Z_orders", after[0].QuarantineTable)
 		require.NotNil(t, after[0].QuarantinedAt)
 		assert.WithinDuration(t, quarantinedAt, *after[0].QuarantinedAt, time.Second)

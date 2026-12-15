@@ -161,3 +161,40 @@ func TestLocalClientRestoreSchemas(t *testing.T) {
 	require.NotNil(t, eng.restored)
 	assert.Empty(t, eng.restored.Schemas)
 }
+
+// A restore names each copy by its table and, where the engine keeps copies
+// in more than one schema, by the schema that holds it. The schemas reach the
+// engine in the order of the tables they name, and lists of different lengths
+// name no set of copies, so the engine is never asked.
+func TestLocalClientRestoreQuarantineSchemas(t *testing.T) {
+	newClient := func() (*LocalClient, *quarantineEngine) {
+		eng := &quarantineEngine{}
+		client := newResolveTestClient("examplesql", "examplesql://shop", nil)
+		client.customEngine = eng
+		return client, eng
+	}
+	t.Run("each schema reaches the engine beside its table", func(t *testing.T) {
+		client, eng := newClient()
+		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586",
+			Tables: []string{"refunds", "orders"}, QuarantineSchemas: []string{"quarantine_refunds", "quarantine_orders"}})
+		require.NoError(t, err)
+		require.NotNil(t, eng.restored)
+		assert.Equal(t, []string{"refunds", "orders"}, eng.restored.Tables)
+		assert.Equal(t, []string{"quarantine_refunds", "quarantine_orders"}, eng.restored.QuarantineSchemas)
+	})
+	t.Run("tables alone name copies by table", func(t *testing.T) {
+		client, eng := newClient()
+		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586",
+			Tables: []string{"refunds"}})
+		require.NoError(t, err)
+		require.NotNil(t, eng.restored)
+		assert.Empty(t, eng.restored.QuarantineSchemas)
+	})
+	t.Run("a schema for every table or none", func(t *testing.T) {
+		client, eng := newClient()
+		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586",
+			Tables: []string{"refunds", "orders"}, QuarantineSchemas: []string{"quarantine_refunds"}})
+		require.ErrorContains(t, err, "1 quarantine schemas cannot name 2 tables")
+		assert.Nil(t, eng.restored, "the engine is never asked")
+	})
+}

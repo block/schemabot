@@ -138,7 +138,8 @@ func TestLocalClientDropPendingDropRefusesEnginesWithoutAQuarantine(t *testing.T
 // target, as its own metadata reports it, so a control plane can never drop
 // a copy sooner than that deployment keeps it.
 func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
-	req := &ternv1.DropPendingDropRequest{Database: "shop", Environment: "staging", SourceSchema: "shop_eu", Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"}
+	req := &ternv1.DropPendingDropRequest{Database: "shop", Environment: "staging", SourceSchema: "shop_eu", QuarantineSchema: "quarantine",
+		Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"}
 	newClient := func(metadata map[string]string) (*LocalClient, *quarantineEngine) {
 		eng := &quarantineEngine{}
 		client := newResolveTestClient("examplesql", "examplesql://shop", nil)
@@ -159,6 +160,7 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 		assert.Equal(t, engine.PendingDropsCleanupDrops, eng.dropped.Cleanup)
 		assert.Equal(t, "shop", eng.dropped.Database)
 		assert.Equal(t, "shop_eu", eng.dropped.SourceSchema)
+		assert.Equal(t, "quarantine", eng.dropped.QuarantineSchema)
 		assert.Equal(t, "20261203140509123_refunds", eng.dropped.Table)
 		assert.Equal(t, "drop-3e9b0c7d21a4f586", eng.dropped.DropID)
 		assert.Equal(t, "server-1", resp.GetServerIdentity())

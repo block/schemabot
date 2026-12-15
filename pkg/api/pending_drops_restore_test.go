@@ -640,3 +640,68 @@ func TestRestorePendingDropRefusesBeforeRenamingAnything(t *testing.T) {
 		})
 	}
 }
+
+// shop keeps refunds in two schemas, and its engine keeps each dropped copy
+// under its source table's name in a quarantine schema of its own, so one
+// target holds two copies named refunds. The restore tells them apart by
+// their quarantine schemas: the rename names each table beside the schema
+// that holds it, and the response reports the schema of each copy it
+// restored.
+func TestRestorePendingDropTellsApartCopiesThatShareATableName(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	eu := refundsCopy("refunds", "shop_eu", "apply-drop")
+	eu.QuarantineSchema = "_pending_drops_20261208143022123_refunds"
+	us := refundsCopy("refunds", "shop_us", "apply-drop")
+	us.QuarantineSchema = "_pending_drops_20261208143022124_refunds"
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"shop-001": {server: "uuid-1", copies: []*ternv1.PendingDropCopy{us, eu}},
+	}}
+	svc := newRestoreService(t, applies, nil, client)
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.True(t, resp.Complete)
+	require.Len(t, resp.Targets, 2)
+	assert.Equal(t, apitypes.PendingDropRestoreRestored, resp.Targets[0].Outcome)
+	assert.Equal(t, apitypes.PendingDropRestoreNoCopy, resp.Targets[1].Outcome)
+	require.Len(t, resp.Targets[0].Restored, 2)
+	var restored []string
+	for _, copied := range resp.Targets[0].Restored {
+		restored = append(restored, copied.QuarantineSchema+"."+copied.Table)
+	}
+	assert.ElementsMatch(t, []string{"_pending_drops_20261208143022123_refunds.refunds", "_pending_drops_20261208143022124_refunds.refunds"}, restored)
+
+	var renamed []*ternv1.RestorePendingDropRequest
+	for _, req := range client.requests {
+		if !req.GetCheckOnly() {
+			renamed = append(renamed, req)
+		}
+	}
+	require.Len(t, renamed, 1)
+	assert.Equal(t, []string{"refunds", "refunds"}, renamed[0].GetTables())
+	assert.Equal(t, []string{"_pending_drops_20261208143022123_refunds", "_pending_drops_20261208143022124_refunds"}, renamed[0].GetQuarantineSchemas())
+}
+
+// A copy is named by its quarantine schema and table together, so two copies
+// of one table in different schemas never cover each other, and a copy from a
+// data plane that does not report its schema is named by its table alone. A
+// rename names schemas only when a copy has one, in the order of the tables.
+func TestCopyNamesAndRenameRequest(t *testing.T) {
+	inA := &ternv1.PendingDropCopy{QuarantineSchema: "quarantine_b", Table: "refunds"}
+	inB := &ternv1.PendingDropCopy{QuarantineSchema: "quarantine_a", Table: "refunds"}
+	bare := &ternv1.PendingDropCopy{Table: "20261208143022123_orders"}
+
+	assert.Equal(t, []string{"quarantine_a.refunds", "quarantine_b.refunds"}, copyNames([]*ternv1.PendingDropCopy{inA, inB}))
+	assert.Equal(t, []string{"20261208143022123_orders"}, copyNames([]*ternv1.PendingDropCopy{bare}))
+
+	req := renameRequest([]*ternv1.PendingDropCopy{inA, inB})
+	assert.Equal(t, []string{"refunds", "refunds"}, req.GetTables())
+	assert.Equal(t, []string{"quarantine_a", "quarantine_b"}, req.GetQuarantineSchemas())
+
+	req = renameRequest([]*ternv1.PendingDropCopy{bare})
+	assert.Equal(t, []string{"20261208143022123_orders"}, req.GetTables())
+	assert.Empty(t, req.GetQuarantineSchemas())
+
+	assert.Equal(t, []string{"refunds"}, stillHeld([]*ternv1.PendingDropCopy{inA, inB}, []*ternv1.PendingDropCopy{inB}),
+		"a renamed copy of the same table in another schema does not cover this one")
+}

@@ -174,9 +174,11 @@ type PendingDropTarget struct {
 	// SourceSchema is the physical schema the copy came from, recorded at
 	// confirm.
 	SourceSchema string
-	// QuarantineTable is the copy's name in the target's quarantine, once
-	// confirmed.
-	QuarantineTable string
+	// QuarantineSchema and QuarantineTable are where the target's quarantine
+	// holds the copy, once confirmed. QuarantineSchema is empty for a copy
+	// recorded before it was kept.
+	QuarantineSchema string
+	QuarantineTable  string
 	// QuarantinedAt is the time in the copy's name, once confirmed.
 	QuarantinedAt *time.Time
 	// RetentionSeconds is the deployment's retention as it last reported it.

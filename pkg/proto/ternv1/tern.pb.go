@@ -1495,9 +1495,14 @@ type PendingDropCopy struct {
 	DropId string `protobuf:"bytes,8,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
 	// recorded is true when a control plane recorded the copy as one it
 	// expires itself, so the deployment's expiry, not its cleaner, drops it.
-	Recorded      bool `protobuf:"varint,9,opt,name=recorded,proto3" json:"recorded,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Recorded bool `protobuf:"varint,9,opt,name=recorded,proto3" json:"recorded,omitempty"`
+	// quarantine_schema is the schema that holds the copy. Where every copy
+	// keeps its source table's name in a schema of its own, the schema is what
+	// tells two copies of one table apart. Empty from a data plane that
+	// predates the field.
+	QuarantineSchema string `protobuf:"bytes,10,opt,name=quarantine_schema,json=quarantineSchema,proto3" json:"quarantine_schema,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *PendingDropCopy) Reset() {
@@ -1593,6 +1598,13 @@ func (x *PendingDropCopy) GetRecorded() bool {
 	return false
 }
 
+func (x *PendingDropCopy) GetQuarantineSchema() string {
+	if x != nil {
+		return x.QuarantineSchema
+	}
+	return ""
+}
+
 // RestorePendingDropRequest names the copy to restore and the quarantine log
 // record the caller expects it to have.
 type RestorePendingDropRequest struct {
@@ -1612,9 +1624,14 @@ type RestorePendingDropRequest struct {
 	// tables are the copies a check returned, which the restore renames. The
 	// restore is refused unless they are exactly the drop's copies on the
 	// target. Ignored with check_only.
-	Tables        []string `protobuf:"bytes,7,rep,name=tables,proto3" json:"tables,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Tables []string `protobuf:"bytes,7,rep,name=tables,proto3" json:"tables,omitempty"`
+	// quarantine_schemas are the quarantine schemas of the copies a check
+	// returned, in the order of tables, so a copy is named by its schema and
+	// table together. Empty from a caller that predates the field. Ignored with
+	// check_only.
+	QuarantineSchemas []string `protobuf:"bytes,8,rep,name=quarantine_schemas,json=quarantineSchemas,proto3" json:"quarantine_schemas,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *RestorePendingDropRequest) Reset() {
@@ -1692,6 +1709,13 @@ func (x *RestorePendingDropRequest) GetCheckOnly() bool {
 func (x *RestorePendingDropRequest) GetTables() []string {
 	if x != nil {
 		return x.Tables
+	}
+	return nil
+}
+
+func (x *RestorePendingDropRequest) GetQuarantineSchemas() []string {
+	if x != nil {
+		return x.QuarantineSchemas
 	}
 	return nil
 }
@@ -1835,8 +1859,11 @@ type DropPendingDropRequest struct {
 	// expects the copy's server to have. The drop is refused with
 	// SERVER_CHANGED, changing nothing, when the target reaches another server.
 	ExpectedServerIdentity string `protobuf:"bytes,8,opt,name=expected_server_identity,json=expectedServerIdentity,proto3" json:"expected_server_identity,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// quarantine_schema is the schema that holds the copy, as the move reported
+	// it. Empty from a caller that predates the field.
+	QuarantineSchema string `protobuf:"bytes,9,opt,name=quarantine_schema,json=quarantineSchema,proto3" json:"quarantine_schema,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *DropPendingDropRequest) Reset() {
@@ -1921,6 +1948,13 @@ func (x *DropPendingDropRequest) GetDropId() string {
 func (x *DropPendingDropRequest) GetExpectedServerIdentity() string {
 	if x != nil {
 		return x.ExpectedServerIdentity
+	}
+	return ""
+}
+
+func (x *DropPendingDropRequest) GetQuarantineSchema() string {
+	if x != nil {
+		return x.QuarantineSchema
 	}
 	return ""
 }
@@ -2263,9 +2297,12 @@ type PendingDropRecord struct {
 	// table is the copy's name in the pending drops database.
 	Table string `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
 	// drop_id names the drop the caller expects the record to belong to.
-	DropId        string `protobuf:"bytes,2,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	DropId string `protobuf:"bytes,2,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// quarantine_schema is the schema that holds the copy. Empty from a caller
+	// that predates the field.
+	QuarantineSchema string `protobuf:"bytes,3,opt,name=quarantine_schema,json=quarantineSchema,proto3" json:"quarantine_schema,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *PendingDropRecord) Reset() {
@@ -2308,6 +2345,13 @@ func (x *PendingDropRecord) GetTable() string {
 func (x *PendingDropRecord) GetDropId() string {
 	if x != nil {
 		return x.DropId
+	}
+	return ""
+}
+
+func (x *PendingDropRecord) GetQuarantineSchema() string {
+	if x != nil {
+		return x.QuarantineSchema
 	}
 	return ""
 }
@@ -8314,7 +8358,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x12quarantine_enabled\x18\x02 \x01(\bR\x11quarantineEnabled\x12+\n" +
 	"\x11retention_seconds\x18\x03 \x01(\x03R\x10retentionSeconds\x126\n" +
 	"\acleanup\x18\x04 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\acleanup\x124\n" +
-	"\x06expiry\x18\x05 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\x06expiry\"\xa0\x02\n" +
+	"\x06expiry\x18\x05 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\x06expiry\"\xcd\x02\n" +
 	"\x0fPendingDropCopy\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12%\n" +
 	"\x0equarantined_at\x18\x02 \x01(\tR\rquarantinedAt\x12#\n" +
@@ -8324,7 +8368,9 @@ const file_tern_proto_rawDesc = "" +
 	"\x04rows\x18\x06 \x01(\x03R\x04rows\x12\x14\n" +
 	"\x05bytes\x18\a \x01(\x03R\x05bytes\x12\x17\n" +
 	"\adrop_id\x18\b \x01(\tR\x06dropId\x12\x1a\n" +
-	"\brecorded\x18\t \x01(\bR\brecorded\"\xd5\x01\n" +
+	"\brecorded\x18\t \x01(\bR\brecorded\x12+\n" +
+	"\x11quarantine_schema\x18\n" +
+	" \x01(\tR\x10quarantineSchema\"\x84\x02\n" +
 	"\x19RestorePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -8333,7 +8379,8 @@ const file_tern_proto_rawDesc = "" +
 	"\adrop_id\x18\x05 \x01(\tR\x06dropId\x12\x1d\n" +
 	"\n" +
 	"check_only\x18\x06 \x01(\bR\tcheckOnly\x12\x16\n" +
-	"\x06tables\x18\a \x03(\tR\x06tables\"\xa4\x03\n" +
+	"\x06tables\x18\a \x03(\tR\x06tables\x12-\n" +
+	"\x12quarantine_schemas\x18\b \x03(\tR\x11quarantineSchemas\"\xa4\x03\n" +
 	"\x1aRestorePendingDropResponse\x12<\n" +
 	"\arefusal\x18\x01 \x01(\x0e2\".tern.v1.RestorePendingDropRefusalR\arefusal\x12;\n" +
 	"\frefused_copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\vrefusedCopy\x120\n" +
@@ -8344,7 +8391,7 @@ const file_tern_proto_rawDesc = "" +
 	"\ffailed_table\x18\x05 \x01(\tR\vfailedTable\x12(\n" +
 	"\x10log_records_kept\x18\x06 \x03(\tR\x0elogRecordsKept\x12'\n" +
 	"\x0fserver_identity\x18\a \x01(\tR\x0eserverIdentity\x12C\n" +
-	"\x10already_restored\x18\b \x03(\v2\x18.tern.v1.PendingDropCopyR\x0falreadyRestored\"\x90\x02\n" +
+	"\x10already_restored\x18\b \x03(\v2\x18.tern.v1.PendingDropCopyR\x0falreadyRestored\"\xbd\x02\n" +
 	"\x16DropPendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -8353,7 +8400,8 @@ const file_tern_proto_rawDesc = "" +
 	"\rsource_schema\x18\x05 \x01(\tR\fsourceSchema\x12\x14\n" +
 	"\x05table\x18\x06 \x01(\tR\x05table\x12\x17\n" +
 	"\adrop_id\x18\a \x01(\tR\x06dropId\x128\n" +
-	"\x18expected_server_identity\x18\b \x01(\tR\x16expectedServerIdentity\"\xa9\x02\n" +
+	"\x18expected_server_identity\x18\b \x01(\tR\x16expectedServerIdentity\x12+\n" +
+	"\x11quarantine_schema\x18\t \x01(\tR\x10quarantineSchema\"\xa9\x02\n" +
 	"\x17DropPendingDropResponse\x129\n" +
 	"\arefusal\x18\x01 \x01(\x0e2\x1f.tern.v1.DropPendingDropRefusalR\arefusal\x12,\n" +
 	"\x04copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12'\n" +
@@ -8380,10 +8428,11 @@ const file_tern_proto_rawDesc = "" +
 	"\aoutcome\x18\x03 \x01(\x0e2!.tern.v1.SettlePendingDropOutcomeR\aoutcome\x12,\n" +
 	"\x04copy\x18\x04 \x01(\v2\x18.tern.v1.PendingDropCopyR\x04copy\x12\x16\n" +
 	"\x06fenced\x18\x05 \x01(\bR\x06fenced\x12'\n" +
-	"\x0fserver_identity\x18\x06 \x01(\tR\x0eserverIdentity\"B\n" +
+	"\x0fserver_identity\x18\x06 \x01(\tR\x0eserverIdentity\"o\n" +
 	"\x11PendingDropRecord\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12\x17\n" +
-	"\adrop_id\x18\x02 \x01(\tR\x06dropId\"\xc0\x01\n" +
+	"\adrop_id\x18\x02 \x01(\tR\x06dropId\x12+\n" +
+	"\x11quarantine_schema\x18\x03 \x01(\tR\x10quarantineSchema\"\xc0\x01\n" +
 	"\x1ePrunePendingDropRecordsRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +

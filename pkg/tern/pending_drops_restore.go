@@ -76,6 +76,12 @@ func restoreRefusalOf(err error) (ternv1.RestorePendingDropRefusal, *ternv1.Pend
 // target, so no apply runs while it restores. An engine with no quarantine
 // fails with ErrPendingDropsUnsupported.
 func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
+	if schemas := req.GetQuarantineSchemas(); len(schemas) > 0 && len(schemas) != len(req.GetTables()) {
+		// Each schema names the copy of the table at its index, so lists of
+		// different lengths name no set of copies.
+		return nil, fmt.Errorf("restore pending drop %s for database %s: %d quarantine schemas cannot name %d tables",
+			req.GetDropId(), c.config.Database, len(schemas), len(req.GetTables()))
+	}
 	quarantine, err := c.pendingDropQuarantine("restore pending drop")
 	if err != nil {
 		return nil, err
@@ -88,6 +94,8 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 		Schemas:     c.overriddenSchemas(),
 		CheckOnly:   req.GetCheckOnly(),
 		Tables:      req.GetTables(),
+
+		QuarantineSchemas: req.GetQuarantineSchemas(),
 	})
 	var serverIdentity string
 	if result != nil {

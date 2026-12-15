@@ -50,8 +50,11 @@ const (
 
 // PendingDropCopy is one quarantined table.
 type PendingDropCopy struct {
-	// Table is the copy's name in the _pending_drops database.
-	Table string `json:"table"`
+	// QuarantineSchema is the schema that holds the copy, and Table the
+	// copy's name in it. QuarantineSchema is empty from a data plane that
+	// does not report it.
+	QuarantineSchema string `json:"quarantine_schema,omitempty"`
+	Table            string `json:"table"`
 	// DropID is the copy's drop identifier. It is empty for a copy the
 	// quarantine log has no record of, and for one recorded before drop
 	// identifiers existed.

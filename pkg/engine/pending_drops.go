@@ -131,6 +131,10 @@ type RestorePendingDropRequest struct {
 	// Tables, when set, are the quarantine names a check returned. The
 	// restore refuses when the copies it finds are no longer those.
 	Tables []string
+	// QuarantineSchemas are the quarantine schemas of the copies a check
+	// returned, in the order of Tables, so each copy is named by its schema
+	// and table together. Empty from a caller that predates them.
+	QuarantineSchemas []string
 }
 
 // RestorePendingDropResult is what a restore checked or moved.
@@ -177,11 +181,13 @@ type DropPendingDropRequest struct {
 	Database    string
 	Environment string
 	// SourceSchema is the schema the copy came from, as the move reported it,
-	// Table the copy's name in the quarantine, and DropID the drop the
-	// caller expects it to belong to.
-	SourceSchema string
-	Table        string
-	DropID       string
+	// QuarantineSchema and Table where the quarantine holds it, and DropID
+	// the drop the caller expects it to belong to. QuarantineSchema is empty
+	// from a caller that predates it.
+	SourceSchema     string
+	QuarantineSchema string
+	Table            string
+	DropID           string
 	// Retention is how long the deployment keeps a copy, and Cleanup what it
 	// does with one past it. Only PendingDropsCleanupDrops drops.
 	Retention time.Duration
@@ -302,10 +308,12 @@ type SettlePendingDropResult struct {
 }
 
 // PendingDropRecord names one record of a target's quarantine by its copy
-// and the drop the caller expects it to belong to.
+// and the drop the caller expects it to belong to. QuarantineSchema is the
+// schema that holds the copy, empty from a caller that predates it.
 type PendingDropRecord struct {
-	Table  string
-	DropID string
+	QuarantineSchema string
+	Table            string
+	DropID           string
 }
 
 // MaxPrunePendingDropRecords is the most records one prune may name, so one

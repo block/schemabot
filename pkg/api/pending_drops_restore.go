@@ -545,24 +545,24 @@ func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop,
 			return nil, err
 		}
 
-		tables := copyTables(resp.GetCopies())
+		names := copyNames(resp.GetCopies())
 		if covered, ok := servers[resp.GetServerIdentity()]; ok && resp.GetServerIdentity() != "" {
 			switch {
-			case slices.Equal(covered, tables):
+			case slices.Equal(covered, names):
 				s.logger.Info("target reaches the same server and copies as an earlier target; restoring them once",
 					"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target, "drop_id", drop.DropID)
 				checked = append(checked, checkedTarget{target: target, outcome: apitypes.PendingDropRestoreSameServer})
 				continue
-			case slicesOverlap(covered, tables):
+			case slicesOverlap(covered, names):
 				s.logger.Error("two targets on one server cover overlapping copies of a pending drop; nothing was restored",
 					"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target,
-					"drop_id", drop.DropID, "covered", covered, "tables", tables)
+					"drop_id", drop.DropID, "covered", covered, "copies", names)
 				return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 					"%s shares a server with another target of %s/%s, and the two cover some of the same copies of %s, so SchemaBot cannot tell which target restores them. Nothing was restored.",
 					restoreTargetName(target), drop.Database, drop.Environment, drop.DropID)
 			}
 		}
-		servers[resp.GetServerIdentity()] = append(servers[resp.GetServerIdentity()], tables...)
+		servers[resp.GetServerIdentity()] = append(servers[resp.GetServerIdentity()], names...)
 		slices.Sort(servers[resp.GetServerIdentity()])
 		holding++
 		checked = append(checked, checkedTarget{target: target, copies: resp.GetCopies(), outcome: apitypes.PendingDropRestoreRestored})
@@ -613,13 +613,13 @@ func (s *Service) alreadyRestoredTarget(drop pendingDrop, target routing.Executi
 		s.logger.Warn("target answered the check with no copy and no refusal; treating it as holding no copy", attrs...)
 		return checkedTarget{target: target, outcome: apitypes.PendingDropRestoreNoCopy}, false
 	}
-	tables := copyTables(resp.GetAlreadyRestored())
-	if covered, ok := restoredOn[resp.GetServerIdentity()]; ok && resp.GetServerIdentity() != "" && slices.Equal(covered, tables) {
+	names := copyNames(resp.GetAlreadyRestored())
+	if covered, ok := restoredOn[resp.GetServerIdentity()]; ok && resp.GetServerIdentity() != "" && slices.Equal(covered, names) {
 		s.logger.Info("target reaches the same server and restored copies as an earlier target; reporting them once", attrs...)
 		return checkedTarget{target: target, outcome: apitypes.PendingDropRestoreSameServer}, false
 	}
-	restoredOn[resp.GetServerIdentity()] = tables
-	s.logger.Info("an earlier restore renamed the target's copies of the pending drop back", append(attrs, "tables", tables)...)
+	restoredOn[resp.GetServerIdentity()] = names
+	s.logger.Info("an earlier restore renamed the target's copies of the pending drop back", append(attrs, "copies", names)...)
 	return checkedTarget{target: target, restored: resp.GetAlreadyRestored(), outcome: apitypes.PendingDropRestoreAlreadyRestored}, true
 }
 
@@ -703,7 +703,7 @@ func (s *Service) renameOnTarget(ctx context.Context, drop pendingDrop, entry ch
 		return out
 	}
 
-	resp, err := s.restoreOnTarget(ctx, drop, entry.target, &ternv1.RestorePendingDropRequest{Tables: tables})
+	resp, err := s.restoreOnTarget(ctx, drop, entry.target, renameRequest(entry.copies))
 	if err != nil {
 		if isRemoteDeploymentUnavailable(err) {
 			s.logger.Error("could not reach a target to restore its copy of a pending drop; it still holds it", append(attrs, "error", err)...)
@@ -733,7 +733,7 @@ func (s *Service) renameOnTarget(ctx context.Context, drop pendingDrop, entry ch
 	if resp.GetIncomplete() {
 		s.logger.Error("a target restored part of its copies of a pending drop; it still holds the rest",
 			append(attrs, "failed_table", resp.GetFailedTable(), "restored", len(resp.GetCopies()))...)
-		return notRestored(stillHeld(tables, resp.GetCopies()), "the server logs say why a rename failed")
+		return notRestored(stillHeld(entry.copies, resp.GetCopies()), "the server logs say why a rename failed")
 	}
 	out.Outcome = apitypes.PendingDropRestoreRestored
 	return out
@@ -818,7 +818,8 @@ func restoreTargetName(target routing.ExecutionTarget) string {
 	return target.Deployment
 }
 
-// copyTables returns the copies' names, sorted, as a restore names them.
+// copyTables returns the copies' table names, sorted, as a restore reports
+// them.
 func copyTables(copies []*ternv1.PendingDropCopy) []string {
 	tables := make([]string, 0, len(copies))
 	for _, copied := range copies {
@@ -826,6 +827,45 @@ func copyTables(copies []*ternv1.PendingDropCopy) []string {
 	}
 	slices.Sort(tables)
 	return tables
+}
+
+// copyName names a copy by its quarantine schema and table together, which
+// tells apart copies that keep one table name in different quarantine
+// schemas. A copy from a data plane that predates the schema has its table
+// alone.
+func copyName(copied *ternv1.PendingDropCopy) string {
+	if copied.GetQuarantineSchema() == "" {
+		return copied.GetTable()
+	}
+	return copied.GetQuarantineSchema() + "." + copied.GetTable()
+}
+
+// copyNames returns the copies' names, sorted, as a restore compares them.
+func copyNames(copies []*ternv1.PendingDropCopy) []string {
+	names := make([]string, 0, len(copies))
+	for _, copied := range copies {
+		names = append(names, copyName(copied))
+	}
+	slices.Sort(names)
+	return names
+}
+
+// renameRequest names the checked copies a restore renames: each one's table,
+// and its quarantine schema at the same index, so a data plane can tell apart
+// copies that share a table name. Copies from a data plane that predates the
+// schema are named by their tables alone.
+func renameRequest(copies []*ternv1.PendingDropCopy) *ternv1.RestorePendingDropRequest {
+	sorted := slices.Clone(copies)
+	slices.SortFunc(sorted, func(a, b *ternv1.PendingDropCopy) int { return strings.Compare(copyName(a), copyName(b)) })
+	req := &ternv1.RestorePendingDropRequest{}
+	hasSchema := slices.ContainsFunc(sorted, func(copied *ternv1.PendingDropCopy) bool { return copied.GetQuarantineSchema() != "" })
+	for _, copied := range sorted {
+		req.Tables = append(req.Tables, copied.GetTable())
+		if hasSchema {
+			req.QuarantineSchemas = append(req.QuarantineSchemas, copied.GetQuarantineSchema())
+		}
+	}
+	return req
 }
 
 // checkedSourceTable returns the table the checked copies were dropped from.
@@ -841,16 +881,17 @@ func checkedSourceTable(checked []checkedTarget) string {
 	return ""
 }
 
-// stillHeld returns the tables a target was asked to rename that are not among
-// the copies it renamed.
-func stillHeld(tables []string, renamed []*ternv1.PendingDropCopy) []string {
-	done := copyTables(renamed)
+// stillHeld returns the tables of the copies a target was asked to rename
+// that are not among the copies it renamed.
+func stillHeld(asked, renamed []*ternv1.PendingDropCopy) []string {
+	done := copyNames(renamed)
 	var held []string
-	for _, table := range tables {
-		if !slices.Contains(done, table) {
-			held = append(held, table)
+	for _, copied := range asked {
+		if !slices.Contains(done, copyName(copied)) {
+			held = append(held, copied.GetTable())
 		}
 	}
+	slices.Sort(held)
 	return held
 }
 
@@ -860,13 +901,14 @@ func slicesOverlap(a, b []string) bool {
 
 func pendingDropCopyFromProto(copied *ternv1.PendingDropCopy) apitypes.PendingDropCopy {
 	return apitypes.PendingDropCopy{
-		Table:         copied.GetTable(),
-		DropID:        copied.GetDropId(),
-		QuarantinedAt: copied.GetQuarantinedAt(),
-		SourceSchema:  copied.GetSourceSchema(),
-		SourceTable:   copied.GetSourceTable(),
-		ApplyID:       copied.GetApplyIdentifier(),
-		Rows:          copied.GetRows(),
-		Bytes:         copied.GetBytes(),
+		QuarantineSchema: copied.GetQuarantineSchema(),
+		Table:            copied.GetTable(),
+		DropID:           copied.GetDropId(),
+		QuarantinedAt:    copied.GetQuarantinedAt(),
+		SourceSchema:     copied.GetSourceSchema(),
+		SourceTable:      copied.GetSourceTable(),
+		ApplyID:          copied.GetApplyIdentifier(),
+		Rows:             copied.GetRows(),
+		Bytes:            copied.GetBytes(),
 	}
 }
