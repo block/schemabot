@@ -5613,6 +5613,11 @@ func TestPendingDropsConfig(t *testing.T) {
 		assert.Equal(t, time.Minute, retention)
 	})
 
+	t.Run("minimum retention is one minute and no shorter than the poll", func(t *testing.T) {
+		assert.Equal(t, time.Minute, MinPendingDropsRetention, "raising the minimum rejects retentions deployments already run with, so it needs an upgrade note")
+		assert.LessOrEqual(t, PendingDropsClaimInterval, MinPendingDropsRetention, "a retention shorter than the poll expires no copy sooner")
+	})
+
 	t.Run("validate rejects invalid retention", func(t *testing.T) {
 		cfg := ServerConfig{
 			Databases: map[string]DatabaseConfig{

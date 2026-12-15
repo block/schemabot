@@ -671,11 +671,13 @@ func (c *ServerConfig) PendingDropsRetention() (time.Duration, error) {
 }
 
 // MinPendingDropsRetention bounds pending_drops.retention from below. Drivers
-// look for expired copies once per PendingDropsClaimInterval, so a shorter
-// retention would expire no copy sooner. A retention this short lets a test
-// watch a copy expire; a deployment keeps a retention long enough for an
-// operator to notice a wrong drop and restore it.
-const MinPendingDropsRetention = PendingDropsClaimInterval
+// look for expired copies once per PendingDropsClaimInterval, so the poll must
+// not be longer than this minimum: a shorter retention would expire no copy
+// sooner. The minimum is its own value, not the poll's, so changing the poll
+// never rejects a retention that a deployment already runs with. A retention
+// this short lets a test watch a copy expire; a deployment keeps a retention
+// long enough for an operator to notice a wrong drop and restore it.
+const MinPendingDropsRetention = time.Minute
 
 // Default pull budgets, sized to what a pull actually costs.
 //
