@@ -184,6 +184,35 @@ func TestWatchModel_RefusalAfterACuttingOverPollShowsWhy(t *testing.T) {
 	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed: the cutover was refused: a replica is lagging. Press Enter to try again.")
 }
 
+// Once the requested cutover has run and the rollout stops at the next
+// deployment's review gate, the watcher is done with that request. A cutover
+// another operator asks for later, and the apply refuses, is not reported as
+// this watcher's.
+func TestWatchModel_AnotherOperatorsLaterRefusalAfterADeployGateIsNotThisCutovers(t *testing.T) {
+	original := callCutoverAPI
+	t.Cleanup(func() { callCutoverAPI = original })
+	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
+		return &apitypes.ControlResponse{Accepted: true}, nil
+	}
+	waiting, cutting, completed := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.CuttingOver, state.ApplyOperation.Completed
+	poll := func(m WatchModel, progress *apitypes.ProgressResponse) WatchModel {
+		updated, _ := m.Update(parseProgressResult(progress))
+		return updated.(WatchModel)
+	}
+	m := pollRollout(waitingWatchModel(state.Apply.WaitingForCutover), waiting, waiting, "")
+	m = pressEnter(t, m)
+	m = poll(m, withCutoverRequest(twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting), storage.ControlRequestPending))
+	m = poll(m, withCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForDeploy, completed, state.ApplyOperation.WaitingForDeploy), storage.ControlRequestCompleted))
+
+	laterRequest := withCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting), storage.ControlRequestPending)
+	laterRequest.ControlRequests[0].Revision = 2
+	m = poll(m, laterRequest)
+	m = poll(m, withFailedCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting), 2, "a replica is lagging"))
+
+	assert.Empty(t, m.changeGateAnswer)
+	assert.NotContains(t, stripANSI(m.View().Content), "a replica is lagging")
+}
+
 // A failed request is a refusal only once the apply is back to waiting for
 // cutover. A poll that shows one while the apply is still cutting over leaves
 // the footer without a refusal, as the schemabot cutover watch does.

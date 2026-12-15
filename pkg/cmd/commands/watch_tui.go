@@ -410,14 +410,16 @@ func controlErrorText(err error) string {
 // outcome ends the following.
 func (m WatchModel) followRequestedCutover(progress *apitypes.ProgressResponse) WatchModel {
 	m.cutover.observe(progress)
-	if !state.IsState(progress.State, state.Apply.WaitingForCutover) {
-		return m
-	}
-	if req := m.cutover.refusal(progress); req != nil {
-		m.changeGateAnswer = []string{cutoverRequestFailed("✗ The cutover request failed", ui.TerminalSafeInline(req.ErrorMessage)) + ". Press Enter to try again."}
-		m.cutoverTriggered = false
-		m.cutover = nil
-		return m
+	// A failed request is a refusal only once the apply is back to waiting
+	// for cutover. The next turn can also be a deployment's review gate, so
+	// it is checked in every state.
+	if state.IsState(progress.State, state.Apply.WaitingForCutover) {
+		if req := m.cutover.refusal(progress); req != nil {
+			m.changeGateAnswer = []string{cutoverRequestFailed("✗ The cutover request failed", ui.TerminalSafeInline(req.ErrorMessage)) + ". Press Enter to try again."}
+			m.cutoverTriggered = false
+			m.cutover = nil
+			return m
+		}
 	}
 	if m.cutover.nextTurnWaiting(progress) {
 		m.cutoverTriggered = false
