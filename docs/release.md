@@ -138,8 +138,11 @@ notes as the contract.
 Nothing makes an install take the releases in order, either. An install can skip
 from any release straight to the latest one, and in gRPC mode it can roll its
 planes in either order. Every release is built to be safe for that upgrade: a
-change never relies on an earlier release having been rolled out first. The
-release boundaries below keep a rollback decision about one change from dragging
+change never relies on an earlier release having been rolled out first. The one
+exception is a boundary this page names, such as the storage time zone pin in
+[Two planes, and deploy ordering](#two-planes-and-deploy-ordering): builds on
+either side of it must not share storage, so crossing it is a stop-then-start
+rather than a roll. The release boundaries below keep a rollback decision about one change from dragging
 others along; they are never what makes an upgrade safe.
 
 ## Cadence and release boundaries
@@ -168,8 +171,8 @@ before tagging, and look for:
 
 - Storage schema column renames or removals, which follow the rename rules
   below
-- Protobuf or API changes that require the data planes to roll before the control
-  plane image
+- Protobuf or API changes whose new behavior starts only once the data planes
+  run them
 - Config shape changes, where the new binary rejects the deployed config or the
   running binary rejects the new one
 - Data-plane changes that are not backward compatible with the deployed control
@@ -186,10 +189,13 @@ that knows only the old column straight to one that reads only the new one. So
 the release that switches reads to the new column also carries the data into it,
 and every later release keeps doing so, so an upgrade from any earlier release
 finds its rows where the code looks. Decide whether the old column can go from
-the storage itself, never from which tags have rolled out: a drop is safe only
-when no row still holds data only in the old column, and the bootstrap's refusal
-of destructive statements (below) keeps it from running until an operator opts
-in. Keep the contraction step away from unrelated fixes, so an operator can
+the storage itself and the running pods, never from which tags have rolled out:
+a drop is safe only when no row still holds data only in the old column and
+every running pod is on a release that no longer names it, because a pod whose
+code still names the column fails every query on its table. The bootstrap's
+refusal of destructive statements (below) keeps the drop from running until an
+operator opts in; [Retiring a column](./storage-schema.md#retiring-a-column)
+gives the steps. Keep the contraction step away from unrelated fixes, so an operator can
 choose a pre-contraction release without giving up the fix they came for.
 
 ## Two planes, and deploy ordering
@@ -272,9 +278,9 @@ see [MySQL storage sessions run in
 UTC](./configuration.md#mysql-storage-sessions-run-in-utc).
 
 All of which is why mixed versions have to be genuinely tolerable, and the
-additive-only rule is what buys that. A skew window is still a rollout state
-rather than a resting place, so close it rather than letting the planes drift
-several releases apart.
+additive-only rule is what buys that. Outside the boundaries named above, an
+install can stay mixed for as long as it needs to. A skew window still holds
+back whatever the newer plane brings, so close it once the rollout is done.
 
 ## Pre-tag checks
 
