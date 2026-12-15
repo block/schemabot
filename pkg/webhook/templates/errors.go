@@ -571,6 +571,11 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 	return offerSupportChannel(sb.String())
 }
 
+// maxUnmanagedConfigsListed is how many unmanaged schema configs the passing
+// check summary names. The summary is informational, so a reader needs a
+// sample and a count, not every config.
+const maxUnmanagedConfigsListed = 20
+
 // RenderUnmanagedSchemaPassingCheck renders the title and summary of the
 // passing aggregate Check Run for a PR whose schema changes all sit under
 // configs this deployment does not manage. "No schema files changed" would be
@@ -578,7 +583,9 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 // environment names the environment the Check Run covers, empty for a
 // deployment serving every environment. The database names and paths come
 // from the PR's own schemabot.yaml files, so each renders as a code span it
-// cannot break out of.
+// cannot break out of. A PR can declare any number of configs, so the summary
+// names the first maxUnmanagedConfigsListed and counts the rest, which keeps it
+// inside the Check Run text limit GitHub rejects a post over.
 func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSchemaConfigNoticeData) (title, summary string) {
 	scope := "in any environment"
 	title = "No schema changes managed by SchemaBot"
@@ -588,8 +595,15 @@ func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSc
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "This PR changes schema only under paths SchemaBot does not manage %s, so there is nothing to plan or apply %s:\n\n", scope, scope)
-	for _, cfg := range configs {
+	listed := configs
+	if len(listed) > maxUnmanagedConfigsListed {
+		listed = listed[:maxUnmanagedConfigsListed]
+	}
+	for _, cfg := range listed {
 		fmt.Fprintf(&sb, "- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
+	}
+	if omitted := len(configs) - len(listed); omitted > 0 {
+		fmt.Fprintf(&sb, "- and %d more\n", omitted)
 	}
 	return title, sb.String()
 }
