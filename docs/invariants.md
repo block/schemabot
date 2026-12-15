@@ -265,7 +265,11 @@ limit (`pkg/tern/grpc_client.go`), and the PlanetScale engine's re-read of a dep
 deploy call failed, which tracks a deploy that started instead of failing it and reports an
 unknown outcome when PlanetScale did not refuse the deploy and the re-read fails or still reads
 ready (`adoptDeployAfterError`, `pkg/engine/planetscale/branch.go`) and whose failed-apply cleanup
-leaves that deploy request open for the recovery (`pkg/engine/planetscale/apply.go`), with the drive
+leaves that deploy request open for the recovery (`pkg/engine/planetscale/apply.go`), the
+PlanetScale engine's reading of a failed cutover call as an unknown outcome unless PlanetScale
+refused it (`cutoverRefusedByPlanetScale`, `pkg/engine/planetscale/control.go`), which the drive
+holds pending for a bounded window instead of failing (`holdCutoverRequestWithUnknownOutcome`,
+`pkg/tern/control_requests.go`), with the drive
 pausing an unknown outcome for recovery on every engine (`engine.OutcomeUnknownError`,
 `shouldRetryEngineError` in `pkg/tern/local_apply_sequential.go`).
 
