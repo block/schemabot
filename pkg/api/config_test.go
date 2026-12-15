@@ -5598,10 +5598,24 @@ func TestPendingDropsConfig(t *testing.T) {
 		assert.ErrorContains(t, err, "pending_drops.retention")
 	})
 
-	t.Run("non-positive retention rejected", func(t *testing.T) {
-		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Retention: "-1h"}}
-		_, err := cfg.PendingDropsRetention()
-		assert.ErrorContains(t, err, "must be positive")
+	t.Run("retention below the minimum rejected", func(t *testing.T) {
+		for _, retention := range []string{"-1h", "0s", "59s"} {
+			cfg := ServerConfig{PendingDrops: PendingDropsConfig{Retention: retention}}
+			_, err := cfg.PendingDropsRetention()
+			assert.ErrorContains(t, err, "pending_drops.retention must be at least 1m0s, got \""+retention+"\"", "retention %s", retention)
+		}
+	})
+
+	t.Run("minimum retention accepted", func(t *testing.T) {
+		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Retention: "1m"}}
+		retention, err := cfg.PendingDropsRetention()
+		require.NoError(t, err)
+		assert.Equal(t, time.Minute, retention)
+	})
+
+	t.Run("minimum retention is one minute and no shorter than the poll", func(t *testing.T) {
+		assert.Equal(t, time.Minute, MinPendingDropsRetention, "raising the minimum rejects retentions deployments already run with, so it needs an upgrade note")
+		assert.LessOrEqual(t, PendingDropsClaimInterval, MinPendingDropsRetention, "a retention shorter than the poll expires no copy sooner")
 	})
 
 	t.Run("validate rejects invalid retention", func(t *testing.T) {
