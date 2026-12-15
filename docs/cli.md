@@ -1947,7 +1947,9 @@ and exits 130, the status a shell reports for an interrupted process, so a
 script can tell an interrupted watch from an apply that failed. The apply
 itself runs on unaffected. A Ctrl-C that lands before the apply or rollback
 has been submitted ends the command before anything is started, with a notice
-saying so, and the same exit status.
+saying so, and the same exit status. A Ctrl-C at any confirmation prompt also
+exits 130, after the prompt's own cancellation line. Answering anything other
+than `yes`, or closing stdin without an answer, declines the prompt and exits 0.
 
 A Ctrl-C or SIGTERM during the convergence of `storage apply`, during the `init`
 wizard, during the connection checks `init` runs before it registers its
