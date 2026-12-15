@@ -956,13 +956,25 @@ $ schemabot cutover apply-example-73 -e staging
 Keep watching until the state is `Completed`; acceptance alone does not mean
 the swap has finished.
 
-When a rollout runs one cutover per command, the watch ends once that
-deployment's cutover is done and the apply is waiting for the next one. It
-prints the command that runs the next cutover. If the apply refused the
-cutover, the command fails, says why the cutover did not run, and names the
-command to try again. In a PlanetScale revert window,
-it prints the `revert` and `skip-revert` commands once and keeps watching until
-the window closes.
+On an apply started with `--defer-cutover` under `cutover_policy: barrier` or
+`parallel`, each `schemabot cutover` runs the cutover of every deployment whose
+turn it is. Once those have all run and the next deployment waits, the command
+stops watching and prints the command for the next cutover:
+
+```console
+To run the cutover for eu:
+  schemabot cutover apply-example-73 -e staging
+```
+
+It does the same when the next deployment's deploy request is ready for
+review. Without `--defer-cutover`, SchemaBot runs the next cutover itself and
+the command keeps watching.
+
+When the cutover opens a revert window, the command prints the `revert` and
+`skip-revert` commands once and keeps watching until the window closes. When a
+deployment fails under `on_failure: pause`, the command prints the `release`
+command and exits with an error. If the apply refused the cutover, the command
+fails, says why the cutover did not run, and names the command to try again.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
