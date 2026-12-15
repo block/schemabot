@@ -287,12 +287,12 @@ findings, each with output examples.
 
 ```console
 $ schemabot status -e staging
-1 active schema change
+1 active apply
 
   APPLY ID          DATABASE  ENV      STATE    STARTED         SOURCE
   apply-example-73  shop      staging  Running  10 minutes ago  https://github.com/acme/store/pull/42
 
-Recent schema changes
+Recent applies
 3 total: 2 Completed · 1 Failed
 
   APPLY ID          DATABASE  ENV      STATE      STARTED      SOURCE
@@ -335,8 +335,7 @@ quarantine holds for a database in one environment:
 
 ```console
 $ schemabot pending-drops -d orders -e staging
-Pending drops on the server for orders (staging): 2 quarantined tables
-The quarantine belongs to the server, so it can hold other databases' tables.
+Pending drops on the server that hosts orders (staging): 2 quarantined tables
 
   20261208143022123_refunds
     ID:          drop-3e9b0c7d21a4f586
@@ -349,14 +348,16 @@ The quarantine belongs to the server, so it can hold other databases' tables.
   20261201090000000__line_items_new
     Source:      not recorded
     Quarantined: 7 days ago
-    Expires:     due now (2026-12-08 09:00 UTC). The cleaner drops it on its next pass.
+    Expires:     due now (2026-12-08 09:00 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.
     Size:        ~0 rows, ~16.4 KB
 ```
 
 `Source` and `Apply` come from the quarantine log. A copy with no log row, such
-as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
-past retention, `Expires` says whether the cleaner drops it, keeps it in
-dry-run mode, or does not reap this target. The quarantine belongs to the
+as a cancelled apply's shadow table that a release from before cancels dropped
+their copies quarantined, shows `not recorded`. Once a copy is
+past retention, `Expires` says whether the control plane drops it or keeps it
+in dry-run mode. A copy no control plane recorded is one SchemaBot never
+drops, so `Expires` says to drop it by hand. The quarantine belongs to the
 server, so the list shows every database's copies there, and targets that
 share a server list the same copies under each target's own count. Pass `--json` for the same
 list in a script. The list covers databases whose engine quarantines dropped tables, which today is MySQL.
@@ -954,6 +955,25 @@ $ schemabot cutover apply-example-73 -e staging
 
 Keep watching until the state is `Completed`; acceptance alone does not mean
 the swap has finished.
+
+On an apply started with `--defer-cutover` under `cutover_policy: barrier` or
+`parallel`, each `schemabot cutover` runs the cutover of every deployment whose
+turn it is. Once those have all run and the next deployment waits, the command
+stops watching and prints the command for the next cutover:
+
+```console
+To run the cutover for eu:
+  schemabot cutover apply-example-73 -e staging
+```
+
+It does the same when the next deployment's deploy request is ready for
+review. Without `--defer-cutover`, SchemaBot runs the next cutover itself and
+the command keeps watching.
+
+When the cutover opens a revert window, the command prints the `revert` and
+`skip-revert` commands once and keeps watching until the window closes. When a
+deployment fails under `on_failure: pause`, the command prints the `release`
+command and exits with an error.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys

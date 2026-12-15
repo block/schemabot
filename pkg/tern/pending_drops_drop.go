@@ -68,6 +68,7 @@ var dropRefusals = []struct {
 	{engine.ErrPendingDropCleanupDryRun, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN},
 	{engine.ErrPendingDropCleanupRunning, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING},
 	{engine.ErrPendingDropServerChanged, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED},
+	{engine.ErrPendingDropRestored, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED},
 }
 
 // dropRefusalOf returns the refusal err reports and the copy it is about, or
@@ -107,8 +108,8 @@ func engineCleanup(cleanup ternv1.PendingDropsCleanup) engine.PendingDropsCleanu
 // DropPendingDrop drops one expired copy from the quarantine of the server
 // this client executes against, through its engine, under this deployment's
 // own pending drops policy: the retention and expiry its metadata reports,
-// never values the caller sends. Expiry, not the cleaner's mode for this
-// target, decides, because cleaners skip the recorded copies a drop names.
+// never values the caller sends. The expiry policy decides, not the cleanup
+// mode, which describes a background cleaner that no longer runs.
 // The client cannot see a control plane's leases, so the caller must hold the
 // drop's lease for the whole call. A request that names no copy fails with
 // ErrInvalidPendingDropDropRequest before the target is opened, and an engine
@@ -130,7 +131,7 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 		// tell a copy's expiry against, so it drops nothing.
 		c.logger.Warn("refused to drop a pending drop: the deployment drops expired copies but reports no retention",
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(), "quarantine_table", req.GetTable())
-		return nil, fmt.Errorf("drop pending drop %s for database %s: the deployment reports no pending drops retention", req.GetTable(), c.config.Database)
+		return &ternv1.DropPendingDropResponse{Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION}, nil
 	}
 	result, err := quarantine.DropPendingDrop(ctx, &engine.DropPendingDropRequest{
 		Credentials:  c.credentials(),
@@ -152,16 +153,17 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 		c.logger.Info("refused to drop pending drop",
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
 			"quarantine_table", req.GetTable(), "source_schema", req.GetSourceSchema(), "refusal", refusal.String(), "reason", err)
-		return &ternv1.DropPendingDropResponse{Refusal: refusal, Copy: about, ServerIdentity: serverIdentity}, nil
+		return &ternv1.DropPendingDropResponse{Refusal: refusal, Copy: about, ServerIdentity: serverIdentity, RetentionSeconds: int64(retention.Seconds())}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("drop pending drop %s for database %s: %w", req.GetTable(), c.config.Database, err)
 	}
 	return &ternv1.DropPendingDropResponse{
-		Copy:           pendingDropCopyProto(result.Copy),
-		AlreadyDropped: result.AlreadyDropped,
-		LogRecordKept:  result.LogRecordKept,
-		ServerIdentity: serverIdentity,
+		Copy:             pendingDropCopyProto(result.Copy),
+		AlreadyDropped:   result.AlreadyDropped,
+		LogRecordKept:    result.LogRecordKept,
+		ServerIdentity:   serverIdentity,
+		RetentionSeconds: int64(retention.Seconds()),
 	}, nil
 }
 

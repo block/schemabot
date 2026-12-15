@@ -569,7 +569,7 @@ func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop,
 	}
 	if holding == 0 && alreadyRestored == 0 {
 		return nil, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
-			"No target of %s/%s holds a copy of %s any more. The cleaner may have dropped them. Run 'schemabot pending-drops -d %s -e %s' to list them.",
+			"No target of %s/%s holds a copy of %s any more. They may have expired. Run 'schemabot pending-drops -d %s -e %s' to list them.",
 			drop.Database, drop.Environment, drop.DropID, drop.Database, drop.Environment)
 	}
 	return checked, nil
@@ -782,7 +782,7 @@ func checkRefusalError(drop pendingDrop, target routing.ExecutionTarget, refusal
 			"The copies of %s on %s changed during the check. Nothing was restored. Run the same command again.", drop.DropID, on)
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"The pending drops cleaner is running on %s. Nothing was restored. Try again in a minute.", on)
+			"Another pending drops operation holds the lock on %s. Nothing was restored. Try again in a minute.", on)
 	default:
 		return fmt.Errorf("check pending drop %s for %s/%s on %s: target refused with unknown reason %s", drop.DropID, drop.Database, drop.Environment, on, refusal)
 	}
@@ -803,7 +803,7 @@ func renameRefusalReason(refusal ternv1.RestorePendingDropRefusal) string {
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS:
 		return "a table took the source name after the check"
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
-		return "the cleaner was running"
+		return "another pending drops operation held the lock"
 	default:
 		return "the server logs say why the target refused the restore"
 	}

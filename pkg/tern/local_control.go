@@ -2720,6 +2720,10 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 			refused = append(refused, err)
 			continue
 		}
+		if err := copies.afterWrite(ctx, task); err != nil {
+			c.logger.Error("settled a DROP task during a control operation but could not finish its settle on the target",
+				append(task.LogAttrs(), "target_state", newState, "error", err)...)
+		}
 
 		stoppedCount++
 	}
@@ -3153,6 +3157,10 @@ func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *sto
 	if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, state.Task.Completed,
 		fmt.Sprintf("Task %s completed on the engine before the %s took effect", task.TaskIdentifier, operation)); err != nil {
 		return fmt.Errorf("settle task %s completed after the engine rejected the %s as already completed: %w", task.TaskIdentifier, operation, err)
+	}
+	if err := copies.afterWrite(ctx, task); err != nil {
+		c.logger.Error("completed a DROP task the engine reported already completed but could not finish its settle on the target",
+			append(task.LogAttrs(), "operation", operation, "error", err)...)
 	}
 	return nil
 }

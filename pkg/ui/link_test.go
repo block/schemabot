@@ -209,6 +209,7 @@ func TestTerminalSafeLine(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tc.want, TerminalSafeLine(tc.in))
+			assert.Equal(t, tc.in == tc.want, PrintsAsSent(tc.in), "PrintsAsSent holds exactly when the line prints unchanged")
 		})
 	}
 }

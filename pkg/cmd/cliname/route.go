@@ -5,7 +5,8 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-	"unicode"
+
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // The route is the set of global flags that selected the control plane this
@@ -118,10 +119,12 @@ func passesFlag(args []string, name string) bool {
 
 // renderFlag renders a routing flag for a shell. A value that starts with a
 // hyphen, or is empty, is joined with "=", since the CLI's parser reads a
-// separate hyphen-leading word as another flag. A value holding a control
-// character has no portable shell spelling, so it is reported as unrenderable.
+// separate hyphen-leading word as another flag. A value that would not print
+// as sent, because it holds a control or bidi rune, has no portable shell
+// spelling and would show the reader a different value, so it is reported as
+// unrenderable.
 func renderFlag(flag Flag) (string, bool) {
-	if strings.ContainsFunc(flag.Value, unicode.IsControl) {
+	if !ui.PrintsAsSent(flag.Value) {
 		return "", false
 	}
 	value := shellEscape(flag.Value)

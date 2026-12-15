@@ -19,8 +19,8 @@ var ErrQuarantineNameTaken = errors.New("the quarantine schema name is already r
 // createPostgresLogTableSQL creates the PostgreSQL quarantine log. It lives
 // in the _pending_drops schema, which holds nothing else: each quarantined
 // table has a schema of its own (QuarantineSchemaName), and the log's schema
-// name lacks the trailing underscore of QuarantineSchemaPrefix, so the
-// cleaner never takes it for a quarantine.
+// name lacks the trailing underscore of QuarantineSchemaPrefix, so it is never
+// taken for a quarantine.
 var createPostgresLogTableSQL = "CREATE TABLE IF NOT EXISTS " + pgx.Identifier{Database, LogTable}.Sanitize() + ` (
   quarantine_schema text PRIMARY KEY,
   source_schema text NOT NULL,
@@ -49,8 +49,7 @@ const sqlstateUniqueViolation = "23505"
 // Record before the move, for the reason RecordQuarantines gives: a move
 // whose COMMIT outcome is unknown may have landed, and the record is what
 // says which apply put the table there. A record whose move never landed
-// names a schema that does not exist, which the cleaner prunes once its
-// retention has passed.
+// names a schema that does not exist, which every reader checks for.
 //
 // Recording the same quarantine again for the same apply and source is
 // accepted, so a retry after an ambiguous failure converges on one record. A
@@ -111,7 +110,7 @@ func addPostgresRecordedColumn(ctx context.Context, pool *pgxpool.Pool) error {
 
 // postgresLogHasRecordedSQL reports whether the PostgreSQL log has the
 // recorded mark. It reads the catalog rather than information_schema, which
-// hides a column the role cannot access: a mark the cleaner cannot read must
+// hides a column the role cannot access: a mark a reader cannot see must
 // fail the read of the log, not be taken for absent.
 const postgresLogHasRecordedSQL = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a" +
 	" JOIN pg_catalog.pg_class c ON c.oid = a.attrelid" +
