@@ -35,13 +35,50 @@ const startOutcomeUnknownWindow = cutoverOutcomeUnknownWindow
 
 // startOutcomeUnconfirmedMessage answers a start request whose outcome was
 // still unknown when the window closed. It does not claim the start failed.
-var startOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the start: the data plane did not answer for %d minutes after it was sent. The schema change's progress shows whether it resumed. If it is still stopped, run start again.", int(startOutcomeUnknownWindow.Minutes()))
+var startOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the start: the data plane had not confirmed it %d minutes after it was sent. The schema change's progress shows whether it resumed. If it is still stopped, run start again.", int(startOutcomeUnknownWindow.Minutes()))
+
+// startOutcomeStampTimeout bounds the write that stamps a lost start answer.
+// The write does not inherit the drive's cancellation, since a send most often
+// loses its answer because the drive's context ended, and the next claim
+// relies on the stamp to read progress before it sends again.
+const startOutcomeStampTimeout = 10 * time.Second
 
 // unansweredRemoteStart is a start send that ended without a verdict.
 type unansweredRemoteStart struct {
-	apply    *storage.Apply
-	request  *storage.ApplyControlRequest
-	remoteID string
+	apply   *storage.Apply
+	request *storage.ApplyControlRequest
+	// operationID is the operation the drive sending the start owns, 0 for a
+	// whole-apply drive. It keys the stamp, because a rollout's start request
+	// is shared by its operations and each gets its own window.
+	operationID int64
+	remoteID    string
+}
+
+// startSend is the unansweredRemoteStart for a start the drive with scope
+// sends for request.
+func startSend(apply *storage.Apply, scope applyTaskScope, request *storage.ApplyControlRequest, remoteID string) unansweredRemoteStart {
+	return unansweredRemoteStart{apply: apply, request: request, operationID: scope.applyOperationID, remoteID: remoteID}
+}
+
+// startAnswered records that a start send was answered, which ends the run of
+// lost answers its stamp measured.
+func (c *GRPCClient) startAnswered(ctx context.Context, send unansweredRemoteStart) error {
+	return clearOutcomeUnknown(ctx, c.storage, send.apply, send.request, send.operationID, c.applyLogger(send.apply))
+}
+
+// holdStartWhileProgressUnreadable keeps the window running when the progress
+// read that precedes a re-send fails after an earlier send lost its answer.
+// held is false when no earlier send lost its answer, so the caller handles
+// the failed read as before.
+func (c *GRPCClient) holdStartWhileProgressUnreadable(ctx context.Context, send unansweredRemoteStart, progressErr error) (held bool, err error) {
+	since, err := send.request.CutoverOutcomeUnknownSince(send.operationID)
+	if err != nil {
+		return true, fmt.Errorf("read when the start of apply %s lost its answer: %w", send.apply.ApplyIdentifier, err)
+	}
+	if since.IsZero() {
+		return false, nil
+	}
+	return true, c.holdUnansweredRemoteStart(ctx, send, fmt.Errorf("read progress of remote apply %s after a start that lost its answer: %w", send.remoteID, progressErr))
 }
 
 // holdUnansweredRemoteStart keeps a start request pending after a send whose
@@ -55,13 +92,16 @@ type unansweredRemoteStart struct {
 func (c *GRPCClient) holdUnansweredRemoteStart(ctx context.Context, send unansweredRemoteStart, sendErr error) error {
 	apply := send.apply
 	logger := c.applyLogger(apply)
-	since, err := send.request.CutoverOutcomeUnknownSince(0)
+	since, err := send.request.CutoverOutcomeUnknownSince(send.operationID)
 	if err != nil {
 		return fmt.Errorf("start gRPC apply %s remote %s: %w; %w", apply.ApplyIdentifier, send.remoteID, sendErr, err)
 	}
 	if since.IsZero() {
 		since = time.Now()
-		if err := stampOutcomeUnknown(ctx, c.storage, apply, send.request, 0, since, logger); err != nil {
+		stampCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startOutcomeStampTimeout)
+		err := stampOutcomeUnknown(stampCtx, c.storage, apply, send.request, send.operationID, since, logger)
+		cancel()
+		if err != nil {
 			return fmt.Errorf("start gRPC apply %s remote %s: %w; %w", apply.ApplyIdentifier, send.remoteID, sendErr, err)
 		}
 	}
@@ -74,8 +114,12 @@ func (c *GRPCClient) holdUnansweredRemoteStart(ctx context.Context, send unanswe
 	}
 	logger.ErrorContext(ctx, "pending start request outcome could not be confirmed within the window; the request is settled as unconfirmed",
 		append(attrs, "unknown_for", unknownFor, "window", startOutcomeUnknownWindow)...)
-	if err := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, startOutcomeUnconfirmedMessage, send.remoteID); err != nil {
-		return err
+	settled, err := settleControlRequestRevisionIfCurrent(ctx, c.storage, logger, apply, send.request, storage.ControlRequestFailed, startOutcomeUnconfirmedMessage, send.remoteID)
+	if err != nil {
+		return fmt.Errorf("start gRPC apply %s remote %s: settle the request as unconfirmed: %w", apply.ApplyIdentifier, send.remoteID, err)
+	}
+	if !settled {
+		return fmt.Errorf("start gRPC apply %s remote %s: outcome unknown, and the request was settled or re-armed by another command: %w", apply.ApplyIdentifier, send.remoteID, sendErr)
 	}
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, startOutcomeUnconfirmedMessage, "", "")
 	return fmt.Errorf("start gRPC apply %s remote %s: %s", apply.ApplyIdentifier, send.remoteID, startOutcomeUnconfirmedMessage)
@@ -107,16 +151,45 @@ func (c *GRPCClient) startRemoteDeferredDeploy(ctx context.Context, scope applyT
 		}
 		return fmt.Errorf("start gRPC deferred deploy %s: %w", apply.ApplyIdentifier, err)
 	}
-	return nil
+	return c.startAnswered(ctx, send)
+}
+
+// failStartOnDefiniteProgressAnswer fails the start request when the progress
+// read after a lost start answers definitely that there is nothing to start: the
+// data plane has no such apply, or no schema change is active on it. Waiting
+// out the window would end in a message that the data plane did not confirm,
+// although it answered. failed is false for any other answer.
+func (c *GRPCClient) failStartOnDefiniteProgressAnswer(ctx context.Context, send unansweredRemoteStart, resp *ternv1.ProgressResponse, progressErr error) (failed bool, err error) {
+	var reason string
+	switch {
+	case status.Code(progressErr) == codes.NotFound:
+		reason = fmt.Sprintf("the data plane has no remote apply %s, so the start was not carried out", send.remoteID)
+	case progressErr == nil && resp.State == ternv1.State_STATE_NO_ACTIVE_CHANGE:
+		reason = fmt.Sprintf("remote apply %s has no active schema change, so the start was not carried out", send.remoteID)
+	default:
+		return false, nil
+	}
+	c.applyLogger(send.apply).WarnContext(ctx, "progress read after a lost start answer shows there is nothing to start; failing the start request",
+		append(send.apply.MutableLogAttrs(), "requested_by", controlRequestCaller(send.request), "remote_apply_id", send.remoteID, "reason", reason, "error", progressErr)...)
+	settled, err := settleControlRequestRevisionIfCurrent(ctx, c.storage, c.applyLogger(send.apply), send.apply, send.request, storage.ControlRequestFailed, reason, send.remoteID)
+	if err != nil {
+		return true, err
+	}
+	if !settled {
+		return true, fmt.Errorf("start gRPC deferred deploy %s: %s, and the request was settled or re-armed by another command", send.apply.ApplyIdentifier, reason)
+	}
+	c.logApplyWarning(ctx, send.apply, reason)
+	return true, fmt.Errorf("start gRPC deferred deploy %s: %s", send.apply.ApplyIdentifier, reason)
 }
 
 // priorDeferredDeployStartTook reports whether the data plane took an earlier
 // send of the start whose answer was lost. A request with no lost answer has
-// no earlier send to read. A progress read that fails, or answers with a state
+// no earlier send to read. A progress read that shows there is nothing to
+// start fails the request. One that fails otherwise, or answers with a state
 // SchemaBot cannot map, leaves the outcome unknown and counts against the
 // window.
 func (c *GRPCClient) priorDeferredDeployStartTook(ctx context.Context, scope applyTaskScope, send unansweredRemoteStart) (bool, error) {
-	since, err := send.request.CutoverOutcomeUnknownSince(0)
+	since, err := send.request.CutoverOutcomeUnknownSince(send.operationID)
 	if err != nil {
 		return false, fmt.Errorf("read when the start of apply %s lost its answer: %w", send.apply.ApplyIdentifier, err)
 	}
@@ -124,6 +197,9 @@ func (c *GRPCClient) priorDeferredDeployStartTook(ctx context.Context, scope app
 		return false, nil
 	}
 	resp, err := c.remoteProgress(ctx, send.apply, scope, send.remoteID)
+	if failed, failErr := c.failStartOnDefiniteProgressAnswer(ctx, send, resp, err); failed {
+		return false, failErr
+	}
 	if err != nil {
 		return false, c.holdUnansweredRemoteStart(ctx, send, fmt.Errorf("read progress of remote apply %s after a start that lost its answer: %w", send.remoteID, err))
 	}

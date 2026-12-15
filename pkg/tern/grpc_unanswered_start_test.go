@@ -297,7 +297,7 @@ func resumeStoppedTasklessOperation(t *testing.T, server *capturingTernServer, r
 		Environment:     "staging",
 		State:           state.Apply.Running,
 	}
-	operationID := int64(66)
+	operationID := tasklessStartOperationID
 	vschema := `{"sharded":true}`
 	operations := &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
 		operationID: {
@@ -338,6 +338,10 @@ func resumeStoppedTasklessOperation(t *testing.T, server *capturingTernServer, r
 	return controlRequests, operations, err
 }
 
+// tasklessStartOperationID is the stopped task-less operation resumeStoppedTasklessOperation
+// drives. Its drive keys the lost-answer window by it.
+const tasklessStartOperationID = int64(66)
+
 func pendingStartRequest() *storage.ApplyControlRequest {
 	return &storage.ApplyControlRequest{
 		ID:          1,
@@ -365,7 +369,7 @@ func TestGRPCClient_TasklessOperationStartThatLosesItsAnswerStaysPending(t *test
 	assert.Equal(t, 1, server.getStartCalls())
 	assert.Equal(t, state.ApplyOperation.Stopped, operations.ops[66].State, "the operation is not changed while the start may have taken")
 	assert.Equal(t, storage.ControlRequestPending, controlRequests.requests[0].Status)
-	since, err := controlRequests.requests[0].CutoverOutcomeUnknownSince(0)
+	since, err := controlRequests.requests[0].CutoverOutcomeUnknownSince(tasklessStartOperationID)
 	require.NoError(t, err)
 	assert.False(t, since.IsZero(), "the first lost answer is stamped on the request")
 }
@@ -378,7 +382,7 @@ func TestGRPCClient_TasklessOperationStartThatStaysUnansweredSettlesAfterTheWind
 		startErr:         status.Error(codes.Unavailable, "answer lost"),
 	}
 	request := pendingStartRequest()
-	metadata, err := request.WithCutoverOutcomeUnknownSince(0, time.Now().Add(-startOutcomeUnknownWindow-time.Minute))
+	metadata, err := request.WithCutoverOutcomeUnknownSince(tasklessStartOperationID, time.Now().Add(-startOutcomeUnknownWindow-time.Minute))
 	require.NoError(t, err)
 	request.Metadata = metadata
 
@@ -400,4 +404,219 @@ func TestGRPCClient_TasklessOperationStartRefusedByTheDataPlaneFailsAtOnce(t *te
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "outcome unknown")
 	assert.Equal(t, storage.ControlRequestFailed, controlRequests.requests[0].Status)
+}
+
+// stampStartAnswerLost records that a send of request for operationID lost
+// its answer age ago.
+func stampStartAnswerLost(t *testing.T, request *storage.ApplyControlRequest, operationID int64, age time.Duration) {
+	t.Helper()
+	metadata, err := request.WithCutoverOutcomeUnknownSince(operationID, time.Now().Add(-age))
+	require.NoError(t, err)
+	request.Metadata = metadata
+}
+
+// startTimelineMessages is what the apply's timeline shows.
+func startTimelineMessages(client *GRPCClient) []string {
+	var messages []string
+	for _, log := range client.storage.(*mockStorage).logs.logs {
+		messages = append(messages, log.Message)
+	}
+	return messages
+}
+
+// After a start loses its answer, the next drive reads the data plane's
+// progress before it sends the start again. When that read fails too, the
+// outcome is still unknown: the request stays pending inside the window, and
+// once the window closes it settles as unconfirmed and the timeline says so,
+// instead of the apply staying claimed until the data plane answers.
+func TestGRPCClient_ResumeApplyStartWithProgressUnreadableCountsAgainstTheWindow(t *testing.T) {
+	tests := []struct {
+		name          string
+		lostFor       time.Duration
+		wantStatus    storage.ControlRequestStatus
+		wantErr       string
+		wantTimeline  bool
+		wantErrorText string
+	}{
+		{name: "inside the window", lostFor: time.Minute, wantStatus: storage.ControlRequestPending, wantErr: "outcome unknown, request left pending"},
+		{name: "window closed", lostFor: startOutcomeUnknownWindow + time.Minute, wantStatus: storage.ControlRequestFailed, wantErr: "could not confirm the start", wantTimeline: true, wantErrorText: startOutcomeUnconfirmedMessage},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &capturingTernServer{progressErr: status.Error(codes.Unavailable, "data plane down")}
+			client, apply, applies, controlRequests, cleanup := newStoppedStartApply(t, server)
+			defer cleanup()
+			stampStartAnswerLost(t, controlRequests.requests[0], 0, tt.lostFor)
+
+			err := client.ResumeApply(t.Context(), apply)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Equal(t, 0, server.getStartCalls(), "nothing is sent while the data plane's progress cannot be read")
+			assert.Equal(t, state.Apply.Running, applies.apply.State)
+			assert.Equal(t, tt.wantStatus, controlRequests.requests[0].Status)
+			assert.Equal(t, tt.wantErrorText, controlRequests.requests[0].ErrorMessage)
+			if tt.wantTimeline {
+				assert.Contains(t, startTimelineMessages(client), startOutcomeUnconfirmedMessage)
+			} else {
+				assert.NotContains(t, startTimelineMessages(client), startOutcomeUnconfirmedMessage)
+			}
+		})
+	}
+}
+
+func TestGRPCClient_TasklessOperationStartWithProgressUnreadableSettlesAfterTheWindow(t *testing.T) {
+	server := &capturingTernServer{
+		remoteApplyID: "remote-vschema-start-unanswered",
+		progressErr:   status.Error(codes.Unavailable, "data plane down"),
+	}
+	request := pendingStartRequest()
+	stampStartAnswerLost(t, request, tasklessStartOperationID, startOutcomeUnknownWindow+time.Minute)
+
+	controlRequests, operations, err := resumeStoppedTasklessOperation(t, server, []*storage.ApplyControlRequest{request})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not confirm the start")
+	assert.Equal(t, 0, server.getStartCalls())
+	assert.Equal(t, state.ApplyOperation.Stopped, operations.ops[tasklessStartOperationID].State)
+	assert.Equal(t, storage.ControlRequestFailed, controlRequests.requests[0].Status)
+	assert.Equal(t, startOutcomeUnconfirmedMessage, controlRequests.requests[0].ErrorMessage)
+}
+
+// An operator who re-issues start while a send is in flight re-arms the row
+// for a new command. When the window closes for the old send, the drive leaves
+// the new command pending for its own evaluation and writes nothing to the
+// timeline for it.
+func TestGRPCClient_StartWindowCloseLeavesACommandReArmedDuringTheSend(t *testing.T) {
+	server := &capturingTernServer{
+		progressState:    ternv1.State_STATE_STOPPED,
+		progressStateSet: true,
+		progressTables:   stoppedUsersProgress(),
+	}
+	client, apply, _, controlRequests, cleanup := newStoppedStartApply(t, server)
+	defer cleanup()
+	stampStartAnswerLost(t, controlRequests.requests[0], 0, startOutcomeUnknownWindow+time.Minute)
+	server.startHook = func(int) error {
+		controlRequests.requests[0].Revision++
+		return status.Error(codes.Unavailable, "answer lost")
+	}
+
+	err := client.ResumeApply(t.Context(), apply)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "re-armed by another command")
+	assert.Equal(t, storage.ControlRequestPending, controlRequests.requests[0].Status)
+	assert.Empty(t, controlRequests.requests[0].ErrorMessage)
+	assert.NotContains(t, startTimelineMessages(client), startOutcomeUnconfirmedMessage)
+}
+
+// A rollout's operations share one start request, and each operation's drive
+// measures its own window. Another operation's expired stamp does not settle
+// the request for this one, which records its own lost answer.
+func TestGRPCClient_TasklessOperationStartKeepsItsOwnWindow(t *testing.T) {
+	server := &capturingTernServer{
+		remoteApplyID:    "remote-vschema-start-unanswered",
+		progressState:    ternv1.State_STATE_STOPPED,
+		progressStateSet: true,
+		startErr:         status.Error(codes.Unavailable, "answer lost"),
+	}
+	const siblingOperationID = int64(99)
+	request := pendingStartRequest()
+	stampStartAnswerLost(t, request, siblingOperationID, startOutcomeUnknownWindow+time.Minute)
+
+	controlRequests, _, err := resumeStoppedTasklessOperation(t, server, []*storage.ApplyControlRequest{request})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outcome unknown, request left pending")
+	assert.Equal(t, storage.ControlRequestPending, controlRequests.requests[0].Status)
+	own, err := controlRequests.requests[0].CutoverOutcomeUnknownSince(tasklessStartOperationID)
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now(), own, time.Minute, "this operation's lost answer starts its own window")
+	sibling, err := controlRequests.requests[0].CutoverOutcomeUnknownSince(siblingOperationID)
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now().Add(-startOutcomeUnknownWindow-time.Minute), sibling, time.Minute, "the other operation's stamp is left as it was")
+}
+
+// An answered start ends the run of lost answers, so its stamp is cleared and
+// a later lost answer starts a fresh window.
+func TestGRPCClient_TasklessOperationStartAnsweredClearsTheLostAnswer(t *testing.T) {
+	server := &capturingTernServer{
+		remoteApplyID:    "remote-vschema-start-unanswered",
+		progressState:    ternv1.State_STATE_STOPPED,
+		progressStateSet: true,
+	}
+	request := pendingStartRequest()
+	stampStartAnswerLost(t, request, tasklessStartOperationID, time.Minute)
+
+	controlRequests, _, err := resumeStoppedTasklessOperation(t, server, []*storage.ApplyControlRequest{request})
+	require.NoError(t, err)
+	assert.Equal(t, 1, server.getStartCalls())
+	since, err := controlRequests.requests[0].CutoverOutcomeUnknownSince(tasklessStartOperationID)
+	require.NoError(t, err)
+	assert.True(t, since.IsZero(), "the answered send clears the record of the lost one")
+}
+
+// After a deferred deploy start loses its answer, a progress read that fails,
+// or answers with a state SchemaBot cannot map, does not show whether the
+// start took. The request stays pending and the start is not sent again, since
+// a second start of a deploy that already began is refused as not ready.
+func TestGRPCClient_DeferredDeployStartAfterALostAnswerHoldsWhileProgressIsUnclear(t *testing.T) {
+	tests := []struct {
+		name   string
+		server *capturingTernServer
+	}{
+		{name: "progress read fails", server: &capturingTernServer{progressErr: status.Error(codes.Unavailable, "data plane down")}},
+		{name: "progress state is unmapped", server: &capturingTernServer{progressState: ternv1.State(999), progressStateSet: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, cleanup := testCapturingGRPCClient(t, tt.server)
+			defer cleanup()
+			apply, applies, controlRequests := newDeferredDeployStartApply(client)
+			stampStartAnswerLost(t, controlRequests.requests[0], 0, time.Minute)
+
+			err := client.processPendingStartControlRequest(t.Context(), apply, wholeApplyTaskScope())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "outcome unknown, request left pending")
+			assert.Equal(t, 0, tt.server.getStartCalls())
+			assert.Equal(t, state.Apply.WaitingForDeploy, applies.apply.State)
+			assert.Equal(t, storage.ControlRequestPending, controlRequests.requests[0].Status)
+		})
+	}
+}
+
+// After a deferred deploy start loses its answer, a progress read that shows
+// there is nothing to start is a definite answer. The request fails at once
+// with the reason instead of waiting out the window for a message that says
+// the data plane never confirmed.
+func TestGRPCClient_DeferredDeployStartAfterALostAnswerFailsWhenNothingIsLeftToStart(t *testing.T) {
+	tests := []struct {
+		name   string
+		server *capturingTernServer
+		want   string
+	}{
+		{
+			name:   "data plane has no such apply",
+			server: &capturingTernServer{progressErr: status.Error(codes.NotFound, "no such apply")},
+			want:   "the data plane has no remote apply",
+		},
+		{
+			name:   "no schema change is active",
+			server: &capturingTernServer{progressState: ternv1.State_STATE_NO_ACTIVE_CHANGE, progressStateSet: true},
+			want:   "has no active schema change",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, cleanup := testCapturingGRPCClient(t, tt.server)
+			defer cleanup()
+			apply, applies, controlRequests := newDeferredDeployStartApply(client)
+			stampStartAnswerLost(t, controlRequests.requests[0], 0, time.Minute)
+
+			err := client.processPendingStartControlRequest(t.Context(), apply, wholeApplyTaskScope())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+			assert.Equal(t, 0, tt.server.getStartCalls())
+			assert.Equal(t, state.Apply.WaitingForDeploy, applies.apply.State)
+			assert.Equal(t, storage.ControlRequestFailed, controlRequests.requests[0].Status)
+			assert.Contains(t, controlRequests.requests[0].ErrorMessage, "so the start was not carried out")
+			assert.NotEqual(t, startOutcomeUnconfirmedMessage, controlRequests.requests[0].ErrorMessage)
+		})
+	}
 }
