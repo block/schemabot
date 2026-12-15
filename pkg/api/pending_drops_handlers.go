@@ -131,6 +131,10 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 				"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target,
 				"table", copied.GetTable(), "error", err)
 		}
+		refusal, err := s.pendingDropRefusal(ctx, database, environment, target, copied)
+		if err != nil {
+			return apitypes.PendingDropsTarget{}, err
+		}
 		out.Copies = append(out.Copies, apitypes.PendingDropCopy{
 			QuarantineNamespace: copied.GetQuarantineNamespace(),
 			Table:               copied.GetTable(),
@@ -143,9 +147,68 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 			Rows:                copied.GetRows(),
 			Bytes:               copied.GetBytes(),
 			Recorded:            copied.GetRecorded(),
+			DropRefusal:         refusal,
 		})
 	}
 	return out, nil
+}
+
+// pendingDropRefusal returns why this server's last attempt to drop a
+// recorded copy was refused, when only an operator can clear the cause, so
+// the list does not tell the operator to wait for a drop that keeps being
+// refused. It returns "" for a copy this server does not expire and for one
+// whose drop nothing refuses.
+func (s *Service) pendingDropRefusal(ctx context.Context, database, environment string, target routing.ExecutionTarget, copied *ternv1.PendingDropCopy) (string, error) {
+	if !copied.GetRecorded() || copied.GetDropId() == "" {
+		return "", nil
+	}
+	attrs := []any{"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target,
+		"drop_id", copied.GetDropId(), "quarantine_namespace", copied.GetQuarantineNamespace(), "table", copied.GetTable()}
+	drops := s.storage.PendingDrops()
+	drop, err := drops.Get(ctx, copied.GetDropId())
+	if err != nil {
+		return "", fmt.Errorf("read pending drop %s for %s/%s deployment %q target %q: %w",
+			copied.GetDropId(), database, environment, target.Deployment, target.Target, err)
+	}
+	if drop == nil {
+		s.logger.Debug("recorded copy has no pending drop on this server; the control plane that recorded it expires it", attrs...)
+		return "", nil
+	}
+	recorded, err := drops.ListTargets(ctx, drop.ID)
+	if err != nil {
+		return "", fmt.Errorf("read the copies of pending drop %s for %s/%s deployment %q target %q: %w",
+			copied.GetDropId(), database, environment, target.Deployment, target.Target, err)
+	}
+	for _, row := range recorded {
+		if recordsListedCopy(row, target, copied) {
+			return listedDropRefusal(row.Outcome), nil
+		}
+	}
+	s.logger.Debug("pending drop records no copy on this target; listing the copy without a refusal", attrs...)
+	return "", nil
+}
+
+// recordsListedCopy reports whether a pending drop's copy row is the listed
+// copy: the same target, and the same quarantine namespace and table. A row
+// recorded before its namespace was kept has only its table to compare.
+func recordsListedCopy(row *storage.PendingDropTarget, target routing.ExecutionTarget, copied *ternv1.PendingDropCopy) bool {
+	if row.Deployment != target.Deployment || row.Target != target.Target || row.QuarantineTable != copied.GetTable() {
+		return false
+	}
+	return row.QuarantineNamespace == "" || row.QuarantineNamespace == copied.GetQuarantineNamespace()
+}
+
+// listedDropRefusal names a stored drop outcome for the API when it is a
+// refusal only an operator can clear, or returns "" for any other outcome.
+func listedDropRefusal(outcome string) string {
+	switch outcome {
+	case storage.PendingDropOutcomeNamespaceHoldsOtherObjects:
+		return apitypes.PendingDropRefusalNamespaceHoldsOtherObjects
+	case storage.PendingDropOutcomeCopyHasDependents:
+		return apitypes.PendingDropRefusalCopyHasDependents
+	default:
+		return ""
+	}
 }
 
 // pendingDropsCleanupName names a deployment's reported cleanup for the API,

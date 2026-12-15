@@ -374,7 +374,11 @@ the copy and records why, along with the retention the deployment reported.
 The copy then waits before it is due again: five minutes after a refusal
 that may soon pass, such as `NOT_EXPIRED`. It waits six hours after one that
 only an operator can change, such as expiry being off, a copy whose age is
-unknown, or a PostgreSQL quarantine schema that holds other objects. A restore holds the database's apply target while it checks and
+unknown, or a PostgreSQL quarantine schema that holds other objects. When a
+PostgreSQL drop is refused because the quarantine schema holds other objects
+or another object depends on the copy, `schemabot pending-drops` says so on the
+copy's `Expires` line, with what to remove, so no one waits for a drop that
+will keep being refused. A restore holds the database's apply target while it checks and
 renames the copies, and the driver drops each copy under that same hold, so a
 copy is never dropped while a restore is working on it.
 
@@ -386,7 +390,10 @@ the quarantine until someone drops it by hand. These are:
 - copies made before the upgrade to a release that records them, when a
   background cleaner on the SchemaBot server dropped expired copies;
 - copies made while the control plane ran a release older than the data
-  plane's, which does not ask the target to mark them.
+  plane's, which does not ask the target to mark them;
+- PostgreSQL copies made before the upgrade to the release that records them,
+  including the copy of a drop that an apply moved before the upgrade and
+  finished after it.
 
 `schemabot pending-drops` lists them with every other copy. Past its retention,
 such a copy reads `This deployment does not drop it, so drop it by hand when
@@ -403,6 +410,23 @@ SELECT RELEASE_LOCK('schemabot_pending_drops');
 
 A `GET_LOCK` that returns 0 means another pending drops operation holds the
 lock for longer than 30 seconds: try again later.
+
+On PostgreSQL, take the database's pending drops advisory lock instead, in a
+session connected to the copy's database. Drop the table and then its empty
+quarantine schema, never with `CASCADE`, and only if `pg_try_advisory_lock`
+returned true:
+
+```sql
+SELECT pg_try_advisory_lock(('x' || left(encode(sha256('schemabot_pending_drops'::bytea), 'hex'), 16))::bit(64)::bigint);
+DROP TABLE "_pending_drops_20260601090000000_users".users;
+DROP SCHEMA "_pending_drops_20260601090000000_users";
+SELECT pg_advisory_unlock(('x' || left(encode(sha256('schemabot_pending_drops'::bytea), 'hex'), 16))::bit(64)::bigint);
+```
+
+A `DROP SCHEMA` that fails because the schema is not empty means something
+else was put in it: find out what before dropping anything else. A
+`pg_try_advisory_lock` that returns false means another pending drops
+operation is working on the database: try again later.
 
 The copy's log row stays behind and is harmless: a restore reads a copy that
 is gone as not found. While a server still runs an older release's cleaner against

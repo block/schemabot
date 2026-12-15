@@ -269,8 +269,8 @@ func (e *Engine) WithTableOwner(owner string) *Engine {
 
 // WithPendingDrops makes a planned DROP TABLE move the table into a
 // quarantine schema of its own, recorded in the target's quarantine log,
-// instead of dropping it, so it stays recoverable. Nothing expires the copy
-// yet: it stays until an operator drops it. Off, the table is dropped.
+// instead of dropping it, so it stays recoverable until the control plane
+// drops it after the retention period. Off, the table is dropped.
 func (e *Engine) WithPendingDrops(enabled bool) *Engine {
 	e.pendingDrops = enabled
 	return e

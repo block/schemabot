@@ -38,7 +38,12 @@ func (c *pendingDropsTernClient) ListPendingDrops(_ context.Context, req *ternv1
 
 func newPendingDropsService(t *testing.T, client tern.Client) *Service {
 	t.Helper()
-	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, &ServerConfig{
+	return newPendingDropsServiceWith(t, &mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, client)
+}
+
+func newPendingDropsServiceWith(t *testing.T, store storage.Storage, client tern.Client) *Service {
+	t.Helper()
+	svc := New(store, &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"shop": {
 				Type: storage.DatabaseTypeMySQL,
@@ -98,6 +103,57 @@ func TestHandlePendingDropsListAnswersFromTheTargetsDeployment(t *testing.T) {
 		SourceNamespace: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 12, Bytes: 16384,
 	}, target.Copies[0])
 	assert.Equal(t, apitypes.PendingDropCopy{Table: "hand_made"}, target.Copies[1], "a copy with no timestamp has no expiry")
+}
+
+// listedDropsStorage serves the pending drops this server recorded.
+type listedDropsStorage struct {
+	mockStorageWithApplyStores
+	drops storage.PendingDropStore
+}
+
+func (s *listedDropsStorage) PendingDrops() storage.PendingDropStore { return s.drops }
+
+// A recorded copy whose drop this server keeps being refused, because another
+// object depends on it, is listed with that refusal, so the operator is not
+// told to wait for a drop that will not happen. A copy refused for a reason
+// that clears on its own, and one recorded on another target, list none.
+func TestHandlePendingDropsListNamesTheRefusalThatKeepsACopy(t *testing.T) {
+	quarantinedAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	drops := &expiryDrops{
+		drop: &storage.PendingDrop{ID: 7, DropIdentifier: "drop-3e9b0c7d21a4f586", Database: "shop"},
+		targets: []*storage.PendingDropTarget{
+			{ID: 1, PendingDropID: 7, Deployment: "dataplane", Target: "shop-us", QuarantineNamespace: "_pending_drops_20261201090000000_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined, Outcome: storage.PendingDropOutcomeCleanupOff},
+			{ID: 2, PendingDropID: 7, Deployment: "dataplane", Target: "shop-eu", QuarantineNamespace: "_pending_drops_20261201090000000_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined, Outcome: storage.PendingDropOutcomeCopyHasDependents},
+		},
+	}
+	recorded := &ternv1.PendingDropCopy{
+		QuarantineNamespace: "_pending_drops_20261201090000000_users", Table: "users", DropId: "drop-3e9b0c7d21a4f586",
+		QuarantinedAt: "2026-12-01T09:00:00Z", Recorded: true,
+	}
+	client := &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: []*ternv1.PendingDropCopy{recorded}}}
+	store := &listedDropsStorage{mockStorageWithApplyStores: mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, drops: drops}
+
+	list := func() apitypes.PendingDropCopy {
+		t.Helper()
+		resp, err := newPendingDropsServiceWith(t, store, client).ListPendingDrops(t.Context(), "shop", "staging")
+		require.NoError(t, err)
+		require.Len(t, resp.Targets, 1)
+		require.Len(t, resp.Targets[0].Copies, 1)
+		return resp.Targets[0].Copies[0]
+	}
+	assert.Equal(t, apitypes.PendingDropRefusalCopyHasDependents, list().DropRefusal)
+
+	drops.targets[1].Outcome = storage.PendingDropOutcomeNamespaceHoldsOtherObjects
+	assert.Equal(t, apitypes.PendingDropRefusalNamespaceHoldsOtherObjects, list().DropRefusal)
+
+	drops.targets[1].Outcome = storage.PendingDropOutcomeError
+	assert.Empty(t, list().DropRefusal, "a failed call is retried, so nothing waits for an operator")
+
+	drops.targets[1].Outcome = storage.PendingDropOutcomeCopyHasDependents
+	drops.targets[1].QuarantineNamespace = "_pending_drops_20261202090000000_users"
+	assert.Empty(t, list().DropRefusal, "a refusal of another copy of the table is not this copy's")
 }
 
 // Each way a list can fail answers with its own status and an actionable line,

@@ -617,7 +617,8 @@ func movedCopyOf(change nativeApply, quarantineSchema, dropID string) engine.Mov
 // from a table the drop now finds absent. The earlier attempt may have moved
 // the table and stopped before any poll reported the copy, and the table is
 // gone, so no later poll would name the copy that holds its data. The read
-// waits out a move still in flight and writes nothing on the target. A drop
+// waits out a move still in flight and writes no copy, fence, or recorded
+// mark on the target. A drop
 // with no apply to tie a move to has no earlier move to find.
 func reportEarlierMove(ctx context.Context, pool *pgxpool.Pool, change nativeApply, logger *slog.Logger) error {
 	if change.applyIdentifier == "" {

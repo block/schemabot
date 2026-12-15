@@ -53,6 +53,17 @@ const (
 	PendingDropsCleanupOff = "off"
 )
 
+// The values of PendingDropCopy.DropRefusal.
+const (
+	// PendingDropRefusalNamespaceHoldsOtherObjects means other objects share
+	// the copy's quarantine namespace, so dropping the namespace would drop
+	// them too.
+	PendingDropRefusalNamespaceHoldsOtherObjects = "namespace_holds_other_objects"
+	// PendingDropRefusalCopyHasDependents means another object depends on the
+	// copy.
+	PendingDropRefusalCopyHasDependents = "copy_has_dependents"
+)
+
 // PendingDropCopy is one quarantined table.
 type PendingDropCopy struct {
 	// QuarantineNamespace is the namespace that holds the copy, and Table the
@@ -85,6 +96,10 @@ type PendingDropCopy struct {
 	// expires itself, so the target's Expiry, not its Cleanup, says what
 	// happens to it.
 	Recorded bool `json:"recorded,omitempty"`
+	// DropRefusal is why the reporting deployment's last attempt to drop a
+	// recorded copy was refused, when only an operator can clear the cause:
+	// one of the PendingDropRefusal values. It is empty otherwise.
+	DropRefusal string `json:"drop_refusal,omitempty"`
 }
 
 // pendingDropCopyFields is PendingDropCopy without its JSON methods, so they
