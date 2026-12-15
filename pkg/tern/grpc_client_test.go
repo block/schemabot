@@ -558,6 +558,11 @@ type capturingTernServer struct {
 	startCalled            bool // tracks whether Start was actually invoked
 	startCalls             int
 	startCaller            string
+
+	// progressErrSequence holds the errors the first Progress calls return, in call
+	// order, before progressErr applies.
+	progressErrSequence []error
+
 	// startHook, when set, runs on every Start with the call's 1-based number
 	// and returns that call's error in place of startErr.
 	startHook func(call int) error
@@ -780,6 +785,10 @@ func (s *capturingTernServer) Progress(_ context.Context, req *ternv1.ProgressRe
 	applyState := s.progressApplyState
 	neverStarts := s.progressNeverStarts
 	err := s.progressErr
+	if len(s.progressErrSequence) > 0 {
+		err = s.progressErrSequence[0]
+		s.progressErrSequence = s.progressErrSequence[1:]
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
