@@ -64,7 +64,7 @@ func getPendingDrops(t *testing.T, svc *Service, path string) *httptest.Response
 
 // An operator lists a database's quarantined tables. The request reaches the
 // deployment that executes against the environment's target, and each copy
-// comes back with when the cleaner drops it under that deployment's retention.
+// comes back with when it expires under that deployment's retention.
 func TestHandlePendingDropsListAnswersFromTheTargetsDeployment(t *testing.T) {
 	client := &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{
 		QuarantineEnabled: true,

@@ -245,6 +245,12 @@ type LocalClient struct {
 	// observe the hand-back.
 	controlReadOutageWindowOverride time.Duration
 
+	// finalizerOutageAllowanceOverride, when positive, replaces
+	// finalizerProgressOutageAllowance as how long after a group_finalizer
+	// first starts its drives keep polling through a progress outage without
+	// pausing. Tests may lower it to reach the pause quickly.
+	finalizerOutageAllowanceOverride time.Duration
+
 	// progressPollJitter, when set, replaces rand.Int64N as the source of the
 	// random amount progressPollWait takes off a backed-off wait. It returns a
 	// value in [0, n). Tests set it to pin the schedule.
@@ -396,7 +402,8 @@ func NewLocalClient(cfg LocalConfig, stor storage.Storage, logger *slog.Logger) 
 		postgresEngine: postgres.NewForTarget(cfg.PostgresNativeSafeTableSizeLimitBytes, cfg.PostgresConcurrentIndexMaxDuration, cfg.Database, &engine.Credentials{
 			DSN:      cfg.TargetDSN,
 			Metadata: maps.Clone(cfg.Metadata),
-		}).WithTableOwner(cfg.TableOwner).WithValidateMaxDuration(cfg.PostgresValidateMaxDuration),
+		}).WithTableOwner(cfg.TableOwner).WithValidateMaxDuration(cfg.PostgresValidateMaxDuration).
+			WithPendingDrops(!pendingDropsDisabled(cfg.Metadata)),
 		customEngine:      customEngine,
 		psClientFunc:      psClientFunc,
 		logger:            logger,
@@ -5002,6 +5009,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		// means its statement moved nothing.
 		ReportsMovedCopies: true,
 	}
+	resp.MovesHonorPendingDropFence = c.movesHonorPendingDropFence(ctx, reads, tasks)
 	if scopedOp != nil {
 		resp.ApplyOperationId = applyOperationID
 		resp.ApplyState = storageStateToProto(apply.State)
@@ -5483,11 +5491,111 @@ func dsnLogAttrs(dsn string) []any {
 //
 // The quarantine is opt-in: a deployment turns it on with the pending_drops
 // metadata key, and anything else, including an absent key, drops the table
-// outright. Quarantining is only safe for a deployment that also reaps its own
-// targets, because a quarantine no cleaner reaches grows on the target server
-// forever, so an embedder that never states the intent must not inherit it.
+// outright. Quarantining is only safe for a deployment whose control plane
+// expires the copies, because a quarantine nothing empties grows on the target
+// server forever, so an embedder that never states the intent must not inherit
+// it.
 func pendingDropsDisabled(metadata map[string]string) bool {
 	return metadata["pending_drops"] != "true"
+}
+
+// movesHonorPendingDropFence reports whether every driver that can move the
+// apply's dropped tables now honors a settle's fence. It needs positive
+// evidence: the tasks include a drop on an engine with a quarantine, a driver
+// holds the apply or a drop task's operation, every lease holder runs in an
+// operator process whose live row says its drivers honor the fence, and no
+// live operator says they do not. An operator from a release that writes no
+// row, a lease holder whose process has no live row, an apply no driver
+// holds, and a failed read all answer false. False only makes the caller wait
+// for the task to end instead of fencing it.
+//
+// True is a snapshot of this poll. An operator that deregistered while a
+// drive it abandoned still runs, or whose first heartbeat failed, has no
+// row, so its drivers answer false only while they hold a lease this poll
+// reads. A rollback to a release that ignores the fence after this poll is
+// not seen until the next one, so a caller fences only on the poll it acts
+// on.
+func (c *LocalClient) movesHonorPendingDropFence(ctx context.Context, reads *progressReads, tasks []*storage.Task) bool {
+	apply := reads.apply
+	if _, ok := c.getEngine().(engine.PendingDropQuarantine); !ok {
+		c.logger.Debug("the target's engine has no pending drops quarantine, so progress reports that moves do not honor the fence", apply.LogAttrs()...)
+		return false
+	}
+	drops := dropTasks(tasks)
+	if len(drops) == 0 {
+		c.logger.Debug("the apply has no drop task, so progress reports that moves do not honor the pending drops fence", apply.LogAttrs()...)
+		return false
+	}
+	owners, err := c.dropLeaseOwners(ctx, reads, drops)
+	if err != nil {
+		c.logger.Warn("could not read the operations of the apply's drop tasks, so progress reports that moves do not honor the pending drops fence; a settle waits for the task to end instead of fencing it",
+			append(apply.LogAttrs(), "error", err)...)
+		return false
+	}
+	if len(owners) == 0 {
+		c.logger.Debug("no driver holds the apply or its drop tasks, so progress reports that moves do not honor the pending drops fence", apply.LogAttrs()...)
+		return false
+	}
+	live, err := c.storage.DriverPools().ListLive(ctx)
+	if err != nil {
+		c.logger.Warn("could not read the live operators, so progress reports that moves do not honor the pending drops fence; a settle waits for the task to end instead of fencing it",
+			append(apply.LogAttrs(), "error", err)...)
+		return false
+	}
+	honoring := make(map[string]bool, len(live))
+	for _, server := range live {
+		if !server.MovesHonorPendingDropFence {
+			c.logger.Debug("a live operator predates the pending drops fence, so progress reports that moves do not honor it",
+				append(apply.LogAttrs(), "server_id", server.ServerID)...)
+			return false
+		}
+		if process := storage.LeaseOwnerProcessOf(server.ServerID); process != "" {
+			honoring[process] = true
+		}
+	}
+	for _, owner := range owners {
+		if !honoring[storage.LeaseOwnerProcessOf(owner)] {
+			c.logger.Debug("a driver holding the apply runs in a process with no live operator row that honors the pending drops fence, so progress reports that moves do not honor it",
+				append(apply.LogAttrs(), "lease_owner", owner)...)
+			return false
+		}
+	}
+	return true
+}
+
+// dropTasks returns the tasks that drop a table.
+func dropTasks(tasks []*storage.Task) []*storage.Task {
+	var drops []*storage.Task
+	for _, task := range tasks {
+		if ddl.OpToStatementType(task.DDLAction) == ddl.StatementDropTable {
+			drops = append(drops, task)
+		}
+	}
+	return drops
+}
+
+// dropLeaseOwners returns the lease owners of the apply and of each drop
+// task's operation: every driver that can be running one of those drops now.
+func (c *LocalClient) dropLeaseOwners(ctx context.Context, reads *progressReads, drops []*storage.Task) ([]string, error) {
+	var owners []string
+	if reads.apply.LeaseOwner != "" {
+		owners = append(owners, reads.apply.LeaseOwner)
+	}
+	seen := make(map[int64]bool)
+	for _, task := range drops {
+		if task.ApplyOperationID == nil || seen[*task.ApplyOperationID] {
+			continue
+		}
+		seen[*task.ApplyOperationID] = true
+		op, err := reads.operation(ctx, c, *task.ApplyOperationID)
+		if err != nil {
+			return nil, fmt.Errorf("read apply operation %d of drop task %s: %w", *task.ApplyOperationID, task.TaskIdentifier, err)
+		}
+		if op != nil && op.LeaseOwner != "" {
+			owners = append(owners, op.LeaseOwner)
+		}
+	}
+	return owners, nil
 }
 
 // operationNeverStarts reports whether op will never run: no driver has ever

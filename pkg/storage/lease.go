@@ -101,6 +101,18 @@ func LeaseOwnerProcess() string {
 	return fmt.Sprintf("%s/%d", hostname, os.Getpid())
 }
 
+// LeaseOwnerProcessOf returns the process part of a lease owner or of a
+// driver pool's server ID: the host and process ID LeaseOwnerProcess writes
+// ahead of the claimer's own name. It returns "" for a value with no
+// claimer part, which names no process.
+func LeaseOwnerProcessOf(owner string) string {
+	i := strings.LastIndex(owner, "/")
+	if i <= 0 {
+		return ""
+	}
+	return owner[:i]
+}
+
 // LeaseOwnedByThisProcess reports whether the lease owner string was written by
 // this process. Callers use this to tell their own in-memory engine reports
 // apart from work last leased to another process, whose state this process's

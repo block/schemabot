@@ -19,13 +19,14 @@ type PendingDropsTarget struct {
 	// this target quarantines DROP TABLE. When it is false, DROP TABLE runs
 	// as written and any copies listed predate the change.
 	QuarantineEnabled bool `json:"quarantine_enabled"`
-	// RetentionSeconds is how long a copy is kept before the cleaner drops it,
-	// or zero when the deployment does not report it.
+	// RetentionSeconds is how long a copy is kept before it expires, or zero
+	// when the deployment does not report it.
 	RetentionSeconds int64 `json:"retention_seconds,omitempty"`
-	// Cleanup is what the deployment's cleaner does with an expired copy:
-	// PendingDropsCleanupDrops, PendingDropsCleanupDryRun, or
-	// PendingDropsCleanupOff. It is empty when the deployment does not say.
-	// Cleaners skip recorded copies.
+	// Cleanup is what the deployment's background cleaner does with an
+	// expired copy no control plane recorded: PendingDropsCleanupDrops,
+	// PendingDropsCleanupDryRun, or PendingDropsCleanupOff. It is empty when
+	// the deployment does not say. A deployment that runs no cleaner, which
+	// is every current one, reports PendingDropsCleanupOff.
 	Cleanup string `json:"cleanup,omitempty"`
 	// Expiry is what the deployment does with a recorded copy once its
 	// retention expires, in the same values as Cleanup. It is empty when the
@@ -36,7 +37,8 @@ type PendingDropsTarget struct {
 
 // The values of PendingDropsTarget.Cleanup.
 const (
-	// PendingDropsCleanupDrops means the cleaner drops expired copies.
+	// PendingDropsCleanupDrops means the reporting deployment drops expired
+	// copies.
 	PendingDropsCleanupDrops = "drops"
 	// PendingDropsCleanupDryRun means the reporting deployment's cleanup logs
 	// expired copies and does not drop them.
@@ -55,9 +57,9 @@ type PendingDropCopy struct {
 	// identifiers existed.
 	DropID string `json:"drop_id,omitempty"`
 	// QuarantinedAt is when the copy was made, in RFC 3339 UTC. ExpiresAt is
-	// when the cleaner drops it. Both are empty for a copy whose name carries
-	// no timestamp, which the cleaner never drops, and ExpiresAt is empty
-	// when the retention is unknown.
+	// when its retention ends. Both are empty for a copy whose name carries
+	// no timestamp, which SchemaBot never drops, and ExpiresAt is empty when
+	// the retention is unknown.
 	QuarantinedAt string `json:"quarantined_at,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
 	// SourceSchema and SourceTable name the table the copy was made from, and
@@ -117,8 +119,8 @@ type PendingDropRestoreTarget struct {
 	NotRestored []string `json:"not_restored,omitempty"`
 	Reason      string   `json:"reason,omitempty"`
 	// LogRecordsKept names restored copies whose quarantine log records could
-	// not be marked restored. The tables are restored, a later restore reads
-	// the records the same, and the cleaner deletes them after retention.
+	// not be marked restored. The tables are restored, and a later restore
+	// reads the records the same.
 	LogRecordsKept []string `json:"log_records_kept,omitempty"`
 }
 
