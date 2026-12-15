@@ -80,6 +80,28 @@ func TestRenderApplyStatusComment_RunningSummaryOmitsPercentItCannotWeigh(t *tes
 		assert.Equal(t, "📊 1 running · 1 queued", progressSummaryLine(t, out))
 	})
 
+	// The engine can report a percent before its first rows move. The table's
+	// row reads as starting its copy, so the summary shows no percent above it.
+	t.Run("one running table the engine puts at a percent before any rows move", func(t *testing.T) {
+		out := RenderApplyStatusComment(multiStatementApplyData(state.Apply.Running, []TableProgressData{
+			runningTable("users", 0, 1000, 5), queued,
+		}))
+
+		assert.Equal(t, "📊 1 running · 1 queued", progressSummaryLine(t, out))
+		assert.Contains(t, out, "Starting copy...")
+		assert.NotContains(t, out, "5%")
+	})
+
+	// The engine reports the copy done although it moved fewer rows than its
+	// estimate, so the table reads as fully copied and the summary agrees.
+	t.Run("one running table finished short of its estimate", func(t *testing.T) {
+		out := RenderApplyStatusComment(multiStatementApplyData(state.Apply.Running, []TableProgressData{
+			runningTable("users", 0, 1000, 100), queued,
+		}))
+
+		assert.Equal(t, "📊 1 running (100.00%) · 1 queued", progressSummaryLine(t, out))
+	})
+
 	t.Run("a running table with no row total yet", func(t *testing.T) {
 		out := RenderApplyStatusComment(multiStatementApplyData(state.Apply.Running, []TableProgressData{
 			runningTable("events", 0, 0, 0), runningTable("users", 9000, 10000, 90),

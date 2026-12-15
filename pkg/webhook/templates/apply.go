@@ -750,21 +750,26 @@ func writeCutoverSummary(sb *strings.Builder, tables []TableProgressData) {
 }
 
 // runningPercentText is the percent the progress summary shows beside its
-// running count, or "" when there is none to show truthfully. One running table
-// shows its own percent. Several show the rows copied over the rows to copy
-// across all of them, so the figure does not depend on the order the tables are
-// listed in. When any of them has no row total yet the rows cannot be weighed
+// running count, or "" when there is none to show truthfully. The figure is the
+// rows copied over the rows to copy across the running tables, so it does not
+// depend on the order the tables are listed in. A table whose copy has not moved
+// a row yet counts as none copied, whatever percent its engine reports, so the
+// summary agrees with that table's row, which reads as starting its copy. When
+// no rows have moved at all there is no percent to show.
+//
+// When any running table has no row total yet the rows cannot be weighed
 // against each other, so no percent is shown. That includes a table with no
 // rows copied and no total: it may be empty, or its estimate may not have
 // arrived, and a read cannot tell which, so leaving it out could overstate the
-// progress of the others.
+// progress of the others. A lone running table with no row total, such as an
+// index build, shows the engine's own percent instead.
 //
 // The figure covers only the tables running at this render. It moves when a
 // table joins or leaves that set, so it can fall between polls, for example
 // when a nearly finished table moves on to checksumming; it is not a
 // monotonic progress bar for the apply.
 func runningPercentText(running []TableProgressData) string {
-	if len(running) == 1 {
+	if len(running) == 1 && running[0].RowsTotal <= 0 {
 		t := running[0]
 		if ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied) == 0 {
 			return ""
