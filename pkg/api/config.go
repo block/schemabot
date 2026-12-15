@@ -381,7 +381,8 @@ type PendingDropsConfig struct {
 
 	// Retention is how long quarantined tables are kept before the control
 	// plane's drivers drop them permanently, as a Go duration string (e.g.
-	// "168h"). Defaults to 7 days.
+	// "168h"). Defaults to 7 days, and may not be shorter than
+	// MinPendingDropsRetention.
 	Retention string `yaml:"retention,omitempty"`
 
 	// DryRun makes the drivers log the tables they would drop without dropping
@@ -669,11 +670,20 @@ func (c *ServerConfig) PendingDropsRetention() (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("parse pending_drops.retention %q: %w", c.PendingDrops.Retention, err)
 	}
-	if d <= 0 {
-		return 0, fmt.Errorf("pending_drops.retention must be positive, got %q", c.PendingDrops.Retention)
+	if d < MinPendingDropsRetention {
+		return 0, fmt.Errorf("pending_drops.retention must be at least %s, got %q", MinPendingDropsRetention, c.PendingDrops.Retention)
 	}
 	return d, nil
 }
+
+// MinPendingDropsRetention bounds pending_drops.retention from below. Drivers
+// look for expired copies once per PendingDropsClaimInterval, so the poll must
+// not be longer than this minimum: a shorter retention would expire no copy
+// sooner. The minimum is its own value, not the poll's, so changing the poll
+// never rejects a retention that a deployment already runs with. A retention
+// this short lets a test watch a copy expire; a deployment keeps a retention
+// long enough for an operator to notice a wrong drop and restore it.
+const MinPendingDropsRetention = time.Minute
 
 // Default pull budgets, sized to what a pull actually costs.
 //

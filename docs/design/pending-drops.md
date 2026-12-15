@@ -477,7 +477,7 @@ time, a deadline on each call, and a heartbeated lease.
 A restore is worked at once: the API that records the request wakes a driver,
 and an operator is waiting on it. Expiry and prune can wait. A copy is kept for
 days, so dropping it some minutes after it expires changes nothing, and drivers
-look for that work on a slow claim poll of their own, every 15 minutes, apart
+look for that work on a claim poll of their own, every minute, apart
 from the apply poll that schema changes need to be quick. The poll reads
 storage only. A target is called only when one of its copies is due.
 

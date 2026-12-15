@@ -89,9 +89,10 @@ const (
 
 const (
 	// PendingDropRetryAfter is how long a copy a driver just called its
-	// target for waits before a claim takes it again. It is shorter than the
-	// claim poll, so a copy waits one poll, and it keeps one pass of the poll
-	// from working the same copy twice.
+	// target for waits before a claim takes it again. It is longer than the
+	// claim poll, so a target that refused a copy, such as one whose clock
+	// says the copy has not yet expired, is asked again every few minutes
+	// rather than on every poll of every server process.
 	PendingDropRetryAfter = 5 * time.Minute
 	// PendingDropBackoff is how long a copy waits after an outcome that a
 	// later poll would only repeat: the deployment's cleanup is off or a dry

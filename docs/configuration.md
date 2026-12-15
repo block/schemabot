@@ -1050,7 +1050,7 @@ A deferred apply of a single operation is never refused, since one cutover comma
 
 **Deployments on a remote data plane.** When a deployment runs its operations on a remote data plane, each operation holds a driver there too. So for a deferred apply of two or more operations, SchemaBot also asks each such deployment how many drivers its servers run, how many of those can wait, and what its own `max_drivers_per_apply` is. It refuses the apply the same way if the operations it would send to that deployment are more than either, and the refusal names the deployment. The data plane gives drivers to deferred applies in the order they started, the same way. SchemaBot asks once per check, with the same time limit as a health check but separately from it, so a deployment that doesn't answer only refuses deferred applies and keeps running every other apply. A deployment on an older SchemaBot doesn't answer, so deferred applies to it are refused until it is upgraded.
 
-Upgrade the data planes before the control plane. A control plane only defers the cutover of operations it sends to a deployment that answers, because answering also tells it that the deployment runs the cutover of every operation a cutover command names and records each command only once.
+Either plane can be upgraded first. Until a deployment's data plane is upgraded, deferred applies to it are refused, and every other apply runs as before. A control plane only defers the cutover of operations it sends to a deployment that answers, because answering also tells it that the deployment runs the cutover of every operation a cutover command names and records each command only once.
 
 **If a server goes away later.** SchemaBot counts the drivers when the apply starts. If a server stops after that, the apply has fewer drivers than it counted on, and its waiting operations move to the other servers' drivers. If those aren't enough, no cutover runs: the apply waits until someone cancels it or the waiting-for-cutover timeout ends it.
 
@@ -1393,9 +1393,15 @@ TABLE` executes as written.
 ```yaml
 pending_drops:
   enabled: true    # default: false (the quarantine is opt-in)
-  retention: 168h  # default: 168h (7 days)
+  retention: 168h  # default: 168h (7 days); minimum: 1m
   dry_run: false   # default: false — set true to log instead of dropping
 ```
+
+`retention` must be at least `1m`, the interval at which control planes look
+for expired copies; a shorter value fails config validation at startup. Use a
+retention that short to watch a copy expire in a test. See
+[Pending Drops](pending-drops.md#configuration) for how soon each kind of copy
+is dropped.
 
 Set `enabled: true` on the control plane and on every data plane behind it,
 with the same retention. The data plane quarantines each dropped table, and the

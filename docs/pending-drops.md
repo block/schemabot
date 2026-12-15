@@ -358,7 +358,7 @@ and the copy stays until the account can read the log.
 ### Copies a control plane expires
 
 A copy a control plane records as a pending drop is expired by that control
-plane. Every 15 minutes a driver on a control plane with the
+plane. Every minute a driver on a control plane with the
 quarantine enabled reads storage for copies that are due: past their
 deployment's retention, or not yet told it. The retention is the one the
 deployment reported on its last answer, so after a deployment lowers its
@@ -381,7 +381,7 @@ copy a restore renamed back to its source is recorded `restored`, and is never
 expired. A copy the target no longer holds for any other reason is recorded
 `missing`. Any other answer keeps
 the copy and records why, along with the retention the deployment reported.
-The copy then waits before it is due again: about one poll after a refusal
+The copy then waits before it is due again: five minutes after a refusal
 that may soon pass, such as `NOT_EXPIRED`. It waits six hours after one that
 only an operator can change, such as expiry being off or a copy whose age is
 unknown. A restore holds the database's apply target while it checks and
@@ -424,9 +424,20 @@ retention.
 ```yaml
 pending_drops:
   enabled: true    # default: false (the quarantine is opt-in)
-  retention: 168h  # default: 168h (7 days)
+  retention: 168h  # default: 168h (7 days); minimum: 1m
   dry_run: false   # default: false
 ```
+
+`retention` must be at least `1m`, the interval at which control planes look
+for expired copies. A shorter value fails config validation at startup. The
+minimum is there so a test can watch a copy expire within minutes. A recorded
+copy is dropped within about a minute after its retention passes, with one
+exception for a retention under about five minutes. A driver calls a new
+copy's target before the deployment has reported its retention, the target
+refuses it as not yet expired, and the copy then waits the five-minute retry,
+so it is dropped about six minutes after it was quarantined. Keep a
+deployment's retention long enough for an operator to notice a wrong drop and
+restore the table.
 
 `enabled: true` is the whole opt-in: it turns on the quarantine and, on a
 control plane, the drivers that expire the copies it records. Leaving the
