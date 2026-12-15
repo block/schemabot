@@ -126,6 +126,9 @@ type nativeApply struct {
 	// sessions report it as their application_name, so another apply refused
 	// on the same table is told which apply holds it.
 	applyIdentifier string
+	// dropIdentity derives the drop ID of the table this change quarantines,
+	// the ID the control plane recorded its pending drop under.
+	dropIdentity engine.DropIdentity
 	// extensionSchemas are the extension schemas the plan resolved the
 	// table file's unqualified names against. An apply that rebuilds the
 	// table from its file confirms the target still has exactly these, then
@@ -368,6 +371,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 	}
 	conn := targetConn{dsn: req.Credentials.DSN, caCertPath: caPath}
 	change.applyIdentifier = req.ApplyIdentifier
+	change.dropIdentity = engine.DropIdentityOf(req)
 	change.quarantineDrop = change.droppedTable != "" && e.pendingDrops
 	e.wg.Go(func() {
 		defer close(done)

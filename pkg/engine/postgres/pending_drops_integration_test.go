@@ -100,6 +100,44 @@ func TestEngineApplyQuarantinesADroppedTableWithPendingDrops(t *testing.T) {
 	}}, outcome.MovedCopies, "the apply reports the copy, so the control plane records and expires it")
 }
 
+// A data plane drives the apply under an apply identifier of its own, and its
+// target names the schema differently from the schema repository. The copy
+// still carries the drop ID the admitting control plane recorded, derived
+// from that control plane's apply and the repository's schema name, so the
+// control plane finds its pending drop and expires the copy.
+func TestEngineNamesADataPlaneCopyByTheControlPlaneDrop(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_engine_origin")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	result := planUndeclaredDrops(t, dsn)
+	eng := New().WithPendingDrops(true)
+	accepted, err := eng.Apply(t.Context(), &engine.ApplyRequest{
+		Database:              "app",
+		ApplyIdentifier:       "apply-dataplane-1",
+		OriginApplyIdentifier: "apply-control-1",
+		CanonicalSchemas:      map[string]string{"public": "storefront"},
+		Changes:               result.Changes,
+		Credentials:           &engine.Credentials{DSN: dsn},
+		ResumeState:           &engine.ResumeState{MigrationContext: "apply-dataplane-1"},
+	})
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted, accepted.Message)
+	outcome := awaitPostgresProgressFor(t, eng, "apply-dataplane-1")
+	require.Equal(t, engine.StateCompleted, outcome.State, outcome.ErrorMessage)
+
+	want := engine.PendingDropID("apply-control-1", "storefront", "legacy_users")
+	require.Len(t, outcome.MovedCopies, 1)
+	assert.Equal(t, want, outcome.MovedCopies[0].DropID, "the copy is named by the control plane's drop")
+	var recordedDropID, applyIdentifier string
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT drop_identifier, apply_identifier FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1",
+		outcome.MovedCopies[0].QuarantineNamespace).Scan(&recordedDropID, &applyIdentifier))
+	assert.Equal(t, want, recordedDropID, "the quarantine log records the control plane's drop")
+	assert.Equal(t, "apply-dataplane-1", applyIdentifier, "the move still belongs to the apply this target drives")
+}
+
 // applyLegacyUsersDrop applies the drop of public.legacy_users through eng
 // with pending drops on and returns the copy the apply reports.
 func applyLegacyUsersDrop(t *testing.T, eng *Engine, dsn, applyIdentifier string) engine.MovedCopy {

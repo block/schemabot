@@ -546,7 +546,7 @@ func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply
 				"database", change.database, "namespace", change.namespace, "table", change.table,
 				"quarantine_schema", quarantine.QuarantineSchema)
 		} else {
-			quarantine.DropID = engine.PendingDropID(change.applyIdentifier, change.namespace, change.table)
+			quarantine.DropID = change.dropIdentity.DropID(change.namespace, change.table)
 		}
 		moveRan := false
 		err := pendingdrops.QuarantinePostgres(ctx, lockDB, logger, change.applyIdentifier, quarantine, now, func(ctx context.Context) error {
@@ -616,7 +616,7 @@ func reportEarlierMove(ctx context.Context, pool *pgxpool.Pool, change nativeApp
 	}
 	lockDB := openLockDB(pool)
 	defer utils.CloseAndLog(lockDB)
-	dropID := engine.PendingDropID(change.applyIdentifier, change.namespace, change.table)
+	dropID := change.dropIdentity.DropID(change.namespace, change.table)
 	settled, err := pendingdrops.SettlePostgres(ctx, lockDB, logger, pendingdrops.SettleRequest{
 		Database:     change.database,
 		SourceSchema: change.namespace,

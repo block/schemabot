@@ -42,3 +42,29 @@ func TestPendingDropIDIsDerivedFromTheApplyAndTable(t *testing.T) {
 		assert.NotEqual(t, id, other, name)
 	}
 }
+
+// Every target of one apply derives the same drop ID for a table, whatever its
+// physical namespace is called and whichever apply the target drives it
+// under: the ID comes from the apply as the control plane names it and the
+// schema repository's name for the namespace.
+func TestDropIdentityAgreesAcrossTargets(t *testing.T) {
+	want := PendingDropID("apply-control", "bikeshare", "orders")
+
+	bundled := DropIdentityOf(&ApplyRequest{ApplyIdentifier: "apply-control"})
+	assert.Equal(t, want, bundled.DropID("bikeshare", "orders"), "a server that admits the apply derives from its own apply")
+
+	eu := DropIdentityOf(&ApplyRequest{
+		ApplyIdentifier:       "apply-eu",
+		OriginApplyIdentifier: "apply-control",
+		CanonicalSchemas:      map[string]string{"bikeshare_eu_qa": "bikeshare"},
+	})
+	us := DropIdentityOf(&ApplyRequest{
+		ApplyIdentifier:       "apply-us",
+		OriginApplyIdentifier: "apply-control",
+		CanonicalSchemas:      map[string]string{"bikeshare_us_qa": "bikeshare"},
+	})
+	assert.Equal(t, want, eu.DropID("bikeshare_eu_qa", "orders"))
+	assert.Equal(t, want, us.DropID("bikeshare_us_qa", "orders"))
+	assert.NotEqual(t, eu.DropID("bikeshare_eu_qa", "orders"), PendingDropID("apply-eu", "bikeshare_eu_qa", "orders"),
+		"a target's own apply and physical namespace would name a drop the control plane never recorded")
+}

@@ -3,6 +3,7 @@ package engine
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"strings"
 
 	"github.com/google/uuid"
@@ -56,6 +57,47 @@ func NewFreezeOverrideID() string {
 func PendingDropID(applyIdentifier, schemaName, tableName string) string {
 	sum := sha256.Sum256([]byte(applyIdentifier + "\x00" + schemaName + "\x00" + tableName))
 	return "drop-" + hex.EncodeToString(sum[:])[:16]
+}
+
+// DropIdentity is what an apply derives its dropped tables' drop IDs from: the
+// apply as the control plane that admitted it names it, and the schema
+// repository's name for each physical namespace, both the same on every
+// target of the apply. Every engine derives drop IDs through it, so the
+// control plane finds the pending drop it recorded whichever engine moved the
+// copy.
+type DropIdentity struct {
+	// ApplyIdentifier is the apply the target drives (ApplyRequest.ApplyIdentifier).
+	ApplyIdentifier string
+	// OriginApplyIdentifier is the apply as the admitting control plane names
+	// it (ApplyRequest.OriginApplyIdentifier), or "" when ApplyIdentifier is
+	// itself the origin.
+	OriginApplyIdentifier string
+	// CanonicalSchemas maps a physical namespace to the schema repository's
+	// name for it (ApplyRequest.CanonicalSchemas).
+	CanonicalSchemas map[string]string
+}
+
+// DropIdentityOf returns the drop identity of the apply req drives.
+func DropIdentityOf(req *ApplyRequest) DropIdentity {
+	return DropIdentity{
+		ApplyIdentifier:       req.ApplyIdentifier,
+		OriginApplyIdentifier: req.OriginApplyIdentifier,
+		CanonicalSchemas:      maps.Clone(req.CanonicalSchemas),
+	}
+}
+
+// DropID returns the drop ID of the namespace's table. The origin is
+// ApplyIdentifier itself when the control plane named none, as when one
+// server admits and drives the apply.
+func (d DropIdentity) DropID(namespace, tableName string) string {
+	origin := d.OriginApplyIdentifier
+	if origin == "" {
+		origin = d.ApplyIdentifier
+	}
+	if canonical, ok := d.CanonicalSchemas[namespace]; ok {
+		namespace = canonical
+	}
+	return PendingDropID(origin, namespace, tableName)
 }
 
 func randomIdentifierSuffix() string {
