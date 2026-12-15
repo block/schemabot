@@ -70,6 +70,11 @@ type TableProgressData struct {
 	// left the queue, whether or not it reported rows before it settled.
 	Started bool
 
+	// Quarantine is the copy the deployment kept of a dropped table's rows,
+	// noted under the table's statement in a summary. Nil for every row whose
+	// statement kept no copy.
+	Quarantine *QuarantinedCopy
+
 	// ErrorMessage is the task's last error. Rendered for states where the
 	// per-table error explains what the user is seeing (e.g. a retrying or
 	// failed task).
@@ -2155,6 +2160,7 @@ func writeSummaryTableDDL(sb *strings.Builder, dialect schema.Dialect, t TablePr
 	if t.DDL != "" {
 		writeSQLFencedBlock(sb, ddl.FormatDDLForDialect(dialect, t.DDL), budget)
 	}
+	sb.WriteString(quarantineNote(t.Quarantine))
 	sb.WriteString("\n")
 }
 

@@ -13,6 +13,7 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
@@ -282,7 +283,7 @@ func pendingDropExpiry(quarantinedAt string, retention time.Duration) (string, e
 	if err != nil {
 		return "", fmt.Errorf("parse quarantine time %q: %w", quarantinedAt, err)
 	}
-	return at.Add(retention).UTC().Format(time.RFC3339), nil
+	return presentation.PendingDropExpiresAt(at, retention).UTC().Format(time.RFC3339), nil
 }
 
 func isRemoteDeploymentUnavailable(err error) bool {

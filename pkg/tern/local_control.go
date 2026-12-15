@@ -2703,7 +2703,7 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 		}
 		// A stop can cover several tasks, so each takes the copies of its own
 		// table, as a grouped poll's tasks do.
-		recordTaskMovedCopies(c.logger, task, movedCopies, true)
+		c.recordTaskMovedCopies(c.logger, task, movedCopies, true)
 		// A DROP whose copy the snapshot did not name, or that settles with no
 		// snapshot at all, takes it from the quarantine.
 		if err := copies.recordOn(ctx, task, newState); err != nil {

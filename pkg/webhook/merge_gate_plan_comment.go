@@ -198,7 +198,7 @@ func replanChangedCause(shown, current *storage.Plan, changed []changedRoundTarg
 
 // planTime is when the plan was made, as a comment shows it.
 func planTime(plan *storage.Plan) string {
-	return plan.CreatedAt.UTC().Format("2006-01-02 15:04 UTC")
+	return ui.FormatUTCMinute(plan.CreatedAt)
 }
 
 // roundHasWork reports whether any target's plan in the round has work.

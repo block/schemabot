@@ -123,7 +123,10 @@ is refused while the window is open.
 Within the retention period, restore a quarantined table with
 `schemabot pending-drops restore`. `schemabot pending-drops` lists each
 quarantined copy with its ID, its source table, the apply that moved it, and
-when it expires, so start there:
+when it expires, so start there. The PR's summary comment for the apply that
+dropped the table also notes, under the table's statement in its apply
+details, when the copy expires and the restore command with its drop ID, as of
+when the apply finished. The expiry there is the one the list shows.
 
 ```console
 $ schemabot pending-drops -d app -e staging

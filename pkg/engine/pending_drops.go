@@ -108,6 +108,10 @@ type MovedCopy struct {
 	// QuarantinedAt is when the copy was made, read from the timestamp its
 	// name carries, or zero when the engine cannot tell.
 	QuarantinedAt time.Time
+	// ExpiresAt is when the deployment that holds the copy may drop it: the
+	// quarantine time plus the deployment's retention. It is zero when either
+	// is unknown. Engines leave it zero; the deployment's client sets it.
+	ExpiresAt time.Time
 }
 
 // RestorePendingDropRequest names a drop and the namespaces its copies may
