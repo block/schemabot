@@ -113,6 +113,51 @@ type listedDropsStorage struct {
 
 func (s *listedDropsStorage) PendingDrops() storage.PendingDropStore { return s.drops }
 
+// countedDrops counts the reads a list makes of the pending drops it holds.
+type countedDrops struct {
+	*expiryDrops
+	gets, lists int
+}
+
+func (d *countedDrops) Get(ctx context.Context, dropID string) (*storage.PendingDrop, error) {
+	d.gets++
+	return d.expiryDrops.Get(ctx, dropID)
+}
+
+func (d *countedDrops) ListTargets(ctx context.Context, pendingDropID int64) ([]*storage.PendingDropTarget, error) {
+	d.lists++
+	return d.expiryDrops.ListTargets(ctx, pendingDropID)
+}
+
+// A list reads each pending drop once, however many listed copies share its
+// drop ID, as every shard's copy of one drop does.
+func TestListPendingDropsReadsEachRecordedDropOnce(t *testing.T) {
+	quarantinedAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	drops := &countedDrops{expiryDrops: &expiryDrops{
+		drop: &storage.PendingDrop{ID: 7, DropIdentifier: "drop-3e9b0c7d21a4f586", Database: "shop"},
+		targets: []*storage.PendingDropTarget{
+			{ID: 1, PendingDropID: 7, Deployment: "dataplane", Target: "shop-eu", OperationKey: "-80", QuarantineNamespace: "_pending_drops_20261201090000000_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined, Outcome: storage.PendingDropOutcomeCopyHasDependents},
+			{ID: 2, PendingDropID: 7, Deployment: "dataplane", Target: "shop-eu", OperationKey: "80-", QuarantineNamespace: "_pending_drops_20261201090000001_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined},
+		},
+	}}
+	client := &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: []*ternv1.PendingDropCopy{
+		{QuarantineNamespace: "_pending_drops_20261201090000000_users", Table: "users", DropId: "drop-3e9b0c7d21a4f586", Recorded: true},
+		{QuarantineNamespace: "_pending_drops_20261201090000001_users", Table: "users", DropId: "drop-3e9b0c7d21a4f586", Recorded: true},
+	}}}
+	store := &listedDropsStorage{mockStorageWithApplyStores: mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, drops: drops}
+
+	resp, err := newPendingDropsServiceWith(t, store, client).ListPendingDrops(t.Context(), "shop", "staging")
+	require.NoError(t, err)
+	require.Len(t, resp.Targets, 1)
+	require.Len(t, resp.Targets[0].Copies, 2)
+	assert.Equal(t, apitypes.PendingDropRefusalCopyHasDependents, resp.Targets[0].Copies[0].DropRefusal)
+	assert.Empty(t, resp.Targets[0].Copies[1].DropRefusal)
+	assert.Equal(t, 1, drops.gets, "the drop is read once")
+	assert.Equal(t, 1, drops.lists, "its copies are read once")
+}
+
 // A recorded copy whose drop this server keeps being refused, because another
 // object depends on it, is listed with that refusal, so the operator is not
 // told to wait for a drop that will not happen. A copy refused for a reason

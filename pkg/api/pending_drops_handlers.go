@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -79,11 +80,12 @@ func (s *Service) ListPendingDrops(ctx context.Context, database, environment st
 		return nil, fmt.Errorf("resolve targets for %s/%s: %w", database, environment, err)
 	}
 	listed := make([]apitypes.PendingDropsTarget, len(targets))
+	recorded := &recordedDrops{}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(pendingDropsListConcurrency)
 	for i, target := range targets {
 		g.Go(func() error {
-			out, err := s.listTargetPendingDrops(gctx, database, environment, target)
+			out, err := s.listTargetPendingDrops(gctx, database, environment, target, recorded)
 			if err != nil {
 				return err
 			}
@@ -97,7 +99,9 @@ func (s *Service) ListPendingDrops(ctx context.Context, database, environment st
 	return &apitypes.PendingDropsResponse{Database: database, Environment: environment, Targets: listed}, nil
 }
 
-func (s *Service) listTargetPendingDrops(ctx context.Context, database, environment string, target routing.ExecutionTarget) (apitypes.PendingDropsTarget, error) {
+// listTargetPendingDrops lists target's quarantine. recorded holds the pending
+// drops this server recorded, read once for every target of one list.
+func (s *Service) listTargetPendingDrops(ctx context.Context, database, environment string, target routing.ExecutionTarget, recorded *recordedDrops) (apitypes.PendingDropsTarget, error) {
 	client, err := s.ternClientContext(ctx, target.Deployment, environment)
 	if err != nil {
 		return apitypes.PendingDropsTarget{}, fmt.Errorf("database %q (%s) deployment %q: %w", database, environment, target.Deployment, err)
@@ -131,7 +135,7 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 				"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target,
 				"table", copied.GetTable(), "error", err)
 		}
-		refusal, err := s.pendingDropRefusal(ctx, database, environment, target, copied)
+		refusal, err := s.pendingDropRefusal(ctx, database, environment, target, copied, recorded)
 		if err != nil {
 			return apitypes.PendingDropsTarget{}, err
 		}
@@ -158,34 +162,76 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 // the list does not tell the operator to wait for a drop that keeps being
 // refused. It returns "" for a copy this server does not expire and for one
 // whose drop nothing refuses.
-func (s *Service) pendingDropRefusal(ctx context.Context, database, environment string, target routing.ExecutionTarget, copied *ternv1.PendingDropCopy) (string, error) {
+func (s *Service) pendingDropRefusal(ctx context.Context, database, environment string, target routing.ExecutionTarget, copied *ternv1.PendingDropCopy, recorded *recordedDrops) (string, error) {
 	if !copied.GetRecorded() || copied.GetDropId() == "" {
 		return "", nil
 	}
 	attrs := []any{"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target,
 		"drop_id", copied.GetDropId(), "quarantine_namespace", copied.GetQuarantineNamespace(), "table", copied.GetTable()}
-	drops := s.storage.PendingDrops()
-	drop, err := drops.Get(ctx, copied.GetDropId())
+	rows, found, err := recorded.copies(ctx, s.storage.PendingDrops(), copied.GetDropId())
 	if err != nil {
 		return "", fmt.Errorf("read pending drop %s for %s/%s deployment %q target %q: %w",
 			copied.GetDropId(), database, environment, target.Deployment, target.Target, err)
 	}
-	if drop == nil {
+	if !found {
 		s.logger.Debug("recorded copy has no pending drop on this server; the control plane that recorded it expires it", attrs...)
 		return "", nil
 	}
-	recorded, err := drops.ListTargets(ctx, drop.ID)
-	if err != nil {
-		return "", fmt.Errorf("read the copies of pending drop %s for %s/%s deployment %q target %q: %w",
-			copied.GetDropId(), database, environment, target.Deployment, target.Target, err)
-	}
-	for _, row := range recorded {
+	for _, row := range rows {
 		if recordsListedCopy(row, target, copied) {
 			return listedDropRefusal(row.Outcome), nil
 		}
 	}
 	s.logger.Debug("pending drop records no copy on this target; listing the copy without a refusal", attrs...)
 	return "", nil
+}
+
+// recordedDrops reads each pending drop one list asks about once, however
+// many targets list a copy of it: every shard's copy of one drop shares its
+// drop ID, so the targets of a sharded list ask about the same drop.
+type recordedDrops struct {
+	mu   sync.Mutex
+	byID map[string]*recordedDrop
+}
+
+// recordedDrop is one pending drop's copies, read on first use.
+type recordedDrop struct {
+	once  sync.Once
+	rows  []*storage.PendingDropTarget
+	found bool
+	err   error
+}
+
+// copies returns the copies of the pending drop dropID names, and whether
+// this server recorded that drop at all.
+func (r *recordedDrops) copies(ctx context.Context, drops storage.PendingDropStore, dropID string) ([]*storage.PendingDropTarget, bool, error) {
+	r.mu.Lock()
+	if r.byID == nil {
+		r.byID = map[string]*recordedDrop{}
+	}
+	entry, ok := r.byID[dropID]
+	if !ok {
+		entry = &recordedDrop{}
+		r.byID[dropID] = entry
+	}
+	r.mu.Unlock()
+	entry.once.Do(func() {
+		drop, err := drops.Get(ctx, dropID)
+		if err != nil {
+			entry.err = fmt.Errorf("get the drop: %w", err)
+			return
+		}
+		if drop == nil {
+			return
+		}
+		rows, err := drops.ListTargets(ctx, drop.ID)
+		if err != nil {
+			entry.err = fmt.Errorf("list its copies: %w", err)
+			return
+		}
+		entry.rows, entry.found = rows, true
+	})
+	return entry.rows, entry.found, entry.err
 }
 
 // recordsListedCopy reports whether a pending drop's copy row is the listed
