@@ -980,7 +980,7 @@ const cutoverOutcomeUnknownWindow = 5 * time.Minute
 // cutoverOutcomeUnconfirmedMessage answers a cutover request whose outcome was
 // still unknown when the window closed. It does not claim the cutover failed:
 // the restored apply state is outranked by any cutover state progress reports.
-var cutoverOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the cutover: the database did not answer for %d minutes after it was sent. The schema change's progress shows whether it ran; if it is still waiting for cutover, run cutover again.", int(cutoverOutcomeUnknownWindow.Minutes()))
+var cutoverOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the cutover: the database had not confirmed it %d minutes after it was sent. The schema change's progress shows whether it ran; if it is still waiting for cutover, run cutover again.", int(cutoverOutcomeUnknownWindow.Minutes()))
 
 // cutoverOutcomeStillUnknown reports whether a send of a cutover request left
 // its outcome unknown. The engine says so for the send that lost its answer
