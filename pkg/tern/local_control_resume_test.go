@@ -1,10 +1,12 @@
 package tern
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -2441,12 +2443,23 @@ func TestRecoveryExitsWithoutWritesWhenReplanCannotReadResumeState(t *testing.T)
 		err:                              errors.New("storage unavailable"),
 	}
 	taskStore := client.storage.Tasks().(*stateRecordingTaskStore)
+	var logged bytes.Buffer
+	client.logger = slog.New(slog.NewTextHandler(&logged, nil))
 
 	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, map[string]string{}, false, false)
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errGroupedResumeStateUnavailable)
 	assert.Contains(t, err.Error(), "storage unavailable")
+	warning := ""
+	for line := range strings.Lines(logged.String()) {
+		if strings.Contains(line, "recovery re-plan could not load persisted engine resume state") {
+			warning = line
+		}
+	}
+	require.NotEmpty(t, warning, "the recovery logs why it left the apply as found")
+	assert.Contains(t, warning, "apply_id="+apply.ApplyIdentifier, "the warning names the apply an operator has to triage")
+	assert.Contains(t, warning, "database="+apply.Database)
 	assert.Empty(t, eng.reattached, "the engine is not handed a resume the drive could not verify")
 	assert.Equal(t, state.Apply.CuttingOver, applies.stored.State, "the apply row keeps the state it was claimed in")
 	assert.Empty(t, taskStore.states, "no task is rewritten")

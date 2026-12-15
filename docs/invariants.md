@@ -261,7 +261,9 @@ that `handleGroupedResumeFailure` passes through, `pkg/tern/local_control_resume
 progress-poll error budget in the grouped drive and the group_finalizer drive's outage allowance
 (`driveFinalizerToTerminal`, `pkg/tern/local_control_resume.go`), the resume's handling of a failed reattach to
 accepted engine work, whose pause disposition is `shouldPauseAcceptedWork`
-(`pkg/tern/local_apply_sequential.go`), the remote progress error
+(`pkg/tern/local_apply_sequential.go`), the recovery re-plan and the grouped launches, which exit
+without a write when the stored engine resume state cannot be read or decoded
+(`pauseForReplanFailure`, `launchAtomicResume` callers in `pkg/tern/local_control_resume.go`), the remote progress error
 limit (`pkg/tern/grpc_client.go`), and the PlanetScale engine's re-read of a deploy request whose
 deploy call failed, which tracks a deploy that started instead of failing it and reports an
 unknown outcome when PlanetScale did not refuse the deploy and the re-read fails or still reads
@@ -1157,8 +1159,8 @@ settles to permanent `failed` when the attempt budget is spent or the recovery w
 starts again a task another run held the table from (`pkg/tern/local_apply_sequential.go`), the
 resume re-plan that settles a task whose change already landed and whose stored resume state records
 no deploy request to reattach to (`pkg/tern/local_control_resume.go`), the recovery that cannot
-re-plan an apply outside its revert phase or an absent deferred cutover signal, for any cause but
-an engine resume state it could not read, which pauses it for retry so each attempt is charged
+re-plan an apply outside its revert phase or an absent deferred cutover signal, for any failure but
+an unreadable engine resume state, which pauses it for retry so each attempt is charged
 against the budget instead of leaving it running and claimable forever (`pauseForReplanFailure`, same file), the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
 retrying can cure instead of failing it (`driveGroupFinalizer`, same file) and keeps polling
 through a progress outage without pausing only until a fixed allowance from the operation's

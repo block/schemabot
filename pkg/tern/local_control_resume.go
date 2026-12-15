@@ -3494,7 +3494,9 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 // not read may name a deploy request the engine accepted. Pausing would
 // rewrite the task deploying it as failed_retryable and count the attempt
 // against the retry budget, so repeated read failures would fail the apply
-// while the deploy request keeps running.
+// while the deploy request keeps running. A stored state that never decodes
+// takes the same exit, as it does in the grouped launches, so that apply stays
+// claimable until an operator stops it rather than settling to failed.
 //
 // Two applies are left as found and the error returned, so the next claim
 // runs the recovery again from the state that selected it:
@@ -3511,7 +3513,7 @@ func (c *LocalClient) pauseForReplanFailure(ctx context.Context, apply *storage.
 	}
 	if errors.Is(err, errGroupedResumeStateUnavailable) {
 		c.logger.Warn("recovery re-plan could not load persisted engine resume state; leaving the apply as found, and the current apply owner will exit for operator retry",
-			append(apply.MutableLogAttrs(), "error", err)...)
+			append(apply.LogAttrs(), "error", err)...)
 		return fmt.Errorf("re-plan during recovery for apply %s (database %s): %w", apply.ApplyIdentifier, apply.Database, err)
 	}
 	if revertPhaseInFlight(apply, tasks) {
