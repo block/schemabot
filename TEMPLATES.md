@@ -6874,6 +6874,24 @@ schemabot apply -e production
 </details>
 
 <details>
+<summary><a name="apply-blocked-by-prior-env-not-yet-on-latest-commit"></a><strong>Apply Blocked By Prior Env (Not Yet On Latest Commit)</strong></summary>
+
+
+## ⏳ Apply Blocked — Production
+
+**Database**: `testapp`
+
+The `SchemaBot (staging)` check last ran on commit `0123456`. It has not run on the latest commit `abcdef1` yet. SchemaBot runs it again after every push.
+
+Wait for the `SchemaBot (staging)` check on `abcdef1` to finish. Then retry:
+```
+schemabot apply -e production
+```
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
 <summary><a name="apply-blocked-by-prior-env-stopped"></a><strong>Apply Blocked By Prior Env (Stopped)</strong></summary>
 
 
