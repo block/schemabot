@@ -2131,6 +2131,16 @@ that program wrote it. *Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolon
 `pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
 current with the renderers.
 
+### UX-13: A kept copy's expiry reads the same on every surface
+
+A copy of a dropped table that pending drops keeps has one expiry, its quarantine time plus the
+deployment's retention, and every surface that names it shows that one time: the pending drops
+list and the note under the DROP in the PR summary. *Enforced:* `PendingDropExpiresAt` in
+`pkg/presentation`, from which the data plane stamps each recorded copy (`pkg/tern/moved_copies.go`)
+and the list reads each copy's expiry (`pkg/api/pending_drops_handlers.go`), `ui.FormatUTCMinute`,
+which both surfaces print it with, and `TestPendingDropExpiryReadsTheSameOnEverySurface` in
+`pkg/cmd/internal/templates`.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned

@@ -1,7 +1,6 @@
 package webhook
 
 import (
-	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -9,29 +8,39 @@ import (
 // quarantinedCopyOf is what the summary says about the rows a task's DROP
 // kept in pending drops, or nil when it kept none. A sharded table's shards
 // each keep a copy under the same drop, so their copies count with the
-// task's own. The expiry is the earliest of the copies', and unknown when any
-// copy's is, since that copy may go first.
+// task's own.
 func quarantinedCopyOf(task *storage.Task, shards []*storage.Task) *templates.QuarantinedCopy {
-	copies := append([]engine.MovedCopy(nil), task.MovedCopies...)
+	tasks := []*storage.Task{task}
 	for _, shard := range shards {
 		if shard != task {
-			copies = append(copies, shard.MovedCopies...)
+			tasks = append(tasks, shard)
 		}
 	}
-	if len(copies) == 0 {
-		return nil
-	}
-	kept := &templates.QuarantinedCopy{ExpiresAt: copies[0].ExpiresAt}
-	for _, c := range copies {
-		if kept.DropID == "" {
-			kept.DropID = c.DropID
-		}
-		if c.ExpiresAt.IsZero() {
-			kept.ExpiresAt = c.ExpiresAt
-			continue
-		}
-		if !kept.ExpiresAt.IsZero() && c.ExpiresAt.Before(kept.ExpiresAt) {
-			kept.ExpiresAt = c.ExpiresAt
+	return quarantinedCopyAcross(tasks)
+}
+
+// quarantinedCopyAcross is what the summary says about the rows one table's
+// tasks kept in pending drops, or nil when they kept none. The expiry is the
+// earliest of the copies', and unknown when any copy's is, since that copy
+// may go first. The drop ID is the one the copies share, and empty when they
+// were kept under more than one.
+func quarantinedCopyAcross(tasks []*storage.Task) *templates.QuarantinedCopy {
+	var kept *templates.QuarantinedCopy
+	for _, task := range tasks {
+		for _, c := range task.MovedCopies {
+			if kept == nil {
+				kept = &templates.QuarantinedCopy{DropID: c.DropID, ExpiresAt: c.ExpiresAt, Environment: task.Environment}
+			}
+			if c.DropID != kept.DropID {
+				kept.DropID = ""
+			}
+			if c.ExpiresAt.IsZero() {
+				kept.ExpiresAt = c.ExpiresAt
+				continue
+			}
+			if !kept.ExpiresAt.IsZero() && c.ExpiresAt.Before(kept.ExpiresAt) {
+				kept.ExpiresAt = c.ExpiresAt
+			}
 		}
 	}
 	return kept

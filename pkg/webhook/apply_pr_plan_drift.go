@@ -281,9 +281,9 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 	// A plan of an earlier head can differ because the push changed the
 	// schema files as well as because the database changed, so its heading
 	// names neither.
-	heading := fmt.Sprintf("The database changed since this PR's plan at %s, so the apply plans different changes", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"))
+	heading := fmt.Sprintf("The database changed since this PR's plan at %s, so the apply plans different changes", ui.FormatUTCMinute(shown.CreatedAt))
 	if shown.HeadSHA != current.HeadSHA {
-		heading = fmt.Sprintf("This apply plans different changes from the PR's plan at %s, made for an earlier commit", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"))
+		heading = fmt.Sprintf("This apply plans different changes from the PR's plan at %s, made for an earlier commit", ui.FormatUTCMinute(shown.CreatedAt))
 	}
 	return &templates.PausedApplyCauseData{
 		Heading: heading,

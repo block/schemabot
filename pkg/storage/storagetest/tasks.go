@@ -1245,9 +1245,6 @@ func referencingSet(i int) string {
 CREATE TABLE app.notes_%d (id bigint PRIMARY KEY, kind app.note_kind_%d, refund_id bigint REFERENCES app.refunds (id));`, i, i, i)
 }
 
-// assertMovedCopies checks that got holds the copies in want, in order. A
-// copy's time is compared within a millisecond, the precision its name
-// records, since a stored time need not round-trip exactly.
 // assertSameCopyTime asserts a moved copy's time survived storage: unset
 // stays unset, and a set time keeps its milliseconds.
 func assertSameCopyTime(t *testing.T, want, got time.Time, what string, args ...any) {
@@ -1260,6 +1257,9 @@ func assertSameCopyTime(t *testing.T, want, got time.Time, what string, args ...
 	assert.WithinDuration(t, want, got, time.Millisecond, label)
 }
 
+// assertMovedCopies checks that got holds the copies in want, in order. A
+// copy's time is compared within a millisecond, the precision its name
+// records, since a stored time need not round-trip exactly.
 func assertMovedCopies(t *testing.T, want, got []engine.MovedCopy) {
 	t.Helper()
 	require.Len(t, got, len(want))

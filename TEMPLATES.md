@@ -9827,7 +9827,7 @@ ALTER TABLE `orders`
 ```sql
 DROP TABLE `legacy_sessions`;
 ```
-_Kept in quarantine until 2026-03-22 14:30 UTC (`drop-3e9b0c7d21a4f586`)._
+_Kept in quarantine until 2026-03-22 14:30 UTC. Restore it with `schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging`._
 
 </details>
 

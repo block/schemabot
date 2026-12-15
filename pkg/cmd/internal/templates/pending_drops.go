@@ -119,9 +119,9 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.Pendi
 	case !expiresOK:
 		fmt.Println("    Expires:     unknown")
 	case !expiresAt.After(ui.NowFunc()):
-		fmt.Printf("    Expires:     due now (%s)%s\n", expiresAt.UTC().Format("2006-01-02 15:04 UTC"), dueNote(copied, target))
+		fmt.Printf("    Expires:     due now (%s)%s\n", ui.FormatUTCMinute(expiresAt), dueNote(copied, target))
 	default:
-		fmt.Printf("    Expires:     in %s (%s)\n", ui.FormatHumanDuration(expiresAt.Sub(ui.NowFunc())), expiresAt.UTC().Format("2006-01-02 15:04 UTC"))
+		fmt.Printf("    Expires:     in %s (%s)\n", ui.FormatHumanDuration(expiresAt.Sub(ui.NowFunc())), ui.FormatUTCMinute(expiresAt))
 	}
 	fmt.Printf("    Size:        %s %s, %s\n", ui.FormatApproxRows(copied.Rows), ui.Pluralize("row", int(copied.Rows)), ui.FormatApproxBytes(copied.Bytes))
 	fmt.Println()

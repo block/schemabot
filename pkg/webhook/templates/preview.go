@@ -4615,7 +4615,9 @@ func PreviewCommentSummaryCompletedDroppedTable() string {
 	for i := range tables {
 		tables[i].Status = state.Task.Completed
 	}
-	return RenderApplySummaryComment(sampleSummaryData(state.Apply.Completed, tables))
+	data := sampleSummaryData(state.Apply.Completed, tables)
+	data.Tables[len(data.Tables)-1].Quarantine.Environment = data.Environment
+	return RenderApplySummaryComment(data)
 }
 
 // sampleRollbackTables returns reverse-DDL table rows for rollback previews.

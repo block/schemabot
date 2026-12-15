@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -58,7 +59,7 @@ func (c *LocalClient) withExpiry(copies []engine.MovedCopy) []engine.MovedCopy {
 				"database", c.config.Database, "drop_id", out[i].DropID, "quarantine_table", out[i].QuarantineTable)
 			continue
 		}
-		out[i].ExpiresAt = out[i].QuarantinedAt.Add(retention)
+		out[i].ExpiresAt = presentation.PendingDropExpiresAt(out[i].QuarantinedAt, retention)
 	}
 	return out
 }
