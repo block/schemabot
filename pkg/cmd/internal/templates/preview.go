@@ -83,7 +83,7 @@ const (
 	PreviewStartCommand PreviewType = "start_command" // Output when user runs 'schemabot start'
 
 	// Status previews
-	PreviewStatusList         PreviewType = "status_list"          // List of active schema changes
+	PreviewStatusList         PreviewType = "status_list"          // List of active and recent applies
 	PreviewStatusDeployment   PreviewType = "status_deployment"    // Deployment-scoped schema change status
 	PreviewStatusHistory      PreviewType = "status_history"       // Database apply history
 	PreviewPlansList          PreviewType = "plans_list"           // List of recently generated plans

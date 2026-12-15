@@ -507,6 +507,12 @@ type PlanCommentData struct {
 	// them: the comment names them, and its apply-confirm leaves the flag out.
 	UnsafeChangesNotShown []UnsafeChangeData
 
+	// UnsafeConsentUnplannedTargets names the targets that have unsafe changes
+	// but had no plan in the round the apply's --allow-unsafe was given against,
+	// when that is why no comparison could be made. The footer names them
+	// rather than saying the comparison failed.
+	UnsafeConsentUnplannedTargets []string
+
 	// RefusedByChangeGate marks the locked comment of an automatic apply that a
 	// change gate refused after the comment was posted. The comment announced an
 	// apply that never ran, so it is edited to say so: the footer no longer
@@ -1235,6 +1241,16 @@ func writeUnsafeReconsentConfirmation(sb *strings.Builder, data PlanCommentData,
 	sb.WriteString("**Confirmation required** — review the plan above, then confirm manually.\n\n")
 	if len(data.UnsafeChangesNotShown) > 0 {
 		fmt.Fprintf(sb, "The `--allow-unsafe` on this apply was given before the plan gained the unsafe changes listed under **%s**, so the command below leaves it out.\n\n", unsafeChangesNotShownHeading(data))
+	} else if targets := data.UnsafeConsentUnplannedTargets; len(targets) > 0 {
+		names := make([]string, len(targets))
+		for i, target := range targets {
+			names[i] = ui.CodeSpan(target)
+		}
+		if len(targets) == 1 {
+			fmt.Fprintf(sb, "The `--allow-unsafe` on this apply was given before target %s was planned, and that target has unsafe changes, so the command below leaves it out.\n\n", names[0])
+		} else {
+			fmt.Fprintf(sb, "The `--allow-unsafe` on this apply was given before targets %s were planned, and those targets have unsafe changes, so the command below leaves it out.\n\n", ui.JoinWithAnd(names))
+		}
 	} else {
 		sb.WriteString("SchemaBot could not check this plan's unsafe changes against the plan the `--allow-unsafe` on this apply was given for, so the command below leaves it out.\n\n")
 	}

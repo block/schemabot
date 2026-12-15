@@ -669,11 +669,13 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 // check state is not written: the publish is the same aggregate fold every
 // terminal refresh runs, so it shows only what stored check state says. It runs
 // under the terminal refresh's deadline, and a publish that fails again leaves
-// the row's outcome publish token set for the next reconciliation pass.
-func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) {
+// the row's outcome publish token set for the next reconciliation pass. It
+// reports whether the refresh's own deadline ended the publish.
+func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) (reachedDeadline bool) {
 	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
 	defer cancel()
 	h.publishTerminalApplyOutcome(ctx, a, logCtx, applyCheckLogFields(a, logCtx))
+	return errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut)
 }
 
 // publishTerminalApplyOutcome publishes a terminal apply's stored outcome on
@@ -1152,17 +1154,52 @@ func (h *Handler) clientForRepo(repo string, installationID int64) (*github.Inst
 // reconciliation pass refreshes; the rest wait for the next pass.
 const terminalCheckReconcileBatch = 100
 
+// unpublishedOutcomeDeadlineStreakLimit is how many consecutive stored outcomes
+// one unpublished-outcome pass publishes that each end at the refresh deadline
+// before the pass stops. A run of them means GitHub accepts requests and does
+// not answer, and every further row would wait out its own deadline while the
+// inbox sweeps behind the pass wait too. Rows left out keep their outcome
+// publish token and are published by the next pass.
+const unpublishedOutcomeDeadlineStreakLimit = 3
+
 // summaryReconcileBatch bounds how many missing summaries one reconciliation
 // pass posts. Each repair is a GitHub post that can wait out a request timeout,
 // and the pass runs ahead of the inbox sweeps, so a backlog drains over several
 // passes instead of holding the rest of the pass behind it.
 const summaryReconcileBatch = 25
 
+// ReconcileInterruptedTerminalApplyOutcomes is the terminal outcome repair a
+// replica runs once as it starts. It posts the summaries and completes the
+// stored check state that a process interrupted mid-publish left behind, which
+// is the half-written state a restart exists to repair. It does not publish
+// stored outcomes whose Check Run write was lost: that stage is an aggregate
+// fold against GitHub per row, and a rolling deploy would send every starting
+// replica's folds at the same rows within seconds. The webhook reconcile pass,
+// ReconcileTerminalApplyOutcomes, runs it and reaches those rows within one
+// interval. The outcome stays owed until then, because the row keeps its
+// publish token.
+func (h *Handler) ReconcileInterruptedTerminalApplyOutcomes(ctx context.Context) {
+	if h.service == nil {
+		h.logger.Debug("skipping startup terminal outcome reconciliation without service")
+		return
+	}
+	h.ReconcileMissingSummaryComments(ctx)
+	h.reconcileTerminalApplyChecksInProgress(ctx)
+	if !h.webhookReconciler {
+		h.logger.Warn("startup terminal outcome reconciliation does not publish stored outcomes whose Check Run write was lost. This replica runs no webhook reconcile pass, so another replica's pass or the merge gate request publishes them")
+		return
+	}
+	h.logger.Info("startup terminal outcome reconciliation does not publish stored outcomes whose Check Run write was lost. This replica's webhook reconcile pass publishes them within one interval",
+		"interval", h.webhookReconcileInterval)
+}
+
 // ReconcileTerminalApplyOutcomes repairs what a terminal apply owes its PR when
 // the publisher that should have delivered it failed or never ran: the summary
-// comment, then the check. It runs at startup and on every webhook reconcile
-// pass. The two repairs are independent, because either half of a terminal
-// publish can fail without the other.
+// comment, then the check. It runs on every webhook reconcile pass; a replica
+// starting up runs ReconcileInterruptedTerminalApplyOutcomes instead, which
+// leaves out the republish of unpublished outcomes. The two repairs are
+// independent, because either half of a terminal publish can fail without the
+// other.
 //
 // Each repair is driven by stored state, so it retries exactly what storage
 // still records as undelivered: a summary with no recorded comment, stored
@@ -1179,7 +1216,9 @@ func (h *Handler) ReconcileTerminalApplyOutcomes(ctx context.Context) {
 // blocks it, until this runs. The refresh is the same one every terminal
 // publisher runs, so a check another writer completed first is a no-op. It
 // then publishes the outcomes whose stored check write landed but whose Check
-// Run publish did not.
+// Run publish did not. That second stage runs only here, on the webhook
+// reconcile pass, and not at startup: see
+// ReconcileInterruptedTerminalApplyOutcomes.
 func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
 	if h.service == nil {
 		h.logger.Debug("skipping terminal check reconciliation without service")
@@ -1196,7 +1235,9 @@ func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
 // passed its deadline, so a publisher still delivering the outcome is not
 // raced, and each publish is the same aggregate fold the refresh runs. Each
 // pass takes the page after the one the previous pass took, and starts from
-// the first again after a page that comes back short.
+// the first again after a page that comes back short. A pass that stops early,
+// because consecutive publishes ended at the refresh deadline, leaves the page
+// where it stopped so the next pass starts at the first row it did not publish.
 func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 	// The extra second covers a stored timestamp kept in whole seconds, which
 	// can read up to a second earlier than the write it stamped.
@@ -1217,9 +1258,26 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies whose stored check outcome no Check Run shows", "count", len(applies))
-	for _, apply := range applies {
+	deadlineStreak := 0
+	for i, apply := range applies {
 		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
-		h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation")
+		if !h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation") {
+			deadlineStreak = 0
+			continue
+		}
+		deadlineStreak++
+		if deadlineStreak < unpublishedOutcomeDeadlineStreakLimit || i == len(applies)-1 {
+			continue
+		}
+		// The next pass reads the rows after this one, so the rows left out here
+		// are the first it publishes.
+		h.unpublishedOutcomeCursor.Store(apply.ID)
+		h.logger.Warn("unpublished terminal check reconciliation stopped this pass after consecutive publishes reached the refresh deadline; the remaining stored check outcomes stay owed a publish and the next pass publishes them first",
+			append(apply.LogAttrs(),
+				"consecutive_deadlines", deadlineStreak,
+				"deadline", h.terminalCheckRefreshDeadline(),
+				"skipped", len(applies)-1-i)...)
+		return
 	}
 }
 

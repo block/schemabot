@@ -157,9 +157,18 @@ type quarantineEngine struct {
 	engine.Engine
 	creds    *engine.Credentials
 	restored *engine.RestorePendingDropRequest
+	dropped  *engine.DropPendingDropRequest
+	settled  *engine.SettlePendingDropRequest
+	pruned   *engine.PrunePendingDropRecordsRequest
+	// settleResult, when set, is what a settle returns.
+	settleResult *engine.SettlePendingDropResult
+	// pruneResult, when set, is what a prune returns.
+	pruneResult *engine.PrunePendingDropRecordsResult
 	// err, when set, fails every call.
 	err error
 }
+
+var _ engine.PendingDropQuarantine = (*quarantineEngine)(nil)
 
 func (e *quarantineEngine) ListPendingDrops(_ context.Context, creds *engine.Credentials) ([]engine.PendingDrop, error) {
 	e.creds = creds
@@ -177,6 +186,44 @@ func (e *quarantineEngine) RestorePendingDrop(_ context.Context, req *engine.Res
 	about := engine.PendingDrop{Table: "20261203140509_shop_refunds", DropID: req.DropID, SourceSchema: "shop_eu", SourceTable: "refunds"}
 	return &engine.RestorePendingDropResult{ServerIdentity: "server-1"},
 		&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropSourceTableExists, Copy: about, Cause: errors.New("table shop_eu.refunds exists")}
+}
+
+func (e *quarantineEngine) DropPendingDrop(_ context.Context, req *engine.DropPendingDropRequest) (*engine.DropPendingDropResult, error) {
+	e.dropped = req
+	if e.err != nil {
+		return nil, e.err
+	}
+	return &engine.DropPendingDropResult{
+		ServerIdentity: "server-1",
+		Copy:           engine.PendingDrop{Table: req.Table, DropID: req.DropID, SourceSchema: req.SourceSchema, SourceTable: "refunds"},
+	}, nil
+}
+
+func (e *quarantineEngine) SettlePendingDrop(_ context.Context, req *engine.SettlePendingDropRequest) (*engine.SettlePendingDropResult, error) {
+	e.settled = req
+	if e.err != nil {
+		return nil, e.err
+	}
+	if e.settleResult != nil {
+		return e.settleResult, nil
+	}
+	return &engine.SettlePendingDropResult{ServerIdentity: "server-1", Outcome: engine.PendingDropSettleNeverMoved, Fenced: true}, nil
+}
+
+func (e *quarantineEngine) PrunePendingDropRecords(_ context.Context, req *engine.PrunePendingDropRecordsRequest) (*engine.PrunePendingDropRecordsResult, error) {
+	e.pruned = req
+	if e.err != nil {
+		// A prune that fails part-way returns the records it finished.
+		return e.pruneResult, e.err
+	}
+	if e.pruneResult != nil {
+		return e.pruneResult, nil
+	}
+	out := &engine.PrunePendingDropRecordsResult{ServerIdentity: "server-1"}
+	for _, r := range req.Records {
+		out.Records = append(out.Records, engine.PrunedPendingDropRecord{Record: r, Outcome: engine.PendingDropPruneDeleted})
+	}
+	return out, nil
 }
 
 // Whether a target quarantines drops is its engine's to say, not its database

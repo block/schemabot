@@ -141,6 +141,8 @@ func (c *LocalClient) refusedTaskVerdict(ctx context.Context, apply *storage.App
 	switch {
 	case errors.Is(err, storage.ErrApplyLeaseLost):
 		c.logger.Warn("task verdict was refused because the drive's lease was lost; this driver exits and leaves the apply to the lease holder", attrs...)
+	case errors.Is(err, errDropSettleUnread):
+		c.logger.Warn("task verdict was not recorded because the target could not be read to settle what the DROP moved; this driver exits with the apply still active, for the next claim to settle", attrs...)
 	case errors.Is(err, storage.ErrValueRejected):
 		// The same write is refused every time, so the apply stays active
 		// through every claim that retries it rather than settling.
@@ -187,7 +189,7 @@ func (c *LocalClient) failApplyWithTasks(ctx context.Context, apply *storage.App
 		if state.IsTerminalTaskState(task.State) {
 			continue
 		}
-		if err := c.markTaskFailed(ctx, task, taskVerdictMessage(task, errMsg)); err != nil {
+		if err := c.markTaskFailed(ctx, apply, task, taskVerdictMessage(task, errMsg)); err != nil {
 			return c.refusedTaskVerdict(ctx, apply, task, "failed", errMsg, err)
 		}
 	}

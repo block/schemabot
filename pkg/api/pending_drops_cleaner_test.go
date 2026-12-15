@@ -8,8 +8,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/namedlock"
+	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -20,13 +21,13 @@ func newPendingDropsTestService(t *testing.T, databases map[string]DatabaseConfi
 		nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
-// The pending-drops quarantine is a MySQL-only mechanism: the cleaner connects
-// with the Go MySQL driver and issues MySQL-specific discovery, locking, and
-// DROP TABLE statements. Target resolution must therefore offer the cleaner
-// only mysql-typed databases with a local DSN — a target of any other database
-// family, or one executed by a remote deployment, must never reach the
-// cleaner's connection path.
-func TestPendingDropsTargetsIncludeOnlyLocalMySQLDatabases(t *testing.T) {
+// The cleaner reaps the two families with a quarantine: MySQL and PostgreSQL.
+// Each target carries its own engine's advisory locker and is marked
+// PostgreSQL when it is, so the cleaner connects with the right driver and
+// looks for the right kind of quarantine. A target of any other family, or
+// one executed by a remote deployment, never reaches the cleaner's
+// connection path.
+func TestPendingDropsTargetsIncludeOnlyLocalMySQLAndPostgresDatabases(t *testing.T) {
 	t.Parallel()
 	svc := newPendingDropsTestService(t, map[string]DatabaseConfig{
 		"mysql_local": {
@@ -63,47 +64,59 @@ func TestPendingDropsTargetsIncludeOnlyLocalMySQLDatabases(t *testing.T) {
 
 	targets, unresolved := svc.pendingDropsTargets(t.Context())
 
-	require.Len(t, targets, 1,
-		"only the mysql-typed database with a local DSN should be a cleanup target")
-	assert.Equal(t, "mysql_local", targets[0].Database)
-	assert.Equal(t, "staging", targets[0].Environment)
+	byDatabase := map[string]pendingdrops.Target{}
+	for _, target := range targets {
+		byDatabase[target.Database] = target
+	}
+	assert.Equal(t, map[string]pendingdrops.Target{
+		"mysql_local": {Database: "mysql_local", Environment: "staging",
+			DSN: "user:pass@tcp(127.0.0.1:3306)/mysql_local", Locker: namedlock.MySQL{}},
+		"postgres_local": {Database: "postgres_local", Environment: "staging",
+			DSN: "postgres://user:pass@127.0.0.1:5432/postgres_local", Postgres: true, Locker: namedlock.Postgres{}},
+	}, byDatabase, "only the local MySQL and PostgreSQL databases are cleanup targets")
 	assert.Zero(t, unresolved,
-		"non-MySQL databases must be skipped by policy, not counted as resolution failures")
+		"other families must be skipped by policy, not counted as resolution failures")
 }
 
 // The local count gates whether the cleaner loop starts at all, and the routed
 // count tells an operator whether a process with no local targets is a control
-// plane whose deployments reap their own targets. Only MySQL databases are
-// counted: no other family has a quarantine to reap.
-func TestPendingDropsTargetCountsIgnoresNonMySQLDatabases(t *testing.T) {
+// plane whose deployments reap their own targets. Only MySQL and PostgreSQL
+// databases are counted: no other family has a quarantine to reap.
+func TestPendingDropsTargetCountsIgnoresFamiliesWithoutAQuarantine(t *testing.T) {
 	t.Parallel()
-	nonMySQL := map[string]DatabaseConfig{
-		"postgres_local": {
-			Type: storage.DatabaseTypePostgres,
-			Environments: map[string]EnvironmentConfig{
-				"staging": {DSN: "postgres://user:pass@127.0.0.1:5432/postgres_local"},
-			},
-		},
+	vitessOnly := map[string]DatabaseConfig{
 		"vitess_local": {
 			Type: storage.DatabaseTypeVitess,
 			Environments: map[string]EnvironmentConfig{
 				"staging": {DSN: "user:pass@tcp(127.0.0.1:3306)/vitess_local"},
 			},
 		},
+		"vitess_routed": {
+			Type: storage.DatabaseTypeVitess,
+			Environments: map[string]EnvironmentConfig{
+				"staging": {Target: "shard-1", Deployment: "executor"},
+			},
+		},
 	}
-	local, routed := newPendingDropsTestService(t, nonMySQL).pendingDropsTargetCounts()
-	assert.Zero(t, local, "non-MySQL local databases must not enable the pending drops cleaner")
-	assert.Zero(t, routed, "non-MySQL databases must not be counted as routed MySQL targets")
+	local, routed := newPendingDropsTestService(t, vitessOnly).pendingDropsTargetCounts()
+	assert.Zero(t, local, "a Vitess local database must not enable the pending drops cleaner")
+	assert.Zero(t, routed, "a Vitess database must not be counted as a routed target to reap")
 
-	withMySQL := maps.Clone(nonMySQL)
-	withMySQL["mysql_local"] = DatabaseConfig{
+	withQuarantines := maps.Clone(vitessOnly)
+	withQuarantines["mysql_local"] = DatabaseConfig{
 		Type: storage.DatabaseTypeMySQL,
 		Environments: map[string]EnvironmentConfig{
 			"staging": {DSN: "user:pass@tcp(127.0.0.1:3306)/mysql_local"},
 		},
 	}
-	local, routed = newPendingDropsTestService(t, withMySQL).pendingDropsTargetCounts()
-	assert.Equal(t, 1, local, "a mysql-typed local database enables the pending drops cleaner")
+	withQuarantines["postgres_local"] = DatabaseConfig{
+		Type: storage.DatabaseTypePostgres,
+		Environments: map[string]EnvironmentConfig{
+			"staging": {DSN: "postgres://user:pass@127.0.0.1:5432/postgres_local"},
+		},
+	}
+	local, routed = newPendingDropsTestService(t, withQuarantines).pendingDropsTargetCounts()
+	assert.Equal(t, 2, local, "a local MySQL database and a local PostgreSQL database each enable the cleaner")
 	assert.Zero(t, routed)
 }
 
@@ -219,7 +232,25 @@ func TestStartPendingDropsCleanerReportsWhyItDeclined(t *testing.T) {
 			name:      "no local targets",
 			config:    PendingDropsConfig{Enabled: &enabled},
 			databases: map[string]DatabaseConfig{},
-			wantLog:   "no local MySQL database targets are configured",
+			wantLog:   "no local MySQL or PostgreSQL database targets are configured",
+		},
+		{
+			// The routed count is what tells a control plane apart from a
+			// process with no topology, and operators search for its key.
+			name:   "every target routed to another deployment",
+			config: PendingDropsConfig{Enabled: &enabled},
+			databases: map[string]DatabaseConfig{
+				"postgres_routed": {
+					Type: storage.DatabaseTypePostgres,
+					Environments: map[string]EnvironmentConfig{
+						"staging": {Deployments: map[string]DeploymentTarget{
+							"executor-a": {Target: "db-1"},
+							"executor-b": {Target: "db-2"},
+						}},
+					},
+				},
+			},
+			wantLog: "routed_targets=2",
 		},
 	}
 
@@ -237,6 +268,27 @@ func TestStartPendingDropsCleanerReportsWhyItDeclined(t *testing.T) {
 			svc.pendingDropsMu.Unlock()
 			assert.False(t, started, "the cleaner loop must not run")
 			assert.Contains(t, logs.String(), tt.wantLog)
+		})
+	}
+}
+
+// A deployment's expiry is what it does with an expired copy a control plane
+// recorded, the same for every target it executes against, so a target its
+// cleaner never reaps still has its recorded copies dropped.
+func TestPendingDropsExpiry(t *testing.T) {
+	enabled, disabled := true, false
+	for name, tc := range map[string]struct {
+		config PendingDropsConfig
+		want   string
+	}{
+		"drops":          {config: PendingDropsConfig{Enabled: &enabled}, want: tern.PendingDropsCleanupDrops},
+		"dry run":        {config: PendingDropsConfig{Enabled: &enabled, DryRun: true}, want: tern.PendingDropsCleanupDryRun},
+		"cleanup off":    {config: PendingDropsConfig{Enabled: &enabled, CleanupEnabled: &disabled}, want: tern.PendingDropsCleanupOff},
+		"quarantine off": {config: PendingDropsConfig{}, want: tern.PendingDropsCleanupOff},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := &ServerConfig{PendingDrops: tc.config}
+			assert.Equal(t, tc.want, config.PendingDropsExpiry())
 		})
 	}
 }

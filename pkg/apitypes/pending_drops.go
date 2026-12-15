@@ -25,8 +25,13 @@ type PendingDropsTarget struct {
 	// Cleanup is what the deployment's cleaner does with an expired copy:
 	// PendingDropsCleanupDrops, PendingDropsCleanupDryRun, or
 	// PendingDropsCleanupOff. It is empty when the deployment does not say.
-	Cleanup string            `json:"cleanup,omitempty"`
-	Copies  []PendingDropCopy `json:"copies"`
+	// Cleaners skip recorded copies.
+	Cleanup string `json:"cleanup,omitempty"`
+	// Expiry is what the deployment does with a recorded copy once its
+	// retention expires, in the same values as Cleanup. It is empty when the
+	// deployment does not say.
+	Expiry string            `json:"expiry,omitempty"`
+	Copies []PendingDropCopy `json:"copies"`
 }
 
 // The values of PendingDropsTarget.Cleanup.
@@ -66,6 +71,10 @@ type PendingDropCopy struct {
 	// space its data and indexes take on disk.
 	Rows  int64 `json:"rows"`
 	Bytes int64 `json:"bytes"`
+	// Recorded is true when a control plane recorded the copy as one it
+	// expires itself, so the target's Expiry, not its Cleanup, says what
+	// happens to it.
+	Recorded bool `json:"recorded,omitempty"`
 }
 
 // PendingDropRestoreRequest asks to restore a drop on every target of the

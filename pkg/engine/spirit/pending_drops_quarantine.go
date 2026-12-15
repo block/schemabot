@@ -1,6 +1,6 @@
 // pending_drops_quarantine.go implements engine.PendingDropQuarantine: the
-// list and restore of the tables Spirit moved into the server's pending drops
-// database.
+// list, restore and drop of the tables Spirit moved into the server's pending
+// drops database.
 package spirit
 
 import (
@@ -112,6 +112,260 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 	return out, nil
 }
 
+// DropPendingDrop drops one expired copy from the server's pending drops
+// database, under the cleanup lock every restore and cleaner on the server
+// takes. Only a failed first ping is classified as the target refusing the
+// session, so a router retries on fresh credentials only before anything
+// could have been dropped.
+func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDropRequest) (*engine.DropPendingDropResult, error) {
+	if req == nil {
+		return nil, fmt.Errorf("drop pending drop request is required")
+	}
+	if req.Credentials == nil || req.Credentials.DSN == "" {
+		return nil, fmt.Errorf("DSN credentials required to drop pending drop %s", req.Table)
+	}
+	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database, "drop pending drop "+req.Table)
+	if err != nil {
+		return nil, err
+	}
+	defer utils.CloseAndLog(db)
+	result, err := pendingdrops.Drop(ctx, db, e.logger, pendingdrops.DropRequest{
+		Database:     req.Database,
+		Environment:  req.Environment,
+		SourceSchema: req.SourceSchema,
+		Table:        req.Table,
+		DropID:       req.DropID,
+		Retention:    req.Retention,
+		Cleanup:      cleanupMode(req.Cleanup),
+
+		ExpectedServerIdentity: req.ExpectedServerIdentity,
+	})
+	out := &engine.DropPendingDropResult{ServerIdentity: serverIdentity}
+	if result != nil {
+		out.Copy = pendingDrop(result.Copy)
+		out.AlreadyDropped = result.AlreadyDropped
+		out.LogRecordKept = result.LogRecordKept
+	}
+	if err != nil {
+		return out, dropRefusal(err)
+	}
+	return out, nil
+}
+
+// SettlePendingDrop reads what became of one table's move, under the cleanup
+// lock every restore, drop and cleaner on the server takes. Only a failed
+// first ping is classified as the target refusing the session, so a router
+// retries on fresh credentials only before anything could have been written.
+func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendingDropRequest) (*engine.SettlePendingDropResult, error) {
+	if req == nil {
+		return nil, fmt.Errorf("settle pending drop request is required")
+	}
+	if req.Credentials == nil || req.Credentials.DSN == "" {
+		return nil, fmt.Errorf("DSN credentials required to settle the move of %s.%s", req.SourceSchema, req.SourceTable)
+	}
+	mode, err := settleMode(req.Mode)
+	if err != nil {
+		return nil, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
+	}
+	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database,
+		fmt.Sprintf("settle the move of %s.%s", req.SourceSchema, req.SourceTable))
+	if err != nil {
+		return nil, err
+	}
+	defer utils.CloseAndLog(db)
+	result, err := pendingdrops.Settle(ctx, db, e.logger, pendingdrops.SettleRequest{
+		Database:               req.Database,
+		Environment:            req.Environment,
+		SourceSchema:           req.SourceSchema,
+		SourceTable:            req.SourceTable,
+		DropID:                 req.DropID,
+		Mode:                   mode,
+		Record:                 req.Record,
+		ExpectedServerIdentity: req.ExpectedServerIdentity,
+	})
+	out := &engine.SettlePendingDropResult{ServerIdentity: serverIdentity}
+	if err != nil {
+		return out, dropRefusal(err)
+	}
+	outcome, err := settleOutcome(result.Outcome)
+	if err != nil {
+		return out, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
+	}
+	out.Outcome = outcome
+	out.Fenced = result.Fenced
+	if outcome == engine.PendingDropSettleMoved {
+		out.Copy = pendingDrop(result.Copy)
+	}
+	return out, nil
+}
+
+// PrunePendingDropRecords deletes the server's quarantine log records of
+// copies the caller has finished with, under the cleanup lock every move,
+// restore, drop, settle and cleaner on the server takes. Only a failed first
+// ping is classified as the target refusing the session, so a router retries
+// on fresh credentials only before anything could have been deleted.
+func (e *Engine) PrunePendingDropRecords(ctx context.Context, req *engine.PrunePendingDropRecordsRequest) (*engine.PrunePendingDropRecordsResult, error) {
+	if req == nil {
+		return nil, fmt.Errorf("prune pending drop records request is required")
+	}
+	if req.Credentials == nil || req.Credentials.DSN == "" {
+		return nil, fmt.Errorf("DSN credentials required to prune %d pending drop records", len(req.Records))
+	}
+	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database,
+		fmt.Sprintf("prune %d pending drop records", len(req.Records)))
+	if err != nil {
+		return nil, err
+	}
+	defer utils.CloseAndLog(db)
+	records := make([]pendingdrops.PruneRecord, 0, len(req.Records))
+	for _, r := range req.Records {
+		records = append(records, pendingdrops.PruneRecord{Table: r.Table, DropID: r.DropID})
+	}
+	result, err := pendingdrops.Prune(ctx, db, e.logger, pendingdrops.PruneRequest{
+		Database:    req.Database,
+		Environment: req.Environment,
+		Records:     records,
+		Cleanup:     cleanupMode(req.Cleanup),
+	})
+	out := &engine.PrunePendingDropRecordsResult{ServerIdentity: serverIdentity}
+	if result != nil {
+		pruned, convertErr := prunedRecords(result.Records)
+		if convertErr != nil {
+			return out, fmt.Errorf("prune pending drop records: %w", convertErr)
+		}
+		out.Records = pruned
+	}
+	if err != nil {
+		return out, dropRefusal(err)
+	}
+	return out, nil
+}
+
+// prunedRecords returns each record a prune reports as the engine reports
+// it, with a kept record's reason as the engine refusal that says the same
+// thing.
+func prunedRecords(records []pendingdrops.PrunedRecord) ([]engine.PrunedPendingDropRecord, error) {
+	out := make([]engine.PrunedPendingDropRecord, 0, len(records))
+	for _, r := range records {
+		pruned := engine.PrunedPendingDropRecord{Record: engine.PendingDropRecord{Table: r.Record.Table, DropID: r.Record.DropID}}
+		switch r.Outcome {
+		case pendingdrops.PruneDeleted:
+			pruned.Outcome = engine.PendingDropPruneDeleted
+		case pendingdrops.PruneAlreadyGone:
+			pruned.Outcome = engine.PendingDropPruneAlreadyGone
+		case pendingdrops.PruneKept:
+			pruned.Outcome = engine.PendingDropPruneKept
+			pruned.Reason = dropRefusal(&pendingdrops.RefusedError{Reason: r.Reason})
+		default:
+			return nil, fmt.Errorf("record %s: unknown prune outcome %s", r.Record.Table, r.Outcome)
+		}
+		out = append(out, pruned)
+	}
+	return out, nil
+}
+
+// openQuarantineServer opens and pings the server behind credentials for a
+// quarantine operation, and reads its identity. The operation qualifies every
+// table it touches, so it connects without a default schema: a source schema
+// dropped since the move does not fail the connect. Only a failed ping is
+// classified as the target refusing the session.
+func openQuarantineServer(ctx context.Context, credentials *engine.Credentials, database, operation string) (*sql.DB, string, error) {
+	cfg, err := mysql.ParseDSN(credentials.DSN)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse the DSN of database %s to %s: %w", database, operation, err)
+	}
+	cfg.DBName = ""
+	db, err := mysqlconn.Open(cfg.FormatDSN())
+	if err != nil {
+		return nil, "", fmt.Errorf("open database %s to %s: %w", database, operation, err)
+	}
+	if err := db.PingContext(ctx); err != nil {
+		utils.CloseAndLog(db)
+		return nil, "", fmt.Errorf("connect to database %s to %s: %w", database, operation, targetauth.Wrap(err))
+	}
+	serverIdentity, err := pendingdrops.ServerIdentity(ctx, db)
+	if err != nil {
+		utils.CloseAndLog(db)
+		return nil, "", fmt.Errorf("identify the server of database %s to %s: %w", database, operation, err)
+	}
+	return db, serverIdentity, nil
+}
+
+// settleMode returns the pendingdrops settle mode that says the same as mode.
+func settleMode(mode engine.PendingDropSettleMode) (pendingdrops.SettleMode, error) {
+	switch mode {
+	case engine.PendingDropSettleResume:
+		return pendingdrops.SettleResume, nil
+	case engine.PendingDropSettleFinal:
+		return pendingdrops.SettleFinal, nil
+	default:
+		return 0, fmt.Errorf("unknown settle mode %d", int(mode))
+	}
+}
+
+// settleOutcome returns the engine outcome that says the same as outcome.
+func settleOutcome(outcome pendingdrops.SettleOutcome) (engine.PendingDropSettleOutcome, error) {
+	switch outcome {
+	case pendingdrops.SettleMoved:
+		return engine.PendingDropSettleMoved, nil
+	case pendingdrops.SettleNeverMoved:
+		return engine.PendingDropSettleNeverMoved, nil
+	case pendingdrops.SettleMissing:
+		return engine.PendingDropSettleMissing, nil
+	default:
+		return 0, fmt.Errorf("unknown settle outcome %s", outcome)
+	}
+}
+
+// cleanupMode returns the pendingdrops cleanup mode that says the same as
+// cleanup. An unknown value is unreported, which drops nothing.
+func cleanupMode(cleanup engine.PendingDropsCleanup) pendingdrops.CleanupMode {
+	switch cleanup {
+	case engine.PendingDropsCleanupDrops:
+		return pendingdrops.CleanupDrops
+	case engine.PendingDropsCleanupDryRun:
+		return pendingdrops.CleanupDryRun
+	case engine.PendingDropsCleanupOff:
+		return pendingdrops.CleanupOff
+	default:
+		return pendingdrops.CleanupUnreported
+	}
+}
+
+// dropRefusals maps each refusal pendingdrops.Drop and pendingdrops.Prune
+// return, and each reason Prune gives for a kept record, to the engine
+// refusal that says the same thing.
+var dropRefusals = []struct {
+	cause, refusal error
+}{
+	{pendingdrops.ErrCopyNotFound, engine.ErrPendingDropNotFound},
+	{pendingdrops.ErrRecordChanged, engine.ErrPendingDropRecordChanged},
+	{pendingdrops.ErrCopyAgeUnknown, engine.ErrPendingDropAgeUnknown},
+	{pendingdrops.ErrCopyNotExpired, engine.ErrPendingDropNotExpired},
+	{pendingdrops.ErrCleanupOff, engine.ErrPendingDropCleanupOff},
+	{pendingdrops.ErrCleanupDryRun, engine.ErrPendingDropCleanupDryRun},
+	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning},
+	{pendingdrops.ErrCopyStillPresent, engine.ErrPendingDropCopyPresent},
+	{pendingdrops.ErrServerChanged, engine.ErrPendingDropServerChanged},
+	{pendingdrops.ErrCopyRestored, engine.ErrPendingDropRestored},
+}
+
+// dropRefusal returns a refusal as the engine refusal that says the same
+// thing, keeping the drop's own error as its cause, and any other error as it
+// is.
+func dropRefusal(err error) error {
+	var refused *pendingdrops.RefusedError
+	if !errors.As(err, &refused) {
+		return err
+	}
+	for _, r := range dropRefusals {
+		if errors.Is(refused.Reason, r.cause) {
+			return &engine.PendingDropRefusedError{Reason: r.refusal, Copy: pendingDrop(refused.Copy), Cause: err}
+		}
+	}
+	return err
+}
+
 // servedSchemas returns the schemas a target serves when the caller names
 // none: the schema its DSN is bound to, or else every schema its session can
 // see that a schema pull would read, in name order.
@@ -189,5 +443,6 @@ func pendingDrop(copied pendingdrops.Copy) engine.PendingDrop {
 		ApplyIdentifier:  copied.ApplyIdentifier,
 		Rows:             copied.Rows,
 		Bytes:            copied.Bytes,
+		Recorded:         copied.Recorded,
 	}
 }
