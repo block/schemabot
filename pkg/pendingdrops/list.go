@@ -154,7 +154,7 @@ func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource
 	rows, err := db.QueryContext(ctx,
 		"SELECT quarantine_table, source_schema, source_table, apply_identifier, "+dropIdentifierSelect(hasDropID)+", "+recordedSelect+
 			" FROM `"+Database+"`.`"+LogTable+"`")
-	if isMissingLog(err) {
+	if isMissingTable(err) {
 		return nil, nil
 	}
 	if err != nil {

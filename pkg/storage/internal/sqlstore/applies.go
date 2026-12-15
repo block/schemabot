@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/changeevents"
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -1826,13 +1827,140 @@ func (s *applyStore) updateOnce(ctx context.Context, apply *storage.Apply, lease
 			}
 		}
 	}
+	var settled settledOperation
+	if lease, ok := settlesLeasedOperation(ctx, apply.ID, apply.State); ok {
+		settled, err = settleLeasedOperationWithApply(ctx, writeTx.tx, lease, apply.LogAttrs)
+		if err != nil {
+			return err
+		}
+	}
 	if err := writeTx.commit(); err != nil {
 		return fmt.Errorf("commit update apply %d: %w", apply.ID, err)
+	}
+	if settled.finishSelected(s.events) {
+		s.events.finishOperation(ctx, apply.ID, settled.attempt, state.ApplyOperation.Completed)
 	}
 	if terminalTransition {
 		s.events.finishApply(ctx, apply.ID, apply.State, true)
 	}
 	return nil
+}
+
+// settledOperation describes the operation row a single-operation drive
+// settled in the same transaction as its apply's outcome.
+type settledOperation struct {
+	attempt *storage.OperationChangeAttempt
+	// finishes reports that the write closed the attempt the drive opened, so
+	// it is the operation's finish rather than a rewrite of an earlier one.
+	finishes bool
+}
+
+// finishSelected reports whether the settle owes an operation finish event.
+func (o settledOperation) finishSelected(events *changeEventRecorder) bool {
+	return o.finishes && events != nil && events.sender.Selects(changeevents.OperationFinished)
+}
+
+// settlesLeasedOperation reports whether a write of outcome to applyID also
+// settles the operation the drive holds. Only a single-operation drive holds
+// the apply lease and the operation lease together; a rollout member holds
+// only its operation lease and leaves the parent to the projection.
+//
+// Only completed settles the operation early. It is the one outcome that
+// proves the engine finished the work: a failed or cancelled apply can be
+// recorded while the engine is still being halted, and the target stays
+// reserved until the drive records the operation's outcome after that halt.
+func settlesLeasedOperation(ctx context.Context, applyID int64, outcome string) (storage.OperationLease, bool) {
+	if !state.IsState(outcome, state.Apply.Completed) {
+		return storage.OperationLease{}, false
+	}
+	applyLease, hasApplyLease := storage.ApplyLeaseFromContext(ctx)
+	if !hasApplyLease || applyLease.ApplyID != applyID {
+		return storage.OperationLease{}, false
+	}
+	lease, hasOperationLease := storage.OperationLeaseFromContext(ctx)
+	if !hasOperationLease || !lease.Valid() || lease.ApplyID != applyID {
+		return storage.OperationLease{}, false
+	}
+	return lease, true
+}
+
+// settleLeasedOperationWithApply settles the operation row a single-operation
+// drive holds, in the transaction that records its apply as completed.
+//
+// A single-operation drive records the outcome on the apply first and on its
+// operation only after it returns, which can be seconds later. A terminal
+// apply keeps its targets reserved while any operation is in progress, so a
+// follow-up apply admitted in that window would be refused although nothing is
+// running. Writing both rows in one transaction leaves no window.
+//
+// The write is fenced on the operation lease. A row the drive no longer holds
+// is left to whoever holds it now, and a row already settled keeps the
+// outcome it recorded. Neither refuses the apply write, which the apply lease
+// already authorized. The drive's own later write of the same outcome stays
+// idempotent.
+//
+// The caller has established, through settlesLeasedOperation, that the apply
+// completed, so the row is written with the operation's own completed state
+// rather than the caller's spelling of it.
+func settleLeasedOperationWithApply(ctx context.Context, q queryExecer, lease storage.OperationLease, logAttrs func() []any) (settledOperation, error) {
+	completed := state.ApplyOperation.Completed
+	var current string
+	var storedAttempt int
+	err := q.QueryRowContext(ctx, `
+		SELECT state, attempt FROM apply_operations
+		WHERE id = ? AND apply_id = ? AND lease_token = ?
+		FOR UPDATE`, lease.OperationID, lease.ApplyID, lease.Token).Scan(&current, &storedAttempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		slog.Warn("apply completed without its operation: the drive no longer holds the operation lease, so the operation is left to its current holder",
+			append(logAttrs(), "apply_operation_id", lease.OperationID, "lease_owner", lease.Owner)...)
+		return settledOperation{}, nil
+	}
+	if err != nil {
+		return settledOperation{}, fmt.Errorf("lock leased apply_operation %d to settle it with its apply: %w", lease.OperationID, err)
+	}
+	if state.IsState(current, state.SettledApplyStates...) {
+		// The triage identifiers can cost a query, so they are read only when
+		// the line is written.
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.Debug("leased operation already settled; it keeps the outcome it recorded",
+				append(logAttrs(), "apply_operation_id", lease.OperationID, "operation_state", current)...)
+		}
+		return settledOperation{}, nil
+	}
+
+	if _, err := q.ExecContext(ctx, `
+		UPDATE apply_operations
+		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
+		WHERE id = ? AND lease_token = ?`, completed, lease.OperationID, lease.Token); err != nil {
+		return settledOperation{}, fmt.Errorf("settle leased apply_operation %d as %s with its apply: %w", lease.OperationID, completed, err)
+	}
+	slog.Info("settled the leased operation with its apply",
+		append(logAttrs(), "apply_operation_id", lease.OperationID, "operation_state", completed, "previous_operation_state", current)...)
+
+	attempt := storage.OperationChangeAttemptFromContext(ctx)
+	return settledOperation{
+		attempt:  attempt,
+		finishes: closesOpenAttempt(attempt, lease.OperationID, current, storedAttempt),
+	}, nil
+}
+
+// closesOpenAttempt reports whether settling an operation found in current
+// state at storedAttempt closes the attempt this drive opened. It mirrors the
+// fence writeOperationFinish puts on a drive's own outcome write: the attempt
+// is this operation's, its dispatch was observed, and the row is still on that
+// attempt and not already finished. A newly admitted retry can still carry the
+// previous attempt's failed_retryable state.
+func closesOpenAttempt(attempt *storage.OperationChangeAttempt, operationID int64, current string, storedAttempt int) bool {
+	if attempt == nil || attempt.OperationID != operationID || !attempt.ObservedDispatch() {
+		return false
+	}
+	if storedAttempt != attempt.Number-1 {
+		return false
+	}
+	if !attempt.Retry && state.IsState(current, state.ApplyOperation.FailedRetryable) {
+		return false
+	}
+	return true
 }
 
 // derivedStateUpdate renders the rollout projection's compare-and-swap over
@@ -1955,11 +2083,84 @@ func (s *applyStore) UpdateDerivedState(ctx context.Context, applyID int64, expe
 	if err != nil {
 		return false, err
 	}
+	swap := derivedStateSwap{applyID: applyID, expectedState: expectedState, newState: newState,
+		errorMessage: errorMessage, startedAt: startedAt, completedAt: completedAt}
 
-	args := []any{newState, storedMessage(ctx, "applies.error_message", errorMessage, nil), startedAt, completedAt, applyID, expectedState}
+	lease, settles := settlesLeasedOperation(ctx, applyID, newState)
+	if !settles || state.IsState(expectedState, newState) {
+		swapped, err := s.compareAndSwapDerivedState(ctx, s.db, guard, swap)
+		if err != nil || !swapped {
+			return swapped, err
+		}
+		if !state.IsState(expectedState, newState) {
+			s.events.finishApply(ctx, applyID, newState, false)
+		}
+		return true, nil
+	}
+
+	// A single-operation drive completing its apply settles its operation in
+	// the same transaction, so the apply never reads completed while its one
+	// operation still reads in progress.
+	var swapped bool
+	var settled settledOperation
+	err = withLockRetry(ctx, s.classifier, fmt.Sprintf("update derived state of apply %d", applyID), func() error {
+		swapped, settled = false, settledOperation{}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin derived state update of apply %d: %w", applyID, err)
+		}
+		defer rollbackTx(ctx, tx, "update derived apply state")
+		swapped, err = s.compareAndSwapDerivedState(ctx, tx, guard, swap)
+		if err != nil || !swapped {
+			return err
+		}
+		settled, err = settleLeasedOperationWithApply(ctx, tx, lease, func() []any { return derivedApplyLogAttrs(ctx, tx, applyID) })
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit derived state update of apply %d: %w", applyID, err)
+		}
+		return nil
+	})
+	if err != nil || !swapped {
+		return swapped, err
+	}
+	if settled.finishSelected(s.events) {
+		s.events.finishOperation(ctx, applyID, settled.attempt, state.ApplyOperation.Completed)
+	}
+	s.events.finishApply(ctx, applyID, newState, false)
+	return true, nil
+}
+
+// derivedStateSwap is one compare-and-swap of an apply's projected state.
+type derivedStateSwap struct {
+	applyID                 int64
+	expectedState, newState string
+	errorMessage            string
+	startedAt, completedAt  *time.Time
+}
+
+// derivedApplyLogAttrs reads the triage identifiers of an apply the projection
+// writes by row ID, for a log line on a path that holds no apply copy.
+func derivedApplyLogAttrs(ctx context.Context, q queryRower, applyID int64) []any {
+	var identifier, database, environment string
+	err := q.QueryRowContext(ctx, `SELECT apply_identifier, database_name, environment FROM applies WHERE id = ?`, applyID).
+		Scan(&identifier, &database, &environment)
+	if err != nil {
+		return []any{"apply_lookup_error", err}
+	}
+	return []any{"apply_id", identifier, "database", database, "environment", environment}
+}
+
+// compareAndSwapDerivedState runs one projection compare-and-swap on q and
+// reports whether it swapped. See UpdateDerivedState.
+func (s *applyStore) compareAndSwapDerivedState(ctx context.Context, q queryExecer, guard derivedStateGuard, swap derivedStateSwap) (bool, error) {
+	applyID, expectedState, newState := swap.applyID, swap.expectedState, swap.newState
+	args := []any{newState, storedMessage(ctx, "applies.error_message", swap.errorMessage, nil), swap.startedAt, swap.completedAt, applyID, expectedState}
 	args = append(args, guard.predicateArgs...)
 
-	result, err := s.db.ExecContext(ctx, guard.query, args...)
+	result, err := q.ExecContext(ctx, guard.query, args...)
 	if err != nil {
 		return false, fmt.Errorf("compare-and-swap derived apply state for apply %d (%q -> %q): %w", applyID, expectedState, newState, err)
 	}
@@ -1968,9 +2169,6 @@ func (s *applyStore) UpdateDerivedState(ctx context.Context, applyID int64, expe
 		return false, fmt.Errorf("read derived apply state rows affected for apply %d: %w", applyID, err)
 	}
 	if rows > 0 {
-		if !state.IsState(expectedState, newState) {
-			s.events.finishApply(ctx, applyID, newState, false)
-		}
 		return true, nil
 	}
 
@@ -1978,7 +2176,7 @@ func (s *applyStore) UpdateDerivedState(ctx context.Context, applyID int64, expe
 	// a benign CAS outcome: the former is an ownership change the caller must
 	// surface, the latter is reconciled on the next poll.
 	if guard.ensureStillOwned != nil {
-		if err := guard.ensureStillOwned(ctx, s.db); err != nil {
+		if err := guard.ensureStillOwned(ctx, q); err != nil {
 			return false, err
 		}
 	}
@@ -1995,7 +2193,7 @@ func (s *applyStore) UpdateDerivedState(ctx context.Context, applyID int64, expe
 		return false, nil
 	}
 	var currentState string
-	err = s.db.QueryRowContext(ctx, `SELECT state FROM applies WHERE id = ?`, applyID).Scan(&currentState)
+	err = q.QueryRowContext(ctx, `SELECT state FROM applies WHERE id = ?`, applyID).Scan(&currentState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

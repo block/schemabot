@@ -135,6 +135,16 @@ the release notes spell out anything a release asks of an operator: a config edi
 a changed default, a deploy ordering constraint, a storage schema change. Read the
 notes as the contract.
 
+Nothing makes an install take the releases in order, either. An install can skip
+from any release straight to the latest one, and in gRPC mode it can roll its
+planes in either order. Every release is built to be safe for that upgrade: a
+change never relies on an earlier release having been rolled out first. The one
+exception is a boundary this page names, such as the storage time zone pin in
+[Two planes, and deploy ordering](#two-planes-and-deploy-ordering): builds on
+either side of it must not share storage, so crossing it is a stop-then-start
+rather than a roll. The release boundaries below keep a rollback decision about one change from dragging
+others along; they are never what makes an upgrade safe.
+
 ## Cadence and release boundaries
 
 A release usually carries several merged commits. Every tag has to be rolled out
@@ -159,23 +169,33 @@ that needs its rollout done a particular way. Bundling one of those makes every
 other change in the tag inherit its constraint. So read the commits in the range
 before tagging, and look for:
 
-- Storage schema column renames or removals, which need the expand/contract
-  sequence below
-- Protobuf or API changes that require the data planes to roll before the control
-  plane image
+- Storage schema column renames or removals, which follow the rename rules
+  below
+- Protobuf or API changes whose new behavior starts only once the data planes
+  run them
 - Config shape changes, where the new binary rejects the deployed config or the
   running binary rejects the new one
 - Data-plane changes that are not backward compatible with the deployed control
   plane
 
 Found one? Tag the commit before it and let that release roll out, then give the
-constrained change a tag of its own.
+constrained change a tag of its own. That keeps our own rollout simple, but it
+does not make the change safe for an install that skips both tags. A change that
+is only safe after another release has rolled out is not ready to merge: make it
+safe on its own first, as the checks below describe.
 
-Column renames deserve special care: do them as expand/contract across several
-releases rather than one. Add the new column and teach the code to tolerate both
-shapes, release and deploy that everywhere, switch reads and writes in a later
-release, and only drop the old column once every binary that touches it has
-rolled. Keep the contraction step away from unrelated fixes, so an operator can
+Column renames deserve special care, because an install can jump from a release
+that knows only the old column straight to one that reads only the new one. So
+the release that switches reads to the new column also carries the data into it,
+and every later release keeps doing so, so an upgrade from any earlier release
+finds its rows where the code looks. Decide whether the old column can go from
+the storage itself and the running pods, never from which tags have rolled out:
+a drop is safe only when no row still holds data only in the old column and
+every running pod is on a release that no longer names it, because a pod whose
+code still names the column fails every query on its table. The bootstrap's
+refusal of destructive statements (below) keeps the drop from running until an
+operator opts in; [Retiring a column](./storage-schema.md#retiring-a-column)
+gives the steps. Keep the contraction step away from unrelated fixes, so an operator can
 choose a pre-contraction release without giving up the fix they came for.
 
 ## Two planes, and deploy ordering
@@ -258,9 +278,9 @@ see [MySQL storage sessions run in
 UTC](./configuration.md#mysql-storage-sessions-run-in-utc).
 
 All of which is why mixed versions have to be genuinely tolerable, and the
-additive-only rule is what buys that. A skew window is still a rollout state
-rather than a resting place, so close it rather than letting the planes drift
-several releases apart.
+additive-only rule is what buys that. Outside the boundaries named above, an
+install can stay mixed for as long as it needs to. A skew window still holds
+back whatever the newer plane brings, so close it once the rollout is done.
 
 ## Pre-tag checks
 
@@ -277,15 +297,17 @@ hard startup error. Remove or rename a key here and every deployed config that
 still sets it becomes a crashloop at boot, before the process can report anything
 useful.
 
-Diff the config structs. Additions are safe. Removals and renames need a
-deprecation path, and the release notes have to name the exact key so operators
-can grep their own configs.
+Diff the config structs. Additions are safe. A removal or rename retires the old
+key rather than deleting it, because an install can upgrade straight from a
+release that still documented it. A retired key keeps parsing: the server ignores
+it and logs a startup warning that names the key and says to delete it. The
+release notes name the exact key so operators can grep their own configs.
 
-A key is never removed in the release that adds it or changes its default.
-Operators need one release in which the key still parses, so they can delete it
-from their configs before upgrading. When a removal does land, the release notes
-list deleting the key as an upgrade step, and the parse error names the key and
-says to delete it, as the removed `spirit` keys do.
+Startup fails on a retired key only when ignoring it would quietly replace a
+choice the operator made about how their databases are changed. The error then
+names the key and says what to do instead, as the removed `spirit` run settings
+do: Spirit's defaults would otherwise replace the thread and checksum behavior
+the operator asked for.
 
 ### 2. Storage schema changes
 
@@ -397,6 +419,12 @@ different versions during a rollout. Protobuf changes must be additive: new
 fields with new numbers, no removals, no renumbering, no type changes. Diff the
 `.proto` sources rather than the generated code, where regeneration noise buries
 the field-level change.
+
+Additive is not enough on its own when the field decides whether data is kept.
+A plane older than the field never sends it, and a false bool or an empty string
+looks the same as a field never sent. Check that a new plane can tell "not
+stated" from both answers, and that on "not stated" it keeps the behavior the
+older plane expected. Apply options stored as JSON follow the same rule.
 
 ### 6. New GitHub App permissions
 

@@ -46,9 +46,8 @@ func quarantineCopyAt(t *testing.T, db *sql.DB, schema, table string, at time.Ti
 	moved, err := Destinations([]TableMove{{SchemaName: schema, TableName: table}}, at)
 	require.NoError(t, err)
 	moved[0].DropID = dropID
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-drop", moved, at)
+	_, err = Quarantine(t.Context(), db, slog.Default(), "apply-drop", moved, at)
 	require.NoError(t, err)
-	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
 	return dropID, moved[0].QuarantineTable
 }
 
@@ -200,6 +199,16 @@ func TestDropRefusals(t *testing.T) {
 		refused(t, db, dropRequest("drop_restoring", name, dropID), ErrRecordChanged)
 		assert.True(t, tableExists(t, db, Database, name))
 		assert.Equal(t, statusRestoring, recordedStatus(t, db, name))
+	})
+
+	t.Run("a restore renamed the copy back", func(t *testing.T) {
+		db := setupCleanerTest(t)
+		dropID, name := quarantineRecordedCopy(t, db, "drop_restored", "drop_users", dayAgo())
+		_, err := checkThenRestore(t, db, RestoreRequest{Database: "shop", Environment: "staging", DropID: dropID})
+		require.NoError(t, err)
+		refused(t, db, dropRequest("drop_restored", name, dropID), ErrCopyRestored)
+		assert.True(t, tableExists(t, db, "drop_restored", "drop_users"), "the restored table stays")
+		assert.Equal(t, statusRestored, recordedStatus(t, db, name))
 	})
 
 	t.Run("the log has no record of the copy", func(t *testing.T) {

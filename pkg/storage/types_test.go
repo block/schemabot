@@ -37,6 +37,17 @@ func TestApplyOptionsFromMapRoundTrip(t *testing.T) {
 	}, options.Map())
 }
 
+// The mark a control plane sets reaches a data plane in the apply's options,
+// and an older control plane, which never sends the key, reads as unset.
+func TestApplyOptionsCarryTheMarkPendingDropCopiesDecision(t *testing.T) {
+	marked := ApplyOptions{MarkPendingDropCopies: true}
+	assert.Equal(t, map[string]string{MarkPendingDropCopiesOption: "true"}, marked.Map())
+	assert.True(t, ApplyOptionsFromMap(marked.Map()).MarkPendingDropCopies)
+
+	assert.Empty(t, ApplyOptions{}.Map(), "an unset mark is not sent")
+	assert.False(t, ApplyOptionsFromMap(map[string]string{"allow_unsafe": "true"}).MarkPendingDropCopies)
+}
+
 func TestPlanUnsafeDDLChanges(t *testing.T) {
 	plan := &Plan{Namespaces: map[string]*NamespacePlanData{
 		"testdb": {Tables: []TableChange{

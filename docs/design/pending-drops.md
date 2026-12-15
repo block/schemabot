@@ -163,11 +163,10 @@ or lets it expire:
 
 **On the target.** The quarantined tables and a log, both in the server's
 `_pending_drops` database. The log row says which schema, table, apply, and
-drop ID a copy came from. A `DROP TABLE` writes it before the rename, and so
-does a cancelled schema change for its shadow table and the original it
-swapped out. A move that names no apply will too, so that a copy never exists
-without its record: it will write a row that names no apply instead of
-skipping it. The quarantine
+drop ID a copy came from. A `DROP TABLE` writes it before the rename. A move
+that names no apply will too, so that a copy never exists without its record:
+it will write a row that names no apply instead of skipping it. A cancelled
+schema change writes none, since it drops its copy outright. The quarantine
 belongs to the server, not to a database: every database on a server shares
 one `_pending_drops`. A copy's name starts with the time it was moved, which is
 how its age is told.
@@ -221,15 +220,14 @@ such as `drop-3e9b0c7d21a4f586`.
   entry, and one restore.
 - **A restore names the ID, never a table name.** A drop leaves a copy under a
   different name on every target, and an ID cannot collide the way a name can.
-- **A cancelled schema change quarantines what it built, as it does today.**
-  The shadow table, and after cutover the original it swapped out, move to
-  `_pending_drops` under the same retention as a dropped table. A copy that took
-  days to build is at least as recoverable as a dropped table, and after
-  cutover the swapped-out table is the only copy of the table as it was before
-  the change. Each copy gets a drop ID derived from the apply, the schema, and
-  the table it was moved from, so the shadow table and the swapped-out original
-  are two drops. The cancel reports each copy it moved, as a `DROP TABLE` task
-  does, and the control plane records them the same way.
+- **A cancelled schema change drops what it built.** A cancel is final and
+  nothing restores a cancelled change, so its shadow table and checkpoint
+  metadata are dropped outright, never quarantined. The shadow table holds no
+  row the live table lacks, so the drop loses nothing and frees the disk at
+  once. An original a cutover already swapped out is dropped the way a
+  completed cutover drops it; where an engine keeps the original for a revert
+  window, a cancel is refused while the window is open.
+  With nothing moved, a cancel records no pending drop.
 
 ## Decision: drive each pending drop like an apply
 
@@ -239,7 +237,7 @@ request is recorded before the API answers. When a pod rolls mid-step, the
 lease goes stale, and the next driver claims the drop and finishes the step.
 
 **A row is written once its copy exists.** The step that moves a table, a
-`DROP TABLE` task or a cancel, records the copy it made: its name, which
+`DROP TABLE` task, records the copy it made: its name, which
 carries the time it was moved, and its source schema. The control plane writes
 the drop's `pending_drops` row and a `quarantined` target row for each copy in
 the same transaction that records that step done, so a step is never recorded
@@ -481,7 +479,7 @@ time, a deadline on each call, and a heartbeated lease.
 A restore is worked at once: the API that records the request wakes a driver,
 and an operator is waiting on it. Expiry and prune can wait. A copy is kept for
 days, so dropping it some minutes after it expires changes nothing, and drivers
-look for that work on a slow claim poll of their own, every 15 minutes, apart
+look for that work on a claim poll of their own, every minute, apart
 from the apply poll that schema changes need to be quick. The poll reads
 storage only. A target is called only when one of its copies is due.
 
@@ -572,9 +570,17 @@ server. So the handover is marked on the server, not in a deployment's config:
 the target's log row for a copy says whether a control plane records it. Every
 cleaner leaves a recorded copy alone, so only a driver drops it, under its own
 deployment's retention. The cleaner keeps expiring the rest by the time in
-their names, as it does today. The release that teaches the cleaner to skip
-recorded copies ships to every deployment before any deployment records rows,
-so no cleaner on a shared server can drop a recorded copy early.
+their names, as it does today. A control plane asks for the mark when its own
+quarantine is on, and the data plane that moves the copy sets it only when its
+own expiry policy would act on a driver's drop, so a marked copy always has a
+driver that can expire it. It sets the mark when the task that moved the copy
+ends, whether a progress poll or a settle ends it, because the control plane
+records the copy only from an ended task; a stopped apply's copy stays unmarked
+until the apply ends. An absent mark is never read as one, so a control
+plane from before the mark leaves every copy with the cleaners. No deployment
+has to upgrade first: a cleaner from before the mark treats a marked copy like
+any other and drops it once its own retention passes, which is what every
+cleaner on a shared server did before the mark existed.
 
 **The cleaner is removed only when nothing is left for it.** Passing retention
 makes a copy eligible for its drop, not gone: an unreachable server or a failed

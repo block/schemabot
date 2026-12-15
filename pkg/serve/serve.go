@@ -273,6 +273,12 @@ func (p *reconcilePass) stop(logger *slog.Logger) {
 	}
 }
 
+// StartTerminalOutcomeReconciliation runs the startup repair of terminal
+// outcomes once, in the background. The repair is the one wired as
+// reconcileTerminalApplyOutcomes, which skips the republish of unpublished
+// outcomes: every replica of a rolling deploy runs this pass within seconds of
+// the others, and each republish is an aggregate fold against GitHub, so the
+// webhook reconcile pass takes those rows within one interval instead.
 func (r webhookRuntime) StartTerminalOutcomeReconciliation(ctx context.Context, logger *slog.Logger) *reconcilePass {
 	if r.reconcileTerminalApplyOutcomes == nil {
 		logger.Debug("terminal outcome reconciliation disabled")
@@ -1342,6 +1348,7 @@ func (s *Server) Start(ctx context.Context) {
 	s.svc.StartFreezeMonitor(ctx)
 	s.svc.StartOperatorStuckPendingMonitor(ctx)
 	s.svc.StartPendingDropsCleaner(ctx)
+	s.svc.StartPendingDropsDriver(ctx)
 }
 
 // startTargetProbe launches the startup target probe on its own goroutine
@@ -1410,6 +1417,7 @@ func (s *Server) Close() error {
 	s.stopTargetProbe()
 	s.webhook.stopQuotaProbes()
 	s.svc.StopPendingDropsCleaner()
+	s.svc.StopPendingDropsDriver()
 	if s.webhook.stopMergeGateProcessor != nil {
 		s.webhook.stopMergeGateProcessor()
 	}
@@ -1735,7 +1743,7 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 		handler:                        handler,
 		appID:                          creds.AppID,
 		newDeliveryPoller:              handler.NewDeliveryPoller,
-		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
+		reconcileTerminalApplyOutcomes: handler.ReconcileInterruptedTerminalApplyOutcomes,
 		quotaProbes:                    []*ghclient.QuotaProbe{newQuotaProbe(serverConfig, ghClient, "default", logger)},
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
 		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
@@ -1882,7 +1890,7 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		stopDurableWebhookDispatch:     handler.StopDurableWebhookDispatch,
 		drainInProcessWebhookWork:      handler.DrainInProcessWebhookWork,
 		handler:                        handler,
-		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
+		reconcileTerminalApplyOutcomes: handler.ReconcileInterruptedTerminalApplyOutcomes,
 		quotaProbes:                    quotaProbes,
 		appName:                        soleAppName,
 		appID:                          soleAppID,
