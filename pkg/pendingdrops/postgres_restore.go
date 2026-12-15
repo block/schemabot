@@ -13,7 +13,7 @@ import (
 // RestorePostgres moves the copies of a drop in the request's schemas back to
 // the tables the quarantine log records they came from, as Restore does on
 // MySQL: it refuses the same states with the same reasons, and holds the
-// database's cleanup lock throughout, so no drop or cleanup pass can remove a
+// database's cleanup lock throughout, so no drop or prune can remove a
 // copy between the checks and the moves. Each copy is named by its
 // quarantine schema, which req.QuarantineSchemas lists for a restore.
 //
