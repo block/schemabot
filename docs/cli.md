@@ -335,8 +335,7 @@ quarantine holds for a database in one environment:
 
 ```console
 $ schemabot pending-drops -d orders -e staging
-Pending drops on the server for orders (staging): 2 quarantined tables
-The quarantine belongs to the server, so it can hold other databases' tables.
+Pending drops on the server that hosts orders (staging): 2 quarantined tables
 
   20261208143022123_refunds
     ID:          drop-3e9b0c7d21a4f586
