@@ -208,7 +208,7 @@ func refuseCopyWithDependents(ctx context.Context, s postgresSession, req DropRe
 		return fmt.Errorf("read the objects that depend on %s: %w", req.copyName(), err)
 	}
 	if len(dependents) > 0 {
-		return fmt.Errorf("drop %s: %s depend on it: %w", req.copyName(), strings.Join(dependents, ", "),
+		return fmt.Errorf("drop %s: objects depend on it: %s: %w", req.copyName(), strings.Join(dependents, ", "),
 			&RefusedError{Copy: copied, Reason: ErrCopyHasDependents})
 	}
 	return nil

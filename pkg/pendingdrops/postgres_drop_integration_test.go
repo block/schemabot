@@ -285,7 +285,7 @@ func TestDropPostgresRefusesACopyAViewReadsWithoutLockingTheView(t *testing.T) {
 	require.ErrorIs(t, err, ErrCopyHasDependents)
 	_, refused := errors.AsType[*RefusedError](err)
 	assert.True(t, refused, "the drop is refused, not failed on a lock wait: %v", err)
-	assert.Contains(t, err.Error(), "view public.ledger_totals")
+	assert.Contains(t, err.Error(), "objects depend on it: view public.ledger_totals")
 	assert.Nil(t, result)
 	assert.Equal(t, statusQuarantined, postgresRecordStatus(t, db, schema))
 }
