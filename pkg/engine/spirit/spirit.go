@@ -1010,8 +1010,13 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		// refuses so the operator learns at plan time how the apply will
 		// behave — routed to direct execution when the policy permits, or
 		// guaranteed to fail when it doesn't. The diff emits only CREATE,
-		// ALTER, and DROP, so every statement that can be refused here is an
-		// ALTER.
+		// ALTER, and DROP. An ALTER can be refused here for its shape or its
+		// table, and a CREATE TABLE for a privilege the target's user lacks.
+		if stmtType == ddl.StatementCreateTable {
+			if err := verdicts.recordPrivileges(ctx, &change); err != nil {
+				return nil, err
+			}
+		}
 		if verdictApplies(stmtType) {
 			currentCreateTable, ok := currentByTable[pc.TableName]
 			if !ok {
