@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -299,10 +300,20 @@ func terminalWatchExit(result *apitypes.ProgressResponse) error {
 // startCommand is the command that resumes a stopped apply. start requires an
 // environment, so a placeholder stands in when the response did not name one.
 func startCommand(applyID, environment string) string {
-	if environment == "" {
-		environment = "<environment>"
-	}
-	return templates.ControlCommand("start", applyID, environment)
+	return controlCommandIn("start", applyID, environment)
+}
+
+// controlCommandFor is a control command for the apply a watch follows, in the
+// environment the watch's command named or, failing that, the one the progress
+// response names.
+func controlCommandFor(verb string, poller *progressPoller, result *apitypes.ProgressResponse) string {
+	return controlCommandIn(verb, poller.applyID, cmp.Or(poller.environment, result.Environment))
+}
+
+// controlCommandIn is a control command that names its environment, with a
+// placeholder where none is known, since these commands require one.
+func controlCommandIn(verb, applyID, environment string) string {
+	return templates.ControlCommand(verb, applyID, cmp.Or(environment, "<environment>"))
 }
 
 // noActiveChangeError ends a watch whose apply the server reports no active
