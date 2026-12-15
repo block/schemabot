@@ -97,8 +97,8 @@ func readPostgresDropRecord(ctx context.Context, s postgresSession, logger *slog
 	return &record, nil
 }
 
-// postgresDropLockTimeout bounds how long one drop or restore waits for a
-// lock. A quarantined table has no regular readers, so a wait names a session
+// postgresDropLockTimeout bounds how long one drop waits for a lock. A
+// quarantined table has no regular readers, so a wait names a session
 // an operator should look at, and the copy stays as it is rather than queue
 // ahead of that session.
 const postgresDropLockTimeout = "5s"
