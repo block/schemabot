@@ -155,6 +155,51 @@ func TestWatchModel_RefusedCutoverShowsWhyAndCanBeRetried(t *testing.T) {
 	m = updated.(WatchModel)
 
 	assert.False(t, m.cuttingOver())
-	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover did not run: a replica is lagging. Press Enter to try again.")
+	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed: a replica is lagging. Press Enter to try again.")
 	pressEnter(t, m)
+}
+
+// The apply is stored as cutting over while it sends the cutover to the
+// schema change, and goes back to waiting for cutover if the cutover is
+// refused. A poll that lands in between does not lose the request: the next
+// poll still shows why the cutover request failed.
+func TestWatchModel_RefusalAfterACuttingOverPollShowsWhy(t *testing.T) {
+	original := callCutoverAPI
+	t.Cleanup(func() { callCutoverAPI = original })
+	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
+		return &apitypes.ControlResponse{Accepted: true}, nil
+	}
+	waiting, cutting := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.CuttingOver
+	m := pollRollout(waitingWatchModel(state.Apply.WaitingForCutover), waiting, waiting, "")
+	m = pressEnter(t, m)
+	m = pollRollout(m, waiting, waiting, storage.ControlRequestPending)
+
+	updated, _ := m.Update(parseProgressResult(withCutoverRequest(twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting), storage.ControlRequestPending)))
+	m = updated.(WatchModel)
+	refused := withFailedCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting), 1, "the cutover was refused: a replica is lagging.")
+	updated, _ = m.Update(parseProgressResult(refused))
+	m = updated.(WatchModel)
+
+	assert.False(t, m.cuttingOver())
+	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed: the cutover was refused: a replica is lagging. Press Enter to try again.")
+}
+
+// A failed request is a refusal only once the apply is back to waiting for
+// cutover. A poll that shows one while the apply is still cutting over leaves
+// the footer without a refusal, as the schemabot cutover watch does.
+func TestWatchModel_FailedRequestWhileCuttingOverIsNotARefusal(t *testing.T) {
+	original := callCutoverAPI
+	t.Cleanup(func() { callCutoverAPI = original })
+	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
+		return &apitypes.ControlResponse{Accepted: true}, nil
+	}
+	waiting, cutting := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.CuttingOver
+	m := pollRollout(waitingWatchModel(state.Apply.WaitingForCutover), waiting, waiting, "")
+	m = pressEnter(t, m)
+
+	updated, _ := m.Update(parseProgressResult(withFailedCutoverRequest(twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting), 1, "a replica is lagging")))
+	m = updated.(WatchModel)
+
+	assert.Empty(t, m.changeGateAnswer)
+	assert.NotContains(t, stripANSI(m.View().Content), "a replica is lagging")
 }
