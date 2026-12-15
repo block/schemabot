@@ -2,12 +2,13 @@
 // target. A cancel is final: the copy it was building, and the metadata
 // describing where the copy had got to, are dropped outright.
 //
-// None of it holds rows the live table lacks. The shadow table is a copy of
-// the live table being rebuilt, so the live table still has every row. A cancel
-// is refused once the revert window holds the swapped-out original, so an
-// original a release finds is one the cutover itself would have dropped. That
-// is why a cancel frees the disk at once instead of moving anything into the
-// pending drops quarantine.
+// None of it is data a completed change would keep. The shadow table is a copy
+// of the live table being rebuilt, so the live table still has every row.
+// Spirit keeps no revert window: an original a release finds was swapped out
+// by a cutover that committed, and Spirit drops that original outright after
+// every cutover, so the release drops it the same way. That is why a cancel
+// frees the disk at once instead of moving anything into the pending drops
+// quarantine.
 package spirit
 
 import (

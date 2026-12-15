@@ -224,8 +224,9 @@ such as `drop-3e9b0c7d21a4f586`.
   nothing restores a cancelled change, so its shadow table and checkpoint
   metadata are dropped outright, never quarantined. The shadow table holds no
   row the live table lacks, so the drop loses nothing and frees the disk at
-  once. A cancel is refused once the revert window holds the original table,
-  so it never drops the only copy of the table as it was before the change.
+  once. An original a cutover already swapped out is dropped the way a
+  completed cutover drops it; where an engine keeps the original for a revert
+  window, a cancel is refused while the window is open.
   With nothing moved, a cancel records no pending drop.
 
 ## Decision: drive each pending drop like an apply

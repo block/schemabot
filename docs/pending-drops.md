@@ -112,9 +112,11 @@ deferred cutover sentinel) are dropped outright and never reach the
 quarantine. The shadow table holds no row the live table lacks, so dropping it
 loses nothing, and cancelling frees its disk at once: an operator who cancels
 a change because the target is running out of disk gets the space back
-without a further step. A cancel is refused once the cutover has run and the
-revert window holds the original table, so a cancel never drops the only copy
-of the table as it was before the change.
+without a further step. If a cutover had already swapped the original table
+out, that cutover committed: the live table holds the change and every row,
+and a completed cutover drops the original outright, so the cancel drops it
+the same way. Where an engine keeps the original for a revert window, a cancel
+is refused while the window is open.
 
 ## Recovering a dropped table
 

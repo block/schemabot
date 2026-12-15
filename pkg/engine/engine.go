@@ -352,9 +352,9 @@ type DeferredCutoverSignalRequest struct {
 // from the caller rather than from anything held in memory.
 type CancelledArtifactReleaser interface {
 	// ReleaseCancelledArtifacts reclaims what a cancelled schema change left on
-	// the target and reports what it reclaimed. Data the schema change copied
-	// is kept somewhere recoverable where the deployment offers one; the
-	// metadata describing where the copy had got to is always discarded.
+	// the target and reports what it reclaimed. A cancel is final, so the
+	// release drops the data the schema change copied and the metadata
+	// describing where the copy had got to, and keeps nothing to restore.
 	//
 	// Callers must hold the mechanisms that keep another writer off the target
 	// for as long as the release runs — the claim on the apply being cancelled,
@@ -380,8 +380,8 @@ type CancelledArtifactReleaser interface {
 	// A release that fails part-way returns what it reclaimed before failing
 	// alongside the error, or nil when it failed before reclaiming anything. A
 	// caller must not read the error as nothing having been reclaimed: by then
-	// the copy may already be in quarantine, and an operator told it was left
-	// in place would look for it where it no longer is.
+	// the copy may already be dropped, and an operator told it was left in
+	// place would look for a table that is gone.
 	ReleaseCancelledArtifacts(ctx context.Context, req *ReleaseArtifactsRequest) (*ReleaseArtifactsResult, error)
 }
 
