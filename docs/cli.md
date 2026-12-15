@@ -906,7 +906,9 @@ command exits 130, the status that tells a script the watch ended without an
 outcome. **s** requests a stop for this MySQL example. At deferred cutover,
 **Enter** requests the swap. During cutover, the watcher asks you to wait and
 disables Esc/stop. When a rollout then waits for its next cutover, the keys
-work again and **Enter** requests it.
+work again and **Enter** requests it, even when the cutover ran between two
+refreshes. If the apply refuses the cutover, the watcher says why and
+**Enter** asks again.
 
 For progress bar colors, phase labels, and keyboard controls, see the
 [progress display reference](#progress-display-reference).

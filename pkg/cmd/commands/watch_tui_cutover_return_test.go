@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // watchAtNextCutover is a watcher that asked for a cutover, saw it run, and now
@@ -85,4 +86,75 @@ func TestWatchModel_ReturnToWaitingForCutoverRestoresDetachAndStop(t *testing.T)
 		assert.True(t, updated.(WatchModel).stopTriggered)
 		assert.NotNil(t, cmd)
 	})
+}
+
+// pollRollout feeds the watcher one poll of a two-deployment rollout started
+// with --defer-cutover, with its cutover request at request, or none when
+// request is empty.
+func pollRollout(m WatchModel, us, eu string, request storage.ControlRequestStatus) WatchModel {
+	progress := twoDeploymentRollout(state.Apply.WaitingForCutover, us, eu)
+	if request != "" {
+		progress = withCutoverRequest(progress, request)
+	}
+	updated, _ := m.Update(parseProgressResult(progress))
+	return updated.(WatchModel)
+}
+
+// A deployment's cutover can start and finish between two polls, so every
+// poll shows the apply waiting for cutover. The watcher still tells that us's
+// cutover ran, because eu is now the deployment next, and takes Enter, Esc
+// and the stop key again. Polls where the request was only accepted, and us
+// is still next, keep the watcher waiting for it.
+func TestWatchModel_CutoverBetweenPollsAcceptsTheNextCutover(t *testing.T) {
+	original := callCutoverAPI
+	t.Cleanup(func() { callCutoverAPI = original })
+	requests := 0
+	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
+		requests++
+		return &apitypes.ControlResponse{Accepted: true}, nil
+	}
+	waiting, completed := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.Completed
+	m := pollRollout(waitingWatchModel(state.Apply.WaitingForCutover), waiting, waiting, "")
+	m = pressEnter(t, m)
+
+	m = pollRollout(m, waiting, waiting, storage.ControlRequestCompleted)
+	require.True(t, m.cuttingOver(), "an accepted cutover that has not run keeps the watcher waiting for it")
+
+	m = pollRollout(m, completed, waiting, storage.ControlRequestCompleted)
+	assert.False(t, m.cuttingOver())
+	assert.True(t, m.stopKeyAvailable())
+	updated, cmd := m.Update(keyEsc)
+	assert.True(t, updated.(WatchModel).detached)
+	assert.IsType(t, tea.QuitMsg{}, cmd())
+
+	pressEnter(t, m)
+	assert.Equal(t, 2, requests, "Enter asks for eu's cutover")
+}
+
+// A cutover the apply refused leaves it waiting for cutover with the request
+// failed. The watcher shows why and takes Enter again.
+func TestWatchModel_RefusedCutoverShowsWhyAndCanBeRetried(t *testing.T) {
+	original := callCutoverAPI
+	t.Cleanup(func() { callCutoverAPI = original })
+	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
+		return &apitypes.ControlResponse{Accepted: true}, nil
+	}
+	waiting := state.ApplyOperation.WaitingForCutover
+	m := pollRollout(waitingWatchModel(state.Apply.WaitingForCutover), waiting, waiting, "")
+	m = pressEnter(t, m)
+	m = pollRollout(m, waiting, waiting, storage.ControlRequestPending)
+
+	refused := twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting)
+	refused.ControlRequests = []apitypes.ControlRequestOutcome{{
+		Operation:    string(storage.ControlOperationCutover),
+		Status:       string(storage.ControlRequestFailed),
+		Revision:     1,
+		ErrorMessage: "a replica is lagging.",
+	}}
+	updated, _ := m.Update(parseProgressResult(refused))
+	m = updated.(WatchModel)
+
+	assert.False(t, m.cuttingOver())
+	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover did not run: a replica is lagging. Press Enter to try again.")
+	pressEnter(t, m)
 }

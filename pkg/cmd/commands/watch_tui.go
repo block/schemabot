@@ -37,10 +37,18 @@ type WatchModel struct {
 	// different keys, and a held c that the terminal repeats never sends it.
 	cancelConfirming bool
 	// changeGateAnswer is what the freeze gate said to the last start or
-	// cutover this watcher sent, as lines the footer shows. It outlives
-	// errorMsg, which the next poll clears, and stays until the operator
-	// presses Enter again or the apply leaves the state it was refused in.
+	// cutover this watcher sent, or why the apply refused that cutover, as
+	// lines the footer shows. It outlives errorMsg, which the next poll
+	// clears, and stays until the operator presses Enter again or the apply
+	// leaves the state it was refused in.
 	changeGateAnswer []string
+	// cutover follows the cutover this watcher asked for, nil until Enter
+	// asks for one. It reads the polls the way the cutover command's watch
+	// does, so the two agree on when that cutover ran or was refused.
+	cutover *cutoverWatch
+	// lastProgress is the latest progress answer, which a cutover request
+	// starts its watch from.
+	lastProgress *apitypes.ProgressResponse
 
 	// State from API
 	state      string
@@ -116,24 +124,25 @@ type progressMsg struct {
 	state        string
 	tables       []templates.TableProgress
 	operations   []templates.ProgressOperation
-	released     bool                      // apply-level release latch: a released pause runs degraded, not paused
-	sharded      bool                      // one change fanned out across its keyspaces' shards
-	atOnce       int                       // how many of the apply's operations the server runs at once
-	deferCutover bool                      // the apply waits for an operator at each cutover
-	rollback     bool                      // the apply is a rollback of an earlier one
-	stoppedBy    *apitypes.FreezeStopRef   // the freeze that stopped the apply, nil when none did
-	left         []apitypes.LeftConstraint // constraints a cancelled or failed schema change could not remove
-	errorMsg     string                    // Human-readable error message
-	failed       bool                      // true when the API call didn't return usable progress data
-	retryable    bool                      // when failed, whether the TUI should keep polling
-	retryAfter   time.Duration             // when failed, the delay the response asked for before the next poll
-	applyID      string                    // Populated from progress responses
-	database     string                    // Populated from apply-id progress responses
-	environment  string                    // Populated from apply-id progress responses
-	engine       string                    // Engine name (e.g., "Spirit", "PlanetScale")
-	metadata     map[string]string         // Engine metadata (e.g., deploy_request_url)
-	buildWork    apitypes.BuildWork        // the engine's index build in flight, if any
-	stepsTotal   int                       // statements the engine runs for the apply
+	released     bool                       // apply-level release latch: a released pause runs degraded, not paused
+	sharded      bool                       // one change fanned out across its keyspaces' shards
+	atOnce       int                        // how many of the apply's operations the server runs at once
+	deferCutover bool                       // the apply waits for an operator at each cutover
+	rollback     bool                       // the apply is a rollback of an earlier one
+	stoppedBy    *apitypes.FreezeStopRef    // the freeze that stopped the apply, nil when none did
+	left         []apitypes.LeftConstraint  // constraints a cancelled or failed schema change could not remove
+	errorMsg     string                     // Human-readable error message
+	failed       bool                       // true when the API call didn't return usable progress data
+	retryable    bool                       // when failed, whether the TUI should keep polling
+	retryAfter   time.Duration              // when failed, the delay the response asked for before the next poll
+	applyID      string                     // Populated from progress responses
+	database     string                     // Populated from apply-id progress responses
+	environment  string                     // Populated from apply-id progress responses
+	engine       string                     // Engine name (e.g., "Spirit", "PlanetScale")
+	metadata     map[string]string          // Engine metadata (e.g., deploy_request_url)
+	buildWork    apitypes.BuildWork         // the engine's index build in flight, if any
+	stepsTotal   int                        // statements the engine runs for the apply
+	progress     *apitypes.ProgressResponse // the answer this message was read from, nil for a failed fetch
 }
 
 type cutoverResultMsg struct {
@@ -255,11 +264,16 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.changeGateAnswer = nil
 		}
 		m.state = msg.state
+		if msg.progress != nil {
+			m.lastProgress = msg.progress
+		}
 		if !state.IsState(m.state, state.Apply.WaitingForCutover) {
 			// The apply has moved past the state the request was made in, so
 			// the polled state now tells whether a cutover is underway. A later
 			// return to waiting is a new cutover for Enter to ask for.
 			m.cutoverTriggered = false
+		} else if m.cutoverTriggered && m.cutover != nil && msg.progress != nil {
+			m = m.followRequestedCutover(msg.progress)
 		}
 		if !state.IsState(m.state, state.Apply.Pending) {
 			m.pastPending = true
@@ -387,9 +401,30 @@ func controlErrorText(err error) string {
 	return ui.TerminalSafeInline(err.Error())
 }
 
+// followRequestedCutover reads one poll of an apply still waiting for cutover
+// after this watcher asked for one. The watcher takes keys again once the
+// requested cutover has run, even when it ran between two polls, or once the
+// apply refused it, whose reason the footer then shows.
+func (m WatchModel) followRequestedCutover(progress *apitypes.ProgressResponse) WatchModel {
+	m.cutover.observe(progress)
+	if req := m.cutover.refusal(progress); req != nil {
+		text := "✗ The cutover did not run"
+		if reason := strings.TrimRight(ui.TerminalSafeInline(req.ErrorMessage), ". "); reason != "" {
+			text += ": " + reason
+		}
+		m.changeGateAnswer = []string{text + ". Press Enter to try again."}
+		m.cutoverTriggered = false
+		return m
+	}
+	if m.cutover.nextTurnWaiting(progress) {
+		m.cutoverTriggered = false
+	}
+	return m
+}
+
 // cuttingOver reports whether a cutover is underway, or was requested from this
-// watcher and no poll has shown the apply leave waiting for cutover yet. During
-// cutover the watcher ignores every key but q.
+// watcher and has neither been seen to run nor been refused. During cutover
+// the watcher ignores every key but q.
 func (m WatchModel) cuttingOver() bool {
 	return state.IsState(m.state, state.Apply.CuttingOver) || m.cutoverTriggered
 }
@@ -419,6 +454,7 @@ func (m WatchModel) handleEnterKey() (tea.Model, tea.Cmd) {
 	if state.IsState(m.state, state.Apply.WaitingForCutover) && m.allowControlActions && !m.cutoverTriggered {
 		m.cutoverTriggered = true
 		m.changeGateAnswer = nil
+		m.cutover = newCutoverWatch(m.lastProgress)
 		return m, m.triggerCutover()
 	}
 	// Trigger skip-revert if in revert window

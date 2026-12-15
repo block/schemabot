@@ -662,6 +662,12 @@ type cutoverWatch struct {
 	// started is set once the apply has been seen cutting over or past its
 	// cutover.
 	started bool
+	// requestBefore is the apply's cutover request as read before this one
+	// was sent, nil when there was none or it was not read.
+	requestBefore *apitypes.ControlRequestOutcome
+	// pendingRevision is the revision of the cutover request last seen
+	// pending, nil until one is seen.
+	pendingRevision *int64
 	// revertWindowShown is set once the revert window's commands have been
 	// printed.
 	revertWindowShown bool
@@ -674,9 +680,35 @@ func newCutoverWatch(before *apitypes.ProgressResponse) *cutoverWatch {
 	w := &cutoverWatch{}
 	if before != nil {
 		w.requestedFor = nextCutoverMember(before)
+		if req := before.ControlRequest(string(storage.ControlOperationCutover)); req != nil {
+			reqBefore := *req
+			w.requestBefore = &reqBefore
+		}
 		w.observe(before)
 	}
 	return w
+}
+
+// refusal returns the cutover request the apply refused when it is the one
+// this watch follows, or nil. A request seen pending is this watch's only at
+// that revision: a later revision is a cutover someone else asked for after
+// this one settled. With none seen pending, the request is this watch's unless
+// it is the settled request already there before this one was sent.
+func (w *cutoverWatch) refusal(result *apitypes.ProgressResponse) *apitypes.ControlRequestOutcome {
+	req := result.ControlRequest(string(storage.ControlOperationCutover))
+	if req == nil || req.Status != string(storage.ControlRequestFailed) {
+		return nil
+	}
+	if w.pendingRevision != nil {
+		if req.Revision != *w.pendingRevision {
+			return nil
+		}
+		return req
+	}
+	if b := w.requestBefore; b != nil && b.Status != string(storage.ControlRequestPending) && req.Revision <= b.Revision {
+		return nil
+	}
+	return req
 }
 
 // observe records what one poll shows about the requested cutover. Without a
@@ -684,8 +716,12 @@ func newCutoverWatch(before *apitypes.ProgressResponse) *cutoverWatch {
 // one next while the request is still pending, since the drive has not yet
 // acted on it.
 func (w *cutoverWatch) observe(result *apitypes.ProgressResponse) {
-	if w.requestedFor == "" && cutoverRequestPending(result) {
-		w.requestedFor = nextCutoverMember(result)
+	if cutoverRequestPending(result) {
+		if w.requestedFor == "" {
+			w.requestedFor = nextCutoverMember(result)
+		}
+		revision := result.ControlRequest(string(storage.ControlOperationCutover)).Revision
+		w.pendingRevision = &revision
 	}
 	if state.IsState(result.State, state.Apply.CuttingOver, state.Apply.RevertWindow, state.Apply.SkippingRevert) {
 		w.started = true
@@ -807,8 +843,7 @@ func watchAfterCutover(poller *progressPoller, before *apitypes.ProgressResponse
 
 		// A cutover the apply refused puts it back to waiting for cutover
 		// with the request marked failed, so the watch ends with the reason.
-		if req := result.ControlRequest(string(storage.ControlOperationCutover)); req != nil &&
-			req.Status == string(storage.ControlRequestFailed) && state.IsState(curState, state.Apply.WaitingForCutover) {
+		if req := watch.refusal(result); req != nil && state.IsState(curState, state.Apply.WaitingForCutover) {
 			return cutoverDidNotRun(req.ErrorMessage, controlCommandFor("cutover", poller, result))
 		}
 
