@@ -1654,7 +1654,11 @@ func (h *Handler) postFailingAggregateTargetsWithBlock(ctx context.Context, clie
 				existing.ErrorMessage == errorMessage && existing.CheckRunID != 0 {
 				continue
 			}
-		} else {
+		} else if block != managedDirMissingConfigBlock {
+			// The managed directory block posts text SchemaBot built, with a
+			// list and a remedy on their own lines. The sanitizer would flatten
+			// it to one line and cut the remedy off, so the builder code-spans
+			// each name from the PR instead.
 			summary = sanitizeCheckRunErrorSummary(summary)
 		}
 

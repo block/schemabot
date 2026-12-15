@@ -236,7 +236,7 @@ var prSchemaCapBlock = checkBlockReason{
 // config while keeping schema changes. The aggregate fails closed so dropping
 // the config cannot silently unmanage a server-owned schema directory; the
 // per-environment message naming the directories and databases is built at the
-// call site.
+// call site and posted as written, so it keeps its list and remedy lines.
 var managedDirMissingConfigBlock = checkBlockReason{
 	blockingReason: checkstate.BlockManagedDirMissingConfig,
 	message:        "A schema change under a SchemaBot-managed directory has no schemabot.yaml config.",

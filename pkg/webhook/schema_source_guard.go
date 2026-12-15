@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // unmanagedServerManagedSchemaChanges returns the changed schema files and
@@ -84,22 +86,35 @@ func (h *Handler) failClosedOnUnmanagedSchemaDir(ctx context.Context, client *gh
 		h.aggregateMessagesForAllEnvironments(message), managedDirMissingConfigBlock)
 }
 
+// maxUnmanagedSchemaFilesShown is how many unmanaged schema files the block
+// message lists by name. The rest are counted, so a PR that touches many
+// directories still shows the remedy that follows the list.
+const maxUnmanagedSchemaFilesShown = 5
+
 // unmanagedSchemaDirMessage builds the operator-facing block message, naming
-// each unmanaged schema file and the managed database that owns its directory.
+// each unmanaged schema file, up to maxUnmanagedSchemaFilesShown, and the
+// managed database that owns its directory. The check publisher posts it as
+// written, without the single-line sanitizer, so every name from the PR goes
+// through ui.CodeSpan here.
 func (h *Handler) unmanagedSchemaDirMessage(repo string, unmanagedFiles []string) string {
 	config, _ := h.serverConfig()
 
-	lines := make([]string, 0, len(unmanagedFiles))
-	for _, f := range unmanagedFiles {
+	files := slices.Clone(unmanagedFiles)
+	sort.Strings(files)
+
+	lines := make([]string, 0, maxUnmanagedSchemaFilesShown+1)
+	for _, f := range files[:min(len(files), maxUnmanagedSchemaFilesShown)] {
 		db := "an unknown database"
 		if config != nil {
 			if name, ok := config.DatabaseForSchemaPath(repo, f); ok {
-				db = fmt.Sprintf("database `%s`", name)
+				db = "database " + ui.CodeSpan(name)
 			}
 		}
-		lines = append(lines, fmt.Sprintf("- `%s` (%s)", f, db))
+		lines = append(lines, fmt.Sprintf("- %s (%s)", ui.CodeSpan(f), db))
 	}
-	sort.Strings(lines)
+	if hidden := len(files) - len(lines); hidden > 0 {
+		lines = append(lines, fmt.Sprintf("- and %d more", hidden))
+	}
 
 	return strings.Join([]string{
 		"This PR changes schema files under directories SchemaBot manages via server config, but no `schemabot.yaml` config resolves for them:",
