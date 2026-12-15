@@ -580,9 +580,9 @@ func TestWriteProgress_TargetRollupGroupsTablesByNamespace(t *testing.T) {
 
 // Each target keeps `orders` in a schema of its own name, and keeps `users`
 // in both `billing` and `shipping`. The `orders` change spans the targets'
-// schemas, so it is listed first with no heading, and the two `users` changes
-// keep their schema headings, so they still read as two tables.
-func TestWriteProgress_TargetRollupKeepsHeadingsBesideATableAcrossSchemas(t *testing.T) {
+// schemas, so no table sits under a schema heading, and each `users` change
+// names its schema in front of the table, so they still read as two tables.
+func TestWriteProgress_TargetRollupNamesTheSchemaBesideATableAcrossSchemas(t *testing.T) {
 	data := targetRolloutData([]rolloutTarget{copyingTarget(400), copyingTarget(600)})
 	var tables []TableProgress
 	for i, table := range data.Tables {
@@ -599,12 +599,10 @@ func TestWriteProgress_TargetRollupKeepsHeadingsBesideATableAcrossSchemas(t *tes
 	data.Tables = tables
 
 	out := renderRollout(t, data)
-	assert.NotContains(t, out, "── orders_", "%s", out)
+	assert.NotContains(t, out, "── ", "%s", out)
 	assert.Equal(t, 1, strings.Count(out, "~ orders:"), "%s", out)
-	assertLess(t, out, "~ orders:", "── billing ──")
-	assertLess(t, out, "── billing ──", "── shipping ──")
-	assert.Equal(t, 2, strings.Count(out, "~ users:"), "%s", out)
-	assert.NotContains(t, out, "\n\n\n  ── billing ──", "one blank line separates the headings from the table above:\n%s", out)
+	assertLess(t, out, "~ orders:", "~ billing.users:")
+	assertLess(t, out, "~ billing.users:", "~ shipping.users:")
 }
 
 // payments-001 and payments-002 alter `customers` while payments-003 and

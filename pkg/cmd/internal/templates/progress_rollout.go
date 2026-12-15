@@ -303,8 +303,11 @@ func targetSubsetLabel(targets []ShardProgress, total int) string {
 // Each table's rank is computed once, so a watch frame does not rebuild it on
 // every comparison.
 func sortRolledTables(tables []TableProgress) {
+	groups := presentation.TableGroupKeys(len(tables),
+		func(i int) string { return tables[i].Namespace },
+		func(i int) string { return tables[i].TableName })
 	order := presentation.TableChangeOrder(len(tables),
-		func(i int) string { return tables[i].Namespace + "\x00" + tables[i].TableName },
+		func(i int) string { return groups[i] },
 		func(i int) int { return rolledTableRank(tables[i]) })
 	sorted := make([]TableProgress, len(tables))
 	for i, j := range order {
@@ -388,32 +391,28 @@ func memberChangeSignature(tables []memberTable) string {
 // writeRolledTables writes a rollup's tables, each under the namespace it
 // names, so the same table changed in two schemas on a target reads as two
 // changes. A table whose targets keep it in schemas of different names names
-// none, and a heading of one schema would misplace it, so those tables are
-// listed first without a heading, as the PR comment lists them, and the rest
-// keep their headings.
+// none, and a heading of one schema would misplace it, so once any table does,
+// every table is listed in the order the PR comment lists them, with no
+// headings, and a table kept in one schema names it in front of the table.
 func writeRolledTables(b *strings.Builder, rolled []TableProgress) {
-	var spanning, named []TableProgress
-	for _, t := range rolled {
-		if t.Namespace == "" {
-			spanning = append(spanning, t)
-		} else {
-			named = append(named, t)
-		}
-	}
-	if len(spanning) == 0 {
-		b.WriteString(FormatNamespacedTables(named))
+	if !slices.ContainsFunc(rolled, spansSchemas) {
+		b.WriteString(FormatNamespacedTables(rolled))
 		return
 	}
 	b.WriteString("\n")
-	for _, t := range spanning {
+	for _, t := range rolled {
+		if t.Namespace != "" {
+			t.TableName = t.Namespace + "." + t.TableName
+		}
 		b.WriteString(FormatTableProgress(t))
 		b.WriteString("\n")
 	}
-	// Each table block ends on a blank line already, so the headings that
-	// follow need no blank line of their own before them.
-	if len(named) > 0 {
-		b.WriteString(strings.TrimPrefix(FormatNamespacedTables(named), "\n"))
-	}
+}
+
+// spansSchemas reports whether a rolled-up table's targets keep it in schemas
+// of different names, so it names no one schema (tableAcrossTargets).
+func spansSchemas(t TableProgress) bool {
+	return t.Namespace == ""
 }
 
 // tableAcrossTargets rolls table up across members: one entry per target,

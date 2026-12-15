@@ -312,8 +312,11 @@ func rankTargetTableLines(lines []targetTableLine) {
 		}
 		lines[li].rank = presentation.TableRolloutRank(statuses)
 	}
+	groups := presentation.TableGroupKeys(len(lines),
+		func(i int) string { return lines[i].table.Namespace },
+		func(i int) string { return lines[i].table.TableName })
 	order := presentation.TableChangeOrder(len(lines),
-		func(i int) string { return lines[i].table.Namespace + "\x00" + lines[i].table.TableName },
+		func(i int) string { return groups[i] },
 		func(i int) int { return lines[i].rank })
 	sorted := make([]targetTableLine, len(lines))
 	for i, j := range order {
