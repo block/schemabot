@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -127,7 +129,7 @@ func newSettleCopiesFixture() *settleCopiesFixture {
 	}
 	f.client = newMySQLControlTestClient(apply, []*storage.Task{f.orders, f.sessions, f.queued}, f.eng.controlCaptureEngine)
 	f.client.spiritEngine = f.eng
-	f.client.config.Metadata = map[string]string{"pending_drops": "true"}
+	f.client.config.Metadata = map[string]string{"pending_drops": "true", PendingDropsExpiryMetadataKey: PendingDropsCleanupDrops}
 	return f
 }
 
@@ -340,6 +342,42 @@ func TestQuarantineCopiesMarksTheCopyOnlyForAPlaneThatExpiresIt(t *testing.T) {
 	}
 }
 
+// A data plane whose expiry policy drops no expired copy refuses every drop a
+// control plane's driver asks of it, and the cleaners skip a marked copy, so it
+// leaves the copy unmarked for the cleaners even when the apply asks for the
+// mark. One that drops expired copies, or only logs them, marks it.
+func TestQuarantineCopiesMarksTheCopyOnlyWhereTheDataPlaneExpiresIt(t *testing.T) {
+	for _, tc := range []struct {
+		expiry string
+		marks  bool
+	}{
+		{expiry: PendingDropsCleanupDrops, marks: true},
+		{expiry: PendingDropsCleanupDryRun, marks: true},
+		{expiry: PendingDropsCleanupOff, marks: false},
+		{expiry: "", marks: false},
+	} {
+		t.Run(fmt.Sprintf("expiry=%q", tc.expiry), func(t *testing.T) {
+			f := newSettleCopiesFixture()
+			f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: true})
+			delete(f.client.config.Metadata, PendingDropsExpiryMetadataKey)
+			if tc.expiry != "" {
+				f.client.config.Metadata[PendingDropsExpiryMetadataKey] = tc.expiry
+			}
+
+			copies := f.client.quarantineCopiesFor(f.apply)
+			require.NoError(t, copies.recordOn(t.Context(), f.orders, state.Task.Completed))
+			require.NoError(t, copies.afterWrite(t.Context(), f.orders))
+
+			if !tc.marks {
+				assert.Len(t, f.eng.settles, 1, "the copy is left unmarked, with the cleaners")
+				return
+			}
+			require.Len(t, f.eng.settles, 2)
+			assert.True(t, f.eng.settles[1].Record, "the copy is marked once the task's write landed")
+		})
+	}
+}
+
 // A MySQL target whose DSN binds a database runs the move there whatever the
 // task's namespace, so the settle reads that database, while the drop ID still
 // comes from the namespace every target of the apply shares.
@@ -468,4 +506,105 @@ func TestAdoptEngineTerminalTruthSettlesTheDropsMoves(t *testing.T) {
 		assert.Equal(t, state.Task.Running, f.orders.State)
 		assert.Equal(t, state.Apply.Running, f.apply.State)
 	})
+}
+
+// recordedSettles counts the settles of table that marked its copy recorded.
+func (e *quarantineSettlingEngine) recordedSettles(table string) int {
+	n := 0
+	for _, req := range e.settles {
+		if req.SourceTable == table && req.Record {
+			n++
+		}
+	}
+	return n
+}
+
+// A DROP whose grouped poll reports its copy as the apply completes is marked
+// once the poll's write ends the task, when the apply asks for the mark. A
+// later poll that repeats the completed state marks nothing again, and an apply
+// that does not ask leaves the copy to the cleaners.
+func TestGroupedPollMarksTheCopyOfADropItEnds(t *testing.T) {
+	for _, mark := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mark=%t", mark), func(t *testing.T) {
+			f := newSettleCopiesFixture()
+			f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: mark})
+			result := &engine.ProgressResult{State: engine.StateCompleted, MovedCopies: []engine.MovedCopy{f.ordersCopy}}
+
+			for range 2 {
+				require.NoError(t, f.client.syncAtomicTaskProgress(t.Context(), slog.Default(),
+					[]*storage.Task{f.orders}, result, state.Task.Completed, time.Now(), settledTaskSet{}))
+			}
+
+			assert.Equal(t, state.Task.Completed, f.orders.State)
+			assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+			if !mark {
+				assert.Empty(t, f.eng.settles, "a copy the plane does not expire is left to the cleaners")
+				return
+			}
+			assert.Equal(t, 1, f.eng.recordedSettles("orders"), "the copy is marked once, when its task ends")
+		})
+	}
+}
+
+// A poll that leaves a DROP task running marks nothing, even when it already
+// names the copy: the control plane records the copy only once the task ends.
+func TestGroupedPollMarksNothingWhileTheDropRuns(t *testing.T) {
+	f := newSettleCopiesFixture()
+	f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: true})
+	result := &engine.ProgressResult{State: engine.StateRunning, MovedCopies: []engine.MovedCopy{f.ordersCopy}}
+
+	require.NoError(t, f.client.syncAtomicTaskProgress(t.Context(), slog.Default(),
+		[]*storage.Task{f.orders}, result, state.Task.Running, time.Now(), settledTaskSet{}))
+
+	assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+	assert.Empty(t, f.eng.settles)
+}
+
+// A stop leaves the copy a landed DROP moved unmarked, since the control plane
+// records it only once the task ends. The cancel that later ends the task
+// marks the copy the task already names.
+func TestQuarantineCopiesMarksTheCopyOnlyWhenTheTaskEnds(t *testing.T) {
+	f := newSettleCopiesFixture()
+	f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: true})
+
+	stop := f.client.quarantineCopiesFor(f.apply)
+	require.NoError(t, stop.recordOn(t.Context(), f.orders, state.Task.Stopped))
+	require.NoError(t, f.client.persistTaskStateTransition(t.Context(), f.orders, 0, state.Task.Stopped, ""))
+	require.NoError(t, stop.afterWrite(t.Context(), f.orders))
+	assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+	assert.Zero(t, f.eng.recordedSettles("orders"), "a stop does not end the task, so the copy stays unmarked")
+
+	cancel := f.client.quarantineCopiesFor(f.apply)
+	require.NoError(t, cancel.recordOn(t.Context(), f.orders, state.Task.Cancelled))
+	require.NoError(t, f.client.persistTaskStateTransition(t.Context(), f.orders, 0, state.Task.Cancelled, ""))
+	require.NoError(t, cancel.afterWrite(t.Context(), f.orders))
+	assert.Equal(t, 1, f.eng.recordedSettles("orders"), "the cancel that ends the task marks the copy it names")
+}
+
+// A DROP driven one task at a time is marked once the poll that reports it
+// complete has ended the task, when the apply asks for the mark. An apply that
+// does not ask leaves the copy to the cleaners.
+func TestSequentialPollMarksTheCopyOfADropItEnds(t *testing.T) {
+	for _, mark := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mark=%t", mark), func(t *testing.T) {
+			f := newSettleCopiesFixture()
+			f.apply.SetOptions(storage.ApplyOptions{MarkPendingDropCopies: mark})
+			f.eng.progressResult = &engine.ProgressResult{
+				State:       engine.StateCompleted,
+				Tables:      []engine.TableProgress{{Namespace: "testdb", Table: "orders", State: state.Task.Completed, Progress: 100}},
+				MovedCopies: []engine.MovedCopy{f.ordersCopy},
+			}
+
+			action := f.client.pollTaskToCompletion(t.Context(), f.apply, f.orders, nil, nil)
+
+			assert.Equal(t, taskContinue, action)
+			assert.Equal(t, state.Task.Completed, f.orders.State)
+			assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
+			if !mark {
+				assert.Empty(t, f.eng.settles, "a copy the plane does not expire is left to the cleaners")
+				return
+			}
+			assert.Equal(t, 1, f.eng.recordedSettles("orders"), "the copy is marked once, when its task ends")
+		})
+	}
 }

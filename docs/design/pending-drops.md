@@ -572,9 +572,17 @@ server. So the handover is marked on the server, not in a deployment's config:
 the target's log row for a copy says whether a control plane records it. Every
 cleaner leaves a recorded copy alone, so only a driver drops it, under its own
 deployment's retention. The cleaner keeps expiring the rest by the time in
-their names, as it does today. The release that teaches the cleaner to skip
-recorded copies ships to every deployment before any deployment records rows,
-so no cleaner on a shared server can drop a recorded copy early.
+their names, as it does today. A control plane asks for the mark when its own
+quarantine is on, and the data plane that moves the copy sets it only when its
+own expiry policy would act on a driver's drop, so a marked copy always has a
+driver that can expire it. It sets the mark when the task that moved the copy
+ends, whether a progress poll or a settle ends it, because the control plane
+records the copy only from an ended task; a stopped apply's copy stays unmarked
+until the apply ends. An absent mark is never read as one, so a control
+plane from before the mark leaves every copy with the cleaners. No deployment
+has to upgrade first: a cleaner from before the mark treats a marked copy like
+any other and drops it once its own retention passes, which is what every
+cleaner on a shared server did before the mark existed.
 
 **The cleaner is removed only when nothing is left for it.** Passing retention
 makes a copy eligible for its drop, not gone: an unreachable server or a failed

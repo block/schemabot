@@ -2495,7 +2495,10 @@ type ApplyOptions struct {
 	// each copy the apply moves into pending drops and expires it, so the
 	// copy's quarantine log record is marked recorded and every cleaner leaves
 	// it alone. Unset, the copy stays with the cleaners: a marked copy that no
-	// plane expires would stay in the quarantine forever.
+	// plane expires would stay in the quarantine forever. The admitting plane
+	// sets it from its own configuration, and it reaches a data plane in the
+	// apply's options. Absent means unset, so an older control plane, which
+	// never sends it, leaves every copy with the cleaners as it always did.
 	MarkPendingDropCopies bool `json:"mark_pending_drop_copies,omitempty"`
 
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
@@ -3250,6 +3253,10 @@ func (r *ApplyControlRequest) ReleasesPausedRollout() bool {
 		(r.Status == ControlRequestPending || r.Status == ControlRequestCompleted)
 }
 
+// MarkPendingDropCopiesOption is the apply option that carries
+// ApplyOptions.MarkPendingDropCopies from the control plane to a data plane.
+const MarkPendingDropCopiesOption = "mark_pending_drop_copies"
+
 // ApplyOptionsFromMap converts API/proto option strings into typed storage options.
 func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 	opts := ApplyOptions{
@@ -3260,6 +3267,11 @@ func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 		SkipRevert:   options["skip_revert"] == "true",
 		Target:       options["target"],
 		Rollback:     options["rollback"] == "true",
+		// Only the plane that admitted the apply decides this; the control
+		// plane overwrites whatever a caller's options said before it stores
+		// the apply, so here the key only carries that decision to a data
+		// plane.
+		MarkPendingDropCopies: options[MarkPendingDropCopiesOption] == "true",
 	}
 	opts.DirectExecution = directExecutionPolicyFromMap(options)
 	return opts
@@ -3354,6 +3366,9 @@ func (opts ApplyOptions) Map() map[string]string {
 	}
 	if opts.Rollback {
 		options["rollback"] = "true"
+	}
+	if opts.MarkPendingDropCopies {
+		options[MarkPendingDropCopiesOption] = "true"
 	}
 	if policy := opts.DirectExecution; policy != nil {
 		// A disabled policy still states itself, so the drive can tell "the
