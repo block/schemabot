@@ -160,6 +160,16 @@ func recordPendingDropCopies(ctx context.Context, tx *rebindTx, dialect Dialect,
 	return nil
 }
 
+// recordsAnotherCopy reports whether a recorded copy, named by its quarantine
+// namespace and table, is not the moved one. A copy recorded before its
+// namespace was kept has only its table to compare.
+func recordsAnotherCopy(recordedNamespace, recordedTable string, moved engine.MovedCopy) bool {
+	if recordedTable != moved.QuarantineTable {
+		return true
+	}
+	return recordedNamespace != "" && recordedNamespace != moved.QuarantineNamespace
+}
+
 // recordPendingDropCopy writes one moved copy under the drop dropID names.
 func recordPendingDropCopy(ctx context.Context, tx *rebindTx, dialect Dialect, identity identityInserter, task *storage.Task, op pendingDropOperation, dropID string, moved engine.MovedCopy) error {
 	attrs := append(task.LogAttrs(),
@@ -167,7 +177,8 @@ func recordPendingDropCopy(ctx context.Context, tx *rebindTx, dialect Dialect, i
 		"operation_deployment", op.deployment,
 		"target", op.target,
 		"operation_key", op.operationKey,
-		"source_schema", moved.SourceSchema,
+		"source_namespace", moved.SourceNamespace,
+		"quarantine_namespace", moved.QuarantineNamespace,
 		"quarantine_table", moved.QuarantineTable,
 	)
 
@@ -185,18 +196,19 @@ func recordPendingDropCopy(ctx context.Context, tx *rebindTx, dialect Dialect, i
 	// The copy row is read FOR UPDATE so its state is the committed one, not
 	// the snapshot an earlier read in this transaction took.
 	var targetID int64
-	var targetState, quarantineTable string
+	var targetState, quarantineNamespace, quarantineTable string
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, state, quarantine_table FROM pending_drop_targets
+		SELECT id, state, quarantine_namespace, quarantine_table FROM pending_drop_targets
 		WHERE pending_drop_id = ? AND deployment = ? AND target = ? AND operation_key = ?
 		FOR UPDATE`,
-		pendingDropID, op.deployment, op.target, op.operationKey).Scan(&targetID, &targetState, &quarantineTable)
+		pendingDropID, op.deployment, op.target, op.operationKey).Scan(&targetID, &targetState, &quarantineNamespace, &quarantineTable)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if _, err := identity.InsertID(ctx, tx, `
-			INSERT INTO pending_drop_targets (pending_drop_id, deployment, target, operation_key, source_schema, quarantine_table, quarantined_at, state)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			pendingDropID, op.deployment, op.target, op.operationKey, moved.SourceSchema, moved.QuarantineTable,
+			INSERT INTO pending_drop_targets (pending_drop_id, deployment, target, operation_key, source_schema, quarantine_namespace, quarantine_table,
+				quarantined_at, state)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pendingDropID, op.deployment, op.target, op.operationKey, moved.SourceNamespace, moved.QuarantineNamespace, moved.QuarantineTable,
 			quarantinedAtValue(moved), storage.PendingDropTargetQuarantined); err != nil {
 			return fmt.Errorf("insert copy %s of pending drop %s for task %s: %w", moved.QuarantineTable, dropID, task.TaskIdentifier, err)
 		}
@@ -207,9 +219,10 @@ func recordPendingDropCopy(ctx context.Context, tx *rebindTx, dialect Dialect, i
 	}
 
 	if storage.PendingDropTargetState(targetState) != storage.PendingDropTargetExpected {
-		if quarantineTable != moved.QuarantineTable {
+		if recordsAnotherCopy(quarantineNamespace, quarantineTable, moved) {
 			slog.WarnContext(ctx, "pending drop already records another copy for this operation; keeping the recorded one",
-				append(attrs, "recorded_quarantine_table", quarantineTable, "recorded_state", targetState)...)
+				append(attrs, "recorded_quarantine_namespace", quarantineNamespace, "recorded_quarantine_table", quarantineTable,
+					"recorded_state", targetState)...)
 			return nil
 		}
 		slog.DebugContext(ctx, "moved copy already recorded as a pending drop", append(attrs, "recorded_state", targetState)...)
@@ -217,9 +230,10 @@ func recordPendingDropCopy(ctx context.Context, tx *rebindTx, dialect Dialect, i
 	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE pending_drop_targets
-		SET source_schema = ?, quarantine_table = ?, quarantined_at = ?, state = ?, updated_at = `+dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+		SET source_schema = ?, quarantine_namespace = ?, quarantine_table = ?, quarantined_at = ?, state = ?,
+			updated_at = `+dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE id = ? AND state = ?`,
-		moved.SourceSchema, moved.QuarantineTable, quarantinedAtValue(moved), storage.PendingDropTargetQuarantined,
+		moved.SourceNamespace, moved.QuarantineNamespace, moved.QuarantineTable, quarantinedAtValue(moved), storage.PendingDropTargetQuarantined,
 		targetID, storage.PendingDropTargetExpected)
 	if err != nil {
 		return fmt.Errorf("record copy %s of pending drop %s for task %s: %w", moved.QuarantineTable, dropID, task.TaskIdentifier, err)

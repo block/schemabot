@@ -454,8 +454,8 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		require.NoError(t, err)
 
 		copies := []engine.MovedCopy{
-			{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010203", DropID: "drop_orders", QuarantinedAt: now},
-			{SourceSchema: "app", SourceTable: "orders", QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010305"},
+			{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010203", DropID: "drop_orders", QuarantinedAt: now},
+			{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010305"},
 		}
 		got, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
 		require.NoError(t, err)
@@ -1253,8 +1253,8 @@ func assertMovedCopies(t *testing.T, want, got []engine.MovedCopy) {
 	require.Len(t, got, len(want))
 	for i := range want {
 		w, g := want[i], got[i]
-		assert.Equal(t, [5]string{w.SourceSchema, w.SourceTable, w.QuarantineSchema, w.QuarantineTable, w.DropID},
-			[5]string{g.SourceSchema, g.SourceTable, g.QuarantineSchema, g.QuarantineTable, g.DropID}, "copy %d", i)
+		assert.Equal(t, [5]string{w.SourceNamespace, w.SourceTable, w.QuarantineNamespace, w.QuarantineTable, w.DropID},
+			[5]string{g.SourceNamespace, g.SourceTable, g.QuarantineNamespace, g.QuarantineTable, g.DropID}, "copy %d", i)
 		if w.QuarantinedAt.IsZero() {
 			assert.True(t, g.QuarantinedAt.IsZero(), "copy %d has no quarantine time, got %s", i, g.QuarantinedAt)
 			continue

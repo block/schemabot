@@ -33,7 +33,7 @@ func (c *pendingDropSettlingClient) SettlePendingDrop(context.Context, *ternv1.S
 
 func settleTestRequest(mode ternv1.SettlePendingDropMode) *ternv1.SettlePendingDropRequest {
 	return &ternv1.SettlePendingDropRequest{Database: "shop", Type: storage.DatabaseTypeMySQL, Environment: "staging", Target: "shop-eu",
-		SourceSchema: "shop_eu", SourceTable: "users", OperationKey: "shop_eu.users", DropId: "drop-3e9b0c7d21a4f586", Mode: mode}
+		SourceNamespace: "shop_eu", SourceTable: "users", OperationKey: "shop_eu.users", DropId: "drop-3e9b0c7d21a4f586", Mode: mode}
 }
 
 // settleRequestsNamingNoMove returns settle requests that each leave out one
@@ -51,7 +51,7 @@ func settleRequestsNamingNoMove() []struct {
 		name, reason string
 		req          *ternv1.SettlePendingDropRequest
 	}{
-		{"a settle with no source schema", "source_schema is required", without(func(r *ternv1.SettlePendingDropRequest) { r.SourceSchema = "" })},
+		{"a settle with no source schema", "source_namespace is required", without(func(r *ternv1.SettlePendingDropRequest) { r.SourceNamespace = "" })},
 		{"a settle with no source table", "source_table is required", without(func(r *ternv1.SettlePendingDropRequest) { r.SourceTable = "" })},
 		{"a settle with no drop", "drop_id is required", without(func(r *ternv1.SettlePendingDropRequest) { r.DropId = "" })},
 	}
@@ -68,7 +68,7 @@ func TestGRPCClientSettlePendingDrop(t *testing.T) {
 	t.Run("a landed move reports its copy", func(t *testing.T) {
 		answering := &pendingDropSettlingClient{resp: &ternv1.SettlePendingDropResponse{
 			Outcome:        ternv1.SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_MOVED,
-			Copy:           &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
+			Copy:           &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
 			ServerIdentity: "3e9b0c7d-21a4-11ef-a586-0242ac120002",
 		}}
 		client := newRetryTestClient(t, NewServer(answering, logger))
@@ -93,7 +93,7 @@ func TestGRPCClientSettlePendingDrop(t *testing.T) {
 	t.Run("a refusal passes through", func(t *testing.T) {
 		answering := &pendingDropSettlingClient{resp: &ternv1.SettlePendingDropResponse{
 			Refusal:     ternv1.SettlePendingDropRefusal_SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED,
-			RefusedCopy: &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users"},
+			RefusedCopy: &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users"},
 		}}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		resp, err := client.SettlePendingDrop(t.Context(), req)
@@ -147,12 +147,12 @@ func TestGRPCClientSettlePendingDrop(t *testing.T) {
 // Every refusal a settle makes is reported as a refusal with the copy it is
 // about, so a driver can tell a settle to retry later from one to stop on.
 func TestSettleRefusalOfCoversEveryRefusal(t *testing.T) {
-	about := engine.PendingDrop{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
+	about := engine.PendingDrop{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
 	for _, mapped := range settleRefusals {
 		refusal, copied, ok := settleRefusalOf(fmt.Errorf("settle: %w", &engine.PendingDropRefusedError{Copy: about, Reason: mapped.err}))
 		assert.True(t, ok, "%v", mapped.err)
 		assert.Equal(t, mapped.refusal, refusal)
-		assert.Equal(t, "shop_eu", copied.GetSourceSchema(), "%v", mapped.err)
+		assert.Equal(t, "shop_eu", copied.GetSourceNamespace(), "%v", mapped.err)
 	}
 	assert.Len(t, settleRefusals, len(ternv1.SettlePendingDropRefusal_name)-1, "every refusal value but UNSPECIFIED has an error")
 
@@ -195,7 +195,7 @@ func TestLocalClientSettlesThroughTheEngine(t *testing.T) {
 		assert.Equal(t, engine.PendingDropSettleFinal, eng.settled.Mode)
 		assert.Equal(t, "shop", eng.settled.Database)
 		assert.Equal(t, "staging", eng.settled.Environment)
-		assert.Equal(t, "shop_eu", eng.settled.SourceSchema)
+		assert.Equal(t, "shop_eu", eng.settled.SourceNamespace)
 		assert.Equal(t, "users", eng.settled.SourceTable)
 		assert.Equal(t, "shop_eu.users", eng.settled.OperationKey)
 		assert.Equal(t, "drop-3e9b0c7d21a4f586", eng.settled.DropID)
@@ -209,7 +209,7 @@ func TestLocalClientSettlesThroughTheEngine(t *testing.T) {
 	t.Run("a resume of a landed move reports its copy", func(t *testing.T) {
 		client, eng := newClient()
 		eng.settleResult = &engine.SettlePendingDropResult{ServerIdentity: "server-1", Outcome: engine.PendingDropSettleMoved,
-			Copy: engine.PendingDrop{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}}
+			Copy: engine.PendingDrop{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}}
 		req := settleTestRequest(ternv1.SettlePendingDropMode_SETTLE_PENDING_DROP_MODE_RESUME)
 		req.Record = true
 		resp, err := client.SettlePendingDrop(t.Context(), req)

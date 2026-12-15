@@ -3434,8 +3434,8 @@ func TestLocalClient_StopKeepsTheCopiesItsSnapshotReports(t *testing.T) {
 	stor.tasks = &controlTestTaskStore{tasks: []*storage.Task{orders, sessions}}
 
 	ordersCopy := engine.MovedCopy{
-		SourceSchema: "testdb", SourceTable: "orders",
-		QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
+		SourceNamespace: "testdb", SourceTable: "orders",
+		QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
 	}
 	marked, _, _, err := client.markTasksWithState(t.Context(),
 		[]*storage.Task{orders, sessions}, apply.ID, StatementIndex[engine.TableProgress]{},

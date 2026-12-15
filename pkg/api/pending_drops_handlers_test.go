@@ -71,7 +71,7 @@ func TestHandlePendingDropsListAnswersFromTheTargetsDeployment(t *testing.T) {
 		RetentionSeconds:  int64((72 * time.Hour).Seconds()),
 		Cleanup:           ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN,
 		Copies: []*ternv1.PendingDropCopy{
-			{Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceSchema: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", Rows: 12, Bytes: 16384},
+			{Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceNamespace: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", Rows: 12, Bytes: 16384},
 			{Table: "hand_made"},
 		},
 	}}
@@ -95,7 +95,7 @@ func TestHandlePendingDropsListAnswersFromTheTargetsDeployment(t *testing.T) {
 	require.Len(t, target.Copies, 2)
 	assert.Equal(t, apitypes.PendingDropCopy{
 		Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z", ExpiresAt: "2026-12-11T14:30:22Z",
-		SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 12, Bytes: 16384,
+		SourceNamespace: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 12, Bytes: 16384,
 	}, target.Copies[0])
 	assert.Equal(t, apitypes.PendingDropCopy{Table: "hand_made"}, target.Copies[1], "a copy with no timestamp has no expiry")
 }

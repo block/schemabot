@@ -56,6 +56,15 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 	if req.Credentials == nil || req.Credentials.DSN == "" {
 		return nil, fmt.Errorf("DSN credentials required to restore pending drop %s", req.DropID)
 	}
+	if !req.CheckOnly {
+		// A check ignores the request's namespaces, so only a rename refuses
+		// one that holds no MySQL copy.
+		for _, namespace := range req.QuarantineNamespaces {
+			if err := checkMySQLQuarantineNamespace(namespace); err != nil {
+				return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.DropID, req.Database, err)
+			}
+		}
+	}
 	// The restore qualifies every table it touches, so it connects without a
 	// default schema: a source schema dropped since the drop was listed is
 	// then reported as a refusal by the restore's own checks, not as a failed
@@ -78,7 +87,7 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 	if err != nil {
 		return nil, fmt.Errorf("identify the server of database %s to restore pending drop %s: %w", req.Database, req.DropID, err)
 	}
-	schemas := req.Schemas
+	schemas := req.Namespaces
 	if len(schemas) == 0 {
 		schemas, err = servedSchemas(ctx, db, boundSchema)
 		if err != nil {
@@ -124,6 +133,9 @@ func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDro
 	if req.Credentials == nil || req.Credentials.DSN == "" {
 		return nil, fmt.Errorf("DSN credentials required to drop pending drop %s", req.Table)
 	}
+	if err := checkMySQLQuarantineNamespace(req.QuarantineNamespace); err != nil {
+		return nil, fmt.Errorf("drop pending drop %s for database %s: %w", req.Table, req.Database, err)
+	}
 	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database, "drop pending drop "+req.Table)
 	if err != nil {
 		return nil, err
@@ -132,7 +144,7 @@ func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDro
 	result, err := pendingdrops.Drop(ctx, db, e.logger, pendingdrops.DropRequest{
 		Database:     req.Database,
 		Environment:  req.Environment,
-		SourceSchema: req.SourceSchema,
+		SourceSchema: req.SourceNamespace,
 		Table:        req.Table,
 		DropID:       req.DropID,
 		Retention:    req.Retention,
@@ -161,14 +173,14 @@ func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendin
 		return nil, fmt.Errorf("settle pending drop request is required")
 	}
 	if req.Credentials == nil || req.Credentials.DSN == "" {
-		return nil, fmt.Errorf("DSN credentials required to settle the move of %s.%s", req.SourceSchema, req.SourceTable)
+		return nil, fmt.Errorf("DSN credentials required to settle the move of %s.%s", req.SourceNamespace, req.SourceTable)
 	}
 	mode, err := settleMode(req.Mode)
 	if err != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
+		return nil, fmt.Errorf("settle the move of %s.%s: %w", req.SourceNamespace, req.SourceTable, err)
 	}
 	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database,
-		fmt.Sprintf("settle the move of %s.%s", req.SourceSchema, req.SourceTable))
+		fmt.Sprintf("settle the move of %s.%s", req.SourceNamespace, req.SourceTable))
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +188,7 @@ func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendin
 	result, err := pendingdrops.Settle(ctx, db, e.logger, pendingdrops.SettleRequest{
 		Database:               req.Database,
 		Environment:            req.Environment,
-		SourceSchema:           req.SourceSchema,
+		SourceSchema:           req.SourceNamespace,
 		SourceTable:            req.SourceTable,
 		DropID:                 req.DropID,
 		Mode:                   mode,
@@ -189,7 +201,7 @@ func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendin
 	}
 	outcome, err := settleOutcome(result.Outcome)
 	if err != nil {
-		return out, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
+		return out, fmt.Errorf("settle the move of %s.%s: %w", req.SourceNamespace, req.SourceTable, err)
 	}
 	out.Outcome = outcome
 	out.Fenced = result.Fenced
@@ -210,6 +222,11 @@ func (e *Engine) PrunePendingDropRecords(ctx context.Context, req *engine.PruneP
 	}
 	if req.Credentials == nil || req.Credentials.DSN == "" {
 		return nil, fmt.Errorf("DSN credentials required to prune %d pending drop records", len(req.Records))
+	}
+	for i, r := range req.Records {
+		if err := checkMySQLQuarantineNamespace(r.QuarantineNamespace); err != nil {
+			return nil, fmt.Errorf("prune pending drop records for database %s: record %d, %s: %w", req.Database, i, r.Table, err)
+		}
 	}
 	db, serverIdentity, err := openQuarantineServer(ctx, req.Credentials, req.Database,
 		fmt.Sprintf("prune %d pending drop records", len(req.Records)))
@@ -247,7 +264,11 @@ func (e *Engine) PrunePendingDropRecords(ctx context.Context, req *engine.PruneP
 func prunedRecords(records []pendingdrops.PrunedRecord) ([]engine.PrunedPendingDropRecord, error) {
 	out := make([]engine.PrunedPendingDropRecord, 0, len(records))
 	for _, r := range records {
-		pruned := engine.PrunedPendingDropRecord{Record: engine.PendingDropRecord{Table: r.Record.Table, DropID: r.Record.DropID}}
+		pruned := engine.PrunedPendingDropRecord{Record: engine.PendingDropRecord{
+			QuarantineNamespace: pendingdrops.Database,
+			Table:               r.Record.Table,
+			DropID:              r.Record.DropID,
+		}}
 		switch r.Outcome {
 		case pendingdrops.PruneDeleted:
 			pruned.Outcome = engine.PendingDropPruneDeleted
@@ -425,6 +446,17 @@ func restoreRefusal(err error) error {
 	return err
 }
 
+// checkMySQLQuarantineNamespace refuses a quarantine namespace that cannot
+// hold a MySQL copy. Every MySQL copy lives in the server's pending drops
+// database, so a request names it or, from a caller that predates the field,
+// no namespace at all; the copy is then named by its table alone.
+func checkMySQLQuarantineNamespace(namespace string) error {
+	if namespace == "" || namespace == pendingdrops.Database {
+		return nil
+	}
+	return fmt.Errorf("quarantine namespace %s holds no MySQL copy: every MySQL copy lives in %s", namespace, pendingdrops.Database)
+}
+
 func pendingDrops(copies []pendingdrops.Copy) []engine.PendingDrop {
 	out := make([]engine.PendingDrop, 0, len(copies))
 	for _, copied := range copies {
@@ -435,15 +467,15 @@ func pendingDrops(copies []pendingdrops.Copy) []engine.PendingDrop {
 
 func pendingDrop(copied pendingdrops.Copy) engine.PendingDrop {
 	return engine.PendingDrop{
-		QuarantineSchema: pendingdrops.Database,
-		Table:            copied.Table,
-		DropID:           copied.DropID,
-		QuarantinedAt:    copied.QuarantinedAt,
-		SourceSchema:     copied.SourceSchema,
-		SourceTable:      copied.SourceTable,
-		ApplyIdentifier:  copied.ApplyIdentifier,
-		Rows:             copied.Rows,
-		Bytes:            copied.Bytes,
-		Recorded:         copied.Recorded,
+		QuarantineNamespace: pendingdrops.Database,
+		Table:               copied.Table,
+		DropID:              copied.DropID,
+		QuarantinedAt:       copied.QuarantinedAt,
+		SourceNamespace:     copied.SourceSchema,
+		SourceTable:         copied.SourceTable,
+		ApplyIdentifier:     copied.ApplyIdentifier,
+		Rows:                copied.Rows,
+		Bytes:               copied.Bytes,
+		Recorded:            copied.Recorded,
 	}
 }

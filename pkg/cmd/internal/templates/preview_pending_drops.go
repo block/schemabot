@@ -28,16 +28,16 @@ func previewPendingDropCopies() []apitypes.PendingDropCopy {
 	expired := previewTime.Add(-retention - 2*time.Hour)
 	return []apitypes.PendingDropCopy{
 		{
-			Table:         pendingDropPreviewName(recent, "refunds"),
-			DropID:        "drop-3e9b0c7d21a4f586",
-			QuarantinedAt: recent.UTC().Format(time.RFC3339),
-			ExpiresAt:     recent.Add(retention).UTC().Format(time.RFC3339),
-			SourceSchema:  "orders",
-			SourceTable:   "refunds",
-			ApplyID:       "apply_7f3c9a21",
-			Rows:          48200,
-			Bytes:         9_400_000,
-			Recorded:      true,
+			Table:           pendingDropPreviewName(recent, "refunds"),
+			DropID:          "drop-3e9b0c7d21a4f586",
+			QuarantinedAt:   recent.UTC().Format(time.RFC3339),
+			ExpiresAt:       recent.Add(retention).UTC().Format(time.RFC3339),
+			SourceNamespace: "orders",
+			SourceTable:     "refunds",
+			ApplyID:         "apply_7f3c9a21",
+			Rows:            48200,
+			Bytes:           9_400_000,
+			Recorded:        true,
 		},
 		{
 			Table:         pendingDropPreviewName(expired, "_line_items_new"),
@@ -96,7 +96,7 @@ func previewPendingDropsSharedServerOutput() {
 func previewRestoredTarget(target, table, outcome string) apitypes.PendingDropRestoreTarget {
 	return apitypes.PendingDropRestoreTarget{
 		Deployment: "default", Target: target, Outcome: outcome,
-		Restored: []apitypes.PendingDropCopy{{Table: table, DropID: "drop-3e9b0c7d21a4f586", SourceSchema: "orders", SourceTable: "refunds"}},
+		Restored: []apitypes.PendingDropCopy{{Table: table, DropID: "drop-3e9b0c7d21a4f586", SourceNamespace: "orders", SourceTable: "refunds"}},
 	}
 }
 

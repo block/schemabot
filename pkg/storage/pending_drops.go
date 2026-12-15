@@ -171,12 +171,14 @@ type PendingDropTarget struct {
 	// OperationKey tells apart the operations of a keyed or sharded apply
 	// that run against one target, each on a physical schema of its own.
 	OperationKey string
-	// SourceSchema is the physical schema the copy came from, recorded at
+	// SourceNamespace is the physical namespace the copy came from, recorded at
 	// confirm.
-	SourceSchema string
-	// QuarantineTable is the copy's name in the target's quarantine, once
-	// confirmed.
-	QuarantineTable string
+	SourceNamespace string
+	// QuarantineNamespace and QuarantineTable are where the target's quarantine
+	// holds the copy, once confirmed. QuarantineNamespace is empty for a copy
+	// recorded before it was kept.
+	QuarantineNamespace string
+	QuarantineTable     string
 	// QuarantinedAt is the time in the copy's name, once confirmed.
 	QuarantinedAt *time.Time
 	// RetentionSeconds is the deployment's retention as it last reported it.

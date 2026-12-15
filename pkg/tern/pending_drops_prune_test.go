@@ -187,7 +187,7 @@ func TestLocalClientPrunePendingDropRecordsRefusesEnginesWithoutAQuarantine(t *t
 // cannot say fails the prune rather than read as kept for none.
 func TestLocalClientPrunesUnderItsOwnExpiry(t *testing.T) {
 	req := pruneRequestFor(
-		&ternv1.PendingDropRecord{Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"},
+		&ternv1.PendingDropRecord{QuarantineNamespace: "quarantine", Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"},
 		&ternv1.PendingDropRecord{Table: "20261203140509456_orders", DropId: "drop-3e9b0c7d21a4f586"},
 	)
 	newClient := func(metadata map[string]string) (*LocalClient, *quarantineEngine) {
@@ -197,7 +197,7 @@ func TestLocalClientPrunesUnderItsOwnExpiry(t *testing.T) {
 		client.config.Metadata = metadata
 		return client, eng
 	}
-	refunds := engine.PendingDropRecord{Table: "20261203140509123_refunds", DropID: "drop-3e9b0c7d21a4f586"}
+	refunds := engine.PendingDropRecord{QuarantineNamespace: "quarantine", Table: "20261203140509123_refunds", DropID: "drop-3e9b0c7d21a4f586"}
 	orders := engine.PendingDropRecord{Table: "20261203140509456_orders", DropID: "drop-3e9b0c7d21a4f586"}
 
 	t.Run("the deployment's expiry reaches the engine", func(t *testing.T) {
@@ -241,6 +241,7 @@ func TestLocalClientPrunesUnderItsOwnExpiry(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, resp.GetRecords(), 2)
 		assert.Equal(t, ternv1.PendingDropPruneOutcome_PENDING_DROP_PRUNE_OUTCOME_ALREADY_GONE, resp.GetRecords()[0].GetOutcome())
+		assert.Equal(t, "quarantine", resp.GetRecords()[0].GetRecord().GetQuarantineNamespace(), "each record names the namespace its copy was in")
 		assert.Equal(t, ternv1.PendingDropPruneOutcome_PENDING_DROP_PRUNE_OUTCOME_KEPT, resp.GetRecords()[1].GetOutcome())
 		assert.Equal(t, ternv1.PendingDropPruneKeptReason_PENDING_DROP_PRUNE_KEPT_REASON_RECORD_CHANGED, resp.GetRecords()[1].GetKeptReason())
 	})
