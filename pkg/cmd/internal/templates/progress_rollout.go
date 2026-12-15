@@ -245,20 +245,7 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 		}
 	}
 	sortRolledTables(rolled)
-	// Tables are grouped under their namespace when each names one, so the
-	// same table changed in two schemas on a target reads as two changes. A
-	// table whose targets keep it in schemas of different names names none,
-	// and a heading of one schema would misplace it, so the tables are then
-	// listed without headings, as the PR comment lists them.
-	if everyTableNamesNamespace(rolled) {
-		b.WriteString(FormatNamespacedTables(rolled))
-	} else {
-		b.WriteString("\n")
-		for _, t := range rolled {
-			b.WriteString(FormatTableProgress(t))
-			b.WriteString("\n")
-		}
-	}
+	writeRolledTables(b, rolled)
 	if converged > 0 {
 		fmt.Fprintf(b, "  %s%d of %d targets already had this schema; nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
 	}
@@ -398,15 +385,35 @@ func memberChangeSignature(tables []memberTable) string {
 	return presentation.TableChangeSignature(keys)
 }
 
-// everyTableNamesNamespace reports whether each rolled table names the one
-// schema it lives in on every target that runs it.
-func everyTableNamesNamespace(tables []TableProgress) bool {
-	for _, t := range tables {
+// writeRolledTables writes a rollup's tables, each under the namespace it
+// names, so the same table changed in two schemas on a target reads as two
+// changes. A table whose targets keep it in schemas of different names names
+// none, and a heading of one schema would misplace it, so those tables are
+// listed first without a heading, as the PR comment lists them, and the rest
+// keep their headings.
+func writeRolledTables(b *strings.Builder, rolled []TableProgress) {
+	var spanning, named []TableProgress
+	for _, t := range rolled {
 		if t.Namespace == "" {
-			return false
+			spanning = append(spanning, t)
+		} else {
+			named = append(named, t)
 		}
 	}
-	return len(tables) > 0
+	if len(spanning) == 0 {
+		b.WriteString(FormatNamespacedTables(named))
+		return
+	}
+	b.WriteString("\n")
+	for _, t := range spanning {
+		b.WriteString(FormatTableProgress(t))
+		b.WriteString("\n")
+	}
+	// Each table block ends on a blank line already, so the headings that
+	// follow need no blank line of their own before them.
+	if len(named) > 0 {
+		b.WriteString(strings.TrimPrefix(FormatNamespacedTables(named), "\n"))
+	}
 }
 
 // tableAcrossTargets rolls table up across members: one entry per target,

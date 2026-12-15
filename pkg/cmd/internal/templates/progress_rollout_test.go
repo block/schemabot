@@ -578,6 +578,35 @@ func TestWriteProgress_TargetRollupGroupsTablesByNamespace(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(out, "── billing ──"), "%s", out)
 }
 
+// Each target keeps `orders` in a schema of its own name, and keeps `users`
+// in both `billing` and `shipping`. The `orders` change spans the targets'
+// schemas, so it is listed first with no heading, and the two `users` changes
+// keep their schema headings, so they still read as two tables.
+func TestWriteProgress_TargetRollupKeepsHeadingsBesideATableAcrossSchemas(t *testing.T) {
+	data := targetRolloutData([]rolloutTarget{copyingTarget(400), copyingTarget(600)})
+	var tables []TableProgress
+	for i, table := range data.Tables {
+		orders := table
+		orders.Namespace = fmt.Sprintf("orders_%d", i)
+		tables = append(tables, orders)
+		for _, ns := range []string{"billing", "shipping"} {
+			users := table
+			users.Namespace, users.TableName = ns, "users"
+			users.DDL = "ALTER TABLE `users` ADD COLUMN `region` varchar(32)"
+			tables = append(tables, users)
+		}
+	}
+	data.Tables = tables
+
+	out := renderRollout(t, data)
+	assert.NotContains(t, out, "── orders_", "%s", out)
+	assert.Equal(t, 1, strings.Count(out, "~ orders:"), "%s", out)
+	assertLess(t, out, "~ orders:", "── billing ──")
+	assertLess(t, out, "── billing ──", "── shipping ──")
+	assert.Equal(t, 2, strings.Count(out, "~ users:"), "%s", out)
+	assert.NotContains(t, out, "\n\n\n  ── billing ──", "one blank line separates the headings from the table above:\n%s", out)
+}
+
 // payments-001 and payments-002 alter `customers` while payments-003 and
 // payments-004 create it, and `orders` is copying on two targets. The running
 // CREATE copies no rows, so it reads as applying, never as copying, and the
