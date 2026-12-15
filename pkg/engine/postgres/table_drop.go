@@ -546,7 +546,7 @@ func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply
 				"database", change.database, "namespace", change.namespace, "table", change.table,
 				"quarantine_schema", quarantine.QuarantineSchema)
 		} else {
-			quarantine.DropID = change.dropIdentity.DropID(change.namespace, change.table)
+			quarantine.DropID = change.dropID()
 		}
 		moveRan := false
 		err := pendingdrops.QuarantinePostgres(ctx, lockDB, logger, change.applyIdentifier, quarantine, now, func(ctx context.Context) error {
@@ -586,6 +586,17 @@ func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply
 	return fmt.Errorf("quarantine PostgreSQL table %q.%q: no free quarantine schema name after %d attempts", change.namespace, change.table, quarantineNameAttempts)
 }
 
+// dropID returns the drop ID of the table this change drops: the ID the
+// admitting control plane recorded its pending drop under, the same on every
+// target of the apply.
+func (change nativeApply) dropID() string {
+	return engine.DropIdentity{
+		ApplyIdentifier:       change.applyIdentifier,
+		OriginApplyIdentifier: change.originApplyIdentifier,
+		CanonicalSchemas:      change.canonicalSchemas,
+	}.DropID(change.namespace, change.table)
+}
+
 // movedCopyOf is the copy a quarantine of change's table made in
 // quarantineSchema, as the drive reports it to the control plane.
 func movedCopyOf(change nativeApply, quarantineSchema, dropID string) engine.MovedCopy {
@@ -616,7 +627,7 @@ func reportEarlierMove(ctx context.Context, pool *pgxpool.Pool, change nativeApp
 	}
 	lockDB := openLockDB(pool)
 	defer utils.CloseAndLog(lockDB)
-	dropID := change.dropIdentity.DropID(change.namespace, change.table)
+	dropID := change.dropID()
 	settled, err := pendingdrops.SettlePostgres(ctx, lockDB, logger, pendingdrops.SettleRequest{
 		Database:     change.database,
 		SourceSchema: change.namespace,

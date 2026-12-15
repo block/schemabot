@@ -50,19 +50,19 @@ func TestPendingDropIDIsDerivedFromTheApplyAndTable(t *testing.T) {
 func TestDropIdentityAgreesAcrossTargets(t *testing.T) {
 	want := PendingDropID("apply-control", "bikeshare", "orders")
 
-	bundled := DropIdentityOf(&ApplyRequest{ApplyIdentifier: "apply-control"})
+	bundled := DropIdentity{ApplyIdentifier: "apply-control"}
 	assert.Equal(t, want, bundled.DropID("bikeshare", "orders"), "a server that admits the apply derives from its own apply")
 
-	eu := DropIdentityOf(&ApplyRequest{
+	eu := DropIdentity{
 		ApplyIdentifier:       "apply-eu",
 		OriginApplyIdentifier: "apply-control",
 		CanonicalSchemas:      map[string]string{"bikeshare_eu_qa": "bikeshare"},
-	})
-	us := DropIdentityOf(&ApplyRequest{
+	}
+	us := DropIdentity{
 		ApplyIdentifier:       "apply-us",
 		OriginApplyIdentifier: "apply-control",
 		CanonicalSchemas:      map[string]string{"bikeshare_us_qa": "bikeshare"},
-	})
+	}
 	assert.Equal(t, want, eu.DropID("bikeshare_eu_qa", "orders"))
 	assert.Equal(t, want, us.DropID("bikeshare_us_qa", "orders"))
 	assert.NotEqual(t, eu.DropID("bikeshare_eu_qa", "orders"), PendingDropID("apply-eu", "bikeshare_eu_qa", "orders"),

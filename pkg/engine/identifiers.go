@@ -3,7 +3,6 @@ package engine
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"maps"
 	"strings"
 
 	"github.com/google/uuid"
@@ -75,15 +74,6 @@ type DropIdentity struct {
 	// CanonicalSchemas maps a physical namespace to the schema repository's
 	// name for it (ApplyRequest.CanonicalSchemas).
 	CanonicalSchemas map[string]string
-}
-
-// DropIdentityOf returns the drop identity of the apply req drives.
-func DropIdentityOf(req *ApplyRequest) DropIdentity {
-	return DropIdentity{
-		ApplyIdentifier:       req.ApplyIdentifier,
-		OriginApplyIdentifier: req.OriginApplyIdentifier,
-		CanonicalSchemas:      maps.Clone(req.CanonicalSchemas),
-	}
 }
 
 // DropID returns the drop ID of the namespace's table. The origin is
