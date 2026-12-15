@@ -24,9 +24,11 @@ const addRegion = "ALTER TABLE `orders` ADD COLUMN `region` varchar(32)"
 // rolloutTarget is one fixture target of the prod deployment: its operation
 // state, and the orders table's progress on it (no table when status is "").
 type rolloutTarget struct {
-	opState    string
-	status     string
-	ddl        string
+	opState string
+	status  string
+	ddl     string
+	// namespace is the schema the target keeps orders in, orders when unset.
+	namespace  string
 	rowsCopied int64
 	rowsTotal  int64
 	// estimatedRows is the plan's row estimate for the target's table.
@@ -87,12 +89,16 @@ func targetRolloutData(targets []rolloutTarget) ProgressData {
 		if ddl == "" {
 			ddl = addRegion
 		}
+		namespace := target.namespace
+		if namespace == "" {
+			namespace = "orders"
+		}
 		percent := 0
 		if target.rowsTotal > 0 {
 			percent = int(target.rowsCopied * 100 / target.rowsTotal)
 		}
 		data.Tables = append(data.Tables, TableProgress{
-			Deployment: "prod", Target: name, Namespace: "orders", TableName: "orders",
+			Deployment: "prod", Target: name, Namespace: namespace, TableName: "orders",
 			ChangeType: "alter", DDL: ddl, Status: target.status,
 			RowsCopied: target.rowsCopied, RowsTotal: target.rowsTotal, ETASeconds: target.eta, PercentComplete: percent,
 			IsInstant: target.isInstant, ConstraintsRemoved: target.constraintsRemoved, EstimatedRows: target.estimatedRows, EstimatedBytes: target.estimatedBytes,
