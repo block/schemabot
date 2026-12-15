@@ -49,6 +49,9 @@ type WatchModel struct {
 	// lastProgress is the latest progress answer, which a cutover request
 	// starts its watch from.
 	lastProgress *apitypes.ProgressResponse
+	// cutoverRequests counts the cutovers Enter has asked for, so an answer
+	// that arrives after a later request is told apart from that request's.
+	cutoverRequests int
 
 	// State from API
 	state      string
@@ -148,6 +151,8 @@ type progressMsg struct {
 type cutoverResultMsg struct {
 	success bool
 	err     error
+	// request is the cutoverRequests count of the Enter press this answers.
+	request int
 }
 
 type deployResultMsg struct {
@@ -346,10 +351,21 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case cutoverResultMsg:
+		if msg.request != m.cutoverRequests {
+			// The answer to an earlier Enter arrived after a later one asked
+			// for the next cutover, so it says nothing about that request.
+			return m, nil
+		}
 		if lines, ok := m.changeGateLines("cutover", msg.err); ok {
 			m.changeGateAnswer = lines
 		} else if msg.err != nil {
 			m.errorMsg = controlErrorText(msg.err)
+			if state.IsState(m.state, state.Apply.WaitingForCutover) {
+				// The waiting views do not show errorMsg, and the next poll
+				// clears it, so the footer keeps the error until Enter or a
+				// state change.
+				m.changeGateAnswer = []string{"✗ The cutover request failed: " + strings.TrimRight(m.errorMsg, ". ") + ". Press Enter to try again."}
+			}
 		}
 		if msg.err != nil {
 			// After any error the polled state says whether the cutover began,
@@ -455,7 +471,8 @@ func (m WatchModel) handleEnterKey() (tea.Model, tea.Cmd) {
 		m.cutoverTriggered = true
 		m.changeGateAnswer = nil
 		m.cutover = newCutoverWatch(m.lastProgress)
-		return m, m.triggerCutover()
+		m.cutoverRequests++
+		return m, m.triggerCutover(m.cutoverRequests)
 	}
 	// Trigger skip-revert if in revert window
 	if state.IsState(m.state, state.Apply.RevertWindow) && !m.skipRevertTriggered {

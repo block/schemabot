@@ -131,6 +131,19 @@ func TestWatchModel_CutoverBetweenPollsAcceptsTheNextCutover(t *testing.T) {
 	assert.Equal(t, 2, requests, "Enter asks for eu's cutover")
 }
 
+// A rollout waiting for a deployment's cutover says in the footer that Enter
+// runs it, and names the deployment, where this watcher may send it. A watcher
+// that may not send controls says nothing about Enter.
+func TestWatchModel_RolloutFooterSaysEnterRunsTheNextCutover(t *testing.T) {
+	waiting, completed := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.Completed
+	m := pollRollout(waitingWatchModel(state.Apply.WaitingForCutover), completed, waiting, "")
+	assert.Contains(t, stripANSI(m.View().Content), "Press Enter to run the cutover for eu\n")
+
+	readOnly := NewWatchModel("https://schemabot.example", "inventory2", "staging", false)
+	readOnly = pollRollout(readOnly, completed, waiting, "")
+	assert.NotContains(t, stripANSI(readOnly.View().Content), "Press Enter")
+}
+
 // A cutover the apply refused leaves it waiting for cutover with the request
 // failed. The watcher shows why and takes Enter again.
 func TestWatchModel_RefusedCutoverShowsWhyAndCanBeRetried(t *testing.T) {

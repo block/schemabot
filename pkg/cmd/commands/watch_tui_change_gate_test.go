@@ -125,6 +125,8 @@ func TestWatchModel_ChangeGateUnavailableCutoverCanBeRetried(t *testing.T) {
 
 // Any other cutover error shows its text and, since the polled state says
 // whether the cutover began, does not hold the watcher in its cutover lock.
+// The text stays on screen across polls in the same state, until Enter asks
+// again.
 func TestWatchModel_OtherCutoverErrorShowsTheErrorAndReleasesTheCutoverLock(t *testing.T) {
 	original := callCutoverAPI
 	t.Cleanup(func() { callCutoverAPI = original })
@@ -133,10 +135,36 @@ func TestWatchModel_OtherCutoverErrorShowsTheErrorAndReleasesTheCutoverLock(t *t
 	}
 
 	m := pressEnter(t, waitingWatchModel(state.Apply.WaitingForCutover))
-
 	assert.False(t, m.cutoverTriggered)
-	assert.Empty(t, m.changeGateAnswer)
 	assert.Equal(t, "connection reset", m.errorMsg)
+
+	updated, _ := m.Update(progressMsg{state: state.Apply.WaitingForCutover})
+	m = updated.(WatchModel)
+	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed: connection reset. Press Enter to try again.")
+}
+
+// The answer to an earlier cutover request can arrive after a later Enter has
+// asked for the next one. That late error does not release the later
+// request's lock or put its text on screen.
+func TestWatchModel_LateAnswerToAnEarlierCutoverLeavesTheNextOneLocked(t *testing.T) {
+	original := callCutoverAPI
+	t.Cleanup(func() { callCutoverAPI = original })
+	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
+		return &apitypes.ControlResponse{Accepted: true}, nil
+	}
+	m := waitingWatchModel(state.Apply.WaitingForCutover)
+	updated, _ := m.Update(keyEnter) // us; its answer has not arrived
+	m = updated.(WatchModel)
+	updated, _ = m.Update(progressMsg{state: state.Apply.CuttingOver})
+	updated, _ = updated.(WatchModel).Update(progressMsg{state: state.Apply.WaitingForCutover})
+	m = pressEnter(t, updated.(WatchModel)) // eu
+	require.True(t, m.cutoverTriggered)
+
+	updated, _ = m.Update(cutoverResultMsg{err: errors.New("connection reset"), request: 1})
+	m = updated.(WatchModel)
+
+	assert.True(t, m.cutoverTriggered, "eu's request is still pending")
+	assert.Empty(t, m.changeGateAnswer)
 }
 
 // Once the apply leaves the state the refusal was given in, the refusal no
