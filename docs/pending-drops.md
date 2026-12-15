@@ -446,8 +446,10 @@ block out entirely executes `DROP TABLE` directly. Set `dry_run: true` to keep
 the quarantine active while making expiry log the copies it would drop without
 dropping them.
 
-`cleanup_enabled` is ignored. A server that still sets it logs a warning at
-startup; remove it from the config.
+`cleanup_enabled` is retired. Set to `true`, it is ignored, and the server logs
+a warning at startup. Set to `false` on a deployment that drops expired copies,
+it fails startup, because it once kept every copy. Set `dry_run: true` to keep
+them, or `enabled: false` to turn the quarantine off, then delete the key.
 
 See [Configuration](configuration.md#pending-drops) for field semantics.
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -318,4 +319,37 @@ func TestPendingDropsDriverStartsOnlyWithTheQuarantine(t *testing.T) {
 	svc.pendingDropDriverMu.Unlock()
 	assert.False(t, started)
 	svc.StopPendingDropsDriver()
+}
+
+// A server that still sets the retired cleanup_enabled key says at startup
+// that it is ignored, and one whose quarantine covers PostgreSQL databases
+// says that nothing expires their copies yet, naming each database.
+func TestPendingDropsStartupWarnings(t *testing.T) {
+	warnings := func(cfg *ServerConfig) string {
+		var logs strings.Builder
+		warnPendingDropsConfig(slog.New(slog.NewTextHandler(&logs, nil)), cfg)
+		return logs.String()
+	}
+
+	retired := warnings(&ServerConfig{PendingDrops: PendingDropsConfig{Enabled: new(true), CleanupEnabled: new(true)}})
+	assert.Contains(t, retired, "pending_drops.cleanup_enabled is retired and ignored")
+	assert.Contains(t, retired, "cleanup_enabled=true")
+
+	postgres := warnings(&ServerConfig{
+		PendingDrops: PendingDropsConfig{Enabled: new(true)},
+		Databases: map[string]DatabaseConfig{
+			"payments": {Type: storage.DatabaseTypePostgres},
+			"ledger":   {Type: storage.DatabaseTypePostgres},
+			"orders":   {Type: storage.DatabaseTypeMySQL},
+		},
+	})
+	assert.Contains(t, postgres, "nothing expires a PostgreSQL quarantine copy yet")
+	assert.Contains(t, postgres, "databases=ledger,payments")
+	assert.NotContains(t, postgres, "cleanup_enabled")
+
+	quiet := warnings(&ServerConfig{
+		PendingDrops: PendingDropsConfig{Enabled: new(false)},
+		Databases:    map[string]DatabaseConfig{"payments": {Type: storage.DatabaseTypePostgres}},
+	})
+	assert.Empty(t, quiet, "a quarantine that is off moves no PostgreSQL table")
 }

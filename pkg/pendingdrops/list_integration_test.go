@@ -51,7 +51,7 @@ func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
 	assert.Equal(t, Copy{Table: "hand_made"}, withoutSize(copies[3]), "a copy whose age is unknown is listed last")
 
 	assert.Equal(t, now.Add(-time.Hour).Add(DefaultRetention), copies[0].ExpiresAt(DefaultRetention))
-	assert.True(t, copies[3].ExpiresAt(DefaultRetention).IsZero(), "the cleaner never drops a copy whose age is unknown")
+	assert.True(t, copies[3].ExpiresAt(DefaultRetention).IsZero(), "a copy whose age is unknown never expires")
 	assert.True(t, copies[0].ExpiresAt(0).IsZero(), "an unknown retention has no expiry")
 }
 

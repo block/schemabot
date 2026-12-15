@@ -29,7 +29,7 @@ func (failingReleaseLocker) Release(context.Context, *sql.Conn, string) (bool, e
 
 // A release that fails leaves the lock on its session. The connection is
 // discarded rather than returned to the pool, so the session ends and the
-// next cleaner can take the lock.
+// next caller can take the lock.
 func TestAFailedReleaseFreesTheLockWithItsSession(t *testing.T) {
 	db := setupQuarantineTest(t)
 	locker := failingReleaseLocker{}

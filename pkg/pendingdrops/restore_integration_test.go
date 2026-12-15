@@ -392,7 +392,7 @@ func TestRestoreRefusals(t *testing.T) {
 		lockName := serverLockName
 		acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, lockName, 0)
 		require.NoError(t, err)
-		require.True(t, acquired, "the cleaner holds the lock")
+		require.True(t, acquired, "another session holds the cleanup lock")
 
 		req.CheckOnly = true
 		_, err = Restore(t.Context(), db, slog.Default(), req)

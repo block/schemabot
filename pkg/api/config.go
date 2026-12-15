@@ -232,8 +232,9 @@ type ServerConfig struct {
 	// PendingDrops configures the pending drops quarantine for MySQL and
 	// PostgreSQL databases. When enabled, DROP TABLE statements move the table
 	// into the _pending_drops database on MySQL, or into a quarantine schema of
-	// its own on PostgreSQL, instead of dropping it, and the control plane's
-	// pending drops drivers drop it once the retention period expires. The
+	// its own on PostgreSQL, instead of dropping it. The control plane's pending
+	// drops drivers drop a MySQL copy once the retention period expires.
+	// Nothing expires a PostgreSQL copy yet: it stays until an operator drops it. The
 	// quarantine is off by default: enable it only on a deployment whose
 	// control plane expires its copies, because a quarantine nothing empties
 	// grows on the target server forever.
@@ -374,9 +375,11 @@ type PendingDropsConfig struct {
 	// executes as written.
 	Enabled *bool `yaml:"enabled"`
 
-	// CleanupEnabled is read only to warn that it is ignored. It once turned
-	// off a background cleaner that no longer exists: the control plane's
-	// drivers expire every copy it records, on every target.
+	// CleanupEnabled is retired. It once turned off a background cleaner that
+	// no longer exists: the control plane's drivers expire every copy it
+	// records. Set to true it is ignored with a warning. Set to false on a
+	// deployment whose expiry drops, it fails startup, since ignoring it would
+	// drop copies the operator chose to keep.
 	CleanupEnabled *bool `yaml:"cleanup_enabled"`
 
 	// Retention is how long quarantined tables are kept before the control
@@ -658,6 +661,15 @@ func (c *ServerConfig) PendingDropsExpiry() string {
 	default:
 		return tern.PendingDropsCleanupDrops
 	}
+}
+
+// retiredCleanupKeepsCopies reports whether the config still sets the retired
+// pending_drops.cleanup_enabled to false on a deployment whose expiry drops.
+// The key once kept that deployment from dropping any copy, so ignoring it
+// would quietly turn the operator's choice to keep copies into drops.
+func (c *ServerConfig) retiredCleanupKeepsCopies() bool {
+	cleanup := c.PendingDrops.CleanupEnabled
+	return cleanup != nil && !*cleanup && c.PendingDropsExpiry() == tern.PendingDropsCleanupDrops
 }
 
 // PendingDropsRetention returns the configured retention for quarantined
@@ -2848,6 +2860,10 @@ func (c *ServerConfig) Validate() error {
 		if _, err := c.PendingDropsRetention(); err != nil {
 			return err
 		}
+	}
+	if c.retiredCleanupKeepsCopies() {
+		return errors.New("pending_drops.cleanup_enabled is false, but nothing reads that key now, so expired copies would be dropped. " +
+			"To keep them, set pending_drops.dry_run to true, or set pending_drops.enabled to false to turn the quarantine off. Then delete cleanup_enabled")
 	}
 	if c.BranchReconcile.Enabled {
 		if _, err := c.BranchReconcileGrace(); err != nil {

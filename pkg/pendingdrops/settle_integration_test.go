@@ -75,8 +75,8 @@ func moveRecords(t *testing.T, db *sql.DB, schema, table, dropID string) map[str
 }
 
 // A move that landed settles as moved, in either mode, and its record is
-// marked recorded so every cleaner leaves the copy to the control plane. A
-// second settle reads the same.
+// marked recorded, so an older data plane's cleaner leaves the copy to the
+// control plane. A second settle reads the same.
 func TestSettleRecordsAMoveThatLanded(t *testing.T) {
 	for _, mode := range []SettleMode{SettleResume, SettleFinal} {
 		t.Run(mode.String(), func(t *testing.T) {
@@ -104,7 +104,8 @@ func TestSettleRecordsAMoveThatLanded(t *testing.T) {
 }
 
 // A caller whose plane does not expire recorded copies settles a landed move
-// without marking it, so every cleaner keeps expiring the copy.
+// without marking it, so the copy is never marked as one a control plane
+// expires.
 func TestSettleLeavesALandedCopyUnmarkedWhenNotAskedToRecordIt(t *testing.T) {
 	db := setupQuarantineTest(t)
 	dropID, name := quarantineCopyAt(t, db, "settle_eu", "settle_orders", dayAgo())
@@ -267,8 +268,8 @@ func queueMoveRename(t *testing.T, db *sql.DB, schema, table, name string) (*sql
 
 // A settle whose probe of the source waits behind a rename that never lands
 // ends when its caller gives up: the settle kills the session holding the
-// server's cleanup lock instead of leaving it waiting, so a restore, drop or
-// cleaner can take the lock as soon as the settle returns.
+// server's cleanup lock instead of leaving it waiting, so a restore or a drop
+// can take the lock as soon as the settle returns.
 func TestACancelledSettleFreesTheCleanupLock(t *testing.T) {
 	db := setupQuarantineTest(t)
 	const schema, table = "0settle_stuck", "settle_orders"
@@ -297,8 +298,8 @@ func TestACancelledSettleFreesTheCleanupLock(t *testing.T) {
 // settle finds no copy at first, then probes the source, which waits behind
 // the queued rename. Once the rename lands the settle reads the copies again
 // and records the copy, instead of reading the source as gone and the move
-// as missing and leaving the copy unrecorded for a cleaner to drop. The
-// source schema sorts before the quarantine's, so the rename holds no lock on
+// as missing and leaving the copy unrecorded, where no control plane expires
+// it. The source schema sorts before the quarantine's, so the rename holds no lock on
 // the copy's name while it waits, which is what lets the first read miss it.
 func TestSettleRecordsACopyWhoseRenameWasQueued(t *testing.T) {
 	db := setupQuarantineTest(t)

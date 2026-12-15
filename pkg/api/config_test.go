@@ -5566,11 +5566,6 @@ func TestPendingDropsConfig(t *testing.T) {
 		assert.Equal(t, tern.PendingDropsCleanupDryRun, cfg.PendingDropsExpiry())
 	})
 
-	t.Run("cleanup_enabled does not change expiry", func(t *testing.T) {
-		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true), CleanupEnabled: boolPtr(false)}}
-		assert.Equal(t, tern.PendingDropsCleanupDrops, cfg.PendingDropsExpiry())
-	})
-
 	t.Run("default retention", func(t *testing.T) {
 		cfg := ServerConfig{}
 		retention, err := cfg.PendingDropsRetention()
@@ -7197,4 +7192,39 @@ func TestResolvePreviousWebhookSecretsRefuseAnEmptyConfiguredValue(t *testing.T)
 	secret, err = set.ResolvePreviousRepoWebhookSecret()
 	require.NoError(t, err)
 	assert.Equal(t, "old-repo", secret)
+}
+
+// The retired pending_drops.cleanup_enabled once kept a deployment from
+// dropping any copy. Set to false where expiry drops, startup refuses the
+// config rather than drop copies the operator chose to keep. Where nothing
+// would be dropped, or where it is true, the key is ignored.
+func TestRetiredCleanupEnabledFailsStartupOnlyWhereItKeptCopies(t *testing.T) {
+	config := func(pendingDrops PendingDropsConfig) ServerConfig {
+		return ServerConfig{
+			Databases: map[string]DatabaseConfig{
+				"orders": {
+					Type:         storage.DatabaseTypeMySQL,
+					Environments: map[string]EnvironmentConfig{"staging": {DSN: "root:pass@tcp(localhost:3306)/orders"}},
+				},
+			},
+			PendingDrops: pendingDrops,
+		}
+	}
+
+	refused := config(PendingDropsConfig{Enabled: new(true), CleanupEnabled: new(false)})
+	err := refused.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pending_drops.cleanup_enabled is false")
+	assert.Contains(t, err.Error(), "set pending_drops.dry_run to true")
+	assert.Contains(t, err.Error(), "set pending_drops.enabled to false")
+
+	for name, pendingDrops := range map[string]PendingDropsConfig{
+		"dry run keeps every copy":  {Enabled: new(true), DryRun: true, CleanupEnabled: new(false)},
+		"the quarantine is off":     {Enabled: new(false), CleanupEnabled: new(false)},
+		"the quarantine is not set": {CleanupEnabled: new(false)},
+		"cleanup was on":            {Enabled: new(true), CleanupEnabled: new(true)},
+	} {
+		cfg := config(pendingDrops)
+		assert.NoError(t, cfg.Validate(), name)
+	}
 }

@@ -255,9 +255,10 @@ data the column already holds before applying it.
 For MySQL and PostgreSQL databases, an applied `DROP TABLE` can additionally
 be quarantined instead of executed: the table is renamed into a
 `_pending_drops` database on MySQL, or moved into a quarantine schema of its
-own on PostgreSQL, and stays recoverable until the retention period ends and
-the control plane drops it. The quarantine is opt-in per deployment and off by
-default.
+own on PostgreSQL, and stays recoverable. The control plane drops a MySQL copy
+once the retention period ends. Nothing expires a PostgreSQL copy yet, so it
+stays until an operator drops it. The quarantine is opt-in per deployment and
+off by default.
 See [Pending Drops](pending-drops.md).
 
 `HasErrors()` on the plan result checks if any lint warning has error severity. The CLI, webhook check runs, and PR comments all use this to gate applies and surface warnings to reviewers.

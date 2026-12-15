@@ -1382,9 +1382,10 @@ installation, App, remaining quota, reserve, and reset time.
 For MySQL and PostgreSQL databases, `DROP TABLE` statements can be quarantined
 instead of executed. On MySQL the table is renamed into a `_pending_drops`
 database on the target server with a timestamp prefix; on PostgreSQL it is
-moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. The
-data stays recoverable until the control plane permanently drops it after the
-retention period. See [Pending Drops](pending-drops.md) for the full
+moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. A
+MySQL copy stays recoverable until the control plane permanently drops it after
+the retention period. Nothing expires a PostgreSQL copy yet, so it stays until
+an operator drops it. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
 
 The quarantine is **off by default**. With no `pending_drops` block, `DROP
@@ -1405,15 +1406,17 @@ is dropped.
 
 Set `enabled: true` on the control plane and on every data plane behind it,
 with the same retention. The data plane quarantines each dropped table, and the
-control plane records the copy and drops it once its retention ends. A copy no
+control plane records a MySQL copy and drops it once its retention ends. A copy no
 control plane recorded is never dropped by SchemaBot; see
 [Copies SchemaBot does not expire](pending-drops.md#copies-schemabot-does-not-expire).
 `dry_run: true` keeps the quarantine active but makes expiry log the copies it
 would drop without dropping them, which is useful when previewing a retention
 change.
 
-`cleanup_enabled` is ignored. A server that still sets it logs a warning at
-startup; remove it from the config.
+`cleanup_enabled` is retired. Set to `true`, it is ignored, and the server logs
+a warning at startup. Set to `false` on a deployment that drops expired copies,
+it fails startup, because it once kept every copy. Set `dry_run: true` to keep
+them, or `enabled: false` to turn the quarantine off, then delete the key.
 
 ## Direct Execution
 
