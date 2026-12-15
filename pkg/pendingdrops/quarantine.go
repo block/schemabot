@@ -50,7 +50,7 @@ func Quarantine(ctx context.Context, db *sql.DB, logger *slog.Logger, applyIdent
 			return nil, err
 		}
 	}
-	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "move tables into pending drops")
+	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "move tables into pending drops", moveAttrs(applyIdentifier, moved)...)
 	if err != nil {
 		return nil, err
 	}
@@ -121,4 +121,14 @@ func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait t
 		return nil, nil, fmt.Errorf("%s: %w", operation, err)
 	}
 	return session, release, nil
+}
+
+// moveAttrs are the log attributes that name a batch of moves: the apply
+// that asked for them and the copies they make.
+func moveAttrs(applyIdentifier string, moved []QuarantinedTable) []any {
+	tables := make([]string, 0, len(moved))
+	for _, table := range moved {
+		tables = append(tables, table.QuarantineTable)
+	}
+	return []any{"apply_id", applyIdentifier, "quarantine_tables", tables}
 }
