@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -314,6 +315,83 @@ func TestServeServesEachHandlerOnItsOwnBoundPort(t *testing.T) {
 	case <-time.After(runShutdownDeadline):
 		require.FailNowf(t, "run did not stop", "the server did not shut down within %s", runShutdownDeadline)
 	}
+}
+
+// errAcceptBroken stands in for a listener that stops accepting connections
+// for good, such as a socket the kernel has torn down.
+var errAcceptBroken = errors.New("accept: listener broken")
+
+// acceptFailsListener hands out no connections and fails its pending Accept
+// with errAcceptBroken once fail is closed. Close unblocks Accept the way a
+// real listener does.
+type acceptFailsListener struct {
+	net.Listener
+	fail      <-chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (l *acceptFailsListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.fail:
+		return nil, errAcceptBroken
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *acceptFailsListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return l.Listener.Close()
+}
+
+// The gRPC listener of a running server stops accepting connections. The run
+// must shut down and name the gRPC port, as it does when the HTTP or metrics
+// listener fails, so the process exits non-zero and the platform restarts it.
+// A server left running would keep claiming work and answering HTTP while
+// every RPC to it fails.
+func TestServeShutsDownWhenTheGRPCListenerFails(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	held, ports := holdPorts(t, 3)
+	grpcPort, httpPort, metricsPort := ports[0], ports[1], ports[2]
+	started := make(chan struct{}, 1)
+	srv, serverClosed := newBindTestServer(t, logger, metricsPort, http.NotFoundHandler(), func() { started <- struct{}{} })
+
+	failAccept := make(chan struct{})
+	srv.listen = func(ctx context.Context, name, port string) (net.Listener, error) {
+		listener, err := held.listen(ctx, name, port)
+		if err != nil || name != "grpc" {
+			return listener, err
+		}
+		return &acceptFailsListener{Listener: listener, fail: failAccept, closed: make(chan struct{})}, nil
+	}
+
+	runCtx, signalled, stopWatching := watchForShutdownSignal(t.Context())
+	defer stopWatching()
+	served := make(chan error, 1)
+	go func() {
+		served <- serveUntilShutdown(runCtx, srv, signalled, strconv.Itoa(httpPort), strconv.Itoa(grpcPort))
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(runShutdownDeadline):
+		require.FailNowf(t, "run did not start", "the server did not start within %s", runShutdownDeadline)
+	}
+	close(failAccept)
+
+	var serveErr error
+	select {
+	case serveErr = <-served:
+		*serverClosed = true
+	case <-time.After(runShutdownDeadline):
+		require.FailNowf(t, "run did not stop", "the server kept running %s after its gRPC listener failed", runShutdownDeadline)
+	}
+
+	require.ErrorIs(t, serveErr, errAcceptBroken)
+	assert.Contains(t, serveErr.Error(), "grpc server on port "+strconv.Itoa(grpcPort))
+	held.requireReleased(t, httpPort, "http", true)
+	held.requireReleased(t, metricsPort, "metrics", true)
 }
 
 // A server that reads its GitHub events from the App's delivery log runs

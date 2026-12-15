@@ -568,9 +568,12 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		go func() {
 			srv.logger.Info("starting gRPC server", "port", grpcPort)
 			// Serve returns ErrServerStopped on GracefulStop during normal
-			// shutdown; that is expected, not an error worth alerting on.
+			// shutdown, which is expected. Any other return means the gRPC
+			// port has stopped accepting RPCs, so the run shuts down as it
+			// does when the HTTP or metrics listener fails, rather than
+			// staying up with a port that answers nothing.
 			if err := grpcServer.Serve(grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-				srv.logger.Error("gRPC server error", "port", grpcPort, "error", err)
+				errCh <- fmt.Errorf("grpc server on port %s: %w", grpcPort, err)
 			}
 		}()
 		defer stopGRPCServer(grpcServer, srv.logger, grpcDrainTimeout)
