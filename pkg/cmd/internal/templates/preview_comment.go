@@ -425,6 +425,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"APPLY BLOCKED BY PRIOR ENV (CHECK LINK)", func() { fmt.Print(webhooktemplates.PreviewCommentBlockedByPriorCheck()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (FAILED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvFailed()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (IN PROGRESS)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvInProgress()) }},
+		{"APPLY BLOCKED BY PRIOR ENV (NOT YET ON LATEST COMMIT)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvNotOnHead()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (STOPPED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByStoppedPriorEnvApply()) }},
 		{"APPLY BLOCKED: PRIOR ENV CHECK MISSING", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByMissingPriorEnvCheck()) }},
 		{"APPLY BLOCKED: PRIOR ENV CHECK ON ANOTHER COMMIT", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByStalePriorEnvCheck()) }},

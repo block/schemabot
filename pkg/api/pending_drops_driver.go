@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,11 +30,39 @@ const (
 	pendingDropTargetCallTimeout = 30 * time.Second
 )
 
+// warnPendingDropsConfig logs, at startup, the pending drops settings that do
+// not do what an operator reading the config would expect: the retired
+// cleanup_enabled key, which validation has already refused where ignoring it
+// would drop copies, and a quarantine on PostgreSQL databases, whose copies
+// nothing expires yet.
+func warnPendingDropsConfig(logger *slog.Logger, cfg *ServerConfig) {
+	if cfg.PendingDrops.CleanupEnabled != nil {
+		logger.Warn("pending_drops.cleanup_enabled is retired and ignored. Delete the key from the config.",
+			"cleanup_enabled", *cfg.PendingDrops.CleanupEnabled)
+	}
+	if !cfg.PendingDropsEnabled() {
+		return
+	}
+	var postgres []string
+	for name, database := range cfg.Databases {
+		if database.Type == storage.DatabaseTypePostgres {
+			postgres = append(postgres, name)
+		}
+	}
+	if len(postgres) == 0 {
+		return
+	}
+	slices.Sort(postgres)
+	logger.Warn("pending drops: nothing expires a PostgreSQL quarantine copy yet. Each dropped table stays in its quarantine schema until an operator drops it.",
+		"databases", strings.Join(postgres, ","))
+}
+
 // StartPendingDropsDriver starts the loop that expires the copies of the
 // pending drops this plane recorded. It runs only where the quarantine is
 // enabled: the drop rows a control plane holds are its promise to expire their
 // copies, so only a plane that runs this loop may promise it.
 func (s *Service) StartPendingDropsDriver(ctx context.Context) {
+	warnPendingDropsConfig(s.logger, s.config)
 	if !s.config.PendingDropsEnabled() {
 		s.logger.Info("pending drops driver not started because the quarantine is disabled; no copy this plane records is expired")
 		return

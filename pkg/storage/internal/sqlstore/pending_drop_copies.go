@@ -106,8 +106,8 @@ type pendingDropOperation struct {
 //
 // Only the plane that admitted the apply holds its pending_drops rows, so a
 // copy whose drop has no row here is one this plane does not track: a data
-// plane's own apply, or an apply admitted before drops were recorded. Its
-// deployment's cleaner keeps owning it.
+// plane's own apply, or an apply admitted before drops were recorded, and no
+// control plane expires it.
 //
 // A copy's row admission wrote as expected becomes quarantined. A row that is
 // already quarantined, or settled by a restore or a drop, is left as it is:
@@ -130,7 +130,7 @@ func recordPendingDropCopies(ctx context.Context, tx *rebindTx, dialect Dialect,
 	if task.ApplyOperationID == nil {
 		// Only the grouped create path records pending drops, and every
 		// task it writes belongs to an operation.
-		slog.DebugContext(ctx, "DROP TABLE task belongs to no apply operation, so its apply records no pending drops; its deployment's cleaner keeps the copies",
+		slog.DebugContext(ctx, "DROP TABLE task belongs to no apply operation, so its apply records no pending drops and nothing expires its copies",
 			append(task.LogAttrs(), "copies", len(copies))...)
 		return nil
 	}
@@ -248,10 +248,10 @@ func logUnrecordedCopy(ctx context.Context, tx *rebindTx, task *storage.Task, mo
 		return fmt.Errorf("count the pending drops of task %s's apply to place copy %s: %w", task.TaskIdentifier, moved.QuarantineTable, err)
 	}
 	if recorded == 0 {
-		slog.DebugContext(ctx, "this plane records no pending drop for the copy; its deployment's cleaner keeps it", attrs...)
+		slog.DebugContext(ctx, "this plane records no pending drop for the copy, so it does not expire it", attrs...)
 		return nil
 	}
-	slog.WarnContext(ctx, "the apply records pending drops but none under the copy's drop ID; the copy is not tracked and its deployment's cleaner keeps it",
+	slog.WarnContext(ctx, "the apply records pending drops but none under the copy's drop ID, so the copy is not tracked and nothing expires it",
 		append(attrs, "apply_pending_drops", recorded)...)
 	return nil
 }

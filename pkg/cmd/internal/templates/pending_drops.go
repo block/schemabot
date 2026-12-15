@@ -105,7 +105,7 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.Pendi
 	expiresAt, expiresOK := parsePendingDropTime(copied.ExpiresAt)
 	switch {
 	case !quarantinedOK:
-		fmt.Println("    Expires:     never. The name has no timestamp, so the cleaner leaves it for you to drop.")
+		fmt.Println("    Expires:     never. The name has no timestamp, so SchemaBot leaves it for you to drop.")
 	case !expiresOK:
 		fmt.Println("    Expires:     unknown")
 	case !expiresAt.After(ui.NowFunc()):
@@ -171,8 +171,9 @@ func targetSuffix(resp *apitypes.PendingDropsResponse, target apitypes.PendingDr
 }
 
 // dueNote says what the reporting deployment does with a copy whose retention
-// has expired. Cleaners skip a recorded copy, so its expiry policy speaks for
-// it instead of the cleaner's mode.
+// has expired. A control plane expires a copy it recorded, so the expiry
+// policy speaks for it. Any other copy is one only a background cleaner could
+// drop, which runs only on an older release.
 func dueNote(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) string {
 	if copied.Recorded {
 		return dueExpiryNote(target.Expiry)
@@ -195,8 +196,12 @@ func dueExpiryNote(expiry string) string {
 	}
 }
 
-// dueCleanupNote says what the reporting deployment's cleaner does with a copy
-// whose retention has expired. It speaks only for that deployment.
+// dueCleanupNote says what becomes of an expired copy no control plane
+// recorded, from the cleanup mode the reporting deployment gives. An older
+// release still runs a cleaner and reports drops or dry run. A current one
+// reports off: it does not drop the copy, so the operator has to, unless an
+// older release's cleaner still reaches the server. The note speaks only for
+// the reporting deployment, since it cannot see what other releases run.
 func dueCleanupNote(cleanup string) string {
 	switch cleanup {
 	case apitypes.PendingDropsCleanupDrops:
@@ -204,7 +209,7 @@ func dueCleanupNote(cleanup string) string {
 	case apitypes.PendingDropsCleanupDryRun:
 		return ". This deployment's cleanup runs in dry-run mode, so it keeps the table."
 	case apitypes.PendingDropsCleanupOff:
-		return ". This deployment does not drop it."
+		return ". This deployment does not drop it, so drop it by hand when you no longer need it."
 	default:
 		return ""
 	}
