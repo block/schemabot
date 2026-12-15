@@ -46,9 +46,9 @@ func (e *Engine) ListPendingDrops(ctx context.Context, creds *engine.Credentials
 
 // RestorePendingDrop checks, or renames back, the copies of a drop in the
 // server's pending drops database that come from the request's schemas, under
-// the cleanup lock every cleaner on the server takes. Only a failed first ping
-// is classified as the target refusing the session, so a router retries on
-// fresh credentials only before anything could have been renamed.
+// the server lock every move, drop and settle on it takes. Only a failed first
+// ping is classified as the target refusing the session, so a router retries
+// on fresh credentials only before anything could have been renamed.
 func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePendingDropRequest) (*engine.RestorePendingDropResult, error) {
 	if req == nil {
 		return nil, fmt.Errorf("restore pending drop request is required")
@@ -113,7 +113,7 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 }
 
 // DropPendingDrop drops one expired copy from the server's pending drops
-// database, under the cleanup lock every restore and cleaner on the server
+// database, under the server lock every move, restore and settle on it
 // takes. Only a failed first ping is classified as the target refusing the
 // session, so a router retries on fresh credentials only before anything
 // could have been dropped.
@@ -152,8 +152,8 @@ func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDro
 	return out, nil
 }
 
-// SettlePendingDrop reads what became of one table's move, under the cleanup
-// lock every restore, drop and cleaner on the server takes. Only a failed
+// SettlePendingDrop reads what became of one table's move, under the server
+// lock every move, restore and drop on it takes. Only a failed
 // first ping is classified as the target refusing the session, so a router
 // retries on fresh credentials only before anything could have been written.
 func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendingDropRequest) (*engine.SettlePendingDropResult, error) {
@@ -200,8 +200,8 @@ func (e *Engine) SettlePendingDrop(ctx context.Context, req *engine.SettlePendin
 }
 
 // PrunePendingDropRecords deletes the server's quarantine log records of
-// copies the caller has finished with, under the cleanup lock every move,
-// restore, drop, settle and cleaner on the server takes. Only a failed first
+// copies the caller has finished with, under the server lock every move,
+// restore, drop and settle on it takes. Only a failed first
 // ping is classified as the target refusing the session, so a router retries
 // on fresh credentials only before anything could have been deleted.
 func (e *Engine) PrunePendingDropRecords(ctx context.Context, req *engine.PrunePendingDropRecordsRequest) (*engine.PrunePendingDropRecordsResult, error) {

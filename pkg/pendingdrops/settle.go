@@ -82,8 +82,8 @@ type SettleRequest struct {
 	SourceTable  string
 	DropID       string
 	Mode         SettleMode
-	// Record marks the record of a move that landed recorded, so every
-	// cleaner leaves its copy to the caller. Only a caller whose plane expires
+	// Record marks the record of a move that landed recorded, so the
+	// caller's drivers can drop its copy. Only a caller whose plane expires
 	// recorded copies sets it: a marked copy that nothing expires stays in the
 	// quarantine forever.
 	Record bool
@@ -112,10 +112,10 @@ type settleRecord struct {
 	status string
 }
 
-// Settle reads what became of one table's move, under the server's cleanup
-// lock, the one every cleaner, restore and drop on the server takes. A move
-// that landed has its record marked recorded when the request asks, so every
-// cleaner leaves its copy to the control plane that now holds a row for it.
+// Settle reads what became of one table's move, under the server lock, the
+// one every move, restore and drop on the server takes. A move that landed has
+// its record marked recorded when the request asks, so the control plane that
+// now holds a row for it can drop its copy.
 // In final mode, a move
 // that has not run is fenced: its records are marked fenced, or one fenced
 // record is written when the log has none. A fence covers only a move that
@@ -309,10 +309,10 @@ func landedCopy(ctx context.Context, q rowQuerier, req SettleRequest, records []
 }
 
 // settleLanded marks the record of a landed move recorded when the request
-// asks, so every cleaner leaves its copy to the control plane.
+// asks, so the control plane can drop its copy.
 func settleLanded(ctx context.Context, session *lockedSession, logger *slog.Logger, req SettleRequest, record settleRecord) (*SettleResult, error) {
 	if !req.Record {
-		logger.Info("pending drops: settled a move that landed; its copy is left to the cleaners, since the caller does not expire recorded copies",
+		logger.Info("pending drops: settled a move that landed; its copy stays unmarked, since the caller does not expire recorded copies",
 			append(settleAttrs(req), "quarantine_table", record.copied.Table, "apply_id", record.copied.ApplyIdentifier)...)
 		return &SettleResult{Outcome: SettleMoved, Copy: record.copied}, nil
 	}

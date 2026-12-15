@@ -112,8 +112,8 @@ type dropRecord struct {
 // Drop drops one expired copy from the pending drops database. It marks the
 // copy's record dropping before the DROP TABLE and dropped after, so a record
 // whose copy is gone says whether a drop removed it. It holds the server's
-// cleanup lock throughout, the one every cleaner and restore on the server
-// takes, so no restore can rename the copy back between the checks and the
+// server lock throughout, the one every move, restore and settle on the
+// server takes, so no restore can rename the copy back between the checks and the
 // drop. It refuses, changing nothing, when the deployment's cleanup is not
 // drops, the quarantine holds no such copy, the log does not record it as
 // the caller's recorded copy of the drop, its name carries no quarantine time,

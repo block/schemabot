@@ -100,8 +100,8 @@ type pruneRecordRow struct {
 // the copy is gone. It never deletes a fence, which keeps a move that is
 // redelivered later from renaming anything, nor a record a restore has marked
 // restoring, which a crashed restore needs to recognize its copy. It holds the
-// server lock throughout, the one every move, restore, drop, settle and
-// cleaner on the server takes, so no rename in flight loses its record. It
+// server lock throughout, the one every move, restore, drop and settle on the
+// server takes, so no rename in flight loses its record. It
 // refuses as a whole, changing nothing, when the deployment's cleanup is not
 // drops or the lock is held. When it fails part-way, it returns the records
 // it finished with the error: their outcomes are final, and the records
