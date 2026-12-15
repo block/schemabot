@@ -6,8 +6,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
@@ -27,6 +29,8 @@ type configContentServer struct {
 	content map[string]string
 	sha     map[string]string
 	reads   map[string]int
+	// release, when set, holds every answer until it is closed.
+	release chan struct{}
 }
 
 func newConfigContentServer(t *testing.T, mux *http.ServeMux) *configContentServer {
@@ -38,7 +42,15 @@ func newConfigContentServer(t *testing.T, mux *http.ServeMux) *configContentServ
 		s.reads[ref]++
 		content, ok := s.content[ref]
 		sha := s.sha[ref]
+		release := s.release
 		s.mu.Unlock()
+		if release != nil {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if !ok {
 			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 			return
@@ -133,4 +145,93 @@ func TestFetchConfigReadsAFileAtACommitOnce(t *testing.T) {
 		assert.Equal(t, "orders", fetch(t, ic, configCommitA).Database)
 		assert.Equal(t, 2, server.readsAt(configCommitA))
 	})
+
+	t.Run("a reported SHA that names another cached file is not followed", func(t *testing.T) {
+		ic, server := newClient(t)
+		ic.blobs.put("octocat/hello-world", gitBlobSHA(billing), billing)
+		server.serveWithSHA(configCommitA, orders, gitBlobSHA(billing))
+
+		assert.Equal(t, "orders", fetch(t, ic, configCommitA).Database)
+		assert.Equal(t, "orders", fetch(t, ic, configCommitA).Database)
+		assert.Equal(t, 2, server.readsAt(configCommitA))
+	})
+}
+
+// Two schemabot.yaml files at one commit are two entries: a read of one is
+// never served the other's content.
+func TestFetchConfigKeepsPathsAtOneCommitApart(t *testing.T) {
+	client, mux := setupConfigTestGitHubServer(t)
+	contents := map[string]string{
+		"schema/schemabot.yaml": "database: orders\ntype: mysql\n",
+		"other/schemabot.yaml":  "database: billing\ntype: mysql\n",
+	}
+	for p, content := range contents {
+		mux.HandleFunc("GET /repos/octocat/hello-world/contents/"+p, func(w http.ResponseWriter, _ *http.Request) {
+			require.NoError(t, json.NewEncoder(w).Encode(gh.RepositoryContent{
+				Type:     new("file"),
+				Encoding: new("base64"),
+				Content:  new(base64.StdEncoding.EncodeToString([]byte(content))),
+				SHA:      new(gitBlobSHA(content)),
+			}))
+		})
+	}
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	for range 2 {
+		orders, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", configCommitA)
+		require.NoError(t, err)
+		assert.Equal(t, "orders", orders.Database)
+		billing, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "other/schemabot.yaml", configCommitA)
+		require.NoError(t, err)
+		assert.Equal(t, "billing", billing.Database)
+	}
+}
+
+// Two deliveries on one head, such as a push's auto-plan and a plan command,
+// can read the same schemabot.yaml at the same time before either has
+// finished. They share one request, and each gets the file.
+func TestFetchConfigSharesConcurrentFirstReads(t *testing.T) {
+	client, mux := setupConfigTestGitHubServer(t)
+	server := newConfigContentServer(t, mux)
+	server.serve(configCommitA, "database: orders\ntype: mysql\n")
+	server.release = make(chan struct{})
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			config, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", configCommitA)
+			if assert.NoError(t, err) {
+				assert.Equal(t, "orders", config.Database)
+			}
+		})
+	}
+	require.Eventually(t, func() bool { return server.readsAt(configCommitA) > 0 }, 10*time.Second, time.Millisecond,
+		"no read reached GitHub")
+	close(server.release)
+	wg.Wait()
+
+	assert.Equal(t, 1, server.readsAt(configCommitA))
+}
+
+// The index bounds its memory by the bytes of its keys and values, so long
+// paths fill it sooner than short ones, and a full index starts over empty.
+func TestConfigBlobIndexBoundsItsBytes(t *testing.T) {
+	index := newConfigBlobIndex()
+	half := strings.Repeat("a", maxIndexedConfigBytes/2)
+	blob := gitBlobSHA("database: orders\n")
+
+	index.put("octocat/hello-world", configCommitA, "one/"+half, blob)
+	_, ok := index.get("octocat/hello-world", configCommitA, "one/"+half)
+	require.True(t, ok)
+
+	index.put("octocat/hello-world", configCommitA, "two/"+half, blob)
+	_, ok = index.get("octocat/hello-world", configCommitA, "one/"+half)
+	assert.False(t, ok, "the index started over rather than grow past its bound")
+	_, ok = index.get("octocat/hello-world", configCommitA, "two/"+half)
+	assert.True(t, ok)
+
+	index.put("octocat/hello-world", configCommitA, strings.Repeat("a", maxIndexedConfigBytes), blob)
+	_, ok = index.get("octocat/hello-world", configCommitA, "two/"+half)
+	assert.True(t, ok, "an entry larger than the whole bound is not stored and does not empty the index")
 }

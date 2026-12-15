@@ -648,8 +648,10 @@ type InstallationClient struct {
 
 	// configBlobs records which blob each schemabot.yaml read at a commit
 	// held, so FetchConfig serves a repeat read of that path at that commit
-	// from blobs.
+	// from blobs. configReads shares one read between the callers that miss
+	// on the same path at the same commit at the same time.
 	configBlobs *configBlobIndex
+	configReads singleflight.Group
 }
 
 // InstallationID returns the GitHub App installation this client is scoped

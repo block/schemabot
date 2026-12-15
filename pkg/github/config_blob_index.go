@@ -2,9 +2,10 @@ package github
 
 import "sync"
 
-// maxIndexedConfigPaths bounds the entries a configBlobIndex holds. An index
-// that would grow past it starts over empty.
-const maxIndexedConfigPaths = 100_000
+// maxIndexedConfigBytes bounds the memory a configBlobIndex holds: the key
+// and value strings of its entries and an allowance for each entry's
+// bookkeeping. An index that would grow past it starts over empty.
+const maxIndexedConfigBytes = 16 << 20
 
 // configBlobIndex records which blob a schemabot.yaml path held at a commit.
 // A commit never changes, so the blob a path held there is the same for every
@@ -13,8 +14,9 @@ const maxIndexedConfigPaths = 100_000
 // several lookups that read the same files at the same commit; the index makes
 // every read after the first free. A nil index holds nothing.
 type configBlobIndex struct {
-	mu   sync.Mutex
-	shas map[configBlobKey]string
+	mu    sync.Mutex
+	shas  map[configBlobKey]string
+	bytes int
 }
 
 type configBlobKey struct {
@@ -42,10 +44,20 @@ func (x *configBlobIndex) put(repo, commit, path, blobSHA string) {
 	if x == nil || !fullObjectSHA.MatchString(commit) || !fullObjectSHA.MatchString(blobSHA) {
 		return
 	}
+	size := len(repo) + len(commit) + len(path) + len(blobSHA) + blobEntryOverheadBytes
+	if size > maxIndexedConfigBytes {
+		return
+	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if len(x.shas) >= maxIndexedConfigPaths {
-		x.shas = make(map[configBlobKey]string)
+	key := configBlobKey{repo, commit, path}
+	if _, ok := x.shas[key]; ok {
+		return
 	}
-	x.shas[configBlobKey{repo, commit, path}] = blobSHA
+	if x.bytes+size > maxIndexedConfigBytes {
+		x.shas = make(map[configBlobKey]string)
+		x.bytes = 0
+	}
+	x.shas[key] = blobSHA
+	x.bytes += size
 }
