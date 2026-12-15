@@ -3,6 +3,7 @@ package tern
 import (
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -46,4 +47,30 @@ func TestRecordTaskMovedCopies(t *testing.T) {
 			assert.Equal(t, tt.want, task.MovedCopies)
 		})
 	}
+}
+
+// A moved copy carries when its deployment may drop it, worked out from the
+// deployment's retention, so the control plane can tell the PR when each copy
+// expires. A copy whose name carries no time, and every copy of a deployment
+// with no retention, carry no expiry. The engine's own copies are left as
+// they were.
+func TestWithExpiryStampsEachCopyFromTheRetention(t *testing.T) {
+	movedAt := time.Date(2026, 12, 13, 4, 5, 6, 0, time.UTC)
+	copies := []engine.MovedCopy{
+		{SourceNamespace: "app", SourceTable: "orders", QuarantineTable: "20261213040506000_orders", DropID: "drop-1", QuarantinedAt: movedAt},
+		{SourceNamespace: "app", SourceTable: "orders", QuarantineTable: "_orders_1", DropID: "drop-1"},
+	}
+	client := newResolveTestClient("examplesql", "examplesql://shop", nil)
+
+	client.config.Metadata = map[string]string{PendingDropsRetentionMetadataKey: "72h0m0s"}
+	got := client.withExpiry(copies)
+	assert.Equal(t, movedAt.Add(72*time.Hour), got[0].ExpiresAt)
+	assert.True(t, got[1].ExpiresAt.IsZero(), "a copy with no quarantine time has no expiry")
+	assert.True(t, copies[0].ExpiresAt.IsZero(), "the engine's copies are not changed")
+
+	client.config.Metadata = nil
+	for _, c := range client.withExpiry(copies) {
+		assert.True(t, c.ExpiresAt.IsZero(), "a deployment with no retention gives no expiry")
+	}
+	assert.Empty(t, client.withExpiry(nil))
 }

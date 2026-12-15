@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/block/schemabot/pkg/ddl"
 
@@ -33,6 +34,30 @@ func recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []eng
 		}
 	}
 	task.MovedCopies = copies
+}
+
+// withExpiry returns copies with each one's ExpiresAt set from this
+// deployment's retention, so the control plane can say when a copy expires
+// without asking the target. A copy with no quarantine time, or a deployment
+// whose metadata carries no retention, keeps a zero expiry.
+func (c *LocalClient) withExpiry(copies []engine.MovedCopy) []engine.MovedCopy {
+	if len(copies) == 0 {
+		return copies
+	}
+	retention := c.pendingDropsRetention()
+	out := slices.Clone(copies)
+	if retention <= 0 {
+		return out
+	}
+	for i := range out {
+		if out[i].QuarantinedAt.IsZero() {
+			c.logger.Debug("moved copy has no quarantine time, so it is recorded without an expiry",
+				"database", c.config.Database, "drop_id", out[i].DropID, "quarantine_table", out[i].QuarantineTable)
+			continue
+		}
+		out[i].ExpiresAt = out[i].QuarantinedAt.Add(retention)
+	}
+	return out
 }
 
 // copiesOfTaskTable returns the copies whose source is the task's table,
@@ -172,7 +197,7 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settles_to", settlesTo)
 	switch result.Outcome {
 	case engine.PendingDropSettleMoved:
-		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
+		task.MovedCopies = c.withExpiry([]engine.MovedCopy{movedCopyOf(result.Copy)})
 		c.logger.Info("recorded the copy a DROP moved on its task, which settles without a poll", attrs...)
 		q.oweMark(task, settlesTo)
 	case engine.PendingDropSettleNeverMoved:
@@ -323,7 +348,7 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settled_to", settledTo, "fenced", result.Fenced)
 	switch result.Outcome {
 	case engine.PendingDropSettleMoved:
-		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
+		task.MovedCopies = c.withExpiry([]engine.MovedCopy{movedCopyOf(result.Copy)})
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
 			task.MovedCopies = nil
 			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled; the copy stays unmarked and nothing expires it: %w",

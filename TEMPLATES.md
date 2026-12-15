@@ -9802,6 +9802,43 @@ ALTER TABLE `notifications`
 </details>
 
 <details>
+<summary><a name="summary-completed-dropped-table-kept-in-quarantine"></a><strong>Summary: Completed, Dropped Table Kept In Quarantine</strong></summary>
+
+
+## ✅ Schema Change Applied — Staging
+
+**Database**: `testapp`
+
+
+> Applied successfully — your schema changes are live!
+
+<details><summary>Apply details (2 tables)</summary>
+
+_Apply ID: `apply-a1b2c3d4e5f6`_
+
+
+**`orders`**
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
+```
+
+**`legacy_sessions`**
+```sql
+DROP TABLE `legacy_sessions`;
+```
+
+</details>
+
+**The dropped table is kept in quarantine.** Its rows can be restored until its copy expires.
+
+| Table | Drop ID | Expires |
+|-------|---------|---------|
+| `testapp.legacy_sessions` | `drop-3e9b0c7d21a4f586` | 2026-03-22 14:30 UTC |
+
+</details>
+
+<details>
 <summary><a name="summary-vitess-ddl--vschema"></a><strong>Summary: Vitess DDL + VSchema</strong></summary>
 
 

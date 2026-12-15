@@ -1806,6 +1806,10 @@ message MovedCopy {
   // 3339 with milliseconds. Empty when the engine cannot tell, and from a data
   // plane that predates the field.
   string quarantined_at = 6;
+  // When the deployment that holds the copy may drop it, in the same form as
+  // quarantined_at. Empty when the deployment reports no retention or the copy
+  // has no quarantine time, and from a data plane that predates the field.
+  string expires_at = 7;
 }
 
 // SettledControlRequest reports the fate of a durable control request the

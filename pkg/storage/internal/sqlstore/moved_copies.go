@@ -20,6 +20,9 @@ type movedCopyRecord struct {
 	// QuarantinedAt is unset for a copy whose engine could not tell when it
 	// was made, and in rows written before the field existed.
 	QuarantinedAt *time.Time `json:"quarantined_at,omitempty"`
+	// ExpiresAt is unset for a copy whose deployment reported no retention,
+	// and in rows written before the field existed.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 func movedCopyRecordOf(c engine.MovedCopy) movedCopyRecord {
@@ -34,6 +37,10 @@ func movedCopyRecordOf(c engine.MovedCopy) movedCopyRecord {
 		at := c.QuarantinedAt.UTC()
 		record.QuarantinedAt = &at
 	}
+	if !c.ExpiresAt.IsZero() {
+		at := c.ExpiresAt.UTC()
+		record.ExpiresAt = &at
+	}
 	return record
 }
 
@@ -47,6 +54,9 @@ func (r movedCopyRecord) movedCopy() engine.MovedCopy {
 	}
 	if r.QuarantinedAt != nil {
 		moved.QuarantinedAt = r.QuarantinedAt.UTC()
+	}
+	if r.ExpiresAt != nil {
+		moved.ExpiresAt = r.ExpiresAt.UTC()
 	}
 	return moved
 }
