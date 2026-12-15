@@ -392,7 +392,11 @@ keep is not shown as due:
 
 A table someone else created in a quarantine schema is not listed as a
 quarantined table of its own: it shows up only on the `Kept by` line of
-the copy whose schema it shares. A restore holds the database's apply target while it checks and
+the copy whose schema it shares. A data plane on an older release does not
+report what keeps a copy, so for its refused copies the list keeps the refusal
+and asks you to look for the objects yourself.
+
+A restore holds the database's apply target while it checks and
 renames the copies, and the driver drops each copy under that same hold, so a
 copy is never dropped while a restore is working on it.
 

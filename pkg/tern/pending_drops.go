@@ -177,6 +177,7 @@ func pendingDropCopyProto(copied engine.PendingDrop) *ternv1.PendingDropCopy {
 		Recorded:            copied.Recorded,
 		NamespaceObjects:    copied.NamespaceObjects,
 		Dependents:          copied.Dependents,
+		BlockersReported:    copied.BlockersReported,
 	}
 	if !copied.QuarantinedAt.IsZero() {
 		out.QuarantinedAt = copied.QuarantinedAt.UTC().Format(time.RFC3339Nano)

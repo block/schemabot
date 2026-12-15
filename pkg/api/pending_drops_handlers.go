@@ -159,6 +159,7 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 			NextDropAttemptAt:   record.nextAttemptAt,
 			NamespaceObjects:    copied.GetNamespaceObjects(),
 			Dependents:          copied.GetDependents(),
+			BlockersReported:    copied.GetBlockersReported(),
 		})
 	}
 	return out, nil

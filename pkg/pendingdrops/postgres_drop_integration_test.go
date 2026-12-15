@@ -176,13 +176,16 @@ func postgresRecordStatusIfAny(t *testing.T, db *sql.DB, schema string) string {
 // A PostgreSQL target holds public.orders quarantined two days ago and
 // recorded by a control plane, and public.users quarantined yesterday with a
 // record no control plane marked. Its log also records a move whose schema
-// never appeared. Someone created a table in orders' quarantine schema and a
-// view over the users copy. The list shows the two copies, newest first, each
-// with its quarantine schema, its source and drop from the log, and whether
-// it is recorded; the move that never landed is not listed. The stray table
-// is not a copy: it is named as an object sharing orders' schema, and the
-// view as an object that depends on the users copy, since each keeps that
-// copy from being dropped. Neither copy's own identity sequence counts.
+// never appeared. Someone created a table in orders' quarantine schema; a
+// view over the users copy, a table with a column of the copy's array type,
+// and a table whose default draws from the copy's sequence; and a policy on
+// the copy itself. The list shows the two copies, newest first, each with its
+// quarantine schema, its source and drop from the log, and whether it is
+// recorded; the move that never landed is not listed. The stray table is not
+// a copy: it is named as an object sharing orders' schema, and the three
+// objects outside the users copy as objects that depend on it, since each
+// keeps that copy from being dropped. Neither copy's own sequence, default or
+// policy counts.
 func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_list")
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -196,8 +199,17 @@ func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	}, now))
 	_, err = db.ExecContext(t.Context(), "CREATE TABLE "+pgx.Identifier{orders, "scratch"}.Sanitize()+" (id int)")
 	require.NoError(t, err)
-	_, err = db.ExecContext(t.Context(), "CREATE VIEW public.user_emails AS SELECT email FROM "+pgx.Identifier{users, "users"}.Sanitize())
-	require.NoError(t, err)
+	usersCopy := pgx.Identifier{users, "users"}.Sanitize()
+	for _, stmt := range []string{
+		"CREATE VIEW public.user_emails AS SELECT email FROM " + usersCopy,
+		"CREATE TABLE public.user_lists (members " + usersCopy + "[])",
+		"CREATE TABLE public.tickets (id bigint DEFAULT nextval('" + users + ".users_id_seq'))",
+		"ALTER TABLE " + usersCopy + " ENABLE ROW LEVEL SECURITY",
+		"CREATE POLICY own_rows ON " + usersCopy + " USING (email IS NOT NULL)",
+	} {
+		_, err = db.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, stmt)
+	}
 
 	copies, err := ListPostgres(t.Context(), db)
 	require.NoError(t, err)
@@ -211,7 +223,11 @@ func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	assert.False(t, copies[0].Recorded)
 	assert.Equal(t, now.Add(-24*time.Hour), copies[0].QuarantinedAt)
 	assert.Positive(t, copies[0].Bytes)
-	assert.Equal(t, []string{"view user_emails"}, copies[0].Dependents)
+	assert.Equal(t, []string{
+		"default value for column id of table tickets",
+		"table user_lists",
+		"view user_emails",
+	}, copies[0].Dependents, "the copy's own policy and column default go with it")
 	assert.Empty(t, copies[0].NamespaceObjects, "the copy's identity sequence and row type go with it")
 
 	assert.Equal(t, orders, copies[1].Schema)
@@ -221,6 +237,7 @@ func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	assert.Equal(t, now.Add(-48*time.Hour), copies[1].QuarantinedAt)
 	assert.Equal(t, []string{"table " + orders + ".scratch"}, copies[1].NamespaceObjects)
 	assert.Empty(t, copies[1].Dependents)
+	assert.True(t, copies[0].BlockersRead && copies[1].BlockersRead, "the list says it read what keeps each copy")
 }
 
 // A PostgreSQL database that never quarantined a table has no log and no

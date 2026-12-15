@@ -637,6 +637,10 @@ message PendingDropCopy {
   // ahead. Both are empty on an engine whose drop refuses on neither.
   repeated string namespace_objects = 11;
   repeated string dependents = 12;
+  // Whether the engine read namespace_objects and dependents, so empty lists
+  // mean nothing keeps the copy. False from a data plane that predates the
+  // field, whose empty lists say nothing.
+  bool blockers_reported = 13;
 }
 
 // RestorePendingDropRequest names the copy to restore and the quarantine log

@@ -97,6 +97,9 @@ type PendingDrop struct {
 	// ahead. Both are empty on an engine whose drop refuses on neither.
 	NamespaceObjects []string
 	Dependents       []string
+	// BlockersReported is true when the engine read NamespaceObjects and
+	// Dependents, so empty lists mean nothing keeps the table.
+	BlockersReported bool
 }
 
 // MovedCopy is one table a schema change moved into its target's quarantine

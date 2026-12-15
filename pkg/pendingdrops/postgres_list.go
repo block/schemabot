@@ -142,29 +142,71 @@ func (t *postgresListedTable) readBlockers(ctx context.Context, s postgresSessio
 	}
 	t.Dependents = dependents
 	t.NamespaceObjects = slices.DeleteFunc(others, func(name string) bool { return slices.Contains(dependents, name) })
+	t.BlockersRead = true
 	return nil
 }
 
-// postgresDependentsQuery describes every object with a normal dependency on
-// the copy ($1) or its row type ($2): what a DROP TABLE without CASCADE
-// refuses on. A view is named as the view, not the rule that defines it, and
-// a foreign key as the constraint on its own table. Rules and constraints of
-// the copy itself are left out, since they go with it.
+// postgresDependentsQuery describes every object that makes a DROP TABLE of
+// the copy ($1, row type $2) without CASCADE refuse: the objects with a normal
+// dependency on the copy, on a sequence it owns, or on its row type or that
+// type's array type. That covers views that read it, functions and other
+// tables' rules and policies that name it, other tables' columns typed by its
+// row type, other tables' defaults that draw from its sequence, and other
+// tables' foreign keys to it. A view is named as the view, not the rule that
+// defines it. What belongs to the copy, such as its own constraints, rules,
+// and policies, goes with the drop and is left out.
+//
+// pg-sprite's preflight.ReadTableDropDependents reads the same set for its
+// own drops, but it takes a pgx pool rather than this session and leaves
+// foreign keys out, which a drop of a copy refuses on too. This query keeps
+// to its coverage so the two agree on every other object.
 const postgresDependentsQuery = `
+WITH target AS (
+  SELECT c.oid, c.reltype, t.typarray
+  FROM pg_catalog.pg_class AS c
+  JOIN pg_catalog.pg_type AS t ON t.oid OPERATOR(pg_catalog.=) c.reltype
+  WHERE c.oid OPERATOR(pg_catalog.=) $1 AND c.reltype OPERATOR(pg_catalog.=) $2
+), owned AS (
+  SELECT target.oid FROM target
+  UNION
+  SELECT d.objid
+  FROM pg_catalog.pg_depend AS d
+  JOIN pg_catalog.pg_class AS s ON s.oid OPERATOR(pg_catalog.=) d.objid
+  CROSS JOIN target
+  WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+    AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+    AND d.refobjid OPERATOR(pg_catalog.=) target.oid
+    AND d.deptype OPERATOR(pg_catalog.=) ANY (ARRAY['a', 'i']::"char"[])
+    AND s.relkind OPERATOR(pg_catalog.=) 'S'
+), dependents AS (
+  SELECT DISTINCT d.classid, d.objid
+  FROM pg_catalog.pg_depend AS d
+  CROSS JOIN target
+  WHERE d.deptype OPERATOR(pg_catalog.=) 'n'
+    AND ((d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+          AND d.refobjid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT oid FROM owned)))
+      OR (d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_type'::pg_catalog.regclass
+          AND d.refobjid OPERATOR(pg_catalog.=) ANY (ARRAY[target.reltype, target.typarray])))
+)
 SELECT DISTINCT CASE
          WHEN r.oid IS NOT NULL THEN pg_catalog.pg_describe_object('pg_catalog.pg_class'::pg_catalog.regclass, r.ev_class, 0)
-         ELSE pg_catalog.pg_describe_object(d.classid, d.objid, 0)
+         ELSE pg_catalog.pg_describe_object(dep.classid, dep.objid, 0)
        END AS name
-FROM pg_catalog.pg_depend AS d
+FROM dependents AS dep
+CROSS JOIN target
 LEFT JOIN pg_catalog.pg_rewrite AS r
-  ON d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND r.oid OPERATOR(pg_catalog.=) d.objid
+  ON dep.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND r.oid OPERATOR(pg_catalog.=) dep.objid
 LEFT JOIN pg_catalog.pg_constraint AS co
-  ON d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_constraint'::pg_catalog.regclass AND co.oid OPERATOR(pg_catalog.=) d.objid
-WHERE d.deptype OPERATOR(pg_catalog.=) 'n'
-  AND ((d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid OPERATOR(pg_catalog.=) $1)
-    OR (d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_type'::pg_catalog.regclass AND d.refobjid OPERATOR(pg_catalog.=) $2))
-  AND (r.oid IS NULL OR r.ev_class OPERATOR(pg_catalog.<>) $1)
-  AND (co.oid IS NULL OR co.conrelid OPERATOR(pg_catalog.<>) $1)
+  ON dep.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_constraint'::pg_catalog.regclass AND co.oid OPERATOR(pg_catalog.=) dep.objid
+WHERE (r.oid IS NULL OR r.ev_class OPERATOR(pg_catalog.<>) target.oid)
+  AND (co.oid IS NULL OR co.conrelid OPERATOR(pg_catalog.<>) target.oid)
+  AND NOT EXISTS (
+    SELECT FROM pg_catalog.pg_depend AS own
+    WHERE own.classid OPERATOR(pg_catalog.=) dep.classid
+      AND own.objid OPERATOR(pg_catalog.=) dep.objid
+      AND own.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+      AND own.refobjid OPERATOR(pg_catalog.=) target.oid
+      AND own.deptype OPERATOR(pg_catalog.=) ANY (ARRAY['a', 'i']::"char"[]))
 ORDER BY name`
 
 // postgresNamespaceObjectsQuery describes every object in the copy's

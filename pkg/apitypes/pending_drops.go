@@ -112,6 +112,10 @@ type PendingDropCopy struct {
 	// going ahead until an operator removes it.
 	NamespaceObjects []string `json:"namespace_objects,omitempty"`
 	Dependents       []string `json:"dependents,omitempty"`
+	// BlockersReported is true when the target read NamespaceObjects and
+	// Dependents, so empty lists mean nothing keeps the copy. It is false
+	// from a target that predates the field, whose empty lists say nothing.
+	BlockersReported bool `json:"blockers_reported,omitempty"`
 }
 
 // pendingDropCopyFields is PendingDropCopy without its JSON methods, so they

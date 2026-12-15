@@ -1519,6 +1519,10 @@ type PendingDropCopy struct {
 	// ahead. Both are empty on an engine whose drop refuses on neither.
 	NamespaceObjects []string `protobuf:"bytes,11,rep,name=namespace_objects,json=namespaceObjects,proto3" json:"namespace_objects,omitempty"`
 	Dependents       []string `protobuf:"bytes,12,rep,name=dependents,proto3" json:"dependents,omitempty"`
+	// Whether the engine read namespace_objects and dependents, so empty lists
+	// mean nothing keeps the copy. False from a data plane that predates the
+	// field, whose empty lists say nothing.
+	BlockersReported bool `protobuf:"varint,13,opt,name=blockers_reported,json=blockersReported,proto3" json:"blockers_reported,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -1635,6 +1639,13 @@ func (x *PendingDropCopy) GetDependents() []string {
 		return x.Dependents
 	}
 	return nil
+}
+
+func (x *PendingDropCopy) GetBlockersReported() bool {
+	if x != nil {
+		return x.BlockersReported
+	}
+	return false
 }
 
 // RestorePendingDropRequest names the copy to restore and the quarantine log
@@ -8393,7 +8404,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x12quarantine_enabled\x18\x02 \x01(\bR\x11quarantineEnabled\x12+\n" +
 	"\x11retention_seconds\x18\x03 \x01(\x03R\x10retentionSeconds\x126\n" +
 	"\acleanup\x18\x04 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\acleanup\x124\n" +
-	"\x06expiry\x18\x05 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\x06expiry\"\xa6\x03\n" +
+	"\x06expiry\x18\x05 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\x06expiry\"\xd3\x03\n" +
 	"\x0fPendingDropCopy\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12%\n" +
 	"\x0equarantined_at\x18\x02 \x01(\tR\rquarantinedAt\x12)\n" +
@@ -8409,7 +8420,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x11namespace_objects\x18\v \x03(\tR\x10namespaceObjects\x12\x1e\n" +
 	"\n" +
 	"dependents\x18\f \x03(\tR\n" +
-	"dependents\"\x8a\x02\n" +
+	"dependents\x12+\n" +
+	"\x11blockers_reported\x18\r \x01(\bR\x10blockersReported\"\x8a\x02\n" +
 	"\x19RestorePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +

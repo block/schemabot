@@ -211,6 +211,9 @@ func expiredNote(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTa
 	if keptByAnything(copied) {
 		return ". The objects below keep it. Remove them, and " + nextDropAttempt(copied) + " drops it.", false
 	}
+	if copied.DropRefusal != "" && !copied.BlockersReported {
+		return ". " + dropRefusalCause(copied.DropRefusal) + " This deployment does not say which objects, so check for them, remove them, and " + nextDropAttempt(copied) + " drops it.", false
+	}
 	if copied.DropRefusal != "" {
 		return ". " + dropRefusalCause(copied.DropRefusal) + " Nothing keeps it now, so " + nextDropAttempt(copied) + " drops it.", true
 	}

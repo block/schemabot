@@ -428,6 +428,7 @@ func (q *ServerQuarantine) pendingDrop(copied Copy) engine.PendingDrop {
 		Recorded:            copied.Recorded,
 		NamespaceObjects:    copied.NamespaceObjects,
 		Dependents:          copied.Dependents,
+		BlockersReported:    copied.BlockersRead,
 	}
 }
 

@@ -47,6 +47,9 @@ type Copy struct {
 	// of its own, and dropping it never fails on a dependent.
 	NamespaceObjects []string
 	Dependents       []string
+	// BlockersRead is true when the list read NamespaceObjects and
+	// Dependents, so empty lists mean nothing keeps the copy.
+	BlockersRead bool
 }
 
 // name names the copy the way logs and refusals name it: its quarantine

@@ -224,6 +224,7 @@ func TestHandlePendingDropsListNamesTheControlPlaneApplyAndWhatKeepsACopy(t *tes
 		QuarantinedAt: "2026-12-01T09:00:00Z", Recorded: true, ApplyIdentifier: "apply-5378a62321ef4960",
 		SourceNamespace: "public", SourceTable: "users",
 		Dependents: []string{"view public.user_emails"}, NamespaceObjects: []string{"table _pending_drops_20261201090000000_users.scratch"},
+		BlockersReported: true,
 	}}}}
 	applies := &staticApplyStore{applies: []*storage.Apply{{ID: 41, ApplyIdentifier: "apply-71adcac109024ea1"}}}
 	store := &listedDropsStorage{mockStorageWithApplyStores: mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies}, drops: drops}
@@ -238,6 +239,7 @@ func TestHandlePendingDropsListNamesTheControlPlaneApplyAndWhatKeepsACopy(t *tes
 	assert.Equal(t, "2026-12-08T09:36:00Z", copied.NextDropAttemptAt, "a blocked drop is tried again within minutes")
 	assert.Equal(t, []string{"view public.user_emails"}, copied.Dependents)
 	assert.Equal(t, []string{"table _pending_drops_20261201090000000_users.scratch"}, copied.NamespaceObjects)
+	assert.True(t, copied.BlockersReported)
 }
 
 // Each way a list can fail answers with its own status and an actionable line,

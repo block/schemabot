@@ -93,7 +93,9 @@ func TestWritePendingDropsReportsTheExpiryOfARecordedCopy(t *testing.T) {
 // both objects, says what each has to do with the copy, and says when the
 // next attempt runs once they are gone. After the operator removes them, the
 // list says the last attempt was refused but nothing keeps the copy now, so
-// the next attempt drops it.
+// the next attempt drops it. A target too old to report what keeps a copy
+// never gets that promise: the list keeps the refusal and asks the operator
+// to look.
 func TestWritePendingDropsNamesWhatKeepsACopy(t *testing.T) {
 	pinPendingDropsNow(t)
 	copied := apitypes.PendingDropCopy{
@@ -104,6 +106,7 @@ func TestWritePendingDropsNamesWhatKeepsACopy(t *testing.T) {
 		NextDropAttemptAt: "2026-12-08T16:34:00Z",
 		Dependents:        []string{"view public.user_emails"},
 		NamespaceObjects:  []string{"table _pending_drops_20261201090000000_users.scratch"},
+		BlockersReported:  true,
 	}
 	list := func(copied apitypes.PendingDropCopy) string {
 		return captureStdout(t, func() {
@@ -128,6 +131,13 @@ func TestWritePendingDropsNamesWhatKeepsACopy(t *testing.T) {
 
 	copied.NextDropAttemptAt = "2026-12-08T16:29:00Z"
 	assert.Contains(t, list(copied), "Nothing keeps it now, so this deployment's next pass drops it.\n", "an attempt time already passed is not given")
+
+	copied.NextDropAttemptAt = "2026-12-08T16:34:00Z"
+	copied.BlockersReported = false
+	out = list(copied)
+	assert.Contains(t, out, "    Expires:     retention ended 2026-12-08 09:00 UTC. The last attempt to drop it was refused because other objects depended on it. This deployment does not say which objects, so check for them, remove them, and the next attempt, at 2026-12-08 16:34 UTC, drops it.\n",
+		"a target that does not report what keeps a copy never says nothing does")
+	assert.NotContains(t, out, "Nothing keeps it now")
 }
 
 // A copy still inside its retention that an object already keeps names the
