@@ -3129,6 +3129,31 @@ func (r *ApplyControlRequest) WithCutoverOutcomeUnknownSince(operationID int64, 
 	return metadata, nil
 }
 
+// WithoutOutcomeUnknownSince returns the request's metadata without the stamp
+// for operationID, keeping every other key and every other operation's stamp.
+// A send that is answered ends the run of lost answers the stamp measured.
+func (r *ApplyControlRequest) WithoutOutcomeUnknownSince(operationID int64) ([]byte, error) {
+	fields, stamps, err := r.cutoverOutcomeUnknownStamps()
+	if err != nil {
+		return nil, err
+	}
+	delete(stamps, strconv.FormatInt(operationID, 10))
+	if len(stamps) == 0 {
+		delete(fields, cutoverOutcomeUnknownSinceMetadataKey)
+	} else {
+		raw, err := json.Marshal(stamps)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s of %s control request %d: %w", cutoverOutcomeUnknownSinceMetadataKey, r.Operation, r.ID, err)
+		}
+		fields[cutoverOutcomeUnknownSinceMetadataKey] = raw
+	}
+	metadata, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("encode metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return metadata, nil
+}
+
 // ForwardingControlRequestCaller is the requester recorded for a control
 // request that reached this plane over the data-plane RPC boundary. The control
 // RPCs carry no operator identity, so this names the path the request arrived
