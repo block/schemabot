@@ -123,7 +123,10 @@ is refused while the window is open.
 Within the retention period, restore a quarantined table with
 `schemabot pending-drops restore`. `schemabot pending-drops` lists each
 quarantined copy with its ID, its source table, the apply that moved it, and
-when it expires, so start there:
+when it expires, so start there. The apply is one `schemabot status` and
+`schemabot logs` find, even when a data plane ran the drop. Only a copy made
+before the upgrade that moved expiry to the control plane names the data
+plane's own apply:
 
 ```console
 $ schemabot pending-drops -d app -e staging
@@ -371,14 +374,25 @@ copy a restore renamed back to its source is recorded `restored`, and is never
 expired. A copy the target no longer holds for any other reason is recorded
 `missing`. Any other answer keeps
 the copy and records why, along with the retention the deployment reported.
-The copy then waits before it is due again: five minutes after a refusal
-that may soon pass, such as `NOT_EXPIRED`. It waits six hours after one that
-only an operator can change, such as expiry being off, a copy whose age is
-unknown, or a PostgreSQL quarantine schema that holds other objects. When a
-PostgreSQL drop is refused because the quarantine schema holds other objects
-or another object depends on the copy, `schemabot pending-drops` says so on the
-copy's `Expires` line, with what to remove, so no one waits for a drop that
-will keep being refused. A restore holds the database's apply target while it checks and
+The copy then waits before it is due again. It waits six hours after a
+refusal that only a change to the deployment or the record clears, such as
+expiry being off or a copy whose age is unknown. After any other refusal it
+waits five minutes. That includes `NOT_EXPIRED`, and a PostgreSQL copy that
+another object depends on or whose quarantine schema holds other objects, so
+the drop follows within minutes of an operator removing those objects.
+
+`schemabot pending-drops` names those objects under the copy, and a copy they
+keep is not shown as due:
+
+```console
+    Expires:     retention ended 2026-06-17 14:30 UTC. The objects below keep it. Remove them, and the next attempt, at 2026-06-17 16:34 UTC, drops it.
+    Kept by:     view public.user_emails, which depends on it
+                 table _pending_drops_20260610143022123_users.scratch, which shares its quarantine namespace
+```
+
+A table someone else created in a quarantine schema is not listed as a
+quarantined table of its own: it shows up only on the `Kept by` line of
+the copy whose schema it shares. A restore holds the database's apply target while it checks and
 renames the copies, and the driver drops each copy under that same hold, so a
 copy is never dropped while a restore is working on it.
 

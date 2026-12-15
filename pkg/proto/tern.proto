@@ -631,6 +631,12 @@ message PendingDropCopy {
   // namespace is what tells two copies of one table apart. Empty from a data
   // plane that predates the field.
   string quarantine_namespace = 10;
+  // namespace_objects are the other objects in the copy's quarantine
+  // namespace, and dependents the objects that depend on the copy, each as
+  // the engine describes it. Either keeps a drop of the copy from going
+  // ahead. Both are empty on an engine whose drop refuses on neither.
+  repeated string namespace_objects = 11;
+  repeated string dependents = 12;
 }
 
 // RestorePendingDropRequest names the copy to restore and the quarantine log

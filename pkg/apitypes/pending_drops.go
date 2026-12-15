@@ -84,7 +84,9 @@ type PendingDropCopy struct {
 	// SourceNamespace and SourceTable name the table the copy was made from, and
 	// ApplyID the apply that made it. They are empty when the quarantine log
 	// has no record of the copy, as for the shadow table a cancelled schema
-	// change leaves.
+	// change leaves. For a copy the reporting deployment recorded, ApplyID is
+	// that deployment's apply, the one its status and logs commands find,
+	// even when a data plane ran the drop under an apply of its own.
 	SourceNamespace string `json:"source_namespace,omitempty"`
 	SourceTable     string `json:"source_table,omitempty"`
 	ApplyID         string `json:"apply_id,omitempty"`
@@ -100,6 +102,16 @@ type PendingDropCopy struct {
 	// recorded copy was refused, when only an operator can clear the cause:
 	// one of the PendingDropRefusal values. It is empty otherwise.
 	DropRefusal string `json:"drop_refusal,omitempty"`
+	// NextDropAttemptAt is when the reporting deployment next tries to drop
+	// the copy after a refusal, in RFC 3339 UTC. It is empty when the
+	// deployment has not been refused.
+	NextDropAttemptAt string `json:"next_drop_attempt_at,omitempty"`
+	// NamespaceObjects are the other objects in the copy's quarantine
+	// namespace, and Dependents the objects that depend on the copy, each as
+	// the target's engine describes it. Either keeps a drop of the copy from
+	// going ahead until an operator removes it.
+	NamespaceObjects []string `json:"namespace_objects,omitempty"`
+	Dependents       []string `json:"dependents,omitempty"`
 }
 
 // pendingDropCopyFields is PendingDropCopy without its JSON methods, so they

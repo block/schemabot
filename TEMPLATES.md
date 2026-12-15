@@ -15344,7 +15344,7 @@ Pending drops on the server that hosts orders (staging): 2 quarantined tables
   20260108123000000__line_items_new
     Source:      not recorded
     Quarantined: 7 days ago
-    Expires:     due now (2026-01-15 12:30 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.
+    Expires:     retention ended 2026-01-15 12:30 UTC. This deployment does not drop it, so drop it by hand when you no longer need it.
     Size:        ~0 rows, ~16.4 KB
 
 
@@ -15377,6 +15377,27 @@ Target default/orders-us: 1 quarantined table
     Apply:       apply_7f3c9a21
     Quarantined: 1 hour ago
     Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+
+```
+</details>
+
+<details>
+<summary><a name="a-copy-other-objects-keep"></a><strong>A Copy Other Objects Keep</strong></summary>
+
+```
+
+Pending drops on the server that hosts orders (staging): 1 quarantined table
+
+  _pending_drops_20260108123000000_refunds.refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      public.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 7 days ago
+    Expires:     retention ended 2026-01-15 12:30 UTC. The objects below keep it. Remove them, and the next attempt, at 2026-01-15 14:34 UTC, drops it.
+    Kept by:     view public.refund_totals, which depends on it
+                 table _pending_drops_20260108123000000_refunds.scratch, which shares its quarantine namespace
     Size:        ~48.2k rows, ~9.4 MB
 
 

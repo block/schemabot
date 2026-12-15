@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
-	"slices"
 	"testing"
 	"time"
 
@@ -177,9 +176,13 @@ func postgresRecordStatusIfAny(t *testing.T, db *sql.DB, schema string) string {
 // A PostgreSQL target holds public.orders quarantined two days ago and
 // recorded by a control plane, and public.users quarantined yesterday with a
 // record no control plane marked. Its log also records a move whose schema
-// never appeared. The list shows the two copies, newest first, each with its
-// quarantine schema, its source and drop from the log, and whether it is
-// recorded; the move that never landed is not listed.
+// never appeared. Someone created a table in orders' quarantine schema and a
+// view over the users copy. The list shows the two copies, newest first, each
+// with its quarantine schema, its source and drop from the log, and whether
+// it is recorded; the move that never landed is not listed. The stray table
+// is not a copy: it is named as an object sharing orders' schema, and the
+// view as an object that depends on the users copy, since each keeps that
+// copy from being dropped. Neither copy's own identity sequence counts.
 func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_list")
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -193,17 +196,12 @@ func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	}, now))
 	_, err = db.ExecContext(t.Context(), "CREATE TABLE "+pgx.Identifier{orders, "scratch"}.Sanitize()+" (id int)")
 	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "CREATE VIEW public.user_emails AS SELECT email FROM "+pgx.Identifier{users, "users"}.Sanitize())
+	require.NoError(t, err)
 
 	copies, err := ListPostgres(t.Context(), db)
 	require.NoError(t, err)
-	require.Len(t, copies, 3)
-	scratch := slices.IndexFunc(copies, func(c Copy) bool { return c.Table == "scratch" })
-	require.GreaterOrEqual(t, scratch, 0)
-	assert.Equal(t, orders, copies[scratch].Schema)
-	assert.Empty(t, copies[scratch].SourceTable, "the log never recorded a table the move did not put there")
-	assert.Empty(t, copies[scratch].DropID)
-	assert.False(t, copies[scratch].Recorded)
-	copies = slices.Delete(copies, scratch, scratch+1)
+	require.Len(t, copies, 2, "a table the move did not put in a recorded schema is not a copy")
 
 	assert.Equal(t, users, copies[0].Schema)
 	assert.Equal(t, "users", copies[0].Table)
@@ -213,12 +211,16 @@ func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	assert.False(t, copies[0].Recorded)
 	assert.Equal(t, now.Add(-24*time.Hour), copies[0].QuarantinedAt)
 	assert.Positive(t, copies[0].Bytes)
+	assert.Equal(t, []string{"view user_emails"}, copies[0].Dependents)
+	assert.Empty(t, copies[0].NamespaceObjects, "the copy's identity sequence and row type go with it")
 
 	assert.Equal(t, orders, copies[1].Schema)
 	assert.Equal(t, "orders", copies[1].Table)
 	assert.Equal(t, engine.PendingDropID("apply-1", "public", "orders"), copies[1].DropID)
 	assert.True(t, copies[1].Recorded)
 	assert.Equal(t, now.Add(-48*time.Hour), copies[1].QuarantinedAt)
+	assert.Equal(t, []string{"table " + orders + ".scratch"}, copies[1].NamespaceObjects)
+	assert.Empty(t, copies[1].Dependents)
 }
 
 // A PostgreSQL database that never quarantined a table has no log and no

@@ -39,6 +39,14 @@ type Copy struct {
 	// recorded: it expires the copy itself, and an older release's cleaner
 	// skips it.
 	Recorded bool
+	// NamespaceObjects and Dependents are what keeps a drop of the copy from
+	// going ahead, each described as the server describes it, such as
+	// "view public.orders_summary". NamespaceObjects are the other objects in
+	// the copy's quarantine schema, and Dependents the objects that depend on
+	// the copy. Only a PostgreSQL list fills them: a MySQL copy has no schema
+	// of its own, and dropping it never fails on a dependent.
+	NamespaceObjects []string
+	Dependents       []string
 }
 
 // name names the copy the way logs and refusals name it: its quarantine

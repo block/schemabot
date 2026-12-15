@@ -135,9 +135,13 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 				"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target,
 				"table", copied.GetTable(), "error", err)
 		}
-		refusal, err := s.pendingDropRefusal(ctx, database, environment, target, copied, recorded)
+		record, err := s.listedCopyRecord(ctx, database, environment, target, copied, recorded)
 		if err != nil {
 			return apitypes.PendingDropsTarget{}, err
+		}
+		applyID := copied.GetApplyIdentifier()
+		if record.applyIdentifier != "" {
+			applyID = record.applyIdentifier
 		}
 		out.Copies = append(out.Copies, apitypes.PendingDropCopy{
 			QuarantineNamespace: copied.GetQuarantineNamespace(),
@@ -147,43 +151,64 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 			ExpiresAt:           expiresAt,
 			SourceNamespace:     copied.GetSourceNamespace(),
 			SourceTable:         copied.GetSourceTable(),
-			ApplyID:             copied.GetApplyIdentifier(),
+			ApplyID:             applyID,
 			Rows:                copied.GetRows(),
 			Bytes:               copied.GetBytes(),
 			Recorded:            copied.GetRecorded(),
-			DropRefusal:         refusal,
+			DropRefusal:         record.refusal,
+			NextDropAttemptAt:   record.nextAttemptAt,
+			NamespaceObjects:    copied.GetNamespaceObjects(),
+			Dependents:          copied.GetDependents(),
 		})
 	}
 	return out, nil
 }
 
-// pendingDropRefusal returns why this server's last attempt to drop a
-// recorded copy was refused, when only an operator can clear the cause, so
-// the list does not tell the operator to wait for a drop that keeps being
-// refused. It returns "" for a copy this server does not expire and for one
-// whose drop nothing refuses.
-func (s *Service) pendingDropRefusal(ctx context.Context, database, environment string, target routing.ExecutionTarget, copied *ternv1.PendingDropCopy, recorded *recordedDrops) (string, error) {
+// listedRecord is what this server's record of a listed copy adds to it.
+type listedRecord struct {
+	// applyIdentifier is the apply this server recorded the drop under, the
+	// one its status and logs commands find. A data plane's list names the
+	// apply it ran the drop under, which only the data plane knows.
+	applyIdentifier string
+	// refusal is why this server's last attempt to drop the copy was
+	// refused, when only an operator can clear the cause, so the list does
+	// not tell the operator to wait for a drop that keeps being refused.
+	refusal string
+	// nextAttemptAt is when this server tries the drop again after that
+	// refusal, in RFC 3339 UTC.
+	nextAttemptAt string
+}
+
+// listedCopyRecord returns what this server recorded for a listed copy. It is
+// empty for a copy this server does not expire.
+func (s *Service) listedCopyRecord(ctx context.Context, database, environment string, target routing.ExecutionTarget, copied *ternv1.PendingDropCopy, recorded *recordedDrops) (listedRecord, error) {
 	if !copied.GetRecorded() || copied.GetDropId() == "" {
-		return "", nil
+		return listedRecord{}, nil
 	}
 	attrs := []any{"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target,
 		"drop_id", copied.GetDropId(), "quarantine_namespace", copied.GetQuarantineNamespace(), "table", copied.GetTable()}
-	rows, found, err := recorded.copies(ctx, s.storage.PendingDrops(), copied.GetDropId())
+	drop, err := recorded.drop(ctx, s.storage, copied.GetDropId())
 	if err != nil {
-		return "", fmt.Errorf("read pending drop %s for %s/%s deployment %q target %q: %w",
+		return listedRecord{}, fmt.Errorf("read pending drop %s for %s/%s deployment %q target %q: %w",
 			copied.GetDropId(), database, environment, target.Deployment, target.Target, err)
 	}
-	if !found {
+	if !drop.found {
 		s.logger.Debug("recorded copy has no pending drop on this server; the control plane that recorded it expires it", attrs...)
-		return "", nil
+		return listedRecord{}, nil
 	}
-	for _, row := range rows {
-		if recordsListedCopy(row, target, copied) {
-			return listedDropRefusal(row.Outcome), nil
+	record := listedRecord{applyIdentifier: drop.applyIdentifier}
+	for _, row := range drop.rows {
+		if !recordsListedCopy(row, target, copied) {
+			continue
 		}
+		record.refusal = listedDropRefusal(row.Outcome)
+		if next, ok := row.NextExpiryAttemptAt(); ok && record.refusal != "" {
+			record.nextAttemptAt = next.UTC().Format(time.RFC3339Nano)
+		}
+		return record, nil
 	}
 	s.logger.Debug("pending drop records no copy on this target; listing the copy without a refusal", attrs...)
-	return "", nil
+	return record, nil
 }
 
 // recordedDrops reads each pending drop one list asks about once, however
@@ -194,17 +219,18 @@ type recordedDrops struct {
 	byID map[string]*recordedDrop
 }
 
-// recordedDrop is one pending drop's copies, read on first use.
+// recordedDrop is one pending drop's copies and the apply that recorded it,
+// read on first use.
 type recordedDrop struct {
-	once  sync.Once
-	rows  []*storage.PendingDropTarget
-	found bool
-	err   error
+	once            sync.Once
+	rows            []*storage.PendingDropTarget
+	applyIdentifier string
+	found           bool
+	err             error
 }
 
-// copies returns the copies of the pending drop dropID names, and whether
-// this server recorded that drop at all.
-func (r *recordedDrops) copies(ctx context.Context, drops storage.PendingDropStore, dropID string) ([]*storage.PendingDropTarget, bool, error) {
+// drop returns the pending drop dropID names, read once.
+func (r *recordedDrops) drop(ctx context.Context, store storage.Storage, dropID string) (*recordedDrop, error) {
 	r.mu.Lock()
 	if r.byID == nil {
 		r.byID = map[string]*recordedDrop{}
@@ -216,7 +242,7 @@ func (r *recordedDrops) copies(ctx context.Context, drops storage.PendingDropSto
 	}
 	r.mu.Unlock()
 	entry.once.Do(func() {
-		drop, err := drops.Get(ctx, dropID)
+		drop, err := store.PendingDrops().Get(ctx, dropID)
 		if err != nil {
 			entry.err = fmt.Errorf("get the drop: %w", err)
 			return
@@ -224,14 +250,22 @@ func (r *recordedDrops) copies(ctx context.Context, drops storage.PendingDropSto
 		if drop == nil {
 			return
 		}
-		rows, err := drops.ListTargets(ctx, drop.ID)
+		rows, err := store.PendingDrops().ListTargets(ctx, drop.ID)
 		if err != nil {
 			entry.err = fmt.Errorf("list its copies: %w", err)
 			return
 		}
+		apply, err := store.Applies().Get(ctx, drop.ApplyID)
+		if err != nil {
+			entry.err = fmt.Errorf("get the apply that recorded it: %w", err)
+			return
+		}
+		if apply != nil {
+			entry.applyIdentifier = apply.ApplyIdentifier
+		}
 		entry.rows, entry.found = rows, true
 	})
-	return entry.rows, entry.found, entry.err
+	return entry, entry.err
 }
 
 // recordsListedCopy reports whether a pending drop's copy row is the listed
