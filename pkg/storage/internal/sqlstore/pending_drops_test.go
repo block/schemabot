@@ -32,18 +32,59 @@ func TestPendingDropStore_StaleLeaseIsTakenOver(t *testing.T) {
 	})
 }
 
-// A confirm claim reads only the drops that still have an expected copy, so a
-// long history of settled drops costs it nothing: MySQL finds the expected
-// copies on the copy state index instead of walking every drop by its key.
-func TestMySQLPendingDropConfirmClaimStaysIndexed(t *testing.T) {
+// TestPendingDropStore_ExpiryClaimSkipsADropWithAnOpenRequest verifies on
+// MySQL that a drop with an open request is never claimed for expiry.
+func TestPendingDropStore_ExpiryClaimSkipsADropWithAnOpenRequest(t *testing.T) {
+	clearTables(t)
+	storagetest.TestExpiryClaimSkipsADropWithAnOpenRequest(t, NewMySQL(testDB), func(t *testing.T, pendingDropID int64) {
+		t.Helper()
+		_, err := testDB.ExecContext(t.Context(), `UPDATE pending_drops SET request = ? WHERE id = ?`,
+			storage.PendingDropRequestRestore, pendingDropID)
+		require.NoError(t, err)
+	})
+}
+
+// An expiry claim reads only the drops that still have a quarantined copy,
+// so a long history of settled drops costs it nothing: MySQL finds the
+// quarantined copies on the copy state index instead of walking every drop
+// by its key.
+func TestMySQLPendingDropExpiryClaimStaysIndexed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), planGuardDeadline)
 	defer cancel()
 	clearTables(t)
+	seedPendingDropHistory(ctx, t, storage.PendingDropTargetQuarantined, storage.PendingDropTargetDropped)
 
+	query, args, err := claimablePendingDropQuery(MySQLDialect{}, storage.PendingDropArmExpiry, 0)
+	require.NoError(t, err)
+	plan := explainPlan(ctx, t, testDB, "FORMAT=TREE "+query, args...)
+	assert.Contains(t, plan, "using idx_pending_drop_target_state",
+		"the claim must find the quarantined copies on the copy state index: %s", plan)
+	assert.NotContains(t, plan, "Index scan on d using PRIMARY",
+		"the claim must not walk every drop by its key: %s", plan)
+}
+
+// seedPendingDropHistory writes a long history of completed applies, each
+// with one drop whose copy is in settled, except the newest drop's copy,
+// which is in live. Every drop has its apply, as in real storage, so a plan
+// that starts from the applies is no cheaper than it would be there. It
+// truncates the tables first: rows a DELETE left are counted by InnoDB's
+// index statistics until purge runs, and they would skew the plan.
+func seedPendingDropHistory(ctx context.Context, t *testing.T, live, settled storage.PendingDropTargetState) {
+	t.Helper()
 	conn, err := testDB.Conn(ctx)
 	require.NoError(t, err)
 	defer utils.CloseAndLog(conn)
+	for _, table := range []string{"pending_drop_targets", "pending_drops", "applies"} {
+		_, err = conn.ExecContext(ctx, "TRUNCATE TABLE `"+table+"`")
+		require.NoError(t, err)
+	}
 	_, err = conn.ExecContext(ctx, "SET SESSION cte_max_recursion_depth = 100000")
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, `
+		INSERT INTO applies (id, apply_identifier, lock_id, plan_id, database_name, database_type, repository, pull_request, environment, engine, state, options)
+		WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20000)
+		SELECT n, CONCAT('apply-', n), n, n, 'shop', 'mysql', 'org/repo', n, 'production', 'spirit', ?, '{}'
+		FROM seq`, state.Apply.Completed)
 	require.NoError(t, err)
 	_, err = conn.ExecContext(ctx, `
 		INSERT INTO pending_drops (drop_identifier, apply_id, database_name, database_type, environment, schema_name, table_name)
@@ -54,12 +95,22 @@ func TestMySQLPendingDropConfirmClaimStaysIndexed(t *testing.T) {
 	_, err = conn.ExecContext(ctx, `
 		INSERT INTO pending_drop_targets (pending_drop_id, deployment, target, state)
 		SELECT id, 'primary', 'db-a', IF(id = 20000, ?, ?) FROM pending_drops`,
-		storage.PendingDropTargetExpected, storage.PendingDropTargetQuarantined)
+		live, settled)
 	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, "ANALYZE TABLE pending_drops, pending_drop_targets")
+	_, err = conn.ExecContext(ctx, "ANALYZE TABLE applies, pending_drops, pending_drop_targets")
 	require.NoError(t, err)
+}
 
-	query, args, err := claimablePendingDropQuery(MySQLDialect{}, storage.PendingDropArmConfirm)
+// A confirm claim reads only the drops that still have an expected copy, so a
+// long history of settled drops costs it nothing: MySQL finds the expected
+// copies on the copy state index instead of walking every drop by its key.
+func TestMySQLPendingDropConfirmClaimStaysIndexed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), planGuardDeadline)
+	defer cancel()
+	clearTables(t)
+	seedPendingDropHistory(ctx, t, storage.PendingDropTargetExpected, storage.PendingDropTargetQuarantined)
+
+	query, args, err := claimablePendingDropQuery(MySQLDialect{}, storage.PendingDropArmConfirm, 0)
 	require.NoError(t, err)
 	plan := explainPlan(ctx, t, testDB, "FORMAT=TREE "+query, args...)
 	assert.Contains(t, plan, "using idx_pending_drop_target_state",

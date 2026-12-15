@@ -258,14 +258,21 @@ as an error instead of writing (`storedTerminalApply`, `pkg/tern/local_apply_fai
 resume's refusal to record a failure over an outcome it already stored (the no-remaining-work
 branches of `resumeApplyWithTasks` and `launchAtomicResume` return a `postTerminalReconcileError`
 that `handleGroupedResumeFailure` passes through, `pkg/tern/local_control_resume.go`), the
-progress-poll error budget in the grouped drive and the resume's handling of a failed reattach to
+progress-poll error budget in the grouped drive and the group_finalizer drive's outage allowance
+(`driveFinalizerToTerminal`, `pkg/tern/local_control_resume.go`), the resume's handling of a failed reattach to
 accepted engine work, whose pause disposition is `shouldPauseAcceptedWork`
-(`pkg/tern/local_apply_sequential.go`), the remote progress error
+(`pkg/tern/local_apply_sequential.go`), the recovery re-plan and the grouped launches, which exit
+without a write when the stored engine resume state cannot be read or decoded
+(`pauseForReplanFailure`, `launchAtomicResume` callers in `pkg/tern/local_control_resume.go`), the remote progress error
 limit (`pkg/tern/grpc_client.go`), and the PlanetScale engine's re-read of a deploy request whose
 deploy call failed, which tracks a deploy that started instead of failing it and reports an
 unknown outcome when PlanetScale did not refuse the deploy and the re-read fails or still reads
 ready (`adoptDeployAfterError`, `pkg/engine/planetscale/branch.go`) and whose failed-apply cleanup
-leaves that deploy request open for the recovery (`pkg/engine/planetscale/apply.go`), with the drive
+leaves that deploy request open for the recovery (`pkg/engine/planetscale/apply.go`), the
+PlanetScale engine's reading of a failed cutover call as an unknown outcome unless PlanetScale
+refused it (`cutoverRefusedByPlanetScale`, `pkg/engine/planetscale/control.go`), which the drive
+holds pending for a bounded window instead of failing (`holdCutoverRequestWithUnknownOutcome`,
+`pkg/tern/control_requests.go`), with the drive
 pausing an unknown outcome for recovery on every engine (`engine.OutcomeUnknownError`,
 `shouldRetryEngineError` in `pkg/tern/local_apply_sequential.go`).
 
@@ -326,7 +333,7 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`).
 
-### AV-8: Untrusted text never reaches operator surfaces raw
+### AV-8: Untrusted text never reaches PR or check markdown raw
 
 Error text SchemaBot did not author (dial failures, DSN fragments, hostnames, engine output) is
 never rendered into PR or check markdown as it arrived. Before reaching either surface it has
@@ -338,10 +345,6 @@ to a fixed line, since a Check Run has to carry some summary, while a comment si
 error block rather than rendering an empty quote.
 Text bound for a table cell is additionally flattened to one line with the cell separator
 neutralized, so it cannot break the layout around it.
-On the operator's terminal, text the server sent, including names and statements from the schema
-files it planned, reaches the CLI's human-readable output with its control and bidi-format
-characters removed, and a value that belongs on one line, such as a name, is held to it; only a
-statement, a diff or a message keeps its line breaks.
 
 Sanitizing is a property of the rendering boundary rather than of each call site, which is what
 makes it hold: the callers that pass an error through to a comment do not individually decide to
@@ -369,14 +372,7 @@ refusals, and throttle reasons
 summary sanitizer and its markup escaper (`pkg/webhook/check_publisher.go`); the drift summary
 clamp (`pkg/webhook/plan_drift.go`); the log-text sanitizer applied to every line, level, and
 group heading in the failed-summary log fold (`pkg/webhook/templates/failure_logs.go`); the
-request body limit (`pkg/webhook/handler.go`). On the terminal: the cleaners `TerminalSafe`,
-`TerminalSafeLine` and `TerminalSafeInline` (`pkg/ui/link.go`), applied at each site where the CLI
-prints the server's text, with `TestHumanOutputDropsTerminalEscapesFromServerText` and
-`TestTerminalOutputDropsControlRunesFromServerText` (`pkg/cmd/commands/terminal_safe_output_test.go`)
-rendering the human-readable surfaces they list from a response whose every string field carries
-control runes and a line break, and failing when one gets through; and
-`TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
-lines to `errorLine` (`pkg/cmd/cli/cli.go`).
+request body limit (`pkg/webhook/handler.go`).
 
 ### AV-9: SchemaBot never destroys its own storage to start
 
@@ -573,7 +569,9 @@ truncates the tree, the paths the listing still names keep its modes; the rest a
 directory in batches when they are inside those schema directories, and are otherwise treated as
 not symlinks. It reads a symlink's target only when a config file sits above it, and reads each
 distinct target blob once, however many links name it (`cachedBlobContent` in
-`pkg/github/blob_content_cache.go`); `TestFindAllConfigsForPRRequestCost`
+`pkg/github/blob_content_cache.go`). It reads each config once per commit across the lookups of a
+delivery (`configBlobIndex` in `pkg/github/config_blob_index.go`, pinned by
+`TestFindAllConfigsForPRReadsEachConfigOncePerCommit`); `TestFindAllConfigsForPRRequestCost`
 (`pkg/github/config_discovery_budget_test.go`), which pins the requests discovery sends for a small
 PR and for a large onboarding PR, with and without the configured directories covering the
 repository; and `TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`
@@ -646,6 +644,27 @@ start with a window shorter than `ReconcileInboxCoverageWindow` (`pkg/webhook/du
 and `TestStorageRetentionPassPurgesOnlyOldFinishedRowsOnMySQL`,
 `TestStorageRetentionPassPurgesOnlyOldSettledApplyLogsOnMySQL`, and their PostgreSQL
 twins (`pkg/api/storage_retention_integration_test.go`).
+
+### AV-19: Server text reaches the operator's terminal only cleaned
+
+Text the server sent, including names and statements from the schema files it planned, reaches the
+CLI's human-readable output with its control and bidi-format characters removed. A value that
+belongs on one line, such as a name, is held to it. Only a statement, a diff or a message keeps its
+line breaks. A command the CLI suggests never names a value that cleaning would change: a name the
+operator could not paste back as the server sent it is left out of the command instead.
+
+*Enforced:* the cleaners `TerminalSafe`, `TerminalSafeLine` and `TerminalSafeInline`
+(`pkg/ui/link.go`), applied at each site where the CLI prints the server's text, with
+`TestHumanOutputDropsTerminalEscapesFromServerText` and
+`TestTerminalOutputDropsControlRunesFromServerText` (`pkg/cmd/commands/terminal_safe_output_test.go`)
+rendering the human-readable surfaces they list from a response whose every string field carries
+control runes and a line break, and failing when one gets through; the suggested commands leaving
+out such a value through `PrintsAsSent` (`pkg/ui/link.go`): `renderFlag` in
+`pkg/cmd/cliname/route.go` for a routing flag, and `blockRolloutApplyRefused` and
+`rolloutRefusalSummary` in `pkg/cmd/commands/apply.go` for a rollout member's target in the
+terminal and the JSON error; and
+`TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
+lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
 ## Merge gate (MG)
 
@@ -850,10 +869,11 @@ converges by the PR's next plan, for the same reason.
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
-terminal check reconciliation, which retries the aggregate fold for a stored apply outcome until
-the fold writes the Check Run or finds that SchemaBot gates nothing on the PR, for at most 24 hours
-after the outcome was stored (`ReconcileTerminalApplyChecks` in `pkg/webhook/handler.go`,
-`UnpublishedOutcomeLookback` in `pkg/storage/storage.go`),
+terminal check reconciliation, which on every webhook reconcile pass, and not at startup, retries
+the aggregate fold for a stored apply outcome until the fold writes the Check Run or finds that
+SchemaBot gates nothing on the PR, for at most 24 hours after the outcome was stored
+(`ReconcileTerminalApplyChecks` in `pkg/webhook/handler.go`, run by `reconcileWebhookInbox` in
+`pkg/webhook/durable_reconcile.go`, `UnpublishedOutcomeLookback` in `pkg/storage/storage.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
 `pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
@@ -1056,7 +1076,11 @@ produced an apply names that apply instead of storing another (`answerRollbackAl
 (`rollbackCommandCore` and `resumeRollbackCommand`, `pkg/webhook/rollback.go`); storage refuses
 a second apply from a pinned rollback plan in the
 transaction that creates it, so two concurrent confirms store one apply between them
-(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
+(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`); and a failed plan
+comment never withdraws a rollback pin whose plan already produced an apply: the withdrawal
+checks for that apply under the same lock row that apply's creation holds, so it cannot take back
+the pin the apply ran from
+(`withdrawUnconsumedRollbackPin`, `pkg/storage/internal/sqlstore/locks.go`).
 An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
 predicate, stops a drive that has ended or lost its lease from writing over a terminal operation
 (`operationWriteGuard`,
@@ -1139,10 +1163,12 @@ settles to permanent `failed` when the attempt budget is spent or the recovery w
 starts again a task another run held the table from (`pkg/tern/local_apply_sequential.go`), the
 resume re-plan that settles a task whose change already landed and whose stored resume state records
 no deploy request to reattach to (`pkg/tern/local_control_resume.go`), the recovery that cannot
-re-plan an apply outside its revert phase or an absent deferred cutover signal, which pauses it
-for retry so each attempt is charged against the budget instead of leaving it running and claimable
-forever (`pauseForReplanFailure`, same file), the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
-retrying can cure instead of failing it (`driveGroupFinalizer`, same file), the conflict check,
+re-plan an apply outside its revert phase or an absent deferred cutover signal, for any failure but
+an unreadable engine resume state, which pauses it for retry so each attempt is charged
+against the budget instead of leaving it running and claimable forever (`pauseForReplanFailure`, same file), the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
+retrying can cure instead of failing it (`driveGroupFinalizer`, same file) and keeps polling
+through a progress outage without pausing only until a fixed allowance from the operation's
+first start runs out (`finalizerProgressOutageAllowance`, same file), the conflict check,
 which pauses a stale apply for retry when its engine reports a retryable failure so the next
 recovery is charged against the budget (`pauseStaleApplyForRetry` in `pkg/tern/local_apply.go`),
 and the expiry sweep (`pkg/api/reaper.go`, `pkg/storage/internal/sqlstore/applies.go`), with the
@@ -1470,7 +1496,7 @@ and a read path that builds progress from stored rows without writing them
 
 Every guarantee SchemaBot has across instances that is not a lease predicate is one advisory
 lock: the storage bootstrap, the apply target lock behind OW-5, reaper election, the pending
-drops cleanup lock behind RV-5, and, on a PostgreSQL target, the table lock a drive holds on the
+drops lock behind RV-5, and, on a PostgreSQL target, the table lock a drive holds on the
 table it changes, which is the only one two instances with separate storage share. All five are
 session-scoped, so all five are exclusion only while a connection keeps reaching the same server
 session.
@@ -1497,12 +1523,13 @@ each believing it holds the lock. *Enforced:* the session affinity probe
 (`Postgres.VerifySessionAffinity`, `pkg/namedlock/postgres_affinity.go`), refused at bootstrap
 (`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`), and the engine's own check
 while the bootstrap plans and applies storage, refused the same way (`pooledStorageError`, same file);
-for the pending drops cleanup lock, on every pass, which then skips that target (`cleanTarget`,
-`pkg/pendingdrops/cleaner.go`); the release-answer
+for the pending drops lock, by holding it and every statement under it on one connection
+(`takeServerLock`, `pkg/pendingdrops/quarantine.go`; `lockedSession`,
+`pkg/pendingdrops/locked_session.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
-lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
-`pkg/pendingdrops/cleaner.go`); for the target table lock, pg-sprite's own proof on the lock's
+lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseServerLock`,
+`pkg/pendingdrops/locked_session.go`); for the target table lock, pg-sprite's own proof on the lock's
 dedicated session, confirmed from the work pool before any DDL (`lockApplyTable` and
 `confirmApplyTableLock`, `pkg/engine/postgres/table_lock.go`).
 
@@ -1911,7 +1938,7 @@ The bar is that an operator who reads only the message knows what to do next. It
 that the next step always exists: some situations genuinely need a decision only an operator can
 make, and saying so plainly is the actionable answer. What it rules out is a dead end, where a surface reports a
 condition and leaves the operator to infer the remedy from the code. This has a hard boundary in
-AV-8: guidance is written by SchemaBot, never assembled out of an untrusted error string.
+AV-8 and AV-19: guidance is written by SchemaBot, never assembled out of an untrusted error string.
 
 An error a surface shows reads as one prefix and then SchemaBot's own sentences, never a chain of
 the internal prefixes callers wrapped around it on the way up. An error that carries a message
@@ -2086,8 +2113,12 @@ on is collapsed at most, so the PR keeps the plan its author saw before the appl
 resolves toward keeping the comment: when a record SchemaBot needs cannot be read, it leaves the
 comment as it is, and when recorded times cannot order the comment, the apply and a newer comment,
 it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned`, called
-from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through
-(`pkg/webhook/plan_comment_retire.go`), and the scenarios in
+from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through, and called
+again by `deleteUnactionedPlanComment` after it marks the comment deleted and before it deletes
+it, so an apply stored since the sweep first read the PR's applies is found
+(`pkg/webhook/plan_comment_retire.go`). An apply that found the comment before the mark and is
+stored only after that second read is not found, so the sweep narrows that window but does not
+close it. The scenarios are in
 `pkg/webhook/plan_comment_retire_integration_test.go`.
 
 ### UX-12: A previewed message says one thing per sentence
@@ -2199,10 +2230,10 @@ invariant does rule out. *Enforced:* the atomic summary claim and its stale-clai
 (`pkg/storage/internal/sqlstore/apply_comments.go`), the observer claims in the drive and
 recovery paths (`pkg/webhook/comment_observer.go`, `pkg/webhook/handler.go`), the retryable
 expiry pass, which publishes for each apply it moves to failed (`runRetryableExpiryPass` in
-`pkg/api/reaper.go`), and terminal outcome reconciliation, which at startup and on every webhook
-reconcile pass posts missing summaries, completes stored check state a terminal apply left in
-progress, and publishes a stored outcome whose Check Run write was lost
-(`ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, run from
+`pkg/api/reaper.go`), and terminal outcome reconciliation, which posts missing summaries and
+completes stored check state a terminal apply left in progress, both at startup and on every
+webhook reconcile pass (`ReconcileInterruptedTerminalApplyOutcomes` and
+`ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, the second run from
 `pkg/webhook/durable_reconcile.go`).
 
 ## Review integrity and data safety (RV)
@@ -2261,14 +2292,15 @@ each statement the confirmed plan ran to the engine's record of the objects it a
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
 (`memberWorkDifference` and `objectsChangedSinceReview` in `pkg/webhook/apply_member_work.go`,
 called from `executeApply` in `pkg/webhook/apply_execute.go`).
-An automatic apply whose plan differs from the plan the PR last showed, or whose earlier plans
-cannot be read, waits for manual confirmation against a comment that names what changed. The plan
+An automatic apply whose plan for any rollout target differs from that target's plan in the round
+the PR last showed, or whose earlier plans cannot be read, waits for manual confirmation against a
+comment that names what changed. The plan
 the PR showed is the last one posted for the same head or, when the PR showed none of that head,
 the one behind the newest plan comment it still shows for the environment from an earlier head.
 A plan comment's post is recorded before it is made, so a post whose outcome was not recorded,
 or a plan the PR showed that no tracked comment accounts for, also waits for confirmation
-(`planThisPRShowedBefore`, `visiblePlanCommentCovering` and `planChangedSincePRPlanCause` in
-`pkg/webhook/apply_pr_plan_drift.go`, called from `applyCommandCore` in
+(`planThisPRShowedBefore`, `visiblePlanCommentCovering`, `prRoundOtherTargetsChanged` and
+`planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from `applyCommandCore` in
 `pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
@@ -2300,16 +2332,19 @@ unfinished row copy, require the operator to confirm the specific consequences d
 them. The re-plan that runs just before execution re-checks that verdict, so a plan that changed
 after the confirmation stops rather than running something the operator never saw. An opt-in
 covers only the unsafe changes of the plan it was given against: the confirmation a paused apply
-offers carries the opt-in forward only when a comparison of its primary target's plan with that
-plan found no unsafe change that plan lacked. Otherwise it names each new one the comparison found
-and asks for the opt-in again, as it also does when no comparison could be made. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
+offers carries the opt-in forward only when, for every rollout member, the primary target included,
+a comparison with that member's plan in the round the opt-in was given against found no unsafe
+change it lacked. Otherwise it names each new one the comparison found, under the target that
+gained it, and asks for the opt-in again, as it also does when no comparison could be made for any
+member. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
 (`pkg/api/plan_handlers.go`, `pkg/webhook/apply_gating.go`, `pkg/webhook/apply_execute.go`), including
 `apply-confirm` judging unsafe changes by its own `--allow-unsafe` alone (`blockUnsafeWithoutOptIn`
 in `pkg/webhook/apply_member_work.go`, called from `executeApply`) and every paused comment
 leaving the flag out of its `apply-confirm` unless a comparison proved its plan has no unsafe
 change the plan the flag was given against lacked (`withholdsUnsafeConsent` and
 `reasksUnsafeConsent` in `pkg/webhook/templates/plan.go`), the comparison being made against the
-plan the PR showed (`unsafeChangesNotShown` in `pkg/webhook/apply_pr_plan_drift.go`, called from
+plan the PR showed (`roundUnsafeChangesNotShown`, which applies `unsafeChangesNotShown` to the
+primary target and each member, in `pkg/webhook/apply_pr_plan_drift.go`, called from
 `applyCommandCore` in `pkg/webhook/apply_handlers.go`) and against the plan an apply was started
 from or confirmed against (`compareUnsafeConsent`, called from `postAutoConfirmDowngrade` in
 `pkg/webhook/apply_execute.go`), the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
@@ -2331,9 +2366,11 @@ is passed (`blockRollbackUnsafeWithoutOptIn` and `rollbackPlanUnsafeChanges` in
 `pkg/webhook/rollback.go`), and never confirms a rollback plan created after its comment was
 written, so a delivery that runs late carries neither its confirmation nor its opt-in to a plan
 pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
-those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
-(`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
-`LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
+those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning,
+unless a `rollback-confirm` already started an apply from the plan, which keeps the pin for that
+apply (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
+`LockStore.ClearPendingPlanID`, or `LockStore.ReleaseUnconsumedRollbackPin` when the command took
+the lock). A pending apply confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
 posts that comment again from storage only when storage holds every statement and unsafe change
 apply-confirm would run, releasing the pin and answering that the plan is out of date otherwise
@@ -2423,15 +2460,14 @@ is exactly why the consent gate rather than the recovery window is the protectio
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
 move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
 MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
-never auto-dropped because its age cannot be established, and cleanup passes on one cleanup
-target are serialized under an advisory lock (held per server on MySQL, per database on
-PostgreSQL).
+never auto-dropped because its age cannot be established, and every move, restore and drop of
+a quarantined copy on one MySQL server is serialized under one advisory lock.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on
 `PendingDropsEnabled()` (`pkg/api/config.go`), on Spirit and on the PostgreSQL engine
-(`quarantineTable` in `pkg/engine/postgres/table_drop.go`, reaped by `cleanPostgresTarget` in
-`pkg/pendingdrops/cleaner_postgres.go`); the table lifecycle native to Vitess online DDL on
+(`quarantineTable` in `pkg/engine/postgres/table_drop.go`); expiry by the control plane's
+pending drops drivers (`pkg/api/pending_drops_driver.go`); the table lifecycle native to Vitess online DDL on
 PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error

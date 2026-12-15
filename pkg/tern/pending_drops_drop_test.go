@@ -109,7 +109,9 @@ func TestDropRefusalOfCoversEveryRefusal(t *testing.T) {
 		assert.Equal(t, mapped.refusal, refusal)
 		assert.Equal(t, "shop_eu", copied.GetSourceSchema(), "%v", mapped.err)
 	}
-	assert.Len(t, dropRefusals, len(ternv1.DropPendingDropRefusal_name)-1, "every refusal value but UNSPECIFIED has an error")
+	// NO_RETENTION is decided before the engine is asked, so no engine error
+	// maps to it.
+	assert.Len(t, dropRefusals, len(ternv1.DropPendingDropRefusal_name)-2, "every refusal value but UNSPECIFIED and NO_RETENTION has an error")
 
 	_, copied, ok := dropRefusalOf(&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropCleanupOff})
 	assert.True(t, ok)
@@ -161,6 +163,7 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 		assert.Equal(t, "drop-3e9b0c7d21a4f586", eng.dropped.DropID)
 		assert.Equal(t, "server-1", resp.GetServerIdentity())
 		assert.Equal(t, "refunds", resp.GetCopy().GetSourceTable())
+		assert.Equal(t, int64(72*60*60), resp.GetRetentionSeconds(), "the answer says when this deployment drops a copy")
 	})
 	t.Run("the server the caller expects reaches the engine", func(t *testing.T) {
 		client, eng := newClient(map[string]string{
@@ -218,8 +221,9 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 	})
 	t.Run("a deployment that drops without a retention drops nothing", func(t *testing.T) {
 		client, eng := newClient(map[string]string{PendingDropsExpiryMetadataKey: PendingDropsCleanupDrops})
-		_, err := client.DropPendingDrop(t.Context(), req)
-		require.ErrorContains(t, err, "reports no pending drops retention")
+		resp, err := client.DropPendingDrop(t.Context(), req)
+		require.NoError(t, err)
+		assert.Equal(t, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION, resp.GetRefusal())
 		assert.Nil(t, eng.dropped, "the engine is never asked")
 	})
 	t.Run("an engine refusal is the response's", func(t *testing.T) {
@@ -231,5 +235,6 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 		resp, err := client.DropPendingDrop(t.Context(), req)
 		require.NoError(t, err)
 		assert.Equal(t, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED, resp.GetRefusal())
+		assert.Equal(t, int64(72*60*60), resp.GetRetentionSeconds(), "a refusal also says when the copy is due")
 	})
 }

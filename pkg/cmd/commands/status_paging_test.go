@@ -264,18 +264,18 @@ func TestStatusCmdTruncatedFooter(t *testing.T) {
 	first := captureOutput(t, func() {
 		require.NoError(t, (&StatusCmd{Environment: "staging", Limit: 2}).Run(&Globals{Endpoint: server.URL}))
 	})
-	assert.Contains(t, first, "Showing the 2 most recent schema changes. Use --limit N to show more.")
+	assert.Contains(t, first, "Showing the 2 most recent applies. Use --limit N to show more.")
 	assert.NotContains(t, first, "--after")
 
 	capped := captureOutput(t, func() {
 		require.NoError(t, (&StatusCmd{Environment: "staging", Limit: 5}).Run(&Globals{Endpoint: cappedServer.URL}))
 	})
-	assert.Contains(t, capped, "Showing the 2 most recent schema changes. Add --after apply-3 for the next 2.")
+	assert.Contains(t, capped, "Showing the 2 most recent applies. Add --after apply-3 for the next 2.")
 
 	continued := captureOutput(t, func() {
 		require.NoError(t, (&StatusCmd{Environment: "staging", Limit: 2, After: "apply-3"}).Run(&Globals{Endpoint: server.URL}))
 	})
-	assert.Contains(t, continued, "Showing 2 more schema changes. Add --after apply-1 for the next 2.")
+	assert.Contains(t, continued, "Showing 2 more applies. Add --after apply-1 for the next 2.")
 }
 
 func TestStatusCmdPagingFlagsOnlyApplyToTheList(t *testing.T) {
@@ -299,8 +299,8 @@ func TestStatusCmdShowsActiveAboveFinished(t *testing.T) {
 		require.NoError(t, (&StatusCmd{Environment: "staging", Last: "2d", Limit: 2}).Run(&Globals{Endpoint: server.URL}))
 	})
 
-	activeHeader := strings.Index(output, "2 active schema changes")
-	recentHeader := strings.Index(output, "Recent schema changes")
+	activeHeader := strings.Index(output, "2 active applies")
+	recentHeader := strings.Index(output, "Recent applies")
 	require.NotEqual(t, -1, activeHeader, output)
 	require.Greater(t, recentHeader, activeHeader, "active applies come first:\n%s", output)
 	activeSection, recentSection := output[activeHeader:recentHeader], output[recentHeader:]
@@ -308,7 +308,7 @@ func TestStatusCmdShowsActiveAboveFinished(t *testing.T) {
 	assert.Contains(t, activeSection, "apply-5")
 	assert.Contains(t, recentSection, "apply-4")
 	assert.Contains(t, recentSection, "apply-3")
-	assert.Contains(t, recentSection, "Showing the 2 most recent schema changes. Use --limit N to show more.")
+	assert.Contains(t, recentSection, "Showing the 2 most recent applies. Use --limit N to show more.")
 
 	require.Len(t, ps.queries, 2)
 	assert.Equal(t, "false", ps.queries[0]["active"], "the first request pages the finished applies")
@@ -331,8 +331,8 @@ func TestStatusCmdAfterPagesOnlyFinishedApplies(t *testing.T) {
 	output := captureOutput(t, func() {
 		require.NoError(t, (&StatusCmd{Environment: "staging", Limit: 2, After: "apply-3"}).Run(&Globals{Endpoint: server.URL}))
 	})
-	assert.NotContains(t, output, "active schema change")
-	assert.Contains(t, output, "Recent schema changes")
+	assert.NotContains(t, output, "active appl")
+	assert.Contains(t, output, "Recent applies")
 	assert.Contains(t, output, "apply-1")
 
 	require.Len(t, ps.queries, 1)
@@ -351,8 +351,8 @@ func TestStatusCmdSaysWhenNothingIsActive(t *testing.T) {
 	output := captureOutput(t, func() {
 		require.NoError(t, (&StatusCmd{Environment: "staging"}).Run(&Globals{Endpoint: server.URL}))
 	})
-	assert.Contains(t, output, "No active schema changes")
-	assert.Less(t, strings.Index(output, "No active schema changes"), strings.Index(output, "Recent schema changes"))
+	assert.Contains(t, output, "No active applies")
+	assert.Less(t, strings.Index(output, "No active applies"), strings.Index(output, "Recent applies"))
 }
 
 // A state filter already says which applies to list, so the list is one table
@@ -365,8 +365,8 @@ func TestStatusCmdStateFilterListsOneTable(t *testing.T) {
 	output := captureOutput(t, func() {
 		require.NoError(t, (&StatusCmd{Environment: "staging", State: "running"}).Run(&Globals{Endpoint: server.URL}))
 	})
-	assert.Contains(t, output, "1 active schema change")
-	assert.NotContains(t, output, "Recent schema changes")
+	assert.Contains(t, output, "1 active apply")
+	assert.NotContains(t, output, "Recent applies")
 
 	require.Len(t, ps.queries, 1)
 	assert.NotContains(t, ps.queries[0], "active")
@@ -385,9 +385,9 @@ func TestStatusCmdRendersAServerWithoutTheFinishedFilterAsOneTable(t *testing.T)
 	output := captureOutput(t, func() {
 		require.NoError(t, (&StatusCmd{Environment: "staging"}).Run(&Globals{Endpoint: server.URL}))
 	})
-	assert.Contains(t, output, "1 active schema change")
+	assert.Contains(t, output, "1 active apply")
 	assert.Contains(t, output, "apply-2")
-	assert.NotContains(t, output, "Recent schema changes")
+	assert.NotContains(t, output, "Recent applies")
 	require.Len(t, ps.queries, 1, "the active applies are already in the server's list")
 }
 

@@ -1050,7 +1050,7 @@ A deferred apply of a single operation is never refused, since one cutover comma
 
 **Deployments on a remote data plane.** When a deployment runs its operations on a remote data plane, each operation holds a driver there too. So for a deferred apply of two or more operations, SchemaBot also asks each such deployment how many drivers its servers run, how many of those can wait, and what its own `max_drivers_per_apply` is. It refuses the apply the same way if the operations it would send to that deployment are more than either, and the refusal names the deployment. The data plane gives drivers to deferred applies in the order they started, the same way. SchemaBot asks once per check, with the same time limit as a health check but separately from it, so a deployment that doesn't answer only refuses deferred applies and keeps running every other apply. A deployment on an older SchemaBot doesn't answer, so deferred applies to it are refused until it is upgraded.
 
-Upgrade the data planes before the control plane. A control plane only defers the cutover of operations it sends to a deployment that answers, because answering also tells it that the deployment runs the cutover of every operation a cutover command names and records each command only once.
+Either plane can be upgraded first. Until a deployment's data plane is upgraded, deferred applies to it are refused, and every other apply runs as before. A control plane only defers the cutover of operations it sends to a deployment that answers, because answering also tells it that the deployment runs the cutover of every operation a cutover command names and records each command only once.
 
 **If a server goes away later.** SchemaBot counts the drivers when the apply starts. If a server stops after that, the apply has fewer drivers than it counted on, and its waiting operations move to the other servers' drivers. If those aren't enough, no cutover runs: the apply waits until someone cancels it or the waiting-for-cutover timeout ends it.
 
@@ -1382,9 +1382,10 @@ installation, App, remaining quota, reserve, and reset time.
 For MySQL and PostgreSQL databases, `DROP TABLE` statements can be quarantined
 instead of executed. On MySQL the table is renamed into a `_pending_drops`
 database on the target server with a timestamp prefix; on PostgreSQL it is
-moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. The
-data stays recoverable until a background cleaner permanently drops it after
-the retention period. See [Pending Drops](pending-drops.md) for the full
+moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. A
+MySQL copy stays recoverable until the control plane permanently drops it after
+the retention period. Nothing expires a PostgreSQL copy yet, so it stays until
+an operator drops it. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
 
 The quarantine is **off by default**. With no `pending_drops` block, `DROP
@@ -1392,28 +1393,30 @@ TABLE` executes as written.
 
 ```yaml
 pending_drops:
-  enabled: true          # default: false (the quarantine is opt-in)
-  cleanup_enabled: true  # default: true when enabled is true
-  retention: 168h        # default: 168h (7 days)
-  dry_run: false         # default: false — set true to log instead of dropping
+  enabled: true    # default: false (the quarantine is opt-in)
+  retention: 168h  # default: 168h (7 days); minimum: 1m
+  dry_run: false   # default: false — set true to log instead of dropping
 ```
 
-Set `enabled: true` only on a deployment whose cleaner can reach its own
-targets: the quarantine leaves tables on the target server that only the
-cleaner removes, so enabling one without the other grows the target's disk with
-nothing scheduled to reclaim it. Set `cleanup_enabled: false` to keep
-quarantining drops while this server process does not run the background
-cleaner; use that for frequently redeployed executors when a stable operator
-deployment owns cleanup for the same targets.
-`dry_run: true` keeps the quarantine active but makes the cleaner log the tables
-it would drop without dropping them, which is useful when previewing a retention
+`retention` must be at least `1m`, the interval at which control planes look
+for expired copies; a shorter value fails config validation at startup. Use a
+retention that short to watch a copy expire in a test. See
+[Pending Drops](pending-drops.md#configuration) for how soon each kind of copy
+is dropped.
+
+Set `enabled: true` on the control plane and on every data plane behind it,
+with the same retention. The data plane quarantines each dropped table, and the
+control plane records a MySQL copy and drops it once its retention ends. A copy no
+control plane recorded is never dropped by SchemaBot; see
+[Copies SchemaBot does not expire](pending-drops.md#copies-schemabot-does-not-expire).
+`dry_run: true` keeps the quarantine active but makes expiry log the copies it
+would drop without dropping them, which is useful when previewing a retention
 change.
 
-The cleaner only runs against local-mode MySQL and PostgreSQL databases
-(environments with a `dsn`). For databases routed to a remote deployment over
-gRPC, the control-plane process has no target DSN and cannot clean that target.
-Cleanup runs only if the remote deployment is also a SchemaBot server with the
-target configured in local mode and `cleanup_enabled: true`.
+`cleanup_enabled` is retired. Set to `true`, it is ignored, and the server logs
+a warning at startup. Set to `false` on a deployment that drops expired copies,
+it fails startup, because it once kept every copy. Set `dry_run: true` to keep
+them, or `enabled: false` to turn the quarantine off, then delete the key.
 
 ## Direct Execution
 

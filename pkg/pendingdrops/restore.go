@@ -16,10 +16,10 @@ import (
 	"github.com/block/schemabot/pkg/namedlock"
 )
 
-// restoreLockWait is how long a restore waits for a cleanup pass on the same
-// server to finish before refusing. A pass is a few
-// metadata statements, so waiting longer means the cleaner is stuck rather
-// than busy. Tests shorten it.
+// restoreLockWait is how long a restore waits for another pending drops
+// operation on the same server to finish before refusing. Each is a few
+// metadata statements, so waiting longer means the holder is stuck rather than
+// busy. Tests shorten it.
 var restoreLockWait = 10 * time.Second
 
 // Restore refusals. Each is a state of the target that makes a rename unsafe
@@ -27,7 +27,7 @@ var restoreLockWait = 10 * time.Second
 // returned.
 var (
 	// ErrCopyNotFound means the server holds no copy of the drop in the
-	// schemas the caller may restore into: the cleaner dropped it, it was
+	// schemas the caller may restore into: it expired and was dropped, it was
 	// restored already, or the drop never reached this server.
 	ErrCopyNotFound = errors.New("no copy of the drop is in the pending drops database")
 	// ErrCopyChanged means a copy the caller checked is no longer a copy of
@@ -42,9 +42,9 @@ var (
 	// so the rename would fail and the existing table must be dealt with
 	// first.
 	ErrSourceTableExists = errors.New("a table with the source name already exists")
-	// ErrCleanupRunning means a cleanup pass held the server's cleanup lock
-	// for the whole wait.
-	ErrCleanupRunning = errors.New("a pending drops cleanup pass is running")
+	// ErrCleanupRunning means another pending drops operation held the
+	// server lock for the whole wait.
+	ErrCleanupRunning = errors.New("another pending drops operation holds the server lock")
 )
 
 // RefusedError is a restore refusal and the copy it is about, when it is
@@ -102,14 +102,13 @@ type RestoreResult struct {
 	Failed Copy
 	// LogRecordsKept names the restored copies whose quarantine log records
 	// could not be marked restored. Those tables are restored, their records
-	// still say restoring, which a later restore reads as restored, and the
-	// cleaner deletes the records once they are past retention.
+	// still say restoring, which a later restore reads as restored.
 	LogRecordsKept []string
 	// AlreadyRestored are the copies of the drop in the request's schemas
 	// that an earlier restore renamed back: the copy is gone and its record
 	// says so. A retry after a lost response or a crash between a rename and
-	// its mark reports them here, so it can tell them from copies the cleaner
-	// dropped, which leave ErrCopyNotFound.
+	// its mark reports them here, so it can tell them from copies a drop
+	// removed, which leave ErrCopyNotFound.
 	AlreadyRestored []Copy
 }
 
@@ -117,8 +116,8 @@ type RestoreResult struct {
 // tables the quarantine log records they came from. It marks each record
 // restoring before the rename and restored after, so a record whose copy is
 // gone says whether a restore moved it. It holds the server's cleanup lock
-// throughout, the one every cleaner on the server takes, so no cleanup pass
-// can drop a copy between the checks and the renames. It checks every copy
+// throughout, the one every drop on the server takes, so no drop can remove a
+// copy between the checks and the renames. It checks every copy
 // before it renames any, and refuses, changing nothing, when the server holds
 // no copy and no record of a restore, a schema holds two, the copies are not
 // the ones the caller checked, a source schema is gone, or a table already
@@ -135,7 +134,7 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 	if err != nil {
 		return nil, fmt.Errorf("acquire connection to restore %s: %w", req.DropID, err)
 	}
-	defer utils.CloseAndLog(conn)
+	defer closeLockConn(logger, conn)
 
 	locker := namedlock.MySQL{}
 	lockName := serverLockName
@@ -385,7 +384,7 @@ func upgradeLogToMark(ctx context.Context, db *sql.DB, logger *slog.Logger, req 
 			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
 		return nil
 	}
-	if err := upgradeLog(ctx, db, logger); err != nil {
+	if err := upgradeLog(ctx, poolSession{db: db, logger: logger}, logger); err != nil {
 		return fmt.Errorf("upgrade the quarantine log to restore %s: %w", req.DropID, err)
 	}
 	return nil
@@ -402,16 +401,23 @@ func markRestoreState(ctx context.Context, db *sql.DB, logger *slog.Logger, tabl
 	return nil
 }
 
-// serverHasTable reports whether schema.table exists on the server.
+// serverHasTable reports whether schema.table exists on the server. It reads
+// the table itself rather than information_schema, which hides a table the
+// account cannot access: only the server saying the table or its database
+// does not exist reads as absent, and any other error, a denied read among
+// them, is returned.
 func serverHasTable(ctx context.Context, q rowQuerier, schema, table string) (bool, error) {
-	var found int
-	err := q.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
-		schema, table).Scan(&found)
-	if err != nil {
+	var probe int
+	err := q.QueryRowContext(ctx, "SELECT 1 FROM "+quoteIdentifier(schema)+"."+quoteIdentifier(table)+" LIMIT 0").Scan(&probe)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return true, nil
+	case isMissingTable(err):
+		return false, nil
+	case err != nil:
 		return false, fmt.Errorf("look up %s.%s: %w", schema, table, err)
 	}
-	return found > 0, nil
+	return true, nil
 }
 
 // checkSameCopies refuses a restore whose checked copies are not the drop's
@@ -445,19 +451,8 @@ func checkSameCopies(req RestoreRequest, copies, landed []Copy) error {
 }
 
 func releaseRestoreLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, req RestoreRequest) {
-	// Release on a context that outlives a cancelled request, so the lock is
-	// not left held on a pooled session.
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, lockName)
-	switch {
-	case err != nil:
-		logger.Warn("pending drops: could not release the cleanup lock after a restore; it is freed when the connection closes",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "lock_name", lockName, "error", err)
-	case !released:
-		logger.Warn("pending drops: the cleanup lock was not held at release after a restore",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "lock_name", lockName)
-	}
+	releaseServerLock(ctx, logger, conn, locker, lockName,
+		"operation", "restore", "database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
 }
 
 // ServerIdentity returns the identity of the server db reaches, the same

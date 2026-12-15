@@ -1,9 +1,12 @@
 package tern
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/stretchr/testify/assert"
@@ -49,4 +52,36 @@ func TestConflictCheckClearsRestingFieldsOnStrandedSettlement(t *testing.T) {
 	assert.Empty(t, stranded.ThrottleReason)
 	assert.Equal(t, "error writing checkpoint: too many connections", stranded.ErrorMessage,
 		"the engine failure that paused the copy is preserved")
+}
+
+// A retryable DROP task stranded under a terminal apply may have moved its
+// table before it failed, and no poll will report it, so the sweep reads its
+// move before settling it. A read that cannot reach the target keeps the task
+// blocking as it was.
+func TestConflictCheckSettlesAStrandedDropsMove(t *testing.T) {
+	for _, readFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("read fails=%t", readFails), func(t *testing.T) {
+			stranded, holdingApply := strandedRetryableTask()
+			stranded.DDLAction = "drop"
+			stranded.Namespace = "testdb"
+			client := restingTaskClient(stranded, holdingApply, nil)
+			client.config.TargetDSN = "root@tcp(127.0.0.1:3306)/"
+			client.config.Metadata = map[string]string{"pending_drops": "true"}
+			eng := &quarantineSettlingEngine{controlCaptureEngine: &controlCaptureEngine{}}
+			if readFails {
+				eng.settleErr = errors.New("target unreachable")
+			}
+			client.spiritEngine = eng
+
+			client.settleOrphanedTask(t.Context(), stranded, holdingApply)
+
+			settled := eng.settled(t, stranded.TableName)
+			assert.Equal(t, engine.PendingDropSettleResume, settled.Mode, "a settlement to stopped keeps the apply's move alive")
+			if readFails {
+				assert.Equal(t, state.Task.FailedRetryable, stranded.State, "a task whose move could not be read keeps blocking")
+				return
+			}
+			assert.Equal(t, state.Task.Stopped, stranded.State)
+		})
+	}
 }
