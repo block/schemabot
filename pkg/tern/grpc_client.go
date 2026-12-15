@@ -2086,6 +2086,27 @@ func (c *GRPCClient) Start(ctx context.Context, req *ternv1.StartRequest) (*tern
 	return c.client.Start(ctx, req)
 }
 
+// remoteStartCommandID names the operator command a pending start request
+// carries, the same on every send of it, as remoteCutoverCommandID does for a
+// cutover.
+func remoteStartCommandID(controlReq *storage.ApplyControlRequest) string {
+	return storage.NewControlCommandID(controlReq.ID, controlReq.Revision)
+}
+
+// remoteStartAnswer is the outcome of a Start call: the call's error, or a
+// refusal when the data plane answered without accepting the start. A data
+// plane answers a re-send of a start it already failed that way, with the
+// failure's reason.
+func remoteStartAnswer(resp *ternv1.StartResponse, err error) error {
+	if err != nil {
+		return err
+	}
+	if !resp.GetAccepted() {
+		return fmt.Errorf("the data plane did not accept the start: %s", resp.GetErrorMessage())
+	}
+	return nil
+}
+
 func (c *GRPCClient) Revert(ctx context.Context, req *ternv1.RevertRequest) (*ternv1.RevertResponse, error) {
 	return c.client.Revert(ctx, req)
 }
@@ -3452,7 +3473,7 @@ func (c *GRPCClient) startStoppedTasklessRemoteApply(ctx context.Context, apply 
 				"remote_apply_id", remoteID, "remote_state", resp.State.String())...)
 		return false, nil
 	}
-	if _, err := c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, Caller: startReq.RequestedBy}); err != nil {
+	if err := remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, Caller: startReq.RequestedBy, CommandId: remoteStartCommandID(startReq)})); err != nil {
 		message := fmt.Sprintf("Remote start failed for the %s operation; it stays stopped and the command can be re-issued", kind)
 		logger.WarnContext(ctx, "remote start failed for a stopped task-less operation; leaving it stopped for operator retry",
 			append(apply.MutableLogAttrs(),
@@ -3837,10 +3858,11 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 			if deferred, err := c.completePendingStopBeforeRemoteStart(ctx, apply, scope); err != nil || deferred {
 				return err
 			}
-			_, err := c.client.Start(ctx, &ternv1.StartRequest{
+			err := remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{
 				ApplyId:     remoteID,
 				Environment: apply.Environment,
-			})
+				CommandId:   remoteStartCommandID(startControlReq),
+			}))
 			if err != nil {
 				message := fmt.Sprintf("remote start failed for remote apply %s: %v", remoteID, err)
 				logger.WarnContext(ctx, "remote gRPC start failed; storing stopped state for operator retry",
@@ -4028,10 +4050,11 @@ func (c *GRPCClient) processPendingStartControlRequest(ctx context.Context, appl
 		}
 		return errors.New(message)
 	}
-	_, err = c.client.Start(ctx, &ternv1.StartRequest{
+	err = remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{
 		ApplyId:     remoteID,
 		Environment: apply.Environment,
-	})
+		CommandId:   remoteStartCommandID(controlReq),
+	}))
 	if err != nil {
 		message := fmt.Sprintf("remote deferred deploy start failed for remote apply %s: %v", remoteID, err)
 		c.applyLogger(apply).WarnContext(ctx, "remote gRPC deferred deploy start failed; storing start request failure",

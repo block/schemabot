@@ -3552,6 +3552,52 @@ func TestLocalClient_StartJoinsThePendingStartOfAResumingApply(t *testing.T) {
 	assert.Equal(t, storage.ControlRequestPending, requests[0].Status)
 }
 
+// A control plane sends one operator start with the same command id on every
+// send. The data plane records the command once: a re-send while it is pending
+// is the same request, a re-send after the start failed is answered with that
+// failure rather than re-arming the request, and a re-send after it completed
+// is accepted without recording anything. Only a new command id records a new
+// request.
+func TestLocalClient_StartCommandIsRecordedOncePerCommandID(t *testing.T) {
+	apply, task := restingStartApply(state.Task.Stopped, time.Minute)
+	client := newMySQLControlTestClient(apply, []*storage.Task{task}, &controlCaptureEngine{})
+	start := func(commandID string) *ternv1.StartResponse {
+		resp, err := client.Start(t.Context(), &ternv1.StartRequest{ApplyId: apply.ApplyIdentifier, Caller: "tern-grpc", CommandId: commandID})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		return resp
+	}
+	requests := client.storage.ControlRequests().(*testControlRequestStore)
+
+	require.True(t, start("7.0").Accepted)
+	require.Len(t, requests.requests, 1)
+	recorded := requests.requests[0]
+	commandID, err := recorded.ControlCommandID()
+	require.NoError(t, err)
+	assert.Equal(t, "7.0", commandID)
+
+	assert.True(t, start("7.0").Accepted, "a re-send while the command is pending is the same request")
+	assert.Equal(t, int64(0), recorded.Revision)
+
+	recorded.Status = storage.ControlRequestFailed
+	recorded.ErrorMessage = "engine refused the start: the copy's checkpoint is gone"
+	afterFailure := start("7.0")
+	assert.False(t, afterFailure.Accepted, "a re-send of a failed command is answered with the failure")
+	assert.Equal(t, "engine refused the start: the copy's checkpoint is gone", afterFailure.ErrorMessage)
+	assert.Equal(t, storage.ControlRequestFailed, recorded.Status, "the failed command is not re-armed")
+	assert.Equal(t, int64(0), recorded.Revision)
+
+	recorded.Status = storage.ControlRequestCompleted
+	recorded.ErrorMessage = ""
+	assert.True(t, start("7.0").Accepted, "a re-send of a completed command is accepted")
+	assert.Equal(t, storage.ControlRequestCompleted, recorded.Status, "the completed command is not re-armed")
+
+	assert.True(t, start("7.1").Accepted)
+	assert.Equal(t, storage.ControlRequestPending, recorded.Status, "a new command records a new request")
+	assert.Equal(t, int64(1), recorded.Revision)
+	require.Len(t, requests.requests, 1)
+}
+
 // A start joins a resuming apply only once it has read the pending start it
 // joins. When that read cannot be made or its record cannot be decoded, the
 // start is refused with the cause and records nothing, rather than reporting a

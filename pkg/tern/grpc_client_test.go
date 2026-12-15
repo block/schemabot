@@ -584,6 +584,12 @@ type capturingTernServer struct {
 	progressNeverStarts bool
 	cutoverReq          *ternv1.CutoverRequest
 	cutoverCalls        int
+
+	// startCommandIDs are the command ids every Start carried, in order.
+	startCommandIDs []string
+	// startRefusal, when set, answers every Start as not accepted with this
+	// reason, as a data plane answers a re-send of a start it already failed.
+	startRefusal string
 }
 
 // dispatchOperationKeyEcho mirrors the data plane's operation key derivation
@@ -661,6 +667,7 @@ func (s *capturingTernServer) Start(_ context.Context, req *ternv1.StartRequest)
 	s.startCalled = true
 	s.startCalls++
 	s.startCaller = req.Caller
+	s.startCommandIDs = append(s.startCommandIDs, req.CommandId)
 	err := s.startErr
 	if s.startHook != nil {
 		err = s.startHook(s.startCalls)
@@ -668,6 +675,10 @@ func (s *capturingTernServer) Start(_ context.Context, req *ternv1.StartRequest)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
+	}
+	if s.startRefusal != "" {
+		s.mu.Unlock()
+		return &ternv1.StartResponse{Accepted: false, ErrorMessage: s.startRefusal}, nil
 	}
 	// After Start succeeds, transition to COMPLETED so the poller exits.
 	s.progressState = ternv1.State_STATE_COMPLETED
