@@ -1003,7 +1003,7 @@ func cutoverOutcomeStillUnknown(err error, since time.Time) bool {
 func holdCutoverRequestWithUnknownOutcome(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, since, now time.Time, sendErr error, logger *slog.Logger, attrs ...any) (settle bool, err error) {
 	attrs = append(append(apply.MutableLogAttrs(), attrs...), "requested_by", controlRequestCaller(controlReq), "error", sendErr)
 	if since.IsZero() {
-		if err := stampCutoverOutcomeUnknown(ctx, store, apply, controlReq, operationID, now, logger); err != nil {
+		if err := stampOutcomeUnknown(ctx, store, apply, controlReq, operationID, now, logger); err != nil {
 			return false, err
 		}
 		logger.Warn("pending cutover request has an unknown outcome; the request stays pending and is sent again at the next progress tick", attrs...)
@@ -1020,19 +1020,19 @@ func holdCutoverRequestWithUnknownOutcome(ctx context.Context, store storage.Sto
 	return true, nil
 }
 
-// stampCutoverOutcomeUnknown records on controlReq's row when its send for
+// stampOutcomeUnknown records on controlReq's row when its send for
 // operationID (0 for a request not bound to an operation) lost its answer. A
 // row that has since been settled or re-armed for a new command is left
 // alone, and so is an existing stamp for the operation.
-func stampCutoverOutcomeUnknown(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, now time.Time, logger *slog.Logger) error {
+func stampOutcomeUnknown(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, now time.Time, logger *slog.Logger) error {
 	controlStore := store.ControlRequests()
 	if controlStore == nil {
-		return fmt.Errorf("record unknown cutover outcome for apply %s: control request store is not available", apply.ApplyIdentifier)
+		return fmt.Errorf("record unknown %s outcome for apply %s: control request store is not available", controlReq.Operation, apply.ApplyIdentifier)
 	}
-	_, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationCutover, func(req *storage.ApplyControlRequest) ([]byte, error) {
+	_, err := controlStore.UpdateMetadata(ctx, apply.ID, controlReq.Operation, func(req *storage.ApplyControlRequest) ([]byte, error) {
 		if req.ID != controlReq.ID || req.Revision != controlReq.Revision || req.Status != storage.ControlRequestPending {
-			logger.Debug("cutover request was settled or re-armed after it was sent; its unknown outcome is not recorded",
-				append(apply.MutableLogAttrs(), "status", req.Status, "revision", req.Revision, "operation_id", operationID)...)
+			logger.Debug("control request was settled or re-armed after it was sent; its unknown outcome is not recorded",
+				append(apply.MutableLogAttrs(), "operation", req.Operation, "status", req.Status, "revision", req.Revision, "operation_id", operationID)...)
 			return nil, nil
 		}
 		since, err := req.CutoverOutcomeUnknownSince(operationID)
@@ -1040,14 +1040,14 @@ func stampCutoverOutcomeUnknown(ctx context.Context, store storage.Storage, appl
 			return nil, err
 		}
 		if !since.IsZero() {
-			logger.Debug("cutover request already records when its outcome became unknown",
-				append(apply.MutableLogAttrs(), "outcome_unknown_since", since, "operation_id", operationID)...)
+			logger.Debug("control request already records when its outcome became unknown",
+				append(apply.MutableLogAttrs(), "operation", req.Operation, "outcome_unknown_since", since, "operation_id", operationID)...)
 			return nil, nil
 		}
 		return req.WithCutoverOutcomeUnknownSince(operationID, now)
 	})
 	if err != nil {
-		return fmt.Errorf("record unknown cutover outcome for apply %s: %w", apply.ApplyIdentifier, err)
+		return fmt.Errorf("record unknown %s outcome for apply %s: %w", controlReq.Operation, apply.ApplyIdentifier, err)
 	}
 	return nil
 }
