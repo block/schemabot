@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,8 +165,7 @@ func countRecords(t *testing.T, db *sql.DB, quarantineSchema string) int {
 // The session holding the cleanup lock ends while a move runs on another
 // connection, as an idle_session_timeout or an operator's
 // pg_terminate_backend would end it. The keepalive finds the lock gone and
-// cancels the move, so a move never runs on after its exclusion is gone, and
-// the lock is free for the next caller.
+// cancels the move, and the lock is free for the next caller.
 func TestQuarantinePostgresCancelsTheMoveWhenItsLockIsLost(t *testing.T) {
 	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_lock_lost")
 	keepalive := postgresLockKeepalive
@@ -196,6 +196,52 @@ func TestQuarantinePostgresCancelsTheMoveWhenItsLockIsLost(t *testing.T) {
 	require.NoError(t, err, "the ended session freed the lock")
 	require.NotNil(t, conn)
 	release()
+}
+
+// The session holding the cleanup lock ends while a move runs, and the move
+// returns before the keepalive's next check. The last check, made once the
+// move returns, still finds the lock gone: a move that failed reports the
+// lost lock with its own error, and one that committed is reported with a
+// warning instead of passing as a move that ran under its lock.
+func TestQuarantinePostgresChecksTheLockOnceTheMoveReturns(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_lock_last_check")
+	keepalive := postgresLockKeepalive
+	postgresLockKeepalive = time.Hour
+	t.Cleanup(func() { postgresLockKeepalive = keepalive })
+
+	endLockSession := func(ctx context.Context) error {
+		var terminated int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM (
+			SELECT pg_terminate_backend(pid, 5000) FROM pg_catalog.pg_locks
+			WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()
+			  AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())) AS t`).Scan(&terminated); err != nil {
+			return err
+		}
+		if terminated != 1 {
+			return errors.New("the test found no session holding the cleanup lock to end")
+		}
+		return nil
+	}
+
+	t.Run("a failed move", func(t *testing.T) {
+		moveFailed := errors.New("the move failed")
+		err := QuarantinePostgres(t.Context(), db, slog.Default(), "apply-drop", postgresMoveIntent("orders"), pgMoveNow, func(ctx context.Context) error {
+			if err := endLockSession(ctx); err != nil {
+				return err
+			}
+			return moveFailed
+		})
+		require.ErrorIs(t, err, ErrCleanupLockLost)
+		require.ErrorIs(t, err, moveFailed)
+	})
+
+	t.Run("a committed move", func(t *testing.T) {
+		var logs strings.Builder
+		logger := slog.New(slog.NewTextHandler(&logs, nil))
+		err := QuarantinePostgres(t.Context(), db, logger, "apply-drop", postgresMoveIntent("payments"), pgMoveNow, endLockSession)
+		require.NoError(t, err, "a move that committed landed whole")
+		assert.Contains(t, logs.String(), "the cleanup lock was lost while a move ran, and the move committed anyway")
+	})
 }
 
 // pgLockLostDeadline bounds how long a test waits for a lost lock to cancel

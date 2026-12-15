@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -495,6 +496,24 @@ var tableDropBudget = executor.Budget{LockTimeout: optimisticLockTimeout, Statem
 // never landed, so a free name is found within a few attempts.
 const quarantineNameAttempts = 8
 
+// openLockDB opens connections to pool's target for the cleanup lock, prepared
+// the way pool prepares its own: the same hook before each connect, which may
+// supply credentials, and the same hook after it, which bounds lock and
+// statement waits and sets the search_path. A pooler that ignores startup
+// parameters would otherwise leave the lock's session, which upgrades the
+// quarantine log, with no bound on how long a statement waits.
+func openLockDB(pool *pgxpool.Pool) *sql.DB {
+	cfg := pool.Config()
+	var opts []stdlib.OptionOpenDB
+	if cfg.BeforeConnect != nil {
+		opts = append(opts, stdlib.OptionBeforeConnect(cfg.BeforeConnect))
+	}
+	if cfg.AfterConnect != nil {
+		opts = append(opts, stdlib.OptionAfterConnect(cfg.AfterConnect))
+	}
+	return stdlib.OpenDB(*cfg.ConnConfig.Copy(), opts...)
+}
+
 // quarantineTable moves the reviewed table into a quarantine schema of its
 // own instead of dropping it, through pg-sprite, which makes every check the
 // drop makes and refuses in exactly the cases the drop would be refused.
@@ -510,7 +529,7 @@ func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply
 	// table on the apply's pool. It gets connections of its own to the same
 	// target, so it never holds a slot the move waits for, and closing one
 	// really ends its session, which frees a lock a failed release left held.
-	lockDB := stdlib.OpenDB(*pool.Config().ConnConfig.Copy())
+	lockDB := openLockDB(pool)
 	defer utils.CloseAndLog(lockDB)
 	for attempt := range quarantineNameAttempts {
 		quarantine := pendingdrops.QuarantinedTable{

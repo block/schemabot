@@ -61,7 +61,13 @@ func (e *RefusedError) Error() string {
 	if e.Copy.Table == "" {
 		return e.Reason.Error()
 	}
-	return fmt.Sprintf("%s.%s, copy of %s.%s: %s", Database, e.Copy.Table, e.Copy.SourceSchema, e.Copy.SourceTable, e.Reason)
+	// A PostgreSQL copy is in a quarantine schema of its own, and a MySQL
+	// copy in the pending drops database.
+	schema := e.Copy.Schema
+	if schema == "" {
+		schema = Database
+	}
+	return fmt.Sprintf("%s.%s, copy of %s.%s: %s", schema, e.Copy.Table, e.Copy.SourceSchema, e.Copy.SourceTable, e.Reason)
 }
 
 func (e *RefusedError) Unwrap() error { return e.Reason }
