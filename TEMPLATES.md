@@ -15313,8 +15313,7 @@ Retry-After: 1
 
 ```
 
-Pending drops on the server for orders (staging): 2 quarantined tables
-The quarantine belongs to the server, so it can hold other databases' tables.
+Pending drops on the server that hosts orders (staging): 2 quarantined tables
 
   20260115133000000_refunds
     ID:          drop-3e9b0c7d21a4f586
@@ -15339,8 +15338,8 @@ The quarantine belongs to the server, so it can hold other databases' tables.
 
 ```
 
-Pending drops on the servers for orders (staging)
-The quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.
+Pending drops on the servers that host orders (staging)
+Targets on the same server list the same tables, so a table listed under two targets is one copy.
 
 Target default/orders-eu: 1 quarantined table
 
@@ -15371,7 +15370,7 @@ Target default/orders-us: 1 quarantined table
 
 ```
 
-No quarantined tables on the server for orders (staging).
+No quarantined tables on the server that hosts orders (staging).
 Pending drops is off, so DROP TABLE runs as written.
 
 ```

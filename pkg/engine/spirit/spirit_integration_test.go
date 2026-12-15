@@ -1306,8 +1306,25 @@ func TestEngine_CancelledArtifactCleanupEndsAtItsDeadline(t *testing.T) {
 	_, err = holder.ExecContext(t.Context(), "ROLLBACK")
 	require.NoError(t, err, "release the metadata lock")
 	assert.True(t, tableExists(t, db, baseTable), "the live table is never touched")
-	assert.Never(t, func() bool { return !tableExists(t, db, shadow) }, time.Second, 50*time.Millisecond,
-		"the killed DROP must not take effect once the lock is released")
+	assertTableStays(t, db, shadow, time.Second, "the killed DROP must not take effect once the lock is released")
+}
+
+// assertTableStays checks, on the test goroutine, that a table still exists at
+// every tick until the window ends. assert.Never would run the check on its own
+// goroutine, which can outlive the test and fail on its cancelled context.
+func assertTableStays(t *testing.T, db *sql.DB, table string, window time.Duration, msg string) {
+	t.Helper()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	end := time.After(window)
+	for {
+		require.True(t, tableExists(t, db, table), msg)
+		select {
+		case <-end:
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // Archive tables are maintained outside declarative schema files, so a plan

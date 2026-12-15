@@ -128,8 +128,7 @@ when it expires, so start there:
 
 ```console
 $ schemabot pending-drops -d app -e staging
-Pending drops on the server for app (staging): 1 quarantined table
-The quarantine belongs to the server, so it can hold other databases' tables.
+Pending drops on the server that hosts app (staging): 1 quarantined table
 
   20260610143022123_users
     ID:          drop-3e9b0c7d21a4f586

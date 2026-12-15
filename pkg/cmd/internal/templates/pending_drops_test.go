@@ -39,7 +39,7 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 			}},
 		})
 	})
-	assert.Contains(t, out, "Pending drops on the server for shop (staging): 3 quarantined tables\nThe quarantine belongs to the server, so it can hold other databases' tables.\n")
+	assert.Contains(t, out, "Pending drops on the server that hosts shop (staging): 3 quarantined tables\n\n")
 	assert.Contains(t, out, "  20261208143022123_users\n    ID:          drop-3e9b0c7d21a4f586\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
 	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded\n")
 	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.\n")
@@ -107,7 +107,7 @@ func TestWritePendingDropsEmpty(t *testing.T) {
 	out := captureStdout(t, func() {
 		WritePendingDrops(&apitypes.PendingDropsResponse{Database: "shop", Environment: "staging", Targets: []apitypes.PendingDropsTarget{{QuarantineEnabled: false}}})
 	})
-	assert.Equal(t, "No quarantined tables on the server for shop (staging).\nPending drops is off, so DROP TABLE runs as written.\n", out)
+	assert.Equal(t, "No quarantined tables on the server that hosts shop (staging).\nPending drops is off, so DROP TABLE runs as written.\n", out)
 }
 
 // A database with several targets lists each target's copies under its name
@@ -121,8 +121,31 @@ func TestWritePendingDropsLabelsEachTarget(t *testing.T) {
 			{Deployment: "us", Target: "shop-us", QuarantineEnabled: false},
 		}})
 	})
-	assert.Contains(t, out, "Pending drops on the servers for shop (staging)\nThe quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.\n")
+	assert.Contains(t, out, "Pending drops on the servers that host shop (staging)\n\n")
 	assert.Contains(t, out, "Target eu/shop-eu: 1 quarantined table\n\n  hand_made\n")
 	assert.Contains(t, out, "Target us/shop-us: 0 quarantined tables\n  Pending drops is off on target us/shop-us, so DROP TABLE runs as written.\n")
 	assert.NotContains(t, out, "These tables were quarantined", "a target with no copies has none to explain")
+}
+
+// Two targets on one server list the same quarantine, so the view says a table
+// listed under both is one copy, and an operator neither restores it twice nor
+// counts it twice. Targets on different servers get no such line.
+func TestWritePendingDropsSaysTargetsOnOneServerShareACopy(t *testing.T) {
+	pinPendingDropsNow(t)
+	shared := apitypes.PendingDropCopy{Table: "20261208090000000__orders_new", DropID: "drop-orders"}
+	sameServer := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{Database: "orders", Environment: "staging", Targets: []apitypes.PendingDropsTarget{
+			{Deployment: "eu", Target: "orders-eu", QuarantineEnabled: true, Copies: []apitypes.PendingDropCopy{shared}},
+			{Deployment: "us", Target: "orders-us", QuarantineEnabled: true, Copies: []apitypes.PendingDropCopy{shared}},
+		}})
+	})
+	assert.Contains(t, sameServer, "Pending drops on the servers that host orders (staging)\nTargets on the same server list the same tables, so a table listed under two targets is one copy.\n\n")
+
+	otherServers := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{Database: "orders", Environment: "staging", Targets: []apitypes.PendingDropsTarget{
+			{Deployment: "eu", Target: "orders-eu", QuarantineEnabled: true, Copies: []apitypes.PendingDropCopy{shared}},
+			{Deployment: "us", Target: "orders-us", QuarantineEnabled: true, Copies: []apitypes.PendingDropCopy{{Table: "20261208090000000__orders_new", DropID: "drop-orders-us"}}},
+		}})
+	})
+	assert.NotContains(t, otherServers, "Targets on the same server")
 }
