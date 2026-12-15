@@ -392,7 +392,11 @@ keep is not shown as due:
 
 A table someone else created in a quarantine schema is not listed as a
 quarantined table of its own: it shows up only on the `Kept by` line of
-the copy whose schema it shares. A data plane on an older release does not
+the copy whose schema it shares. If that copy is restored, the schema stays
+for the table, which is then listed as an unrecorded copy. Each name carries
+its schema, so a view or table to remove is never ambiguous. A drop checks
+for these objects before it runs, so a copy a live view depends on is refused
+without locking the view. A data plane on an older release does not
 report what keeps a copy, so for its refused copies the list keeps the refusal
 and asks you to look for the objects yourself.
 

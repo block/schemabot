@@ -197,6 +197,9 @@ func (s *Service) listedCopyRecord(ctx context.Context, database, environment st
 		s.logger.Debug("recorded copy has no pending drop on this server; the control plane that recorded it expires it", attrs...)
 		return listedRecord{}, nil
 	}
+	if drop.applyIdentifier == "" {
+		s.logger.Warn("pending drop names an apply this server has no record of; listing the copy under the data plane's apply ID", attrs...)
+	}
 	record := listedRecord{applyIdentifier: drop.applyIdentifier}
 	for _, row := range drop.rows {
 		if !recordsListedCopy(row, target, copied) {

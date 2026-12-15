@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
@@ -145,6 +146,12 @@ func dropPostgresCopy(ctx context.Context, conn *sql.Conn, logger *slog.Logger, 
 	if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout = '"+postgresDropLockTimeout+"'"); err != nil {
 		return fmt.Errorf("bound the lock wait of the drop of %s: %w", req.copyName(), err)
 	}
+	// Every statement here names its schema, so the search path only decides
+	// how a refusal names the objects that depend on the copy: with pg_catalog
+	// alone on it, each name carries its schema, as the list shows it.
+	if _, err := tx.ExecContext(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
+		return fmt.Errorf("qualify the names of what depends on %s: %w", req.copyName(), err)
+	}
 	tables, err := quarantineSchemaTables(ctx, tx, req.QuarantineSchema)
 	if err != nil {
 		return err
@@ -152,6 +159,13 @@ func dropPostgresCopy(ctx context.Context, conn *sql.Conn, logger *slog.Logger, 
 	if len(tables) != 1 || tables[0] != req.Table {
 		return fmt.Errorf("drop %s: schema %s holds tables %v: %w", req.copyName(), req.QuarantineSchema, tables,
 			&RefusedError{Copy: copied, Reason: ErrQuarantineSchemaHoldsOtherObjects})
+	}
+	// The dependents are read before the DROP, so a copy something still
+	// depends on is refused without the DROP's dependency walk, which locks
+	// each dependent, such as a live view, while it waits to fail. A dependent
+	// created after this read still fails the DROP below.
+	if err := refuseCopyWithDependents(ctx, tx, req, copied); err != nil {
+		return err
 	}
 	// A plain DROP TABLE, not IF EXISTS: the copy was found under the lock,
 	// so a copy gone by now is an error to surface, not a drop to report.
@@ -175,6 +189,27 @@ func dropPostgresCopy(ctx context.Context, conn *sql.Conn, logger *slog.Logger, 
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit the drop of %s: %w", req.copyName(), err)
+	}
+	return nil
+}
+
+// refuseCopyWithDependents refuses the drop when another object depends on
+// the copy, naming those objects, as the list names them.
+func refuseCopyWithDependents(ctx context.Context, s postgresSession, req DropRequest, copied Copy) error {
+	var oid, rowType uint32
+	err := s.QueryRowContext(ctx,
+		"SELECT c.oid, c.reltype FROM pg_catalog.pg_class AS c WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)",
+		pgx.Identifier{req.QuarantineSchema, req.Table}.Sanitize()).Scan(&oid, &rowType)
+	if err != nil {
+		return fmt.Errorf("find %s in the catalog: %w", req.copyName(), err)
+	}
+	dependents, err := postgresObjectNames(ctx, s, postgresDependentsQuery, oid, rowType)
+	if err != nil {
+		return fmt.Errorf("read the objects that depend on %s: %w", req.copyName(), err)
+	}
+	if len(dependents) > 0 {
+		return fmt.Errorf("drop %s: %s depend on it: %w", req.copyName(), strings.Join(dependents, ", "),
+			&RefusedError{Copy: copied, Reason: ErrCopyHasDependents})
 	}
 	return nil
 }

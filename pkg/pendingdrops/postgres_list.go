@@ -3,6 +3,7 @@ package pendingdrops
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -21,14 +22,32 @@ import (
 //
 // Each copy also names what would keep a drop of it from going ahead: the
 // other objects in its quarantine schema, and the objects that depend on it.
-func ListPostgres(ctx context.Context, db *sql.DB) ([]Copy, error) {
+func ListPostgres(ctx context.Context, db *sql.DB) (copies []Copy, err error) {
 	listed, err := listPostgresTables(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	copies := make([]Copy, 0, len(listed))
+	if len(listed) == 0 {
+		return []Copy{}, nil
+	}
+	// The blockers are read with only pg_catalog on the search path, so
+	// pg_describe_object names each one with its schema: an operator told to
+	// remove a view can tell which schema's view it is.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin reading what keeps each copy: %w", err)
+	}
+	defer func() {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) && err == nil {
+			err = fmt.Errorf("end the read of what keeps each copy: %w", rollbackErr)
+		}
+	}()
+	if _, err := tx.ExecContext(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
+		return nil, fmt.Errorf("qualify the names of what keeps each copy: %w", err)
+	}
+	copies = make([]Copy, 0, len(listed))
 	for _, table := range listed {
-		if err := table.readBlockers(ctx, db); err != nil {
+		if err := table.readBlockers(ctx, tx); err != nil {
 			return nil, err
 		}
 		copies = append(copies, table.Copy)
@@ -59,11 +78,14 @@ type postgresListedTable struct {
 
 // listPostgresTables lists the copies in every quarantine schema, newest
 // first, with their records. A schema the log records holds one copy, the
-// table that keeps the record's source name. Any other table there was not
-// put there by a move, so it is not a copy: it is one of the objects that
-// share the copy's schema, which keep the copy from being dropped. A schema
-// the log has no record of lists every table in it, since nothing says which
-// one the move put there.
+// table that keeps the record's source name. While that copy is there, any
+// other table in the schema was not put there by a move, so it is not a
+// copy: it is one of the objects that share the copy's schema, which keep the
+// copy from being dropped. Once the copy is gone, as after a restore that
+// left the schema because it held other objects, nothing names those tables
+// as blockers, so they are listed as unrecorded copies, as every table in a
+// schema the log has no record of is, since nothing says which one the move
+// put there.
 func listPostgresTables(ctx context.Context, s postgresSession) ([]postgresListedTable, error) {
 	sources, err := postgresRecordedSources(ctx, s)
 	if err != nil {
@@ -73,11 +95,20 @@ func listPostgresTables(ctx context.Context, s postgresSession) ([]postgresListe
 	if err != nil {
 		return nil, err
 	}
+	copyPresent := map[string]bool{}
+	for _, table := range tables {
+		if source, recorded := sources[table.Schema]; recorded && source.table == table.Table {
+			copyPresent[table.Schema] = true
+		}
+	}
 	listed := make([]postgresListedTable, 0, len(tables))
 	for _, table := range tables {
 		source, recorded := sources[table.Schema]
 		if recorded && source.table != table.Table {
-			continue
+			if copyPresent[table.Schema] {
+				continue
+			}
+			recorded = false
 		}
 		if recorded {
 			table.SourceSchema = source.schema
@@ -230,9 +261,11 @@ WHERE d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_namespace'::pg_catalog.
 ORDER BY name`
 
 // postgresObjectNames runs a query that describes catalog objects, one name
-// a row, and returns the names.
+// a row, and returns the names. pg_describe_object gives NULL for an object
+// dropped after the query found it, which no longer keeps the copy, so those
+// rows are left out rather than failing the read.
 func postgresObjectNames(ctx context.Context, s postgresSession, query string, args ...any) ([]string, error) {
-	rows, err := s.QueryContext(ctx, query, args...)
+	rows, err := s.QueryContext(ctx, "SELECT name FROM ("+query+") AS described WHERE name IS NOT NULL ORDER BY name", args...)
 	if err != nil {
 		return nil, fmt.Errorf("query the catalog: %w", err)
 	}

@@ -224,10 +224,10 @@ func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	assert.Equal(t, now.Add(-24*time.Hour), copies[0].QuarantinedAt)
 	assert.Positive(t, copies[0].Bytes)
 	assert.Equal(t, []string{
-		"default value for column id of table tickets",
-		"table user_lists",
-		"view user_emails",
-	}, copies[0].Dependents, "the copy's own policy and column default go with it")
+		"default value for column id of table public.tickets",
+		"table public.user_lists",
+		"view public.user_emails",
+	}, copies[0].Dependents, "each name carries its schema; the copy's own policy and column default go with it")
 	assert.Empty(t, copies[0].NamespaceObjects, "the copy's identity sequence and row type go with it")
 
 	assert.Equal(t, orders, copies[1].Schema)
@@ -238,6 +238,56 @@ func TestListPostgresPairsEachCopyWithItsRecord(t *testing.T) {
 	assert.Equal(t, []string{"table " + orders + ".scratch"}, copies[1].NamespaceObjects)
 	assert.Empty(t, copies[1].Dependents)
 	assert.True(t, copies[0].BlockersRead && copies[1].BlockersRead, "the list says it read what keeps each copy")
+}
+
+// A PostgreSQL target restored public.refunds from quarantine, but the
+// restore left the quarantine schema in place because someone had created a
+// table there. With the copy gone, nothing names that table as a blocker, so
+// the list shows it as an unrecorded copy rather than hiding it.
+func TestListPostgresShowsATableLeftInARestoredSchema(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_list_restored")
+	schema := quarantineRecordedPostgresCopy(t, db, "refunds", time.Now().UTC().Add(-48*time.Hour))
+	for _, stmt := range []string{
+		"CREATE TABLE " + pgx.Identifier{schema, "scratch"}.Sanitize() + " (id int)",
+		"ALTER TABLE " + pgx.Identifier{schema, "refunds"}.Sanitize() + " SET SCHEMA public",
+		"UPDATE _pending_drops.schemabot_quarantine_log SET status = 'restored' WHERE quarantine_schema = '" + schema + "'",
+	} {
+		_, err := db.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, stmt)
+	}
+
+	copies, err := ListPostgres(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, copies, 1)
+	assert.Equal(t, schema, copies[0].Schema)
+	assert.Equal(t, "scratch", copies[0].Table)
+	assert.Empty(t, copies[0].DropID, "the table is not the restored copy")
+	assert.False(t, copies[0].Recorded)
+}
+
+// A view in use reads a copy whose retention ended. The drop finds the view
+// before it runs and refuses, naming it, without waiting on the lock the
+// view's reader holds: a DROP would queue behind that reader, and every later
+// reader of the view behind the DROP, until its lock wait ran out.
+func TestDropPostgresRefusesACopyAViewReadsWithoutLockingTheView(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_drop_busy_view")
+	schema := quarantineRecordedPostgresCopy(t, db, "ledger", time.Now().UTC().Add(-8*24*time.Hour))
+	_, err := db.ExecContext(t.Context(), "CREATE VIEW public.ledger_totals AS SELECT count(*) AS n FROM "+pgx.Identifier{schema, "ledger"}.Sanitize())
+	require.NoError(t, err)
+
+	reader, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Rollback() })
+	var n int
+	require.NoError(t, reader.QueryRowContext(t.Context(), "SELECT n FROM public.ledger_totals").Scan(&n))
+
+	result, err := DropPostgres(t.Context(), db, slog.Default(), postgresDropRequest(schema, "ledger"))
+	require.ErrorIs(t, err, ErrCopyHasDependents)
+	_, refused := errors.AsType[*RefusedError](err)
+	assert.True(t, refused, "the drop is refused, not failed on a lock wait: %v", err)
+	assert.Contains(t, err.Error(), "view public.ledger_totals")
+	assert.Nil(t, result)
+	assert.Equal(t, statusQuarantined, postgresRecordStatus(t, db, schema))
 }
 
 // A PostgreSQL database that never quarantined a table has no log and no
