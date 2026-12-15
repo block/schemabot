@@ -1,0 +1,152 @@
+package pendingdrops
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"time"
+)
+
+// lockedQuarantine is what an operation on the quarantine reads and writes,
+// on a session that holds the cleanup lock, in the dialect of the target.
+// The decisions are made once, in the shared code that takes a
+// lockedQuarantine, and each engine supplies only the statements, so a MySQL
+// and a PostgreSQL quarantine in the same state are treated the same way.
+type lockedQuarantine interface {
+	// copyPresent reports whether the copy is in the quarantine.
+	copyPresent(ctx context.Context, copied Copy) (bool, error)
+	// quarantinedAt returns the time the copy's quarantine name carries, and
+	// false for a name that carries none.
+	quarantinedAt(copied Copy) (time.Time, bool)
+	// clock reads the server's clock.
+	clock(ctx context.Context) (time.Time, error)
+
+	// dropRecord reads the log's record of the copy the drop names. It
+	// returns nil when the target has no log, the log has no record of the
+	// copy, or the log predates the columns that say whether a control plane
+	// recorded a copy. It adds no column: a drop changes only the record of
+	// the copy it names.
+	dropRecord(ctx context.Context, logger *slog.Logger, req DropRequest) (*dropRecord, error)
+	// markDropped marks the record of a copy dropped, only while the record
+	// still names the drop.
+	markDropped(ctx context.Context, req DropRequest) error
+	// dropCopy drops the copy and marks its record dropped. It reports
+	// logRecordKept when the copy is gone but its record could not be
+	// marked, which a later drop reads the same.
+	dropCopy(ctx context.Context, logger *slog.Logger, req DropRequest, copied Copy) (logRecordKept bool, err error)
+}
+
+// mysqlQuarantine is the MySQL quarantine: one pending drops database for the
+// server, with every copy a table in it.
+type mysqlQuarantine struct {
+	session *lockedSession
+}
+
+// lockMySQLQuarantine takes the server's cleanup lock, as takeServerLock
+// does, and returns the quarantine on the lock's session with its release. A
+// server other than the one expectedServer names, when it names one, is
+// refused with ErrServerChanged before anything is read.
+func lockMySQLQuarantine(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation, expectedServer string) (mysqlQuarantine, func(), error) {
+	session, release, err := takeServerLock(ctx, db, logger, wait, operation)
+	if err != nil {
+		return mysqlQuarantine{}, nil, err
+	}
+	if err := checkServer(ctx, session, expectedServer, operation); err != nil {
+		release()
+		return mysqlQuarantine{}, nil, err
+	}
+	return mysqlQuarantine{session: session}, release, nil
+}
+
+func (m mysqlQuarantine) copyPresent(ctx context.Context, copied Copy) (bool, error) {
+	return serverHasTable(ctx, m.session, Database, copied.Table)
+}
+
+// quarantinedAt reads the time from the copy's table name, which carries it.
+func (m mysqlQuarantine) quarantinedAt(copied Copy) (time.Time, bool) {
+	return ParseTimestamp(copied.Table)
+}
+
+func (m mysqlQuarantine) clock(ctx context.Context) (time.Time, error) {
+	return serverClock(ctx, m.session)
+}
+
+func (m mysqlQuarantine) dropRecord(ctx context.Context, logger *slog.Logger, req DropRequest) (*dropRecord, error) {
+	return readDropRecord(ctx, m.session, logger, req)
+}
+
+func (m mysqlQuarantine) markDropped(ctx context.Context, req DropRequest) error {
+	return markDropState(ctx, m.session, req, statusDropped)
+}
+
+// dropCopy marks the record dropping, drops the table, and marks the record
+// dropped. MySQL commits a DROP TABLE on its own, so the marks around it say
+// whether a drop that a crash interrupted landed.
+func (m mysqlQuarantine) dropCopy(ctx context.Context, logger *slog.Logger, req DropRequest, _ Copy) (bool, error) {
+	if err := markDropState(ctx, m.session, req, statusDropping); err != nil {
+		return false, fmt.Errorf("mark the record of %s dropping: %w", req.copyName(), err)
+	}
+	// A plain DROP TABLE, not IF EXISTS: the copy was found under the lock,
+	// so a copy gone by now is an error to surface, not a drop to report.
+	if err := m.session.exec(ctx, "DROP TABLE %n.%n", Database, req.Table); err != nil {
+		return false, fmt.Errorf("drop %s: %w", req.copyName(), err)
+	}
+	if err := markDropState(ctx, m.session, req, statusDropped); err != nil {
+		logger.Warn("pending drops: dropped a table but could not mark its quarantine log record dropped; it still says dropping, which a later drop reads the same",
+			append(dropAttrs(req), "error", err)...)
+		return true, nil
+	}
+	return false, nil
+}
+
+// postgresQuarantine is a PostgreSQL database's quarantine: each copy keeps
+// its source table's name in a quarantine schema of its own, and the log
+// keys each record by that schema.
+type postgresQuarantine struct {
+	conn *sql.Conn
+}
+
+// lockPostgresQuarantine takes the database's cleanup lock and returns the
+// quarantine on the lock's session with its release. A PostgreSQL target
+// reports no server identity, so a caller that expects one is refused with
+// ErrServerChanged before anything is locked.
+func lockPostgresQuarantine(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation, expectedServer string) (postgresQuarantine, func(), error) {
+	if expectedServer != "" {
+		return postgresQuarantine{}, nil, fmt.Errorf("%s: expected server %s, and a PostgreSQL target reports no server identity to confirm it: %w",
+			operation, expectedServer, &RefusedError{Reason: ErrServerChanged})
+	}
+	conn, release, err := takePostgresLock(ctx, db, logger, wait, operation)
+	if err != nil {
+		return postgresQuarantine{}, nil, err
+	}
+	return postgresQuarantine{conn: conn}, release, nil
+}
+
+func (p postgresQuarantine) copyPresent(ctx context.Context, copied Copy) (bool, error) {
+	return postgresHasTable(ctx, p.conn, copied.Schema, copied.Table)
+}
+
+// quarantinedAt reads the time from the copy's quarantine schema name, which
+// carries it: the table keeps its source's name.
+func (p postgresQuarantine) quarantinedAt(copied Copy) (time.Time, bool) {
+	return ParseQuarantineSchemaTimestamp(copied.Schema)
+}
+
+func (p postgresQuarantine) clock(ctx context.Context) (time.Time, error) {
+	return postgresClock(ctx, p.conn)
+}
+
+func (p postgresQuarantine) dropRecord(ctx context.Context, logger *slog.Logger, req DropRequest) (*dropRecord, error) {
+	return readPostgresDropRecord(ctx, p.conn, logger, req)
+}
+
+func (p postgresQuarantine) markDropped(ctx context.Context, req DropRequest) error {
+	return markPostgresDropped(ctx, p.conn, req)
+}
+
+// dropCopy drops the copy, its schema and marks its record in one
+// transaction, so the record is never left saying dropping.
+func (p postgresQuarantine) dropCopy(ctx context.Context, logger *slog.Logger, req DropRequest, copied Copy) (bool, error) {
+	return false, dropPostgresCopy(ctx, p.conn, logger, req, copied)
+}

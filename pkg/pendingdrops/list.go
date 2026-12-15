@@ -75,10 +75,21 @@ func List(ctx context.Context, db *sql.DB) ([]Copy, error) {
 	if len(copies) == 0 {
 		return nil, nil
 	}
+	// The log compares copy names without regard to case, because MySQL may
+	// fold table names; information_schema reports the name as stored.
+	withRecordedSources(copies, func(copied Copy) (recordedSource, bool) {
+		source, ok := sources[strings.ToLower(copied.Table)]
+		return source, ok
+	})
+	return copies, nil
+}
+
+// withRecordedSources fills in each copy's source, apply, drop and recorded
+// mark from the log record recordOf finds for it, and orders the copies
+// newest first. A copy with no record keeps none of them.
+func withRecordedSources(copies []Copy, recordOf func(Copy) (recordedSource, bool)) {
 	for i := range copies {
-		// The log compares copy names without regard to case, because MySQL
-		// may fold table names; information_schema reports the name as stored.
-		if source, ok := sources[strings.ToLower(copies[i].Table)]; ok {
+		if source, ok := recordOf(copies[i]); ok {
 			copies[i].SourceSchema = source.schema
 			copies[i].SourceTable = source.table
 			copies[i].ApplyIdentifier = source.applyIdentifier
@@ -87,7 +98,6 @@ func List(ctx context.Context, db *sql.DB) ([]Copy, error) {
 		}
 	}
 	slices.SortFunc(copies, newestFirst)
-	return copies, nil
 }
 
 // newestFirst orders copies by when they were made, newest first, and puts the
@@ -167,6 +177,13 @@ func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource
 		return nil, fmt.Errorf("read %s.%s: %w", Database, LogTable, err)
 	}
 	defer utils.CloseAndLog(rows)
+	return scanRecordedSources(rows, strings.ToLower)
+}
+
+// scanRecordedSources reads the log records rows selects: each copy's name,
+// source schema and table, apply, drop identifier and recorded mark, keyed by
+// key of the copy's name.
+func scanRecordedSources(rows *sql.Rows, key func(string) string) (map[string]recordedSource, error) {
 	sources := make(map[string]recordedSource)
 	for rows.Next() {
 		var name string
@@ -176,7 +193,7 @@ func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource
 			return nil, fmt.Errorf("scan %s.%s record: %w", Database, LogTable, err)
 		}
 		source.dropID = dropID.String
-		sources[strings.ToLower(name)] = source
+		sources[key(name)] = source
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate %s.%s: %w", Database, LogTable, err)

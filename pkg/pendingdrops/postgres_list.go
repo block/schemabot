@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"slices"
 
 	"github.com/block/spirit/pkg/utils"
 )
@@ -27,19 +26,13 @@ func ListPostgres(ctx context.Context, db *sql.DB) ([]Copy, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i := range copies {
-		// A record is of the table that keeps its source's name. Any other
-		// table in the schema was not put there by the move, and is listed
-		// with no source, drop or recorded mark.
-		if source, ok := sources[copies[i].Schema]; ok && source.table == copies[i].Table {
-			copies[i].SourceSchema = source.schema
-			copies[i].SourceTable = source.table
-			copies[i].ApplyIdentifier = source.applyIdentifier
-			copies[i].DropID = source.dropID
-			copies[i].Recorded = source.recorded
-		}
-	}
-	slices.SortFunc(copies, newestFirst)
+	// A record is of the table that keeps its source's name. Any other table
+	// in the schema was not put there by the move, and is listed with no
+	// source, drop or recorded mark.
+	withRecordedSources(copies, func(copied Copy) (recordedSource, bool) {
+		source, ok := sources[copied.Schema]
+		return source, ok && source.table == copied.Table
+	})
 	return copies, nil
 }
 
@@ -104,22 +97,12 @@ func postgresRecordedSources(ctx context.Context, db *sql.DB) (map[string]record
 		return nil, fmt.Errorf("read %s.%s: %w", Database, LogTable, err)
 	}
 	defer utils.CloseAndLog(rows)
-	sources := make(map[string]recordedSource)
-	for rows.Next() {
-		var name string
-		var source recordedSource
-		var dropID sql.NullString
-		if err := rows.Scan(&name, &source.schema, &source.table, &source.applyIdentifier, &dropID, &source.recorded); err != nil {
-			return nil, fmt.Errorf("scan %s.%s record: %w", Database, LogTable, err)
-		}
-		source.dropID = dropID.String
-		sources[name] = source
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate %s.%s: %w", Database, LogTable, err)
-	}
-	return sources, nil
+	return scanRecordedSources(rows, identity)
 }
+
+// identity leaves a PostgreSQL name as it is: the server compares names
+// exactly.
+func identity(name string) string { return name }
 
 // postgresLogColumnOr selects column when the log has it, and otherwise
 // fallback, the value a log created before the column reads as.

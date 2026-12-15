@@ -30,62 +30,18 @@ import (
 // one is refused with ErrServerChanged rather than dropped on a server
 // nothing confirmed.
 func DropPostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest) (*DropResult, error) {
-	if err := validateDropRequest(req); err != nil {
-		return nil, err
-	}
 	if req.QuarantineSchema == "" {
 		return nil, fmt.Errorf("drop pending drop %s: quarantine schema is required", req.Table)
 	}
-	if err := checkCleanupDrops(req); err != nil {
+	if err := checkDropRequest(req); err != nil {
 		return nil, err
 	}
-	if err := validateDropRetention(req); err != nil {
-		return nil, err
-	}
-	if req.ExpectedServerIdentity != "" {
-		return nil, fmt.Errorf("drop %s: expected server %s, and a PostgreSQL target reports no server identity to confirm it: %w",
-			req.copyName(), req.ExpectedServerIdentity, &RefusedError{Reason: ErrServerChanged})
-	}
-	conn, release, err := takePostgresLock(ctx, db, logger, restoreLockWait, "drop "+req.copyName())
+	q, release, err := lockPostgresQuarantine(ctx, db, logger, restoreLockWait, "drop "+req.copyName(), req.ExpectedServerIdentity)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-
-	record, err := readPostgresDropRecord(ctx, conn, logger, req)
-	if err != nil {
-		return nil, err
-	}
-	present, err := postgresHasTable(ctx, conn, req.QuarantineSchema, req.Table)
-	if err != nil {
-		return nil, err
-	}
-	if !present {
-		return copyGone(ctx, logger, req, record, func(ctx context.Context) error {
-			return markPostgresDropped(ctx, conn, req)
-		})
-	}
-	quarantinedAt, aged := ParseQuarantineSchemaTimestamp(req.QuarantineSchema)
-	if err := checkDroppable(ctx, req, record, quarantinedAt, aged, func(ctx context.Context) (time.Time, error) {
-		return postgresClock(ctx, conn)
-	}); err != nil {
-		return nil, err
-	}
-	if err := dropPostgresCopy(ctx, conn, logger, req, record.copied); err != nil {
-		return nil, err
-	}
-	logger.Info("pending drops: dropped an expired quarantined table",
-		"database", req.Database,
-		"environment", req.Environment,
-		"drop_id", req.DropID,
-		"quarantine_schema", req.QuarantineSchema,
-		"quarantine_table", req.Table,
-		"source_schema", record.copied.SourceSchema,
-		"source_table", record.copied.SourceTable,
-		"apply_id", record.copied.ApplyIdentifier,
-		"retention", req.Retention,
-	)
-	return &DropResult{Copy: record.copied}, nil
+	return dropUnderLock(ctx, logger, req, q)
 }
 
 // readPostgresDropRecord reads the quarantine log's record of the copy's
