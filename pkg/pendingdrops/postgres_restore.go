@@ -220,15 +220,56 @@ func dropEmptiedQuarantineSchema(ctx context.Context, tx *sql.Tx, logger *slog.L
 	return nil
 }
 
-// postgresNameTaken reports whether schema holds a relation named name, of
-// any kind: a table, view, index or sequence of the name would each stop the
-// copy from moving back.
-func postgresNameTaken(ctx context.Context, s postgresSession, schema, name string) (bool, error) {
-	var taken bool
-	if err := s.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c
+// postgresNameTaken returns the object in the copy's source schema whose name
+// the copy needs, as "relation <schema>.<name>" or "type <schema>.<name>", or
+// "" when the copy can move back. ALTER TABLE ... SET SCHEMA moves the table
+// with its indexes, its owned sequences, and its row type and that type's
+// array type, and refuses if the source schema holds any of their names: a
+// relation of any kind under the table's, an index's or a sequence's name,
+// or a type, such as an enum, under a type's.
+func postgresNameTaken(ctx context.Context, s postgresSession, copied Copy) (string, error) {
+	var kind, name string
+	err := s.QueryRowContext(ctx, `WITH copy AS (
+	SELECT c.oid, c.reltype FROM pg_catalog.pg_class AS c
+	JOIN pg_catalog.pg_namespace AS n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+	WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2
+), moving_relations AS (
+	SELECT c.relname FROM pg_catalog.pg_class AS c JOIN copy ON c.oid OPERATOR(pg_catalog.=) copy.oid
+	UNION ALL
+	SELECT i.relname FROM pg_catalog.pg_index AS x
+	JOIN copy ON x.indrelid OPERATOR(pg_catalog.=) copy.oid
+	JOIN pg_catalog.pg_class AS i ON i.oid OPERATOR(pg_catalog.=) x.indexrelid
+	UNION ALL
+	SELECT q.relname FROM pg_catalog.pg_depend AS d
+	JOIN copy ON d.refobjid OPERATOR(pg_catalog.=) copy.oid
+	JOIN pg_catalog.pg_class AS q ON q.oid OPERATOR(pg_catalog.=) d.objid
+	WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+	  AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+	  AND (d.deptype OPERATOR(pg_catalog.=) 'a' OR d.deptype OPERATOR(pg_catalog.=) 'i')
+	  AND q.relkind OPERATOR(pg_catalog.=) 'S'
+), moving_types AS (
+	SELECT t.typname FROM pg_catalog.pg_type AS t JOIN copy ON t.oid OPERATOR(pg_catalog.=) copy.reltype
+	UNION ALL
+	SELECT a.typname FROM pg_catalog.pg_type AS t
+	JOIN copy ON t.oid OPERATOR(pg_catalog.=) copy.reltype
+	JOIN pg_catalog.pg_type AS a ON a.oid OPERATOR(pg_catalog.=) t.typarray
+)
+SELECT 'relation', c.relname FROM pg_catalog.pg_class AS c
 JOIN pg_catalog.pg_namespace AS n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
-WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2)`, schema, name).Scan(&taken); err != nil {
-		return false, fmt.Errorf("look up %s.%s: %w", schema, name, err)
+JOIN moving_relations AS m ON m.relname OPERATOR(pg_catalog.=) c.relname
+WHERE n.nspname OPERATOR(pg_catalog.=) $3
+UNION ALL
+SELECT 'type', t.typname FROM pg_catalog.pg_type AS t
+JOIN pg_catalog.pg_namespace AS n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace
+JOIN moving_types AS m ON m.typname OPERATOR(pg_catalog.=) t.typname
+WHERE n.nspname OPERATOR(pg_catalog.=) $3
+ORDER BY 1, 2
+LIMIT 1`, copied.Schema, copied.Table, copied.SourceSchema).Scan(&kind, &name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
 	}
-	return taken, nil
+	if err != nil {
+		return "", fmt.Errorf("look up the names %s.%s needs in schema %s: %w", copied.Schema, copied.Table, copied.SourceSchema, err)
+	}
+	return fmt.Sprintf("%s %s.%s", kind, copied.SourceSchema, name), nil
 }

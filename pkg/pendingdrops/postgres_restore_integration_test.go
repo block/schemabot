@@ -118,8 +118,9 @@ func TestRestorePostgresLeavesSchemasItDoesNotCover(t *testing.T) {
 
 // A restore refuses, moving nothing, when the database holds no copy of the
 // drop, the copies are not the ones the caller checked, a schema holds two
-// copies, a source schema is gone, or a relation already has the source's
-// name. Every copy is checked before any moves, so a refusal on the second
+// copies, a source schema is gone, or the source schema already holds a name
+// the copy needs: the table's own, one of its indexes' or sequences', or its
+// row type's. Every copy is checked before any moves, so a refusal on the second
 // copy leaves the first in quarantine too.
 func TestRestorePostgresRefusals(t *testing.T) {
 	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_restore_refusals")
@@ -154,6 +155,24 @@ func TestRestorePostgresRefusals(t *testing.T) {
 			require.NoError(t, err)
 			return []string{first, second}
 		}, reason: ErrSourceTableExists},
+		{name: "an index has the name of the copy's index", table: "indexed", setup: func(t *testing.T, dropID string) []string {
+			schema := quarantinePostgresDrop(t, db, dropID, "shop", "indexed", at)
+			_, err := db.ExecContext(t.Context(), "CREATE TABLE shop.neighbor (id int); CREATE INDEX indexed_pkey ON shop.neighbor (id)")
+			require.NoError(t, err)
+			return []string{schema}
+		}, reason: ErrSourceTableExists},
+		{name: "a sequence has the name of the copy's sequence", table: "sequenced", setup: func(t *testing.T, dropID string) []string {
+			schema := quarantinePostgresDrop(t, db, dropID, "shop", "sequenced", at)
+			_, err := db.ExecContext(t.Context(), "CREATE SEQUENCE shop.sequenced_id_seq")
+			require.NoError(t, err)
+			return []string{schema}
+		}, reason: ErrSourceTableExists},
+		{name: "an enum has the name of the copy's row type", table: "typed", setup: func(t *testing.T, dropID string) []string {
+			schema := quarantinePostgresDrop(t, db, dropID, "shop", "typed", at)
+			_, err := db.ExecContext(t.Context(), "CREATE TYPE shop.typed AS ENUM ('a')")
+			require.NoError(t, err)
+			return []string{schema}
+		}, reason: ErrSourceTableExists},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -171,6 +190,43 @@ func TestRestorePostgresRefusals(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A drop moved public.ledger and shop.ledger into quarantine, and a long
+// reader holds shop's copy. The restore moves public's copy back, then waits
+// past its lock bound on shop's and fails. The whole restore rolls back: both
+// tables stay in their quarantine schemas with their records unmarked, and
+// public.ledger does not exist. A retry once the reader is done moves both
+// back.
+func TestRestorePostgresRollsBackEveryMoveWhenOneFails(t *testing.T) {
+	_, db := testutil.StartSharedPostgres(t, "pending_drops_pg_restore_rollback")
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	dropID := engine.PendingDropID("apply-restore", "app", "ledger")
+	public := quarantinePostgresDrop(t, db, dropID, "public", "ledger", at)
+	shop := quarantinePostgresDrop(t, db, dropID, "shop", "ledger", at)
+
+	reader, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	var rows int
+	require.NoError(t, reader.QueryRowContext(t.Context(), "SELECT count(*) FROM "+pgx.Identifier{shop, "ledger"}.Sanitize()).Scan(&rows))
+
+	_, err = RestorePostgres(t.Context(), db, slog.Default(), postgresRestoreRequest(dropID, public, shop))
+	require.ErrorContains(t, err, "lock timeout")
+	for _, schema := range []string{public, shop} {
+		assert.True(t, schemaExists(t, db, schema), "the copy in %s stays in quarantine", schema)
+		assert.Equal(t, statusQuarantined, postgresRecordStatus(t, db, schema), "a restore that rolled back marks nothing")
+	}
+	assert.Equal(t, "kept in public", noteIn(t, db, public, "ledger"), "the first move rolled back with the second")
+	var restored *string
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT pg_catalog.to_regclass('public.ledger')::text").Scan(&restored))
+	assert.Nil(t, restored, "public.ledger does not exist")
+
+	require.NoError(t, reader.Rollback())
+	retried, err := RestorePostgres(t.Context(), db, slog.Default(), postgresRestoreRequest(dropID, public, shop))
+	require.NoError(t, err)
+	assert.Len(t, retried.Copies, 2)
+	assert.Equal(t, "kept in public", noteIn(t, db, "public", "ledger"))
+	assert.Equal(t, "kept in shop", noteIn(t, db, "shop", "ledger"))
 }
 
 // A quarantine schema that also holds an object the quarantine did not put

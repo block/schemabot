@@ -72,9 +72,9 @@ type lockedQuarantine interface {
 	restoreRecords(ctx context.Context, logger *slog.Logger, req RestoreRequest) ([]restoreRecord, error)
 	// schemaPresent reports whether the server has the schema.
 	schemaPresent(ctx context.Context, schema string) (bool, error)
-	// nameTaken reports whether schema holds an object named name that
-	// moving a copy back to that name would collide with.
-	nameTaken(ctx context.Context, schema, name string) (bool, error)
+	// nameTaken returns the object in the copy's source schema whose name
+	// moving the copy back would collide with, or "" if there is none.
+	nameTaken(ctx context.Context, copied Copy) (string, error)
 	// checkedName is the name a restore check reports a copy by, as the
 	// server compares names.
 	checkedName(copied Copy) string
@@ -202,9 +202,14 @@ func (m mysqlQuarantine) schemaPresent(ctx context.Context, schema string) (bool
 }
 
 // nameTaken probes the table itself: RENAME TABLE refuses a name any table
-// or view of the schema holds.
-func (m mysqlQuarantine) nameTaken(ctx context.Context, schema, name string) (bool, error) {
-	return serverHasTable(ctx, m.session, schema, name)
+// or view of the schema holds. A MySQL index's name belongs to its table, so
+// the table's name is the only one the copy needs.
+func (m mysqlQuarantine) nameTaken(ctx context.Context, copied Copy) (string, error) {
+	taken, err := serverHasTable(ctx, m.session, copied.SourceSchema, copied.SourceTable)
+	if err != nil || !taken {
+		return "", err
+	}
+	return fmt.Sprintf("table %s.%s", copied.SourceSchema, copied.SourceTable), nil
 }
 
 // checkedName is the copy's table name, folded: MySQL may fold table names,
@@ -302,8 +307,8 @@ func (p postgresQuarantine) schemaPresent(ctx context.Context, schema string) (b
 	return found, nil
 }
 
-func (p postgresQuarantine) nameTaken(ctx context.Context, schema, name string) (bool, error) {
-	return postgresNameTaken(ctx, p.session, schema, name)
+func (p postgresQuarantine) nameTaken(ctx context.Context, copied Copy) (string, error) {
+	return postgresNameTaken(ctx, p.session, copied)
 }
 
 // checkedName is the copy's quarantine schema, which names a PostgreSQL copy:

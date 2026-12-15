@@ -36,10 +36,10 @@ var (
 	ErrDuplicateCopies = errors.New("the schema holds more than one copy of the drop")
 	// ErrSourceSchemaMissing means the schema a copy came from is gone.
 	ErrSourceSchemaMissing = errors.New("the source schema does not exist")
-	// ErrSourceTableExists means a table already holds a copy's source name,
-	// so the rename would fail and the existing table must be dealt with
-	// first.
-	ErrSourceTableExists = errors.New("a table with the source name already exists")
+	// ErrSourceTableExists means the source schema already holds a name the
+	// copy needs to move back, its own or one that moves with it, so the move
+	// would fail and the object holding the name must be dealt with first.
+	ErrSourceTableExists = errors.New("the source schema already holds a name the restored table needs")
 	// ErrCleanupRunning means another pending drops operation held the
 	// server lock for the whole wait.
 	ErrCleanupRunning = errors.New("another pending drops operation holds the server lock")
@@ -254,12 +254,13 @@ func checkRestorable(ctx context.Context, logger *slog.Logger, req RestoreReques
 		if !found {
 			return nil, landedRestores{}, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Copy: copied, Reason: ErrSourceSchemaMissing})
 		}
-		taken, err := q.nameTaken(ctx, copied.SourceSchema, copied.SourceTable)
+		taken, err := q.nameTaken(ctx, copied)
 		if err != nil {
 			return nil, landedRestores{}, err
 		}
-		if taken {
-			return nil, landedRestores{}, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Copy: copied, Reason: ErrSourceTableExists})
+		if taken != "" {
+			return nil, landedRestores{}, fmt.Errorf("restore %s: %w", req.DropID,
+				&RefusedError{Copy: copied, Reason: fmt.Errorf("%w: %s", ErrSourceTableExists, taken)})
 		}
 	}
 	return copies, landed, nil
