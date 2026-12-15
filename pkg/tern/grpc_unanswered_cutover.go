@@ -16,9 +16,11 @@ import (
 // cutover durably before it answers, so a call that ended with no answer
 // (isAmbiguousRemoteCallError), with a dropped connection (Unavailable), or
 // with a server error (Internal) can follow a cutover that was queued. Its
-// handler reports every failure it hits as Internal, including one that comes
+// handler reports a storage failure as Internal, including one that comes
 // after the request was recorded, so Internal proves nothing about this call
-// either way. A definite refusal arrives as an answer with Accepted false.
+// either way. A definite refusal arrives as an answer with Accepted false, or
+// as NotFound or FailedPrecondition when the data plane has no such apply or
+// it belongs to another database.
 func isCutoverOutcomeUnknownError(err error) bool {
 	if isAmbiguousRemoteCallError(err) {
 		return true
@@ -30,7 +32,7 @@ func isCutoverOutcomeUnknownError(err error) bool {
 // remoteCutoverOutcomeUnconfirmedMessage answers a cutover request whose send
 // to the data plane was still unanswered when the window closed. It does not
 // claim the cutover failed.
-var remoteCutoverOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the cutover: the data plane did not answer for %d minutes after it was sent. The schema change's progress shows whether it ran. If it is still waiting for cutover, run cutover again.", int(cutoverOutcomeUnknownWindow.Minutes()))
+var remoteCutoverOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the cutover: the data plane had not confirmed it %d minutes after it was sent. The schema change's progress shows whether it ran. If it is still waiting for cutover, run cutover again.", int(cutoverOutcomeUnknownWindow.Minutes()))
 
 // unansweredRemoteCutover is a cutover send that ended without a verdict.
 type unansweredRemoteCutover struct {
@@ -41,8 +43,10 @@ type unansweredRemoteCutover struct {
 	operationID int64
 	remoteID    string
 	// fail settles the request as failed with the reason once the window has
-	// closed.
-	fail func(reason string) error
+	// closed. It settles only the revision the drive evaluated, and settled
+	// reports whether it did: a row re-armed for a newer command is left to
+	// that command's drive.
+	fail func(reason string) (settled bool, err error)
 }
 
 // holdUnansweredRemoteCutover keeps a cutover request pending after a send
@@ -65,8 +69,12 @@ func (c *GRPCClient) holdUnansweredRemoteCutover(ctx context.Context, send unans
 	if !settle {
 		return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: outcome unknown, request left pending: %w", apply.ApplyIdentifier, send.remoteID, sendErr)
 	}
-	if err := send.fail(remoteCutoverOutcomeUnconfirmedMessage); err != nil {
-		return err
+	settled, err := send.fail(remoteCutoverOutcomeUnconfirmedMessage)
+	if err != nil {
+		return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: settle the request as unconfirmed: %w", apply.ApplyIdentifier, send.remoteID, err)
+	}
+	if !settled {
+		return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: outcome unknown, and the request was settled or re-armed by another command: %w", apply.ApplyIdentifier, send.remoteID, sendErr)
 	}
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, remoteCutoverOutcomeUnconfirmedMessage, "", "")
 	return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %s", apply.ApplyIdentifier, send.remoteID, remoteCutoverOutcomeUnconfirmedMessage)

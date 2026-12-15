@@ -174,7 +174,7 @@ func (c *LocalClient) resolveControlApply(ctx context.Context, applyID, operatio
 		if err := c.guardDriveScope(apply); err != nil {
 			c.logger.Warn(operation+" rejected because the apply belongs to another database",
 				append(apply.LogAttrs(), "client_database", c.config.Database)...)
-			return nil, fmt.Errorf("%s refused: %w", operation, err)
+			return nil, fmt.Errorf("%s refused: %w", operation, applyOutOfScopeError{err})
 		}
 		return apply, nil
 	}

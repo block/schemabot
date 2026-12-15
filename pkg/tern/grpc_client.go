@@ -1122,6 +1122,10 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 		Environment:      apply.Environment,
 		Caller:           controlReq.RequestedBy,
 		ApplyOperationId: remoteOperationID,
+		// The command id makes a re-send after a lost answer the same command
+		// on the data plane, which answers it with the outcome it settled
+		// rather than recording it again (CO-2).
+		CommandId: remoteCutoverCommandID(controlReq),
 	})
 	// Each branch where the data plane did not take the cutover restores the
 	// pre-cutover state before failing the request; if the restore write fails,
@@ -1137,8 +1141,11 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 			// effect while the swap may already be under way.
 			return c.holdUnansweredRemoteCutover(ctx, unansweredRemoteCutover{
 				apply: apply, request: controlReq, operationID: scope.applyOperationID, remoteID: remoteID,
-				fail: func(reason string) error {
-					return failUnacceptedCutoverRequest(ctx, c.storage, apply, preCutoverState, reason, logger, remoteID)
+				fail: func(reason string) (bool, error) {
+					if err := restoreApplyStateAfterUnacceptedCutover(ctx, c.storage, apply, preCutoverState, logger); err != nil {
+						return false, err
+					}
+					return settleControlRequestRevisionIfCurrent(ctx, c.storage, logger, apply, controlReq, storage.ControlRequestFailed, reason, remoteID)
 				},
 			}, err)
 		}
