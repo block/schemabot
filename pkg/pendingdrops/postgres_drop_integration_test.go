@@ -4,6 +4,7 @@ package pendingdrops
 
 import (
 	"database/sql"
+	"errors"
 	"log/slog"
 	"slices"
 	"testing"
@@ -47,9 +48,8 @@ func postgresDropRequest(schema, table string) DropRequest {
 
 func postgresRecordStatus(t *testing.T, db *sql.DB, schema string) string {
 	t.Helper()
-	var status string
-	require.NoError(t, db.QueryRowContext(t.Context(),
-		"SELECT status FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", schema).Scan(&status))
+	status := postgresRecordStatusIfAny(t, db, schema)
+	require.NotEmpty(t, status, "the log holds a record of schema %s", schema)
 	return status
 }
 
@@ -125,6 +125,14 @@ func TestDropPostgresRefusals(t *testing.T) {
 			_, err = db.ExecContext(t.Context(), "CREATE TABLE "+pgx.Identifier{schema, "replacement"}.Sanitize()+" (id int)")
 			require.NoError(t, err)
 		}, change: func(req *DropRequest) { req.Table = "replacement" }, reason: ErrRecordChanged},
+		{name: "schema holds a view", table: "viewed", at: expired, setup: func(t *testing.T, schema string) {
+			_, err := db.ExecContext(t.Context(), "CREATE VIEW "+pgx.Identifier{schema, "constant"}.Sanitize()+" AS SELECT 1 AS one")
+			require.NoError(t, err)
+		}, reason: ErrQuarantineSchemaHoldsOtherObjects},
+		{name: "a view depends on the copy", table: "depended", at: expired, setup: func(t *testing.T, schema string) {
+			_, err := db.ExecContext(t.Context(), "CREATE VIEW public.depended_view AS SELECT * FROM "+pgx.Identifier{schema, "depended"}.Sanitize())
+			require.NoError(t, err)
+		}, reason: ErrCopyHasDependents},
 		{name: "no record", table: "unlogged", at: expired, setup: func(t *testing.T, schema string) {
 			_, err := db.ExecContext(t.Context(), "DELETE FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", schema)
 			require.NoError(t, err)
@@ -144,6 +152,8 @@ func TestDropPostgresRefusals(t *testing.T) {
 
 			result, err := DropPostgres(t.Context(), db, slog.Default(), req)
 			require.ErrorIs(t, err, tt.reason)
+			_, refused := errors.AsType[*RefusedError](err)
+			assert.True(t, refused, "the drop is refused, not failed: %v", err)
 			assert.Nil(t, result)
 			assert.Equal(t, before, postgresRecordStatusIfAny(t, db, schema), "a refused drop leaves the record as it was")
 		})
@@ -157,7 +167,7 @@ func postgresRecordStatusIfAny(t *testing.T, db *sql.DB, schema string) string {
 	var status string
 	err := db.QueryRowContext(t.Context(),
 		"SELECT status FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", schema).Scan(&status)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return ""
 	}
 	require.NoError(t, err)

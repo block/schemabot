@@ -221,9 +221,9 @@ func validateDropRequest(req DropRequest) error {
 	case req.Table == "":
 		return errors.New("drop pending drop: quarantine table is required")
 	case req.DropID == "":
-		return fmt.Errorf("drop pending drop %s.%s: drop identifier is required", Database, req.Table)
+		return fmt.Errorf("drop pending drop %s: drop identifier is required", req.copyName())
 	case req.SourceSchema == "":
-		return fmt.Errorf("drop pending drop %s.%s: source schema is required", Database, req.Table)
+		return fmt.Errorf("drop pending drop %s: source schema is required", req.copyName())
 	}
 	return nil
 }

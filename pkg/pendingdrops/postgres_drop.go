@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // DropPostgres drops one expired copy from a PostgreSQL database's quarantine,
@@ -20,8 +21,10 @@ import (
 // PostgreSQL drops the table, drops its quarantine schema and marks the
 // record dropped in one transaction, so a record never says dropping: the
 // drop and its mark land together or not at all. A schema that now holds
-// anything besides the copy is refused, as the cleaner refuses it, so a drop
-// never removes an object the quarantine did not put there.
+// anything besides the copy is refused with
+// ErrQuarantineSchemaHoldsOtherObjects, and a copy another object depends on
+// with ErrCopyHasDependents, so a drop never removes an object the
+// quarantine did not put there.
 //
 // A PostgreSQL target reports no server identity, so a request that expects
 // one is refused with ErrServerChanged rather than dropped on a server
@@ -68,7 +71,7 @@ func DropPostgres(ctx context.Context, db *sql.DB, logger *slog.Logger, req Drop
 	}); err != nil {
 		return nil, err
 	}
-	if err := dropPostgresCopy(ctx, conn, logger, req); err != nil {
+	if err := dropPostgresCopy(ctx, conn, logger, req, record.copied); err != nil {
 		return nil, err
 	}
 	logger.Info("pending drops: dropped an expired quarantined table",
@@ -137,13 +140,28 @@ func readPostgresDropRecord(ctx context.Context, s postgresSession, logger *slog
 	return &record, nil
 }
 
+// ErrCopyHasDependents means another object, such as a view, depends on a
+// quarantined copy, so dropping it would remove or break that object.
+var ErrCopyHasDependents = errors.New("another object depends on the quarantined copy")
+
+// sqlstateDependentObjectsStillExist is what a DROP without CASCADE returns
+// when another object depends on what it drops.
+const sqlstateDependentObjectsStillExist = "2BP01"
+
+// hasDependentObjects reports whether err is a DROP refused because another
+// object depends on what it drops.
+func hasDependentObjects(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == sqlstateDependentObjectsStillExist
+}
+
 // dropPostgresCopy drops the copy, its quarantine schema, and marks its
 // record dropped, in one transaction on the session that holds the cleanup
 // lock. The mark changes the record only while it still names the drop, so a
 // record another writer changed rolls the drop back. Lock waits are bounded,
 // so a drop behind a long reader of the copy fails instead of queuing every
 // later query on the table behind it.
-func dropPostgresCopy(ctx context.Context, conn *sql.Conn, logger *slog.Logger, req DropRequest) (err error) {
+func dropPostgresCopy(ctx context.Context, conn *sql.Conn, logger *slog.Logger, req DropRequest, copied Copy) (err error) {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin the drop of %s: %w", req.copyName(), err)
@@ -165,14 +183,24 @@ func dropPostgresCopy(ctx context.Context, conn *sql.Conn, logger *slog.Logger, 
 		return err
 	}
 	if len(tables) != 1 || tables[0] != req.Table {
-		return fmt.Errorf("drop %s: %w: schema %s holds tables %v", req.copyName(), ErrQuarantineSchemaHoldsOtherObjects, req.QuarantineSchema, tables)
+		return fmt.Errorf("drop %s: schema %s holds tables %v: %w", req.copyName(), req.QuarantineSchema, tables,
+			&RefusedError{Copy: copied, Reason: ErrQuarantineSchemaHoldsOtherObjects})
 	}
 	// A plain DROP TABLE, not IF EXISTS: the copy was found under the lock,
 	// so a copy gone by now is an error to surface, not a drop to report.
+	// Neither drop cascades: an object that depends on the copy, or any
+	// object besides it in its schema, fails the drop, which is refused.
 	if _, err := tx.ExecContext(ctx, "DROP TABLE "+pgx.Identifier{req.QuarantineSchema, req.Table}.Sanitize()); err != nil {
+		if hasDependentObjects(err) {
+			return fmt.Errorf("drop %s: another object depends on it: %w: %w", req.copyName(), &RefusedError{Copy: copied, Reason: ErrCopyHasDependents}, err)
+		}
 		return fmt.Errorf("drop %s: %w", req.copyName(), err)
 	}
 	if _, err := tx.ExecContext(ctx, "DROP SCHEMA "+pgx.Identifier{req.QuarantineSchema}.Sanitize()); err != nil {
+		if hasDependentObjects(err) {
+			return fmt.Errorf("drop quarantine schema %s: it holds objects besides %s: %w: %w", req.QuarantineSchema, req.Table,
+				&RefusedError{Copy: copied, Reason: ErrQuarantineSchemaHoldsOtherObjects}, err)
+		}
 		return fmt.Errorf("drop quarantine schema %s: %w", req.QuarantineSchema, err)
 	}
 	if err := markPostgresDropped(ctx, tx, req); err != nil {
