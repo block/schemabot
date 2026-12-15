@@ -368,12 +368,13 @@ the drop's lease and asks each due copy's target to drop it. The target checks
 the age again by its own clock, so a control plane whose clock runs ahead
 drops nothing early.
 
-The cleaners skip a recorded copy, so its control plane's driver is the only
-thing that expires it. If that control plane later sets
-`pending_drops.enabled: false`, its driver stops. If the target's deployment
-later sets `cleanup_enabled: false`, the target refuses every drop. Either way
-the recorded copies stay on the target, costing disk but never data. Turn the
-setting back on and they expire once they are next due, or drop them by hand.
+A recorded copy's control plane is the only thing that expires it. If that
+control plane later sets `pending_drops.enabled: false`, its driver stops. If
+the target's deployment later sets `pending_drops.enabled: false`, the target
+refuses every drop. Either way the recorded copies stay on the target, costing
+disk but never data. Turn the setting back on and they expire once they are
+next due, or drop them by hand as described in
+[Copies SchemaBot does not expire](#copies-schemabot-does-not-expire).
 
 Each answer is recorded on the copy. A dropped copy is recorded `dropped`. A
 copy a restore renamed back to its source is recorded `restored`, and is never
