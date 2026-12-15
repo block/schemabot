@@ -250,7 +250,7 @@ func (e *invalidConfigError) Unwrap() []error { return []error{ErrInvalidConfig,
 // A file GitHub failed to serve with any other error is a *ConfigReadError,
 // which a retry can fix, and never matches ErrInvalidConfig.
 func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath, ref string) (*SchemabotConfig, error) {
-	content, err := ic.FetchFileContent(ctx, repo, configPath, ref)
+	content, err := ic.fetchConfigContent(ctx, repo, configPath, ref)
 	if err != nil {
 		if IsNotFoundError(err) {
 			return nil, ErrNoConfig
@@ -293,6 +293,100 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 	}
 
 	return &config, nil
+}
+
+// fetchConfigContent reads the file at configPath on ref. Once a read at a
+// full commit SHA has returned a file, a later read of the same path at the
+// same commit is served from the installation's blob cache without a request.
+// A file GitHub did not return, missing or failed, is read again every time:
+// GitHub can briefly answer not-found for a commit it has just received.
+//
+// Callers that miss on the same path at the same full commit SHA at the same
+// time share one read, which answers each of them alike, so overlapping
+// deliveries on one head send one request. Each caller returns its own
+// context's error as soon as that context ends, and the read continues for
+// the others.
+func (ic *InstallationClient) fetchConfigContent(ctx context.Context, repo, configPath, ref string) (string, error) {
+	if content, ok := ic.indexedConfigContent(repo, configPath, ref); ok {
+		return content, nil
+	}
+	if !fullObjectSHA.MatchString(ref) {
+		// A branch name or short SHA can name another commit by the time a
+		// second caller reads it, so its reads are not shared.
+		return ic.readConfigContent(ctx, repo, configPath, ref)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	flight := ic.configReads.DoChan(repo+"\x00"+ref+"\x00"+configPath, func() (any, error) {
+		// A read may have landed between the first miss and the start of
+		// this flight.
+		if content, ok := ic.indexedConfigContent(repo, configPath, ref); ok {
+			return content, nil
+		}
+		// The read is detached from the caller that started it, so its giving
+		// up does not fail the others, and it is capped at sharedFetchTimeout.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedFetchTimeout)
+		defer cancel()
+		content, err := ic.readConfigContent(fetchCtx, repo, configPath, ref)
+		if err != nil {
+			return nil, sharedReadError(fetchCtx, err)
+		}
+		return content, nil
+	})
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case result := <-flight:
+		if result.Err != nil {
+			return "", result.Err
+		}
+		return result.Val.(string), nil
+	}
+}
+
+// indexedConfigContent returns the content of the blob the index records for
+// configPath at ref, when the blob cache still holds it.
+func (ic *InstallationClient) indexedConfigContent(repo, configPath, ref string) (string, bool) {
+	sha, ok := ic.configBlobs.get(repo, ref, configPath)
+	if !ok {
+		return "", false
+	}
+	content, ok := ic.blobs.get(repo, sha)
+	if !ok {
+		ic.logger.Debug("config blob left the blob cache; reading the config from GitHub again",
+			"repo", repo, "ref", ref, "path", configPath, "blob_sha", sha)
+	}
+	return content, ok
+}
+
+// readConfigContent reads the file at configPath on ref from GitHub and
+// records it for later reads at that commit when its content is the blob
+// GitHub reported.
+func (ic *InstallationClient) readConfigContent(ctx context.Context, repo, configPath, ref string) (string, error) {
+	result, err := ic.getRepositoryContents(ctx, repo, configPath, ref, "fetch file content")
+	if err != nil {
+		return "", err
+	}
+	if result.fileContent == nil {
+		return "", fmt.Errorf("file not found: %s", configPath)
+	}
+	content, err := result.fileContent.GetContent()
+	if err != nil {
+		return "", fmt.Errorf("decode file content: %w", err)
+	}
+	// The path is indexed only under the blob its content hashes to. A
+	// reported SHA that names other content could already be in the blob
+	// cache as another file, which a later read would then return.
+	sha := result.fileContent.GetSHA()
+	if !isBlobContent(sha, content) {
+		ic.logger.Debug("config content does not hash to the blob SHA GitHub reported; reading it from GitHub every time",
+			"repo", repo, "ref", ref, "path", configPath, "blob_sha", sha)
+		return content, nil
+	}
+	ic.blobs.put(repo, sha, content)
+	ic.configBlobs.put(repo, ref, configPath, sha)
+	return content, nil
 }
 
 // FindAllConfigsResult contains both valid and invalid config information.
