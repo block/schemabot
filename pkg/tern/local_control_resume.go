@@ -36,15 +36,28 @@ func (c *LocalClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ter
 	if err != nil {
 		return nil, fmt.Errorf("marshal start control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	_, alreadyPending, err := controlStore.RequestPending(ctx, &storage.ApplyControlRequest{
+	existing, alreadyPending, err := recordControlCommand(ctx, controlStore, &storage.ApplyControlRequest{
 		ApplyID:     apply.ID,
 		Operation:   storage.ControlOperationStart,
 		Status:      storage.ControlRequestPending,
 		RequestedBy: controlRequestRequester(req.Caller),
 		Metadata:    metadata,
-	})
+	}, req.GetCommandId())
 	if err != nil {
 		return nil, fmt.Errorf("record start control request for apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	if existing != nil && existing.Status != storage.ControlRequestPending {
+		// A re-send of a start the apply's drives already settled is answered
+		// with that outcome. Recording it again would retry a start that
+		// failed without the operator asking.
+		if existing.Status == storage.ControlRequestFailed {
+			c.logger.Info("start command already failed; answering the re-send with its failure",
+				append(apply.LogAttrs(), "command_id", req.GetCommandId(), "error_message", existing.ErrorMessage)...)
+			return &ternv1.StartResponse{Accepted: false, ErrorMessage: existing.ErrorMessage}, nil
+		}
+		c.logger.Debug("start command already completed; answering the re-send as accepted",
+			append(apply.LogAttrs(), "command_id", req.GetCommandId())...)
+		return &ternv1.StartResponse{Accepted: true, StartedCount: startedCount, SkippedCount: skippedCount}, nil
 	}
 	if alreadyPending {
 		c.logger.Info("start request already pending for apply owner",
