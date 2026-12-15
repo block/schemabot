@@ -94,10 +94,7 @@ type DropRequest struct {
 // copyName names the copy the request is about, the way the logs and
 // refusals name it.
 func (r DropRequest) copyName() string {
-	if r.QuarantineSchema != "" {
-		return r.QuarantineSchema + "." + r.Table
-	}
-	return Database + "." + r.Table
+	return Copy{Schema: r.QuarantineSchema, Table: r.Table}.name()
 }
 
 // quarantined is the copy the request names, as the quarantine holds it.

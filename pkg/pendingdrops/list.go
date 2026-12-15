@@ -41,6 +41,16 @@ type Copy struct {
 	Recorded bool
 }
 
+// name names the copy the way logs and refusals name it: its quarantine
+// schema and table for a PostgreSQL copy, and its table in the pending drops
+// database otherwise.
+func (c Copy) name() string {
+	if c.Schema != "" {
+		return c.Schema + "." + c.Table
+	}
+	return Database + "." + c.Table
+}
+
 // ExpiresAt is when the copy's retention ends. It is zero for a copy whose
 // name carries no timestamp, which SchemaBot never drops, and for an unknown
 // retention.

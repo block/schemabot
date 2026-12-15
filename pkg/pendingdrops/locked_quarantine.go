@@ -22,6 +22,32 @@ type lockedQuarantine interface {
 	// clock reads the server's clock.
 	clock(ctx context.Context) (time.Time, error)
 
+	// settleRecords reads every quarantine log record of the move the
+	// request names, after adding any column a log created before it lacks.
+	// It returns none when the target has no log.
+	settleRecords(ctx context.Context, logger *slog.Logger, req SettleRequest) ([]settleRecord, error)
+	// sourcePresent reports whether the source table exists, waiting for a
+	// move in flight on it to end.
+	sourcePresent(ctx context.Context, schema, table string) (bool, error)
+	// markRecorded marks the record of a landed move recorded, and refuses
+	// with ErrRecordChanged when the record no longer names the move as
+	// quarantined.
+	markRecorded(ctx context.Context, req SettleRequest, record settleRecord) error
+	// fence fences a move that has not run: it marks each of records fenced,
+	// or writes one fenced record when there are none.
+	fence(ctx context.Context, logger *slog.Logger, req SettleRequest, records []settleRecord) error
+
+	// logReadyForPrune reports whether the target has a quarantine log with
+	// the columns that say which drop a record belongs to and whether a
+	// control plane recorded it.
+	logReadyForPrune(ctx context.Context, logger *slog.Logger, req PruneRequest) (bool, error)
+	// readPruneRecord reads the log's record of the copy, or nil when it has
+	// none.
+	readPruneRecord(ctx context.Context, record PruneRecord) (*pruneRecordRow, error)
+	// deletePruneRecord deletes the record only while it still says what row
+	// read, and reports whether it did.
+	deletePruneRecord(ctx context.Context, record PruneRecord, row *pruneRecordRow) (bool, error)
+
 	// dropRecord reads the log's record of the copy the drop names. It
 	// returns nil when the target has no log, the log has no record of the
 	// copy, or the log predates the columns that say whether a control plane
@@ -99,6 +125,44 @@ func (m mysqlQuarantine) dropCopy(ctx context.Context, logger *slog.Logger, req 
 		return true, nil
 	}
 	return false, nil
+}
+
+func (m mysqlQuarantine) settleRecords(ctx context.Context, logger *slog.Logger, req SettleRequest) ([]settleRecord, error) {
+	return readSettleRecords(ctx, m.session, logger, req)
+}
+
+// sourcePresent probes the source table itself. A RENAME the server still has
+// queued holds the source's metadata lock, so the probe waits for it.
+func (m mysqlQuarantine) sourcePresent(ctx context.Context, schema, table string) (bool, error) {
+	return serverHasTable(ctx, m.session, schema, table)
+}
+
+func (m mysqlQuarantine) markRecorded(ctx context.Context, req SettleRequest, record settleRecord) error {
+	result, err := m.session.execResult(ctx,
+		"UPDATE %n.%n SET `"+recordedColumn+"` = 1 WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %? AND "+statusColumn+" = %?",
+		Database, LogTable, record.copied.Table, req.DropID, statusQuarantined)
+	if err != nil {
+		return fmt.Errorf("mark the %s.%s record of %s recorded: %w", Database, LogTable, record.copied.Table, err)
+	}
+	return checkRecordedMarkLanded(ctx, m.session, req, record, result)
+}
+
+func (m mysqlQuarantine) fence(ctx context.Context, logger *slog.Logger, req SettleRequest, records []settleRecord) error {
+	return fenceMove(ctx, m.session, logger, req, records)
+}
+
+func (m mysqlQuarantine) deletePruneRecord(ctx context.Context, record PruneRecord, row *pruneRecordRow) (bool, error) {
+	deleted, err := m.session.execResult(ctx,
+		"DELETE FROM %n.%n WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %? AND "+statusColumn+" = %? AND `"+recordedColumn+"` = 1",
+		Database, LogTable, row.copied.Table, record.DropID, row.status)
+	if err != nil {
+		return false, fmt.Errorf("delete the %s.%s record of %s: %w", Database, LogTable, row.copied.Table, err)
+	}
+	rows, err := deleted.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("count the %s.%s records of %s the prune deleted: %w", Database, LogTable, row.copied.Table, err)
+	}
+	return rows > 0, nil
 }
 
 // postgresQuarantine is a PostgreSQL database's quarantine: each copy keeps
