@@ -15339,6 +15339,7 @@ Pending drops on the server that hosts orders (staging): 2 quarantined tables
 ```
 
 Pending drops on the servers that host orders (staging)
+Targets on the same server list the same tables, so a table listed under two targets is one copy.
 
 Target default/orders-eu: 1 quarantined table
 

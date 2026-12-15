@@ -38,6 +38,9 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 		fmt.Printf("Pending drops on %s %s (%s): %d %s\n", servers, database, environment, copies, quarantinedTables(copies))
 	} else {
 		fmt.Printf("Pending drops on %s %s (%s)\n", servers, database, environment)
+		if targetsShareACopy(resp.Targets) {
+			fmt.Println("Targets on the same server list the same tables, so a table listed under two targets is one copy.")
+		}
 	}
 	for i, target := range resp.Targets {
 		// Each copy ends with a blank line, so a target after one that listed
@@ -61,6 +64,25 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 			writePendingDropCopy(copied, target)
 		}
 	}
+}
+
+// targetsShareACopy reports whether two targets list a copy with the same drop
+// ID, which happens when they run on the same server: its quarantine is one
+// list, and each target reports all of it.
+func targetsShareACopy(targets []apitypes.PendingDropsTarget) bool {
+	listedBy := map[string]int{}
+	for i, target := range targets {
+		for _, copied := range target.Copies {
+			if copied.DropID == "" {
+				continue
+			}
+			if first, ok := listedBy[copied.DropID]; ok && first != i {
+				return true
+			}
+			listedBy[copied.DropID] = i
+		}
+	}
+	return false
 }
 
 func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) {
