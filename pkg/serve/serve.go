@@ -599,18 +599,21 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		IdleTimeout:  60 * time.Second,
 	}
 
-	go func() {
+	// serving tracks the two HTTP servers' Serve calls, so the run returns
+	// only once each has released its listener.
+	var serving sync.WaitGroup
+	serving.Go(func() {
 		srv.logger.Info("starting http server", "port", port)
 		if err := server.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
-	}()
-	go func() {
+	})
+	serving.Go(func() {
 		srv.logger.Info("starting metrics server", "port", metricsPort)
 		if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("metrics server: %w", err)
 		}
-	}()
+	})
 
 	if poller != nil {
 		poller.Start(backgroundCtx)
@@ -648,6 +651,11 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 
 	srv.logger.Info("shutting down server")
 	shutdownErr := errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
+	// Shutdown closes only the listeners Serve has already taken. A run that
+	// ends before a Serve call starts leaves that listener to the call, which
+	// then returns at once and closes it, so waiting here means the run never
+	// returns while it still holds a port.
+	serving.Wait()
 	return errors.Join(runErr, shutdownErr)
 }
 
