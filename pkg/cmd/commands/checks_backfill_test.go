@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -1865,7 +1866,8 @@ func TestChecksBackfillRecreatesPRChecksWhenAMergeQueueRequestFails(t *testing.T
 // second batch fails with a 500. The sweep still sends the third batch and
 // prints the full report: the first and third batches are recreated, and the
 // second batch's PRs are failed, since the server may have recreated some of
-// their Check Runs before failing. The run then exits nonzero for them.
+// their Check Runs before failing. The progress line counts them as failed so
+// far, and the run then exits nonzero for them.
 func TestChecksBackfillReportsEveryBatchWhenAPRBatchRequestFails(t *testing.T) {
 	missing := make([]int, 25)
 	for i := range missing {
@@ -1873,6 +1875,9 @@ func TestChecksBackfillReportsEveryBatchWhenAPRBatchRequestFails(t *testing.T) {
 	}
 	server := newBackfillServer(t, missing, createdForEach)
 	server.failSynthesizeCall = 2
+	var progress bytes.Buffer
+	withTestLoadingSpinner(t, &progress)
+	loadingSpinnerTerminal = func() bool { return false }
 
 	cmd := &ChecksBackfillCmd{Repo: "octo/repo", StuckAfter: "1h"}
 	var runErr error
@@ -1881,6 +1886,7 @@ func TestChecksBackfillReportsEveryBatchWhenAPRBatchRequestFails(t *testing.T) {
 	})
 
 	require.EqualError(t, runErr, "checks backfill left 10 failed Check Run recreations needing attention")
+	assert.Contains(t, progress.String(), "synthesizing Check Runs for 25/25 PRs in octo/repo... (10 failed so far)")
 	synthesizes := server.synthesizeRequests()
 	require.Len(t, synthesizes, 3)
 	assert.Equal(t, missing[10:20], synthesizes[1].PRs)
@@ -1894,6 +1900,46 @@ func TestChecksBackfillReportsEveryBatchWhenAPRBatchRequestFails(t *testing.T) {
 		require.Len(t, cells, 3)
 		assert.Contains(t, cells[2], "failed: request failed before the server answered, so the Check Run may or may not have been recreated")
 		assert.Contains(t, cells[2], "storage unavailable")
+	}
+}
+
+// The request for the second of three batches fails with a 500, and the
+// operator presses Ctrl-C while the third batch is waiting on the server. The
+// second batch's PRs keep their failure and are not relabeled as interrupted,
+// since the server answered them with an error. Only the third batch's PRs
+// read "not confirmed".
+func TestChecksBackfillInterruptAfterAFailedBatchKeepsItsFailure(t *testing.T) {
+	missing := make([]int, 25)
+	for i := range missing {
+		missing[i] = i + 1
+	}
+	held := make(chan struct{})
+	release := make(chan struct{})
+	server := newBackfillServer(t, missing, func(call int, req apitypes.ChecksSynthesizeRequest) apitypes.ChecksSynthesizeResponse {
+		if call == 3 {
+			close(held)
+			<-release
+		}
+		return createdForEach(call, req)
+	})
+	server.failSynthesizeCall = 2
+	// Registered after the server's own cleanup, so it runs first and lets the
+	// held handler return before the server waits for it.
+	t.Cleanup(func() { close(release) })
+	cmd := &ChecksBackfillCmd{Repo: "octo/repo", StuckAfter: "1h", JSON: true}
+
+	output, _, runErr := cancelBackfillOnceHeld(t, cmd, server.Server, held)
+
+	assert.Equal(t, ExitInterrupted, ExitCodeFor(runErr))
+	var report checksBackfillReport
+	require.NoError(t, json.Unmarshal([]byte(output), &report))
+	require.Len(t, report.Actions, 25)
+	for _, action := range report.Actions[10:20] {
+		assert.Empty(t, action.Outcome, "PR %d failed before the interrupt", action.PR)
+		assert.Contains(t, action.Error, "storage unavailable", "PR %d failed before the interrupt", action.PR)
+	}
+	for _, action := range report.Actions[20:] {
+		assert.Equal(t, "not confirmed: interrupted before the server answered", action.Outcome, "PR %d was sent but never answered", action.PR)
 	}
 }
 
