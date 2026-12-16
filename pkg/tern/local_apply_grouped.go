@@ -1741,14 +1741,27 @@ func (c *LocalClient) acceptRevertSkip(ctx context.Context, logger *slog.Logger,
 // the engine accepted, with the time it accepted it. It does nothing once the
 // write has landed. It runs every progress tick whatever the engine reports,
 // because the skip is already accepted and storage is the record a later driver
-// claim reads.
+// claim reads. A failure stays at Warn while it is recent and escalates to Error
+// logging plus a one-time timeline event once it has outlived
+// autoSkipRevertEscalationAfter, as a failing automatic skip does.
 func (c *LocalClient) retryUnstoredRevertSkip(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
 	if ps.unstoredRevertSkipAt.IsZero() {
 		return
 	}
 	if err := c.markRevertSkipped(ctx, apply, ps.unstoredRevertSkipAt); err != nil {
-		logger.Warn("recording the accepted skip-revert on the apply failed again; the drive retries the write at the next progress tick",
-			append(apply.MutableLogAttrs(), "error", err)...)
+		unstoredFor := time.Since(ps.unstoredRevertSkipAt)
+		if unstoredFor < autoSkipRevertEscalationAfter {
+			logger.Warn("recording the accepted skip-revert on the apply failed again; the drive retries the write at the next progress tick",
+				append(apply.MutableLogAttrs(), "unstored_for", unstoredFor, "error", err)...)
+			return
+		}
+		if !ps.unstoredRevertSkipEscalated {
+			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+				fmt.Sprintf("The engine accepted the skip-revert, but SchemaBot has not been able to record it for %s. SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(unstoredFor.Round(time.Second))), "", "")
+			ps.unstoredRevertSkipEscalated = true
+		}
+		logger.Error("recording the accepted skip-revert on the apply has been failing beyond the escalation window; a driver that claims this apply before the write lands does not know the skip was accepted, and this drive keeps retrying",
+			append(apply.MutableLogAttrs(), "unstored_for", unstoredFor, "error", err)...)
 		return
 	}
 	logger.Info("recorded the accepted skip-revert on the apply", apply.MutableLogAttrs()...)

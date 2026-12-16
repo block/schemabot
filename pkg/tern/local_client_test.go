@@ -5566,6 +5566,33 @@ func TestHandleAtomicProgressTickKeepsRetryingFailedRevertSkippedWrite(t *testin
 	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
 }
 
+// A revert_skipped_at write that keeps failing stays at Warn while the failure
+// is recent. Once it has outlived the escalation window the apply timeline
+// records it once, the retries keep going, and a write that lands still
+// records the skip with the time the engine accepted it.
+func TestHandleAtomicProgressTickEscalatesPersistentRevertSkippedWriteFailure(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 4
+
+	assert.False(t, f.tick(t))
+	require.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.False(t, f.tick(t))
+	assert.Zero(t, f.eventTypeCount(storage.LogEventError), "a recent write failure is not escalated")
+
+	acceptedAt := time.Now().Add(-autoSkipRevertEscalationAfter)
+	f.ps.unstoredRevertSkipAt = acceptedAt
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the persisting write failure lands on the timeline")
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the timeline records the escalation once")
+
+	assert.False(t, f.tick(t))
+	require.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.True(t, f.applies.stored.RevertSkippedAt.Equal(acceptedAt), "the landed write keeps the time the engine accepted the skip")
+	assert.True(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
+}
+
 // While the engine keeps rejecting the automatic skip of an expired revert
 // window, the window is still open, so an operator's revert queued in the
 // meantime is carried out on the next tick instead of being stranded behind a

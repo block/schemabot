@@ -904,6 +904,11 @@ type atomicPollState struct {
 	// asking the engine for it again.
 	unstoredRevertSkipAt time.Time
 
+	// unstoredRevertSkipEscalated is set once a revert_skipped_at write that
+	// keeps failing has been recorded on the timeline, so the escalation lands
+	// there once.
+	unstoredRevertSkipEscalated bool
+
 	// revertTriggered is set once this drive has seen that the engine accepted
 	// an operator revert, either by carrying the revert out itself or by
 	// reading the completed durable revert request. It is a shortcut over that
