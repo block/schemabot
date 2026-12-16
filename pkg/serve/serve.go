@@ -412,7 +412,7 @@ func logShutdownCause(ctx context.Context, logger *slog.Logger, signalled <-chan
 }
 
 // Run starts the SchemaBot server with the given configuration and blocks until
-// it receives SIGINT/SIGTERM or either HTTP server fails, then shuts down
+// it receives SIGINT/SIGTERM or any of its listeners fails, then shuts down
 // gracefully. The storage DSN is resolved from cfg (falling back to the
 // STORAGE_DSN env var, then MYSQL_DSN);
 // PORT and GRPC_PORT are read from the environment. Prometheus metrics are
@@ -568,9 +568,12 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		go func() {
 			srv.logger.Info("starting gRPC server", "port", grpcPort)
 			// Serve returns ErrServerStopped on GracefulStop during normal
-			// shutdown; that is expected, not an error worth alerting on.
+			// shutdown, which is expected. Any other return means the gRPC
+			// port has stopped accepting RPCs, so the run shuts down as it
+			// does when the HTTP or metrics listener fails, rather than
+			// staying up with a port that answers nothing.
 			if err := grpcServer.Serve(grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-				srv.logger.Error("gRPC server error", "port", grpcPort, "error", err)
+				errCh <- fmt.Errorf("grpc server on port %s: %w", grpcPort, err)
 			}
 		}()
 		defer stopGRPCServer(grpcServer, srv.logger, grpcDrainTimeout)

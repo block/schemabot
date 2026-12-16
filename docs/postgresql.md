@@ -1601,6 +1601,10 @@ refused.
 **How a policy change runs.** A table's policy, setting, and comment changes
 are one operation:
 
+- The plan drops and creates only the policies the file changes, and sets
+  `ENABLE` or `FORCE` only when the file changes it, so the reviewed SQL shows
+  exactly what changes. A policy whose comment alone changes keeps its row and
+  gets a `COMMENT ON POLICY`.
 - The apply locks the table, regenerates the SQL, and compares it with the
   reviewed SQL before running any of it. A mismatch refuses the apply; plan
   again.

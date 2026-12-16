@@ -1122,6 +1122,10 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 		Environment:      apply.Environment,
 		Caller:           controlReq.RequestedBy,
 		ApplyOperationId: remoteOperationID,
+		// The command id makes a re-send after a lost answer the same command
+		// on the data plane, which answers it with the outcome it settled
+		// rather than recording it again (CO-2).
+		CommandId: remoteCutoverCommandID(controlReq),
 	})
 	// Each branch where the data plane did not take the cutover restores the
 	// pre-cutover state before failing the request; if the restore write fails,
@@ -1129,15 +1133,21 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 	// than leaving the apply wedged. A call with no answer restores nothing,
 	// since the swap may already be under way.
 	if err != nil {
-		if isAmbiguousRemoteCallError(err) {
+		if isCutoverOutcomeUnknownError(err) {
 			// The data plane records a cutover durably on receipt and answers a
-			// re-sent one as already pending, so a call that ended without an
-			// answer leaves the request pending for the next drive to re-send.
+			// re-sent one as already pending, so a call that ended without a
+			// verdict leaves the request pending for the next drive to re-send.
 			// Failing it would tell the operator the cutover did not take
 			// effect while the swap may already be under way.
-			logger.WarnContext(ctx, "remote cutover call ended without an answer; the cutover request stays pending and the next drive re-sends it",
-				append(apply.MutableLogAttrs(), "requested_by", controlRequestCaller(controlReq), "remote_apply_id", remoteID, "error", err)...)
-			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: outcome unknown, request left pending: %w", apply.ApplyIdentifier, remoteID, err)
+			return c.holdUnansweredRemoteCutover(ctx, unansweredRemoteCutover{
+				apply: apply, request: controlReq, operationID: scope.applyOperationID, remoteID: remoteID,
+				fail: func(reason string) (bool, error) {
+					if err := restoreApplyStateAfterUnacceptedCutover(ctx, c.storage, apply, preCutoverState, logger); err != nil {
+						return false, err
+					}
+					return settleControlRequestRevisionIfCurrent(ctx, c.storage, logger, apply, controlReq, storage.ControlRequestFailed, reason, remoteID)
+				},
+			}, err)
 		}
 		errorMessage := fmt.Sprintf("remote cutover failed: %v", err)
 		if failErr := failUnacceptedCutoverRequest(ctx, c.storage, apply, preCutoverState, errorMessage, logger, remoteID); failErr != nil {
