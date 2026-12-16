@@ -768,6 +768,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		logger = logger.With("schemabot_version", version)
 	}
 	logger.Info("building server", "version", version, "commit", o.commit, "built", o.date)
+	cfg.WarnRetiredKeys(logger)
 
 	queues, err := sqspublisher.NewDestinations(ctx, cfg.SQSChangeEvents)
 	if err != nil {
