@@ -185,7 +185,11 @@ func (h *Handler) executeApply(
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final PR freshness fetch failure")
 		return
 	}
-	if blocked, gateErr := h.enforcePRTargetSnapshot(ctx, client, repo, pr, installationID, freshPRInfo, actionName, environment, requestedBy, false, false); gateErr != nil {
+	targetDecision, targetErr := h.evaluatePRTarget(ctx, client, repo, freshPRInfo)
+	if targetErr != nil && stoppedByCancelledRun("PR target check", targetErr) {
+		return
+	}
+	if blocked, gateErr := h.enforcePRTargetDecision(repo, pr, installationID, freshPRInfo, actionName, environment, requestedBy, false, false, targetDecision, targetErr); gateErr != nil {
 		return
 	} else if blocked {
 		return
@@ -201,6 +205,9 @@ func (h *Handler) executeApply(
 	// command.
 	rejected, freshnessErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, freshPRInfo, environment, requestedBy, actionName)
 	if freshnessErr != nil {
+		if stoppedByCancelledRun("base schema freshness check", freshnessErr) {
+			return
+		}
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final base-schema freshness verification failure")
 		return
 	}
@@ -220,6 +227,9 @@ func (h *Handler) executeApply(
 	if storedPlan == nil && planResp.HasChanges() {
 		refusal, primary, roundErr := h.confirmedConvergedTargetRound(ctx, expectedPendingPlanID, planResp.PlanID, environment)
 		if roundErr != nil {
+			if stoppedByCancelledRun("confirmed plan round read", roundErr) {
+				return
+			}
 			h.logger.Error("apply-confirm rejected: could not load the confirmed plan, its review round, or the re-plan to compare with the primary target's changes; the pending confirmation is preserved",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "error", roundErr)

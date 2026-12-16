@@ -70,10 +70,21 @@ func (s *applyRedriveEvents) MarkCommandHandedOver(ctx context.Context, id int64
 }
 
 // applyRedrivePlans delegates to the real plan store. getErr, when set, is
-// returned once by the next Get in place of the read.
+// returned once by the next Get in place of the read. beforeCreate, when set,
+// runs once in place of the next plan creation and returns its error, so a
+// test can end the run while a plan is being stored.
 type applyRedrivePlans struct {
 	storage.PlanStore
-	getErr error
+	getErr       error
+	beforeCreate func(ctx context.Context) error
+}
+
+func (s *applyRedrivePlans) Create(ctx context.Context, plan *storage.Plan) (int64, error) {
+	if hook := s.beforeCreate; hook != nil {
+		s.beforeCreate = nil
+		return 0, hook(ctx)
+	}
+	return s.PlanStore.Create(ctx, plan)
 }
 
 func (s *applyRedrivePlans) Get(ctx context.Context, planID string) (*storage.Plan, error) {
@@ -750,6 +761,52 @@ func TestE2EAutomaticApplyCancelledWhileDispatchingPostsNoFailureAndTheRedriveAs
 	assert.False(t, retry)
 	f.requireConvertedConfirmation(t, progress.PlanID)
 	assert.Zero(t, f.applyFailedComments(), "the PR never reads that the apply failed")
+}
+
+// The operator confirms a pending confirmation, and the durable driver's run
+// is cancelled while the confirm plans again, before any apply is dispatched.
+// The attempt posts nothing, reports the delivery retryable and leaves the pin
+// on the lock, and the re-drive runs the confirmed apply once.
+func TestE2EApplyConfirmCancelledWhileReplanningPostsNothingAndTheRedriveRunsIt(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_confirm_cancelled_replan")
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	progress := f.progress(t)
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	require.False(t, retry)
+	f.requireConvertedConfirmation(t, progress.PlanID)
+	pinned := f.lock(t)
+	require.NotNil(t, pinned)
+
+	f.result.postedMu.Lock()
+	postedBefore := len(f.result.postedComments)
+	f.result.postedMu.Unlock()
+	run, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	f.plans.beforeCreate = func(ctx context.Context) error {
+		cancelRun()
+		return fmt.Errorf("store plan: %w", ctx.Err())
+	}
+	retry, err = f.applyConfirm(run)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.True(t, retry, "a cancelled run is re-driven, and the re-drive gives the command's answer")
+	assert.Nil(t, f.plans.beforeCreate, "the cancel must land on the re-plan")
+	assert.Empty(t, f.applies(t), "the interrupted confirm stored no apply")
+	f.result.postedMu.Lock()
+	postedAfter := len(f.result.postedComments)
+	f.result.postedMu.Unlock()
+	assert.Equal(t, postedBefore, postedAfter, "the interrupted attempt posts nothing ahead of the re-drive's answer")
+	lock := f.lock(t)
+	require.NotNil(t, lock, "the pin stays for the re-drive")
+	assert.Equal(t, pinned.PendingPlanID, lock.PendingPlanID)
+
+	retry, err = f.applyConfirm(t.Context())
+	require.NoError(t, err)
+	assert.False(t, retry)
+	applies := f.applies(t)
+	require.Len(t, applies, 1, "the re-drive runs the confirmed apply once")
+	awaitApplyState(t, f.svc, applies[0].ID, state.Apply.Completed)
 }
 
 // The operator confirms a pending confirmation, and the durable driver's run
