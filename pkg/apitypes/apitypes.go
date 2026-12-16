@@ -1114,6 +1114,14 @@ type ApplyRequest struct {
 	// rollout-wide apply of an environment with more than one member from a
 	// caller that does not set it.
 	RendersRollout bool `json:"renders_rollout,omitempty"`
+	// ShowsRestores is a client capability flag: it says this client showed
+	// the tables a rollback plan restores from quarantine
+	// (PlanResponse.RollbackRestores) before applying it. Like RendersRollout
+	// it is not operator consent. The server refuses an apply of a plan that
+	// restores tables from a caller that does not set it, and a client sets
+	// it only when the plan listed restores, so a server that predates them
+	// never receives it.
+	ShowsRestores bool `json:"shows_restores,omitempty"`
 	// Override is the reason to ask for a freeze override when a freeze
 	// refuses the apply. At most 500 characters after trimming.
 	Override string `json:"override,omitempty"`
@@ -1778,6 +1786,10 @@ type PlanSummaryResponse struct {
 	// work an apply runs, so a plan whose only work is a finalize is not a
 	// no-change plan.
 	FinalizeCount int `json:"finalize_count,omitempty"`
+	// RestoreCount is how many tables a rollback plan restores from
+	// quarantine (PlanResponse.RollbackRestores). A restore is work an apply
+	// runs, so a plan whose only work is restoring is not a no-change plan.
+	RestoreCount int `json:"restore_count,omitempty"`
 }
 
 // PlansResponse is the HTTP response for GET /api/plans.

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -413,4 +414,54 @@ func TestExecuteApplyRefusesAPinnedRollbackTheLockNoLongerPinsBeforeRestoring(t 
 	assert.Empty(t, env.client.renames())
 	assert.Zero(t, applyID)
 	assert.Nil(t, env.created.apply)
+}
+
+// An HTTP client that does not say it shows a rollback's restores is refused
+// before anything is renamed, so a client that predates restores never
+// confirms renames it did not show. A client that says so gets the restore.
+func TestExecuteApplyRefusesRestoresTheHTTPClientDoesNotShow(t *testing.T) {
+	env := newRollbackApplyService(t, refundsRollbackPlan(false))
+
+	_, applyID, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging", viaHTTP: true})
+
+	refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err)
+	require.True(t, ok, "want a restore refusal, got %v", err)
+	assert.Equal(t, http.StatusBadRequest, refusal.status)
+	assert.Equal(t, apitypes.ErrCodeInvalidRequest, refusal.code)
+	assert.Contains(t, refusal.message, "Upgrade the schemabot CLI")
+	assert.Empty(t, env.client.renames(), "nothing is restored for a client that did not show the restores")
+	assert.Zero(t, applyID)
+
+	resp, _, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging", viaHTTP: true, ShowsRestores: true})
+	require.NoError(t, err)
+	assert.Len(t, resp.Restored, 1)
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames())
+}
+
+// A restore-only rollback checks its target selector against the plan as an
+// apply does, so a selector naming a member the environment does not have
+// restores nothing.
+func TestExecuteApplyRefusesARestoreOnlyRollbackForAnUnknownTarget(t *testing.T) {
+	env := newRollbackApplyService(t, refundsRollbackPlan(false))
+
+	_, applyID, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging", Target: "shop-404"})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "shop-404")
+	assert.Empty(t, env.client.renames(), "nothing is restored for a selector the plan does not cover")
+	assert.Zero(t, applyID)
+}
+
+// A stored rollback plan shows its restores, and its summary counts them, so
+// a plan whose only work is restoring tables does not read as having no
+// changes.
+func TestStoredRollbackPlanShowsItsRestores(t *testing.T) {
+	plan := refundsRollbackPlan(false)
+
+	resp := PlanContentFromStorage(plan)
+	summary := planSummaryFromStorage(plan)
+
+	assert.Equal(t, []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: restoreDropID}}, resp.RollbackRestores)
+	assert.True(t, resp.HasChanges())
+	assert.Equal(t, 1, summary.RestoreCount)
 }

@@ -185,6 +185,21 @@ func TestWriteRollbackRestores(t *testing.T) {
 	assert.Equal(t, "\nRestored from quarantine with their rows:\n\n"+items+
 		"\nRollback complete: restoring these tables was all it had to do.\n", output)
 
+	output = ansi.Strip(captureStdout(t, func() {
+		WriteStoredRollbackRestores(&apitypes.PlanResponse{RollbackRestores: restores})
+	}))
+	assert.Equal(t, "\nThis rollback plan restores these tables from quarantine with their rows, before it runs anything else:\n\n"+items, output)
+
 	assert.Empty(t, captureStdout(t, func() { WriteRollbackRestores(&apitypes.PlanResponse{}, "apply-xyz") }))
+	assert.Empty(t, captureStdout(t, func() { WriteStoredRollbackRestores(&apitypes.PlanResponse{}) }))
 	assert.Empty(t, captureStdout(t, func() { WriteRollbackRestored(nil) }))
+}
+
+func TestRestoresOnly(t *testing.T) {
+	restores := []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: "drop_refunds"}}
+	alter := []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "users", ChangeType: "alter"}}}}
+
+	assert.True(t, RestoresOnly(&apitypes.PlanResponse{RollbackRestores: restores}))
+	assert.False(t, RestoresOnly(&apitypes.PlanResponse{RollbackRestores: restores, Changes: alter}), "a plan that also reverts DDL has more work")
+	assert.False(t, RestoresOnly(&apitypes.PlanResponse{}), "a plan with no restores")
 }

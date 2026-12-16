@@ -16,6 +16,10 @@ func RollbackRestores(applyID string) string {
 	return fmt.Sprintf("Rolling back %s restores these tables from quarantine with their rows, before it runs anything else:", applyID)
 }
 
+// StoredRollbackRestores heads the tables a stored rollback plan restores
+// from quarantine, where the apply it rolls back is not named.
+const StoredRollbackRestores = "This rollback plan restores these tables from quarantine with their rows, before it runs anything else:"
+
 // RollbackRestored heads the tables a rollback restored from quarantine
 // before it started (apitypes.ApplyResponse.Restored).
 const RollbackRestored = "Restored from quarantine with their rows:"

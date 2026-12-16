@@ -397,6 +397,12 @@ func CallApplyAPIWithOverride(endpoint, planID, environment, caller, target stri
 	if lockID != 0 {
 		req.LockID = &lockID
 	}
+	return CallApply(endpoint, req)
+}
+
+// CallApply posts an apply request as the caller built it and returns the
+// typed result.
+func CallApply(endpoint string, req apitypes.ApplyRequest) (*apitypes.ApplyResponse, error) {
 	var result apitypes.ApplyResponse
 	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/apply", req, &result); err != nil {
 		return nil, err

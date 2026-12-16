@@ -691,6 +691,10 @@ type ApplyRequest struct {
 	// operator the plan every rollout member runs. It is not operator consent;
 	// see apitypes.ApplyRequest.RendersRollout.
 	RendersRollout bool `json:"renders_rollout,omitempty"`
+	// ShowsRestores is the HTTP caller's capability flag: it showed the
+	// operator the tables the rollback plan restores from quarantine; see
+	// apitypes.ApplyRequest.ShowsRestores.
+	ShowsRestores bool `json:"shows_restores,omitempty"`
 	// Override is the reason to ask for a freeze override when a freeze
 	// refuses the apply; see apitypes.ApplyRequest.Override.
 	Override string `json:"override,omitempty"`

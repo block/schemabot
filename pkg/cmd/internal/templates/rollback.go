@@ -70,6 +70,28 @@ func WriteRollbackRestores(plan *apitypes.PlanResponse, sourceApplyID string) {
 	writeRollbackRestoreItems(plan.RollbackRestores)
 }
 
+// WriteStoredRollbackRestores lists the tables a stored rollback plan
+// restores from quarantine, or prints nothing when there are none. A stored
+// plan does not name the apply it rolls back, so the heading names the plan.
+func WriteStoredRollbackRestores(plan *apitypes.PlanResponse) {
+	if len(plan.RollbackRestores) == 0 {
+		return
+	}
+	fmt.Printf("\n%s\n\n", presentation.StoredRollbackRestores)
+	writeRollbackRestoreItems(plan.RollbackRestores)
+}
+
+// RestoresOnly reports whether a plan's only work is restoring tables from
+// quarantine.
+func RestoresOnly(plan *apitypes.PlanResponse) bool {
+	if len(plan.RollbackRestores) == 0 {
+		return false
+	}
+	withoutRestores := *plan
+	withoutRestores.RollbackRestores = nil
+	return !withoutRestores.HasChanges()
+}
+
 // WriteRollbackRestored names the tables a rollback restored from quarantine
 // before it started (apitypes.ApplyResponse.Restored), or prints nothing when
 // there are none.

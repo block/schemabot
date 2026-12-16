@@ -228,12 +228,15 @@ func earliestCopyExpiry(targets []*storage.PendingDropTarget) *time.Time {
 // quarantines as the restore command finds it, and must still name the apply
 // the rollback reverses. Any table not restored on every target refuses the
 // apply: a rollback never creates empty a table it planned to restore. A
-// table an earlier attempt restored counts as restored, so confirming the
-// rollback again finishes it.
+// copy an earlier restore already renamed back refuses it too, since the
+// table may have changed since; planning the rollback again finishes it.
 func (s *Service) restoreRollbackDrops(ctx context.Context, plan *storage.Plan, req ApplyRequest) error {
 	entries := rollbackRestores(plan.Restores()).entries()
 	if !req.restoresFromQuarantine || len(entries) == 0 {
 		return nil
+	}
+	if err := refuseRestoresUnshownByCaller(plan, req); err != nil {
+		return err
 	}
 	if err := s.refuseChangedRollbackPin(ctx, plan, req); err != nil {
 		return err
@@ -273,6 +276,11 @@ func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, r
 	if err := refuseNamedLockNotHeld(plan.Database, plan.DatabaseType, req.LockID, lock); err != nil {
 		return nil, err
 	}
+	// The selector is checked against the plan as it is for an apply, so a
+	// request naming another rollout member restores nothing.
+	if _, _, err := s.applyTargets(plan, req); err != nil {
+		return nil, err
+	}
 	if err := s.restoreRollbackDrops(ctx, plan, req); err != nil {
 		return nil, err
 	}
@@ -281,6 +289,20 @@ func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, r
 		"plan_id", plan.PlanIdentifier, "database", plan.Database, "deployment", plan.Deployment, "environment", req.Environment,
 		"repository", plan.Repository, "pull_request", plan.PullRequest, "restored", len(restored))
 	return &apitypes.ApplyResponse{Accepted: true, Restored: restored}, nil
+}
+
+// refuseRestoresUnshownByCaller refuses an apply over HTTP of a plan that
+// restores tables from quarantine when the caller does not say it showed the
+// restores (apitypes.ApplyRequest.ShowsRestores). A client that predates
+// restores would otherwise confirm renames it never showed. The webhook calls
+// the service in process and plans no restores.
+func refuseRestoresUnshownByCaller(plan *storage.Plan, req ApplyRequest) error {
+	if !req.viaHTTP || req.ShowsRestores {
+		return nil
+	}
+	return refuseRestore(apitypes.ErrCodeInvalidRequest, http.StatusBadRequest,
+		"Rollback plan %s restores tables from quarantine, and this client does not show them, so nothing was restored. Upgrade the schemabot CLI and roll back again, or restore each table with 'schemabot pending-drops restore' first.",
+		plan.PlanIdentifier)
 }
 
 // refuseChangedRollbackPin refuses a pinned PR rollback whose lock no longer
