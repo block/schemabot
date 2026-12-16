@@ -1974,7 +1974,8 @@ itself runs on unaffected. A Ctrl-C that lands before the apply or rollback
 has been submitted ends the command before anything is started, with a notice
 saying so, and the same exit status. A Ctrl-C at any confirmation prompt also
 exits 130, after the prompt's own cancellation line. Answering anything other
-than `yes`, or closing stdin without an answer, declines the prompt and exits 0.
+than `yes`, or closing stdin without an answer, declines the prompt and exits 0,
+except for `cancel`, which exits 1 because the schema change was not cancelled.
 
 A Ctrl-C or SIGTERM during the convergence of `storage apply`, during the `init`
 wizard, during the connection checks `init` runs before it registers its
