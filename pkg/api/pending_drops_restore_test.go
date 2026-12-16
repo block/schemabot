@@ -203,12 +203,24 @@ func completedDropApply() *storage.Apply {
 // plane's apply identifier to the control plane's apply that dispatched it.
 func newRestoreService(t *testing.T, applies *restoreApplyStore, remote map[string]string, client *restoreTernClient) *Service {
 	t.Helper()
-	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{remote: remote}}, &ServerConfig{
+	return newRestoreServiceWithStorage(t, &mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{remote: remote}}, client, "shop-001", "shop-002")
+}
+
+// newRestoreServiceWithStorage is newRestoreService over a storage the test
+// builds, such as one that also stores the applies a rollback queues, with
+// shop on targets.
+func newRestoreServiceWithStorage(t *testing.T, store storage.Storage, client *restoreTernClient, targets ...string) *Service {
+	t.Helper()
+	entries := make([]TargetEntry, 0, len(targets))
+	for _, target := range targets {
+		entries = append(entries, TargetEntry{Target: target})
+	}
+	svc := New(store, &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"shop": {
 				Type: storage.DatabaseTypeMySQL,
 				Environments: map[string]EnvironmentConfig{
-					"staging": {Deployment: "dataplane", Targets: []TargetEntry{{Target: "shop-001"}, {Target: "shop-002"}}},
+					"staging": {Deployment: "dataplane", Targets: entries},
 				},
 			},
 		},

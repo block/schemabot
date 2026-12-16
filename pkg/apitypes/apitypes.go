@@ -1261,6 +1261,27 @@ type PlanResponse struct {
 	// since. A rollback runs only the inverse of its apply, so it leaves these
 	// tables as they are and plans nothing for them. Empty on every other plan.
 	RollbackLeavesAlone []*RollbackLeftTable `json:"rollback_leaves_alone,omitempty"`
+	// RollbackRestores lists, on a rollback plan only, the tables the apply
+	// being rolled back dropped that the rollback restores from quarantine,
+	// rows included. The plan has no statement for them: an apply of the plan
+	// renames each copy back before it runs anything else. Empty on every
+	// other plan.
+	RollbackRestores []*RollbackRestore `json:"rollback_restores,omitempty"`
+}
+
+// RollbackRestore is a table a rollback restores from quarantine
+// (PlanResponse.RollbackRestores, ApplyResponse.Restored).
+type RollbackRestore struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	DropID    string `json:"drop_id"`
+	// EstimatedRows and EstimatedBytes are the table's size when the rolled
+	// back apply planned its drop, when the engine reported one.
+	EstimatedRows  *int64 `json:"estimated_rows,omitempty"`
+	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
+	// ExpiresAt is the earliest time a copy is due to be dropped for good,
+	// unset while a target has not reported its retention.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // RollbackLeftTable is a table a rollback leaves as it is
@@ -2419,8 +2440,9 @@ func (r *PlanResponse) FinalizesOnly(sc *SchemaChangeResponse) bool {
 }
 
 // HasChanges reports whether the plan carries any work an apply would execute:
-// table DDL in any namespace or on any shard, a VSchema update, or a finalizer
-// the engine asked for. Gates that decide whether a plan is actionable must use
+// table DDL in any namespace or on any shard, a VSchema update, a finalizer
+// the engine asked for, or, on a rollback, a table to restore from quarantine.
+// Gates that decide whether a plan is actionable must use
 // this rather than counting table changes alone — a VSchema-only or
 // finalizer-only plan has zero table changes but still requires an apply. A
 // shard row's DDL is work even when the namespace view carries none, since the
@@ -2433,6 +2455,9 @@ func (r *PlanResponse) HasChanges() bool {
 		if len(sc.TableChanges) > 0 || sc.HasVSchemaChange() || sc.NeedsFinalizer() {
 			return true
 		}
+	}
+	if len(r.RollbackRestores) > 0 {
+		return true
 	}
 	return slices.ContainsFunc(r.Shards, func(sp *ShardPlanResponse) bool {
 		return sp != nil && len(sp.Changes) > 0
@@ -2657,6 +2682,10 @@ type ApplyResponse struct {
 	// FreezeOverride is the override request that let this apply through
 	// the freezes holding its environment. Empty when no freeze held it.
 	FreezeOverride string `json:"freeze_override,omitempty"`
+	// Restored lists the tables a rollback restored from quarantine before its
+	// apply was stored. A rollback that only restores tables stores no apply,
+	// so it is accepted with an empty ApplyID.
+	Restored []*RollbackRestore `json:"restored,omitempty"`
 }
 
 // ControlResponse is the HTTP response for simple control operations

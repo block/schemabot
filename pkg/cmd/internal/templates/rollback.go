@@ -58,6 +58,43 @@ func WriteRollbackLeavesAlone(plan *apitypes.PlanResponse, sourceApplyID string)
 	}
 }
 
+// WriteRollbackRestores names the tables a rollback plan restores from
+// quarantine (apitypes.PlanResponse.RollbackRestores), or prints nothing when
+// there are none. The plan has no statement for them, so this is the only
+// place the operator sees them before confirming.
+func WriteRollbackRestores(plan *apitypes.PlanResponse, sourceApplyID string) {
+	if len(plan.RollbackRestores) == 0 {
+		return
+	}
+	fmt.Printf("\n%s\n\n", presentation.RollbackRestores(sourceApplyID))
+	writeRollbackRestoreItems(plan.RollbackRestores)
+}
+
+// WriteRollbackRestored names the tables a rollback restored from quarantine
+// before it started (apitypes.ApplyResponse.Restored), or prints nothing when
+// there are none.
+func WriteRollbackRestored(restored []*apitypes.RollbackRestore) {
+	if len(restored) == 0 {
+		return
+	}
+	fmt.Printf("\n%s\n\n", presentation.RollbackRestored)
+	writeRollbackRestoreItems(restored)
+}
+
+// WriteRollbackRestoredOnly reports a rollback that restored its tables and
+// had nothing else to run, so no apply was started.
+func WriteRollbackRestoredOnly(restored []*apitypes.RollbackRestore) {
+	WriteRollbackRestored(restored)
+	fmt.Printf("\n%s\n", presentation.RollbackRestoredOnly)
+}
+
+func writeRollbackRestoreItems(restores []*apitypes.RollbackRestore) {
+	for _, table := range restores {
+		fmt.Printf("  - %s\n", presentation.RollbackRestoreItem(
+			ui.StripControlText(table.Namespace+"."+table.Table), ui.StripControlText(table.DropID), table))
+	}
+}
+
 // WriteRollbackKeeps names the changes of the apply being rolled back that the
 // rollback leaves in place (apitypes.PlanResponse.RollbackKeeps), or prints
 // nothing when there are none. Each is named as text, a type or a label on a

@@ -902,6 +902,9 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 	}
 
 	applyID := applyResult.ApplyID
+	if applyID == "" && len(applyResult.Restored) > 0 {
+		return "", writeRestoredOnly(applyResult, database, environment, format)
+	}
 
 	if !watch && format == OutputFormatJSON {
 		result := map[string]string{
@@ -917,6 +920,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		return applyID, nil
 	}
 
+	templates.WriteRollbackRestored(applyResult.Restored)
 	label := strings.ToUpper(operation[:1]) + operation[1:]
 	if applyID != "" {
 		fmt.Printf("\n%s started: %s\n", label, ui.TerminalSafeLine(applyID))
@@ -955,6 +959,21 @@ func stoppedBeforeSubmit(ctx context.Context, operation string) error {
 // error, a lost connection, or an apply the server answered as not accepted,
 // leaves it unknown whether work started, so it is not one.
 type notSubmittedError struct{ err error }
+
+// writeRestoredOnly reports a rollback that restored its tables from
+// quarantine and had nothing else to run, so the server stored no apply to
+// watch.
+func writeRestoredOnly(applyResult *apitypes.ApplyResponse, database, environment string, format OutputFormat) error {
+	if format == OutputFormatJSON {
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"database":    database,
+			"environment": environment,
+			"restored":    applyResult.Restored,
+		})
+	}
+	templates.WriteRollbackRestoredOnly(applyResult.Restored)
+	return nil
+}
 
 func (e *notSubmittedError) Error() string { return e.err.Error() }
 func (e *notSubmittedError) Unwrap() error { return e.err }
