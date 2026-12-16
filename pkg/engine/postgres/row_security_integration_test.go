@@ -22,7 +22,9 @@ import (
 )
 
 // Pull keeps settings, policies, and policy comments. The exported definition
-// converges without executable changes; altered policies form one atomic operation.
+// converges without executable changes; an altered policy forms one atomic
+// operation that replaces that policy alone and leaves the unchanged ENABLE and
+// FORCE settings out.
 func TestEngineRowSecurityRoundTrip(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "rls_roundtrip")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -80,8 +82,6 @@ func TestEngineRowSecurityRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []string{
 			`DROP POLICY "readers" ON "public"."documents"`,
-			`ALTER TABLE "public"."documents" ENABLE ROW LEVEL SECURITY`,
-			`ALTER TABLE "public"."documents" FORCE ROW LEVEL SECURITY`,
 			`CREATE POLICY "readers" ON "public"."documents"
     AS PERMISSIVE FOR SELECT TO PUBLIC
     USING (true)`,
