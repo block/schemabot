@@ -342,12 +342,36 @@ func (s *Service) restoreRollbackDrop(ctx context.Context, plan *storage.Plan, e
 			"SchemaBot could not restore %s from %s on every target, so the rollback did not start: %s. Run 'schemabot pending-drops -d %s -e %s' to see where each copy is, then confirm the rollback again.",
 			entry.label(), entry.DropID, restoreTargetOutcomes(resp), plan.Database, plan.Environment)
 	}
+	if earlier := restoredBeforeThisRollback(resp); earlier != "" {
+		// The rollback withholds the table from its DDL on the strength of
+		// this restore. A rename an earlier restore made says nothing about
+		// whether the table is still there: an apply since may have dropped
+		// it again. Planning again reads the table as it is now.
+		s.logger.Error("rollback refused: an earlier restore already renamed the quarantined copy back",
+			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID,
+			"table", entry.label(), "targets", earlier)
+		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"An earlier restore already brought %s back from %s, so this rollback plan no longer shows what the rollback would change, and the rollback did not start. Plan the rollback again.",
+			entry.label(), entry.DropID)
+	}
 	s.logger.Info("rollback restored a dropped table from quarantine before storing its apply",
 		"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID, "table", entry.label())
 	return nil
 }
 
 // restoreTargetOutcomes describes the targets a restore left a copy on.
+// restoredBeforeThisRollback names the targets whose copy an earlier restore
+// had already renamed back, or returns "" when this restore renamed every one.
+func restoredBeforeThisRollback(resp *apitypes.PendingDropRestoreResponse) string {
+	var targets []string
+	for _, target := range resp.Targets {
+		if target.Outcome == apitypes.PendingDropRestoreAlreadyRestored {
+			targets = append(targets, target.Deployment+"/"+target.Target)
+		}
+	}
+	return strings.Join(targets, ", ")
+}
+
 func restoreTargetOutcomes(resp *apitypes.PendingDropRestoreResponse) string {
 	var outcomes []string
 	for _, target := range resp.Targets {

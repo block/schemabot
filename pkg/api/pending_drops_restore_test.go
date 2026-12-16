@@ -95,6 +95,9 @@ type restoreTarget struct {
 	expires bool
 	// incomplete fails the rename of the last table.
 	incomplete bool
+	// restoredEarlier lists the target's copies but answers every restore as
+	// one an earlier restore already renamed back.
+	restoredEarlier bool
 }
 
 // restoreTernClient is a data plane holding one quarantine per target. It
@@ -144,6 +147,9 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 		if copied.GetDropId() == req.GetDropId() {
 			copies = append(copies, copied)
 		}
+	}
+	if target.restoredEarlier && len(copies) > 0 {
+		return &ternv1.RestorePendingDropResponse{AlreadyRestored: copies, ServerIdentity: target.server}, nil
 	}
 	if len(copies) == 0 {
 		if len(target.landed) > 0 {

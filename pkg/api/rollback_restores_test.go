@@ -346,6 +346,11 @@ func TestExecuteApplyRefusesARollbackWhoseRestoreDoesNotFinish(t *testing.T) {
 			breakRestore: func(env rollbackApplyStorage) { env.client.targets["shop-001"].incomplete = true },
 			want:         "schemabot pending-drops -d shop -e staging",
 		},
+		{
+			name:         "an earlier restore already renamed it back",
+			breakRestore: func(env rollbackApplyStorage) { env.client.targets["shop-001"].restoredEarlier = true },
+			want:         "An earlier restore already brought shop.refunds back",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
