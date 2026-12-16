@@ -193,8 +193,11 @@ Rolling back apply_7f3c9a21 restores these tables from quarantine with their row
 When you confirm, SchemaBot restores each table the way
 `schemabot pending-drops restore` does, then starts the rest of the rollback.
 It refuses for the same reasons the restore command does, and starts nothing
-unless every table is back on every target. A rollback whose only work is
-restoring tables stores no apply and reports the rollback complete.
+unless every table is back on every target. Tables restored before a refusal
+stay restored, with their rows. Run `schemabot rollback` again after you fix
+the cause: the new plan finds them in place and restores the rest. A rollback
+whose only work is restoring tables stores no apply and reports the rollback
+complete.
 
 A dropped table comes back empty when no copy is left to restore: the copy
 expired and was dropped, or the table was dropped while pending drops was off. The plan then shows the `CREATE TABLE`.
