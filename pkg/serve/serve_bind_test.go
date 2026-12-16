@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -345,28 +346,127 @@ func (l *acceptFailsListener) Close() error {
 	return l.Listener.Close()
 }
 
-// The gRPC listener of a running server stops accepting connections. The run
-// must shut down and name the gRPC port, as it does when the HTTP or metrics
-// listener fails, so the process exits non-zero and the platform restarts it.
-// A server left running would keep claiming work and answering HTTP while
-// every RPC to it fails.
-func TestServeShutsDownWhenTheGRPCListenerFails(t *testing.T) {
+// One listener of a running server stops accepting connections. The run must
+// shut down and name the listener that failed, whichever of the three it is,
+// so the process exits non-zero and the platform restarts it. A server left
+// running would keep claiming work while one of its surfaces answers nothing.
+func TestServeShutsDownWhenAListenerFails(t *testing.T) {
+	for _, failing := range []string{"grpc", "http", "metrics"} {
+		t.Run(failing, func(t *testing.T) {
+			logger := slog.New(slog.DiscardHandler)
+			held, ports := holdPorts(t, 3)
+			grpcPort, httpPort, metricsPort := ports[0], ports[1], ports[2]
+			portOf := map[string]int{"grpc": grpcPort, "http": httpPort, "metrics": metricsPort}
+			wantPrefix := map[string]string{
+				"grpc":    "grpc server on port " + strconv.Itoa(grpcPort) + ": ",
+				"http":    "http server: ",
+				"metrics": "metrics server: ",
+			}[failing]
+			started := make(chan struct{}, 1)
+			srv, serverClosed := newBindTestServer(t, logger, metricsPort, http.NotFoundHandler(), func() { started <- struct{}{} })
+
+			failAccept := make(chan struct{})
+			srv.listen = func(ctx context.Context, name, port string) (net.Listener, error) {
+				listener, err := held.listen(ctx, name, port)
+				if err != nil || name != failing {
+					return listener, err
+				}
+				return &acceptFailsListener{Listener: listener, fail: failAccept, closed: make(chan struct{})}, nil
+			}
+
+			runCtx, signalled, stopWatching := watchForShutdownSignal(t.Context())
+			defer stopWatching()
+			served := make(chan error, 1)
+			go func() {
+				served <- serveUntilShutdown(runCtx, srv, signalled, strconv.Itoa(httpPort), strconv.Itoa(grpcPort))
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(runShutdownDeadline):
+				require.FailNowf(t, "run did not start", "the server did not start within %s", runShutdownDeadline)
+			}
+			close(failAccept)
+
+			var serveErr error
+			select {
+			case serveErr = <-served:
+				*serverClosed = true
+			case <-time.After(runShutdownDeadline):
+				require.FailNowf(t, "run did not stop", "the server kept running %s after its %s listener failed", runShutdownDeadline, failing)
+			}
+
+			require.ErrorIs(t, serveErr, errAcceptBroken)
+			assert.Contains(t, serveErr.Error(), wantPrefix+errAcceptBroken.Error())
+			for _, name := range []string{"http", "metrics"} {
+				if name != failing {
+					held.requireReleased(t, portOf[name], name, true)
+				}
+			}
+		})
+	}
+}
+
+// temporaryAcceptError is an accept failure the listener expects to clear,
+// such as running out of file descriptors for a moment.
+type temporaryAcceptError struct{}
+
+func (temporaryAcceptError) Error() string   { return "accept: too many open files" }
+func (temporaryAcceptError) Temporary() bool { return true }
+func (temporaryAcceptError) Timeout() bool   { return false }
+
+// temporarilyFailingListener fails its first failures Accept calls with a
+// temporary error, then closes retrying once a caller is waiting on the next
+// Accept and blocks there until Close.
+type temporarilyFailingListener struct {
+	net.Listener
+	failures  atomic.Int32
+	retrying  chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (l *temporarilyFailingListener) Accept() (net.Conn, error) {
+	switch remaining := l.failures.Add(-1); {
+	case remaining >= 0:
+		return nil, temporaryAcceptError{}
+	case remaining == -1:
+		close(l.retrying)
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *temporarilyFailingListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return l.Listener.Close()
+}
+
+// The gRPC listener of a running server hits a burst of temporary accept
+// errors. The server retries them and keeps running, so a brief shortage such
+// as file descriptors does not restart the process. Only a listener that stops
+// accepting for good ends the run.
+func TestServeKeepsRunningThroughTemporaryGRPCAcceptErrors(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	held, ports := holdPorts(t, 3)
 	grpcPort, httpPort, metricsPort := ports[0], ports[1], ports[2]
 	started := make(chan struct{}, 1)
 	srv, serverClosed := newBindTestServer(t, logger, metricsPort, http.NotFoundHandler(), func() { started <- struct{}{} })
 
-	failAccept := make(chan struct{})
+	listener := &temporarilyFailingListener{retrying: make(chan struct{}), closed: make(chan struct{})}
+	listener.failures.Store(5)
 	srv.listen = func(ctx context.Context, name, port string) (net.Listener, error) {
-		listener, err := held.listen(ctx, name, port)
+		bound, err := held.listen(ctx, name, port)
 		if err != nil || name != "grpc" {
-			return listener, err
+			return bound, err
 		}
-		return &acceptFailsListener{Listener: listener, fail: failAccept, closed: make(chan struct{})}, nil
+		listener.Listener = bound
+		return listener, nil
 	}
 
-	runCtx, signalled, stopWatching := watchForShutdownSignal(t.Context())
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runCtx, signalled, stopWatching := watchForShutdownSignal(parent)
 	defer stopWatching()
 	served := make(chan error, 1)
 	go func() {
@@ -378,20 +478,23 @@ func TestServeShutsDownWhenTheGRPCListenerFails(t *testing.T) {
 	case <-time.After(runShutdownDeadline):
 		require.FailNowf(t, "run did not start", "the server did not start within %s", runShutdownDeadline)
 	}
-	close(failAccept)
-
-	var serveErr error
 	select {
-	case serveErr = <-served:
+	case <-listener.retrying:
+	case err := <-served:
 		*serverClosed = true
+		require.FailNowf(t, "run stopped on a temporary accept error", "%v", err)
 	case <-time.After(runShutdownDeadline):
-		require.FailNowf(t, "run did not stop", "the server kept running %s after its gRPC listener failed", runShutdownDeadline)
+		require.FailNowf(t, "accept was not retried", "the gRPC server did not retry its temporary accept errors within %s", runShutdownDeadline)
 	}
 
-	require.ErrorIs(t, serveErr, errAcceptBroken)
-	assert.Contains(t, serveErr.Error(), "grpc server on port "+strconv.Itoa(grpcPort))
-	held.requireReleased(t, httpPort, "http", true)
-	held.requireReleased(t, metricsPort, "metrics", true)
+	cancel()
+	select {
+	case err := <-served:
+		*serverClosed = true
+		require.NoError(t, err)
+	case <-time.After(runShutdownDeadline):
+		require.FailNowf(t, "run did not stop", "the server did not shut down within %s", runShutdownDeadline)
+	}
 }
 
 // A server that reads its GitHub events from the App's delivery log runs
