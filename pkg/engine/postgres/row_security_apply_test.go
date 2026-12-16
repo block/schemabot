@@ -203,10 +203,10 @@ func TestRowSecurityUnsafeReasonListsTheDenialAsItsOwnFinding(t *testing.T) {
 		{Name: "writers", Command: schemadiff.PolicyInsert, Permissive: true},
 		{Name: "editors", Command: schemadiff.PolicyUpdate, Permissive: true}}}
 	assert.Equal(t, []string{
-		"Row security changes alter who can access rows, so review the complete policy and settings replacement",
+		"Row security changes alter who can access rows, so review each policy and setting the plan changes",
 		"after this change no permissive policy grants DELETE, so every role subject to row security changes no rows with its deletes: if the application runs it, declare a permissive policy for it in the same file",
 	}, ui.LintReasons(rowSecurityUnsafeReason(owners, editors)))
-	assert.Equal(t, []string{"Row security changes alter who can access rows, so review the complete policy and settings replacement"},
+	assert.Equal(t, []string{"Row security changes alter who can access rows, so review each policy and setting the plan changes"},
 		ui.LintReasons(rowSecurityUnsafeReason(owners, owners)), "a change that takes nothing away is one finding")
 }
 

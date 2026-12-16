@@ -261,12 +261,18 @@ that `handleGroupedResumeFailure` passes through, `pkg/tern/local_control_resume
 progress-poll error budget in the grouped drive and the group_finalizer drive's outage allowance
 (`driveFinalizerToTerminal`, `pkg/tern/local_control_resume.go`), the resume's handling of a failed reattach to
 accepted engine work, whose pause disposition is `shouldPauseAcceptedWork`
-(`pkg/tern/local_apply_sequential.go`), the remote progress error
+(`pkg/tern/local_apply_sequential.go`), the recovery re-plan and the grouped launches, which exit
+without a write when the stored engine resume state cannot be read or decoded
+(`pauseForReplanFailure`, `launchAtomicResume` callers in `pkg/tern/local_control_resume.go`), the remote progress error
 limit (`pkg/tern/grpc_client.go`), and the PlanetScale engine's re-read of a deploy request whose
 deploy call failed, which tracks a deploy that started instead of failing it and reports an
 unknown outcome when PlanetScale did not refuse the deploy and the re-read fails or still reads
 ready (`adoptDeployAfterError`, `pkg/engine/planetscale/branch.go`) and whose failed-apply cleanup
-leaves that deploy request open for the recovery (`pkg/engine/planetscale/apply.go`), with the drive
+leaves that deploy request open for the recovery (`pkg/engine/planetscale/apply.go`), the
+PlanetScale engine's reading of a failed cutover call as an unknown outcome unless PlanetScale
+refused it (`cutoverRefusedByPlanetScale`, `pkg/engine/planetscale/control.go`), which the drive
+holds pending for a bounded window instead of failing (`holdCutoverRequestWithUnknownOutcome`,
+`pkg/tern/control_requests.go`), with the drive
 pausing an unknown outcome for recovery on every engine (`engine.OutcomeUnknownError`,
 `shouldRetryEngineError` in `pkg/tern/local_apply_sequential.go`).
 
@@ -563,7 +569,9 @@ truncates the tree, the paths the listing still names keep its modes; the rest a
 directory in batches when they are inside those schema directories, and are otherwise treated as
 not symlinks. It reads a symlink's target only when a config file sits above it, and reads each
 distinct target blob once, however many links name it (`cachedBlobContent` in
-`pkg/github/blob_content_cache.go`); `TestFindAllConfigsForPRRequestCost`
+`pkg/github/blob_content_cache.go`). It reads each config once per commit across the lookups of a
+delivery (`configBlobIndex` in `pkg/github/config_blob_index.go`, pinned by
+`TestFindAllConfigsForPRReadsEachConfigOncePerCommit`); `TestFindAllConfigsForPRRequestCost`
 (`pkg/github/config_discovery_budget_test.go`), which pins the requests discovery sends for a small
 PR and for a large onboarding PR, with and without the configured directories covering the
 repository; and `TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`
@@ -1155,9 +1163,9 @@ settles to permanent `failed` when the attempt budget is spent or the recovery w
 starts again a task another run held the table from (`pkg/tern/local_apply_sequential.go`), the
 resume re-plan that settles a task whose change already landed and whose stored resume state records
 no deploy request to reattach to (`pkg/tern/local_control_resume.go`), the recovery that cannot
-re-plan an apply outside its revert phase or an absent deferred cutover signal, which pauses it
-for retry so each attempt is charged against the budget instead of leaving it running and claimable
-forever (`pauseForReplanFailure`, same file), the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
+re-plan an apply outside its revert phase or an absent deferred cutover signal, for any failure but
+an unreadable engine resume state, which pauses it for retry so each attempt is charged
+against the budget instead of leaving it running and claimable forever (`pauseForReplanFailure`, same file), the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
 retrying can cure instead of failing it (`driveGroupFinalizer`, same file) and keeps polling
 through a progress outage without pausing only until a fixed allowance from the operation's
 first start runs out (`finalizerProgressOutageAllowance`, same file), the conflict check,
@@ -1488,7 +1496,7 @@ and a read path that builds progress from stored rows without writing them
 
 Every guarantee SchemaBot has across instances that is not a lease predicate is one advisory
 lock: the storage bootstrap, the apply target lock behind OW-5, reaper election, the pending
-drops cleanup lock behind RV-5, and, on a PostgreSQL target, the table lock a drive holds on the
+drops lock behind RV-5, and, on a PostgreSQL target, the table lock a drive holds on the
 table it changes, which is the only one two instances with separate storage share. All five are
 session-scoped, so all five are exclusion only while a connection keeps reaching the same server
 session.
@@ -1515,12 +1523,14 @@ each believing it holds the lock. *Enforced:* the session affinity probe
 (`Postgres.VerifySessionAffinity`, `pkg/namedlock/postgres_affinity.go`), refused at bootstrap
 (`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`), and the engine's own check
 while the bootstrap plans and applies storage, refused the same way (`pooledStorageError`, same file);
-for the pending drops cleanup lock, on every pass, which then skips that target (`cleanTarget`,
-`pkg/pendingdrops/cleaner.go`); the release-answer
+for the pending drops lock, by holding it and every statement under it on one connection
+(`takeServerLock`, `pkg/pendingdrops/quarantine.go`; `lockedSession`,
+`pkg/pendingdrops/locked_session.go`), and before every move into a PostgreSQL quarantine, which is
+then refused (`takePostgresLock`, `pkg/pendingdrops/postgres_quarantine_log.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
-lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
-`pkg/pendingdrops/cleaner.go`); for the target table lock, pg-sprite's own proof on the lock's
+lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseServerLock`,
+`pkg/pendingdrops/locked_session.go`); for the target table lock, pg-sprite's own proof on the lock's
 dedicated session, confirmed from the work pool before any DDL (`lockApplyTable` and
 `confirmApplyTableLock`, `pkg/engine/postgres/table_lock.go`).
 
@@ -1647,7 +1657,7 @@ operations on the spot (`cancelPendingOperationsForPendingCancel`, `pkg/api/oper
 when no active operation is left to carry the request, stop reconciliation
 (`recoverApplyPendingStop`, `pkg/api/operator.go`, claimed by `FindNextApplyForStopReconciliation`,
 `pkg/storage/internal/sqlstore/applies.go`), the refusal paths of the pending control-request processors
-on both clients (`pkg/tern/local_control.go`, `pkg/tern/grpc_client.go`), and the reaper's sweep
+on both clients (`pkg/tern/local_control.go`, `pkg/tern/grpc_client.go`, `pkg/tern/grpc_unanswered_cutover.go`, `pkg/tern/grpc_unanswered_start.go`), and the reaper's sweep
 of requests left pending on an apply that has settled and that no drive still holds
 (`pkg/api/reaper.go`, `ListStrandedPending` in `pkg/storage/internal/sqlstore/control_requests.go`),
 which answers them through the drive tail's own terminal sweep
@@ -2024,7 +2034,7 @@ one rollout has got. The table's state across its targets is likewise derived on
 least finished state any target is in (`RollupTaskStatus`), so a table that failed on one target
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
-`AcrossTargetsPercent`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
+`AcrossTargetsPercent`, `TableChangeKeys`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
 `ThrottleAcrossTargets` in `pkg/presentation`, and whether the table keeps its bar or reads as its halt,
 the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
@@ -2120,6 +2130,16 @@ items of a list only. Text another program wrote, such as a database server's er
 that program wrote it. *Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolonChains` in
 `pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
 current with the renderers.
+
+### UX-13: A kept copy's expiry reads the same on every surface
+
+A copy of a dropped table that pending drops keeps has one expiry, its quarantine time plus the
+deployment's retention, and every surface that names it shows that one time: the pending drops
+list and the note under the DROP in the PR summary. *Enforced:* `PendingDropExpiresAt` in
+`pkg/presentation`, from which the data plane stamps each recorded copy (`pkg/tern/moved_copies.go`)
+and the list reads each copy's expiry (`pkg/api/pending_drops_handlers.go`), `ui.FormatUTCMinute`,
+which both surfaces print it with, and `TestPendingDropExpiryReadsTheSameOnEverySurface` in
+`pkg/cmd/internal/templates`.
 
 ## Recovery (RC)
 
@@ -2451,15 +2471,16 @@ is exactly why the consent gate rather than the recovery window is the protectio
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
 move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
 MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
-never auto-dropped because its age cannot be established, and cleanup passes on one cleanup
-target are serialized under an advisory lock (held per server on MySQL, per database on
-PostgreSQL).
+never auto-dropped because its age cannot be established, and every move, restore and drop of
+a quarantined copy is serialized under one lock that covers the whole quarantine: a named lock
+per server on MySQL, an advisory lock per database on PostgreSQL.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on
 `PendingDropsEnabled()` (`pkg/api/config.go`), on Spirit and on the PostgreSQL engine
-(`quarantineTable` in `pkg/engine/postgres/table_drop.go`, reaped by `cleanPostgresTarget` in
-`pkg/pendingdrops/cleaner_postgres.go`); the table lifecycle native to Vitess online DDL on
+(`quarantineTable` in `pkg/engine/postgres/table_drop.go`); expiry by the control plane's
+pending drops drivers (`pkg/api/pending_drops_driver.go`) through the engines' shared quarantine
+(`pkg/pendingdrops/server_quarantine.go`); the table lifecycle native to Vitess online DDL on
 PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error

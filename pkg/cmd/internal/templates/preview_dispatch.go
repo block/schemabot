@@ -320,6 +320,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentSummaryStopped())
 	case PreviewCommentSummaryCompletedLarge:
 		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedLarge())
+	case PreviewCommentSummaryDroppedTable:
+		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedDroppedTable())
 	case PreviewCommentSummaryVitessVSchema:
 		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessDDLWithVSchema())
 	case PreviewCommentSummaryVitessVSchemaOnly:

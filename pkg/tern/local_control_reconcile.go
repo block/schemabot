@@ -226,7 +226,7 @@ func (c *LocalClient) adoptEngineTerminalTruth(ctx context.Context, apply *stora
 		// name is read from the quarantine (see quarantineCopies). A read that
 		// fails keeps the task and the apply as stored, for the next claim to
 		// reconcile again.
-		recordTaskMovedCopies(c.logger, task, progress.MovedCopies, true)
+		c.recordTaskMovedCopies(c.logger, task, progress.MovedCopies, true)
 		if err := copies.recordOn(ctx, task, taskState); err != nil {
 			*task = asStored
 			// Tasks adopted before this one stay adopted, so the error wraps

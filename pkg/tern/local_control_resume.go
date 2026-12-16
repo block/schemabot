@@ -3488,6 +3488,16 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 // re-plan refusals: every retry would refuse it again, so spending the budget
 // on it only delays the failure the operator has to act on.
 //
+// A re-plan that could not read the stored engine resume state is not a
+// re-plan failure at all, so nothing is written for it and the error is
+// returned, as the grouped launches do for the same error. The state it could
+// not read may name a deploy request the engine accepted. Pausing would
+// rewrite the task deploying it as failed_retryable and count the attempt
+// against the retry budget, so repeated read failures would fail the apply
+// while the deploy request keeps running. A stored state that never decodes
+// takes the same exit, as it does in the grouped launches, so that apply stays
+// claimable until an operator stops it rather than settling to failed.
+//
 // Two applies are left as found and the error returned, so the next claim
 // runs the recovery again from the state that selected it:
 //   - An apply in its revert phase: the pause rewrites every non-terminal task
@@ -3500,6 +3510,11 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 func (c *LocalClient) pauseForReplanFailure(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, err error, deferredCutoverSignalAbsent bool) error {
 	if c.driveCancelled(ctx, apply, "while re-planning the apply for recovery") {
 		return nil
+	}
+	if errors.Is(err, errGroupedResumeStateUnavailable) {
+		c.logger.Warn("recovery re-plan could not load persisted engine resume state; leaving the apply as found, and the current apply owner will exit for operator retry",
+			append(apply.LogAttrs(), "error", err)...)
+		return fmt.Errorf("re-plan during recovery for apply %s (database %s): %w", apply.ApplyIdentifier, apply.Database, err)
 	}
 	if revertPhaseInFlight(apply, tasks) {
 		c.logger.Error("re-plan failed during recovery of an apply in its revert phase; leaving it as found so a later recovery reattaches to the revert, and the current apply owner will exit for operator retry",
