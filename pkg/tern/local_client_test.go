@@ -616,6 +616,10 @@ type snapshotApplyStore struct {
 	storage.ApplyStore
 	stored storage.Apply
 	err    error
+	// failRevertSkippedWrites is how many of the next SetRevertSkipped calls
+	// fail before the write lands, and revertSkippedWrites counts every call.
+	failRevertSkippedWrites int
+	revertSkippedWrites     int
 }
 
 func (s *snapshotApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
@@ -649,6 +653,11 @@ func (s *snapshotApplyStore) Update(_ context.Context, apply *storage.Apply) err
 }
 
 func (s *snapshotApplyStore) SetRevertSkipped(_ context.Context, _ int64, at time.Time) error {
+	s.revertSkippedWrites++
+	if s.failRevertSkippedWrites > 0 {
+		s.failRevertSkippedWrites--
+		return errors.New("storage unavailable")
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -5477,6 +5486,111 @@ func TestHandleAtomicProgressTickRetriesRejectedAutoSkipRevert(t *testing.T) {
 			assert.Equal(t, 1, f.eventCount(storage.LogEventSkipRevertTriggered, tc.skipMessage), "the accepted skip is recorded once")
 		})
 	}
+}
+
+// The engine accepts a skip-revert, and the write that records it on the apply
+// fails. The engine has still closed the window, so the drive does not send the
+// skip again and the apply shows skipping_revert. The write is retried at the
+// next progress tick with the time the engine accepted the skip, so a driver
+// that claims the apply later reads the skip from storage instead of asking
+// the engine for it again. The skip is announced on the timeline once.
+func TestHandleAtomicProgressTickRetriesFailedRevertSkippedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options storage.ApplyOptions
+		queued  bool
+	}{
+		{
+			name: "revert window expired",
+		},
+		{
+			name:    "skip-revert option",
+			options: storage.ApplyOptions{SkipRevert: true},
+		},
+		{
+			name:   "queued operator skip-revert",
+			queued: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRevertWindowTickFixture(tc.options)
+			if tc.queued {
+				f.ps.stateEnteredAt = time.Now() // the window is still open, so only the queued request skips
+				f.recordControlRequest(storage.ControlOperationSkipRevert, storage.ControlRequestPending)
+			}
+			f.applies.failRevertSkippedWrites = 1
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount)
+			assert.True(t, f.ps.revertSkipped, "the engine accepted the skip, so the drive treats it as done")
+			assert.Equal(t, state.Apply.SkippingRevert, f.apply.State)
+			assert.Nil(t, f.applies.stored.RevertSkippedAt, "the failed write left nothing stored")
+			acceptedAt := f.ps.unstoredRevertSkipAt
+			require.False(t, acceptedAt.IsZero(), "the drive remembers that the accepted skip is not stored")
+			if tc.queued {
+				assert.Equal(t, storage.ControlRequestCompleted, f.controlRequestStatus(t, storage.ControlOperationSkipRevert),
+					"the engine accepted the skip, so the request completes")
+			}
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount, "the drive does not send the accepted skip again")
+			assert.Equal(t, 2, f.applies.revertSkippedWrites, "the next tick retries the write")
+			require.NotNil(t, f.applies.stored.RevertSkippedAt, "the retried write lands")
+			assert.True(t, acceptedAt.Equal(*f.applies.stored.RevertSkippedAt), "the stored time is when the engine accepted the skip")
+			assert.True(t, f.ps.unstoredRevertSkipAt.IsZero(), "a stored skip is not retried")
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount)
+			assert.Equal(t, 2, f.applies.revertSkippedWrites, "a stored skip is not written again")
+			assert.Equal(t, 1, f.eventTypeCount(storage.LogEventSkipRevertTriggered), "the accepted skip is announced once")
+		})
+	}
+}
+
+// A write of the accepted skip that keeps failing is retried at every tick, and
+// the drive still never sends the skip to the engine again.
+func TestHandleAtomicProgressTickKeepsRetryingFailedRevertSkippedWrite(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 3
+
+	for range 3 {
+		assert.False(t, f.tick(t))
+		assert.Nil(t, f.applies.stored.RevertSkippedAt)
+	}
+	assert.Equal(t, 3, f.applies.revertSkippedWrites, "one write at the skip and one retry per later tick")
+	assert.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 4, f.applies.revertSkippedWrites)
+	assert.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
+}
+
+// A revert_skipped_at write that keeps failing stays at Warn while the failure
+// is recent. Once it has outlived the escalation window the apply timeline
+// records it once, the retries keep going, and a write that lands still
+// records the skip with the time the engine accepted it.
+func TestHandleAtomicProgressTickEscalatesPersistentRevertSkippedWriteFailure(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 4
+
+	assert.False(t, f.tick(t))
+	require.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.False(t, f.tick(t))
+	assert.Zero(t, f.eventTypeCount(storage.LogEventError), "a recent write failure is not escalated")
+
+	acceptedAt := time.Now().Add(-autoSkipRevertEscalationAfter)
+	f.ps.unstoredRevertSkipAt = acceptedAt
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the persisting write failure lands on the timeline")
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the timeline records the escalation once")
+
+	assert.False(t, f.tick(t))
+	require.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.True(t, f.applies.stored.RevertSkippedAt.Equal(acceptedAt), "the landed write keeps the time the engine accepted the skip")
+	assert.True(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
 }
 
 // While the engine keeps rejecting the automatic skip of an expired revert
