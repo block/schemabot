@@ -141,9 +141,9 @@ func newExpiryFixtureWithTargets(t *testing.T, client *droppingTernClient) (*Ser
 			Environment: "staging", SchemaName: "shop", TableName: "orders", LeaseToken: "token-1",
 		},
 		targets: []*storage.PendingDropTarget{
-			{ID: 1, PendingDropID: 7, Deployment: "primary", Target: "db-a", SourceSchema: "shop", QuarantineTable: "_20261203T140509Z_orders",
+			{ID: 1, PendingDropID: 7, Deployment: "primary", Target: "db-a", SourceNamespace: "shop", QuarantineTable: "_20261203T140509Z_orders",
 				QuarantinedAt: &eightDaysAgo, State: storage.PendingDropTargetQuarantined},
-			{ID: 2, PendingDropID: 7, Deployment: "primary", Target: "db-b", SourceSchema: "shop", QuarantineTable: "_20261210T091500Z_orders",
+			{ID: 2, PendingDropID: 7, Deployment: "primary", Target: "db-b", SourceNamespace: "shop", QuarantineTable: "_20261210T091500Z_orders",
 				QuarantinedAt: &yesterday, RetentionSeconds: weekSeconds, State: storage.PendingDropTargetQuarantined},
 		},
 		request: storage.PendingDropRequestNone,
@@ -170,7 +170,7 @@ func TestPendingDropExpiryPassDropsTheCopyThatIsDue(t *testing.T) {
 	assert.Equal(t, storage.DatabaseTypeMySQL, call.GetType())
 	assert.Equal(t, "staging", call.GetEnvironment())
 	assert.Equal(t, "db-a", call.GetTarget())
-	assert.Equal(t, "shop", call.GetSourceSchema())
+	assert.Equal(t, "shop", call.GetSourceNamespace())
 	assert.Equal(t, "_20261203T140509Z_orders", call.GetTable())
 	assert.Equal(t, "drop-3e9b0c7d21a4f586", call.GetDropId())
 
@@ -219,6 +219,12 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 		{name: "a deployment that drops without a retention", answer: &ternv1.DropPendingDropResponse{
 			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION,
 		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNoRetention, backsOff: true},
+		{name: "a quarantine schema that holds other objects", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS,
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNamespaceHoldsOtherObjects, backsOff: true},
+		{name: "a copy another object depends on", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS,
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeCopyHasDependents, backsOff: true},
 		{name: "a data plane that predates the call", err: tern.ErrPendingDropDropUnimplemented,
 			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeUnimplemented, backsOff: true},
 		{name: "a target with no quarantine", err: tern.ErrPendingDropsUnsupported,
@@ -307,6 +313,8 @@ func TestPendingDropRefusalNamesMatchTheBackoffOutcomes(t *testing.T) {
 	assert.Equal(t, storage.PendingDropOutcomeAgeUnknown, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN))
 	assert.Equal(t, storage.PendingDropOutcomeNoRetention, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION))
 	assert.Equal(t, storage.PendingDropOutcomeRestored, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED))
+	assert.Equal(t, storage.PendingDropOutcomeNamespaceHoldsOtherObjects, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS))
+	assert.Equal(t, storage.PendingDropOutcomeCopyHasDependents, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS))
 }
 
 // A process with the quarantine off starts no driver, since the rows it
@@ -322,8 +330,7 @@ func TestPendingDropsDriverStartsOnlyWithTheQuarantine(t *testing.T) {
 }
 
 // A server that still sets the retired cleanup_enabled key says at startup
-// that it is ignored, and one whose quarantine covers PostgreSQL databases
-// says that nothing expires their copies yet, naming each database.
+// that it is ignored.
 func TestPendingDropsStartupWarnings(t *testing.T) {
 	warnings := func(cfg *ServerConfig) string {
 		var logs strings.Builder
@@ -335,21 +342,6 @@ func TestPendingDropsStartupWarnings(t *testing.T) {
 	assert.Contains(t, retired, "pending_drops.cleanup_enabled is retired and ignored")
 	assert.Contains(t, retired, "cleanup_enabled=true")
 
-	postgres := warnings(&ServerConfig{
-		PendingDrops: PendingDropsConfig{Enabled: new(true)},
-		Databases: map[string]DatabaseConfig{
-			"payments": {Type: storage.DatabaseTypePostgres},
-			"ledger":   {Type: storage.DatabaseTypePostgres},
-			"orders":   {Type: storage.DatabaseTypeMySQL},
-		},
-	})
-	assert.Contains(t, postgres, "nothing expires a PostgreSQL quarantine copy yet")
-	assert.Contains(t, postgres, "databases=ledger,payments")
-	assert.NotContains(t, postgres, "cleanup_enabled")
-
-	quiet := warnings(&ServerConfig{
-		PendingDrops: PendingDropsConfig{Enabled: new(false)},
-		Databases:    map[string]DatabaseConfig{"payments": {Type: storage.DatabaseTypePostgres}},
-	})
-	assert.Empty(t, quiet, "a quarantine that is off moves no PostgreSQL table")
+	quiet := warnings(&ServerConfig{PendingDrops: PendingDropsConfig{Enabled: new(true)}})
+	assert.Empty(t, quiet, "a config without the retired key logs nothing")
 }

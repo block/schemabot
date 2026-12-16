@@ -24,9 +24,9 @@ type movedCopyRecord struct {
 
 func movedCopyRecordOf(c engine.MovedCopy) movedCopyRecord {
 	record := movedCopyRecord{
-		SourceSchema:     c.SourceSchema,
+		SourceSchema:     c.SourceNamespace,
 		SourceTable:      c.SourceTable,
-		QuarantineSchema: c.QuarantineSchema,
+		QuarantineSchema: c.QuarantineNamespace,
 		QuarantineTable:  c.QuarantineTable,
 		DropID:           c.DropID,
 	}
@@ -39,11 +39,11 @@ func movedCopyRecordOf(c engine.MovedCopy) movedCopyRecord {
 
 func (r movedCopyRecord) movedCopy() engine.MovedCopy {
 	moved := engine.MovedCopy{
-		SourceSchema:     r.SourceSchema,
-		SourceTable:      r.SourceTable,
-		QuarantineSchema: r.QuarantineSchema,
-		QuarantineTable:  r.QuarantineTable,
-		DropID:           r.DropID,
+		SourceNamespace:     r.SourceSchema,
+		SourceTable:         r.SourceTable,
+		QuarantineNamespace: r.QuarantineSchema,
+		QuarantineTable:     r.QuarantineTable,
+		DropID:              r.DropID,
 	}
 	if r.QuarantinedAt != nil {
 		moved.QuarantinedAt = r.QuarantinedAt.UTC()

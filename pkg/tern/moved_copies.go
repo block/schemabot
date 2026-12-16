@@ -48,7 +48,7 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 	for _, c := range copies {
 		if c.SourceTable == task.TableName {
 			ofTable = append(ofTable, c)
-			schemas[c.SourceSchema] = struct{}{}
+			schemas[c.SourceNamespace] = struct{}{}
 		}
 	}
 	if len(schemas) <= 1 {
@@ -56,7 +56,7 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 	}
 	var ofNamespace []engine.MovedCopy
 	for _, c := range ofTable {
-		if c.SourceSchema == task.Namespace {
+		if c.SourceNamespace == task.Namespace {
 			ofNamespace = append(ofNamespace, c)
 		}
 	}
@@ -327,7 +327,7 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
 			task.MovedCopies = nil
 			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled; the copy stays unmarked and nothing expires it: %w",
-				result.Copy.QuarantineSchema, result.Copy.Table, task.TaskIdentifier, err)
+				result.Copy.QuarantineNamespace, result.Copy.Table, task.TaskIdentifier, err)
 		}
 		c.logger.Warn("a DROP's move landed between its task's read and its settled write; recorded the copy on the settled task", attrs...)
 		return true, nil
@@ -392,15 +392,15 @@ func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.Pending
 		operationKey = storage.ShardOperationKey(task.Namespace, task.Shard, task.TableName)
 	}
 	result, err := quarantine.SettlePendingDrop(ctx, &engine.SettlePendingDropRequest{
-		Credentials:  creds,
-		Database:     c.config.Database,
-		Environment:  q.apply.Environment,
-		SourceSchema: physical,
-		SourceTable:  task.TableName,
-		OperationKey: operationKey,
-		DropID:       engine.PendingDropID(origin, task.Namespace, task.TableName),
-		Mode:         mode,
-		Record:       record,
+		Credentials:     creds,
+		Database:        c.config.Database,
+		Environment:     q.apply.Environment,
+		SourceNamespace: physical,
+		SourceTable:     task.TableName,
+		OperationKey:    operationKey,
+		DropID:          engine.PendingDropID(origin, task.Namespace, task.TableName),
+		Mode:            mode,
+		Record:          record,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("settle the move of DROP task %s on %s.%s for database %s, whose table is already gone: %w",
@@ -453,11 +453,11 @@ func (q *quarantineCopies) loadApply(ctx context.Context, task *storage.Task) er
 // movedCopyOf returns the copy a settle found as the task records it.
 func movedCopyOf(copied engine.PendingDrop) engine.MovedCopy {
 	return engine.MovedCopy{
-		SourceSchema:     copied.SourceSchema,
-		SourceTable:      copied.SourceTable,
-		QuarantineSchema: copied.QuarantineSchema,
-		QuarantineTable:  copied.Table,
-		DropID:           copied.DropID,
-		QuarantinedAt:    copied.QuarantinedAt,
+		SourceNamespace:     copied.SourceNamespace,
+		SourceTable:         copied.SourceTable,
+		QuarantineNamespace: copied.QuarantineNamespace,
+		QuarantineTable:     copied.Table,
+		DropID:              copied.DropID,
+		QuarantinedAt:       copied.QuarantinedAt,
 	}
 }

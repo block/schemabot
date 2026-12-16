@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"log/slog"
 	"testing"
@@ -89,6 +90,142 @@ func TestEngineApplyQuarantinesADroppedTableWithPendingDrops(t *testing.T) {
 		quarantine).Scan(&sourceSchema, &sourceTable, &applyIdentifier))
 	assert.Equal(t, []string{"public", "legacy_users", "apply-quarantine-1"}, []string{sourceSchema, sourceTable, applyIdentifier})
 	assert.True(t, testutil.PostgresTableExists(t, db, "public", "users"), "the declared table stays")
+	assert.Equal(t, []engine.MovedCopy{{
+		SourceNamespace:     "public",
+		SourceTable:         "legacy_users",
+		QuarantineNamespace: quarantine,
+		QuarantineTable:     "legacy_users",
+		DropID:              engine.PendingDropID("apply-quarantine-1", "public", "legacy_users"),
+		QuarantinedAt:       quarantinedAt,
+	}}, outcome.MovedCopies, "the apply reports the copy, so the control plane records and expires it")
+}
+
+// A data plane drives the apply under an apply identifier of its own, and its
+// target names the schema differently from the schema repository. The copy
+// still carries the drop ID the admitting control plane recorded, derived
+// from that control plane's apply and the repository's schema name, so the
+// control plane finds its pending drop and expires the copy.
+func TestEngineNamesADataPlaneCopyByTheControlPlaneDrop(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_engine_origin")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	result := planUndeclaredDrops(t, dsn)
+	eng := New().WithPendingDrops(true)
+	accepted, err := eng.Apply(t.Context(), &engine.ApplyRequest{
+		Database:              "app",
+		ApplyIdentifier:       "apply-dataplane-1",
+		OriginApplyIdentifier: "apply-control-1",
+		CanonicalSchemas:      map[string]string{"public": "storefront"},
+		Changes:               result.Changes,
+		Credentials:           &engine.Credentials{DSN: dsn},
+		ResumeState:           &engine.ResumeState{MigrationContext: "apply-dataplane-1"},
+	})
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted, accepted.Message)
+	outcome := awaitPostgresProgressFor(t, eng, "apply-dataplane-1")
+	require.Equal(t, engine.StateCompleted, outcome.State, outcome.ErrorMessage)
+
+	want := engine.PendingDropID("apply-control-1", "storefront", "legacy_users")
+	require.Len(t, outcome.MovedCopies, 1)
+	assert.Equal(t, want, outcome.MovedCopies[0].DropID, "the copy is named by the control plane's drop")
+	var recordedDropID, applyIdentifier string
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT drop_identifier, apply_identifier FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1",
+		outcome.MovedCopies[0].QuarantineNamespace).Scan(&recordedDropID, &applyIdentifier))
+	assert.Equal(t, want, recordedDropID, "the quarantine log records the control plane's drop")
+	assert.Equal(t, "apply-dataplane-1", applyIdentifier, "the move still belongs to the apply this target drives")
+}
+
+// applyLegacyUsersDrop applies the drop of public.legacy_users through eng
+// with pending drops on and returns the copy the apply reports.
+func applyLegacyUsersDrop(t *testing.T, eng *Engine, dsn, applyIdentifier string) engine.MovedCopy {
+	t.Helper()
+	result := planUndeclaredDrops(t, dsn)
+	accepted, err := eng.Apply(t.Context(), &engine.ApplyRequest{
+		Database:        "app",
+		ApplyIdentifier: applyIdentifier,
+		Changes:         result.Changes,
+		Credentials:     &engine.Credentials{DSN: dsn},
+		ResumeState:     &engine.ResumeState{MigrationContext: applyIdentifier},
+	})
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted, accepted.Message)
+	outcome := awaitPostgresProgressFor(t, eng, applyIdentifier)
+	require.Equal(t, engine.StateCompleted, outcome.State, outcome.ErrorMessage)
+	require.Len(t, outcome.MovedCopies, 1)
+	return outcome.MovedCopies[0]
+}
+
+// A control plane records the copy an apply reports, and once the copy's
+// retention passes it drops it through the engine, as it does on MySQL: the
+// settle marks the copy recorded, the list shows it, and the drop removes
+// the table with its quarantine schema.
+func TestEngineExpiresAQuarantinedTable(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_engine_expire")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	eng := New().WithPendingDrops(true)
+	copied := applyLegacyUsersDrop(t, eng, dsn, "apply-expire-1")
+	creds := &engine.Credentials{DSN: dsn}
+
+	settled, err := eng.SettlePendingDrop(t.Context(), &engine.SettlePendingDropRequest{
+		Credentials: creds, Database: "app", Environment: "staging",
+		SourceNamespace: "public", SourceTable: "legacy_users", DropID: copied.DropID,
+		Mode: engine.PendingDropSettleFinal, Record: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, engine.PendingDropSettleMoved, settled.Outcome)
+	assert.Equal(t, copied.QuarantineNamespace, settled.Copy.QuarantineNamespace)
+
+	listed, err := eng.ListPendingDrops(t.Context(), creds)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, copied.QuarantineNamespace, listed[0].QuarantineNamespace)
+	assert.Equal(t, "legacy_users", listed[0].Table)
+	assert.Equal(t, "public", listed[0].SourceNamespace)
+	assert.Equal(t, "apply-expire-1", listed[0].ApplyIdentifier)
+	assert.True(t, listed[0].Recorded, "the settle marked the copy recorded")
+
+	dropped, err := eng.DropPendingDrop(t.Context(), &engine.DropPendingDropRequest{
+		Credentials: creds, Database: "app", Environment: "staging",
+		SourceNamespace: "public", QuarantineNamespace: copied.QuarantineNamespace,
+		Table: "legacy_users", DropID: copied.DropID,
+		Retention: time.Nanosecond, Cleanup: engine.PendingDropsCleanupDrops,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, dropped.ServerIdentity, "a PostgreSQL target reports no server identity")
+	assert.Empty(t, quarantineSchemas(t, db), "the drop removes the quarantine schema with its table")
+}
+
+// An operator restores the table an apply quarantined: the restore moves it
+// back into public under its own name, and the quarantine is empty again.
+func TestEngineRestoresAQuarantinedTable(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_engine_restore")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY);
+		INSERT INTO public.legacy_users VALUES (1)`)
+	require.NoError(t, err)
+	eng := New().WithPendingDrops(true)
+	copied := applyLegacyUsersDrop(t, eng, dsn, "apply-restore-1")
+
+	restored, err := eng.RestorePendingDrop(t.Context(), &engine.RestorePendingDropRequest{
+		Credentials: &engine.Credentials{DSN: dsn}, Database: "app", Environment: "staging",
+		DropID: copied.DropID, Namespaces: []string{"public"},
+		Tables: []string{"legacy_users"}, QuarantineNamespaces: []string{copied.QuarantineNamespace},
+	})
+	require.NoError(t, err)
+	require.Len(t, restored.Copies, 1)
+	assert.Equal(t, copied.QuarantineNamespace, restored.Copies[0].QuarantineNamespace)
+	assert.True(t, testutil.PostgresTableExists(t, db, "public", "legacy_users"), "the table is back in public")
+	var rows int
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM public.legacy_users").Scan(&rows))
+	assert.Equal(t, 1, rows, "the restored table keeps its rows")
+	assert.Empty(t, quarantineSchemas(t, db), "the restore leaves no quarantine schema behind")
 }
 
 // The first name the quarantine would use is already a schema on the
@@ -118,8 +255,9 @@ func TestQuarantineTableTriesTheNextNameWhenOneIsTaken(t *testing.T) {
 	}
 	_, err = db.ExecContext(t.Context(), `CREATE SCHEMA "`+names[0]+`"`)
 	require.NoError(t, err)
-	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-other", pendingdrops.QuarantinedTable{
+	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-other", pendingdrops.QuarantinedTable{
 		SchemaName: "billing", TableName: "legacy_users", QuarantineSchema: names[1], QuarantineTable: "legacy_users",
+		DropID: engine.PendingDropID("apply-other", "billing", "legacy_users"),
 	}, now))
 
 	tracker, err := progress.NewTracker(progress.WallClock{})
@@ -139,9 +277,16 @@ func TestQuarantineTableTriesTheNextNameWhenOneIsTaken(t *testing.T) {
 		"SELECT apply_identifier FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", names[2]).Scan(&recordedApply))
 	assert.Equal(t, "apply-quarantine-2", recordedApply)
 
-	moved := pendingdrops.QuarantinedTable{SchemaName: "public", TableName: "legacy_users", QuarantineSchema: names[2], QuarantineTable: "legacy_users"}
-	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-quarantine-2", moved, now), "a retry of the same record converges")
-	require.ErrorIs(t, pendingdrops.RecordPostgresQuarantine(t.Context(), pool, "apply-other", moved, now), pendingdrops.ErrQuarantineNameTaken)
+	moved := pendingdrops.QuarantinedTable{SchemaName: "public", TableName: "legacy_users", QuarantineSchema: names[2], QuarantineTable: "legacy_users",
+		DropID: engine.PendingDropID("apply-quarantine-2", "public", "legacy_users")}
+	var recordedDropID string
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT drop_identifier FROM _pending_drops.schemabot_quarantine_log WHERE quarantine_schema = $1", names[2]).Scan(&recordedDropID))
+	assert.Equal(t, moved.DropID, recordedDropID, "the move records the drop it belongs to")
+	require.NoError(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-quarantine-2", moved, now), "a retry of the same record converges")
+	other := moved
+	other.DropID = engine.PendingDropID("apply-other", "public", "legacy_users")
+	require.ErrorIs(t, pendingdrops.RecordPostgresQuarantine(t.Context(), db, slog.Default(), "apply-other", other, now), pendingdrops.ErrQuarantineNameTaken)
 }
 
 // legacyUsersQuarantine plans the drop of public.legacy_users, the one table
@@ -228,8 +373,9 @@ func TestQuarantineTableIsRefusedWhereTheDropWouldBe(t *testing.T) {
 
 // An apply's move landed but the apply never learned it, so the drive runs
 // the step again. The table is already gone from public, so the step
-// completes without moving anything, and the table stays in the schema the
-// first attempt recorded for it.
+// completes without moving anything, the table stays in the schema the
+// first attempt recorded for it, and the step reports that copy, since no
+// poll of the first attempt may have named it.
 func TestQuarantineTableReplayedAfterTheMoveLandedCompletes(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_replay")
 	_, err := db.ExecContext(t.Context(), `
@@ -238,12 +384,20 @@ func TestQuarantineTableReplayedAfterTheMoveLandedCompletes(t *testing.T) {
 	require.NoError(t, err)
 	change, pool := legacyUsersQuarantine(t, dsn, "apply-quarantine-replay")
 
+	var reported []engine.MovedCopy
+	change.reportMovedCopy = func(copied engine.MovedCopy) { reported = append(reported, copied) }
+
 	require.NoError(t, executeTableDrop(t.Context(), pool, change, newDropTracker(t), slog.Default()))
 	schemas := quarantineSchemas(t, db)
 	require.Len(t, schemas, 1)
+	require.Len(t, reported, 1)
+	first := reported[0]
+	assert.Equal(t, schemas[0], first.QuarantineNamespace)
 
+	reported = nil
 	require.NoError(t, executeTableDrop(t.Context(), pool, change, newDropTracker(t), slog.Default()), "the replay completes")
 	assert.Equal(t, schemas, quarantineSchemas(t, db), "the replay creates no second quarantine schema")
+	assert.Equal(t, []engine.MovedCopy{first}, reported, "the replay reports the copy the first attempt moved")
 	assert.True(t, testutil.PostgresTableExists(t, db, schemas[0], "legacy_users"), "the table stays where the first attempt moved it")
 	var recordedApply string
 	require.NoError(t, db.QueryRowContext(t.Context(),
@@ -268,4 +422,29 @@ func TestQuarantineTableWithNoApplyIdentifierMovesTheTableUnrecorded(t *testing.
 	var logTable sql.NullString
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT to_regclass('_pending_drops.schemabot_quarantine_log')::text").Scan(&logTable))
 	assert.False(t, logTable.Valid, "no quarantine log is created when no apply is named")
+}
+
+// The apply's pool allows one connection. The cleanup lock takes connections
+// of its own, so the quarantine still runs: the lock never holds the only
+// slot the move needs.
+func TestQuarantineTableRunsOnAOneConnectionPool(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_one_conn")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	change, _ := legacyUsersQuarantine(t, dsn, "apply-quarantine-one-conn")
+	config, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	config.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(t.Context(), config)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, executeTableDrop(ctx, pool, change, newDropTracker(t), slog.Default()))
+	schemas := quarantineSchemas(t, db)
+	require.Len(t, schemas, 1)
+	assert.True(t, testutil.PostgresTableExists(t, db, schemas[0], "legacy_users"))
 }

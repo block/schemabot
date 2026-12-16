@@ -85,13 +85,23 @@ func targetsShareACopy(targets []apitypes.PendingDropsTarget) bool {
 	return false
 }
 
+// pendingDropCopyName names a copy by its quarantine namespace and table, so
+// two copies of one table in different quarantine namespaces read apart. A
+// data plane that does not report the namespace leaves the table alone.
+func pendingDropCopyName(copied apitypes.PendingDropCopy) string {
+	if copied.QuarantineNamespace == "" {
+		return copied.Table
+	}
+	return copied.QuarantineNamespace + "." + copied.Table
+}
+
 func writePendingDropCopy(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) {
-	fmt.Printf("  %s\n", ui.TerminalSafeLine(copied.Table))
+	fmt.Printf("  %s\n", ui.TerminalSafeLine(pendingDropCopyName(copied)))
 	if copied.DropID != "" {
 		fmt.Printf("    ID:          %s\n", ui.TerminalSafeLine(copied.DropID))
 	}
 	if copied.SourceTable != "" {
-		fmt.Printf("    Source:      %s.%s\n", ui.TerminalSafeLine(copied.SourceSchema), ui.TerminalSafeLine(copied.SourceTable))
+		fmt.Printf("    Source:      %s.%s\n", ui.TerminalSafeLine(copied.SourceNamespace), ui.TerminalSafeLine(copied.SourceTable))
 		fmt.Printf("    Apply:       %s\n", ui.TerminalSafeLine(copied.ApplyID))
 	} else {
 		fmt.Println("    Source:      not recorded")
@@ -176,9 +186,26 @@ func targetSuffix(resp *apitypes.PendingDropsResponse, target apitypes.PendingDr
 // drop, which runs only on an older release.
 func dueNote(copied apitypes.PendingDropCopy, target apitypes.PendingDropsTarget) string {
 	if copied.Recorded {
+		if note := dropRefusalNote(copied.DropRefusal); note != "" {
+			return note
+		}
 		return dueExpiryNote(target.Expiry)
 	}
 	return dueCleanupNote(target.Cleanup)
+}
+
+// dropRefusalNote says why the reporting deployment's drop of an expired copy
+// keeps being refused and what clears it, or returns "" when nothing refuses
+// it.
+func dropRefusalNote(refusal string) string {
+	switch refusal {
+	case apitypes.PendingDropRefusalNamespaceHoldsOtherObjects:
+		return ". This deployment cannot drop it because other objects share its quarantine namespace. Move or drop those objects, and a later attempt drops it."
+	case apitypes.PendingDropRefusalCopyHasDependents:
+		return ". This deployment cannot drop it because other objects depend on it. Remove those dependencies, and a later attempt drops it."
+	default:
+		return ""
+	}
 }
 
 // dueExpiryNote says what the reporting deployment does with an expired copy

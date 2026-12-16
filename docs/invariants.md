@@ -1525,7 +1525,8 @@ each believing it holds the lock. *Enforced:* the session affinity probe
 while the bootstrap plans and applies storage, refused the same way (`pooledStorageError`, same file);
 for the pending drops lock, by holding it and every statement under it on one connection
 (`takeServerLock`, `pkg/pendingdrops/quarantine.go`; `lockedSession`,
-`pkg/pendingdrops/locked_session.go`); the release-answer
+`pkg/pendingdrops/locked_session.go`), and before every move into a PostgreSQL quarantine, which is
+then refused (`takePostgresLock`, `pkg/pendingdrops/postgres_quarantine_log.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
 lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseServerLock`,
@@ -1656,7 +1657,7 @@ operations on the spot (`cancelPendingOperationsForPendingCancel`, `pkg/api/oper
 when no active operation is left to carry the request, stop reconciliation
 (`recoverApplyPendingStop`, `pkg/api/operator.go`, claimed by `FindNextApplyForStopReconciliation`,
 `pkg/storage/internal/sqlstore/applies.go`), the refusal paths of the pending control-request processors
-on both clients (`pkg/tern/local_control.go`, `pkg/tern/grpc_client.go`, `pkg/tern/grpc_unanswered_cutover.go`), and the reaper's sweep
+on both clients (`pkg/tern/local_control.go`, `pkg/tern/grpc_client.go`, `pkg/tern/grpc_unanswered_cutover.go`, `pkg/tern/grpc_unanswered_start.go`), and the reaper's sweep
 of requests left pending on an apply that has settled and that no drive still holds
 (`pkg/api/reaper.go`, `ListStrandedPending` in `pkg/storage/internal/sqlstore/control_requests.go`),
 which answers them through the drive tail's own terminal sweep
@@ -2461,13 +2462,15 @@ on. Where the quarantine *is* enabled, its own rules are invariant: the drop bec
 move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
 MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
 never auto-dropped because its age cannot be established, and every move, restore and drop of
-a quarantined copy on one MySQL server is serialized under one advisory lock.
+a quarantined copy is serialized under one lock that covers the whole quarantine: a named lock
+per server on MySQL, an advisory lock per database on PostgreSQL.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on
 `PendingDropsEnabled()` (`pkg/api/config.go`), on Spirit and on the PostgreSQL engine
 (`quarantineTable` in `pkg/engine/postgres/table_drop.go`); expiry by the control plane's
-pending drops drivers (`pkg/api/pending_drops_driver.go`); the table lifecycle native to Vitess online DDL on
+pending drops drivers (`pkg/api/pending_drops_driver.go`) through the engines' shared quarantine
+(`pkg/pendingdrops/server_quarantine.go`); the table lifecycle native to Vitess online DDL on
 PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error

@@ -83,6 +83,12 @@ const (
 	// PendingDropOutcomeRestored is the refusal of a target whose copy a
 	// restore renamed back to its source.
 	PendingDropOutcomeRestored = "RESTORED"
+	// PendingDropOutcomeNamespaceHoldsOtherObjects is the refusal of a target
+	// whose copy shares its quarantine namespace with other objects.
+	PendingDropOutcomeNamespaceHoldsOtherObjects = "NAMESPACE_HOLDS_OTHER_OBJECTS"
+	// PendingDropOutcomeCopyHasDependents is the refusal of a target where
+	// another object depends on the copy.
+	PendingDropOutcomeCopyHasDependents = "COPY_HAS_DEPENDENTS"
 	// PendingDropOutcomeError is a call that failed without an answer.
 	PendingDropOutcomeError = "ERROR"
 )
@@ -98,8 +104,9 @@ const (
 	// later poll would only repeat: the deployment's cleanup is off or a dry
 	// run or reports no retention, the target has no quarantine, the log no
 	// longer records the copy as this drop's, the copy's age is unknown, or
-	// the data plane predates the call. Each changes only when an operator
-	// acts.
+	// the data plane predates the call, or the copy shares its quarantine
+	// namespace with other objects or has dependents. Each changes only when
+	// an operator acts.
 	PendingDropBackoff = 6 * time.Hour
 )
 
@@ -113,6 +120,8 @@ var PendingDropBackoffOutcomes = []string{
 	PendingDropOutcomeAgeUnknown,
 	PendingDropOutcomeNoRetention,
 	PendingDropOutcomeNoQuarantine,
+	PendingDropOutcomeNamespaceHoldsOtherObjects,
+	PendingDropOutcomeCopyHasDependents,
 }
 
 // PendingDrop is one table an apply drops, tracked from the apply's admission
@@ -171,12 +180,14 @@ type PendingDropTarget struct {
 	// OperationKey tells apart the operations of a keyed or sharded apply
 	// that run against one target, each on a physical schema of its own.
 	OperationKey string
-	// SourceSchema is the physical schema the copy came from, recorded at
+	// SourceNamespace is the physical namespace the copy came from, recorded at
 	// confirm.
-	SourceSchema string
-	// QuarantineTable is the copy's name in the target's quarantine, once
-	// confirmed.
-	QuarantineTable string
+	SourceNamespace string
+	// QuarantineNamespace and QuarantineTable are where the target's quarantine
+	// holds the copy, once confirmed. QuarantineNamespace is empty for a copy
+	// recorded before it was kept.
+	QuarantineNamespace string
+	QuarantineTable     string
 	// QuarantinedAt is the time in the copy's name, once confirmed.
 	QuarantinedAt *time.Time
 	// RetentionSeconds is the deployment's retention as it last reported it.

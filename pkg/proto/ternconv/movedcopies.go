@@ -21,11 +21,11 @@ func MovedCopiesToProto(copies []engine.MovedCopy) []*ternv1.MovedCopy {
 	out := make([]*ternv1.MovedCopy, 0, len(copies))
 	for _, c := range copies {
 		moved := &ternv1.MovedCopy{
-			SourceSchema:     c.SourceSchema,
-			SourceTable:      c.SourceTable,
-			QuarantineSchema: c.QuarantineSchema,
-			QuarantineTable:  c.QuarantineTable,
-			DropId:           c.DropID,
+			SourceNamespace:     c.SourceNamespace,
+			SourceTable:         c.SourceTable,
+			QuarantineNamespace: c.QuarantineNamespace,
+			QuarantineTable:     c.QuarantineTable,
+			DropId:              c.DropID,
 		}
 		if !c.QuarantinedAt.IsZero() {
 			moved.QuarantinedAt = c.QuarantinedAt.UTC().Format(movedCopyTimeFormat)
@@ -47,17 +47,17 @@ func MovedCopiesFromProto(copies []*ternv1.MovedCopy) []engine.MovedCopy {
 	out := make([]engine.MovedCopy, 0, len(copies))
 	for _, c := range copies {
 		moved := engine.MovedCopy{
-			SourceSchema:     c.GetSourceSchema(),
-			SourceTable:      c.GetSourceTable(),
-			QuarantineSchema: c.GetQuarantineSchema(),
-			QuarantineTable:  c.GetQuarantineTable(),
-			DropID:           c.GetDropId(),
+			SourceNamespace:     c.GetSourceNamespace(),
+			SourceTable:         c.GetSourceTable(),
+			QuarantineNamespace: c.GetQuarantineNamespace(),
+			QuarantineTable:     c.GetQuarantineTable(),
+			DropID:              c.GetDropId(),
 		}
 		if raw := c.GetQuarantinedAt(); raw != "" {
 			quarantinedAt, err := time.Parse(time.RFC3339Nano, raw)
 			if err != nil {
 				slog.Warn("moved copy reported an unreadable quarantine time; recording the copy without one",
-					"source_schema", moved.SourceSchema,
+					"source_namespace", moved.SourceNamespace,
 					"source_table", moved.SourceTable,
 					"quarantine_table", moved.QuarantineTable,
 					"drop_id", moved.DropID,

@@ -185,7 +185,7 @@ func TestPendingDropStore_ReapersRecordTheCopiesOfTheTasksTheyEnd(t *testing.T) 
 			stored, err := store.Tasks().Get(ctx, "task-pd-reap")
 			require.NoError(t, err)
 			stored.MovedCopies = []engine.MovedCopy{{
-				SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops",
+				SourceNamespace: "shop", SourceTable: "orders", QuarantineNamespace: "_pending_drops",
 				QuarantineTable: "20261213040506789_orders",
 				DropID:          engine.PendingDropID("apply-pd-reap", "shop", "orders"),
 			}}
@@ -245,7 +245,7 @@ func TestPendingDropStore_ReaperSkipsATaskWhoseCopyCannotBeRecorded(t *testing.T
 	stored, err := store.Tasks().Get(ctx, "task-pd-reap-skip")
 	require.NoError(t, err)
 	stored.MovedCopies = []engine.MovedCopy{{
-		SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops",
+		SourceNamespace: "shop", SourceTable: "orders", QuarantineNamespace: "_pending_drops",
 		QuarantineTable: "20261213040506789_" + strings.Repeat("o", 64),
 		DropID:          engine.PendingDropID("apply-pd-reap-skip", "shop", "orders"),
 	}}

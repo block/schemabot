@@ -8545,8 +8545,8 @@ func TestGRPCClient_ResumeApplyStartsDeferredDeployFromPendingRequest(t *testing
 }
 
 func TestGRPCClient_ResumeApplyStartErrorLeavesApplyStopped(t *testing.T) {
-	// When the operator accepts a stored start request but remote Tern rejects
-	// the Start RPC, keep the apply stopped with a visible reason and leave the
+	// When the operator accepts a stored start request but remote Tern refuses
+	// the Start RPC outright, keep the apply stopped with a visible reason and leave the
 	// start request pending for a later retry/reconciliation attempt.
 	server := &capturingTernServer{
 		progressState:    ternv1.State_STATE_STOPPED,
@@ -8557,7 +8557,7 @@ func TestGRPCClient_ResumeApplyStartErrorLeavesApplyStopped(t *testing.T) {
 			Status:          state.Task.Stopped,
 			PercentComplete: 35,
 		}},
-		startErr: status.Error(codes.Unavailable, "remote start unavailable"),
+		startErr: status.Error(codes.FailedPrecondition, "remote start unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
@@ -11234,11 +11234,11 @@ func TestRemoteTaskStateChangeMessageCarriesTheFailureCause(t *testing.T) {
 // predates the field carries no copies, and the mirrored record stays.
 func TestGRPCClient_MirrorsTheCopiesADataPlaneDropMoved(t *testing.T) {
 	ordersCopy := engine.MovedCopy{
-		SourceSchema:     "testdb",
-		SourceTable:      "orders",
-		QuarantineSchema: "_pending_drops",
-		QuarantineTable:  "_orders_20261212",
-		DropID:           "drop-orders",
+		SourceNamespace:     "testdb",
+		SourceTable:         "orders",
+		QuarantineNamespace: "_pending_drops",
+		QuarantineTable:     "_orders_20261212",
+		DropID:              "drop-orders",
 	}
 	remoteApply := &storage.Apply{
 		ID:              46,

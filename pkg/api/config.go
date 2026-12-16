@@ -233,8 +233,7 @@ type ServerConfig struct {
 	// PostgreSQL databases. When enabled, DROP TABLE statements move the table
 	// into the _pending_drops database on MySQL, or into a quarantine schema of
 	// its own on PostgreSQL, instead of dropping it. The control plane's pending
-	// drops drivers drop a MySQL copy once the retention period expires.
-	// Nothing expires a PostgreSQL copy yet: it stays until an operator drops it. The
+	// drops drivers drop a copy once the retention period expires. The
 	// quarantine is off by default: enable it only on a deployment whose
 	// control plane expires its copies, because a quarantine nothing empties
 	// grows on the target server forever.

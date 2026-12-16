@@ -255,9 +255,8 @@ data the column already holds before applying it.
 For MySQL and PostgreSQL databases, an applied `DROP TABLE` can additionally
 be quarantined instead of executed: the table is renamed into a
 `_pending_drops` database on MySQL, or moved into a quarantine schema of its
-own on PostgreSQL, and stays recoverable. The control plane drops a MySQL copy
-once the retention period ends. Nothing expires a PostgreSQL copy yet, so it
-stays until an operator drops it. The quarantine is opt-in per deployment and
+own on PostgreSQL, and stays recoverable. The control plane drops the copy
+once the retention period ends. The quarantine is opt-in per deployment and
 off by default.
 See [Pending Drops](pending-drops.md).
 

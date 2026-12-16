@@ -1382,10 +1382,9 @@ installation, App, remaining quota, reserve, and reset time.
 For MySQL and PostgreSQL databases, `DROP TABLE` statements can be quarantined
 instead of executed. On MySQL the table is renamed into a `_pending_drops`
 database on the target server with a timestamp prefix; on PostgreSQL it is
-moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. A
-MySQL copy stays recoverable until the control plane permanently drops it after
-the retention period. Nothing expires a PostgreSQL copy yet, so it stays until
-an operator drops it. See [Pending Drops](pending-drops.md) for the full
+moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. The
+copy stays recoverable until the control plane permanently drops it after the
+retention period. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
 
 The quarantine is **off by default**. With no `pending_drops` block, `DROP

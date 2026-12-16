@@ -139,7 +139,7 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 	if len(moved) == 0 {
 		return nil, nil
 	}
-	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "record quarantines")
+	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "record quarantines", moveAttrs(applyIdentifier, moved)...)
 	if err != nil {
 		return nil, err
 	}
