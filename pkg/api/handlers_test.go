@@ -1522,6 +1522,68 @@ func TestHandleLogsReportsTruncatedWindow(t *testing.T) {
 	assert.Equal(t, "entry 12", response.Logs[2].Message)
 }
 
+// A caller asking for more entries than one read returns gets the server's
+// largest window, the same one a data-plane source gets, and the truncation
+// marker still says that older entries exist. The read from storage stays
+// bounded whatever limit the caller sends.
+func TestHandleLogsNarrowsAnOversizedWindowToTheServerMaximum(t *testing.T) {
+	apply := &storage.Apply{ID: 16, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	logStore := &windowedApplyLogStore{available: 5000}
+	service := New(&mockStorageWithApplyStores{
+		applies:   &staticApplyStore{apply: apply},
+		applyLogs: logStore,
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&limit=5000", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, tern.MaxLogsLimit, logStore.lastLimit, "the read is the largest window plus the probe entry")
+	assert.Equal(t, maxLogWindow, apitypes.MaxLogWindow, "the window the CLI tells operators about is the one the server serves")
+	var response apitypes.LogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.True(t, response.Truncated)
+	require.Len(t, response.Logs, tern.MaxLogsLimit-1)
+	assert.Equal(t, fmt.Sprintf("entry %d", 5000-tern.MaxLogsLimit+2), response.Logs[0].Message)
+	assert.Equal(t, "entry 5000", response.Logs[len(response.Logs)-1].Message)
+}
+
+// The local log window narrows at the server maximum and nowhere else: a
+// window just under it is served as asked, one at or past it reads the
+// maximum plus the probe entry, and so does a number past the integer range.
+// A non-positive window, including one past the negative end of the range,
+// falls back to the default of 50.
+func TestHandleLogsLocalWindowBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		limit         string
+		wantStoreRead int
+	}{
+		{"998", 999},
+		{"999", 1000},
+		{"1000", 1000},
+		{"1001", 1000},
+		{"99999999999999999999", 1000},
+		{"-99999999999999999999", 51},
+	} {
+		t.Run("limit="+tc.limit, func(t *testing.T) {
+			apply := &storage.Apply{ID: 16, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+			logStore := &windowedApplyLogStore{available: 5000}
+			service := New(&mockStorageWithApplyStores{
+				applies:   &staticApplyStore{apply: apply},
+				applyLogs: logStore,
+			}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&limit="+tc.limit, nil)
+			w := httptest.NewRecorder()
+			service.handleLogsWithoutDatabase(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, tc.wantStoreRead, logStore.lastLimit)
+		})
+	}
+}
+
 // Logs for an apply ID the server never stored are a typed not_found error
 // that names the ID, so a --json caller can branch on the code and an
 // operator sees which ID to check.

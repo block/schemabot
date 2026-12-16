@@ -23,11 +23,11 @@ var killLockedSession = dbconn.KillSessionAndWait
 // serverClockLayout is how serverClock asks the server to write its clock.
 const serverClockLayout = "2006-01-02 15:04:05.000"
 
-// lockedSession is the session that holds the server's cleanup lock. Every
-// check and write a cleaner makes under the lock runs on it, so none of them
-// runs on a session the lock does not cover: when the session ends, its lock
-// and its statement end together, and no other cleaner can take the lock
-// while a statement of this one still runs.
+// lockedSession is the session that holds the server lock. Every check and
+// write a caller makes under the lock runs on it, so none of them runs on a
+// session the lock does not cover: when the session ends, its lock and its
+// statement end together, and no other caller can take the lock while a
+// statement of this one still runs.
 //
 // The pool is used only to kill the session when the caller cancels a
 // statement. Spirit's dbconn.ExecKillOnCancel does that for a session it
@@ -51,7 +51,7 @@ func newLockedSession(ctx context.Context, db *sql.DB, conn *sql.Conn, logger *s
 }
 
 // logSession runs the quarantine log's statements on one connection or on
-// the pool. A cleaner that holds the cleanup lock passes its lockedSession; a
+// the pool. A caller that holds the server lock passes its lockedSession; a
 // writer that takes no lock, such as a move recording its intent, passes a
 // poolSession.
 type logSession interface {
@@ -100,8 +100,8 @@ func (s *lockedSession) QueryContext(ctx context.Context, query string, args ...
 // opens a table waits for its metadata lock, for instance behind a queued
 // RENAME, and MySQL keeps it waiting after the Go MySQL driver closes the
 // socket of a cancelled query. Without the kill, a caller that gave up would
-// leave the session holding the server's cleanup lock, which every cleaner,
-// restore and drop waits on, for as long as the query waits. A kill that
+// leave the session holding the server lock, which every move, restore and
+// drop waits on, for as long as the query waits. A kill that
 // races a query finishing ends the session all the same: the caller's context
 // has ended, so its next statement fails instead of running without the lock.
 func (s *lockedSession) killOnCancel(ctx context.Context) (stop func()) {
@@ -224,17 +224,17 @@ func missingOwnershipColumn(ctx context.Context, q rowQuerier) (string, error) {
 	return "", nil
 }
 
-// releaseServerLock releases lockName on conn, on a context that outlives a
+// releaseServerLock releases the cleanup lock on conn, on a context that outlives a
 // cancelled caller. A release that fails leaves the session possibly holding
 // the lock, and closing a pooled connection would only return that session
 // to the pool with the lock still on it, so the connection is discarded: its
 // session ends, and the lock with it. Nothing is returned, because the
 // operation's outcome is already decided; attrs name it in the logs.
-func releaseServerLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, attrs ...any) {
+func releaseServerLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, attrs ...any) {
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
 	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, lockName)
-	attrs = append(attrs, "lock_name", lockName)
+	released, err := locker.Release(releaseCtx, conn, serverLockName)
+	attrs = append(attrs, "lock_name", serverLockName)
 	switch {
 	case err != nil:
 		if discardErr := discardSession(conn); discardErr != nil {

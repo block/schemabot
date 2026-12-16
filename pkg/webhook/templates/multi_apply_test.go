@@ -1845,6 +1845,58 @@ func TestRenderMultiDeploymentApplySummaryComment_TableStepsCountTablesWhenTarge
 	}
 }
 
+// A database sharded one schema per target keeps `orders` in `testapp_0`,
+// `testapp_1` and `testapp_2`, one on each target, and the rollout adds the
+// same column on every one. That is one table change: the summary counts one
+// table on three targets, and its details show one line and one DDL block for
+// all three rather than a line per schema.
+func TestRenderMultiDeploymentApplySummaryComment_SchemaPerTargetIsOneTable(t *testing.T) {
+	data := MultiDeploymentApplyData{
+		Model: presentation.Derive([]presentation.Operation{
+			parallelTarget("primary", "testapp-001", so.Completed),
+			parallelTarget("primary", "testapp-002", so.Completed),
+			parallelTarget("primary", "testapp-003", so.Completed),
+		}),
+		ApplyID: "apply-123", Environment: "production",
+	}
+	for i := range 3 {
+		detail := targetDetail(fmt.Sprintf("testapp_%03d", i+1), state.Task.Completed, addNote, 1000)
+		detail.State = state.Apply.Completed
+		detail.Tables[0].Namespace = fmt.Sprintf("testapp_%d", i)
+		data.Details = append(data.Details, detail)
+	}
+
+	summary := RenderMultiDeploymentApplySummaryComment(data)
+	assert.Contains(t, summary, "<details><summary>Apply details (1 table done on 3 targets)</summary>\n\n", "%s", summary)
+	assert.Equal(t, 1, strings.Count(summary, "**`orders`**: ✅ Complete (3 targets)"), "%s", summary)
+	assert.Equal(t, 1, strings.Count(summary, addNoteShown), "the DDL is shown once:\n%s", summary)
+}
+
+// A target that keeps `orders` in two schemas changes two tables there, so
+// the same DDL keeps a line per schema, and nothing in the schema names says
+// which schema on one target matches which on another.
+func TestRenderMultiDeploymentApplySummaryComment_TwoSchemasOnATargetAreTwoTables(t *testing.T) {
+	data := MultiDeploymentApplyData{
+		Model: presentation.Derive([]presentation.Operation{
+			parallelTarget("primary", "testapp-001", so.Completed),
+			parallelTarget("primary", "testapp-002", so.Completed),
+		}),
+		ApplyID: "apply-123", Environment: "production",
+	}
+	for i := range 2 {
+		detail := targetDetail(fmt.Sprintf("testapp_%03d", i+1), state.Task.Completed, addNote, 1000)
+		detail.State = state.Apply.Completed
+		second := detail.Tables[0]
+		detail.Tables[0].Namespace = fmt.Sprintf("testapp_%d_a", i)
+		second.Namespace = fmt.Sprintf("testapp_%d_b", i)
+		detail.Tables = append(detail.Tables, second)
+		data.Details = append(data.Details, detail)
+	}
+
+	summary := RenderMultiDeploymentApplySummaryComment(data)
+	assert.Equal(t, 4, strings.Count(summary, "**`orders`**: ✅ Complete (1 target)"), "%s", summary)
+}
+
 // A deployment whose every target already had the change ran nothing, so the
 // comment leaves it out. The deployment left is the only one the rollout
 // changes, and its status is stated once, as for an apply of one deployment.

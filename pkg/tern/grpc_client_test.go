@@ -554,10 +554,12 @@ type capturingTernServer struct {
 	// cutoverEchoesCommandID answers Cutover with the request's command id,
 	// as a data plane that records each command once does.
 	cutoverEchoesCommandID bool
-	cutoverMessage         string
-	startCalled            bool // tracks whether Start was actually invoked
-	startCalls             int
-	startCaller            string
+	// duringCutover runs while a Cutover call is in flight, before it answers.
+	duringCutover  func()
+	cutoverMessage string
+	startCalled    bool // tracks whether Start was actually invoked
+	startCalls     int
+	startCaller    string
 	// startHook, when set, runs on every Start with the call's 1-based number
 	// and returns that call's error in place of startErr.
 	startHook func(call int) error
@@ -722,7 +724,11 @@ func (s *capturingTernServer) Cutover(_ context.Context, req *ternv1.CutoverRequ
 	accepted := s.cutoverAccepted
 	message := s.cutoverMessage
 	echo := s.cutoverEchoesCommandID
+	during := s.duringCutover
 	s.mu.Unlock()
+	if during != nil {
+		during()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -8539,8 +8545,8 @@ func TestGRPCClient_ResumeApplyStartsDeferredDeployFromPendingRequest(t *testing
 }
 
 func TestGRPCClient_ResumeApplyStartErrorLeavesApplyStopped(t *testing.T) {
-	// When the operator accepts a stored start request but remote Tern rejects
-	// the Start RPC, keep the apply stopped with a visible reason and leave the
+	// When the operator accepts a stored start request but remote Tern refuses
+	// the Start RPC outright, keep the apply stopped with a visible reason and leave the
 	// start request pending for a later retry/reconciliation attempt.
 	server := &capturingTernServer{
 		progressState:    ternv1.State_STATE_STOPPED,
@@ -8551,7 +8557,7 @@ func TestGRPCClient_ResumeApplyStartErrorLeavesApplyStopped(t *testing.T) {
 			Status:          state.Task.Stopped,
 			PercentComplete: 35,
 		}},
-		startErr: status.Error(codes.Unavailable, "remote start unavailable"),
+		startErr: status.Error(codes.FailedPrecondition, "remote start unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
@@ -8959,7 +8965,7 @@ func TestGRPCClient_ResumeApplyCutoverErrorFailsPendingRequest(t *testing.T) {
 	// A cutover RPC failure leaves a visible failed control request so the
 	// operator does not retry indefinitely without a new operator request.
 	server := &capturingTernServer{
-		cutoverErr: status.Error(codes.Unavailable, "remote cutover unavailable"),
+		cutoverErr: status.Error(codes.FailedPrecondition, "remote cutover unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
@@ -9033,9 +9039,9 @@ func TestGRPCClient_ProcessPendingCutoverNotAcceptedRestoresApplyState(t *testin
 		wantRequestErr string
 	}{
 		{
-			name: "call fails with data plane unavailable",
+			name: "data plane refuses the call as a failed precondition",
 			configure: func(server *capturingTernServer, _ *GRPCClient) {
-				server.cutoverErr = status.Error(codes.Unavailable, "remote cutover unavailable")
+				server.cutoverErr = status.Error(codes.FailedPrecondition, "remote cutover unavailable")
 			},
 			wantErr:        "remote cutover unavailable",
 			wantRequestErr: "remote cutover failed",
@@ -9093,7 +9099,7 @@ func TestGRPCClient_ProcessPendingCutoverNotAcceptedRestoresApplyState(t *testin
 // the apply wedged behind a failed request.
 func TestGRPCClient_ProcessPendingCutoverRestoreFailureKeepsRequestPending(t *testing.T) {
 	server := &capturingTernServer{
-		cutoverErr: status.Error(codes.Unavailable, "remote cutover unavailable"),
+		cutoverErr: status.Error(codes.FailedPrecondition, "remote cutover unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
@@ -11228,11 +11234,11 @@ func TestRemoteTaskStateChangeMessageCarriesTheFailureCause(t *testing.T) {
 // predates the field carries no copies, and the mirrored record stays.
 func TestGRPCClient_MirrorsTheCopiesADataPlaneDropMoved(t *testing.T) {
 	ordersCopy := engine.MovedCopy{
-		SourceSchema:     "testdb",
-		SourceTable:      "orders",
-		QuarantineSchema: "_pending_drops",
-		QuarantineTable:  "_orders_20261212",
-		DropID:           "drop-orders",
+		SourceNamespace:     "testdb",
+		SourceTable:         "orders",
+		QuarantineNamespace: "_pending_drops",
+		QuarantineTable:     "_orders_20261212",
+		DropID:              "drop-orders",
 	}
 	remoteApply := &storage.Apply{
 		ID:              46,

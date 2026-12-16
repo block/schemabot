@@ -222,6 +222,7 @@ const (
 	PreviewCommentSummaryFailed            PreviewType = "comment_summary_failed"              // Summary: failed
 	PreviewCommentSummaryStopped           PreviewType = "comment_summary_stopped"             // Summary: stopped
 	PreviewCommentSummaryCompletedLarge    PreviewType = "comment_summary_completed_large"     // Summary: completed (8 tables, rollup)
+	PreviewCommentSummaryDroppedTable      PreviewType = "comment_summary_dropped_table"       // Summary: completed, a dropped table kept in quarantine
 	PreviewCommentSummaryVitessVSchema     PreviewType = "comment_summary_vitess_vschema"      // Summary: completed Vitess DDL + VSchema
 	PreviewCommentSummaryVitessVSchemaOnly PreviewType = "comment_summary_vitess_vschema_only" // Summary: completed Vitess VSchema-only
 	PreviewCommentSummaryFailedLarge       PreviewType = "comment_summary_failed_large"        // Summary: failed (8 tables, rollup)
