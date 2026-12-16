@@ -660,13 +660,25 @@ copy still in quarantine, the rollback restores it, rows included:
   an apply can still drop the table needs no exception, because no rollback apply is running
   yet.
 - **A refused restore refuses the rollback.** If the copy expired since the plan, or the
-  table's name is taken, nothing is restored and no apply is admitted. The operator plans
-  the rollback again, and the new plan says what it can do.
-- **Running it again finishes it.** A restore is idempotent, so a rollback whose apply was
-  not admitted after its restore landed, for example because another apply started in
-  between, restores nothing the second time and admits the apply.
-- **A rollback that only restores admits no apply.** Its result is the restore's: the PR
-  gets one summary comment naming the restored table, and the rollback's lock is released.
+  table's name is taken, no apply is admitted. The restores are not one transaction: when
+  the apply dropped several tables, each table restored before the refusal stays restored,
+  with its rows. The refusal names the table that was not restored. Planning the rollback
+  again finds the restored tables in place, restores the rest, and plans what is left.
+- **A retry starts from a fresh plan.** A rollback whose apply was not admitted after its
+  restore landed, for example because another apply started in between, finishes when the
+  operator plans it again: the new plan reads the restored table as it is now. Confirming
+  the old plan again refuses when the restore finds the copy already renamed back, because
+  an apply since may have dropped the table again, and the old plan would withhold it from
+  its DDL and finish with the table missing.
+- **A rollback that only restores admits no apply.** From the CLI, its result is the
+  restore's and the rollback's lock is released. From a PR comment, no rollback apply will
+  reach the terminal state that moves the check to `action_required`, so the confirm writes
+  `action_required` to the stored check state and the Check Run before it restores
+  anything (MG-7). A restart after that write leaves the check blocking, never green, and a
+  refused restore leaves it blocking with a summary that says the rollback did not start.
+  The PR then gets one summary comment naming the restored tables, and the lock is released.
+  Until the PR comment flow does this, it keeps planning every dropped table as a
+  `CREATE TABLE`.
 - **Rollback runs on one target.** Rollback is refused for an apply in an environment with
   several targets, so a rollback restores one copy on one target.
 - **Both quarantine engines share the decision.** MySQL and PostgreSQL differ only in the
