@@ -90,6 +90,11 @@ func (s *Service) StartOperator(ctx context.Context) {
 	server := &storage.DriverPool{
 		ServerID: newDriverPoolServerID(),
 		Drivers:  driverCount,
+		// This release's drivers move a dropped table only under the server
+		// lock and rename nothing once a settle fenced its drop, so a data
+		// plane reports its moves honor the fence while every live operator
+		// says so.
+		MovesHonorPendingDropFence: true,
 	}
 	s.driverPoolServerID = server.ServerID
 	heartbeatEvery := s.operatorHeartbeatEvery
@@ -1251,9 +1256,10 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	// lease, and the parent applies.state is moved solely by the projection CAS.
 	ops, err := s.storage.ApplyOperations().ListByApply(ctx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to list operations for claimed apply; operation will not be driven", "operation_set_list_error",
+		s.logClaimFailure(ctx, "operator: failed to list operations for claimed apply; operation will not be driven and its claim is handed back for the next poll", "operation_set_list_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
+		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
 		return claimSpent
 	}
 	if !operationSetContainsID(ops, op.ID) {
@@ -1265,9 +1271,10 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	}
 	apply, err := s.storage.Applies().Get(ctx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to load parent apply for the drive-mode decision; operation will not be driven", "operation_parent_load_error",
+		s.logClaimFailure(ctx, "operator: failed to load parent apply for the drive-mode decision; operation will not be driven and its claim is handed back for the next poll", "operation_parent_load_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
+		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
 		return claimSpent
 	}
 	if apply == nil {
@@ -1282,18 +1289,20 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	if s.holdClaimForStopFreeze(ctx, driverID, apply, op, opLease) {
 		return claimSpent
 	}
-	// Peers are woken only for a start the checkpoint admitted: a held
-	// operation goes back claimable, and waking a peer for it would only hand
-	// it the same claim to return.
-	if claimStartsOperation(op) {
-		s.wakeIdleDriver(driverID, op)
-	}
 	mode, err := tern.DecideApplyDriveMode(ctx, s.storage, apply, ops)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to inspect claimed operation tasks; operation will not be driven", "operation_task_inspect_error",
+		s.logClaimFailure(ctx, "operator: failed to inspect claimed operation tasks; operation will not be driven and its claim is handed back for the next poll", "operation_task_inspect_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
+		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
 		return claimSpent
+	}
+	// Peers are woken only for a start this drive will carry out: the
+	// checkpoint admitted it and its mode is decided. A claim handed back
+	// before that goes back claimable, and waking a peer for it would only
+	// hand the peer the same claim to return.
+	if claimStartsOperation(op) {
+		s.wakeIdleDriver(driverID, op)
 	}
 	switch mode {
 	case tern.ApplyDriveOperationSet:
@@ -3033,6 +3042,17 @@ func (s *Service) releaseOperationClaimBeforeDrive(ctx context.Context, driverID
 		}
 	}
 	s.releaseOperationClaim(ctx, driverID, op, opLease)
+}
+
+// handBackClaimBeforeDrive hands back the claim of an operation whose drive
+// ended before any work was dispatched because a storage read failed. The
+// release is detached from the driver context: the read can fail because the
+// driver is shutting down, and the claim still has to go back so the operation
+// is not held running under a fresh lease for a full staleness window.
+func (s *Service) handBackClaimBeforeDrive(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishedClaimReleaseTimeout)
+	defer cancel()
+	s.releaseOperationClaimBeforeDrive(releaseCtx, driverID, op, opLease)
 }
 
 func (s *Service) releaseOperationClaim(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {

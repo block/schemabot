@@ -441,7 +441,7 @@ func (c *LocalClient) recheckTargetAfterHeldWait(ctx context.Context, logger *sl
 		logger.Error("the re-plan no longer includes the task's reviewed statement; the task fails rather than run a statement planned against the table's old shape",
 			append(task.LogAttrs(), "error", err)...)
 		message := fmt.Sprintf("Table %s was released by another run of a schema change, but a fresh plan no longer includes this task's statement, so it was not run. Plan the schema change again.", presentation.TaskReasonName(task))
-		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, message)), nil
+		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, message)), nil
 	}
 	if landed && !replanKeyedByTaskShard(task, replanKey) {
 		logger.Warn("the re-plan describes the table's namespace as a unit and lists only sibling statements; the task starts again with its reviewed statement and the engine decides its outcome",
@@ -665,7 +665,7 @@ func (c *LocalClient) runEngineTaskAttempt(ctx context.Context, apply *storage.A
 	if err != nil {
 		logger.Error("task failed to resolve namespace credentials",
 			"task_id", task.TaskIdentifier, "table", task.TableName, "state", task.State, "namespace", task.Namespace, "error", err)
-		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, err.Error()))
+		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, err.Error()))
 	}
 
 	// Sequential mode: one DDL per engine call. The task identifier is used as the
@@ -676,24 +676,24 @@ func (c *LocalClient) runEngineTaskAttempt(ctx context.Context, apply *storage.A
 	if err != nil {
 		logger.Error("task failed to read the engine metadata its plan stored",
 			"task_id", task.TaskIdentifier, "table", task.TableName, "namespace", task.Namespace, "error", err)
-		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, err.Error()))
+		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, err.Error()))
 	}
 	request.Changes[0].TableChanges[0].Metadata = metadata
 	needsFiles, err := c.taskNeedsRowSecurityFiles(task)
 	if err != nil {
-		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, fmt.Sprintf("read whether the task's DDL declares row security: %v", err)))
+		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, fmt.Sprintf("read whether the task's DDL declares row security: %v", err)))
 	}
 	if needsFiles {
 		planID, err := planIDForTasks(apply, []*storage.Task{task})
 		if err != nil {
-			return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, fmt.Sprintf("resolve desired schema plan for row security apply: %v", err)))
+			return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, fmt.Sprintf("resolve desired schema plan for row security apply: %v", err)))
 		}
 		plan, err := c.storage.Plans().GetByID(ctx, planID)
 		if err != nil {
-			return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, fmt.Sprintf("load desired schema for row security apply: %v", err)))
+			return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, fmt.Sprintf("load desired schema for row security apply: %v", err)))
 		}
 		if plan == nil {
-			return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, "row security apply has no stored desired schema plan"))
+			return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, "row security apply has no stored desired schema plan"))
 		}
 		request.PlanID = plan.PlanIdentifier
 		request.SchemaFiles = plan.SchemaFiles
@@ -710,14 +710,14 @@ func (c *LocalClient) runEngineTaskAttempt(ctx context.Context, apply *storage.A
 		if c.shouldRetryEngineError(err) {
 			verdictErr = c.markTaskRetryable(ctx, task, err.Error())
 		} else {
-			verdictErr = c.markTaskFailed(ctx, task, err.Error())
+			verdictErr = c.markTaskFailed(ctx, apply, task, err.Error())
 		}
 		logger.Error("task failed",
 			"task_id", task.TaskIdentifier, "table", task.TableName, "state", task.State, "error", err)
 		return c.failureVerdictAction(apply.ApplyIdentifier, task, verdictErr)
 	}
 	if !result.Accepted {
-		verdictErr := c.markTaskFailed(ctx, task, result.Message)
+		verdictErr := c.markTaskFailed(ctx, apply, task, result.Message)
 		logger.Error("task rejected",
 			"task_id", task.TaskIdentifier, "table", task.TableName, "state", task.State, "engine_message", result.Message)
 		return c.failureVerdictAction(apply.ApplyIdentifier, task, verdictErr)
@@ -896,6 +896,18 @@ type atomicPollState struct {
 	// stops re-attempting it and surfaces skipping_revert while the engine
 	// finalizes. A failed or refused attempt leaves it unset.
 	revertSkipped bool
+
+	// unstoredRevertSkipAt is when the engine accepted a skip-revert whose
+	// revert_skipped_at write has not landed yet. A non-zero value makes every
+	// progress tick retry that write with this timestamp until it succeeds, so a
+	// driver that claims the apply later reads the skip from storage instead of
+	// asking the engine for it again.
+	unstoredRevertSkipAt time.Time
+
+	// unstoredRevertSkipEscalated is set once a revert_skipped_at write that
+	// keeps failing has been recorded on the timeline, so the escalation lands
+	// there once.
+	unstoredRevertSkipEscalated bool
 
 	// revertTriggered is set once this drive has seen that the engine accepted
 	// an operator revert, either by carrying the revert out itself or by
@@ -1333,7 +1345,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 				if errors.As(err, &permanent) {
 					logger.Error("progress check failed with permanent error",
 						"task_id", task.TaskIdentifier, "table", task.TableName, "error", err)
-					return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, fmt.Sprintf("progress polling failed: %v", err)))
+					return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, fmt.Sprintf("progress polling failed: %v", err)))
 				}
 				// A transient poll that nonetheless never succeeds must not spin
 				// forever: an apply that cannot reach a terminal state holds the
@@ -1347,7 +1359,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 					if c.shouldRetryEngineError(err) {
 						return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskRetryable(ctx, task, fmt.Sprintf("progress polling failed after %d consecutive errors: %v", consecutiveErrors, err)))
 					}
-					return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, fmt.Sprintf("progress polling failed after %d consecutive errors: %v", consecutiveErrors, err)))
+					return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, fmt.Sprintf("progress polling failed after %d consecutive errors: %v", consecutiveErrors, err)))
 				}
 				continue
 			}
@@ -1434,7 +1446,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 			if tp != nil {
 				applyEngineTableDisplayFields(task, tp)
 			}
-			recordTaskMovedCopies(logger, task, result.MovedCopies, false)
+			c.recordTaskMovedCopies(logger, task, result.MovedCopies, false)
 
 			if result.State.IsTerminal() {
 				if retryableFailure {
@@ -1489,6 +1501,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 						append(attrs, "error", err)...)
 					continue
 				}
+				c.markPolledCopies(ctx, apply, task, prevState)
 				logger.Info("task finished",
 					"task_id", task.TaskIdentifier,
 					"table", task.TableName,
@@ -1581,8 +1594,20 @@ func progressWriteRejectedForGood(err error, consecutiveFailures int) bool {
 // markTaskFailed sets a task to FAILED state with the given error message and
 // persists it. A write that does not land is returned with the task left as it
 // arrived, so no caller reads a failure verdict storage never recorded.
-func (c *LocalClient) markTaskFailed(ctx context.Context, task *storage.Task, errMsg string) error {
+//
+// A failed task ends its apply's move for good, and no poll follows to report
+// what a started DROP moved, so the move is read first and a landed copy is
+// recorded on the task. A move that has not run is fenced once the failure has
+// landed. A read that cannot reach the target is returned wrapped in
+// errDropSettleUnread, which the caller logs as such, so the task stays open
+// rather than closing without the copy that holds its table's data.
+func (c *LocalClient) markTaskFailed(ctx context.Context, apply *storage.Apply, task *storage.Task, errMsg string) error {
 	previous := *task
+	copies := c.quarantineCopiesFor(apply)
+	if err := copies.recordOn(ctx, task, state.Task.Failed); err != nil {
+		*task = previous
+		return fmt.Errorf("settle the move of task %s before recording it failed: %w: %w", task.TaskIdentifier, errDropSettleUnread, err)
+	}
 	now := time.Now()
 	task.ErrorMessage = errMsg
 	task.CompletedAt = &now
@@ -1590,8 +1615,17 @@ func (c *LocalClient) markTaskFailed(ctx context.Context, task *storage.Task, er
 		*task = previous
 		return fmt.Errorf("persist failed verdict for task %s: %w", task.TaskIdentifier, err)
 	}
+	// The verdict landed, so the drive goes on whatever the target answers.
+	if err := copies.afterWrite(ctx, task); err != nil {
+		c.logger.Error("recorded a DROP task failed but could not finish its settle on the target",
+			append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
+	}
 	return nil
 }
+
+// errDropSettleUnread marks a failure verdict that was not recorded because
+// the drive could not read the target to settle what the task's DROP moved.
+var errDropSettleUnread = errors.New("could not read what the DROP moved on the target")
 
 // markTaskRetryable records a task failure that operator recovery may retry.
 // A write that does not land is returned with the task left as it arrived.
@@ -1623,6 +1657,10 @@ func (c *LocalClient) failureVerdictAction(applyIdentifier string, task *storage
 	attrs := append(task.LogAttrs(), "apply_id", applyIdentifier, "error", verdictErr)
 	if errors.Is(verdictErr, storage.ErrApplyLeaseLost) {
 		c.logger.Warn("task failure verdict was refused because the drive's lease was lost; this driver exits and starts no further task", attrs...)
+		return taskAbort
+	}
+	if errors.Is(verdictErr, errDropSettleUnread) {
+		c.logger.Warn("task failure verdict was not recorded because the target could not be read to settle what the DROP moved; this driver exits without finalizing and leaves the apply active for a later drive", attrs...)
 		return taskAbort
 	}
 	c.logger.Error("task failure verdict could not be persisted; this driver exits without finalizing and leaves the apply active for a later drive", attrs...)
@@ -1791,6 +1829,10 @@ func (c *LocalClient) settleLostVerifiedTask(ctx context.Context, apply *storage
 	if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, targetState, logMessage); err != nil {
 		*task = previous
 		return fmt.Errorf("persist lost task %s settlement: %w", task.TaskIdentifier, err)
+	}
+	if err := copies.afterWrite(ctx, task); err != nil {
+		c.logger.Error("settled a lost DROP task but could not finish its settle on the target",
+			append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "target_state", targetState, "error", err)...)
 	}
 	return nil
 }

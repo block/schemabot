@@ -51,6 +51,19 @@ type controlTestTaskStore struct {
 	tasks []*storage.Task
 }
 
+// Get returns a copy of the stored task, as a read from storage would, so a
+// poll that re-reads its task sees what was written rather than its own
+// in-memory edits.
+func (s *controlTestTaskStore) Get(_ context.Context, taskIdentifier string) (*storage.Task, error) {
+	for _, task := range s.tasks {
+		if task.TaskIdentifier == taskIdentifier {
+			stored := *task
+			return &stored, nil
+		}
+	}
+	return nil, storage.ErrTaskNotFound
+}
+
 func (s *controlTestTaskStore) GetByApplyID(_ context.Context, _ int64) ([]*storage.Task, error) {
 	return s.tasks, nil
 }
@@ -3421,8 +3434,8 @@ func TestLocalClient_StopKeepsTheCopiesItsSnapshotReports(t *testing.T) {
 	stor.tasks = &controlTestTaskStore{tasks: []*storage.Task{orders, sessions}}
 
 	ordersCopy := engine.MovedCopy{
-		SourceSchema: "testdb", SourceTable: "orders",
-		QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
+		SourceNamespace: "testdb", SourceTable: "orders",
+		QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
 	}
 	marked, _, _, err := client.markTasksWithState(t.Context(),
 		[]*storage.Task{orders, sessions}, apply.ID, StatementIndex[engine.TableProgress]{},

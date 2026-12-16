@@ -55,6 +55,11 @@ const DefaultLockWaitTimeout = 10 * time.Second
 
 // Engine implements the engine.Engine interface for MySQL using Spirit.
 type Engine struct {
+	// ServerQuarantine lists, restores and expires the copies in the pending
+	// drops database of the server behind a target. New must set it: an
+	// Engine without one cannot answer any pending drops call.
+	*pendingdrops.ServerQuarantine
+
 	logger       *slog.Logger
 	spiritLogger *slog.Logger // Logger for Spirit (may filter debug logs)
 	linter       *lint.Linter
@@ -127,6 +132,11 @@ type Engine struct {
 	// for the runner it interrupted to return. New sets it to
 	// interruptedRunnerSettleCeiling; it is a field so tests can shorten it.
 	interruptedRunnerSettleTimeout time.Duration
+
+	// cancelledArtifactReleaseTimeout bounds how long a cancel that reached a
+	// running schema change spends dropping what it left. New sets it to
+	// cancelledArtifactReleaseCeiling; it is a field so tests can shorten it.
+	cancelledArtifactReleaseTimeout time.Duration
 }
 
 // runningSchemaChange tracks the state of an in-progress schema change.
@@ -194,7 +204,7 @@ type runningSchemaChange struct {
 	// empty when applyIdentifier is itself the origin. canonicalSchemas maps
 	// each physical schema to the schema repository's name for it
 	// (engine.ApplyRequest.CanonicalSchemas). A quarantined table's drop ID
-	// derives from both (dropIdentity), so one ID names the copy on every
+	// derives from both (engine.DropIdentity), so one ID names the copy on every
 	// target.
 	originApplyIdentifier string
 	canonicalSchemas      map[string]string
@@ -345,6 +355,7 @@ func New(cfg Config) *Engine {
 	}
 
 	eng := &Engine{
+		ServerQuarantine:    pendingdrops.NewMySQLServerQuarantine(mysqlServer{}, logger),
 		logger:              logger,
 		linter:              lint.New(),
 		threads:             threads,
@@ -352,8 +363,9 @@ func New(cfg Config) *Engine {
 		disablePendingDrops: cfg.DisablePendingDrops,
 		checkpointMaxAge:    checkpointMaxAge,
 
-		dropTablesQuietPeriod:          defaultDropTablesQuietPeriod,
-		interruptedRunnerSettleTimeout: interruptedRunnerSettleCeiling,
+		dropTablesQuietPeriod:           defaultDropTablesQuietPeriod,
+		interruptedRunnerSettleTimeout:  interruptedRunnerSettleCeiling,
+		cancelledArtifactReleaseTimeout: cancelledArtifactReleaseCeiling,
 	}
 	eng.debugLogs.Store(cfg.DebugLogs)
 
@@ -1640,9 +1652,9 @@ type liveSchema struct {
 // and archive tables that are maintained outside declarative schema files.
 //
 // ignored withholds the tables the repository's ignore_tables config names.
-// drops names tables the repository's drop_tables config asks to drop: one the
-// naming conventions would exclude is read back into the live schema, so the
-// diff proposes DROP TABLE for it like any other undeclared table.
+// drops names tables the repository's drop_tables config asks to drop: the
+// loader keeps one the naming conventions would exclude, so the diff proposes
+// DROP TABLE for it like any other undeclared table.
 //
 // It reads through the plan's target connection, opening it if no step has
 // yet, so the lookups that follow the diff reuse the connections it dialled.
@@ -1666,16 +1678,24 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, d
 		return nil, fmt.Errorf("read lower_case_table_names: %w", err)
 	}
 
-	tables, excluded, err := table.LoadSchemaAndExcludedTablesFromDB(ctx, db, liveSchemaFilterOptions(ignored)...)
+	// The loader keeps the drop_tables entries its naming filters would hide,
+	// so the diff proposes DROP TABLE for them like any other undeclared table.
+	tables, excluded, err := table.LoadSchemaKeepingTablesFromDB(ctx, db, drops.Entries(), liveSchemaFilterOptions(ignored)...)
 	if err != nil {
 		return nil, fmt.Errorf("load schema: %w", err)
 	}
 	var underscore, archive, reclaimed []string
-	for _, ex := range excluded {
-		if drops.Names(ex.Name) {
-			reclaimed = append(reclaimed, ex.Name)
-			continue
+	for _, ts := range tables {
+		// A kept entry the leading-underscore filter would have hidden. The
+		// archive pass below records the archive-named ones. This repeats
+		// the loader's underscore rule because the loader does not report
+		// which filter a kept table would have tripped; once it does, read
+		// reclaimed from that report instead.
+		if drops.Names(ts.Name) && strings.HasPrefix(ts.Name, "_") {
+			reclaimed = append(reclaimed, ts.Name)
 		}
+	}
+	for _, ex := range excluded {
 		switch ex.Filter {
 		case table.WithoutUnderscoreTables:
 			underscore = append(underscore, ex.Name)
@@ -1685,17 +1705,10 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, d
 			return nil, fmt.Errorf("load schema: the loader excluded table %q under filter option %d, which the plan cannot disclose", ex.Name, ex.Filter)
 		}
 	}
-	for _, name := range reclaimed {
-		ts, err := loadTableSchema(ctx, db, name)
-		if err != nil {
-			return nil, fmt.Errorf("load schema of drop_tables entry %q: %w", name, err)
-		}
-		tables = append(tables, ts)
-	}
 	var unmatched []string
 	if !drops.Empty() {
-		// Every listed table that exists is in tables by now: the loader
-		// returned it, or it was read back in above.
+		// Every listed table that exists is in tables: the loader keeps it
+		// whatever its name.
 		liveNames := make([]string, 0, len(tables))
 		for _, ts := range tables {
 			liveNames = append(liveNames, ts.Name)
@@ -1711,8 +1724,9 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, d
 	// target's catalog first. An entry naming a table the archive convention
 	// also excludes is then disclosed as withheld, the same as on every other
 	// engine, instead of counting as an entry that withheld nothing because
-	// another exclusion reached it first. When the loader did apply it
-	// this pass finds nothing, since it is the same predicate.
+	// another exclusion reached it first. When the loader did apply it, the
+	// only archive-named tables left here are drop_tables entries the loader
+	// kept, and this pass is where they are recorded as reclaimed.
 	kept := make([]table.TableSchema, 0, len(tables))
 	var withheld []string
 	for _, ts := range tables {

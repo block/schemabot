@@ -46,9 +46,8 @@ func quarantineCopyAt(t *testing.T, db *sql.DB, schema, table string, at time.Ti
 	moved, err := Destinations([]TableMove{{SchemaName: schema, TableName: table}}, at)
 	require.NoError(t, err)
 	moved[0].DropID = dropID
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-drop", moved, at)
+	_, err = Quarantine(t.Context(), db, slog.Default(), "apply-drop", moved, at)
 	require.NoError(t, err)
-	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
 	return dropID, moved[0].QuarantineTable
 }
 
@@ -70,7 +69,7 @@ func dayAgo() time.Time { return time.Now().UTC().Add(-24 * time.Hour) }
 // so a retry after a lost response learns the drop landed instead of finding
 // no copy.
 func TestDropRemovesAnExpiredRecordedCopy(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := quarantineRecordedCopy(t, db, "drop_eu", "drop_users", dayAgo())
 
 	result, err := Drop(t.Context(), db, slog.Default(), dropRequest("drop_eu", name, dropID))
@@ -95,7 +94,7 @@ func TestDropRemovesAnExpiredRecordedCopy(t *testing.T) {
 // reaches another server is refused before anything changes, and the server
 // it expected is the one that drops.
 func TestDropRefusesAnotherServerThanExpected(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := quarantineRecordedCopy(t, db, "drop_pinned", "drop_users", dayAgo())
 	identity, err := ServerIdentity(t.Context(), db)
 	require.NoError(t, err)
@@ -121,7 +120,7 @@ func TestDropRefusesAnotherServerThanExpected(t *testing.T) {
 // retry carries out.
 func TestDropFinishesADropACrashInterrupted(t *testing.T) {
 	t.Run("the drop landed before its mark", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_crash_landed", "drop_users", dayAgo())
 		_, err := db.ExecContext(t.Context(), "UPDATE `"+Database+"`.`"+LogTable+"` SET "+statusColumn+" = ? WHERE quarantine_table = ?", statusDropping, name)
 		require.NoError(t, err)
@@ -135,7 +134,7 @@ func TestDropFinishesADropACrashInterrupted(t *testing.T) {
 	})
 
 	t.Run("the drop never ran", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_crash_pending", "drop_users", dayAgo())
 		_, err := db.ExecContext(t.Context(), "UPDATE `"+Database+"`.`"+LogTable+"` SET "+statusColumn+" = ? WHERE quarantine_table = ?", statusDropping, name)
 		require.NoError(t, err)
@@ -163,7 +162,7 @@ func TestDropRefusals(t *testing.T) {
 	}
 
 	t.Run("the quarantine holds no such copy", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_gone", "drop_users", dayAgo())
 		_, err := db.ExecContext(t.Context(), fmt.Sprintf("DROP TABLE `%s`.`%s`", Database, name))
 		require.NoError(t, err, "something outside SchemaBot dropped the copy")
@@ -172,28 +171,28 @@ func TestDropRefusals(t *testing.T) {
 	})
 
 	t.Run("no control plane recorded the copy", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineCopyAt(t, db, "drop_unrecorded", "drop_users", dayAgo())
 		refused(t, db, dropRequest("drop_unrecorded", name, dropID), ErrRecordChanged)
 		keptQuarantined(t, db, name)
 	})
 
 	t.Run("the log records another drop", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		_, name := quarantineRecordedCopy(t, db, "drop_other", "drop_users", dayAgo())
 		refused(t, db, dropRequest("drop_other", name, engine.PendingDropID("another-apply", "drop_other", "drop_users")), ErrRecordChanged)
 		keptQuarantined(t, db, name)
 	})
 
 	t.Run("the log records another source schema", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_schema", "drop_users", dayAgo())
 		refused(t, db, dropRequest("drop_elsewhere", name, dropID), ErrRecordChanged)
 		keptQuarantined(t, db, name)
 	})
 
 	t.Run("a restore marked the record", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_restoring", "drop_users", dayAgo())
 		_, err := db.ExecContext(t.Context(), "UPDATE `"+Database+"`.`"+LogTable+"` SET "+statusColumn+" = ? WHERE quarantine_table = ?", statusRestoring, name)
 		require.NoError(t, err)
@@ -202,8 +201,18 @@ func TestDropRefusals(t *testing.T) {
 		assert.Equal(t, statusRestoring, recordedStatus(t, db, name))
 	})
 
+	t.Run("a restore renamed the copy back", func(t *testing.T) {
+		db := setupQuarantineTest(t)
+		dropID, name := quarantineRecordedCopy(t, db, "drop_restored", "drop_users", dayAgo())
+		_, err := checkThenRestore(t, db, RestoreRequest{Database: "shop", Environment: "staging", DropID: dropID})
+		require.NoError(t, err)
+		refused(t, db, dropRequest("drop_restored", name, dropID), ErrCopyRestored)
+		assert.True(t, tableExists(t, db, "drop_restored", "drop_users"), "the restored table stays")
+		assert.Equal(t, statusRestored, recordedStatus(t, db, name))
+	})
+
 	t.Run("the log has no record of the copy", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_unlogged", "drop_users", dayAgo())
 		_, err := db.ExecContext(t.Context(), "DELETE FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?", name)
 		require.NoError(t, err)
@@ -212,7 +221,7 @@ func TestDropRefusals(t *testing.T) {
 	})
 
 	t.Run("the copy's name carries no quarantine time", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_ageless", "drop_users", dayAgo())
 		const ageless = "manual_drop_users"
 		_, err := db.ExecContext(t.Context(), fmt.Sprintf("RENAME TABLE `%s`.`%s` TO `%s`.`%s`", Database, name, Database, ageless))
@@ -224,7 +233,7 @@ func TestDropRefusals(t *testing.T) {
 	})
 
 	t.Run("the quarantine log predates recorded copies", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_legacy", "drop_users", dayAgo())
 		_, err := db.ExecContext(t.Context(), "ALTER TABLE `"+Database+"`.`"+LogTable+"` DROP COLUMN `"+recordedColumn+"`")
 		require.NoError(t, err)
@@ -237,7 +246,7 @@ func TestDropRefusals(t *testing.T) {
 	})
 
 	t.Run("the copy has not passed its retention", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_young", "drop_users", time.Now().UTC())
 		refused(t, db, dropRequest("drop_young", name, dropID), ErrCopyNotExpired)
 		keptQuarantined(t, db, name)
@@ -253,7 +262,7 @@ func TestDropRefusals(t *testing.T) {
 		{"the deployment reports no cleanup", CleanupUnreported, ErrCleanupOff},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			db := setupCleanerTest(t)
+			db := setupQuarantineTest(t)
 			dropID, name := quarantineRecordedCopy(t, db, "drop_policy", "drop_users", dayAgo())
 			req := dropRequest("drop_policy", name, dropID)
 			req.Cleanup = mode.cleanup
@@ -266,7 +275,7 @@ func TestDropRefusals(t *testing.T) {
 		original := restoreLockWait
 		restoreLockWait = 100 * time.Millisecond
 		t.Cleanup(func() { restoreLockWait = original })
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, name := quarantineRecordedCopy(t, db, "drop_locked", "drop_users", dayAgo())
 
 		conn, err := db.Conn(t.Context())
@@ -300,7 +309,7 @@ func openInZone(t *testing.T, zone string) *sql.DB {
 // DATETIME values in: an expired copy is dropped under a zone ahead of UTC,
 // and a young one kept under a zone behind it.
 func TestDropTellsAgeByTheServersUTCClock(t *testing.T) {
-	setupCleanerTest(t)
+	setupQuarantineTest(t)
 
 	t.Run("a zone ahead of UTC still drops an expired copy", func(t *testing.T) {
 		db := openInZone(t, "Asia/Manila")
@@ -326,7 +335,7 @@ func TestDropTellsAgeByTheServersUTCClock(t *testing.T) {
 // DROP cannot land once the lock it waited on is gone. The record still says
 // dropping, which a retry reads as a drop to carry out.
 func TestACancelledDropNeverLandsLater(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := quarantineRecordedCopy(t, db, "drop_cancel", "drop_users", dayAgo())
 
 	reader, err := db.Conn(t.Context())
@@ -368,7 +377,7 @@ func TestACancelledDropNeverLandsLater(t *testing.T) {
 // finds it. A record that names another drop refuses the mark rather than
 // reading as marked.
 func TestMarkDropStateRefusesARecordThatNoLongerNamesTheDrop(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	dropID, name := quarantineRecordedCopy(t, db, "drop_mark", "drop_users", dayAgo())
 	conn, err := db.Conn(t.Context())
 	require.NoError(t, err)

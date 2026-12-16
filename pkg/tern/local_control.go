@@ -174,7 +174,7 @@ func (c *LocalClient) resolveControlApply(ctx context.Context, applyID, operatio
 		if err := c.guardDriveScope(apply); err != nil {
 			c.logger.Warn(operation+" rejected because the apply belongs to another database",
 				append(apply.LogAttrs(), "client_database", c.config.Database)...)
-			return nil, fmt.Errorf("%s refused: %w", operation, err)
+			return nil, fmt.Errorf("%s refused: %w", operation, applyOutOfScopeError{err})
 		}
 		return apply, nil
 	}
@@ -2703,7 +2703,7 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 		}
 		// A stop can cover several tasks, so each takes the copies of its own
 		// table, as a grouped poll's tasks do.
-		recordTaskMovedCopies(c.logger, task, movedCopies, true)
+		c.recordTaskMovedCopies(c.logger, task, movedCopies, true)
 		// A DROP whose copy the snapshot did not name, or that settles with no
 		// snapshot at all, takes it from the quarantine.
 		if err := copies.recordOn(ctx, task, newState); err != nil {
@@ -2719,6 +2719,10 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 				append(task.LogAttrs(), "target_state", newState, "error", err)...)
 			refused = append(refused, err)
 			continue
+		}
+		if err := copies.afterWrite(ctx, task); err != nil {
+			c.logger.Error("settled a DROP task during a control operation but could not finish its settle on the target",
+				append(task.LogAttrs(), "target_state", newState, "error", err)...)
 		}
 
 		stoppedCount++
@@ -3153,6 +3157,10 @@ func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *sto
 	if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, state.Task.Completed,
 		fmt.Sprintf("Task %s completed on the engine before the %s took effect", task.TaskIdentifier, operation)); err != nil {
 		return fmt.Errorf("settle task %s completed after the engine rejected the %s as already completed: %w", task.TaskIdentifier, operation, err)
+	}
+	if err := copies.afterWrite(ctx, task); err != nil {
+		c.logger.Error("completed a DROP task the engine reported already completed but could not finish its settle on the target",
+			append(task.LogAttrs(), "operation", operation, "error", err)...)
 	}
 	return nil
 }

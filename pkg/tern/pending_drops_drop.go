@@ -30,8 +30,8 @@ func validateDropPendingDropRequest(req *ternv1.DropPendingDropRequest) error {
 	switch {
 	case req.GetTable() == "":
 		return fmt.Errorf("%w: table is required", ErrInvalidPendingDropDropRequest)
-	case req.GetSourceSchema() == "":
-		return fmt.Errorf("%w: source_schema is required for table %s", ErrInvalidPendingDropDropRequest, req.GetTable())
+	case req.GetSourceNamespace() == "":
+		return fmt.Errorf("%w: source_namespace is required for table %s", ErrInvalidPendingDropDropRequest, req.GetTable())
 	case req.GetDropId() == "":
 		return fmt.Errorf("%w: drop_id is required for table %s", ErrInvalidPendingDropDropRequest, req.GetTable())
 	}
@@ -68,6 +68,9 @@ var dropRefusals = []struct {
 	{engine.ErrPendingDropCleanupDryRun, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN},
 	{engine.ErrPendingDropCleanupRunning, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING},
 	{engine.ErrPendingDropServerChanged, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED},
+	{engine.ErrPendingDropRestored, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED},
+	{engine.ErrPendingDropNamespaceHoldsOtherObjects, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS},
+	{engine.ErrPendingDropHasDependents, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS},
 }
 
 // dropRefusalOf returns the refusal err reports and the copy it is about, or
@@ -107,8 +110,8 @@ func engineCleanup(cleanup ternv1.PendingDropsCleanup) engine.PendingDropsCleanu
 // DropPendingDrop drops one expired copy from the quarantine of the server
 // this client executes against, through its engine, under this deployment's
 // own pending drops policy: the retention and expiry its metadata reports,
-// never values the caller sends. Expiry, not the cleaner's mode for this
-// target, decides, because cleaners skip the recorded copies a drop names.
+// never values the caller sends. The expiry policy decides, not the cleanup
+// mode, which describes a background cleaner that no longer runs.
 // The client cannot see a control plane's leases, so the caller must hold the
 // drop's lease for the whole call. A request that names no copy fails with
 // ErrInvalidPendingDropDropRequest before the target is opened, and an engine
@@ -130,17 +133,18 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 		// tell a copy's expiry against, so it drops nothing.
 		c.logger.Warn("refused to drop a pending drop: the deployment drops expired copies but reports no retention",
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(), "quarantine_table", req.GetTable())
-		return nil, fmt.Errorf("drop pending drop %s for database %s: the deployment reports no pending drops retention", req.GetTable(), c.config.Database)
+		return &ternv1.DropPendingDropResponse{Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION}, nil
 	}
 	result, err := quarantine.DropPendingDrop(ctx, &engine.DropPendingDropRequest{
-		Credentials:  c.credentials(),
-		Database:     c.config.Database,
-		Environment:  req.GetEnvironment(),
-		SourceSchema: req.GetSourceSchema(),
-		Table:        req.GetTable(),
-		DropID:       req.GetDropId(),
-		Retention:    retention,
-		Cleanup:      engineCleanup(cleanup),
+		Credentials:         c.credentials(),
+		Database:            c.config.Database,
+		Environment:         req.GetEnvironment(),
+		SourceNamespace:     req.GetSourceNamespace(),
+		QuarantineNamespace: req.GetQuarantineNamespace(),
+		Table:               req.GetTable(),
+		DropID:              req.GetDropId(),
+		Retention:           retention,
+		Cleanup:             engineCleanup(cleanup),
 
 		ExpectedServerIdentity: req.GetExpectedServerIdentity(),
 	})
@@ -151,17 +155,19 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 	if refusal, about, refused := dropRefusalOf(err); refused {
 		c.logger.Info("refused to drop pending drop",
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
-			"quarantine_table", req.GetTable(), "source_schema", req.GetSourceSchema(), "refusal", refusal.String(), "reason", err)
-		return &ternv1.DropPendingDropResponse{Refusal: refusal, Copy: about, ServerIdentity: serverIdentity}, nil
+			"quarantine_namespace", req.GetQuarantineNamespace(), "quarantine_table", req.GetTable(), "source_namespace", req.GetSourceNamespace(),
+			"refusal", refusal.String(), "reason", err)
+		return &ternv1.DropPendingDropResponse{Refusal: refusal, Copy: about, ServerIdentity: serverIdentity, RetentionSeconds: int64(retention.Seconds())}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("drop pending drop %s for database %s: %w", req.GetTable(), c.config.Database, err)
 	}
 	return &ternv1.DropPendingDropResponse{
-		Copy:           pendingDropCopyProto(result.Copy),
-		AlreadyDropped: result.AlreadyDropped,
-		LogRecordKept:  result.LogRecordKept,
-		ServerIdentity: serverIdentity,
+		Copy:             pendingDropCopyProto(result.Copy),
+		AlreadyDropped:   result.AlreadyDropped,
+		LogRecordKept:    result.LogRecordKept,
+		ServerIdentity:   serverIdentity,
+		RetentionSeconds: int64(retention.Seconds()),
 	}, nil
 }
 
