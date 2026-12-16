@@ -891,8 +891,14 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return true, err
 	}
 
-	// Check 2 (DDL drift) happens inside executeApply after re-plan
-	h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, storedPlan, storedPlan, planResp.PlanID, lock.DisclosedCopies, autoComment)
+	// Check 2 (DDL drift) happens inside executeApply after re-plan. A run
+	// cancelled before the dispatch leaves the answer to the re-drive, which
+	// finds no apply stored against the pin and posts the pending
+	// confirmation.
+	if h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, storedPlan, storedPlan, planResp.PlanID, lock.DisclosedCopies, autoComment) {
+		return true, fmt.Errorf("apply command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
+			repo, pr, database, environment, context.Cause(parent))
+	}
 	return false, nil
 }
 
@@ -969,10 +975,11 @@ func (h *Handler) handleApplyConfirmCommand(repo string, pr int, environment, da
 // The parent context scopes the command beyond its own timeout: the
 // synchronous wrapper passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
-// The hand-off to executeApply is terminal unless the run was cancelled by
-// the time it returns: then the core reports retry=true, and a dispatch the
-// cancellation interrupted posts no failure comment, because the re-drive
-// gives the command's answer.
+// The hand-off to executeApply is terminal unless executeApply reports that
+// the run was cancelled before the apply was dispatched: then it posted no
+// failure comment and the core reports retry=true, because the re-drive gives
+// the command's answer. A cancel that lands after the apply was stored leaves
+// the outcome terminal, so the stored apply is not re-driven.
 //
 // The core logs each failure at its site, so the synchronous wrapper can discard
 // the result without losing observability.
@@ -1269,8 +1276,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 
 	disclosedCopies := disclosureDescribesThisApply(existingLock, storedPlan, environment)
 
-	h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, nil, storedPlan, existingLock.PendingPlanID, disclosedCopies, nil)
-	if parent.Err() != nil {
+	if h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, nil, storedPlan, existingLock.PendingPlanID, disclosedCopies, nil) {
 		return true, fmt.Errorf("apply-confirm command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
 			repo, pr, database, environment, context.Cause(parent))
 	}

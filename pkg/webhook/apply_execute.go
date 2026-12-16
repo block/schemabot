@@ -53,13 +53,17 @@ type autoApplyComment struct {
 // autoComment is the comment the automatic path posted announcing the apply,
 // nil on apply-confirm, whose comment never promised one, and when that post
 // did not land.
+//
+// interrupted reports that the command's run was cancelled before the apply
+// was dispatched, and executeApply stopped without answering the PR and left
+// the pin on the lock, so the durable driver's re-drive gives the answer.
 func (h *Handler) executeApply(
 	ctx context.Context, client *ghclient.InstallationClient,
 	repo string, pr int, schemaResult *ghclient.SchemaRequestResult, sharedSchemaPeers []sharedSchemaPeerInputs,
 	environment string, installationID int64, requestedBy string,
 	result CommandResult, storedPlan, disclosedPlan *storage.Plan, expectedPendingPlanID string,
 	disclosedCopies []storage.DisclosedCopy, autoComment *autoApplyComment,
-) {
+) (interrupted bool) {
 	database := schemaResult.Database
 	dbType := schemaResult.Type
 	actionName := action.ApplyConfirm
@@ -89,6 +93,25 @@ func (h *Handler) executeApply(
 		if !isPRSchemaRefusal(err) {
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, "Could not verify the PR database limit. Retry the command.")
 		}
+		return true
+	}
+
+	// stoppedByCancelledRun reports whether a failure before the dispatch came
+	// from the command's run being cancelled, by shutdown or lease loss. The
+	// durable driver re-drives a cancelled run, and the re-drive gives the
+	// command's answer, so a failure comment here would tell the PR the apply
+	// failed ahead of that answer. The pin stays on the lock for the re-drive
+	// to read. The synchronous handler's run is never cancelled.
+	stoppedByCancelledRun := func(site string, err error) bool {
+		run, cancelled := runCancelled(ctx)
+		if !cancelled {
+			return false
+		}
+		h.logger.Warn("apply stopped before dispatch because the command's run was cancelled; posting no failure comment, because the durable driver re-drives the command",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"command", actionName, "plan_id", expectedPendingPlanID, "delivery_id", result.DeliveryID,
+			"site", site, "cause", context.Cause(run), "error", err)
+		interrupted = true
 		return true
 	}
 
@@ -123,6 +146,9 @@ func (h *Handler) executeApply(
 	}
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+	if err != nil && stoppedByCancelledRun("re-plan", err) {
+		return
+	}
 	if handleAdmissionError(err) {
 		return
 	}
@@ -148,6 +174,9 @@ func (h *Handler) executeApply(
 
 	freshPRInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
+		if stoppedByCancelledRun("final PR freshness fetch", err) {
+			return
+		}
 		h.logger.Error("apply rejected: failed final PR freshness fetch",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "action", actionName, "error", err)
@@ -682,17 +711,9 @@ func (h *Handler) executeApply(
 	applyResp, applyID, err := h.service.ExecuteApply(ctx, applyReq)
 	if err != nil {
 		h.service.ClearPendingObserver(pendingObserver)
-		if run, cancelled := runCancelled(ctx); cancelled {
-			// The durable driver re-drives a cancelled run, and the re-drive
-			// gives the command's answer. A failure comment here would tell
-			// the PR the apply failed before that answer, which may be the
-			// apply starting. The error says nothing about whether the apply
-			// was stored, so the pin stays on the lock for the re-drive to
-			// read. The synchronous handler's run is never cancelled.
-			h.logger.Warn("apply dispatch was interrupted because the command's run was cancelled; posting no failure comment, because the durable driver re-drives the command",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"command", actionName, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID,
-				"cause", context.Cause(run), "error", err)
+		// The error says nothing about whether the apply was stored, and the
+		// re-drive reads the pin to find out.
+		if stoppedByCancelledRun("apply dispatch", err) {
 			return
 		}
 		if handleAdmissionError(err) {
@@ -778,6 +799,7 @@ func (h *Handler) executeApply(
 		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyCheckUpdateFailedMessage(database, environment, err))
 		return
 	}
+	return
 }
 
 // runCancelled reports whether the run that started this command has ended,
