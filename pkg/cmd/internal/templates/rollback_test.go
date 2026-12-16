@@ -195,6 +195,25 @@ func TestWriteRollbackRestores(t *testing.T) {
 	assert.Empty(t, captureStdout(t, func() { WriteRollbackRestored(nil) }))
 }
 
+// The CLI names each dropped table a rollback creates again without its rows,
+// with the reason its copy cannot be restored, and prints nothing when every
+// dropped table comes back with its rows.
+func TestWriteRollbackEmptyTables(t *testing.T) {
+	empty := []*apitypes.RollbackEmptyTable{
+		{Namespace: "shop", Table: "audit_log", Reason: apitypes.RollbackEmptyCopyDropped},
+		{Namespace: "shop", Table: "notes", Reason: apitypes.RollbackEmptyNoCopy},
+	}
+
+	output := ansi.Strip(captureStdout(t, func() {
+		WriteRollbackEmptyTables(&apitypes.PlanResponse{RollbackEmptyTables: empty})
+	}))
+	assert.Equal(t, "\n⚠️  These dropped tables come back empty, without their rows:\n\n"+
+		"  - shop.audit_log: its copy in quarantine was dropped\n"+
+		"  - shop.notes: the apply dropped it without keeping a copy\n", output)
+
+	assert.Empty(t, captureStdout(t, func() { WriteRollbackEmptyTables(&apitypes.PlanResponse{}) }))
+}
+
 func TestRestoresOnly(t *testing.T) {
 	restores := []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: "drop_refunds"}}
 	alter := []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "users", ChangeType: "alter"}}}}

@@ -41,6 +41,7 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 
 	// The restores run first, so they are listed first.
 	writeRollbackRestores(&sb, presentation.RollbackRestores("`"+data.ApplyID+"`"), data.RollbackRestores)
+	writeRollbackEmptyTables(&sb, data.RollbackEmptyTables)
 	writeKeyspaceChanges(&sb, data, budget)
 	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
 		data.RollbackKeeps.Changes)
@@ -472,6 +473,21 @@ func writeRollbackRestores(sb *strings.Builder, heading string, restores []*apit
 	for _, restore := range restores {
 		table := ui.CodeSpan(restore.Namespace + "." + restore.Table)
 		sb.WriteString("- " + presentation.RollbackRestoreItem(table, ui.CodeSpan(restore.DropID), restore) + "\n")
+	}
+	sb.WriteString("\n")
+}
+
+// writeRollbackEmptyTables names the dropped tables a rollback creates again
+// without their rows, and why, or writes nothing when there are none. Their
+// CREATE TABLE statements read like any other, so this is where the operator
+// learns the rows do not come back.
+func writeRollbackEmptyTables(sb *strings.Builder, empty []*apitypes.RollbackEmptyTable) {
+	if len(empty) == 0 {
+		return
+	}
+	fmt.Fprintf(sb, "%s **%s**\n\n", glyph.Attention, presentation.RollbackEmptyTables)
+	for _, table := range empty {
+		sb.WriteString("- " + presentation.RollbackEmptyTableItem(ui.CodeSpan(table.Namespace+"."+table.Table), table) + "\n")
 	}
 	sb.WriteString("\n")
 }

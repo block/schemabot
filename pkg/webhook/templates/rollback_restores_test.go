@@ -41,6 +41,21 @@ func TestRenderRollbackPlanComment_RestoreOnly(t *testing.T) {
 	assert.NotContains(t, rendered, "```sql")
 }
 
+// A rollback of an apply that dropped refunds and audit_log restores refunds,
+// whose copy is still quarantined, and warns that audit_log comes back
+// without its rows because its copy was dropped. The warning sits between the
+// restores and the CREATE TABLE it explains.
+func TestRenderRollbackPlanComment_NamesTablesThatComeBackEmpty(t *testing.T) {
+	rendered := PreviewCommentRollbackPlanEmptyTables()
+
+	warning := "⚠️ **These dropped tables come back empty, without their rows:**\n\n" +
+		"- `testapp.audit_log`: its copy in quarantine was dropped\n"
+	assert.Contains(t, rendered, warning)
+	assert.Less(t, strings.Index(rendered, "`testapp.refunds` (`drop-7d3e9f`)"), strings.Index(rendered, warning))
+	assert.Less(t, strings.Index(rendered, warning), strings.Index(rendered, "CREATE TABLE `audit_log`"))
+	assert.NotContains(t, PreviewCommentRollbackPlanRestores(), "come back empty")
+}
+
 // A rollback-confirm that restored refunds and still has statements to run
 // says the rest of the rollback starts next, and says nothing about the lock,
 // which the rollback apply goes on holding.

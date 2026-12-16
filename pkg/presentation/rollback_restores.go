@@ -43,3 +43,27 @@ func RollbackRestoreItem(table, dropID string, restore *apitypes.RollbackRestore
 // RollbackRestoredOnly ends a rollback that restored its tables and had
 // nothing else to run, so its apply was stored already completed.
 const RollbackRestoredOnly = "Rollback complete: restoring these tables was all it had to do."
+
+// RollbackEmptyTables heads the tables a rollback plan creates again without
+// their rows (apitypes.PlanResponse.RollbackEmptyTables).
+const RollbackEmptyTables = "These dropped tables come back empty, without their rows:"
+
+// rollbackEmptyReasons says, for each apitypes.RollbackEmpty reason, why a
+// dropped table comes back without its rows.
+var rollbackEmptyReasons = map[string]string{
+	apitypes.RollbackEmptyNoCopy:          "the apply dropped it without keeping a copy",
+	apitypes.RollbackEmptyCopyDropped:     "its copy in quarantine was dropped",
+	apitypes.RollbackEmptyCopyRestored:    "its copy was already restored once",
+	apitypes.RollbackEmptyCopyUnconfirmed: "its copy is not confirmed in quarantine yet",
+	apitypes.RollbackEmptyNameShared:      "the rollback also changes a table of the same name in another namespace",
+}
+
+// RollbackEmptyTableItem lists one table a rollback creates again empty: its
+// name, which arrives marked up for the surface, then why.
+func RollbackEmptyTableItem(table string, empty *apitypes.RollbackEmptyTable) string {
+	reason, ok := rollbackEmptyReasons[empty.Reason]
+	if !ok {
+		reason = "its copy cannot be restored"
+	}
+	return table + ": " + reason
+}

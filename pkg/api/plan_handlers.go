@@ -4356,7 +4356,7 @@ func (s *Service) ExecuteRollbackPlanRestoringDrops(ctx context.Context, apply *
 	return s.executeRollbackPlan(ctx, apply, rollbackRestoresDrops)
 }
 
-func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply, drops rollbackDrops) (*apitypes.PlanResponse, error) {
+func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply, dropsMode rollbackDrops) (*apitypes.PlanResponse, error) {
 	// Every caller resolves the apply through the rollback source guardrails
 	// first, so a nil apply is a programmer invariant violation: an internal
 	// failure that retrying the same request cannot repair.
@@ -4461,10 +4461,11 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	// A table the apply dropped comes back from its quarantined copy, rows
 	// included, while every copy is still there. The rollback withholds it
 	// like a table it leaves alone, so the plan does not create it empty.
-	restores, err := s.rollbackRestoresFor(ctx, drops, apply, plan, full)
+	drops, err := s.rollbackRestoresFor(ctx, dropsMode, apply, plan, full)
 	if err != nil {
 		return nil, err
 	}
+	restores := drops.restores
 	checked := full
 	leftAlone := rollbackTablesOutsideSource(full, plan)
 	if withheld := rollbackWithheldTableNames(leftAlone, restores); len(withheld) > 0 {
@@ -4536,6 +4537,7 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	}
 	out.RollbackLeavesAlone = leftAlone
 	out.RollbackRestores = restores.response()
+	out.RollbackEmptyTables = drops.empty
 	return out, nil
 }
 
