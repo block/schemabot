@@ -94,6 +94,22 @@ func vschemaDiffsFromChanges(changes []engine.SchemaChange) []vschemaKeyspaceDif
 	return diffs
 }
 
+// warnWhenProgressIsDegraded surfaces once per apply that its progress will be
+// limited. Per-shard and row-copy progress come from SHOW VITESS_MIGRATIONS,
+// which the engine reads over a vtgate MySQL connection. With API credentials
+// but no vtgate DSN the apply still runs (DDL goes through the PlanetScale
+// API), but progress degrades to the deploy-request state only: no rows, no
+// per-shard breakdown. Saying so explains a blank progress bar rather than
+// leaving a silent skip. A nil Credentials fails hard in getClient, so it is not
+// the degraded-progress case and is not warned here.
+func (e *Engine) warnWhenProgressIsDegraded(req *engine.ApplyRequest) {
+	if req.Credentials == nil || req.Credentials.DSN != "" {
+		return
+	}
+	e.logger.Warn("vitess apply has no vtgate DSN: per-shard and row-copy progress will be unavailable (deploy-request state only); check the target resolver's vtgate endpoint and credentials",
+		"database", req.Database, "plan_id", req.PlanID)
+}
+
 // Apply starts executing a schema change plan.
 // Creates a PlanetScale branch, applies DDL via MySQL connection to the branch,
 // then creates and starts a deploy request.
@@ -107,17 +123,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 		"database", req.Database,
 	)
 
-	// Per-shard and row-copy progress come from SHOW VITESS_MIGRATIONS, which the
-	// engine reads over a vtgate MySQL connection. With API credentials but no
-	// vtgate DSN the apply still runs (DDL goes through the PlanetScale API), but
-	// progress degrades to the deploy-request state only — no rows, no per-shard
-	// breakdown. Surface it once per apply so a blank progress bar is explained
-	// rather than a silent skip. (A nil Credentials fails hard in getClient below,
-	// so it is not the degraded-progress case and is not warned here.)
-	if req.Credentials != nil && req.Credentials.DSN == "" {
-		e.logger.Warn("vitess apply has no vtgate DSN: per-shard and row-copy progress will be unavailable (deploy-request state only); check the target resolver's vtgate endpoint and credentials",
-			"database", req.Database, "plan_id", req.PlanID)
-	}
+	e.warnWhenProgressIsDegraded(req)
 
 	client, err := e.getClient(req.Credentials)
 	if err != nil {
@@ -299,6 +305,13 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 			case recordedBranch == branchName && !engine.CancelledByOperator(ctx):
 				e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that resumes the apply finds it open on the branch and adopts it",
 					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
+			case deployRequestBranch != "" && !engine.CancelledByOperator(ctx):
+				// The branch name is a function of the database and the plan, so a
+				// drive that starts the apply again finds the name taken and lists
+				// the branch's open deploy requests before it does anything else
+				// (createBranchOrResumeReused).
+				e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that starts the apply again finds the branch name taken, finds the deploy request open on the branch, and adopts it",
+					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
 			default:
 				e.applyLogger(req).Warn("drive ended after the deploy request was created, but no save naming it landed and no driver resumes the apply from its branch; close it by hand",
 					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
@@ -367,9 +380,12 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 			NewState: state.Apply.PreparingBranch,
 		})
 
-		_, err = e.createBranch(ctx, client, org, req.Database, branchName, main)
+		resumed, err := e.createBranchOrResumeReused(ctx, client, req, branchName)
 		if err != nil {
-			return nil, fmt.Errorf("create branch: %w", err)
+			return nil, err
+		}
+		if resumed != nil {
+			return resumed, nil
 		}
 		ownedBranch = branchName
 
@@ -621,6 +637,65 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 			Metadata:         meta,
 		},
 	}, nil
+}
+
+// createBranchOrResumeReused creates the generated branch for a fresh apply, or
+// resumes the apply when the branch name is already taken and the branch carries
+// a deploy request. A non-nil result is the outcome of that resume, and the
+// caller returns it as the apply's. A nil result and a nil error mean the branch
+// is the apply's own, new or reused with no open deploy request, and the drive
+// carries on preparing it.
+//
+// An earlier drive of this apply made a reused branch, and if its saves were
+// lost it may also have opened a deploy request on it. Creating another one
+// beside it, or failing and deleting a branch that still carries it, would
+// leave the first deploy request with nothing tracking it (RC-1).
+func (e *Engine) createBranchOrResumeReused(ctx context.Context, client psclient.PSClient, req *engine.ApplyRequest, branchName string) (*engine.ApplyResult, error) {
+	org := credOrg(req.Credentials)
+	main := mainBranch(req.Credentials)
+	_, reused, err := e.createBranch(ctx, client, org, req.Database, branchName, main)
+	if err != nil {
+		return nil, fmt.Errorf("create branch: %w", err)
+	}
+	if !reused {
+		return nil, nil
+	}
+
+	// The branch's open deploy requests are listed before anything else touches
+	// it, the same check a resume makes. A listing that fails pauses the apply
+	// without claiming the branch, so a failure never deletes a branch whose
+	// deploy request could not be read.
+	open, err := e.openDeployRequests(ctx, client, org, req.Database, branchName, main)
+	if err != nil {
+		e.applyLogger(req).Warn("could not list the open deploy requests of a reused branch; pausing the apply and keeping the branch, since a deploy request on it may be deploying",
+			"organization", org, "planetscale_database", req.Database, "branch", branchName, "error", err)
+		return nil, engine.NewOutcomeUnknownError("check reused branch %s for an open deploy request: %w", branchName, err)
+	}
+	if len(open) == 0 {
+		e.applyLogger(req).Info("the reused branch has no open deploy request; carrying on as its owner",
+			"organization", org, "planetscale_database", req.Database, "branch", branchName)
+		return nil, nil
+	}
+
+	// With an open deploy request the apply is a resume from this branch:
+	// resumeApply adopts a single deploy request, refuses several, and does the
+	// cleanup of its own failures.
+	encoded, err := encodePSMetadata(&psMetadata{BranchName: branchName})
+	if err != nil {
+		return nil, fmt.Errorf("encode metadata for reused branch %s: %w", branchName, err)
+	}
+	e.applyLogger(req).Info("the reused branch already has an open deploy request; resuming from the branch instead of creating another",
+		"organization", org, "planetscale_database", req.Database, "branch", branchName, "open_deploy_requests", len(open))
+	migrationContext := ""
+	if req.ResumeState != nil {
+		migrationContext = req.ResumeState.MigrationContext
+	}
+	req.ResumeState = &engine.ResumeState{MigrationContext: migrationContext, Metadata: encoded}
+	resumed, err := e.resumeApply(ctx, client, org, req)
+	if err != nil {
+		return nil, err
+	}
+	return resumed, nil
 }
 
 // applyChangesToBranch applies VSchema and DDL changes to all keyspaces.

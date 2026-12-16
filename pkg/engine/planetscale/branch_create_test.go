@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/psclient"
 )
 
@@ -86,9 +87,10 @@ func TestCreateBranch_NameTakenReusesTheExistingBranch(t *testing.T) {
 				existing:  existing,
 			}
 
-			branch, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
+			branch, reused, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
 
 			require.NoError(t, err)
+			assert.True(t, reused, "a branch read back after its name was reported taken is a reused one")
 			assert.Same(t, existing, branch)
 			assert.Equal(t, 1, client.createCalls)
 			assert.Equal(t, 1, client.getCalls)
@@ -121,9 +123,10 @@ func TestCreateBranch_OtherFailuresAreReturnedAndNeverReuseABranch(t *testing.T)
 				existing:  &ps.DatabaseBranch{Name: "schemabot-commerce-1a2b", Ready: true},
 			}
 
-			branch, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
+			branch, reused, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
 
 			require.Error(t, err)
+			assert.False(t, reused)
 			assert.Nil(t, branch)
 			assert.ErrorIs(t, err, tt.createErr)
 			assert.Contains(t, err.Error(), "create branch schemabot-commerce-1a2b: ")
@@ -160,9 +163,10 @@ func TestCreateBranch_UnmappedAPIErrorWithThePhraseFailsTheCreate(t *testing.T) 
 				existing:  &ps.DatabaseBranch{Name: "schemabot-commerce-1a2b", Ready: true},
 			}
 
-			branch, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
+			branch, reused, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
 
 			require.Error(t, err)
+			assert.False(t, reused)
 			assert.Nil(t, branch)
 			assert.ErrorIs(t, err, createErr)
 			assert.Equal(t, "create branch schemabot-commerce-1a2b: Name has already been taken", err.Error())
@@ -182,9 +186,112 @@ func TestCreateBranch_NameTakenButTheReadFailsSaysItWasReusingTheBranch(t *testi
 		getErr:    errors.New("service unavailable"),
 	}
 
-	branch, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
+	branch, reused, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
 
 	require.EqualError(t, err, "read branch schemabot-commerce-1a2b of database commerce to reuse it after its name was reported taken: service unavailable")
+	assert.False(t, reused)
 	assert.Nil(t, branch)
 	assert.Equal(t, 1, client.getCalls)
+}
+
+// nameTakenBranchClient serves an apply whose generated branch name is already
+// taken: the branch create is refused with the name-taken answer, and the
+// existing branch is ready. The deploy requests open on that branch are
+// openDeployRequests, or the listing fails with listErr.
+type nameTakenBranchClient struct {
+	branchHandoverClient
+	createErr error
+}
+
+func (c *nameTakenBranchClient) CreateBranch(context.Context, *ps.CreateDatabaseBranchRequest) (*ps.DatabaseBranch, error) {
+	return nil, c.createErr
+}
+
+// An earlier drive of an apply can create the branch and its deploy request and
+// lose every save naming them. The drive that starts the apply again generates
+// the same branch name and finds it taken, so it lists the branch's open deploy
+// requests before it touches the branch. One open deploy request is adopted
+// instead of joined by a second. Several are refused, and a listing that fails
+// pauses the apply, and in both of those the branch is kept, since a deploy
+// request on it may be deploying. A branch with no open deploy request is
+// carried on as the apply's own, as before.
+func TestApply_ReusedBranchWithOpenDeployRequests(t *testing.T) {
+	shortenEngineWaits(t)
+	const branch = "schemabot-commerce-89abcdef"
+	openFrom := func(number uint64) *ps.DeployRequest {
+		return &ps.DeployRequest{Number: number, Branch: branch, IntoBranch: "main", State: deployRequestOpen, DeploymentState: deployState.Ready, HtmlURL: "https://app/dr/58"}
+	}
+	newClient := func(t *testing.T) *nameTakenBranchClient {
+		return &nameTakenBranchClient{
+			createErr: createBranchErrorFromAPI(t, http.StatusUnprocessableEntity, `{"code":"unprocessable","message":"Name has already been taken"}`),
+		}
+	}
+	applyRequest := func() *engine.ApplyRequest {
+		return &engine.ApplyRequest{
+			PlanID:      "plan-0123456789abcdef",
+			Database:    "commerce",
+			Credentials: conformanceCredentials(),
+			ResumeState: &engine.ResumeState{MigrationContext: "apply-1a2b3c4d5e6f7890"},
+			Options:     map[string]string{"defer_deploy": "true"},
+		}
+	}
+
+	t.Run("one open deploy request is adopted and no second one is created", func(t *testing.T) {
+		client := newClient(t)
+		client.openDeployRequests = []*ps.DeployRequest{openFrom(58)}
+
+		result, err := conformanceEngine(client).Apply(t.Context(), applyRequest())
+
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		assert.True(t, result.Accepted)
+		assert.Nil(t, client.lastCreate, "the open deploy request on the branch is adopted, not joined by another")
+		assert.Empty(t, client.deleteAttempts())
+		stored, decodeErr := decodePSMetadata(result.ResumeState.Metadata)
+		require.NoError(t, decodeErr)
+		assert.Equal(t, uint64(58), stored.DeployRequestID)
+		assert.Equal(t, branch, stored.BranchName)
+		assert.True(t, stored.DeployRequestAdopted)
+	})
+
+	t.Run("several open deploy requests are refused and the branch is kept", func(t *testing.T) {
+		client := newClient(t)
+		client.openDeployRequests = []*ps.DeployRequest{openFrom(58), openFrom(59)}
+
+		_, err := conformanceEngine(client).Apply(t.Context(), applyRequest())
+
+		require.Error(t, err)
+		assert.False(t, engine.IsRetryable(err), "SchemaBot will not choose between deploy requests, however often it is retried")
+		assert.Contains(t, err.Error(), "has 2 open deploy requests")
+		assert.Nil(t, client.lastCreate)
+		assert.Empty(t, client.deleteAttempts(), "the branch carries the deploy requests, so it is not deleted")
+	})
+
+	t.Run("a failed listing pauses the apply and keeps the branch", func(t *testing.T) {
+		client := newClient(t)
+		client.listErr = errors.New("planetscale unavailable")
+
+		_, err := conformanceEngine(client).Apply(t.Context(), applyRequest())
+
+		require.Error(t, err)
+		assert.True(t, engine.IsOutcomeUnknown(err))
+		assert.True(t, engine.IsRetryable(err))
+		assert.ErrorContains(t, err, "planetscale unavailable")
+		assert.Nil(t, client.lastCreate)
+		assert.Empty(t, client.deleteAttempts(), "a deploy request that could not be read may be deploying from the branch")
+	})
+
+	t.Run("a branch with no open deploy request is carried on as the apply's own", func(t *testing.T) {
+		client := newClient(t)
+		req := applyRequest()
+		req.Options = nil
+
+		result, err := conformanceEngine(client).Apply(t.Context(), req)
+
+		require.NoError(t, err)
+		assert.True(t, result.Accepted)
+		require.NotNil(t, client.lastCreate)
+		assert.Equal(t, branch, client.lastCreate.Branch)
+		assert.True(t, client.lastCreate.AutoDeleteBranch)
+	})
 }
