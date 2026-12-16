@@ -184,9 +184,9 @@ type Service struct {
 	ternBuilt map[string]struct{}
 	// ternRetired holds built clients that a registered client replaced. A
 	// drive or handler may still be using one, and closing it would fail the
-	// work in flight, so it stays open and Close closes it with the cached
-	// clients. Guarded by ternMu.
-	ternRetired []tern.Client
+	// work in flight, so it stays open, shutdown halts its engines, and Close
+	// closes it with the cached clients. Guarded by ternMu.
+	ternRetired []retiredTernClient
 	// ternClosed is set by Close so a resolution that finishes afterwards closes
 	// its client instead of installing one nothing will ever close, and so a
 	// client registered afterwards is closed rather than installed. Guarded by
@@ -1023,25 +1023,53 @@ func (s *Service) RegisterTernClient(deployment, environment string, client tern
 		}
 		return
 	}
+	// Registering the built client again changes nothing about who owns it, so
+	// it keeps its mark and is retired if a later registration replaces it.
 	var retired tern.Client
-	if _, built := s.ternBuilt[key]; built {
+	if _, built := s.ternBuilt[key]; built && !sameTernClient(s.ternClients[key], client) {
 		retired = s.ternClients[key]
 		delete(s.ternBuilt, key)
+		s.ternRetired = append(s.ternRetired, retiredTernClient{key: key, client: retired})
 	}
 	s.ternClients[key] = client
 	delete(s.ternFailures, key)
-	// A client that is registered again stays cached and is not also retired,
-	// so Close never closes it twice.
-	keep := retired != nil && !sameTernClient(retired, client)
-	if keep {
-		s.ternRetired = append(s.ternRetired, retired)
-	}
 	s.ternMu.Unlock()
 
-	if keep {
+	if retired != nil {
 		s.logger.Info("the registered tern client replaced one the service built; the replaced client stays open until the service closes",
 			"key", key, "deployment", deployment, "environment", environment)
 	}
+}
+
+// retiredTernClient is a built client a registered client replaced, with the
+// cache key it was built for.
+type retiredTernClient struct {
+	key    string
+	client tern.Client
+}
+
+// retiredTernClientsLocked returns the retired clients that are not cached
+// again under any key. A retired client that was registered again is shut down
+// as a cached client, so leaving it out here halts and closes it once. The
+// caller holds ternMu.
+func (s *Service) retiredTernClientsLocked() []retiredTernClient {
+	retired := make([]retiredTernClient, 0, len(s.ternRetired))
+	for _, entry := range s.ternRetired {
+		cachedAgain := false
+		for _, cached := range s.ternClients {
+			if sameTernClient(entry.client, cached) {
+				cachedAgain = true
+				break
+			}
+		}
+		if cachedAgain {
+			s.logger.Debug("retired tern client is cached again; it is shut down with the cached clients",
+				"key", entry.key)
+			continue
+		}
+		retired = append(retired, entry)
+	}
+	return retired
 }
 
 // sameTernClient reports whether a and b are the same client. Clients whose
@@ -1451,21 +1479,21 @@ func (s *Service) closeTernClients() []error {
 	s.ternClosed = true
 
 	var errs []error
-	closers := make([]interface{ Close() error }, 0, len(s.ternClients)+len(s.ternRetired)+1)
 	if s.routingTernClient != nil {
-		closers = append(closers, s.routingTernClient)
-	}
-	for _, client := range s.ternClients {
-		closers = append(closers, client)
-	}
-	for _, client := range s.ternRetired {
-		closers = append(closers, client)
-	}
-	s.ternRetired = nil
-	for _, closer := range closers {
-		if err := closer.Close(); err != nil {
-			errs = append(errs, err)
+		if err := s.routingTernClient.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close routing tern client: %w", err))
 		}
 	}
+	for key, client := range s.ternClients {
+		if err := client.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close tern client %s: %w", key, err))
+		}
+	}
+	for _, entry := range s.retiredTernClientsLocked() {
+		if err := entry.client.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close retired tern client for %s: %w", entry.key, err))
+		}
+	}
+	s.ternRetired = nil
 	return errs
 }

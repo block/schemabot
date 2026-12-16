@@ -276,9 +276,10 @@ func TestService_RegisterTernClientRetiresClientTheServiceBuilt(t *testing.T) {
 	assert.Equal(t, int32(1), registered.closes.Load(), "Close closes the registered client once")
 }
 
-// A client an embedder registered is not closed when another client replaces
-// it, because the embedder may still use it. A client from the map passed to New
-// is treated the same way.
+// A client an embedder registered is neither closed nor retained when another
+// client replaces it, because the embedder owns it, so Close closes only the
+// client cached last. A client from the map passed to New is treated the same
+// way.
 func TestService_RegisterTernClientLeavesEmbedderClientOpen(t *testing.T) {
 	initial := &closeCountingTernClient{}
 	svc := New(&mockStorage{}, &ServerConfig{}, map[string]tern.Client{"orders/staging": initial}, slog.New(slog.DiscardHandler))
@@ -287,10 +288,114 @@ func TestService_RegisterTernClientLeavesEmbedderClientOpen(t *testing.T) {
 	svc.RegisterTernClient("orders", "staging", first)
 	second := &closeCountingTernClient{}
 	svc.RegisterTernClient("orders", "staging", second)
+	require.NoError(t, svc.Close())
 
 	assert.Equal(t, int32(0), initial.closes.Load())
 	assert.Equal(t, int32(0), first.closes.Load())
-	assert.Equal(t, int32(0), second.closes.Load())
+	assert.Equal(t, int32(1), second.closes.Load(), "Close closes the cached client")
+}
+
+// Whatever order an embedder registers clients in, Close closes the client the
+// service built exactly once and never closes a client the embedder replaced.
+// Registering the built client again keeps it owned by the service, so a later
+// replacement still retires it, and a retired client registered again is
+// closed once as a cached client rather than twice.
+func TestService_RegisterTernClientClosesTheBuiltClientOnce(t *testing.T) {
+	tests := []struct {
+		name string
+		// register lists what each registration supplies: "built" for the
+		// client the service built, otherwise the name of an embedder client.
+		register   []string
+		wantClosed map[string]int32
+	}{
+		{
+			name:       "replaced twice",
+			register:   []string{"b", "c"},
+			wantClosed: map[string]int32{"b": 0, "c": 1},
+		},
+		{
+			name:       "registered again then replaced",
+			register:   []string{"built", "b"},
+			wantClosed: map[string]int32{"b": 1},
+		},
+		{
+			name:       "replaced then registered again",
+			register:   []string{"b", "built"},
+			wantClosed: map[string]int32{"b": 0},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newTernResolver()
+			svc := newTernClientTestService(t, resolver, "orders")
+			built, err := svc.TernClient("orders", "staging")
+			require.NoError(t, err)
+
+			embedder := make(map[string]*closeCountingTernClient)
+			for _, name := range tt.register {
+				if name == "built" {
+					svc.RegisterTernClient("orders", "staging", built)
+					continue
+				}
+				embedder[name] = &closeCountingTernClient{}
+				svc.RegisterTernClient("orders", "staging", embedder[name])
+			}
+			require.NoError(t, svc.Close())
+
+			resolver.mu.Lock()
+			defer resolver.mu.Unlock()
+			require.Len(t, resolver.built, 1)
+			assert.Equal(t, int32(1), resolver.built[0].closes.Load(), "the built client")
+			for name, want := range tt.wantClosed {
+				assert.Equal(t, want, embedder[name].closes.Load(), "embedder client %s", name)
+			}
+		})
+	}
+}
+
+// wrappingTernClient stands in for an embedder's decorator, such as one that
+// adds metrics, which closes the client it wraps when it is closed.
+type wrappingTernClient struct{ tern.Client }
+
+func (w *wrappingTernClient) Close() error { return w.Client.Close() }
+
+// An embedder wraps the gRPC client the service built and registers the
+// wrapper. Close closes the wrapper, which closes the built client, and then
+// closes the retired built client itself. Shutdown still reports no error,
+// because closing the built client a second time is harmless.
+func TestService_CloseWithAWrappedBuiltClientReportsNoError(t *testing.T) {
+	svc := New(&mockStorage{}, &ServerConfig{}, nil, slog.New(slog.DiscardHandler))
+	grpcClient, err := tern.NewGRPCClient(tern.Config{Address: "localhost:1", Logger: slog.New(slog.DiscardHandler)})
+	require.NoError(t, err)
+	built, created, err := svc.installTernClient("orders/staging", grpcClient)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	svc.RegisterTernClient("orders", "staging", &wrappingTernClient{Client: built})
+
+	assert.NoError(t, svc.Close())
+}
+
+// failingCloseTernClient is a client whose Close fails.
+type failingCloseTernClient struct{ tern.Client }
+
+func (c *failingCloseTernClient) Close() error { return errors.New("connection reset") }
+
+// When clients fail to close, Close names each one by its deployment and
+// environment, and says which was a replaced client the service built, so the
+// error points at the client to look into.
+func TestService_CloseErrorsNameTheClient(t *testing.T) {
+	svc := New(&mockStorage{}, &ServerConfig{}, nil, slog.New(slog.DiscardHandler))
+	_, created, err := svc.installTernClient("orders/staging", &failingCloseTernClient{})
+	require.NoError(t, err)
+	require.True(t, created)
+	svc.RegisterTernClient("orders", "staging", &failingCloseTernClient{})
+
+	err = svc.Close()
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "close tern client orders/staging: connection reset")
+	assert.Contains(t, err.Error(), "close retired tern client for orders/staging: connection reset")
 }
 
 // Registering the client the service built for the key again keeps it open and
