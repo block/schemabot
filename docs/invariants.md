@@ -1657,7 +1657,7 @@ operations on the spot (`cancelPendingOperationsForPendingCancel`, `pkg/api/oper
 when no active operation is left to carry the request, stop reconciliation
 (`recoverApplyPendingStop`, `pkg/api/operator.go`, claimed by `FindNextApplyForStopReconciliation`,
 `pkg/storage/internal/sqlstore/applies.go`), the refusal paths of the pending control-request processors
-on both clients (`pkg/tern/local_control.go`, `pkg/tern/grpc_client.go`, `pkg/tern/grpc_unanswered_start.go`), and the reaper's sweep
+on both clients (`pkg/tern/local_control.go`, `pkg/tern/grpc_client.go`, `pkg/tern/grpc_unanswered_cutover.go`, `pkg/tern/grpc_unanswered_start.go`), and the reaper's sweep
 of requests left pending on an apply that has settled and that no drive still holds
 (`pkg/api/reaper.go`, `ListStrandedPending` in `pkg/storage/internal/sqlstore/control_requests.go`),
 which answers them through the drive tail's own terminal sweep
