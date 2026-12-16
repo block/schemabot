@@ -4343,8 +4343,8 @@ const (
 )
 
 // ExecuteRollbackPlanForApply generates a rollback plan for a specific apply,
-// planning every table the apply dropped as a CREATE. The PR comment flow
-// plans this way, since its comment and confirm do not show restores.
+// planning every table the apply dropped as a CREATE. A rollback for a client
+// that does not show restores plans this way.
 func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storage.Apply) (*apitypes.PlanResponse, error) {
 	return s.executeRollbackPlan(ctx, apply, rollbackCreatesDrops)
 }

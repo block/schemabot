@@ -295,7 +295,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	// Generate the rollback plan from the requested apply's captured original
 	// schema. The lock is already held and the source apply was revalidated
 	// after lock acquisition, so the plan can be pinned for confirmation.
-	planResp, err := h.service.ExecuteRollbackPlanForApply(ctx, apply)
+	planResp, err := h.service.ExecuteRollbackPlanRestoringDrops(ctx, apply)
 	if unsupported, refused := asRolloutRollbackUnsupported(err); refused {
 		// Release before reading the PR state, so a slow GitHub read does not
 		// hold the database lock for a rollback that was already refused.
@@ -317,7 +317,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	}
 	if err != nil {
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
-		// ExecuteRollbackPlanForApply classifies its own failures: transient
+		// ExecuteRollbackPlanRestoringDrops classifies its own failures: transient
 		// infrastructure (storage reads/writes, remote unavailability, a
 		// secrets lookup for the engine client that failed) stays retryable,
 		// while data invariant violations, a deployment missing from or
@@ -775,6 +775,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes, planResp.Shards)
 	commentData.RollbackKeeps = rollbackKept(planResp)
+	commentData.RollbackRestores = planResp.RollbackRestores
 	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true
@@ -1299,6 +1300,12 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		return false, nil
 	}
 
+	confirm := rollbackConfirmRequest{repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy,
+		environment: environment, plan: rollbackPlan, lock: existingLock}
+	if stop, retry, err := h.gateRollbackRestoresOnCheck(ctx, confirm, result.SuppressRetryComments); stop {
+		return retry, err
+	}
+
 	// Build apply options. The apply is marked as a rollback so the terminal
 	// check update lands action_required (the PR's change is reverted) even
 	// when an operator driver, not this command's observer, publishes the
@@ -1424,6 +1431,11 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		h.service.ClearPendingObserver(pendingObserver)
 		h.postComment(repo, pr, installationID,
 			templates.RenderRollbackNotAccepted(database, environment, applyResp.ErrorMessage))
+		return false, nil
+	}
+
+	if h.answerRollbackRestored(ctx, confirm, applyResp, applyID) {
+		h.service.ClearPendingObserver(pendingObserver)
 		return false, nil
 	}
 
@@ -1762,6 +1774,11 @@ const msgRollbackLockIntentChanged = "The pending rollback changed while this co
 // text; pasted as it stands, the command is answered with the rollback usage
 // rather than ignored.
 func rollbackExecutionErrorMessage(environment, tenant string, err error) string {
+	// A restore from quarantine that SchemaBot declined renamed nothing, and
+	// its words name the table and what to do next.
+	if refusal, ok := api.PendingDropRestoreRefusalMessage(err); ok {
+		return refusal
+	}
 	return dispatchErrorMessage(err, dispatchMessages{
 		command:           action.RollbackConfirm,
 		environment:       environment,
@@ -1889,7 +1906,7 @@ func planHasChanges(plan *storage.Plan) bool {
 	if plan == nil {
 		return false
 	}
-	if len(plan.FlatDDLChanges()) > 0 {
+	if len(plan.FlatDDLChanges()) > 0 || len(plan.Restores()) > 0 {
 		return true
 	}
 	return len(plan.FinalizerNamespaces()) > 0

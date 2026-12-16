@@ -290,9 +290,9 @@ func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
 	}
 }
 
-// The PR comment flow plans a rollback without restores, since its comment
-// and confirm do not show them: a quarantined copy of a dropped table is
-// left where it is and the table is created empty.
+// A rollback for a client that does not show restores plans none: a
+// quarantined copy of a dropped table is left where it is and the table is
+// created empty.
 func TestExecuteRollbackPlanForApplyCreatesEveryDrop(t *testing.T) {
 	plans := &rollbackSourcePlanStore{source: ordersDropSourcePlan(storage.DatabaseTypeMySQL)}
 	client := ordersRollbackClient()

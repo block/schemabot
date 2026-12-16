@@ -675,14 +675,16 @@ copy still in quarantine, the rollback restores it, rows included:
   opposite way from `pending-drops restore`: the CLI reports a copy already renamed back as
   success ("was already restored"), while the rollback treats that same answer as a refusal.
 - **A rollback that only restores admits no apply.** From the CLI, its result is the
-  restore's and the rollback's lock is released. From a PR comment, no rollback apply will
-  reach the terminal state that moves the check to `action_required`, so the confirm writes
-  `action_required` to the stored check state and the Check Run before it restores
-  anything (MG-7). A restart after that write leaves the check blocking, never green, and a
-  refused restore leaves it blocking with a summary that says the rollback did not start.
-  The PR then gets one summary comment naming the restored tables, and the lock is released.
-  Until the PR comment flow does this, it keeps planning every dropped table as a
-  `CREATE TABLE`.
+  restore's and the rollback's lock is released. From a PR comment, the confirm posts one
+  comment naming the restored tables and releases the lock itself.
+- **A PR rollback that restores blocks the check first.** Before it restores anything, the
+  confirm writes `action_required` to the stored check state and the Check Run (MG-7),
+  whether or not the rollback has statements left to run. A rollback that only restores has
+  no apply to reach the terminal state that moves the check, and a mixed one could restore
+  and then fail to admit its apply. The write is conditioned on no newer apply of the PR, so
+  a rollback planned before one refuses and restores nothing. A restart after the write
+  leaves the check blocking, never green, and a refused restore leaves it blocking with a
+  comment that says the rollback did not start.
 - **Rollback runs on one target.** Rollback is refused for an apply in an environment with
   several targets, so a rollback restores one copy on one target.
 - **Both quarantine engines share the decision.** MySQL and PostgreSQL differ only in the

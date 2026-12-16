@@ -361,7 +361,7 @@ func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, r
 // restores tables from quarantine when the caller does not say it showed the
 // restores (apitypes.ApplyRequest.ShowsRestores). A client that predates
 // restores would otherwise confirm renames it never showed. The webhook calls
-// the service in process and plans no restores.
+// the service in process, and its rollback plan comment shows the restores.
 func refuseRestoresUnshownByCaller(plan *storage.Plan, req ApplyRequest) error {
 	if !req.viaHTTP || req.ShowsRestores {
 		return nil
