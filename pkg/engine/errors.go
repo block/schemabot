@@ -92,8 +92,11 @@ func IsNotReady(err error) bool {
 // they wait depends on the work: an apply pauses for recovery, because the
 // engine has recorded resume state naming the work and a recovery attempt
 // re-observes that same work instead of starting it again; a cutover holds its
-// control request pending and sends the cutover again on a later tick, because
-// the sentinel drop that releases the cutover is idempotent.
+// control request pending and sends the cutover again on a later tick, within
+// a bounded window. Spirit's sentinel drop that releases the cutover is
+// idempotent, and a resend that PlanetScale refuses because the first send
+// already took effect is read as unknown again until progress shows the
+// cutover or the window closes.
 type OutcomeUnknownError struct {
 	Err error
 }

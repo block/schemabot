@@ -454,8 +454,31 @@ func (e *Engine) Cutover(ctx context.Context, req *engine.ControlRequest) (*engi
 			if err != nil && isDeployNotStagedError(err) {
 				return nil, engine.NewNotReadyError("deploy request has not staged its changes yet: %w", err)
 			}
+			if err != nil && !cutoverRefusedByPlanetScale(err) {
+				return nil, &engine.OutcomeUnknownError{Err: err}
+			}
 			return dr, err
 		})
+}
+
+// cutoverRefusedByPlanetScale reports whether a failed cutover call is
+// PlanetScale answering that it will not apply the deploy request: an answer
+// the SDK types as not found, permission denied, an invalid request or an
+// unprocessable one. Every other failure leaves the outcome open. A transport
+// failure got no answer, so the cutover may have been applied. An internal
+// error, or an answer the SDK cannot read or give a code, does not say the
+// cutover was refused either.
+func cutoverRefusedByPlanetScale(err error) bool {
+	psErr, ok := errors.AsType[*ps.Error](err)
+	if !ok {
+		return false
+	}
+	switch psErr.Code {
+	case ps.ErrNotFound, ps.ErrPermission, ps.ErrInvalid, ps.ErrRetry:
+		return true
+	default:
+		return false
+	}
 }
 
 // isDeployNotStagedError reports whether the PlanetScale API rejected a
@@ -532,9 +555,10 @@ func (e *Engine) controlDeployRequest(
 	dr, err := mutate(ctx, client, meta.DeployRequestID)
 	if err != nil {
 		// A not-ready rejection means the deploy request exists and will accept
-		// the operation once its backend catches up — the deleted-deploy-request
-		// hint would misdirect whoever reads the message.
-		if engine.IsNotReady(err) {
+		// the operation once its backend catches up, and an unknown outcome means
+		// it was never shown to be missing — the deleted-deploy-request hint
+		// would misdirect whoever reads the message.
+		if engine.IsNotReady(err) || engine.IsOutcomeUnknown(err) {
 			return nil, fmt.Errorf("%s deploy request #%d: %w", errVerb, meta.DeployRequestID, err)
 		}
 		return nil, fmt.Errorf("%s deploy request #%d (may have been deleted): %w", errVerb, meta.DeployRequestID, err)

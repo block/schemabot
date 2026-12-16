@@ -33,7 +33,7 @@ type LogsCmd struct {
 	Database    string `short:"d" help:"Database name (required unless apply_id provided)"`
 	Environment string `short:"e" help:"Target environment (required unless apply_id provided; an apply_id is found without it)"`
 	ApplyID     string `short:"a" help:"Apply ID (e.g., apply_abc123)" name:"apply-id"`
-	Limit       int    `short:"n" help:"Show the newest N log entries" default:"50"`
+	Limit       int    `short:"n" help:"Show the newest N log entries, up to 999" default:"50"`
 	Follow      bool   `short:"f" help:"Print the newest N entries, then poll for new ones until interrupted"`
 	Deployment  string `help:"Read logs from the selected data-plane deployment"`
 	Target      string `help:"Show only one target's entries, plus the entries about the whole apply"`
@@ -198,12 +198,21 @@ func showLogs(ctx context.Context, endpoint, database, environment, applyID stri
 // printLogTruncationNotice reports that the window shown starts partway through
 // the apply's history. Entries print oldest to newest, so the notice leads: an
 // operator reading a full window with no signal takes it for the whole
-// lifecycle, and during triage that is exactly the wrong conclusion.
+// lifecycle, and during triage that is exactly the wrong conclusion. A window
+// already at the server's maximum cannot be widened, so the notice then points
+// at a narrower read instead of a larger -n.
 func printLogTruncationNotice(truncated bool, shown int) {
 	if !truncated {
 		return
 	}
-	fmt.Printf("%sShowing the newest %d entries; older entries exist. Raise -n for a wider window.%s\n", templates.ANSIDim(), shown, templates.ANSIReset())
+	fmt.Printf("%s%s%s\n", templates.ANSIDim(), logTruncationNotice(shown), templates.ANSIReset())
+}
+
+func logTruncationNotice(shown int) string {
+	if shown >= apitypes.MaxLogWindow {
+		return fmt.Sprintf("Showing the newest %d entries; older entries exist. The server returns at most %d entries. Narrow the read with --target or --shard to see older entries for one target.", shown, apitypes.MaxLogWindow)
+	}
+	return fmt.Sprintf("Showing the newest %d entries; older entries exist. Raise -n for a wider window.", shown)
 }
 
 // printFollowGapNotice reports a tail that fell behind: a poll's window filled

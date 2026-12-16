@@ -2947,7 +2947,8 @@ func (s *Service) createStoredApply(
 	}
 	// This plane records every copy the apply moves into pending drops, and
 	// its drivers expire those copies when its quarantine is on, so it asks
-	// the target to mark them and keep the cleaners off them. The value comes
+	// the target to mark them, which keeps older releases' cleaners off them
+	// and lets the drivers drop them. The value comes
 	// from this server's configuration alone, never from the caller's options.
 	applyOpts.MarkPendingDropCopies = s.config.PendingDropsEnabled()
 
