@@ -2,8 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -60,7 +60,10 @@ func (s *Service) handleLogsCommon(w http.ResponseWriter, r *http.Request, datab
 
 	limit := 50
 	if limitStr != "" {
-		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 {
+		// A number past the integer range parses to the range's edge with
+		// ErrRange, so an overflowing window narrows to the maximum below like
+		// any other oversized one.
+		if l, err := strconv.Atoi(limitStr); (err == nil || errors.Is(err, strconv.ErrRange)) && l > 0 {
 			limit = l
 		}
 	}
@@ -218,14 +221,9 @@ const maxLogWindow = tern.MaxLogsLimit - 1
 // entries. Reads take one extra entry so a full window can report that older
 // entries exist beyond it: an operator triaging an apply needs to know the
 // lifecycle they are looking at is partial, not that nothing else happened.
-// A window at the edge of the wire limit cannot be over-fetched, and is
-// reported untruncated rather than approximated. handleLogsCommon narrows
-// every window to maxLogWindow first, so the extra entry also fits under the
-// data plane's per-read cap.
+// handleLogsCommon narrows every window to maxLogWindow first, so the extra
+// entry also fits under the data plane's per-read cap.
 func logFetchLimit(limit int) int {
-	if limit <= 0 || limit >= math.MaxInt32 {
-		return limit
-	}
 	return limit + 1
 }
 
@@ -459,7 +457,7 @@ func (s *Service) handleDeploymentLogs(w http.ResponseWriter, r *http.Request, a
 	keys := sortedFetchKeys(fetches)
 	// limit is at most maxLogWindow, so the over-fetch probe fits under the
 	// data plane's per-read cap.
-	requestLimit := int32(min(int64(logFetchLimit(limit)), math.MaxInt32))
+	requestLimit := int32(logFetchLimit(limit))
 	for _, key := range keys {
 		fetch := fetches[key]
 		resp, fetchErr := client.Logs(r.Context(), &ternv1.LogsRequest{ApplyId: fetch.externalID, Target: fetch.target, Shard: scope.shard, Database: apply.Database, Type: apply.DatabaseType, Environment: apply.Environment, Limit: requestLimit})
