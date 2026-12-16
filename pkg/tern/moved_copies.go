@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/block/schemabot/pkg/ddl"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -21,7 +24,10 @@ import (
 // A sequential drive runs one statement per engine call, so every copy the
 // poll reports is its task's. A grouped drive runs several, and each task takes
 // the copies of its own table; see copiesOfTaskTable.
-func recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []engine.MovedCopy, groupedPoll bool) {
+//
+// Every copy is recorded with its expiry (withExpiry), so no path that
+// records the engine's copies can leave the PR without the deadline.
+func (c *LocalClient) recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []engine.MovedCopy, groupedPoll bool) {
 	if len(copies) == 0 {
 		return
 	}
@@ -31,7 +37,31 @@ func recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []eng
 			return
 		}
 	}
-	task.MovedCopies = copies
+	task.MovedCopies = c.withExpiry(copies)
+}
+
+// withExpiry returns copies with each one's ExpiresAt set from this
+// deployment's retention, so the control plane can say when a copy expires
+// without asking the target. A copy with no quarantine time, or a deployment
+// whose metadata carries no retention, keeps a zero expiry.
+func (c *LocalClient) withExpiry(copies []engine.MovedCopy) []engine.MovedCopy {
+	if len(copies) == 0 {
+		return copies
+	}
+	retention := c.pendingDropsRetention()
+	out := slices.Clone(copies)
+	if retention <= 0 {
+		return out
+	}
+	for i := range out {
+		if out[i].QuarantinedAt.IsZero() {
+			c.logger.Debug("moved copy has no quarantine time, so it is recorded without an expiry",
+				"database", c.config.Database, "drop_id", out[i].DropID, "quarantine_table", out[i].QuarantineTable)
+			continue
+		}
+		out[i].ExpiresAt = presentation.PendingDropExpiresAt(out[i].QuarantinedAt, retention)
+	}
+	return out
 }
 
 // copiesOfTaskTable returns the copies whose source is the task's table,
@@ -47,7 +77,7 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 	for _, c := range copies {
 		if c.SourceTable == task.TableName {
 			ofTable = append(ofTable, c)
-			schemas[c.SourceSchema] = struct{}{}
+			schemas[c.SourceNamespace] = struct{}{}
 		}
 	}
 	if len(schemas) <= 1 {
@@ -55,7 +85,7 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 	}
 	var ofNamespace []engine.MovedCopy
 	for _, c := range ofTable {
-		if c.SourceSchema == task.Namespace {
+		if c.SourceNamespace == task.Namespace {
 			ofNamespace = append(ofNamespace, c)
 		}
 	}
@@ -141,6 +171,7 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	if len(task.MovedCopies) > 0 {
 		c.logger.Debug("DROP task settling without a poll already records its copies",
 			append(task.LogAttrs(), "settles_to", settlesTo, "copies", len(task.MovedCopies))...)
+		q.oweMark(task, settlesTo)
 		return nil
 	}
 	if state.IsState(task.State, state.Task.Pending) {
@@ -170,11 +201,9 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settles_to", settlesTo)
 	switch result.Outcome {
 	case engine.PendingDropSettleMoved:
-		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
+		task.MovedCopies = c.withExpiry([]engine.MovedCopy{movedCopyOf(result.Copy)})
 		c.logger.Info("recorded the copy a DROP moved on its task, which settles without a poll", attrs...)
-		if q.apply.GetOptions().MarkPendingDropCopies {
-			q.owe(task, owedSettle{settlesTo: settlesTo})
-		}
+		q.oweMark(task, settlesTo)
 	case engine.PendingDropSettleNeverMoved:
 		if state.IsState(settlesTo, state.Task.Completed) {
 			c.logger.Warn("DROP task settling completed without a poll has no copy from this apply; the target says its move never ran, so the task records none", attrs...)
@@ -193,6 +222,55 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 		return err
 	}
 	return nil
+}
+
+// oweMark records that the copies a task names are marked once its write
+// lands, when that write ends the task. The control plane records a task's
+// copies only once the task ends, so a copy marked earlier, by a stop, would
+// have no record, and nothing would expire it.
+// Whether the apply marks at all is read after the write; see marksCopies.
+func (q *quarantineCopies) oweMark(task *storage.Task, settlesTo string) {
+	if !state.IsTerminalTaskState(settlesTo) {
+		q.c.logger.Debug("DROP task's settle does not end it, so its copies stay unmarked until it ends",
+			append(task.LogAttrs(), "settles_to", settlesTo)...)
+		return
+	}
+	if _, ok := q.c.getEngine().(engine.PendingDropQuarantine); !ok {
+		q.c.logger.Debug("DROP task names copies but the engine has no quarantine to mark them in",
+			append(task.LogAttrs(), "settles_to", settlesTo)...)
+		return
+	}
+	q.owe(task, owedSettle{settlesTo: settlesTo})
+}
+
+// markPolledCopies marks the copies a progress poll reported on a DROP task
+// once the poll's write has ended the task, as afterWrite does for a task that
+// settles without a poll. The task names its copies by then, so a copy is
+// never marked while no task names it. prevState is the task's state before
+// the write: a task that had already ended was marked when it ended, and a
+// later poll that repeats its state marks nothing. A copy that cannot be
+// marked stays unmarked, and nothing expires it.
+func (c *LocalClient) markPolledCopies(ctx context.Context, apply *storage.Apply, task *storage.Task, prevState string) {
+	if ddl.OpToStatementType(task.DDLAction) != ddl.StatementDropTable {
+		c.logger.Debug("task is not a DROP, so its poll moved no copy to mark", task.LogAttrs()...)
+		return
+	}
+	if state.IsTerminalTaskState(prevState) {
+		c.logger.Debug("DROP task had already ended before this poll, so its copies were marked when it ended",
+			append(task.LogAttrs(), "prev_state", prevState)...)
+		return
+	}
+	if len(task.MovedCopies) == 0 {
+		c.logger.Debug("DROP task's poll reported no copies, so there is nothing to mark",
+			append(task.LogAttrs(), "task_state", task.State)...)
+		return
+	}
+	q := c.quarantineCopiesFor(apply)
+	q.oweMark(task, task.State)
+	if err := q.afterWrite(ctx, task); err != nil {
+		c.logger.Warn("DROP task ended with its copies recorded, but they could not be marked, so nothing expires them",
+			append(task.LogAttrs(), "task_state", task.State, "error", err)...)
+	}
 }
 
 // owe records that the task's write must be followed by afterWrite.
@@ -231,10 +309,33 @@ func (q *quarantineCopies) afterWrite(ctx context.Context, task *storage.Task) e
 			return nil
 		}
 	}
-	if !q.apply.GetOptions().MarkPendingDropCopies {
+	if err := q.loadApply(ctx, task); err != nil {
+		return err
+	}
+	if !q.marksCopies() {
 		return nil
 	}
 	return q.markRecorded(ctx, quarantine, task, owed.settlesTo)
+}
+
+// marksCopies reports whether this settle marks the copies it records as
+// recorded. The control plane that admitted the apply asks for it when its
+// drivers expire recorded copies, but a driver's drop runs under this data
+// plane's expiry policy. A data plane that drops none, or does not say,
+// refuses every one of those drops, so it leaves the copy unmarked, where the
+// cleaner of an older release that reaches the server can still drop it.
+func (q *quarantineCopies) marksCopies() bool {
+	if q.apply == nil || !q.apply.GetOptions().MarkPendingDropCopies {
+		return false
+	}
+	switch expiry := q.c.pendingDropsExpiry(); expiry {
+	case ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS, ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN:
+		return true
+	default:
+		q.c.logger.Info("the control plane expires the copies this apply moves, but this data plane drops no expired copy, so they stay unmarked",
+			append(q.apply.LogAttrs(), "expiry", expiry.String())...)
+		return false
+	}
 }
 
 // fence settles the move of a task that ended its apply's move for good, in
@@ -251,11 +352,11 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settled_to", settledTo, "fenced", result.Fenced)
 	switch result.Outcome {
 	case engine.PendingDropSettleMoved:
-		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
+		task.MovedCopies = c.withExpiry([]engine.MovedCopy{movedCopyOf(result.Copy)})
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
 			task.MovedCopies = nil
-			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled; the copy stays unmarked, with the cleaners: %w",
-				result.Copy.QuarantineSchema, result.Copy.Table, task.TaskIdentifier, err)
+			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled; the copy stays unmarked and nothing expires it: %w",
+				result.Copy.QuarantineNamespace, result.Copy.Table, task.TaskIdentifier, err)
 		}
 		c.logger.Warn("a DROP's move landed between its task's read and its settled write; recorded the copy on the settled task", attrs...)
 		return true, nil
@@ -276,7 +377,7 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 func (q *quarantineCopies) markRecorded(ctx context.Context, quarantine engine.PendingDropQuarantine, task *storage.Task, settledTo string) error {
 	result, err := q.settle(ctx, quarantine, task, engine.PendingDropSettleResume, true)
 	if err != nil {
-		return fmt.Errorf("DROP task %s on table %s settled to %s but the copy it records could not be marked recorded and stays with the cleaners: %w",
+		return fmt.Errorf("DROP task %s on table %s settled to %s but the copy it records could not be marked recorded, so nothing expires it: %w",
 			task.TaskIdentifier, task.TableName, settledTo, err)
 	}
 	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settled_to", settledTo)
@@ -320,15 +421,15 @@ func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.Pending
 		operationKey = storage.ShardOperationKey(task.Namespace, task.Shard, task.TableName)
 	}
 	result, err := quarantine.SettlePendingDrop(ctx, &engine.SettlePendingDropRequest{
-		Credentials:  creds,
-		Database:     c.config.Database,
-		Environment:  q.apply.Environment,
-		SourceSchema: physical,
-		SourceTable:  task.TableName,
-		OperationKey: operationKey,
-		DropID:       engine.PendingDropID(origin, task.Namespace, task.TableName),
-		Mode:         mode,
-		Record:       record,
+		Credentials:     creds,
+		Database:        c.config.Database,
+		Environment:     q.apply.Environment,
+		SourceNamespace: physical,
+		SourceTable:     task.TableName,
+		OperationKey:    operationKey,
+		DropID:          engine.PendingDropID(origin, task.Namespace, task.TableName),
+		Mode:            mode,
+		Record:          record,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("settle the move of DROP task %s on %s.%s for database %s, whose table is already gone: %w",
@@ -381,11 +482,11 @@ func (q *quarantineCopies) loadApply(ctx context.Context, task *storage.Task) er
 // movedCopyOf returns the copy a settle found as the task records it.
 func movedCopyOf(copied engine.PendingDrop) engine.MovedCopy {
 	return engine.MovedCopy{
-		SourceSchema:     copied.SourceSchema,
-		SourceTable:      copied.SourceTable,
-		QuarantineSchema: copied.QuarantineSchema,
-		QuarantineTable:  copied.Table,
-		DropID:           copied.DropID,
-		QuarantinedAt:    copied.QuarantinedAt,
+		SourceNamespace:     copied.SourceNamespace,
+		SourceTable:         copied.SourceTable,
+		QuarantineNamespace: copied.QuarantineNamespace,
+		QuarantineTable:     copied.Table,
+		DropID:              copied.DropID,
+		QuarantinedAt:       copied.QuarantinedAt,
 	}
 }

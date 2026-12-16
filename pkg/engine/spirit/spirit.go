@@ -55,6 +55,11 @@ const DefaultLockWaitTimeout = 10 * time.Second
 
 // Engine implements the engine.Engine interface for MySQL using Spirit.
 type Engine struct {
+	// ServerQuarantine lists, restores and expires the copies in the pending
+	// drops database of the server behind a target. New must set it: an
+	// Engine without one cannot answer any pending drops call.
+	*pendingdrops.ServerQuarantine
+
 	logger       *slog.Logger
 	spiritLogger *slog.Logger // Logger for Spirit (may filter debug logs)
 	linter       *lint.Linter
@@ -127,6 +132,11 @@ type Engine struct {
 	// for the runner it interrupted to return. New sets it to
 	// interruptedRunnerSettleCeiling; it is a field so tests can shorten it.
 	interruptedRunnerSettleTimeout time.Duration
+
+	// cancelledArtifactReleaseTimeout bounds how long a cancel that reached a
+	// running schema change spends dropping what it left. New sets it to
+	// cancelledArtifactReleaseCeiling; it is a field so tests can shorten it.
+	cancelledArtifactReleaseTimeout time.Duration
 }
 
 // runningSchemaChange tracks the state of an in-progress schema change.
@@ -194,7 +204,7 @@ type runningSchemaChange struct {
 	// empty when applyIdentifier is itself the origin. canonicalSchemas maps
 	// each physical schema to the schema repository's name for it
 	// (engine.ApplyRequest.CanonicalSchemas). A quarantined table's drop ID
-	// derives from both (dropIdentity), so one ID names the copy on every
+	// derives from both (engine.DropIdentity), so one ID names the copy on every
 	// target.
 	originApplyIdentifier string
 	canonicalSchemas      map[string]string
@@ -345,6 +355,7 @@ func New(cfg Config) *Engine {
 	}
 
 	eng := &Engine{
+		ServerQuarantine:    pendingdrops.NewMySQLServerQuarantine(mysqlServer{}, logger),
 		logger:              logger,
 		linter:              lint.New(),
 		threads:             threads,
@@ -352,8 +363,9 @@ func New(cfg Config) *Engine {
 		disablePendingDrops: cfg.DisablePendingDrops,
 		checkpointMaxAge:    checkpointMaxAge,
 
-		dropTablesQuietPeriod:          defaultDropTablesQuietPeriod,
-		interruptedRunnerSettleTimeout: interruptedRunnerSettleCeiling,
+		dropTablesQuietPeriod:           defaultDropTablesQuietPeriod,
+		interruptedRunnerSettleTimeout:  interruptedRunnerSettleCeiling,
+		cancelledArtifactReleaseTimeout: cancelledArtifactReleaseCeiling,
 	}
 	eng.debugLogs.Store(cfg.DebugLogs)
 

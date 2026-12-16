@@ -777,7 +777,7 @@ func TestWatchShowsTheDropOfAnUnderscoreTable(t *testing.T) {
 		}
 		var err error
 		output := captureOutput(t, func() {
-			err = watchAfterCutover(poller)
+			err = watchAfterCutover(poller, nil)
 		})
 		require.NoError(t, err)
 		assert.Contains(t, stripANSI(output), "_orders_old: ", output)

@@ -549,13 +549,30 @@ func (s *lockStore) ReleaseIfPendingPlanID(ctx context.Context, database, dbType
 // mismatched owner or pin is a no-op, as for ReleaseIfPendingPlanID.
 func (s *lockStore) ReleaseUnconsumedRollbackPin(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error) {
 	op := fmt.Sprintf("release unconsumed rollback pin %s on lock %s/%s owner=%s", pendingPlanID, database, dbType, owner)
-	return s.withdrawUnconsumedRollbackPin(ctx, op, database, dbType, owner, pendingPlanID,
-		func(ctx context.Context, tx *rebindTx, lockID int64) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM locks WHERE id = ?`, lockID); err != nil {
-				return fmt.Errorf("delete lock row %d: %w", lockID, err)
-			}
-			return nil
-		})
+	return s.withdrawUnconsumedRollbackPin(ctx, op, database, dbType, owner, pendingPlanID, releaseRollbackPinLock)
+}
+
+// releaseRollbackPinLock is ReleaseUnconsumedRollbackPin's write: it deletes
+// the lock row withdrawUnconsumedRollbackPin locked.
+func releaseRollbackPinLock(ctx context.Context, tx *rebindTx, lockID int64) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM locks WHERE id = ?`, lockID); err != nil {
+		return fmt.Errorf("delete lock row %d: %w", lockID, err)
+	}
+	return nil
+}
+
+// clearRollbackPin is ClearPendingPlanID's write for a rollback pin: it clears
+// the pin, and the copies disclosed with it, on the lock row
+// withdrawUnconsumedRollbackPin locked, keeping the owner's hold.
+func clearRollbackPin(ctx context.Context, tx *rebindTx, lockID int64) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE locks
+		SET pending_plan_id = '', disclosed_copy_discard = ?, disclosed_copies = NULL, updated_at = NOW()
+		WHERE id = ?
+	`, false, lockID); err != nil {
+		return fmt.Errorf("clear pending plan on lock row %d: %w", lockID, err)
+	}
+	return nil
 }
 
 // ClearPendingPlanID withdraws the pending plan the caller observed while
@@ -573,17 +590,7 @@ func (s *lockStore) ClearPendingPlanID(ctx context.Context, database, dbType, ow
 	}
 	if strings.HasPrefix(pendingPlanID, storage.RollbackPendingPlanPrefix) {
 		op := fmt.Sprintf("clear unconsumed rollback pin %s on lock %s/%s owner=%s", pendingPlanID, database, dbType, owner)
-		return s.withdrawUnconsumedRollbackPin(ctx, op, database, dbType, owner, pendingPlanID,
-			func(ctx context.Context, tx *rebindTx, lockID int64) error {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE locks
-					SET pending_plan_id = '', disclosed_copy_discard = ?, disclosed_copies = NULL, updated_at = NOW()
-					WHERE id = ?
-				`, false, lockID); err != nil {
-					return fmt.Errorf("clear pending plan on lock row %d: %w", lockID, err)
-				}
-				return nil
-			})
+		return s.withdrawUnconsumedRollbackPin(ctx, op, database, dbType, owner, pendingPlanID, clearRollbackPin)
 	}
 	database = storage.CanonicalKey(database)
 	dbType = storage.CanonicalKey(dbType)

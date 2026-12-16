@@ -9,8 +9,6 @@ import (
 	"strings"
 
 	"github.com/block/spirit/pkg/utils"
-
-	"github.com/block/schemabot/pkg/namedlock"
 )
 
 // statusFenced is a record that says the move of its drop ID and source table
@@ -82,8 +80,8 @@ type SettleRequest struct {
 	SourceTable  string
 	DropID       string
 	Mode         SettleMode
-	// Record marks the record of a move that landed recorded, so every
-	// cleaner leaves its copy to the caller. Only a caller whose plane expires
+	// Record marks the record of a move that landed recorded, so the
+	// caller's drivers can drop its copy. Only a caller whose plane expires
 	// recorded copies sets it: a marked copy that nothing expires stays in the
 	// quarantine forever.
 	Record bool
@@ -112,10 +110,10 @@ type settleRecord struct {
 	status string
 }
 
-// Settle reads what became of one table's move, under the server's cleanup
-// lock, the one every cleaner, restore and drop on the server takes. A move
-// that landed has its record marked recorded when the request asks, so every
-// cleaner leaves its copy to the control plane that now holds a row for it.
+// Settle reads what became of one table's move, under the server lock, the
+// one every move, restore and drop on the server takes. A move that landed has
+// its record marked recorded when the request asks, so the control plane that
+// now holds a row for it can drop its copy.
 // In final mode, a move
 // that has not run is fenced: its records are marked fenced, or one fenced
 // record is written when the log has none. A fence covers only a move that
@@ -124,67 +122,59 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 	if err := validateSettleRequest(req); err != nil {
 		return nil, err
 	}
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("acquire connection to settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
-	}
-	defer closeLockConn(logger, conn)
-
-	locker := namedlock.MySQL{}
-	acquired, err := locker.Acquire(ctx, conn, serverLockName, restoreLockWait)
-	if err != nil {
-		return nil, fmt.Errorf("acquire pending drops cleanup lock %s to settle the move of %s.%s: %w", serverLockName, req.SourceSchema, req.SourceTable, err)
-	}
-	if !acquired {
-		return nil, fmt.Errorf("settle the move of %s.%s after waiting %s for the cleanup lock %s: %w",
-			req.SourceSchema, req.SourceTable, restoreLockWait, serverLockName, &RefusedError{Reason: ErrCleanupRunning})
-	}
-	defer releaseSettleLock(ctx, logger, conn, locker, req)
-	if err := checkServer(ctx, conn, req.ExpectedServerIdentity, fmt.Sprintf("settle the move of %s.%s", req.SourceSchema, req.SourceTable)); err != nil {
-		return nil, err
-	}
-	session, err := newLockedSession(ctx, db, conn, logger)
-	if err != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s: %w", req.SourceSchema, req.SourceTable, err)
-	}
-
-	records, err := readUnactedRecords(ctx, session, logger, req)
+	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, settleOperation(req), req.ExpectedServerIdentity, settleAttrs(req)...)
 	if err != nil {
 		return nil, err
 	}
-	landed, err := landedCopy(ctx, session, req, records)
+	defer release()
+	return settleUnderLock(ctx, logger, req, q)
+}
+
+// settleOperation names the settle in errors.
+func settleOperation(req SettleRequest) string {
+	return fmt.Sprintf("settle the move of %s.%s", req.SourceSchema, req.SourceTable)
+}
+
+// settleUnderLock settles the move on q, whose session holds the cleanup
+// lock. Both engines settle through it, so they conclude the same about the
+// same state.
+func settleUnderLock(ctx context.Context, logger *slog.Logger, req SettleRequest, q lockedQuarantine) (*SettleResult, error) {
+	records, err := readUnactedRecords(ctx, q, logger, req)
+	if err != nil {
+		return nil, err
+	}
+	landed, err := landedCopy(ctx, q, req, records)
 	if err != nil {
 		return nil, err
 	}
 	if landed != nil {
-		return settleLanded(ctx, session, logger, req, *landed)
+		return settleLanded(ctx, q, logger, req, *landed)
 	}
 	if fenced(records) {
 		logSettle(logger, req, "pending drops: the move was fenced before it started", SettleNeverMoved)
 		return &SettleResult{Outcome: SettleNeverMoved}, nil
 	}
 	// The source is probed before the log and the copies are read again. A
-	// rename the server still has queued holds the source's metadata lock, so
-	// the probe waits for it, and once it lands the second read finds its
-	// copy. A move records its intent without the cleanup lock, so the log is
-	// read again too: an attempt that recorded and renamed while the probe
-	// waited has a record the first read did not see. RENAME TABLE is atomic,
+	// move the server still has in flight holds a lock on the source, so the
+	// probe waits for it, and once it lands the second read finds its copy.
+	// The log is read again too: an attempt that recorded and moved while the
+	// probe waited has a record the first read did not see. A move is atomic,
 	// so a source gone with no copy after the probe is a table removed outside
 	// SchemaBot, never a move still landing.
-	sourcePresent, err := serverHasTable(ctx, session, req.SourceSchema, req.SourceTable)
+	sourcePresent, err := q.sourcePresent(ctx, req.SourceSchema, req.SourceTable)
 	if err != nil {
 		return nil, err
 	}
-	records, err = readUnactedRecords(ctx, session, logger, req)
+	records, err = readUnactedRecords(ctx, q, logger, req)
 	if err != nil {
 		return nil, err
 	}
-	landed, err = landedCopy(ctx, session, req, records)
+	landed, err = landedCopy(ctx, q, req, records)
 	if err != nil {
 		return nil, err
 	}
 	if landed != nil {
-		return settleLanded(ctx, session, logger, req, *landed)
+		return settleLanded(ctx, q, logger, req, *landed)
 	}
 	if !sourcePresent && len(records) > 0 {
 		logSettle(logger, req, "pending drops: the move's copy and source table are both gone, removed outside SchemaBot", SettleMissing)
@@ -194,7 +184,7 @@ func Settle(ctx context.Context, db *sql.DB, logger *slog.Logger, req SettleRequ
 		logSettle(logger, req, "pending drops: the move's rename has not run; the apply's replay still owns it", SettleNeverMoved)
 		return &SettleResult{Outcome: SettleNeverMoved}, nil
 	}
-	if err := fenceMove(ctx, session, logger, req, records); err != nil {
+	if err := q.fence(ctx, logger, req, records); err != nil {
 		return nil, err
 	}
 	logSettle(logger, req, "pending drops: fenced a move whose rename has not run", SettleNeverMoved)
@@ -219,14 +209,14 @@ func validateSettleRequest(req SettleRequest) error {
 // readUnactedRecords reads every quarantine log record of the move, and
 // refuses the settle, changing nothing, when a restore or drop has acted on a
 // copy of it.
-func readUnactedRecords(ctx context.Context, session *lockedSession, logger *slog.Logger, req SettleRequest) ([]settleRecord, error) {
-	records, err := readSettleRecords(ctx, session, logger, req)
+func readUnactedRecords(ctx context.Context, q lockedQuarantine, logger *slog.Logger, req SettleRequest) ([]settleRecord, error) {
+	records, err := q.settleRecords(ctx, logger, req)
 	if err != nil {
 		return nil, err
 	}
 	if record := actedOn(records); record != nil {
 		return nil, fmt.Errorf("settle the move of %s.%s: the log records its copy %s %s: %w",
-			req.SourceSchema, req.SourceTable, record.copied.Table, record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
+			req.SourceSchema, req.SourceTable, record.copied.name(), record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	return records, nil
 }
@@ -278,10 +268,10 @@ func readSettleRecords(ctx context.Context, session *lockedSession, logger *slog
 // the settle rather than pick one. A copy whose record a restore or drop has
 // since marked is refused too: the move was settled before, and something
 // has acted on its copy since.
-func landedCopy(ctx context.Context, q rowQuerier, req SettleRequest, records []settleRecord) (*settleRecord, error) {
+func landedCopy(ctx context.Context, q lockedQuarantine, req SettleRequest, records []settleRecord) (*settleRecord, error) {
 	var landed []settleRecord
 	for _, record := range records {
-		present, err := serverHasTable(ctx, q, Database, record.copied.Table)
+		present, err := q.copyPresent(ctx, record.copied)
 		if err != nil {
 			return nil, err
 		}
@@ -295,7 +285,7 @@ func landedCopy(ctx context.Context, q rowQuerier, req SettleRequest, records []
 	case len(landed) > 1:
 		names := make([]string, 0, len(landed))
 		for _, record := range landed {
-			names = append(names, record.copied.Table)
+			names = append(names, record.copied.name())
 		}
 		return nil, fmt.Errorf("settle the move of %s.%s: the quarantine holds %d copies of drop %s (%s): %w",
 			req.SourceSchema, req.SourceTable, len(landed), req.DropID, strings.Join(names, ", "), &RefusedError{Reason: ErrRecordChanged})
@@ -303,30 +293,23 @@ func landedCopy(ctx context.Context, q rowQuerier, req SettleRequest, records []
 	record := landed[0]
 	if record.status != statusQuarantined {
 		return nil, fmt.Errorf("settle the move of %s.%s: the log records its copy %s %s: %w",
-			req.SourceSchema, req.SourceTable, record.copied.Table, record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
+			req.SourceSchema, req.SourceTable, record.copied.name(), record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	return &record, nil
 }
 
 // settleLanded marks the record of a landed move recorded when the request
-// asks, so every cleaner leaves its copy to the control plane.
-func settleLanded(ctx context.Context, session *lockedSession, logger *slog.Logger, req SettleRequest, record settleRecord) (*SettleResult, error) {
+// asks, so the control plane can drop its copy.
+func settleLanded(ctx context.Context, q lockedQuarantine, logger *slog.Logger, req SettleRequest, record settleRecord) (*SettleResult, error) {
+	attrs := append(append(settleAttrs(req), copyAttrs(record.copied)...), "apply_id", record.copied.ApplyIdentifier)
 	if !req.Record {
-		logger.Info("pending drops: settled a move that landed; its copy is left to the cleaners, since the caller does not expire recorded copies",
-			append(settleAttrs(req), "quarantine_table", record.copied.Table, "apply_id", record.copied.ApplyIdentifier)...)
+		logger.Info("pending drops: settled a move that landed; its copy stays unmarked, since the caller does not expire recorded copies", attrs...)
 		return &SettleResult{Outcome: SettleMoved, Copy: record.copied}, nil
 	}
-	result, err := session.execResult(ctx,
-		"UPDATE %n.%n SET `"+recordedColumn+"` = 1 WHERE quarantine_table = %? AND "+dropIdentifierColumn+" = %? AND "+statusColumn+" = %?",
-		Database, LogTable, record.copied.Table, req.DropID, statusQuarantined)
-	if err != nil {
-		return nil, fmt.Errorf("mark the %s.%s record of %s recorded: %w", Database, LogTable, record.copied.Table, err)
-	}
-	if err := checkRecordedMarkLanded(ctx, session, req, record, result); err != nil {
+	if err := q.markRecorded(ctx, req, record); err != nil {
 		return nil, err
 	}
-	logger.Info("pending drops: settled a move that landed; its copy is recorded",
-		append(settleAttrs(req), "quarantine_table", record.copied.Table, "apply_id", record.copied.ApplyIdentifier)...)
+	logger.Info("pending drops: settled a move that landed; its copy is recorded", attrs...)
 	return &SettleResult{Outcome: SettleMoved, Copy: record.copied}, nil
 }
 
@@ -443,8 +426,4 @@ func settleAttrs(req SettleRequest) []any {
 
 func logSettle(logger *slog.Logger, req SettleRequest, msg string, outcome SettleOutcome) {
 	logger.Info(msg, append(settleAttrs(req), "outcome", outcome.String())...)
-}
-
-func releaseSettleLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, req SettleRequest) {
-	releaseServerLock(ctx, logger, conn, locker, serverLockName, append(settleAttrs(req), "operation", "settle")...)
 }

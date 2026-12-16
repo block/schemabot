@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -17,21 +18,32 @@ import (
 
 const (
 	// PendingDropsClaimInterval is how often a driver polls storage for
-	// pending drops due for expiry. Copies expire days after they moved, so
-	// the poll is coarse, and it reads storage only: no target is called
-	// until a copy is due.
-	PendingDropsClaimInterval = 15 * time.Minute
+	// pending drops due for expiry. It may not exceed MinPendingDropsRetention,
+	// since a retention shorter than the poll expires no copy sooner. A poll
+	// reads storage only: one indexed claim query per server process when
+	// nothing is due, and no target is called until a copy is due.
+	PendingDropsClaimInterval = 1 * time.Minute
 
 	// pendingDropTargetCallTimeout bounds each call a driver makes to one
 	// target, so a target that does not answer delays only its own copy.
 	pendingDropTargetCallTimeout = 30 * time.Second
 )
 
+// warnPendingDropsConfig logs, at startup, the retired cleanup_enabled key,
+// which validation has already refused where ignoring it would drop copies.
+func warnPendingDropsConfig(logger *slog.Logger, cfg *ServerConfig) {
+	if cfg.PendingDrops.CleanupEnabled != nil {
+		logger.Warn("pending_drops.cleanup_enabled is retired and ignored. Delete the key from the config.",
+			"cleanup_enabled", *cfg.PendingDrops.CleanupEnabled)
+	}
+}
+
 // StartPendingDropsDriver starts the loop that expires the copies of the
 // pending drops this plane recorded. It runs only where the quarantine is
 // enabled: the drop rows a control plane holds are its promise to expire their
 // copies, so only a plane that runs this loop may promise it.
 func (s *Service) StartPendingDropsDriver(ctx context.Context) {
+	warnPendingDropsConfig(s.logger, s.config)
 	if !s.config.PendingDropsEnabled() {
 		s.logger.Info("pending drops driver not started because the quarantine is disabled; no copy this plane records is expired")
 		return
@@ -177,7 +189,8 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 		"operation_deployment", target.Deployment,
 		"target", target.Target,
 		"operation_key", target.OperationKey,
-		"source_schema", target.SourceSchema,
+		"source_namespace", target.SourceNamespace,
+		"quarantine_namespace", target.QuarantineNamespace,
 		"quarantine_table", target.QuarantineTable,
 	)
 	now := time.Now().UTC()
@@ -197,13 +210,14 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 			return err
 		}
 		resp, err = tern.DropPendingDropWith(heldCtx, client, &ternv1.DropPendingDropRequest{
-			Database:     drop.Database,
-			Type:         drop.DatabaseType,
-			Environment:  drop.Environment,
-			Target:       target.Target,
-			SourceSchema: target.SourceSchema,
-			Table:        target.QuarantineTable,
-			DropId:       drop.DropIdentifier,
+			Database:            drop.Database,
+			Type:                drop.DatabaseType,
+			Environment:         drop.Environment,
+			Target:              target.Target,
+			SourceNamespace:     target.SourceNamespace,
+			QuarantineNamespace: target.QuarantineNamespace,
+			Table:               target.QuarantineTable,
+			DropId:              drop.DropIdentifier,
 		})
 		return err
 	})

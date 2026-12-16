@@ -17,7 +17,7 @@ import (
 // and each deployment's section) and its footer (the rollout's next command
 // and the keys the operator can press).
 func (m WatchModel) multiDeploymentProgressSections() (string, string) {
-	model := presentation.Derive(presentation.ResumeClaimed(m.state, templates.ProgressOperationsForPresentation(m.operations, m.tables, m.released)))
+	model := templates.DeriveRollout(m.state, m.operations, m.tables, m.released)
 	model.OperationsAtOnce = m.maxOperationsAtOnce
 	groups := model.Groups()
 	view := templates.RolloutView{

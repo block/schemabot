@@ -484,7 +484,7 @@ func busyFleet(now time.Time) []string {
 	ui.Hyperlinks = true
 	output := capture(func() { t.WriteStatusList(data) })
 	ui.Hyperlinks = previousHyperlinks
-	if !strings.Contains(output, "3 active schema changes") || !strings.Contains(output, "497 total:") || !strings.Contains(output, "12 most recent") {
+	if !strings.Contains(output, "3 active applies") || !strings.Contains(output, "497 total:") || !strings.Contains(output, "12 most recent") {
 		panic("fleet summary missing")
 	}
 	return strings.Split(strings.TrimRight(output, "\n"), "\n")

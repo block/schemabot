@@ -174,7 +174,7 @@ func (c *LocalClient) resolveControlApply(ctx context.Context, applyID, operatio
 		if err := c.guardDriveScope(apply); err != nil {
 			c.logger.Warn(operation+" rejected because the apply belongs to another database",
 				append(apply.LogAttrs(), "client_database", c.config.Database)...)
-			return nil, fmt.Errorf("%s refused: %w", operation, err)
+			return nil, fmt.Errorf("%s refused: %w", operation, applyOutOfScopeError{err})
 		}
 		return apply, nil
 	}
@@ -2703,7 +2703,7 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 		}
 		// A stop can cover several tasks, so each takes the copies of its own
 		// table, as a grouped poll's tasks do.
-		recordTaskMovedCopies(c.logger, task, movedCopies, true)
+		c.recordTaskMovedCopies(c.logger, task, movedCopies, true)
 		// A DROP whose copy the snapshot did not name, or that settles with no
 		// snapshot at all, takes it from the quarantine.
 		if err := copies.recordOn(ctx, task, newState); err != nil {

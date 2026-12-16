@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,9 +141,9 @@ func newExpiryFixtureWithTargets(t *testing.T, client *droppingTernClient) (*Ser
 			Environment: "staging", SchemaName: "shop", TableName: "orders", LeaseToken: "token-1",
 		},
 		targets: []*storage.PendingDropTarget{
-			{ID: 1, PendingDropID: 7, Deployment: "primary", Target: "db-a", SourceSchema: "shop", QuarantineTable: "_20261203T140509Z_orders",
+			{ID: 1, PendingDropID: 7, Deployment: "primary", Target: "db-a", SourceNamespace: "shop", QuarantineTable: "_20261203T140509Z_orders",
 				QuarantinedAt: &eightDaysAgo, State: storage.PendingDropTargetQuarantined},
-			{ID: 2, PendingDropID: 7, Deployment: "primary", Target: "db-b", SourceSchema: "shop", QuarantineTable: "_20261210T091500Z_orders",
+			{ID: 2, PendingDropID: 7, Deployment: "primary", Target: "db-b", SourceNamespace: "shop", QuarantineTable: "_20261210T091500Z_orders",
 				QuarantinedAt: &yesterday, RetentionSeconds: weekSeconds, State: storage.PendingDropTargetQuarantined},
 		},
 		request: storage.PendingDropRequestNone,
@@ -169,7 +170,7 @@ func TestPendingDropExpiryPassDropsTheCopyThatIsDue(t *testing.T) {
 	assert.Equal(t, storage.DatabaseTypeMySQL, call.GetType())
 	assert.Equal(t, "staging", call.GetEnvironment())
 	assert.Equal(t, "db-a", call.GetTarget())
-	assert.Equal(t, "shop", call.GetSourceSchema())
+	assert.Equal(t, "shop", call.GetSourceNamespace())
 	assert.Equal(t, "_20261203T140509Z_orders", call.GetTable())
 	assert.Equal(t, "drop-3e9b0c7d21a4f586", call.GetDropId())
 
@@ -193,8 +194,10 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 		err     error
 		state   storage.PendingDropTargetState
 		outcome string
-		// backsOff is an outcome that only an operator can change, so the
-		// copy waits the long backoff rather than one poll.
+		// backsOff is an outcome that only an operator's change to the
+		// deployment or the record can clear, so the copy waits the long
+		// backoff rather than the short retry. An object that blocks the
+		// drop is retried soon, so the drop follows its removal.
 		backsOff bool
 	}{
 		{name: "not expired by the target's clock", answer: &ternv1.DropPendingDropResponse{
@@ -218,6 +221,12 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 		{name: "a deployment that drops without a retention", answer: &ternv1.DropPendingDropResponse{
 			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION,
 		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNoRetention, backsOff: true},
+		{name: "a quarantine schema that holds other objects", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS,
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeNamespaceHoldsOtherObjects},
+		{name: "a copy another object depends on", answer: &ternv1.DropPendingDropResponse{
+			Refusal: ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS,
+		}, state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeCopyHasDependents},
 		{name: "a data plane that predates the call", err: tern.ErrPendingDropDropUnimplemented,
 			state: storage.PendingDropTargetQuarantined, outcome: storage.PendingDropOutcomeUnimplemented, backsOff: true},
 		{name: "a target with no quarantine", err: tern.ErrPendingDropsUnsupported,
@@ -239,7 +248,7 @@ func TestPendingDropExpiryPassRecordsEachAnswer(t *testing.T) {
 			assert.False(t, kept.ExpiryDue(time.Now()), "the outcome makes the copy wait")
 			if tc.backsOff {
 				assert.False(t, kept.ExpiryDue(time.Now().Add(storage.PendingDropRetryAfter+time.Minute)),
-					"an outcome only an operator can change is not retried after one poll")
+					"an outcome only an operator can change is not retried after the short retry")
 				assert.True(t, kept.ExpiryDue(time.Now().Add(storage.PendingDropBackoff+time.Minute)),
 					"the copy is due again after the backoff")
 			}
@@ -306,6 +315,8 @@ func TestPendingDropRefusalNamesMatchTheBackoffOutcomes(t *testing.T) {
 	assert.Equal(t, storage.PendingDropOutcomeAgeUnknown, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN))
 	assert.Equal(t, storage.PendingDropOutcomeNoRetention, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NO_RETENTION))
 	assert.Equal(t, storage.PendingDropOutcomeRestored, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_RESTORED))
+	assert.Equal(t, storage.PendingDropOutcomeNamespaceHoldsOtherObjects, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS))
+	assert.Equal(t, storage.PendingDropOutcomeCopyHasDependents, pendingDropRefusalName(ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS))
 }
 
 // A process with the quarantine off starts no driver, since the rows it
@@ -318,4 +329,21 @@ func TestPendingDropsDriverStartsOnlyWithTheQuarantine(t *testing.T) {
 	svc.pendingDropDriverMu.Unlock()
 	assert.False(t, started)
 	svc.StopPendingDropsDriver()
+}
+
+// A server that still sets the retired cleanup_enabled key says at startup
+// that it is ignored.
+func TestPendingDropsStartupWarnings(t *testing.T) {
+	warnings := func(cfg *ServerConfig) string {
+		var logs strings.Builder
+		warnPendingDropsConfig(slog.New(slog.NewTextHandler(&logs, nil)), cfg)
+		return logs.String()
+	}
+
+	retired := warnings(&ServerConfig{PendingDrops: PendingDropsConfig{Enabled: new(true), CleanupEnabled: new(true)}})
+	assert.Contains(t, retired, "pending_drops.cleanup_enabled is retired and ignored")
+	assert.Contains(t, retired, "cleanup_enabled=true")
+
+	quiet := warnings(&ServerConfig{PendingDrops: PendingDropsConfig{Enabled: new(true)}})
+	assert.Empty(t, quiet, "a config without the retired key logs nothing")
 }
