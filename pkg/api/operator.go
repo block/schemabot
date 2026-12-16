@@ -1289,12 +1289,6 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	if s.holdClaimForStopFreeze(ctx, driverID, apply, op, opLease) {
 		return claimSpent
 	}
-	// Peers are woken only for a start the checkpoint admitted: a held
-	// operation goes back claimable, and waking a peer for it would only hand
-	// it the same claim to return.
-	if claimStartsOperation(op) {
-		s.wakeIdleDriver(driverID, op)
-	}
 	mode, err := tern.DecideApplyDriveMode(ctx, s.storage, apply, ops)
 	if err != nil {
 		s.logClaimFailure(ctx, "operator: failed to inspect claimed operation tasks; operation will not be driven and its claim is handed back for the next poll", "operation_task_inspect_error",
@@ -1302,6 +1296,13 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 				"driver", driverID, "lease_owner", owner, "error", err)...)
 		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
 		return claimSpent
+	}
+	// Peers are woken only for a start this drive will carry out: the
+	// checkpoint admitted it and its mode is decided. A claim handed back
+	// before that goes back claimable, and waking a peer for it would only
+	// hand the peer the same claim to return.
+	if claimStartsOperation(op) {
+		s.wakeIdleDriver(driverID, op)
 	}
 	switch mode {
 	case tern.ApplyDriveOperationSet:

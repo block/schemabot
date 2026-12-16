@@ -16,20 +16,26 @@ import (
 
 // claimHandBackOperationStore serves one pending operation through the claim
 // and records how the driver hands the claim back. ListByApply fails when
-// listErr is set, which is the first storage read after the claim.
+// listErr is set, which is the first storage read after the claim. The
+// hand-back write fails with returnErr, or finds the token rotated when
+// returnRefused is set. recoveryClaim models a crash-recovery claim, which
+// does not start an attempt.
 type claimHandBackOperationStore struct {
 	stubApplyOperationStore
-	listErr      error
-	claimedOp    storage.ApplyOperation
-	returnedFrom []string
-	released     []storage.OperationLease
+	listErr       error
+	returnErr     error
+	returnRefused bool
+	recoveryClaim bool
+	claimedOp     storage.ApplyOperation
+	returnedFrom  []string
+	released      []storage.OperationLease
 }
 
 func (s *claimHandBackOperationStore) FindNextApplyOperation(_ context.Context, owner string, _ ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	op := s.claimedOp
 	op.LeaseOwner = owner
 	op.LeaseToken = "op-lease-token"
-	op.StartsAttempt = true
+	op.StartsAttempt = !s.recoveryClaim
 	return &op, nil
 }
 
@@ -46,6 +52,12 @@ func (s *claimHandBackOperationStore) ListByApply(context.Context, int64) ([]*st
 func (s *claimHandBackOperationStore) ReturnUnstartedClaim(ctx context.Context, _ storage.OperationLease, claimedFrom string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if s.returnErr != nil {
+		return false, s.returnErr
+	}
+	if s.returnRefused {
+		return false, nil
 	}
 	s.returnedFrom = append(s.returnedFrom, claimedFrom)
 	return true, nil
@@ -142,4 +154,116 @@ func TestRecoverApplyOperation_HandsClaimBackWhenDriverContextIsCancelled(t *tes
 	require.Equal(t, claimSpent, outcome)
 	assert.Equal(t, []string{state.ApplyOperation.Pending}, opStore.returnedFrom,
 		"the claim must go back even though the driver context is cancelled")
+}
+
+// The hand-back depends on what the claim was and on whether the write lands.
+// A pending or stopped claim that started an attempt returns to its prior
+// state. A crash-recovery claim, or a return whose token already rotated, falls
+// through to the plain lease release. A return that fails leaves the row alone,
+// so it is retried once its lease goes stale.
+func TestRecoverApplyOperation_HandBackOutcomes(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	wantLease := storage.OperationLease{ApplyID: 7, OperationID: 42, Owner: driverLeaseOwner(1), Token: "op-lease-token"}
+
+	tests := []struct {
+		name          string
+		claimedFrom   string
+		recoveryClaim bool
+		returnErr     error
+		returnRefused bool
+		wantReturned  []string
+		wantReleased  []storage.OperationLease
+	}{
+		{name: "stopped claim returns to stopped", claimedFrom: state.ApplyOperation.Stopped,
+			wantReturned: []string{state.ApplyOperation.Stopped}},
+		{name: "crash-recovery claim releases its lease", claimedFrom: state.ApplyOperation.Running, recoveryClaim: true,
+			wantReleased: []storage.OperationLease{wantLease}},
+		{name: "rotated token falls through to release", claimedFrom: state.ApplyOperation.Pending, returnRefused: true,
+			wantReleased: []storage.OperationLease{wantLease}},
+		{name: "failed return leaves the row for the stale lease", claimedFrom: state.ApplyOperation.Pending,
+			returnErr: errors.New("connection reset")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opStore := &claimHandBackOperationStore{
+				listErr:       errors.New("connection reset"),
+				returnErr:     tt.returnErr,
+				returnRefused: tt.returnRefused,
+				recoveryClaim: tt.recoveryClaim,
+				claimedOp: storage.ApplyOperation{
+					ID:         42,
+					ApplyID:    7,
+					Deployment: "west",
+					State:      tt.claimedFrom,
+				},
+			}
+			svc := New(&recoverTestStorage{applies: &unclaimableParentApplyStore{}, ops: opStore},
+				testServerConfig(), nil, logger)
+
+			outcome := svc.recoverApplyOperation(t.Context(), 1, driverLeaseOwner(1), passExpectsWork)
+
+			require.Equal(t, claimSpent, outcome)
+			assert.Equal(t, tt.wantReturned, opStore.returnedFrom)
+			assert.Equal(t, tt.wantReleased, opStore.released)
+		})
+	}
+}
+
+// reclaimableOperationStore lets a handed-back claim be claimed again, as the
+// real claim query does for a pending row, and counts the claims.
+type reclaimableOperationStore struct {
+	claimHandBackOperationStore
+	rowClaimable bool
+	claims       int
+}
+
+func (s *reclaimableOperationStore) FindNextApplyOperation(ctx context.Context, owner string, opts ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
+	if !s.rowClaimable {
+		return nil, nil
+	}
+	s.rowClaimable = false
+	s.claims++
+	return s.claimHandBackOperationStore.FindNextApplyOperation(ctx, owner, opts...)
+}
+
+func (s *reclaimableOperationStore) ReturnUnstartedClaim(ctx context.Context, lease storage.OperationLease, claimedFrom string) (bool, error) {
+	returned, err := s.claimHandBackOperationStore.ReturnUnstartedClaim(ctx, lease, claimedFrom)
+	s.rowClaimable = returned
+	return returned, err
+}
+
+// A driver whose task read keeps failing hands its claim back without waking a
+// peer. A wake there would send the peer straight to the same claim and the
+// same failure, so the pool would spin at storage speed. Without the wake, the
+// next attempt waits for a poll.
+func TestRecoverApplyOperation_TaskReadFailureWakesNoPeer(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	parent := &storage.Apply{
+		ID:              7,
+		ApplyIdentifier: "apply-claim-handback",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+		State:           state.Apply.Pending,
+	}
+	opStore := &reclaimableOperationStore{rowClaimable: true}
+	opStore.claimedOp = storage.ApplyOperation{ID: 42, ApplyID: 7, Deployment: "west", State: state.ApplyOperation.Pending}
+	svc := New(&recoverTestStorage{
+		applies: &unclaimableParentApplyStore{apply: parent},
+		ops:     opStore,
+		tasks:   &claimHandBackTaskStore{err: errors.New("scan failed")},
+	}, testServerConfig(), nil, logger)
+	svc.operatorWake = make(chan struct{}, 1)
+
+	// Driver 1 claims on its poll; each later driver runs only when the
+	// previous one left a wake token, as an idle peer in the pool does.
+	svc.recoverApplyOperation(t.Context(), 1, driverLeaseOwner(1), passExpectsWork)
+	for driverID := 2; driverID <= 5 && len(svc.operatorWake) > 0; driverID++ {
+		<-svc.operatorWake
+		svc.recoverApplyOperation(t.Context(), driverID, driverLeaseOwner(driverID), passExpectsWork)
+	}
+
+	assert.Empty(t, svc.operatorWake, "a claim handed back must not leave a wake for a peer")
+	assert.Equal(t, 1, opStore.claims, "no peer was woken to re-claim the handed-back row")
+	assert.Equal(t, []string{state.ApplyOperation.Pending}, opStore.returnedFrom)
 }
