@@ -343,11 +343,6 @@ type Service struct {
 	stuckPendingCancel context.CancelFunc
 	stuckPendingWg     sync.WaitGroup
 
-	// Pending drops cleaner loop management.
-	pendingDropsMu     sync.Mutex
-	pendingDropsCancel context.CancelFunc
-	pendingDropsWg     sync.WaitGroup
-
 	// Pending drops driver loop management.
 	pendingDropDriverMu     sync.Mutex
 	pendingDropDriverCancel context.CancelFunc
@@ -1117,7 +1112,9 @@ func (s *Service) newLocalTernClient(key, database, dbType string, envConfig Env
 	} else {
 		metadata[tern.PendingDropsRetentionMetadataKey] = retention.String()
 	}
-	metadata[tern.PendingDropsCleanupMetadataKey] = s.config.PendingDropsCleanupFor(&envConfig)
+	// No background cleaner runs: the control plane's drivers expire every
+	// copy it records. The key still says so, for a client that reads it.
+	metadata[tern.PendingDropsCleanupMetadataKey] = tern.PendingDropsCleanupOff
 	metadata[tern.PendingDropsExpiryMetadataKey] = s.config.PendingDropsExpiry()
 	spiritMetadata, err := s.config.SpiritMetadata()
 	if err != nil {

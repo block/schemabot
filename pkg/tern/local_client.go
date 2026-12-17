@@ -5491,9 +5491,10 @@ func dsnLogAttrs(dsn string) []any {
 //
 // The quarantine is opt-in: a deployment turns it on with the pending_drops
 // metadata key, and anything else, including an absent key, drops the table
-// outright. Quarantining is only safe for a deployment that also reaps its own
-// targets, because a quarantine no cleaner reaches grows on the target server
-// forever, so an embedder that never states the intent must not inherit it.
+// outright. Quarantining is only safe for a deployment whose control plane
+// expires the copies, because a quarantine nothing empties grows on the target
+// server forever, so an embedder that never states the intent must not inherit
+// it.
 func pendingDropsDisabled(metadata map[string]string) bool {
 	return metadata["pending_drops"] != "true"
 }

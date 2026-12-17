@@ -113,16 +113,16 @@ func newSettleCopiesFixture() *settleCopiesFixture {
 		sessions: dropTask(22, "sessions", state.Task.Running),
 		queued:   dropTask(23, "audit_log", state.Task.Pending),
 		ordersCopy: engine.MovedCopy{
-			SourceSchema: "testdb", SourceTable: "orders",
-			QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
+			SourceNamespace: "testdb", SourceTable: "orders",
+			QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
 		},
 	}
 	f.eng = &quarantineSettlingEngine{
 		controlCaptureEngine: &controlCaptureEngine{},
 		results: map[string]*engine.SettlePendingDropResult{
 			"orders": {Outcome: engine.PendingDropSettleMoved, Copy: engine.PendingDrop{
-				QuarantineSchema: f.ordersCopy.QuarantineSchema, Table: f.ordersCopy.QuarantineTable,
-				DropID: f.ordersCopy.DropID, SourceSchema: "testdb", SourceTable: "orders",
+				QuarantineNamespace: f.ordersCopy.QuarantineNamespace, Table: f.ordersCopy.QuarantineTable,
+				DropID: f.ordersCopy.DropID, SourceNamespace: "testdb", SourceTable: "orders",
 				ApplyIdentifier: apply.ApplyIdentifier,
 			}},
 		},
@@ -159,7 +159,7 @@ func TestMarkTasksWithState_RecordsTheCopyALandedDropMoved(t *testing.T) {
 	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume}, f.eng.modesOf("orders"),
 		"a landed move is only read: there is nothing to fence")
 	assert.Equal(t, engine.PendingDropID(f.apply.ApplyIdentifier, "testdb", "orders"), orders.DropID)
-	assert.Equal(t, "testdb", orders.SourceSchema)
+	assert.Equal(t, "testdb", orders.SourceNamespace)
 	assert.Equal(t, "testdb", orders.Database)
 	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal}, f.eng.modesOf("sessions"),
 		"a move that never ran is read, then fenced after the cancel lands")
@@ -202,7 +202,7 @@ func TestQuarantineCopiesRecordsACopyThatLandsAfterTheRead(t *testing.T) {
 // A copy is marked recorded only once a task names it. When a move lands
 // between its task's read and the settled write, the fence's settle finds it
 // without marking it, the copy is written on the task, and only then is it
-// marked. A task write that fails leaves the copy unmarked, with the cleaners.
+// marked. A task write that fails leaves the copy unmarked.
 func TestQuarantineCopiesMarksALateCopyOnlyAfterTheTaskNamesIt(t *testing.T) {
 	for _, writeFails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("task write fails=%t", writeFails), func(t *testing.T) {
@@ -313,9 +313,9 @@ func TestQuarantineCopiesSettlesUnderTheMovesIdentity(t *testing.T) {
 	orders := f.eng.settled(t, "orders")
 	assert.Equal(t, engine.PendingDropID("apply-control-plane", "testdb", "orders"), orders.DropID,
 		"the ID comes from the admitting apply and the namespace the move named")
-	assert.Equal(t, "testdb_eu", orders.SourceSchema, "the table is read in the target's own schema")
+	assert.Equal(t, "testdb_eu", orders.SourceNamespace, "the table is read in the target's own schema")
 	assert.Equal(t, engine.PendingDropSettleResume, orders.Mode, "a stop keeps the apply's moves alive")
-	assert.False(t, orders.Record, "an apply whose admitting plane does not expire recorded copies leaves the copy to the cleaners")
+	assert.False(t, orders.Record, "an apply whose admitting plane does not expire recorded copies leaves the copy unmarked")
 }
 
 // A settled copy is marked recorded only when the plane that admitted the
@@ -332,7 +332,7 @@ func TestQuarantineCopiesMarksTheCopyOnlyForAPlaneThatExpiresIt(t *testing.T) {
 			require.NoError(t, copies.afterWrite(t.Context(), f.orders))
 
 			if !mark {
-				assert.Len(t, f.eng.settles, 1, "a copy the plane does not expire is left to the cleaners")
+				assert.Len(t, f.eng.settles, 1, "a copy the plane does not expire is left unmarked")
 				return
 			}
 			require.Len(t, f.eng.settles, 2)
@@ -343,8 +343,8 @@ func TestQuarantineCopiesMarksTheCopyOnlyForAPlaneThatExpiresIt(t *testing.T) {
 }
 
 // A data plane whose expiry policy drops no expired copy refuses every drop a
-// control plane's driver asks of it, and the cleaners skip a marked copy, so it
-// leaves the copy unmarked for the cleaners even when the apply asks for the
+// control plane's driver asks of it, so it leaves the copy unmarked, where an
+// older release's cleaner can still drop it, even when the apply asks for the
 // mark. One that drops expired copies, or only logs them, marks it.
 func TestQuarantineCopiesMarksTheCopyOnlyWhereTheDataPlaneExpiresIt(t *testing.T) {
 	for _, tc := range []struct {
@@ -369,7 +369,7 @@ func TestQuarantineCopiesMarksTheCopyOnlyWhereTheDataPlaneExpiresIt(t *testing.T
 			require.NoError(t, copies.afterWrite(t.Context(), f.orders))
 
 			if !tc.marks {
-				assert.Len(t, f.eng.settles, 1, "the copy is left unmarked, with the cleaners")
+				assert.Len(t, f.eng.settles, 1, "the copy is left unmarked")
 				return
 			}
 			require.Len(t, f.eng.settles, 2)
@@ -388,7 +388,7 @@ func TestQuarantineCopiesSettlesInTheDatabaseTheDSNBinds(t *testing.T) {
 	require.NoError(t, f.client.quarantineCopiesFor(f.apply).recordOn(t.Context(), f.orders, state.Task.Stopped))
 
 	orders := f.eng.settled(t, "orders")
-	assert.Equal(t, "testdb_eu", orders.SourceSchema, "the move ran in the database the DSN binds")
+	assert.Equal(t, "testdb_eu", orders.SourceNamespace, "the move ran in the database the DSN binds")
 	assert.Equal(t, engine.PendingDropID(f.apply.ApplyIdentifier, "testdb", "orders"), orders.DropID)
 }
 
@@ -522,7 +522,7 @@ func (e *quarantineSettlingEngine) recordedSettles(table string) int {
 // A DROP whose grouped poll reports its copy as the apply completes is marked
 // once the poll's write ends the task, when the apply asks for the mark. A
 // later poll that repeats the completed state marks nothing again, and an apply
-// that does not ask leaves the copy to the cleaners.
+// that does not ask leaves the copy unmarked.
 func TestGroupedPollMarksTheCopyOfADropItEnds(t *testing.T) {
 	for _, mark := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mark=%t", mark), func(t *testing.T) {
@@ -538,7 +538,7 @@ func TestGroupedPollMarksTheCopyOfADropItEnds(t *testing.T) {
 			assert.Equal(t, state.Task.Completed, f.orders.State)
 			assert.Equal(t, []engine.MovedCopy{f.ordersCopy}, f.orders.MovedCopies)
 			if !mark {
-				assert.Empty(t, f.eng.settles, "a copy the plane does not expire is left to the cleaners")
+				assert.Empty(t, f.eng.settles, "a copy the plane does not expire is left unmarked")
 				return
 			}
 			assert.Equal(t, 1, f.eng.recordedSettles("orders"), "the copy is marked once, when its task ends")
