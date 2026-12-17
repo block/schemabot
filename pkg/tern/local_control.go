@@ -593,7 +593,7 @@ func (c *LocalClient) processPendingCutoverControlRequest(ctx context.Context, a
 		// completing; the request stays pending, the next progress tick sends it
 		// again, and progress reports the cutover if it already took. A window
 		// bounds the wait for a database that stays unreachable.
-		settle, holdErr := holdCutoverRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, 0, unknownSince, time.Now(), err, logger)
+		settle, holdErr := holdControlRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, 0, unknownSince, time.Now(), err, logger)
 		if holdErr != nil {
 			return fmt.Errorf("process pending cutover for apply %s: %w; %w", apply.ApplyIdentifier, err, holdErr)
 		}
@@ -3786,7 +3786,7 @@ func (c *LocalClient) cutOverBoundOperation(ctx context.Context, apply *storage.
 		return false, nil
 	}
 	if cutoverOutcomeStillUnknown(err, unknownSince) {
-		settle, holdErr := holdCutoverRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, operationID, unknownSince, time.Now(), err, logger, "bound_operation_id", operationID)
+		settle, holdErr := holdControlRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, operationID, unknownSince, time.Now(), err, logger, "bound_operation_id", operationID)
 		if holdErr != nil {
 			return false, fmt.Errorf("process pending cutover for apply %s operation %d: %w; %w", apply.ApplyIdentifier, operationID, err, holdErr)
 		}

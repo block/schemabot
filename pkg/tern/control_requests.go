@@ -992,30 +992,30 @@ func cutoverOutcomeStillUnknown(err error, since time.Time) bool {
 	return engine.IsOutcomeUnknown(err) || (engine.IsNotReady(err) && !since.IsZero())
 }
 
-// holdCutoverRequestWithUnknownOutcome keeps a cutover request pending after
-// a send whose outcome is unknown, and reports when the request has been
+// holdControlRequestWithUnknownOutcome keeps a cutover or start request pending
+// after a send whose outcome is unknown, and reports when the request has been
 // unknown for longer than cutoverOutcomeUnknownWindow so the caller settles
 // it. operationID names the operation the send was for, 0 for a request not
 // bound to one. since is when that operation's send first lost its answer,
 // zero for the send that just did: that send stamps the request row, so the
 // window survives a lease handover and an error from a later resend is never
-// read as the outcome of the send that may have started the cutover.
-func holdCutoverRequestWithUnknownOutcome(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, since, now time.Time, sendErr error, logger *slog.Logger, attrs ...any) (settle bool, err error) {
+// read as the outcome of the send that may have taken effect.
+func holdControlRequestWithUnknownOutcome(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, since, now time.Time, sendErr error, logger *slog.Logger, attrs ...any) (settle bool, err error) {
 	attrs = append(append(apply.MutableLogAttrs(), attrs...), "requested_by", controlRequestCaller(controlReq), "error", sendErr)
 	if since.IsZero() {
 		if err := stampOutcomeUnknown(ctx, store, apply, controlReq, operationID, now, logger); err != nil {
 			return false, err
 		}
-		logger.Warn("pending cutover request has an unknown outcome; the request stays pending and is sent again at the next progress tick", attrs...)
+		logger.Warn(fmt.Sprintf("pending %s request has an unknown outcome; the request stays pending and is sent again at the next progress tick", controlReq.Operation), attrs...)
 		return false, nil
 	}
 	unknownFor := now.Sub(since)
 	if unknownFor < cutoverOutcomeUnknownWindow {
-		logger.Warn("pending cutover request still has an unknown outcome; the request stays pending and is sent again at the next progress tick",
+		logger.Warn(fmt.Sprintf("pending %s request still has an unknown outcome; the request stays pending and is sent again at the next progress tick", controlReq.Operation),
 			append(attrs, "unknown_for", unknownFor)...)
 		return false, nil
 	}
-	logger.Error("pending cutover request outcome could not be confirmed within the window; the request is settled as unconfirmed",
+	logger.Error(fmt.Sprintf("pending %s request outcome could not be confirmed within the window; the request is settled as unconfirmed", controlReq.Operation),
 		append(attrs, "unknown_for", unknownFor, "window", cutoverOutcomeUnknownWindow)...)
 	return true, nil
 }
