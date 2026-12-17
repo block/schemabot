@@ -3,6 +3,8 @@ package webhook
 import (
 	"context"
 	"errors"
+	"net/http"
+	"sync/atomic"
 	"testing"
 
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -37,7 +39,7 @@ func (s *rollbackRestoreTestCheckStore) Get(context.Context, string, int, string
 	return s.check, s.getErr
 }
 
-func (s *rollbackRestoreTestCheckStore) MarkActionRequiredForApply(context.Context, *storage.Check, *storage.Apply) (bool, error) {
+func (s *rollbackRestoreTestCheckStore) MarkActionRequiredBeforeRollbackRestore(context.Context, *storage.Check, *storage.Apply) (bool, error) {
 	s.markCalls++
 	return s.marked, nil
 }
@@ -68,6 +70,14 @@ func pinnedRestoringRollbackPlan() *storage.Plan {
 
 func rollbackRestoreTestHandler(t *testing.T, checks *rollbackRestoreTestCheckStore, applies []*storage.Apply) (*Handler, *rollbackConfirmTestLockStore, <-chan string) {
 	t.Helper()
+	h, lockStore, comments, _ := rollbackRestoreTestHandlerWithGitHub(t, checks, applies)
+	return h, lockStore, comments
+}
+
+// rollbackRestoreTestHandlerWithGitHub is rollbackRestoreTestHandler that also
+// returns the fake GitHub's mux, for tests that serve the PR.
+func rollbackRestoreTestHandlerWithGitHub(t *testing.T, checks *rollbackRestoreTestCheckStore, applies []*storage.Apply) (*Handler, *rollbackConfirmTestLockStore, <-chan string, *http.ServeMux) {
+	t.Helper()
 	client, mux := setupGitHubServer(t)
 	comments := recordComments(t, mux)
 	lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
@@ -76,7 +86,22 @@ func rollbackRestoreTestHandler(t *testing.T, checks *rollbackRestoreTestCheckSt
 		checks:                     checks,
 		applies:                    &rollbackRestoreTestApplyStore{applies: applies},
 	}
-	return unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger())), lockStore, comments
+	return unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger())), lockStore, comments, mux
+}
+
+// servePRStateForRestore serves PR #1 in the given state to every read.
+func servePRStateForRestore(mux *http.ServeMux, status int, body string) {
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	})
+}
+
+// dropperApplies is the PR's apply that dropped refunds, the one the block
+// before the restores is conditioned on.
+func dropperApplies() []*storage.Apply {
+	return []*storage.Apply{{ID: 7, ApplyIdentifier: "apply-dropper", Repository: "octocat/hello-world", PullRequest: 1}}
 }
 
 // A rollback-confirm that would restore a dropped table first blocks the PR's
@@ -135,4 +160,71 @@ func TestLatestPRApplyOnTargetPicksTheNewestApplyOfThePR(t *testing.T) {
 
 	_, err = h.latestPRApplyOnTarget(t.Context(), rollbackConfirmRequest{repo: "octocat/hello-world", pr: 5, environment: "staging", plan: pinnedRestoringRollbackPlan()})
 	require.ErrorContains(t, err, "no apply of octocat/hello-world#5 found on database orders")
+}
+
+// An open PR in a repository whose checks gate merge has no stored check
+// state for the database. The rollback cannot block a check that is not
+// there, so it does not start, nothing is restored, and the operator is told
+// to plan the PR again before confirming.
+func TestRollbackConfirmRestoreGateRefusesAnOpenPRWithNoCheck(t *testing.T) {
+	checks := &rollbackRestoreTestCheckStore{}
+	h, lockStore, comments, mux := rollbackRestoreTestHandlerWithGitHub(t, checks, dropperApplies())
+	servePRStateForRestore(mux, http.StatusOK, `{"number":1,"state":"open","merged":false}`)
+
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+	require.NoError(t, err)
+	assert.False(t, retry, "the check stays missing on every re-drive until the PR is planned")
+	assert.Zero(t, checks.markCalls)
+	assert.Zero(t, lockStore.releaseCalls, "the pinned rollback stays for the confirm after the plan")
+	body := requireComment(t, comments, "missing-check rollback-confirm comment")
+	assert.Contains(t, body, "This pull request has no check recorded for `orders` in `staging`, so the rollback could not block it before restoring tables.")
+	assert.Contains(t, body, "Plan this pull request again to record its check, then confirm the rollback again.")
+}
+
+// A PR that is no longer open gates no merge, so its missing stored check
+// state does not hold back the restores.
+func TestRollbackRestoreGatePassesAClosedPRWithNoCheck(t *testing.T) {
+	for name, body := range map[string]string{
+		"merged": `{"number":1,"state":"closed","merged":true}`,
+		"closed": `{"number":1,"state":"closed","merged":false}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _, _, mux := rollbackRestoreTestHandlerWithGitHub(t, &rollbackRestoreTestCheckStore{}, dropperApplies())
+			servePRStateForRestore(mux, http.StatusOK, body)
+
+			err := h.blockCheckBeforeRollbackRestores(t.Context(), rollbackConfirmRequest{
+				repo: "octocat/hello-world", pr: 1, installationID: 12345, environment: "staging", plan: pinnedRestoringRollbackPlan(),
+			})
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// The stored check state is blocked, but after the merged-PR gate's read the
+// PR head cannot be read to publish the block on the Check Run. A restore must not start while the PR
+// may still show a passing check, so nothing is restored and the delivery is
+// retried.
+func TestRollbackConfirmRestoreGateRetriesWhenTheBlockIsNotShown(t *testing.T) {
+	checks := &rollbackRestoreTestCheckStore{check: &storage.Check{Repository: "octocat/hello-world", PullRequest: 1}, marked: true}
+	h, lockStore, comments, mux := rollbackRestoreTestHandlerWithGitHub(t, checks, dropperApplies())
+	var reads atomic.Int32
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if reads.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"number":1,"state":"open","merged":false}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"unavailable"}`))
+	})
+
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+	require.ErrorContains(t, err, "read the pull request head to publish the blocked check")
+	assert.True(t, retry, "a GitHub read failure may clear on the next delivery")
+	assert.Equal(t, 1, checks.markCalls)
+	assert.Zero(t, lockStore.releaseCalls, "the pinned rollback must survive for the retried delivery")
+	body := requireComment(t, comments, "retryable rollback-confirm comment")
+	assert.Contains(t, body, "check before restoring its dropped tables, so the rollback did not start")
 }

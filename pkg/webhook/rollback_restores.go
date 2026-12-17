@@ -30,6 +30,39 @@ var errRollbackRestoreCheckSuperseded = errors.New("a newer apply of the pull re
 // newer apply of the PR holds, so nothing was restored.
 const msgRollbackRestoreCheckSuperseded = "A newer apply of this pull request started in %s after this rollback was planned, so the rollback did not start and nothing was restored. Run the rollback command again to plan from where the database is now."
 
+// errRollbackRestoreCheckMissing reports that an open PR in a repository
+// whose checks gate merges has no stored check state for the rollback's
+// database, so nothing could be blocked before the restores.
+var errRollbackRestoreCheckMissing = errors.New("the open pull request has no stored check state for the database")
+
+// msgRollbackRestoreCheckMissing answers a rollback-confirm on an open PR
+// with no stored check state for the database, so nothing was restored.
+const msgRollbackRestoreCheckMissing = "This pull request has no check recorded for %s in %s, so the rollback could not block it before restoring tables. The rollback did not start and nothing was restored. Plan this pull request again to record its check, then confirm the rollback again."
+
+// rollbackRestoreRefusals are the reasons the check cannot be blocked before
+// the restores that hold on every re-drive, so the confirm stops without a
+// retry and tells the operator what to do instead.
+var rollbackRestoreRefusals = []struct {
+	err     error
+	log     string
+	comment func(rollbackConfirmRequest) string
+}{
+	{
+		err: errRollbackRestoreCheckSuperseded,
+		log: "rollback-confirm refused: a newer apply of the pull request holds its check, so the check was not blocked and nothing was restored",
+		comment: func(confirm rollbackConfirmRequest) string {
+			return fmt.Sprintf(msgRollbackRestoreCheckSuperseded, ui.CodeSpan(confirm.environment))
+		},
+	},
+	{
+		err: errRollbackRestoreCheckMissing,
+		log: "rollback-confirm refused: the open pull request has no stored check state for the database, so the check was not blocked and nothing was restored",
+		comment: func(confirm rollbackConfirmRequest) string {
+			return fmt.Sprintf(msgRollbackRestoreCheckMissing, ui.CodeSpan(confirm.plan.Database), ui.CodeSpan(confirm.environment))
+		},
+	},
+}
+
 // rollbackConfirmRequest is the rollback-confirm a PR comment asked for: the
 // PR, who asked, and the rollback plan its pinned lock names.
 type rollbackConfirmRequest struct {
@@ -63,10 +96,13 @@ func (h *Handler) gateRollbackRestoresOnCheck(ctx context.Context, confirm rollb
 		return false, false, nil
 	}
 	attrs := append(confirm.logAttrs(), "command", action.RollbackConfirm, "error", err)
-	if errors.Is(err, errRollbackRestoreCheckSuperseded) {
-		h.logger.Warn("rollback-confirm refused: a newer apply of the pull request holds its check, so the check was not blocked and nothing was restored", attrs...)
+	for _, refusal := range rollbackRestoreRefusals {
+		if !errors.Is(err, refusal.err) {
+			continue
+		}
+		h.logger.Warn(refusal.log, attrs...)
 		h.postCommandError(confirm.repo, confirm.pr, confirm.installationID, action.RollbackConfirm, confirm.environment, confirm.requestedBy,
-			fmt.Sprintf(msgRollbackRestoreCheckSuperseded, ui.CodeSpan(confirm.environment)))
+			refusal.comment(confirm))
 		return true, false, nil
 	}
 	h.logger.Error("rollback-confirm did not start: the check could not be blocked before restoring tables from quarantine, so nothing was restored", attrs...)
@@ -77,10 +113,9 @@ func (h *Handler) gateRollbackRestoresOnCheck(ctx context.Context, confirm rollb
 }
 
 // blockCheckBeforeRollbackRestores writes action_required to the PR's stored
-// check state for the rollback's database and publishes it on the Check Run.
+// check state for the rollback's database and confirms the Check Run shows it.
 // The write is conditioned on no apply of the PR newer than its latest one, so
-// an apply that starts after the read keeps the row. A PR with no stored check
-// state for the database has nothing gating it, so nothing is written.
+// an apply that starts after the read keeps the row.
 func (h *Handler) blockCheckBeforeRollbackRestores(ctx context.Context, confirm rollbackConfirmRequest) error {
 	plan := confirm.plan
 	check, err := h.service.Storage().Checks().Get(ctx, confirm.repo, confirm.pr, confirm.environment, plan.DatabaseType, plan.Database)
@@ -88,9 +123,7 @@ func (h *Handler) blockCheckBeforeRollbackRestores(ctx context.Context, confirm 
 		return fmt.Errorf("look up stored check state: %w", err)
 	}
 	if check == nil {
-		h.logger.Info("rollback-confirm restores tables with no stored check state for the database; nothing gates the pull request on it",
-			confirm.logAttrs()...)
-		return nil
+		return h.restoresNeedNoCheck(ctx, confirm)
 	}
 	latest, err := h.latestPRApplyOnTarget(ctx, confirm)
 	if err != nil {
@@ -101,18 +134,72 @@ func (h *Handler) blockCheckBeforeRollbackRestores(ctx context.Context, confirm 
 	check.HasChanges = true
 	check.BlockingReason = rollbackRestoringBlock.blockingReason
 	check.ErrorMessage = rollbackRestoringBlock.message
-	updated, err := h.service.Storage().Checks().MarkActionRequiredForApply(ctx, check, latest)
+	updated, err := h.service.Storage().Checks().MarkActionRequiredBeforeRollbackRestore(ctx, check, latest)
 	if err != nil {
 		return fmt.Errorf("mark stored check state action_required: %w", err)
 	}
 	if !updated {
 		return errRollbackRestoreCheckSuperseded
 	}
-	h.logger.Info("blocked the check before a rollback-confirm restores tables from quarantine",
+	h.logger.Info("blocked the stored check state before a rollback-confirm restores tables from quarantine",
 		append(latest.LogAttrs(), "plan_id", plan.PlanIdentifier, "restores", len(plan.Restores()))...)
-	if _, _, published := h.publishApplyAggregate(ctx, latest, applyCheckLogFields(latest, "rollback restore"), false); !published {
-		return fmt.Errorf("publish the blocked check on the Check Run for apply %s", latest.ApplyIdentifier)
+	return h.showRollbackRestoreBlock(ctx, confirm, latest)
+}
+
+// restoresNeedNoCheck decides a rollback-confirm whose PR has no stored check
+// state for the database. Nothing gates merge on that state when the
+// repository's checks are off or the PR is no longer open, so the restores
+// proceed. An open PR whose checks gate merge is refused, since its Check Run
+// could not show the block (MG-7).
+func (h *Handler) restoresNeedNoCheck(ctx context.Context, confirm rollbackConfirmRequest) error {
+	if !h.config().AreChecksEnabled(confirm.repo) {
+		h.logger.Info("rollback-confirm restores tables with no stored check state; checks are off for the repository, so nothing gates the pull request",
+			confirm.logAttrs()...)
+		return nil
 	}
+	client, err := h.clientForRepo(confirm.repo, confirm.installationID)
+	if err != nil {
+		return fmt.Errorf("resolve the GitHub App client to read whether the pull request is open: %w", err)
+	}
+	prInfo, err := client.FetchPullRequestNoCache(ctx, confirm.repo, confirm.pr)
+	if err != nil {
+		return fmt.Errorf("read whether the pull request is open: %w", err)
+	}
+	if prInfo.Merged || prInfo.IsClosed() {
+		h.logger.Info("rollback-confirm restores tables with no stored check state; the pull request is no longer open, so no check gates it",
+			append(confirm.logAttrs(), "merged", prInfo.Merged)...)
+		return nil
+	}
+	return errRollbackRestoreCheckMissing
+}
+
+// showRollbackRestoreBlock publishes the blocked stored check state on the
+// aggregate Check Run, and returns an error unless the Check Run now shows
+// it: a restore must not start while the PR still shows a passing check.
+// The stored check state keeps its outcome publish token until it is shown,
+// so terminal check reconciliation publishes it again either way.
+func (h *Handler) showRollbackRestoreBlock(ctx context.Context, confirm rollbackConfirmRequest, latest *storage.Apply) error {
+	ctx = withApplyOutcomePublication(ctx)
+	plan := confirm.plan
+	client, err := h.clientForRepo(confirm.repo, confirm.installationID)
+	if err != nil {
+		return fmt.Errorf("resolve the GitHub App client to publish the blocked check: %w", err)
+	}
+	check, err := h.service.Storage().Checks().Get(ctx, confirm.repo, confirm.pr, confirm.environment, plan.DatabaseType, plan.Database)
+	if err != nil {
+		return fmt.Errorf("reload the blocked stored check state: %w", err)
+	}
+	if check == nil {
+		return errors.New("the blocked stored check state is gone before it was published")
+	}
+	prInfo, err := client.FetchPullRequestNoCache(ctx, confirm.repo, confirm.pr)
+	if err != nil {
+		return fmt.Errorf("read the pull request head to publish the blocked check: %w", err)
+	}
+	if !h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, latest, prInfo), client, confirm.repo, confirm.pr, aggregatePublishSHA(check, prInfo), confirm.environment) {
+		return errors.New("the aggregate Check Run does not show the blocked check")
+	}
+	h.clearOutcomePublishToken(ctx, check, applyCheckLogFields(latest, "rollback restore"))
 	return nil
 }
 
