@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -54,6 +55,28 @@ func TestRenderRollbackPlanComment_NamesTablesThatComeBackEmpty(t *testing.T) {
 	assert.Less(t, strings.Index(rendered, "`testapp.refunds` (`drop-7d3e9f`)"), strings.Index(rendered, warning))
 	assert.Less(t, strings.Index(rendered, warning), strings.Index(rendered, "CREATE TABLE `audit_log`"))
 	assert.NotContains(t, PreviewCommentRollbackPlanRestores(), "come back empty")
+}
+
+// A rollback that creates hundreds of dropped tables again empty names the
+// first few, counts the rest with the command that lists the rollback plan in
+// full, and stays within GitHub's comment size limit.
+func TestRenderRollbackPlanComment_CapsTheTablesThatComeBackEmpty(t *testing.T) {
+	data := PlanCommentData{
+		Database: "testapp", Environment: "staging", IsMySQL: true, ApplyID: "apply-8c2f4e1a", PlanID: "plan-rollback-1",
+	}
+	var creates []string
+	for i := range 400 {
+		table := fmt.Sprintf("audit_log_%03d_%s", i, strings.Repeat("x", 40))
+		data.RollbackEmptyTables = append(data.RollbackEmptyTables, &apitypes.RollbackEmptyTable{Namespace: "testapp", Table: table, Reason: apitypes.RollbackEmptyNoCopy})
+		creates = append(creates, "CREATE TABLE `"+table+"` (`id` bigint NOT NULL)")
+	}
+	data.Changes = []KeyspaceChangeData{{Keyspace: "testapp", Statements: creates}}
+
+	rendered := RenderRollbackPlanComment(data)
+
+	assert.LessOrEqual(t, len(rendered), commentBodyLimit)
+	assert.Equal(t, maxRollbackListed, strings.Count(rendered, ": no copy of it is recorded for this apply\n"))
+	assert.Contains(t, rendered, "- and 390 more, listed in the rollback plan: `schemabot list-plans -e staging plan-rollback-1`\n")
 }
 
 // A rollback-confirm that restored refunds and still has statements to run

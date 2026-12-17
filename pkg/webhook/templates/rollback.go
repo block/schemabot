@@ -40,8 +40,9 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 	}
 
 	// The restores run first, so they are listed first.
-	writeRollbackRestores(&sb, presentation.RollbackRestores("`"+data.ApplyID+"`"), data.RollbackRestores)
-	writeRollbackEmptyTables(&sb, data.RollbackEmptyTables)
+	rollbackPlan := storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.PlanID}
+	writeRollbackRestores(&sb, presentation.RollbackRestores("`"+data.ApplyID+"`"), data.RollbackRestores, listedInRollbackPlan(rollbackPlan))
+	writeRollbackEmptyTables(&sb, data.RollbackEmptyTables, listedInRollbackPlan(rollbackPlan))
 	writeKeyspaceChanges(&sb, data, budget)
 	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
 		data.RollbackKeeps.Changes)
@@ -438,10 +439,33 @@ type RollbackKeptData struct {
 	LeftAlone []*apitypes.RollbackLeftTable
 }
 
-// maxRollbackKeptListed is how many kept changes a comment names one by one
-// before it counts the rest, so the list stays a few lines whatever the apply
-// changed.
-const maxRollbackKeptListed = 10
+// maxRollbackListed is how many entries a rollback comment's list names one
+// by one before it counts the rest, so the list stays a few lines however many
+// tables the apply changed, and the comment stays within GitHub's size limit.
+const maxRollbackListed = 10
+
+// writeRollbackList writes items as a list that names at most
+// maxRollbackListed of them and counts the rest. A non-empty rest follows the
+// count and says where the full list is.
+func writeRollbackList(sb *strings.Builder, items []string, rest string) {
+	for _, item := range items[:min(len(items), maxRollbackListed)] {
+		sb.WriteString("- " + item + "\n")
+	}
+	if more := len(items) - maxRollbackListed; more > 0 {
+		fmt.Fprintf(sb, "- and %d more%s\n", more, rest)
+	}
+	sb.WriteString("\n")
+}
+
+// listedInRollbackPlan points the count of a capped list at the command that
+// prints the rollback plan in full, or says nothing when the plan was not
+// stored.
+func listedInRollbackPlan(plan storedPlanRef) string {
+	if plan.id == "" {
+		return ""
+	}
+	return ", listed in the rollback plan: " + plan.listCommand()
+}
 
 // RenderRollbackNothingToDo renders the message posted when a rollback plan
 // produces no schema changes for the supplied apply ID. kept is what the
@@ -463,33 +487,37 @@ func RenderRollbackNothingToDo(database, environment, applyID, cliName string, k
 	return sb.String()
 }
 
-// writeRollbackRestores lists, under heading, the tables a rollback restores
-// or restored from quarantine, or writes nothing when there are none.
-func writeRollbackRestores(sb *strings.Builder, heading string, restores []*apitypes.RollbackRestore) {
+// writeRollbackRestores lists the tables a rollback restores from
+// quarantine under heading, or writes nothing when there are none. A long list
+// counts the rest, then rest says where they are all listed.
+func writeRollbackRestores(sb *strings.Builder, heading string, restores []*apitypes.RollbackRestore, rest string) {
 	if len(restores) == 0 {
 		return
 	}
 	fmt.Fprintf(sb, "**%s**\n\n", heading)
+	items := make([]string, 0, len(restores))
 	for _, restore := range restores {
 		table := ui.CodeSpan(restore.Namespace + "." + restore.Table)
-		sb.WriteString("- " + presentation.RollbackRestoreItem(table, ui.CodeSpan(restore.DropID), restore) + "\n")
+		items = append(items, presentation.RollbackRestoreItem(table, ui.CodeSpan(restore.DropID), restore))
 	}
-	sb.WriteString("\n")
+	writeRollbackList(sb, items, rest)
 }
 
 // writeRollbackEmptyTables names the dropped tables a rollback creates again
 // without their rows, and why, or writes nothing when there are none. Their
 // CREATE TABLE statements read like any other, so this is where the operator
-// learns the rows do not come back.
-func writeRollbackEmptyTables(sb *strings.Builder, empty []*apitypes.RollbackEmptyTable) {
+// learns the rows do not come back. A long list counts the rest, then rest
+// says where they are all listed.
+func writeRollbackEmptyTables(sb *strings.Builder, empty []*apitypes.RollbackEmptyTable, rest string) {
 	if len(empty) == 0 {
 		return
 	}
 	fmt.Fprintf(sb, "%s **%s**\n\n", glyph.Attention, presentation.RollbackEmptyTables)
+	items := make([]string, 0, len(empty))
 	for _, table := range empty {
-		sb.WriteString("- " + presentation.RollbackEmptyTableItem(ui.CodeSpan(table.Namespace+"."+table.Table), table) + "\n")
+		items = append(items, presentation.RollbackEmptyTableItem(ui.CodeSpan(table.Namespace+"."+table.Table), table))
 	}
-	sb.WriteString("\n")
+	writeRollbackList(sb, items, rest)
 }
 
 // RollbackRestoredData is what a rollback-confirm restored from quarantine
@@ -517,7 +545,7 @@ func RenderRollbackRestored(data RollbackRestoredData) string {
 		title = "## Rollback Complete"
 	}
 	fmt.Fprintf(&sb, "%s\n\n**Database**: `%s` | **Environment**: `%s`\n\n", title, data.Database, data.Environment)
-	writeRollbackRestores(&sb, presentation.RollbackRestored, data.Restored)
+	writeRollbackRestores(&sb, presentation.RollbackRestored, data.Restored, "")
 	switch {
 	case !data.RestoredOnly:
 		sb.WriteString("The rest of the rollback starts next.\n")
@@ -536,41 +564,37 @@ func RenderRollbackRestored(data RollbackRestoredData) string {
 // is named as text, a type or a label on a type, never as SQL, so the only
 // SQL the comment shows is what the rollback runs. The names come from the
 // PR's schema files, so each renders in a code span nothing inside can
-// close, and a list longer than maxRollbackKeptListed counts the rest and
+// close, and a list longer than maxRollbackListed counts the rest and
 // names the stored plan the apply ran, which holds them all.
 func writeRollbackKeeps(sb *strings.Builder, applyID string, plan storedPlanRef, kept []*apitypes.RollbackKeptChange) {
 	if len(kept) == 0 {
 		return
 	}
 	fmt.Fprintf(sb, "%s **%s**\n\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
-	for _, change := range kept[:min(len(kept), maxRollbackKeptListed)] {
-		sb.WriteString("- " + rollbackKeptChange(change) + "\n")
+	items := make([]string, 0, len(kept))
+	for _, change := range kept {
+		items = append(items, rollbackKeptChange(change))
 	}
-	if rest := len(kept) - maxRollbackKeptListed; rest > 0 {
-		fmt.Fprintf(sb, "- and %d more", rest)
-		if plan.id != "" {
-			sb.WriteString(", listed in the plan the apply ran: " + plan.listCommand())
-		}
-		sb.WriteString("\n")
+	rest := ""
+	if plan.id != "" {
+		rest = ", listed in the plan the apply ran: " + plan.listCommand()
 	}
-	sb.WriteString("\n")
+	writeRollbackList(sb, items, rest)
 }
 
 // writeRollbackLeavesAlone names the tables the rollback leaves as they are,
 // or writes nothing when there are none. A list longer than
-// maxRollbackKeptListed counts the rest.
+// maxRollbackListed counts the rest.
 func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*apitypes.RollbackLeftTable) {
 	if len(tables) == 0 {
 		return
 	}
 	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackLeavesAlone("`"+applyID+"`"))
-	for _, table := range tables[:min(len(tables), maxRollbackKeptListed)] {
-		sb.WriteString("- " + ui.CodeSpan(table.Namespace+"."+table.Name) + "\n")
+	items := make([]string, 0, len(tables))
+	for _, table := range tables {
+		items = append(items, ui.CodeSpan(table.Namespace+"."+table.Name))
 	}
-	if rest := len(tables) - maxRollbackKeptListed; rest > 0 {
-		fmt.Fprintf(sb, "- and %d more\n", rest)
-	}
-	sb.WriteString("\n")
+	writeRollbackList(sb, items, "")
 }
 
 // rollbackKeptChange names one kept change in the PR comment.
@@ -603,10 +627,10 @@ func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackK
 		return
 	}
 	fmt.Fprintf(sb, "\n%s %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabels)
-	for _, change := range labels[:min(len(labels), maxRollbackKeptListed)] {
+	for _, change := range labels[:min(len(labels), maxRollbackListed)] {
 		sb.WriteString("- " + presentation.RollbackKeptLabel(ui.CodeSpan(change.Label), ui.CodeSpan(change.Namespace+"."+change.Name)) + "\n")
 	}
-	if rest := len(labels) - maxRollbackKeptListed; rest > 0 {
+	if rest := len(labels) - maxRollbackListed; rest > 0 {
 		fmt.Fprintf(sb, "- and %d more\n", rest)
 	}
 }

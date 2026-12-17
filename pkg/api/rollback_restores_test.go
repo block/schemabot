@@ -266,7 +266,8 @@ func TestExecuteRollbackPlanCreatesADropWhoseNameChangesInAnotherNamespace(t *te
 // copy was dropped for good, the table was dropped with no copy kept, or the
 // apply recorded no copy at all. The rollback keeps the CREATE TABLE, plans no
 // restore, and names the table as coming back empty with the reason, on MySQL
-// and PostgreSQL alike.
+// and PostgreSQL alike. The stored plan records it too, so a comment rebuilt
+// from storage after a restart still says the rows are lost.
 func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -274,7 +275,7 @@ func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
 		reason string
 	}{
 		{name: "copy dropped for good", drops: ordersDrop(storage.PendingDropTargetDropped), reason: apitypes.RollbackEmptyCopyDropped},
-		{name: "copy missing", drops: ordersDrop(storage.PendingDropTargetMissing), reason: apitypes.RollbackEmptyCopyDropped},
+		{name: "copy missing", drops: ordersDrop(storage.PendingDropTargetMissing), reason: apitypes.RollbackEmptyCopyMissing},
 		{name: "copy never moved", drops: ordersDrop(storage.PendingDropTargetNeverMoved), reason: apitypes.RollbackEmptyCopyUnconfirmed},
 		{name: "copy not yet quarantined", drops: ordersDrop(storage.PendingDropTargetExpected), reason: apitypes.RollbackEmptyCopyUnconfirmed},
 		{name: "copy already restored", drops: ordersDrop(storage.PendingDropTargetRestored), reason: apitypes.RollbackEmptyCopyRestored},
@@ -295,7 +296,12 @@ func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
 				require.NoError(t, err)
 
 				assertRollbackCreatesOrders(t, client, plans, resp)
-				assert.Equal(t, []*apitypes.RollbackEmptyTable{{Namespace: "payments", Table: "orders", Reason: tt.reason}}, resp.RollbackEmptyTables)
+				want := []*apitypes.RollbackEmptyTable{{Namespace: "payments", Table: "orders", Reason: tt.reason}}
+				assert.Equal(t, want, resp.RollbackEmptyTables)
+				assert.Equal(t, map[string][]storage.PlanEmptyTable{"payments": {{Table: "orders", Reason: tt.reason}}}, plans.created.EmptyTables(),
+					"the stored plan records the table as coming back empty")
+				assert.Equal(t, want, PlanContentFromStorage(plans.created).RollbackEmptyTables,
+					"the stored plan reads back the table as coming back empty")
 			})
 		}
 	}

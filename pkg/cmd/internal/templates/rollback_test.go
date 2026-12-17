@@ -209,7 +209,7 @@ func TestWriteRollbackEmptyTables(t *testing.T) {
 	}))
 	assert.Equal(t, "\n⚠️  These dropped tables come back empty, without their rows:\n\n"+
 		"  - shop.audit_log: its copy in quarantine was dropped\n"+
-		"  - shop.notes: the apply dropped it without keeping a copy\n", output)
+		"  - shop.notes: no copy of it is recorded for this apply\n", output)
 
 	assert.Empty(t, captureStdout(t, func() { WriteRollbackEmptyTables(&apitypes.PlanResponse{}) }))
 }

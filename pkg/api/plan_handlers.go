@@ -119,6 +119,11 @@ type PlanRequest struct {
 	// Restores are the tables a rollback plan restores from quarantine,
 	// recorded on its stored plan. Only the rollback planner sets them.
 	Restores rollbackRestores `json:"-"`
+
+	// EmptyTables are the dropped tables a rollback plan creates again
+	// without their rows, recorded on its stored plan so the plan keeps
+	// saying so. Only the rollback planner sets them.
+	EmptyTables map[string][]storage.PlanEmptyTable `json:"-"`
 }
 
 type unsupportedPullSchemaError struct {
@@ -1671,6 +1676,7 @@ func planRow(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaCha
 		CreatedAt:             time.Now(),
 	}
 	storedPlan.RecordRestores(req.Restores)
+	storedPlan.RecordEmptyTables(req.EmptyTables)
 	storedPlan.RecordIgnoreTables(req.IgnoreTables)
 	storedPlan.RecordDropTables(req.DropTables)
 	return storedPlan, nil
@@ -4526,6 +4532,7 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	if err != nil {
 		return nil, fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
 	}
+	req.EmptyTables = drops.empty.stored()
 	if err := s.storePlanResponse(ctx, req, resp, route); err != nil {
 		return nil, err
 	}

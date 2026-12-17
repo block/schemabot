@@ -51,8 +51,9 @@ const RollbackEmptyTables = "These dropped tables come back empty, without their
 // rollbackEmptyReasons says, for each apitypes.RollbackEmpty reason, why a
 // dropped table comes back without its rows.
 var rollbackEmptyReasons = map[string]string{
-	apitypes.RollbackEmptyNoCopy:          "the apply dropped it without keeping a copy",
+	apitypes.RollbackEmptyNoCopy:          "no copy of it is recorded for this apply",
 	apitypes.RollbackEmptyCopyDropped:     "its copy in quarantine was dropped",
+	apitypes.RollbackEmptyCopyMissing:     "its copy is no longer in quarantine, and no restore or drop of it is recorded",
 	apitypes.RollbackEmptyCopyRestored:    "its copy was already restored once",
 	apitypes.RollbackEmptyCopyUnconfirmed: "its copy is not confirmed in quarantine yet",
 	apitypes.RollbackEmptyNameShared:      "the rollback also changes a table of the same name in another namespace",

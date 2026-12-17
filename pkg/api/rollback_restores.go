@@ -104,8 +104,12 @@ func (e rollbackRestoreEntry) label() string {
 // creates the rest again without their rows.
 type rollbackDropPlan struct {
 	restores rollbackRestores
-	empty    []*apitypes.RollbackEmptyTable
+	empty    rollbackEmptyTables
 }
+
+// rollbackEmptyTables are the dropped tables a rollback creates again without
+// their rows (apitypes.PlanResponse.RollbackEmptyTables).
+type rollbackEmptyTables []*apitypes.RollbackEmptyTable
 
 // rollbackRestoresFor returns the tables a rollback planned with drops
 // restores from quarantine and those it creates again empty: nothing when it
@@ -157,20 +161,50 @@ func (s *Service) quarantinedDropsToRestore(ctx context.Context, apply *storage.
 		out.add(drop.SchemaName, restore, empty)
 	}
 	out.empty = append(out.empty, s.droppedWithoutRecord(apply, recreated, recorded)...)
-	slices.SortFunc(out.empty, func(a, b *apitypes.RollbackEmptyTable) int {
-		return cmp.Or(strings.Compare(a.Namespace, b.Namespace), strings.Compare(a.Table, b.Table))
-	})
+	out.empty.sort()
 	if len(out.restores) == 0 {
 		out.restores = nil
 	}
 	return out, nil
 }
 
+// sort orders the tables by namespace, then table.
+func (e rollbackEmptyTables) sort() {
+	slices.SortFunc(e, func(a, b *apitypes.RollbackEmptyTable) int {
+		return cmp.Or(strings.Compare(a.Namespace, b.Namespace), strings.Compare(a.Table, b.Table))
+	})
+}
+
+// stored keys the tables by namespace, as a stored plan records them.
+func (e rollbackEmptyTables) stored() map[string][]storage.PlanEmptyTable {
+	if len(e) == 0 {
+		return nil
+	}
+	stored := make(map[string][]storage.PlanEmptyTable)
+	for _, table := range e {
+		stored[table.Namespace] = append(stored[table.Namespace], storage.PlanEmptyTable{Table: table.Table, Reason: table.Reason})
+	}
+	return stored
+}
+
+// storedRollbackEmptyTables reads back the tables a stored rollback plan
+// creates again empty, in the order the fresh plan listed them.
+func storedRollbackEmptyTables(stored map[string][]storage.PlanEmptyTable) rollbackEmptyTables {
+	var empty rollbackEmptyTables
+	for namespace, tables := range stored {
+		for _, table := range tables {
+			empty = append(empty, &apitypes.RollbackEmptyTable{Namespace: namespace, Table: table.Table, Reason: table.Reason})
+		}
+	}
+	empty.sort()
+	return empty
+}
+
 // droppedWithoutRecord lists the recreated tables the source apply dropped
-// with no pending drop recorded, such as while the quarantine was off: no copy
-// of them was kept, so the rollback creates them again empty.
-func (s *Service) droppedWithoutRecord(apply *storage.Apply, recreated map[rollbackTableKey]storage.TableChange, recorded map[rollbackTableKey]bool) []*apitypes.RollbackEmptyTable {
-	var empty []*apitypes.RollbackEmptyTable
+// with no pending drop recorded, such as while the quarantine was off. No copy
+// of them is recorded, so the rollback creates them again empty.
+func (s *Service) droppedWithoutRecord(apply *storage.Apply, recreated map[rollbackTableKey]storage.TableChange, recorded map[rollbackTableKey]bool) rollbackEmptyTables {
+	var empty rollbackEmptyTables
 	for key := range recreated {
 		if recorded[key] {
 			continue
@@ -332,8 +366,10 @@ func rollbackEmptyReasonForCopy(state storage.PendingDropTargetState) string {
 	switch state {
 	case storage.PendingDropTargetRestored:
 		return apitypes.RollbackEmptyCopyRestored
-	case storage.PendingDropTargetDropped, storage.PendingDropTargetMissing:
+	case storage.PendingDropTargetDropped:
 		return apitypes.RollbackEmptyCopyDropped
+	case storage.PendingDropTargetMissing:
+		return apitypes.RollbackEmptyCopyMissing
 	default:
 		return apitypes.RollbackEmptyCopyUnconfirmed
 	}

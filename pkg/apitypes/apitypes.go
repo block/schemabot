@@ -1304,12 +1304,17 @@ type RollbackEmptyTable struct {
 // Reasons a rollback creates a dropped table again without its rows
 // (RollbackEmptyTable.Reason).
 const (
-	// RollbackEmptyNoCopy means the apply dropped the table without keeping a
-	// copy, such as while the quarantine was off.
+	// RollbackEmptyNoCopy means no copy of the table is recorded for the
+	// apply, such as when it dropped the table while the quarantine was off.
+	// A copy a release that does not record copies made may still sit in the
+	// quarantine, unrecorded.
 	RollbackEmptyNoCopy = "no_copy"
-	// RollbackEmptyCopyDropped means the copy was dropped, past its retention
-	// or otherwise, so the quarantine no longer holds it.
+	// RollbackEmptyCopyDropped means the copy was dropped from the quarantine,
+	// past its retention or otherwise.
 	RollbackEmptyCopyDropped = "copy_dropped"
+	// RollbackEmptyCopyMissing means the copy is no longer in the quarantine,
+	// and neither a restore nor a drop of it is recorded.
+	RollbackEmptyCopyMissing = "copy_missing"
 	// RollbackEmptyCopyRestored means the copy was already restored.
 	RollbackEmptyCopyRestored = "copy_restored"
 	// RollbackEmptyCopyUnconfirmed means the copy is not yet confirmed in
