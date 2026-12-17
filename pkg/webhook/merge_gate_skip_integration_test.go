@@ -416,6 +416,50 @@ func TestE2EMergeGateDeferralQueuesCheckRunCatchUpWhenPublishFails(t *testing.T)
 	assert.Contains(t, m.logs.String(), "merge gate re-planned")
 }
 
+// A sibling PR holds a passing plan and a passing Check Run. The apply changes
+// the target schema, so the sibling's re-plan now reports changes and the stored
+// check state blocks. GitHub refuses the aggregate Check Run write that would
+// show it. The request fails instead of completing, a durable re-plan of the
+// sibling's head is queued, and once GitHub answers the Check Run shows the
+// block rather than the old pass.
+func TestMergeGateReplanFoldFailureKeepsRequestRetryable(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_replan_fold", "webhook_mergegate_replan_fold")
+	require.Equal(t, checkConclusionSuccess, m.seeded.Conclusion, "the sibling starts on a passing plan")
+	m.github.FailCheckRunWrites.Store(1)
+	applyID := int64(91000120)
+
+	finished := m.drain(t, applyID)
+
+	assert.Equal(t, storage.MergeGateFailed, finished.State, "the request is not recorded as completed")
+	require.NotNil(t, finished.RetryAfter, "the failure is retryable")
+	assert.Contains(t, finished.LastError, errCheckRunCatchUpQueued.Error())
+
+	after, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, checkConclusionActionRequired, after.Conclusion, "the re-plan stored a block")
+	assert.NotEqual(t, m.seeded.ChangeSummary, after.ChangeSummary, "the re-plan stored a fresh result")
+
+	req, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, req)
+	guid := synthesizedDeliveryGUID("octocat/hello-world", 1, after.HeadSHA, mergeGateCatchUpIdentity(req))
+	assert.Contains(t, finished.LastError, guid)
+	queued, err := m.svc.Storage().WebhookEvents().GetByDeliveryID(t.Context(), storage.ProviderGitHub, guid)
+	require.NoError(t, err)
+	require.NotNil(t, queued, "a durable re-plan of the sibling's head is queued")
+	assert.Equal(t, "pull_request", queued.Event)
+	assert.Equal(t, 1, queued.PullRequest)
+	assert.Equal(t, after.HeadSHA, queued.HeadSHA)
+
+	retry, err := m.handler.processDurableWebhookEvent(t.Context(), queued)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	caughtUp := awaitCompletedAggregateCheckRun(t, m.github)
+	assert.Equal(t, after.HeadSHA, caughtUp.HeadSHA)
+	assert.Equal(t, checkConclusionActionRequired, caughtUp.Conclusion)
+}
+
 // A sibling PR is pushed after the fan-out read it, and the new head's plan
 // read the schema before this apply ran. The deferral does not block the new
 // head blind: storage refuses it and the request fails so its retry
