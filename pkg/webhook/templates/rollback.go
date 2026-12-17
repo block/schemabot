@@ -119,10 +119,10 @@ func writeRollbackCancel(sb *strings.Builder, tenant string) {
 // RenderRollbackUnsafeChangesBlocked renders the refusal posted when
 // rollback-confirm is given without `--allow-unsafe` and the pinned rollback
 // plan carries unsafe changes. It mirrors the apply refusal: the rollback plan
-// with the tables it restores, each unsafe change, and the rollback-confirm
-// command to re-issue with
-// `--allow-unsafe`. Nothing ran and the lock still pins the rollback plan, so
-// the re-issued command confirms the same plan, and unlock cancels it.
+// with the tables it restores or creates empty, each unsafe change, and the
+// rollback-confirm command to re-issue with `--allow-unsafe`. Nothing ran and
+// the lock still pins the rollback plan, so the re-issued command confirms the
+// same plan, and unlock cancels it.
 func RenderRollbackUnsafeChangesBlocked(data PlanCommentData) string {
 	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
 		return renderRollbackUnsafeChangesBlocked(data, budget)
@@ -138,9 +138,11 @@ func renderRollbackUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBu
 	sb.WriteString("\n")
 
 	// The retry below confirms this same plan, so the refusal lists the
-	// tables it restores from quarantine first, as the plan comment does.
-	writeRollbackRestores(&sb, presentation.StoredRollbackRestores, data.RollbackRestores,
-		listedInRollbackPlan(storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.PlanID}))
+	// tables it restores from quarantine and the tables it creates empty
+	// first, as the plan comment does.
+	rollbackPlan := storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.PlanID}
+	writeRollbackRestores(&sb, presentation.StoredRollbackRestores, data.RollbackRestores, listedInRollbackPlan(rollbackPlan))
+	writeRollbackEmptyTables(&sb, data.RollbackEmptyTables, listedInRollbackPlan(rollbackPlan))
 	totalStatements, keyspaceUpdates := countChanges(data.Changes)
 	if totalStatements+keyspaceUpdates > 0 {
 		writeKeyspaceChanges(&sb, data, budget)

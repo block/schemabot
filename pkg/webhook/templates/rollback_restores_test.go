@@ -121,7 +121,8 @@ func TestRenderRollbackRestored_LockNotReleased(t *testing.T) {
 
 // A rollback-confirm refused for an unsafe change confirms the same plan when
 // re-issued with --allow-unsafe, so the refusal lists the restore of refunds
-// that the re-issued command runs first, ahead of the unsafe statement.
+// and the empty creation of payouts that the re-issued command runs, ahead of
+// the unsafe statement.
 func TestRenderRollbackUnsafeChangesBlocked_ListsRestores(t *testing.T) {
 	rendered := RenderRollbackUnsafeChangesBlocked(PlanCommentData{
 		Database:     "testapp",
@@ -135,8 +136,13 @@ func TestRenderRollbackUnsafeChangesBlocked_ListsRestores(t *testing.T) {
 		HasUnsafeChanges: true,
 		UnsafeChanges:    []UnsafeChangeData{{Table: "users", Reason: "drops column nickname", ChangeType: "alter"}},
 		RollbackRestores: []*apitypes.RollbackRestore{{Namespace: "testapp", Table: "refunds", DropID: "drop-7d3e9f"}},
+		RollbackEmptyTables: []*apitypes.RollbackEmptyTable{
+			{Namespace: "testapp", Table: "payouts", Reason: apitypes.RollbackEmptyNoCopy},
+		},
 	})
 
+	assert.Contains(t, rendered, "`testapp.payouts`")
+	assert.Less(t, strings.Index(rendered, "`testapp.payouts`"), strings.Index(rendered, "DROP COLUMN `nickname`"))
 	restores := "**This rollback plan restores these tables from quarantine with their rows, before it runs anything else:**\n\n" +
 		"- `testapp.refunds` (`drop-7d3e9f`)\n"
 	assert.Contains(t, rendered, restores)
