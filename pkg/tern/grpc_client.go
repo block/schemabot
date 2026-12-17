@@ -241,6 +241,9 @@ type Config struct {
 // whose apply request outgrows it is refused at plan time (ApplySizeRemedy).
 // Raising it is a SchemaBot change, weighed against the API server's write
 // timeout, which becomes the real limit well before memory does.
+//
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+// update it in the same change.
 const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 
 // retryServiceConfig enables client-side retries for idempotent RPCs.
@@ -276,6 +279,9 @@ const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 // SkipRevert) are intentionally not retried here: re-sending them could
 // duplicate work or advance an apply twice, and the operator's durable
 // queue already owns redelivery for dispatch failures.
+//
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+// update it in the same change.
 const retryServiceConfig = `{
 	"methodConfig": [{
 		"name": [
@@ -319,16 +325,25 @@ const retryServiceConfig = `{
 const (
 	// grpcControlRPCDeadline bounds the polling and control RPCs, which are
 	// storage reads or durable control-request writes on the data plane.
+	//
+	// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+	// update it in the same change.
 	grpcControlRPCDeadline = 60 * time.Second
 
 	// grpcHeavyRPCDeadline bounds the RPCs that do engine or live-schema work
 	// before they return. A deadline on Apply is an ambiguous dispatch outcome
 	// that the driver recovers through the idempotency key.
+	//
+	// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+	// update it in the same change.
 	grpcHeavyRPCDeadline = 5 * time.Minute
 
 	// grpcStorageSchemaApplyDeadline bounds a storage convergence, which the
 	// data plane runs for up to the longest budget a request may name. The
 	// margin covers the response after the convergence stops at that budget.
+	//
+	// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+	// update it in the same change.
 	grpcStorageSchemaApplyDeadline = apitypes.MaxStorageApplyTimeout + grpcControlRPCDeadline
 )
 
@@ -370,6 +385,9 @@ func defaultRPCDeadlineInterceptor(deadlineFor func(fullMethod string) time.Dura
 // address is used to dial, but the :authority pseudo-header is set to the
 // hostname only (without the port) so that intermediaries route based on
 // hostname rather than host:port.
+//
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+// update it in the same change.
 func NewGRPCClient(config Config) (*GRPCClient, error) {
 	host, _, err := net.SplitHostPort(config.Address)
 	if err != nil {

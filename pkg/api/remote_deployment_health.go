@@ -13,6 +13,9 @@ import (
 const (
 	// RemoteDeploymentHealthCheckInterval is how often SchemaBot checks remote
 	// deployment health for steady-state availability metrics.
+	//
+	// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+	// update it in the same change.
 	RemoteDeploymentHealthCheckInterval = 30 * time.Second
 
 	// RemoteDeploymentHealthCheckTimeout bounds a single remote deployment health

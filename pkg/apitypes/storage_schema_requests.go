@@ -136,6 +136,9 @@ const DefaultStorageApplyTimeout = time.Hour
 //
 // A request naming more is refused rather than silently clamped, so a command
 // never reports a budget it did not get.
+//
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+// update it in the same change.
 const MaxStorageApplyTimeout = DefaultStorageApplyTimeout
 
 // ResolveStorageApplyTimeout resolves the convergence budget a request asked
