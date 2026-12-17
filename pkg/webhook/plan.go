@@ -1416,7 +1416,7 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 	if len(shards) == 0 {
 		return nil
 	}
-	total := plannedShardCount(shards)
+	totals := plannedShardCounts(shards)
 	type key struct{ namespace, table, reason string }
 	var order []key
 	byKey := make(map[key]*templates.UnsafeChangeData)
@@ -1432,7 +1432,7 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 			k := key{namespace: sp.Namespace, table: unsafeChange.Table, reason: unsafeChange.Reason}
 			uc := byKey[k]
 			if uc == nil {
-				uc = &templates.UnsafeChangeData{Namespace: sp.Namespace, Table: unsafeChange.Table, Reason: unsafeChange.Reason, DDL: unsafeChange.DDL, ChangeType: unsafeChange.ChangeType, TotalShards: total}
+				uc = &templates.UnsafeChangeData{Namespace: sp.Namespace, Table: unsafeChange.Table, Reason: unsafeChange.Reason, DDL: unsafeChange.DDL, ChangeType: unsafeChange.ChangeType, TotalShards: totals[sp.Namespace]}
 				byKey[k] = uc
 				order = append(order, k)
 			}
@@ -1570,6 +1570,20 @@ func unsafeFindingColumns(planResp *apitypes.PlanResponse) map[string]map[string
 		columns[v.Table][finding] = v.Column
 	}
 	return columns
+}
+
+// plannedShardCounts counts, per namespace, the shards the plan covers. An
+// entry that lists the shards one namespace changes counts them against that
+// namespace's shards, so a change on every shard of two keyspaces reads as
+// every shard rather than as half of both keyspaces' shards together.
+func plannedShardCounts(shards []*apitypes.ShardPlanResponse) map[string]int {
+	totals := make(map[string]int)
+	for _, sp := range shards {
+		if sp != nil {
+			totals[sp.Namespace]++
+		}
+	}
+	return totals
 }
 
 // plannedShardCount counts the shards the plan actually covers, so a shard

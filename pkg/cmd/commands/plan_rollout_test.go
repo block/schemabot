@@ -16,6 +16,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 )
 
 // addColumnTo is one ALTER adding column to the orders table.
@@ -1172,4 +1173,43 @@ func TestWritePlanBody_SameDDLUnderOwnSchemasReadsAsOneGroup(t *testing.T) {
 	assert.Contains(t, out, "▸ all 2 targets\n  prod/payments-001 (orders_1_production),\n  prod/payments-002 (orders_2_production)\n", "%s", out)
 	assert.NotContains(t, out, "── orders_1_production ──", "%s", out)
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "the DDL is shown once")
+}
+
+// Three targets each hold four schemas of a database and drop the same table
+// in each one. The drop is listed once, and its schemas are counted against
+// the twelve the rollout changes a table in, not the four of one target's
+// plan, so the consent disclosure reads "in all 12 schemas".
+func TestPlanResponse_RolloutUnsafeChangesCountEverySchemaTheRolloutChanges(t *testing.T) {
+	dropIn := func(namespaces ...string) []*apitypes.SchemaChangeResponse {
+		var changes []*apitypes.SchemaChangeResponse
+		for _, ns := range namespaces {
+			changes = append(changes, &apitypes.SchemaChangeResponse{
+				Namespace: ns,
+				TableChanges: []*apitypes.TableChangeResponse{{
+					TableName: "legacy", Namespace: ns, DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true, UnsafeReason: "drops a table",
+				}},
+			})
+		}
+		return changes
+	}
+	plan := &apitypes.PlanResponse{
+		DatabaseType: "mysql",
+		Changes:      dropIn("quotes_0", "quotes_1", "quotes_2", "quotes_3"),
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members: 3,
+			Groups: []*apitypes.PlanMemberGroupResponse{
+				{Members: paymentsTargets(1, 1), Primary: true, Changes: dropIn("quotes_0", "quotes_1", "quotes_2", "quotes_3")},
+				{Members: paymentsTargets(2, 2), Changes: dropIn("quotes_4", "quotes_5", "quotes_6", "quotes_7")},
+				{Members: paymentsTargets(3, 3), Changes: dropIn("quotes_8", "quotes_9", "quotes_10", "quotes_11")},
+			},
+		},
+	}
+
+	unsafe := plan.RolloutUnsafeChanges()
+	require.Len(t, unsafe, 12)
+	for _, c := range unsafe {
+		assert.Equal(t, 12, c.PlanNamespaces, "the drop in %s is counted against every schema of the rollout", c.Namespace)
+	}
+	out := stripAnsi(captureStdout(func() { templates.WriteUnsafeChangesBlocked(unsafe, nil) }))
+	assert.Contains(t, out, "legacy in all 12 schemas: drops a table", "%s", out)
 }

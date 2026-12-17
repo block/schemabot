@@ -407,13 +407,15 @@ func trimModeTargets(targets *[]string, totalTargets *int, members int) {
 // names them.
 func memberModeChanges(cs tern.ChangeSet, mode string) []templates.BlockedChangeData {
 	if len(cs.Shards) > 0 {
-		total := 0
+		// Each entry lists one namespace's shards, so it counts them against
+		// that namespace's shards alone.
+		totals := make(map[string]int)
 		var out []templates.BlockedChangeData
 		for _, sp := range cs.Shards {
 			if sp == nil {
 				continue
 			}
-			total++
+			totals[sp.GetNamespace()]++
 			for _, tc := range sp.GetChanges() {
 				if !strings.EqualFold(tc.GetExecutionMode(), mode) {
 					continue
@@ -422,7 +424,7 @@ func memberModeChanges(cs tern.ChangeSet, mode string) []templates.BlockedChange
 			}
 		}
 		for i := range out {
-			out[i].TotalShards = total
+			out[i].TotalShards = totals[out[i].Namespace]
 		}
 		return out
 	}
@@ -627,12 +629,14 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 	}
 	var out []templates.UnsafeChangeData
 	if len(cs.Shards) > 0 {
-		total := 0
+		// Each entry lists one namespace's shards, so it counts them against
+		// that namespace's shards alone.
+		totals := make(map[string]int)
 		for _, sp := range cs.Shards {
 			if sp == nil {
 				continue
 			}
-			total++
+			totals[sp.GetNamespace()]++
 			for _, tc := range sp.GetChanges() {
 				uc, ok := unsafeOf(tc)
 				if !ok {
@@ -651,7 +655,7 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 			}
 		}
 		for i := range out {
-			out[i].TotalShards = total
+			out[i].TotalShards = totals[out[i].Namespace]
 		}
 		return out
 	}

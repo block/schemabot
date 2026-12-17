@@ -1541,7 +1541,12 @@ func (r *PlanResponse) RolloutHasChanges() bool {
 func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 	var result []UnsafeChange
 	seen := make(map[string]bool)
+	// A change listed once across groups holds in namespaces of several
+	// groups' plans, so it is counted against every namespace the rollout
+	// changes a table in, not against one group's.
+	namespaces := make(map[string]bool)
 	for _, plan := range r.MemberPlans() {
+		plan.addNamespacesWithTableChanges(namespaces)
 		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
 			key := strings.Join([]string{namespace, c.Table, c.DDL, c.Reason}, "\x00")
 			if seen[key] {
@@ -1550,6 +1555,9 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 			seen[key] = true
 			result = append(result, c)
 		})
+	}
+	for i := range result {
+		result[i].PlanNamespaces = len(namespaces)
 	}
 	return result
 }
@@ -1962,6 +1970,13 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 // in, from either the namespace or the per-shard view.
 func (r *PlanResponse) NamespacesWithTableChanges() int {
 	namespaces := make(map[string]bool)
+	r.addNamespacesWithTableChanges(namespaces)
+	return len(namespaces)
+}
+
+// addNamespacesWithTableChanges adds to namespaces each namespace the plan
+// changes a table in.
+func (r *PlanResponse) addNamespacesWithTableChanges(namespaces map[string]bool) {
 	for _, sc := range r.Changes {
 		if sc != nil && len(sc.TableChanges) > 0 {
 			namespaces[sc.Namespace] = true
@@ -1972,7 +1987,6 @@ func (r *PlanResponse) NamespacesWithTableChanges() int {
 			namespaces[sp.Namespace] = true
 		}
 	}
-	return len(namespaces)
 }
 
 // HasBlockedChanges reports whether any planned change carries the blocked
