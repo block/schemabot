@@ -409,6 +409,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			ns = databaseFallback
 		}
 		row := templates.TableProgressData{
+			TaskID:              t.TaskIdentifier,
 			Namespace:           ns,
 			TableName:           t.TableName,
 			DDL:                 t.DDL,

@@ -2042,7 +2042,9 @@ rollouts through both surfaces and fail when they read differently
 `TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`,
 `TestThrottledTableReadsTheSameRolledUpAsOnOneTarget`, and
 `TestStoredRolloutReadsTheSameInTheCLIAndThePRComment`, which starts both surfaces
-from the same stored tasks, in `pkg/cmd/internal/templates`).
+from the same stored tasks, in `pkg/cmd/internal/templates`), and a completeness test that
+fails when a field the two surfaces' rows share leaves one stored task with different values
+(`TestStoredTaskReachesTheCLIAndThePRCommentAlike` in `pkg/webhook`).
 
 ### UX-8: A table in flight reads the same on every surface, whichever engine runs it
 
