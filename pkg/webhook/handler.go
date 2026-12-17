@@ -680,14 +680,48 @@ func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.
 
 // publishTerminalApplyOutcome publishes a terminal apply's stored outcome on
 // the PR's aggregate Check Run, then re-plans the PR when its head moved while
-// the apply held the check.
+// the apply held the check. A PR that closed while the apply ran is cleaned up
+// instead: its close kept the lock and check state for this apply, and nothing
+// else runs the cleanup again once the apply settles.
 func (h *Handler) publishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string, fields func() []any) {
 	checkRecord, prInfo, published := h.publishApplyAggregate(ctx, a, fields, false)
 	h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutAfterStoredCheck, true)
 	if !published || prInfo == nil {
 		return
 	}
+	if prInfo.IsClosed() {
+		h.cleanupClosedPRAfterTerminalApply(ctx, a, prInfo)
+		return
+	}
 	h.replanAfterTerminalApply(a, checkRecord, prInfo)
+}
+
+// cleanupClosedPRAfterTerminalApply runs the close cleanup for a PR that closed
+// while a's apply was in flight. Cleanup keeps a closed PR's locks and stored
+// check state while any of its applies is non-terminal, and the close delivery
+// does not run again, so the apply settling is the moment the PR's last
+// retention can end. It is the same pass the close delivery runs: it keeps
+// everything while another apply of the PR is still in flight, acts on a live
+// read of the PR, and is safe to run on several pods or beside a redelivered
+// close.
+//
+// A failure leaves the lock and check state held, which fails closed. The error
+// is logged with the apply's identifiers, and `schemabot unlock` releases the
+// lock.
+func (h *Handler) cleanupClosedPRAfterTerminalApply(ctx context.Context, a *storage.Apply, prInfo *github.PullRequestInfo) {
+	logFields := append(a.LogAttrs(), "pr_merged", prInfo.Merged)
+	ran, err := h.runPRCloseCleanup(ctx, a.Repository, a.PullRequest, a.InstallationID, prInfo.Merged)
+	switch {
+	case err != nil:
+		h.logger.Warn("close cleanup after the PR's apply settled failed; the PR's locks and stored check state stay held until `schemabot unlock` releases them",
+			append(logFields, "error", err)...)
+	case !ran:
+		h.logger.Info("close cleanup after the PR's apply settled skipped because the PR is open again",
+			logFields...)
+	default:
+		h.logger.Info("ran close cleanup for a PR whose apply settled after it closed; the cleanup logs any lock or check state it kept for another apply",
+			logFields...)
+	}
 }
 
 // republishAggregateForHeldCheck republishes the aggregate Check Run for an
