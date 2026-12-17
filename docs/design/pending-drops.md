@@ -649,10 +649,12 @@ copy still in quarantine, the rollback restores it, rows included:
   apply never changed, and records the restore with the drop ID, the copy's size, and when it
   expires. The data plane's re-plan of the dispatch then matches, because the table is
   withheld there too.
-- **Otherwise the table comes back empty, and the plan says so.** A copy that expired, was
-  dropped, or was already restored, a drop with no record, and a deployment with the
-  quarantine off all keep the `CREATE TABLE`. The plan names the table and why it comes back
-  without its rows.
+- **Otherwise the table comes back empty, and the plan says so.** A copy that expired or was
+  dropped, a drop with no record, and a deployment with the quarantine off all keep the
+  `CREATE TABLE`. A copy that was already restored keeps it only when a later apply dropped
+  the restored table again; while the restored table is live, the diff has no `CREATE TABLE`
+  for it and the table keeps its rows. The plan names each table that comes back empty and
+  why it comes back without its rows.
 - **The restore runs before the apply exists.** The confirmed rollback restores through the
   path `pending-drops restore` uses: it holds the database's apply target, refuses while any
   apply of the database can still run, checks the copy, and renames it back. Only then is the
@@ -669,7 +671,9 @@ copy still in quarantine, the rollback restores it, rows included:
   operator plans it again: the new plan reads the restored table as it is now. Confirming
   the old plan again refuses when the restore finds the copy already renamed back, because
   an apply since may have dropped the table again, and the old plan would withhold it from
-  its DDL and finish with the table missing.
+  its DDL and finish with the table missing. Here the rollback reads the restore's answer the
+  opposite way from `pending-drops restore`: the CLI reports a copy already renamed back as
+  success ("was already restored"), while the rollback treats that same answer as a refusal.
 - **A rollback that only restores admits no apply.** From the CLI, its result is the
   restore's and the rollback's lock is released. From a PR comment, no rollback apply will
   reach the terminal state that moves the check to `action_required`, so the confirm writes
