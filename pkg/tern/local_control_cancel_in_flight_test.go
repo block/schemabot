@@ -3,6 +3,7 @@ package tern
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
@@ -47,7 +48,7 @@ func (c *cancelInFlightPSClient) CancelDeployRequest(context.Context, *ps.Cancel
 
 func (c *cancelInFlightPSClient) ApplyDeployRequest(context.Context, *ps.ApplyDeployRequestRequest) (*ps.DeployRequest, error) {
 	c.applyCalls++
-	return nil, errors.New("deploy request cannot be applied while it is cancelling")
+	return nil, fmt.Errorf("deploy request cannot be applied while it is cancelling: %w", &ps.Error{Code: ps.ErrInvalid})
 }
 
 // cancelInFlightFixture wires the real PlanetScale engine, over a client that

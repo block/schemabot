@@ -23,13 +23,13 @@ const (
 	// ExitInterrupted says the operator ended the command before it reached its
 	// usual outcome: a watch was stopped by Ctrl-C, SIGTERM, or the interactive
 	// watcher's detach key while its apply carries on, a schema change was
-	// never submitted, a checks backfill stopped part-way through its sweep,
-	// a storage apply stopped while it waited on its convergence, or an init
-	// setup was cancelled. It is the status a shell
-	// reports for a process the interrupt signal ended, and the one the CLI
-	// exits with on a second signal, so a script sees one status for an
-	// interrupt however the command took it, and never mistakes it for the
-	// apply having failed or for it having completed.
+	// never submitted, a confirmation prompt was interrupted, a checks
+	// backfill stopped part-way through its sweep, a storage apply stopped
+	// while it waited on its convergence, or an init setup was cancelled. It
+	// is the status a shell reports for a process the interrupt signal ended,
+	// and the one the CLI exits with on a second signal, so a script sees one
+	// status for an interrupt however the command took it, and never mistakes
+	// it for the apply having failed or for it having completed.
 	//
 	// A log tail (`logs -f`) is the exception. Its only usual outcome is the
 	// operator stopping it, since it never ends on its own except by failing,
@@ -57,6 +57,13 @@ func endedByInterrupt(ctx context.Context, err error) bool {
 // operator has left it while the apply carries on. Its view has already said
 // how to reattach, so the status is all that is left to report.
 func detachedFromWatch() error {
+	return &ExitCodeError{Code: ExitInterrupted, Err: ErrSilent}
+}
+
+// promptInterrupted is the error a confirmation prompt returns when the
+// operator's Ctrl-C ends it. The prompt has already printed its cancellation
+// line and nothing was sent, so the status is all that is left to report.
+func promptInterrupted() error {
 	return &ExitCodeError{Code: ExitInterrupted, Err: ErrSilent}
 }
 

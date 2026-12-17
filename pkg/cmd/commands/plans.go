@@ -170,7 +170,12 @@ func showStoredPlan(endpoint, planID, environment string, outputJSON bool) error
 	}
 
 	writeStoredPlanHeader(result)
-	writePlanBody(result.Plan, environment, false)
+	// A rollback plan whose only work is restoring tables has no DDL, so its
+	// body would read as having no changes; its restores are its work.
+	if !templates.RestoresOnly(result.Plan) {
+		writePlanBody(result.Plan, environment, false)
+	}
+	templates.WriteStoredRollbackRestores(result.Plan)
 	return nil
 }
 
@@ -225,10 +230,6 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	for _, count := range p.ChangeCounts {
 		total += count
 	}
-	if total == 0 && p.VSchemaChangeCount == 0 && p.FinalizeCount == 0 {
-		return "no changes"
-	}
-
 	// The per-operation breakdown carries the total implicitly, so no "N
 	// changes" head repeats it — the summary competes for row width with
 	// every other column.
@@ -245,6 +246,12 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	}
 	if p.FinalizeCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d finalize", p.FinalizeCount))
+	}
+	if p.RestoreCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d restore", p.RestoreCount))
+	}
+	if len(parts) == 0 {
+		return "no changes"
 	}
 	if p.UnsafeCount > 0 {
 		parts = append(parts, markerWithCount(glyph.Attention, p.UnsafeCount))

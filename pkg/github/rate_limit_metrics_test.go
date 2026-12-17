@@ -424,6 +424,13 @@ func TestGitHubRateLimitContextFromRequestClassifiesRESTRoutes(t *testing.T) {
 			repository: "octocat/hello-world",
 		},
 		{
+			name:       "list pull request commits",
+			method:     http.MethodGet,
+			url:        "https://api.github.com/repos/octocat/hello-world/pulls/1/commits?per_page=100&page=2",
+			operation:  metrics.GitHubOperationListPullRequestCommits,
+			repository: "octocat/hello-world",
+		},
+		{
 			name:       "list reviews",
 			method:     http.MethodGet,
 			url:        "https://api.github.com/repos/octocat/hello-world/pulls/1/reviews",

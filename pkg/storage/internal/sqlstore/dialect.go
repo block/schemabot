@@ -37,11 +37,21 @@ type Dialect interface {
 	// CurrentTimestamp returns the expression for the current time at the given
 	// fractional-second precision (MySQL: NOW() / NOW(6)).
 	CurrentTimestamp(precision TimestampPrecision) string
+	// StatementTimestamp is CurrentTimestamp read when the statement runs
+	// rather than when its transaction began, for a stamp written after the
+	// transaction waited on a lock: a stamp taken at the transaction's start
+	// would order before one a transaction that began later wrote first
+	// (MySQL: NOW(6), which is already the statement's time).
+	StatementTimestamp(precision TimestampPrecision) string
 	// RelativeTime returns an expression for the current time offset by an
 	// interval, for staleness and lease-expiry predicates. amount is either a
 	// build-time literal or a bound query parameter; a parameterized amount emits
 	// exactly one placeholder that the caller supplies as a query argument.
 	RelativeTime(precision TimestampPrecision, direction RelativeTimeDirection, amount IntervalAmount, unit IntervalUnit) string
+	// AddSeconds returns an expression for the time timeExpr evaluates to,
+	// plus the number of seconds secondsExpr evaluates to, for a deadline
+	// that a row's own columns set.
+	AddSeconds(timeExpr, secondsExpr string) string
 	// JSONBooleanIsTrue returns a predicate that is true only when the JSON value
 	// at path is the boolean true. Missing paths, JSON null, SQL NULL, strings,
 	// numbers, objects, and arrays must all yield false. Path contains plain
@@ -238,6 +248,12 @@ func (MySQLDialect) CurrentTimestamp(precision TimestampPrecision) string {
 	default:
 		panic(fmt.Sprintf("sqlstore: unknown timestamp precision %d", precision))
 	}
+}
+
+// StatementTimestamp returns MySQL's NOW() at the requested precision, which is
+// the time the statement began running.
+func (d MySQLDialect) StatementTimestamp(precision TimestampPrecision) string {
+	return d.CurrentTimestamp(precision)
 }
 
 // RelativeTime builds a MySQL current-time-plus-or-minus-interval expression.
@@ -631,12 +647,33 @@ func (d PostgresDialect) UpsertClause(conflictColumns []string, assignments []Up
 	return "ON CONFLICT (" + strings.Join(conflictColumns, ", ") + ") DO UPDATE SET " + strings.Join(sets, ", ")
 }
 
+// AddSeconds adds a whole number of seconds to a MySQL time expression.
+func (MySQLDialect) AddSeconds(timeExpr, secondsExpr string) string {
+	return "DATE_ADD(" + timeExpr + ", INTERVAL " + secondsExpr + " SECOND)"
+}
+
+// AddSeconds adds a number of seconds to a PostgreSQL time expression.
+func (PostgresDialect) AddSeconds(timeExpr, secondsExpr string) string {
+	return "(" + timeExpr + " + " + secondsExpr + " * interval '1 second')"
+}
+
 // CurrentTimestamp returns PostgreSQL's transaction timestamp. PostgreSQL
 // timestamps retain microsecond precision without a precision argument.
 func (PostgresDialect) CurrentTimestamp(precision TimestampPrecision) string {
 	switch precision {
 	case TimestampPrecisionDefault, TimestampPrecisionMicrosecond:
 		return "now()"
+	default:
+		panic(fmt.Sprintf("sqlstore: unknown timestamp precision %d", precision))
+	}
+}
+
+// StatementTimestamp returns PostgreSQL's clock_timestamp(), the time of the
+// reading rather than of the transaction's start, which now() reports.
+func (PostgresDialect) StatementTimestamp(precision TimestampPrecision) string {
+	switch precision {
+	case TimestampPrecisionDefault, TimestampPrecisionMicrosecond:
+		return "clock_timestamp()"
 	default:
 		panic(fmt.Sprintf("sqlstore: unknown timestamp precision %d", precision))
 	}

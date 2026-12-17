@@ -13,6 +13,7 @@ func previewPendingDropsAllOutput() {
 	}{
 		{"ONE TARGET", previewPendingDropsOneTargetOutput},
 		{"TARGETS THAT SHARE A SERVER", previewPendingDropsSharedServerOutput},
+		{"A COPY OTHER OBJECTS KEEP", previewPendingDropsKeptOutput},
 		{"NOTHING QUARANTINED, QUARANTINE OFF", previewPendingDropsOffOutput},
 		{"RESTORE ON ONE TARGET", previewPendingDropRestoreOneTargetOutput},
 		{"RESTORE THAT LEFT TARGETS HOLDING A COPY", previewPendingDropRestorePartialOutput},
@@ -28,15 +29,16 @@ func previewPendingDropCopies() []apitypes.PendingDropCopy {
 	expired := previewTime.Add(-retention - 2*time.Hour)
 	return []apitypes.PendingDropCopy{
 		{
-			Table:         pendingDropPreviewName(recent, "refunds"),
-			DropID:        "drop-3e9b0c7d21a4f586",
-			QuarantinedAt: recent.UTC().Format(time.RFC3339),
-			ExpiresAt:     recent.Add(retention).UTC().Format(time.RFC3339),
-			SourceSchema:  "orders",
-			SourceTable:   "refunds",
-			ApplyID:       "apply_7f3c9a21",
-			Rows:          48200,
-			Bytes:         9_400_000,
+			Table:           pendingDropPreviewName(recent, "refunds"),
+			DropID:          "drop-3e9b0c7d21a4f586",
+			QuarantinedAt:   recent.UTC().Format(time.RFC3339),
+			ExpiresAt:       recent.Add(retention).UTC().Format(time.RFC3339),
+			SourceNamespace: "orders",
+			SourceTable:     "refunds",
+			ApplyID:         "apply_7f3c9a21",
+			Rows:            48200,
+			Bytes:           9_400_000,
+			Recorded:        true,
 		},
 		{
 			Table:         pendingDropPreviewName(expired, "_line_items_new"),
@@ -60,21 +62,58 @@ func previewPendingDropsOneTargetOutput() {
 		Targets: []apitypes.PendingDropsTarget{{
 			QuarantineEnabled: true,
 			RetentionSeconds:  int64((7 * 24 * time.Hour).Seconds()),
-			Cleanup:           apitypes.PendingDropsCleanupDrops,
+			Cleanup:           apitypes.PendingDropsCleanupOff,
+			Expiry:            apitypes.PendingDropsCleanupDrops,
 			Copies:            previewPendingDropCopies(),
+		}},
+	})
+}
+
+// previewPendingDropsKeptOutput is a PostgreSQL copy past its retention that
+// a view depends on and whose quarantine schema holds a table someone added.
+func previewPendingDropsKeptOutput() {
+	retention := 7 * 24 * time.Hour
+	quarantinedAt := previewTime.Add(-retention - 2*time.Hour)
+	namespace := "_pending_drops_" + quarantinedAt.UTC().Format("20060102150405") + "000_refunds"
+	WritePendingDrops(&apitypes.PendingDropsResponse{
+		Database:    "orders",
+		Environment: "staging",
+		Targets: []apitypes.PendingDropsTarget{{
+			QuarantineEnabled: true,
+			RetentionSeconds:  int64(retention.Seconds()),
+			Cleanup:           apitypes.PendingDropsCleanupOff,
+			Expiry:            apitypes.PendingDropsCleanupDrops,
+			Copies: []apitypes.PendingDropCopy{{
+				QuarantineNamespace: namespace,
+				Table:               "refunds",
+				DropID:              "drop-3e9b0c7d21a4f586",
+				QuarantinedAt:       quarantinedAt.UTC().Format(time.RFC3339),
+				ExpiresAt:           quarantinedAt.Add(retention).UTC().Format(time.RFC3339),
+				SourceNamespace:     "public",
+				SourceTable:         "refunds",
+				ApplyID:             "apply_7f3c9a21",
+				Rows:                48200,
+				Bytes:               9_400_000,
+				Recorded:            true,
+				DropRefusal:         apitypes.PendingDropRefusalCopyHasDependents,
+				NextDropAttemptAt:   previewTime.Add(4 * time.Minute).UTC().Format(time.RFC3339),
+				Dependents:          []string{"view public.refund_totals"},
+				NamespaceObjects:    []string{"table " + namespace + ".scratch"},
+			}},
 		}},
 	})
 }
 
 func previewPendingDropsSharedServerOutput() {
 	copies := previewPendingDropCopies()[:1]
-	target := func(name, cleanup string) apitypes.PendingDropsTarget {
+	target := func(name, expiry string) apitypes.PendingDropsTarget {
 		return apitypes.PendingDropsTarget{
 			Deployment:        "default",
 			Target:            name,
 			QuarantineEnabled: true,
 			RetentionSeconds:  int64((7 * 24 * time.Hour).Seconds()),
-			Cleanup:           cleanup,
+			Cleanup:           apitypes.PendingDropsCleanupOff,
+			Expiry:            expiry,
 			Copies:            copies,
 		}
 	}
@@ -93,7 +132,7 @@ func previewPendingDropsSharedServerOutput() {
 func previewRestoredTarget(target, table, outcome string) apitypes.PendingDropRestoreTarget {
 	return apitypes.PendingDropRestoreTarget{
 		Deployment: "default", Target: target, Outcome: outcome,
-		Restored: []apitypes.PendingDropCopy{{Table: table, DropID: "drop-3e9b0c7d21a4f586", SourceSchema: "orders", SourceTable: "refunds"}},
+		Restored: []apitypes.PendingDropCopy{{Table: table, DropID: "drop-3e9b0c7d21a4f586", SourceNamespace: "orders", SourceTable: "refunds"}},
 	}
 }
 
