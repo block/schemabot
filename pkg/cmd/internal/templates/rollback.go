@@ -54,7 +54,66 @@ func WriteRollbackLeavesAlone(plan *apitypes.PlanResponse, sourceApplyID string)
 	}
 	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackLeavesAlone(sourceApplyID))
 	for _, table := range plan.RollbackLeavesAlone {
-		fmt.Printf("  - %s\n", presentation.StripControlText(table.Namespace+"."+table.Name))
+		fmt.Printf("  - %s\n", ui.StripControlText(table.Namespace+"."+table.Name))
+	}
+}
+
+// WriteRollbackRestores names the tables a rollback plan restores from
+// quarantine (apitypes.PlanResponse.RollbackRestores), or prints nothing when
+// there are none. The plan has no statement for them, so this is the only
+// place the operator sees them before confirming.
+func WriteRollbackRestores(plan *apitypes.PlanResponse, sourceApplyID string) {
+	if len(plan.RollbackRestores) == 0 {
+		return
+	}
+	fmt.Printf("\n%s\n\n", presentation.RollbackRestores(sourceApplyID))
+	writeRollbackRestoreItems(plan.RollbackRestores)
+}
+
+// WriteStoredRollbackRestores lists the tables a stored rollback plan
+// restores from quarantine, or prints nothing when there are none. A stored
+// plan does not name the apply it rolls back, so the heading names the plan.
+func WriteStoredRollbackRestores(plan *apitypes.PlanResponse) {
+	if len(plan.RollbackRestores) == 0 {
+		return
+	}
+	fmt.Printf("\n%s\n\n", presentation.StoredRollbackRestores)
+	writeRollbackRestoreItems(plan.RollbackRestores)
+}
+
+// RestoresOnly reports whether a plan's only work is restoring tables from
+// quarantine.
+func RestoresOnly(plan *apitypes.PlanResponse) bool {
+	if len(plan.RollbackRestores) == 0 {
+		return false
+	}
+	withoutRestores := *plan
+	withoutRestores.RollbackRestores = nil
+	return !withoutRestores.HasChanges()
+}
+
+// WriteRollbackRestored names the tables a rollback restored from quarantine
+// before it started (apitypes.ApplyResponse.Restored), or prints nothing when
+// there are none.
+func WriteRollbackRestored(restored []*apitypes.RollbackRestore) {
+	if len(restored) == 0 {
+		return
+	}
+	fmt.Printf("\n%s\n\n", presentation.RollbackRestored)
+	writeRollbackRestoreItems(restored)
+}
+
+// WriteRollbackRestoredOnly reports a rollback that restored its tables and
+// had nothing else to run, so no apply was started.
+func WriteRollbackRestoredOnly(restored []*apitypes.RollbackRestore) {
+	WriteRollbackRestored(restored)
+	fmt.Printf("\n%s\n", presentation.RollbackRestoredOnly)
+}
+
+func writeRollbackRestoreItems(restores []*apitypes.RollbackRestore) {
+	for _, table := range restores {
+		fmt.Printf("  - %s\n", presentation.RollbackRestoreItem(
+			ui.StripControlText(table.Namespace+"."+table.Table), ui.StripControlText(table.DropID), table))
 	}
 }
 
@@ -69,7 +128,7 @@ func WriteRollbackKeeps(plan *apitypes.PlanResponse, sourceApplyID string) {
 	}
 	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackKeeps(sourceApplyID))
 	for _, change := range plan.RollbackKeeps {
-		typeName := presentation.StripControlText(change.Namespace + "." + change.Name)
+		typeName := ui.StripControlText(change.Namespace + "." + change.Name)
 		if change.Label == "" {
 			fmt.Printf("  - %s\n", presentation.RollbackKeptTypeItem(typeName))
 			continue
@@ -94,7 +153,7 @@ func WriteRejectedRollbackLabels(plan *apitypes.PlanResponse) {
 		return
 	}
 	name := func(change *apitypes.RollbackKeptChange) string {
-		return presentation.StripControlText(change.Namespace + "." + change.Name)
+		return ui.StripControlText(change.Namespace + "." + change.Name)
 	}
 	if len(labels) == 1 {
 		fmt.Printf("%s  %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabel(labels[0].Label, name(labels[0])))

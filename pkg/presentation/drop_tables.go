@@ -20,17 +20,32 @@ const UnmatchedDropTablesListLimit = 20
 //
 // key and entry arrive already marked up for the surface, so the PR comment
 // and the CLI say the same sentence and differ only in how they quote.
-func UnmatchedDropTablesEntry(key, entry string) string {
-	return fmt.Sprintf("%s entry %s names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.", key, entry)
+//
+// rollout is set when the plan covers several targets. Its entries are the
+// ones no target matched, so the line says "any target": beside one target's
+// DROP, "the target" reads as the primary target alone.
+func UnmatchedDropTablesEntry(key, entry string, rollout bool) string {
+	return fmt.Sprintf("%s entry %s names no table on %s, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.", key, entry, unmatchedDropTablesWhere(rollout))
 }
 
 // UnmatchedDropTablesMore is the line that counts the unmatched entries past
-// UnmatchedDropTablesListLimit. key arrives marked up for the surface.
-func UnmatchedDropTablesMore(key string, more int) string {
+// UnmatchedDropTablesListLimit. key arrives marked up for the surface, and
+// rollout is as for UnmatchedDropTablesEntry.
+func UnmatchedDropTablesMore(key string, more int, rollout bool) string {
+	where := unmatchedDropTablesWhere(rollout)
 	if more == 1 {
-		return fmt.Sprintf("1 more %s entry names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.", key)
+		return fmt.Sprintf("1 more %s entry names no table on %s, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.", key, where)
 	}
-	return fmt.Sprintf("%d more %s entries name no table on the target, so this plan drops nothing for them. Fix the names, or remove the entries whose tables are already gone.", more, key)
+	return fmt.Sprintf("%d more %s entries name no table on %s, so this plan drops nothing for them. Fix the names, or remove the entries whose tables are already gone.", more, key, where)
+}
+
+// unmatchedDropTablesWhere names the targets an unmatched entry was checked
+// against: the one target, or every target of a rollout.
+func unmatchedDropTablesWhere(rollout bool) string {
+	if rollout {
+		return "any target"
+	}
+	return "the target"
 }
 
 // UnmatchedDropTableEntries returns the unmatched entries a plan names one

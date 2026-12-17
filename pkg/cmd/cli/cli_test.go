@@ -256,6 +256,10 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 			err:  fmt.Errorf("get logs: %w", &client.APIError{Status: 404, ErrorCode: "not_found", Message: "apply not found", Authored: true}),
 			want: `{"error":{"code":"not_found","message":"apply not found."}}`,
 		},
+		"route the server does not configure": {
+			err:  fmt.Errorf("pull schema for database shop environment nosuchenv: %w", &client.APIError{Status: 400, ErrorCode: "route_not_configured", Message: `database "shop" has no environment "nosuchenv" on this server. Use one of its environments: staging, production.`, Authored: true}),
+			want: `{"error":{"code":"route_not_configured","message":"database \"shop\" has no environment \"nosuchenv\" on this server. Use one of its environments: staging, production."}}`,
+		},
 		"plain error": {
 			err:  errors.New("dial tcp: connection refused\x1b[2J"),
 			want: `{"error":{"message":"dial tcp: connection refused[2J"}}`,

@@ -85,6 +85,22 @@ type OperationClaimFilter struct {
 	// every claim, so a caller sets it only when it has reason to expect
 	// claimable work.
 	ReportContention bool
+	// DeploymentDriverCaps holds some deployments' operations to a lower
+	// per-apply cap than the server's own. A claim that would start an
+	// operation of a listed deployment and environment is skipped while the
+	// apply already holds that many fresh operation leases there. The
+	// server's own cap still bounds the apply across all its deployments.
+	DeploymentDriverCaps []DeploymentDriverCap
+}
+
+// DeploymentDriverCap is how many operations of one apply a deployment runs at
+// once in one environment. A deployment that runs its operations on another
+// plane reports it, so this plane never hands it more operations of one apply
+// at once than it will run.
+type DeploymentDriverCap struct {
+	Deployment         string
+	Environment        string
+	MaxDriversPerApply int
 }
 
 // OperationClaimOption adjusts an OperationClaimFilter.
@@ -108,6 +124,13 @@ func SkipOperations(ids ...int64) OperationClaimOption {
 func ReportClaimContention() OperationClaimOption {
 	return func(f *OperationClaimFilter) {
 		f.ReportContention = true
+	}
+}
+
+// CapDeploymentDrivers adds caps to OperationClaimFilter.DeploymentDriverCaps.
+func CapDeploymentDrivers(caps ...DeploymentDriverCap) OperationClaimOption {
+	return func(f *OperationClaimFilter) {
+		f.DeploymentDriverCaps = append(f.DeploymentDriverCaps, caps...)
 	}
 }
 

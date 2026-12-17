@@ -112,7 +112,7 @@ secret references, and the other ways to supply each field.
 
 | Change | What happens |
 |---|---|
-| An `ALTER TABLE` Vitess can make by editing metadata | Runs as instant DDL, in milliseconds, with nothing to steer and no revert window. A held cutover or a destructive statement takes the copy path instead, so the change keeps its window |
+| An `ALTER TABLE` Vitess can make by editing metadata | Runs as instant DDL, in milliseconds, with nothing to steer and no revert window. A dropped column is instant too, so it has no window. A held cutover, or a destructive statement other than a column drop, takes the copy path instead, so the change keeps its window. To keep a window for a column drop, apply with `--defer-cutover` |
 | Any other `ALTER TABLE` | Runs as Vitess online DDL: a copy per shard, then a cutover. Throttled by the cluster, and it can be cancelled |
 | A new table, with its indexes | Runs on the branch, then lands with the deploy request |
 | A VSchema change | Applied to the keyspace alongside that keyspace's table changes. See [Keyspaces and VSchema](#keyspaces-and-vschema) |

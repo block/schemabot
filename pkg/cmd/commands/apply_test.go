@@ -205,9 +205,12 @@ func TestApplyCmd_BlockedPrimaryRefusesBeforeLockOrPrompt(t *testing.T) {
 							label = "users (shard -80)"
 						}
 						if output == OutputFormatJSON {
-							assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute:\n- "+label+": direct execution is disabled")
+							assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change. The refused change and its reason:\n- "+label+": direct execution is disabled\nMake the fix its reason names, then plan again.")
+							var blocked *PlanBlockedError
+							require.ErrorAs(t, runErr, &blocked)
+							assert.Equal(t, apitypes.ErrCodePlanBlocked, blocked.ErrorCode(), "JSON output carries the API's code for a blocked plan")
 						} else {
-							assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute (listed above)")
+							assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.")
 							assert.Contains(t, out, "- "+label+": direct execution is disabled", "the list the error points at")
 						}
 						if output == OutputFormatJSON {
@@ -252,7 +255,7 @@ func TestApplyCmd_ExecutablePrimaryStillPromptsAndApplies(t *testing.T) {
 // The refusal names the blocked table and the engine's reason, which carries
 // the remedy: here a grant to provision, not a schema file to change.
 func TestApplyCmd_BlockedPrimaryRefusalNamesTableAndReason(t *testing.T) {
-	reason := "direct execution is enabled but the database user lacks a grant it needs to end sessions blocking the statement: grant it PROCESS and CONNECTION_ADMIN, then plan again"
+	reason := "dropping primary key is not supported. Direct execution is on, but SchemaBot cannot end sessions that block the statement. Grant its database user `PROCESS` and `CONNECTION_ADMIN`, then plan again."
 	plan := planWithTablesAndEngine("mysql", &apitypes.TableChangeResponse{
 		TableName: "users", DDL: "ALTER TABLE `users` DROP PRIMARY KEY", ChangeType: "alter",
 		ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason,
@@ -276,10 +279,10 @@ func TestApplyCmd_BlockedPrimaryRefusalNamesTableAndReason(t *testing.T) {
 // output renders no plan and carries the whole refusal in the error.
 func TestApplyCmd_BlockedPrimaryRefusalListsEachCause(t *testing.T) {
 	reason := engine.JoinBlockedCauses([]string{
-		"direct execution is enabled but the table is above the configured limit of 1,000,000 rows",
+		"dropping primary key is not supported. Direct execution only changes tables up to 1,000,000 rows.",
 		"the target denies a grant the kill needs: grant it PROCESS, then plan again",
 	})
-	causes := "- users: direct execution is enabled but the table is above the configured limit of 1,000,000 rows\n" +
+	causes := "- users: dropping primary key is not supported. Direct execution only changes tables up to 1,000,000 rows.\n" +
 		"  - the target denies a grant the kill needs: grant it PROCESS, then plan again"
 	for _, output := range []OutputFormat{OutputFormatInteractive, OutputFormatJSON} {
 		t.Run(string(output), func(t *testing.T) {
@@ -294,12 +297,12 @@ func TestApplyCmd_BlockedPrimaryRefusalListsEachCause(t *testing.T) {
 			out := stripAnsi(captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint}) }))
 
 			if output == OutputFormatJSON {
-				assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute:\n"+causes)
+				assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change. The refused change and its reason:\n"+causes+"\nMake the fix its reason names, then plan again.")
 				assert.Empty(t, out)
 			} else {
-				assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute (listed above)")
+				assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.")
 				assert.Contains(t, out, "ALTER TABLE `users` DROP PRIMARY KEY")
-				assert.Contains(t, out, "  - users: direct execution is enabled but the table is above the configured limit of 1,000,000 rows\n"+
+				assert.Contains(t, out, "  - users: dropping primary key is not supported. Direct execution only changes tables up to 1,000,000 rows.\n"+
 					"    - the target denies a grant the kill needs: grant it PROCESS, then plan again", "the list the error points at")
 			}
 			recorded.mu.Lock()
@@ -316,7 +319,7 @@ func TestApplyCmd_BlockedPrimaryRefusalListsEachCause(t *testing.T) {
 func TestApplyCmd_BlockedPrimaryRefusesBeforeMemberReruns(t *testing.T) {
 	blocked := &apitypes.TableChangeResponse{
 		TableName: "users", DDL: "ALTER TABLE `users` DROP PRIMARY KEY", ChangeType: "alter",
-		ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "direct execution is enabled but the table is above the configured limit of 1,000,000 rows",
+		ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "dropping primary key is not supported. Direct execution only changes tables up to 1,000,000 rows.",
 	}
 	plan := planWithTablesAndEngine("mysql", blocked)
 	plan.PlanID = "plan-blocked"
@@ -336,8 +339,8 @@ func TestApplyCmd_BlockedPrimaryRefusesBeforeMemberReruns(t *testing.T) {
 	var runErr error
 	out := stripAnsi(captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint}) }))
 
-	assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute (listed above)")
-	assert.Contains(t, out, "- users: direct execution is enabled but the table is above the configured limit of 1,000,000 rows")
+	assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.")
+	assert.Contains(t, out, "- users: dropping primary key is not supported. Direct execution only changes tables up to 1,000,000 rows.")
 	assert.NotContains(t, out, "then apply the rollout again for the rest")
 	recorded.mu.Lock()
 	defer recorded.mu.Unlock()

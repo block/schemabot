@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -517,7 +519,7 @@ func TestCreateStoredApply_UndisclosedUnsafeMemberChangeIsRefusedUnderTheOptIn(t
 	assert.Contains(t, err.Error(), "carries an unsafe change for table \"users\" whose statement differs from the one the primary target's plan discloses for that table",
 		"the primary target's plan drops a column from users too, so the refusal says the statements differ")
 	assert.Contains(t, err.Error(), "the disclosure on the primary target's plan plan-primary never named it")
-	assert.NotContains(t, err.Error(), "retry with allow_unsafe", "no opt-in covers a change the disclosure never named")
+	assert.NotContains(t, err.Error(), "Retry with allow_unsafe", "no opt-in covers a change the disclosure never named")
 	refused, ok := errors.AsType[*MemberPlanRefusedError](err)
 	require.True(t, ok, "the refusal is typed so a caller can name the target without rendering the error")
 	assert.Equal(t, MemberPlanUndisclosedUnsafe, refused.Refusal)
@@ -569,7 +571,7 @@ func TestCreateStoredApply_ConfirmedMemberUnsafeChangeNeedsOnlyTheOptIn(t *testi
 			assert.Equal(t, MemberPlanUnsafeWithoutOptIn, refused.Refusal)
 			assert.Equal(t, "eu/testapp-002", refused.Target)
 			assert.Equal(t, "users", refused.Table)
-			assert.Contains(t, err.Error(), "retry with allow_unsafe=true")
+			assert.Contains(t, err.Error(), "Retry with allow_unsafe=true")
 
 			svc = multiTargetApplyService(t, &listingPlanStore{plans: []*storage.Plan{memberPlanWithChange(memberDrop)}})
 			_, _, err = svc.createStoredApply(t.Context(), tc.reviewed, req, map[string]string{"allow_unsafe": "true"}, "apply-member-unsafe-opted-in")
@@ -577,6 +579,27 @@ func TestCreateStoredApply_ConfirmedMemberUnsafeChangeNeedsOnlyTheOptIn(t *testi
 			applies, ok := svc.storage.Applies().(*capturingApplyStore)
 			require.True(t, ok)
 			require.NotNil(t, applies.apply)
+			assert.True(t, applies.apply.RecordsPendingDrops, "the plane that admits an apply tracks the tables it drops")
+		})
+	}
+}
+
+// The plane that admits an apply asks its targets to mark the copies the apply
+// moves into pending drops exactly when its own quarantine is on, since its
+// drivers then expire them. A caller cannot set the mark through its options.
+func TestCreateStoredApply_MarksPendingDropCopiesFromTheServerConfig(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pending_drops.enabled=%t", enabled), func(t *testing.T) {
+			svc := multiTargetApplyService(t, &listingPlanStore{plans: []*storage.Plan{memberPlanRow("plan-second", "testapp-002", "plan-primary")}})
+			svc.config.PendingDrops.Enabled = &enabled
+			options := map[string]string{storage.MarkPendingDropCopiesOption: strconv.FormatBool(!enabled)}
+
+			_, _, err := svc.createStoredApply(t.Context(), primaryPlanRow("testapp-001"), ApplyRequest{Environment: "production"}, options, "apply-mark-copies")
+			require.NoError(t, err)
+			applies, ok := svc.storage.Applies().(*capturingApplyStore)
+			require.True(t, ok)
+			require.NotNil(t, applies.apply)
+			assert.Equal(t, enabled, applies.apply.GetOptions().MarkPendingDropCopies)
 		})
 	}
 }

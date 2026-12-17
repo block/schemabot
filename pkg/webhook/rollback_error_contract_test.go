@@ -208,6 +208,11 @@ func (s *rollbackTestLockStore) Acquire(_ context.Context, _ *storage.Lock) erro
 	return s.acquireErr
 }
 
+func (s *rollbackTestLockStore) AcquireIfPendingPlanID(_ context.Context, _ *storage.Lock, _ string) error {
+	s.acquireCalls++
+	return s.acquireErr
+}
+
 func (s *rollbackTestLockStore) ReleaseIfPendingPlanID(ctx context.Context, _, _, _, _ string) (bool, error) {
 	s.releaseCalls++
 	s.released.Store(true)
@@ -373,7 +378,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "a transient apply lookup failure must stay retryable for a durable driver")
 		body := requireComment(t, comments, "apply lookup failure comment")
-		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "storage read failed")
 	})
 
@@ -417,7 +422,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "a failed plan storage read must stay retryable")
 		assert.Equal(t, 1, lockStore.releaseCalls)
 		body := requireComment(t, comments, "rollback plan read failure comment")
-		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "get rollback source plan")
 		assert.NotContains(t, body, "storage read failed")
 	})
@@ -443,7 +448,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "an internal revalidation failure must stay retryable, not become the command's answer")
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released so a re-drive can start over")
 		body := requireComment(t, comments, "revalidation failure comment")
-		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "load source plan")
 		assert.NotContains(t, body, "storage read failed")
 	})
@@ -509,7 +514,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "an unknown lock state must be retried, not treated as the command's answer")
 		assert.Zero(t, lockStore.acquireCalls, "no lock may be acquired while lock state is unknown")
 		body := requireComment(t, comments, "lock read failure comment")
-		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "storage read failed")
 	})
 
@@ -525,7 +530,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "a failed lock acquisition must stay retryable so a re-drive can acquire it")
 		body := requireComment(t, comments, "lock acquire failure comment")
-		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "storage write failed")
 	})
 
@@ -571,7 +576,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released so a re-drive can start over")
 		body := requireComment(t, comments, "plan unavailability comment")
 		assert.Contains(t, body, "SchemaBot could not reach the remote deployment `tenant-a` for target `orders-staging`, so the rollback did not start. "+
-			"Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.")
+			"Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.")
 		assert.NotContains(t, body, "connection refused")
 		assert.NotContains(t, body, "Raw error")
 	})
@@ -646,20 +651,17 @@ func TestRollbackCommandCoreWithholdsRetryableCommentsUnderDurableDriver(t *test
 	}
 }
 
-// pinFailsLockStore takes the command's lock on the first Acquire and fails
-// the second, which pins the rollback plan, with a transient storage error.
+// pinFailsLockStore takes the command's lock and fails the conditional
+// acquire that pins the rollback plan with a transient storage error.
 type pinFailsLockStore struct {
 	*rollbackTestLockStore
 }
 
-func (s *pinFailsLockStore) Acquire(ctx context.Context, lock *storage.Lock) error {
-	if err := s.rollbackTestLockStore.Acquire(ctx, lock); err != nil {
+func (s *pinFailsLockStore) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observed string) error {
+	if err := s.rollbackTestLockStore.AcquireIfPendingPlanID(ctx, lock, observed); err != nil {
 		return err
 	}
-	if s.acquireCalls > 1 {
-		return errors.New("storage write failed")
-	}
-	return nil
+	return errors.New("storage write failed")
 }
 
 // rollbackPlanWithOneChange is a remote deployment that returns a rollback
@@ -793,7 +795,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		assert.False(t, retry, "a deterministic guardrail rejection is the command's answer; re-driving would re-reject")
 		body := requireComment(t, comments, "guardrail rejection comment")
 		assert.Contains(t, body, "Rollback Not Allowed")
-		assert.Contains(t, body, "rollback requires a completed apply")
+		assert.Contains(t, body, "Rollback requires a completed apply")
 	})
 
 	t.Run("missing source plan invariant is terminal", func(t *testing.T) {
@@ -992,7 +994,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released after the failed plan")
 		body := requireComment(t, comments, "engine rejection comment")
 		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+
-			"Running the command again fails the same way until the cause is fixed; the SchemaBot server logs have the cause.")
+			"Running the command again fails the same way until the cause is fixed. The SchemaBot server logs have the cause.")
 		assert.NotContains(t, body, "Run the command again")
 		assert.NotContains(t, body, "rollback DDL rejected by engine")
 	})

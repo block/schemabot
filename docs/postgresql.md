@@ -251,7 +251,7 @@ any size, so the size limit does not apply to them.
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
 The plan comment and `schemabot plan` mark a change made only of these with
-`ℹ️ Changes the catalog only; no table rewrite.` beneath it.
+`ℹ️ Changes the catalog only. The table is not rewritten.` beneath it.
 
 A change SchemaBot runs in several steps, such as a `NOT NULL` or a foreign
 key added through a validation, shows as one SQL block holding every step in
@@ -349,12 +349,10 @@ storage:
 - **Targets.** A transaction-mode or statement-mode pooler can move a schema
   change's session settings, such as its `statement_timeout`, onto another
   client's backend. SchemaBot refuses such a target when it plans or pulls,
-  and says which endpoint to use instead. A PgBouncer in session mode also
-  needs `lock_timeout`, `statement_timeout` and `extra_float_digits` in its
-  `ignore_startup_parameters`, and `IntervalStyle` too before PgBouncer 1.20.
-  Without them it refuses SchemaBot's login. A PgBouncer in transaction mode
-  with its defaults refuses the login the same way, so the refusal names both
-  fixes: the settings for a session-mode pooler, the endpoint for any other.
+  and says which endpoint to use instead. A PgBouncer in session mode needs no
+  change to its `ignore_startup_parameters`: when it refuses a setting
+  SchemaBot sends at login, SchemaBot logs in again without it and sets it
+  once connected.
 - **Storage.** SchemaBot coordinates its instances with session-scoped
   advisory locks, so it refuses to start on a pooled storage DSN. See
   [SchemaBot storage](#schemabot-storage).
@@ -955,7 +953,7 @@ they would break the table. The plan comment names the fix:
 
 | Change | Fix |
 |---|---|
-| Adds a `NOT NULL` column with no default to a table that holds rows | Give the column a default. Or add it nullable, fill every row, and declare `NOT NULL` in a later change, which SchemaBot runs online. |
+| Adds a `NOT NULL` column with no default to a table that holds rows | Give the column a default. Or add it nullable, fill every row, then set `NOT NULL` in a later change. |
 | Drops the index, key, or column the table's replica identity uses | Point `REPLICA IDENTITY` at another index outside SchemaBot. |
 | Drops with `CASCADE` | Drop each dependent object as its own change, and remove `CASCADE`. |
 | Retypes or drops a column that a view reads | Drop or redefine the view outside SchemaBot, then plan again. |
@@ -1169,7 +1167,10 @@ This happens when:
 
 **The drop is destructive.** It runs only after you approve it with
 `--allow-unsafe`, as a MySQL table drop does. The drop is plain `DROP TABLE`,
-without `CASCADE`, and it cannot be undone.
+without `CASCADE`, and it cannot be undone. On a deployment with
+[pending drops](pending-drops.md#postgresql) turned on, the apply instead moves
+the table into a quarantine schema of its own, where it keeps its rows and its
+disk space until the retention period ends and can be moved back until then.
 
 **Only the reviewed table is dropped.** The plan records the table's
 definition. The apply locks the table, compares it with that record, and drops
@@ -1398,9 +1399,6 @@ use `postgres.validate_max_duration`.
 
 PostgreSQL targets do not support:
 
-- **Pending drops**, the quarantine that renames a dropped table instead of
-  destroying it. Enabling the server's `pending_drops` block does not change
-  PostgreSQL plans.
 - **Deferred cutover** (`--defer-cutover`). PostgreSQL DDL has no table swap
   to defer, so the apply is rejected before it is queued.
 - **`stop`, `start`, `cutover`, `revert`, or `skip-revert`.**
@@ -1603,6 +1601,10 @@ refused.
 **How a policy change runs.** A table's policy, setting, and comment changes
 are one operation:
 
+- The plan drops and creates only the policies the file changes, and sets
+  `ENABLE` or `FORCE` only when the file changes it, so the reviewed SQL shows
+  exactly what changes. A policy whose comment alone changes keeps its row and
+  gets a `COMMENT ON POLICY`.
 - The apply locks the table, regenerates the SQL, and compares it with the
   reviewed SQL before running any of it. A mismatch refuses the apply; plan
   again.
@@ -2106,4 +2108,10 @@ A declined operation is refused at one of two layers:
 | `engine.CancelledResumeStateReclaimer.ReclaimCancelledResumeState` | Not applicable; not implemented | Each statement runs in this process against the target directly; nothing is set up in a remote service ahead of the work that owns its teardown, so a cancel that lands between drives finds no stored resume state naming work to reclaim. | [`pkg/engine/engine.go`](../pkg/engine/engine.go), [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.ControlResumeValidator.ValidateControlResumeState` | Not applicable; not implemented | Control requests use `ResumeState.MigrationContext` only as the in-memory apply key and have no opaque, operation-specific remote state to validate. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go), [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go) |
 | `engine.ShardKeyedPlanning.PlansEachShard` | Not applicable; not implemented | A PostgreSQL target is not sharded, so its tasks carry no shard and the plan never needs to speak for one. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
+| `engine.ShardSubsetApply.AppliesShardSubsets` | Not applicable; not implemented | A PostgreSQL target is not sharded, so there is no subset of shards to apply a plan to first. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
 | `engine.TargetDrainer.DrainTargetContext` | Not applicable; not implemented | The PostgreSQL engine tracks its in-flight work as a whole, so a drive waits for all of it through `DrainContext`. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
+| `engine.PendingDropQuarantine.ListPendingDrops` | Implemented | Lists every copy in the database's quarantine: each one is the table in a quarantine schema of its own, which is its quarantine namespace. See [Pending drops](pending-drops.md#postgresql). | [`pkg/pendingdrops/server_quarantine.go`](../pkg/pendingdrops/server_quarantine.go) |
+| `engine.PendingDropQuarantine.RestorePendingDrop` | Implemented | Checks, then moves the copies of one drop back to their source tables in one transaction under the database's cleanup lock, naming each copy by its quarantine schema. See [Pending drops](pending-drops.md#postgresql). | [`pkg/pendingdrops/server_quarantine.go`](../pkg/pendingdrops/server_quarantine.go) |
+| `engine.PendingDropQuarantine.DropPendingDrop` | Implemented | Drops one expired copy and its quarantine schema, and marks its record dropped, in one transaction. A schema that holds anything else, or a copy another object depends on, is refused and kept. See [Pending drops](pending-drops.md#postgresql). | [`pkg/pendingdrops/server_quarantine.go`](../pkg/pendingdrops/server_quarantine.go) |
+| `engine.PendingDropQuarantine.SettlePendingDrop` | Implemented | Reads what became of one table's move into the quarantine, with the same decisions as MySQL. A PostgreSQL target reports no server identity, so a request that expects one is refused. | [`pkg/pendingdrops/server_quarantine.go`](../pkg/pendingdrops/server_quarantine.go) |
+| `engine.PendingDropQuarantine.PrunePendingDropRecords` | Implemented | Deletes the quarantine log records of copies the control plane has finished with, keyed by each copy's quarantine schema. | [`pkg/pendingdrops/server_quarantine.go`](../pkg/pendingdrops/server_quarantine.go) |

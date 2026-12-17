@@ -559,10 +559,6 @@ schemabot apply -e staging
 
 *Started at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-🔐 **`octocat` cannot run `schemabot apply` for `testapp`.** Only these teams and this user can. Ask one of them to run it:
-- Operators: `acme/testapp-operators`
-- Admins: `acme/db-admins`, `jdoe`
-
 ```sql
 CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
@@ -605,6 +601,10 @@ ALTER TABLE `products`
 ```
 schemabot apply -e staging
 ```
+
+🔐 **`octocat` cannot run `schemabot apply` for `testapp`.** Only these teams and this user can. Ask one of them to run it:
+- Operators: `acme/testapp-operators`
+- Admins: `acme/db-admins`, `jdoe`
 
 </details>
 
@@ -742,14 +742,14 @@ ALTER TABLE app.orders
     ADD COLUMN note text;
 ```
 
-ℹ️ Changes the catalog only; no table rewrite.
+ℹ️ Changes the catalog only. The table is not rewritten.
 
 ```sql
 CREATE INDEX CONCURRENTLY events_note_idx
     ON app.events USING btree (note);
 ```
 
-ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
 
 📋 **Plan**: **1** table to alter, **1** index to create
 
@@ -785,7 +785,7 @@ ALTER TABLE app.orders
     DROP CONSTRAINT orders_coupon_code_not_null_check;
 ```
 
-ℹ️ Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.
+ℹ️ Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten.
 
 📋 **Plan**: **1** table to alter
 
@@ -876,6 +876,30 @@ schemabot apply -e staging
 ℹ️ Tables in `testapp` excluded by `ignore_tables`: `flyway_schema_history`
 
 ℹ️ Tables in `testapp` skipped for their leading underscore: `_orders_old`, `_users_old`
+
+
+</details>
+
+<details>
+<summary><a name="mysql-plan-ignore-tables-across-shards"></a><strong>MySQL Plan (Ignore Tables Across Shards)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+ℹ️ Tables in 8 namespaces (`testapp_01`, `testapp_02`, `testapp_03`, and 5 more) excluded by `ignore_tables`: `flyway_schema_history`
+
+<details>
+<summary>All 8 namespaces</summary>
+
+`testapp_01`, `testapp_02`, `testapp_03`, `testapp_04`, `testapp_05`, `testapp_06`, `testapp_07`, `testapp_08`
+
+</details>
 
 
 </details>
@@ -1208,10 +1232,8 @@ ALTER TABLE `orders`
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `users`: dropping primary key is not supported
-- `orders`: adding foreign key constraints is not supported
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+- `users`: dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again.
+- `orders`: adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again.
 
 📋 **Plan**: **1** table to alter, **2** changes refused
 
@@ -1246,14 +1268,12 @@ ALTER TABLE orders
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `users`: the statement is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
+- `users`: changes the type of a column that view "public"."user_emails" reads. Outside SchemaBot, in one transaction:
   1. Drop the view.
   2. Change the column.
   3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
   4. Commit, then plan again.
-  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 📋 **Plan**: **1** table to alter, **1** change refused
 
@@ -1288,10 +1308,8 @@ CREATE INDEX CONCURRENTLY posts_title_trgm
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
+- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
   - The other 2 statements on `posts` are not refused.
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused
 
@@ -1322,10 +1340,8 @@ ALTER TABLE public.posts
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target, then plan again.
-- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target, then plan again.
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again.
+- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.ledgers_id_seq AS bigint. Then plan again.
 
 📋 **Plan**: **1** table to alter, **2** changes refused
 
@@ -1779,10 +1795,8 @@ ALTER TABLE orders
 ---
 
 **⛔ Apply rejected**: 1 planned change the engine refuses to execute
-- `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
-  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
-
-Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+- `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change
+  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 </details>
 
@@ -2763,7 +2777,7 @@ schemabot apply -e production
 
 - `eu` ✅ matches this plan
 - `au` ⚠️ diverged — 1 unexpected, 2 missing change(s) vs this plan
-- `us` ❌ could not verify — diff failed; see server logs
+- `us` ❌ could not verify — diff failed (see the server logs)
 
 ```sql
 CREATE TABLE `users` (
@@ -2795,7 +2809,7 @@ ALTER TABLE `products`
     ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
-📊 **Table sizes** (`eu` only; other targets not shown):
+📊 **Table sizes** (`eu` only):
 - `products`: ~1.1 GB
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -2852,7 +2866,7 @@ ALTER TABLE `products`
     ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
-📊 **Table sizes** (one target only; targets could not be listed):
+📊 **Table sizes** (one target only, because the targets could not be listed):
 - `products`: ~1.1 GB
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -2925,6 +2939,69 @@ ALTER TABLE `products`
 ▶️ **To apply**, comment:
 ```
 schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="plan-posted-again-after-another-apply-changed-it"></a><strong>Plan Posted Again After Another Apply Changed It</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Started at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+⚠️ **The database changed since this PR's plan at 2026-03-14 10:30 UTC, so this plan differs from it**
+- `products` (alter) is new
+
+```sql
+CREATE TABLE `users` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `email` varchar(255) NOT NULL,
+    `created_at` timestamp DEFAULT current_timestamp(),
+    PRIMARY KEY(`id`),
+    INDEX `idx_email`(`email`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint NOT NULL,
+    `total_cents` bigint NOT NULL,
+    `status` varchar(50) NOT NULL DEFAULT 'pending',
+    PRIMARY KEY(`id`),
+    INDEX `idx_user_id`(`user_id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
+```
+
+📊 **Table sizes**:
+- `products`: ~1.1 GB
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
+2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
+
+📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging -d testapp
 ```
 
 </details>
@@ -3263,6 +3340,67 @@ Once it finishes, comment:
 ```
 schemabot plan -e staging
 ```
+
+</details>
+
+<details>
+<summary><a name="plan-narrowed-to-some-shards"></a><strong>Plan Narrowed To Some Shards</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp` | **Shards**: `-80`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+CREATE TABLE `users` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `email` varchar(255) NOT NULL,
+    `created_at` timestamp DEFAULT current_timestamp(),
+    PRIMARY KEY(`id`),
+    INDEX `idx_email`(`email`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint NOT NULL,
+    `total_cents` bigint NOT NULL,
+    `status` varchar(50) NOT NULL DEFAULT 'pending',
+    PRIMARY KEY(`id`),
+    INDEX `idx_user_id`(`user_id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
+```
+
+📊 **Table sizes**:
+- `products`: ~1.1 GB
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
+2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
+
+📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production --shard=-80
+```
+This apply changes only the shards named above. To finish the change on every other shard, comment `schemabot apply -e production` after it completes.
 
 </details>
 
@@ -3642,6 +3780,325 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="rollout-plans-200-targets-one-row-each"></a><strong>Rollout Plans (200 Targets, One Row Each)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `shop` | **Type**: `MySQL` | **Schema Name**: `shop_001`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+### Target plans
+
+The targets' plans are too large to show in one comment, so each target is listed with what its plan changes. `schemabot list-plans -e production PLAN` prints a target's full plan.
+
+| Target | Schemas | Changes | Plan |
+|---|---|---|---|
+| `us/shop_001` | `shop_001` | 1 create, 1 alter · 1 unsafe | `plan_001` |
+| `us/shop_002` | `shop_002` | 1 create, 1 alter · 1 unsafe | `plan_002` |
+| `us/shop_003` | `shop_003` | 1 create, 1 alter · 1 unsafe | `plan_003` |
+| `us/shop_004` | `shop_004` | 1 create, 1 alter · 1 unsafe | `plan_004` |
+| `us/shop_005` | `shop_005` | 1 create, 1 alter · 1 unsafe | `plan_005` |
+| `us/shop_006` | `shop_006` | 1 create, 1 alter · 1 unsafe | `plan_006` |
+| `us/shop_007` | `shop_007` | 1 create, 1 alter · 1 unsafe | `plan_007` |
+| `us/shop_008` | `shop_008` | 1 create, 1 alter · 1 unsafe | `plan_008` |
+| `us/shop_009` | `shop_009` | 1 create, 1 alter · 1 unsafe | `plan_009` |
+| `us/shop_010` | `shop_010` | 1 create, 1 alter · 1 unsafe | `plan_010` |
+| `us/shop_011` | `shop_011` | 1 create, 1 alter · 1 unsafe | `plan_011` |
+| `us/shop_012` | `shop_012` | 1 create, 1 alter · 1 unsafe | `plan_012` |
+| `us/shop_013` | `shop_013` | 1 create, 1 alter · 1 unsafe | `plan_013` |
+| `us/shop_014` | `shop_014` | 1 create, 1 alter · 1 unsafe | `plan_014` |
+| `us/shop_015` | `shop_015` | 1 create, 1 alter · 1 unsafe | `plan_015` |
+| `us/shop_016` | `shop_016` | 1 create, 1 alter · 1 unsafe | `plan_016` |
+| `us/shop_017` | `shop_017` | 1 create, 1 alter · 1 unsafe | `plan_017` |
+| `us/shop_018` | `shop_018` | 1 create, 1 alter · 1 unsafe | `plan_018` |
+| `us/shop_019` | `shop_019` | 1 create, 1 alter · 1 unsafe | `plan_019` |
+| `us/shop_020` | `shop_020` | 1 create, 1 alter · 1 unsafe | `plan_020` |
+| `us/shop_021` | `shop_021` | 1 create, 1 alter · 1 unsafe | `plan_021` |
+| `us/shop_022` | `shop_022` | 1 create, 1 alter · 1 unsafe | `plan_022` |
+| `us/shop_023` | `shop_023` | 1 create, 1 alter · 1 unsafe | `plan_023` |
+| `us/shop_024` | `shop_024` | 1 create, 1 alter · 1 unsafe | `plan_024` |
+| `us/shop_025` | `shop_025` | 1 create, 1 alter · 1 unsafe | `plan_025` |
+| `us/shop_026` | `shop_026` | 1 create, 1 alter · 1 unsafe | `plan_026` |
+| `us/shop_027` | `shop_027` | 1 create, 1 alter · 1 unsafe | `plan_027` |
+| `us/shop_028` | `shop_028` | 1 create, 1 alter · 1 unsafe | `plan_028` |
+| `us/shop_029` | `shop_029` | 1 create, 1 alter · 1 unsafe | `plan_029` |
+| `us/shop_030` | `shop_030` | 1 create, 1 alter · 1 unsafe | `plan_030` |
+| `us/shop_031` | `shop_031` | 1 create, 1 alter · 1 unsafe | `plan_031` |
+| `us/shop_032` | `shop_032` | 1 create, 1 alter · 1 unsafe | `plan_032` |
+| `us/shop_033` | `shop_033` | 1 create, 1 alter · 1 unsafe | `plan_033` |
+| `us/shop_034` | `shop_034` | 1 create, 1 alter · 1 unsafe | `plan_034` |
+| `us/shop_035` | `shop_035` | 1 create, 1 alter · 1 unsafe | `plan_035` |
+| `us/shop_036` | `shop_036` | 1 create, 1 alter · 1 unsafe | `plan_036` |
+| `us/shop_037` | `shop_037` | 1 create, 1 alter · 1 unsafe | `plan_037` |
+| `us/shop_038` | `shop_038` | 1 create, 1 alter · 1 unsafe | `plan_038` |
+| `us/shop_039` | `shop_039` | 1 create, 1 alter · 1 unsafe | `plan_039` |
+| `us/shop_040` | `shop_040` | 1 create, 1 alter · 1 unsafe | `plan_040` |
+| `us/shop_041` | `shop_041` | 1 create, 1 alter · 1 unsafe | `plan_041` |
+| `us/shop_042` | `shop_042` | 1 create, 1 alter · 1 unsafe | `plan_042` |
+| `us/shop_043` | `shop_043` | 1 create, 1 alter · 1 unsafe | `plan_043` |
+| `us/shop_044` | `shop_044` | 1 create, 1 alter · 1 unsafe | `plan_044` |
+| `us/shop_045` | `shop_045` | 1 create, 1 alter · 1 unsafe | `plan_045` |
+| `us/shop_046` | `shop_046` | 1 create, 1 alter · 1 unsafe | `plan_046` |
+| `us/shop_047` | `shop_047` | 1 create, 1 alter · 1 unsafe | `plan_047` |
+| `us/shop_048` | `shop_048` | 1 create, 1 alter · 1 unsafe | `plan_048` |
+| `us/shop_049` | `shop_049` | 1 create, 1 alter · 1 unsafe | `plan_049` |
+| `us/shop_050` | `shop_050` | 1 create, 1 alter · 1 unsafe | `plan_050` |
+| `us/shop_051` | `shop_051` | 1 create, 1 alter · 1 unsafe | `plan_051` |
+| `us/shop_052` | `shop_052` | 1 create, 1 alter · 1 unsafe | `plan_052` |
+| `us/shop_053` | `shop_053` | 1 create, 1 alter · 1 unsafe | `plan_053` |
+| `us/shop_054` | `shop_054` | 1 create, 1 alter · 1 unsafe | `plan_054` |
+| `us/shop_055` | `shop_055` | 1 create, 1 alter · 1 unsafe | `plan_055` |
+| `us/shop_056` | `shop_056` | 1 create, 1 alter · 1 unsafe | `plan_056` |
+| `us/shop_057` | `shop_057` | 1 create, 1 alter · 1 unsafe | `plan_057` |
+| `us/shop_058` | `shop_058` | 1 create, 1 alter · 1 unsafe | `plan_058` |
+| `us/shop_059` | `shop_059` | 1 create, 1 alter · 1 unsafe | `plan_059` |
+| `us/shop_060` | `shop_060` | 1 create, 1 alter · 1 unsafe | `plan_060` |
+| `us/shop_061` | `shop_061` | 1 create, 1 alter · 1 unsafe | `plan_061` |
+| `us/shop_062` | `shop_062` | 1 create, 1 alter · 1 unsafe | `plan_062` |
+| `us/shop_063` | `shop_063` | 1 create, 1 alter · 1 unsafe | `plan_063` |
+| `us/shop_064` | `shop_064` | 1 create, 1 alter · 1 unsafe | `plan_064` |
+| `us/shop_065` | `shop_065` | 1 create, 1 alter · 1 unsafe | `plan_065` |
+| `us/shop_066` | `shop_066` | 1 create, 1 alter · 1 unsafe | `plan_066` |
+| `us/shop_067` | `shop_067` | 1 create, 1 alter · 1 unsafe | `plan_067` |
+| `us/shop_068` | `shop_068` | 1 create, 1 alter · 1 unsafe | `plan_068` |
+| `us/shop_069` | `shop_069` | 1 create, 1 alter · 1 unsafe | `plan_069` |
+| `us/shop_070` | `shop_070` | 1 create, 1 alter · 1 unsafe | `plan_070` |
+| `us/shop_071` | `shop_071` | 1 create, 1 alter · 1 unsafe | `plan_071` |
+| `us/shop_072` | `shop_072` | 1 create, 1 alter · 1 unsafe | `plan_072` |
+| `us/shop_073` | `shop_073` | 1 create, 1 alter · 1 unsafe | `plan_073` |
+| `us/shop_074` | `shop_074` | 1 create, 1 alter · 1 unsafe | `plan_074` |
+| `us/shop_075` | `shop_075` | 1 create, 1 alter · 1 unsafe | `plan_075` |
+| `us/shop_076` | `shop_076` | 1 create, 1 alter · 1 unsafe | `plan_076` |
+| `us/shop_077` | `shop_077` | 1 create, 1 alter · 1 unsafe | `plan_077` |
+| `us/shop_078` | `shop_078` | 1 create, 1 alter · 1 unsafe | `plan_078` |
+| `us/shop_079` | `shop_079` | 1 create, 1 alter · 1 unsafe | `plan_079` |
+| `us/shop_080` | `shop_080` | 1 create, 1 alter · 1 unsafe | `plan_080` |
+| `us/shop_081` | `shop_081` | 1 create, 1 alter · 1 unsafe | `plan_081` |
+| `us/shop_082` | `shop_082` | 1 create, 1 alter · 1 unsafe | `plan_082` |
+| `us/shop_083` | `shop_083` | 1 create, 1 alter · 1 unsafe | `plan_083` |
+| `us/shop_084` | `shop_084` | 1 create, 1 alter · 1 unsafe | `plan_084` |
+| `us/shop_085` | `shop_085` | 1 create, 1 alter · 1 unsafe | `plan_085` |
+| `us/shop_086` | `shop_086` | 1 create, 1 alter · 1 unsafe | `plan_086` |
+| `us/shop_087` | `shop_087` | 1 create, 1 alter · 1 unsafe | `plan_087` |
+| `us/shop_088` | `shop_088` | 1 create, 1 alter · 1 unsafe | `plan_088` |
+| `us/shop_089` | `shop_089` | 1 create, 1 alter · 1 unsafe | `plan_089` |
+| `us/shop_090` | `shop_090` | 1 create, 1 alter · 1 unsafe | `plan_090` |
+| `us/shop_091` | `shop_091` | 1 create, 1 alter · 1 unsafe | `plan_091` |
+| `us/shop_092` | `shop_092` | 1 create, 1 alter · 1 unsafe | `plan_092` |
+| `us/shop_093` | `shop_093` | 1 create, 1 alter · 1 unsafe | `plan_093` |
+| `us/shop_094` | `shop_094` | 1 create, 1 alter · 1 unsafe | `plan_094` |
+| `us/shop_095` | `shop_095` | 1 create, 1 alter · 1 unsafe | `plan_095` |
+| `us/shop_096` | `shop_096` | 1 create, 1 alter · 1 unsafe | `plan_096` |
+| `us/shop_097` | `shop_097` | 1 create, 1 alter · 1 unsafe | `plan_097` |
+| `us/shop_098` | `shop_098` | 1 create, 1 alter · 1 unsafe | `plan_098` |
+| `us/shop_099` | `shop_099` | 1 create, 1 alter · 1 unsafe | `plan_099` |
+| `us/shop_100` | `shop_100` | 1 create, 1 alter · 1 unsafe | `plan_100` |
+| `us/shop_101` | `shop_101` | 1 create, 1 alter · 1 unsafe | `plan_101` |
+| `us/shop_102` | `shop_102` | 1 create, 1 alter · 1 unsafe | `plan_102` |
+| `us/shop_103` | `shop_103` | 1 create, 1 alter · 1 unsafe | `plan_103` |
+| `us/shop_104` | `shop_104` | 1 create, 1 alter · 1 unsafe | `plan_104` |
+| `us/shop_105` | `shop_105` | 1 create, 1 alter · 1 unsafe | `plan_105` |
+| `us/shop_106` | `shop_106` | 1 create, 1 alter · 1 unsafe | `plan_106` |
+| `us/shop_107` | `shop_107` | 1 create, 1 alter · 1 unsafe | `plan_107` |
+| `us/shop_108` | `shop_108` | 1 create, 1 alter · 1 unsafe | `plan_108` |
+| `us/shop_109` | `shop_109` | 1 create, 1 alter · 1 unsafe | `plan_109` |
+| `us/shop_110` | `shop_110` | 1 create, 1 alter · 1 unsafe | `plan_110` |
+| `us/shop_111` | `shop_111` | 1 create, 1 alter · 1 unsafe | `plan_111` |
+| `us/shop_112` | `shop_112` | 1 create, 1 alter · 1 unsafe | `plan_112` |
+| `us/shop_113` | `shop_113` | 1 create, 1 alter · 1 unsafe | `plan_113` |
+| `us/shop_114` | `shop_114` | 1 create, 1 alter · 1 unsafe | `plan_114` |
+| `us/shop_115` | `shop_115` | 1 create, 1 alter · 1 unsafe | `plan_115` |
+| `us/shop_116` | `shop_116` | 1 create, 1 alter · 1 unsafe | `plan_116` |
+| `us/shop_117` | `shop_117` | 1 create, 1 alter · 1 unsafe | `plan_117` |
+| `us/shop_118` | `shop_118` | 1 create, 1 alter · 1 unsafe | `plan_118` |
+| `us/shop_119` | `shop_119` | 1 create, 1 alter · 1 unsafe | `plan_119` |
+| `us/shop_120` | `shop_120` | 1 create, 1 alter · 1 unsafe | `plan_120` |
+| `us/shop_121` | `shop_121` | 1 create, 1 alter · 1 unsafe | `plan_121` |
+| `us/shop_122` | `shop_122` | 1 create, 1 alter · 1 unsafe | `plan_122` |
+| `us/shop_123` | `shop_123` | 1 create, 1 alter · 1 unsafe | `plan_123` |
+| `us/shop_124` | `shop_124` | 1 create, 1 alter · 1 unsafe | `plan_124` |
+| `us/shop_125` | `shop_125` | 1 create, 1 alter · 1 unsafe | `plan_125` |
+| `us/shop_126` | `shop_126` | 1 create, 1 alter · 1 unsafe | `plan_126` |
+| `us/shop_127` | `shop_127` | 1 create, 1 alter · 1 unsafe | `plan_127` |
+| `us/shop_128` | `shop_128` | 1 create, 1 alter · 1 unsafe | `plan_128` |
+| `us/shop_129` | `shop_129` | 1 create, 1 alter · 1 unsafe | `plan_129` |
+| `us/shop_130` | `shop_130` | 1 create, 1 alter · 1 unsafe | `plan_130` |
+| `us/shop_131` | `shop_131` | 1 create, 1 alter · 1 unsafe | `plan_131` |
+| `us/shop_132` | `shop_132` | 1 create, 1 alter · 1 unsafe | `plan_132` |
+| `us/shop_133` | `shop_133` | 1 create, 1 alter · 1 unsafe | `plan_133` |
+| `us/shop_134` | `shop_134` | 1 create, 1 alter · 1 unsafe | `plan_134` |
+| `us/shop_135` | `shop_135` | 1 create, 1 alter · 1 unsafe | `plan_135` |
+| `us/shop_136` | `shop_136` | 1 create, 1 alter · 1 unsafe | `plan_136` |
+| `us/shop_137` | `shop_137` | 1 create, 1 alter · 1 unsafe | `plan_137` |
+| `us/shop_138` | `shop_138` | 1 create, 1 alter · 1 unsafe | `plan_138` |
+| `us/shop_139` | `shop_139` | 1 create, 1 alter · 1 unsafe | `plan_139` |
+| `us/shop_140` | `shop_140` | 1 create, 1 alter · 1 unsafe | `plan_140` |
+| `us/shop_141` | `shop_141` | 1 create, 1 alter · 1 unsafe | `plan_141` |
+| `us/shop_142` | `shop_142` | 1 create, 1 alter · 1 unsafe | `plan_142` |
+| `us/shop_143` | `shop_143` | 1 create, 1 alter · 1 unsafe | `plan_143` |
+| `us/shop_144` | `shop_144` | 1 create, 1 alter · 1 unsafe | `plan_144` |
+| `us/shop_145` | `shop_145` | 1 create, 1 alter · 1 unsafe | `plan_145` |
+| `us/shop_146` | `shop_146` | 1 create, 1 alter · 1 unsafe | `plan_146` |
+| `us/shop_147` | `shop_147` | 1 create, 1 alter · 1 unsafe | `plan_147` |
+| `us/shop_148` | `shop_148` | 1 create, 1 alter · 1 unsafe | `plan_148` |
+| `us/shop_149` | `shop_149` | 1 create, 1 alter · 1 unsafe | `plan_149` |
+| `us/shop_150` | `shop_150` | 1 create, 1 alter · 1 unsafe | `plan_150` |
+| `us/shop_151` | `shop_151` | 1 create, 1 alter · 1 unsafe | `plan_151` |
+| `us/shop_152` | `shop_152` | 1 create, 1 alter · 1 unsafe | `plan_152` |
+| `us/shop_153` | `shop_153` | 1 create, 1 alter · 1 unsafe | `plan_153` |
+| `us/shop_154` | `shop_154` | 1 create, 1 alter · 1 unsafe | `plan_154` |
+| `us/shop_155` | `shop_155` | 1 create, 1 alter · 1 unsafe | `plan_155` |
+| `us/shop_156` | `shop_156` | 1 create, 1 alter · 1 unsafe | `plan_156` |
+| `us/shop_157` | `shop_157` | 1 create, 1 alter · 1 unsafe | `plan_157` |
+| `us/shop_158` | `shop_158` | 1 create, 1 alter · 1 unsafe | `plan_158` |
+| `us/shop_159` | `shop_159` | 1 create, 1 alter · 1 unsafe | `plan_159` |
+| `us/shop_160` | `shop_160` | 1 create, 1 alter · 1 unsafe | `plan_160` |
+| `us/shop_161` | `shop_161` | 1 create, 1 alter · 1 unsafe | `plan_161` |
+| `us/shop_162` | `shop_162` | 1 create, 1 alter · 1 unsafe | `plan_162` |
+| `us/shop_163` | `shop_163` | 1 create, 1 alter · 1 unsafe | `plan_163` |
+| `us/shop_164` | `shop_164` | 1 create, 1 alter · 1 unsafe | `plan_164` |
+| `us/shop_165` | `shop_165` | 1 create, 1 alter · 1 unsafe | `plan_165` |
+| `us/shop_166` | `shop_166` | 1 create, 1 alter · 1 unsafe | `plan_166` |
+| `us/shop_167` | `shop_167` | 1 create, 1 alter · 1 unsafe | `plan_167` |
+| `us/shop_168` | `shop_168` | 1 create, 1 alter · 1 unsafe | `plan_168` |
+| `us/shop_169` | `shop_169` | 1 create, 1 alter · 1 unsafe | `plan_169` |
+| `us/shop_170` | `shop_170` | 1 create, 1 alter · 1 unsafe | `plan_170` |
+| `us/shop_171` | `shop_171` | 1 create, 1 alter · 1 unsafe | `plan_171` |
+| `us/shop_172` | `shop_172` | 1 create, 1 alter · 1 unsafe | `plan_172` |
+| `us/shop_173` | `shop_173` | 1 create, 1 alter · 1 unsafe | `plan_173` |
+| `us/shop_174` | `shop_174` | 1 create, 1 alter · 1 unsafe | `plan_174` |
+| `us/shop_175` | `shop_175` | 1 create, 1 alter · 1 unsafe | `plan_175` |
+| `us/shop_176` | `shop_176` | 1 create, 1 alter · 1 unsafe | `plan_176` |
+| `us/shop_177` | `shop_177` | 1 create, 1 alter · 1 unsafe | `plan_177` |
+| `us/shop_178` | `shop_178` | 1 create, 1 alter · 1 unsafe | `plan_178` |
+| `us/shop_179` | `shop_179` | 1 create, 1 alter · 1 unsafe | `plan_179` |
+| `us/shop_180` | `shop_180` | 1 create, 1 alter · 1 unsafe | `plan_180` |
+| `us/shop_181` | `shop_181` | 1 create, 1 alter · 1 unsafe | `plan_181` |
+| `us/shop_182` | `shop_182` | 1 create, 1 alter · 1 unsafe | `plan_182` |
+| `us/shop_183` | `shop_183` | 1 create, 1 alter · 1 unsafe | `plan_183` |
+| `us/shop_184` | `shop_184` | 1 create, 1 alter · 1 unsafe | `plan_184` |
+| `us/shop_185` | `shop_185` | 1 create, 1 alter · 1 unsafe | `plan_185` |
+| `us/shop_186` | `shop_186` | 1 create, 1 alter · 1 unsafe | `plan_186` |
+| `us/shop_187` | `shop_187` | 1 create, 1 alter · 1 unsafe | `plan_187` |
+| `us/shop_188` | `shop_188` | 1 create, 1 alter · 1 unsafe | `plan_188` |
+| `us/shop_189` | `shop_189` | 1 create, 1 alter · 1 unsafe | `plan_189` |
+| `us/shop_190` | `shop_190` | 1 create, 1 alter · 1 unsafe | `plan_190` |
+| `us/shop_191` | `shop_191` | 1 create, 1 alter · 1 unsafe | `plan_191` |
+| `us/shop_192` | `shop_192` | 1 create, 1 alter · 1 unsafe | `plan_192` |
+| `us/shop_193` | `shop_193` | 1 create, 1 alter · 1 unsafe | `plan_193` |
+| `us/shop_194` | `shop_194` | 1 create, 1 alter · 1 unsafe | `plan_194` |
+| `us/shop_195` | `shop_195` | 1 create, 1 alter · 1 unsafe | `plan_195` |
+| `us/shop_196` | `shop_196` | 1 create, 1 alter · 1 unsafe | `plan_196` |
+| `us/shop_197` | `shop_197` | 1 create, 1 alter · 1 unsafe | `plan_197` |
+| `us/shop_198` | `shop_198` | 1 create, 1 alter · 1 unsafe | `plan_198` |
+| `us/shop_199` | `shop_199` | 1 create, 1 alter · 1 unsafe | `plan_199` |
+| `us/shop_200` | `shop_200` | 1 create, 1 alter · 1 unsafe | `plan_200` |
+
+#### Target `us/shop_001`
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `orders`: Index `idx_legacy_001` should be made invisible before dropping
+
+#### Target `us/shop_007`
+
+⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target
+- `orders` in `shop_007` (last progress 3h 12m ago): the schema change differs from the one that started it, which was `` ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`) ``
+
+Applying restarts the copy from zero rows. To keep the work already done, apply the schema change that started it.
+
+📋 **Plan**: **200** tables to create, **200** tables to alter · rolling out to all 200 targets
+
+
+---
+
+▶️ **To apply**:
+1. Deploy application code that no longer reads from or writes to any dropped tables.
+2. Make any dropped indexes invisible, then verify application queries no longer rely on them for safe performance.
+3. Add `--allow-unsafe` to confirm 200 unsafe changes on `orders`:
+   ```
+   schemabot apply -e production
+   ```
+
+</details>
+
+<details>
+<summary><a name="rollout-plans-40-targets-each-under-its-own-schema"></a><strong>Rollout Plans (40 Targets, Each Under Its Own Schema)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `shop` | **Type**: `MySQL` | **Schema Name**: `shop`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+<details>
+<summary>Schema Name of each target</summary>
+
+| Target | Schema Name |
+|---|---|
+| `us/shop-001` | `shop_1_production` |
+| `us/shop-002` | `shop_2_production` |
+| `us/shop-003` | `shop_3_production` |
+| `us/shop-004` | `shop_4_production` |
+| `us/shop-005` | `shop_5_production` |
+| `us/shop-006` | `shop_6_production` |
+| `us/shop-007` | `shop_7_production` |
+| `us/shop-008` | `shop_8_production` |
+| `us/shop-009` | `shop_9_production` |
+| `us/shop-010` | `shop_10_production` |
+| `us/shop-011` | `shop_11_production` |
+| `us/shop-012` | `shop_12_production` |
+| `us/shop-013` | `shop_13_production` |
+| `us/shop-014` | `shop_14_production` |
+| `us/shop-015` | `shop_15_production` |
+| `us/shop-016` | `shop_16_production` |
+| `us/shop-017` | `shop_17_production` |
+| `us/shop-018` | `shop_18_production` |
+| `us/shop-019` | `shop_19_production` |
+| `us/shop-020` | `shop_20_production` |
+| `us/shop-021` | `shop_21_production` |
+| `us/shop-022` | `shop_22_production` |
+| `us/shop-023` | `shop_23_production` |
+| `us/shop-024` | `shop_24_production` |
+| `us/shop-025` | `shop_25_production` |
+| `us/shop-026` | `shop_26_production` |
+| `us/shop-027` | `shop_27_production` |
+| `us/shop-028` | `shop_28_production` |
+| `us/shop-029` | `shop_29_production` |
+| `us/shop-030` | `shop_30_production` |
+| `us/shop-031` | `shop_31_production` |
+| `us/shop-032` | `shop_32_production` |
+| `us/shop-033` | `shop_33_production` |
+| `us/shop-034` | `shop_34_production` |
+| `us/shop-035` | `shop_35_production` |
+| `us/shop-036` | `shop_36_production` |
+| `us/shop-037` | `shop_37_production` |
+| `us/shop-038` | `shop_38_production` |
+| `us/shop-039` | `shop_39_production` |
+| `us/shop-040` | `shop_40_production` |
+
+</details>
+
+```sql
+ALTER TABLE `orders`
+    ADD COLUMN `gift_note` varchar(255) NULL;
+```
+
+📋 **Plan**: **1** table to alter · rolling out to all 40 targets
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production
+```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-copy-discarded-on-another-target-paused"></a><strong>Rollout Plans (Copy Discarded On Another Target, Paused)</strong></summary>
 
 
@@ -3793,7 +4250,7 @@ schemabot apply -e production
 
 - `us/testapp_1` ✅ planned against its own schema
 - `us/testapp_2` ✅ planned against its own schema
-- `us/testapp_3` ❌ could not plan — diff failed; see server logs
+- `us/testapp_3` ❌ could not plan — diff failed (see the server logs)
 
 ```sql
 ALTER TABLE `orders`
@@ -3805,7 +4262,7 @@ ALTER TABLE `users`
     ADD INDEX `idx_email`(`email`);
 ```
 
-📊 **Table sizes** (`us/testapp_1` only; other targets not shown):
+📊 **Table sizes** (`us/testapp_1` only):
 - `orders`: ~610 MB
 - `users`: ~95.0 MB
 
@@ -3951,7 +4408,7 @@ schemabot apply -e staging --allow-unsafe
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -3983,7 +4440,7 @@ That command wasn't recognized. Available commands:
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -4045,7 +4502,7 @@ schemabot apply -e staging
 
 ## Schema Change Apply — Staging
 
-⚠️ **This comment was too large to post.** SchemaBot rendered it at 84,801 bytes and GitHub accepts at most 65,536 in one comment, so this notice took its place. The schema change itself is unaffected; only this view of it is missing.
+⚠️ **This comment was too large to post.** SchemaBot rendered it at 84,801 bytes and GitHub accepts at most 65,536 in one comment, so this notice took its place. The schema change itself is unaffected. Only this view of it is missing.
 
 **What to do next:** the desired schema is in this PR's schema files, and an apply's progress is available from the CLI with `schemabot status -e staging`. The server logs record the rendering with this PR's identifiers.
 <!-- schemabot:offer-support-channel -->
@@ -4228,7 +4685,7 @@ This repository is too large for GitHub to return its full tree, so SchemaBot se
 
 This SchemaBot instance has no `payments` entry under `databases` in its server configuration, so it cannot plan or apply schema changes for it. A `schemabot.yaml` declaring `database: payments` is not enough on its own: the database also has to be configured on the SchemaBot server.
 
-Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or ask a SchemaBot operator to configure the database.
+Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or ask whoever runs SchemaBot to configure the database.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4245,7 +4702,7 @@ Check that the database name, from `-d` or from `schemabot.yaml`, matches one th
 
 The staging SchemaBot deployment has no `ledger` entry under `databases`, and this schema directory is not under any path it expects another deployment to report on.
 
-If `ledger` is new to SchemaBot, ask a SchemaBot operator to register it with this schema directory. If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.
+If `ledger` is new to SchemaBot, ask whoever runs SchemaBot to register it with this schema directory. If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4265,7 +4722,7 @@ The staging SchemaBot deployment has none of these databases under `databases`, 
 - `services/ledger/schema` declares database `ledger`
 - `services/payments/schema` declares database `payments`
 
-For each database that is new to SchemaBot, ask a SchemaBot operator to register it with its schema directory. For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it.
+For each database that is new to SchemaBot, ask whoever runs SchemaBot to register it with its schema directory. For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4282,7 +4739,7 @@ For each database that is new to SchemaBot, ask a SchemaBot operator to register
 
 The SchemaBot server configures `payments` to accept schema changes from other repositories only: this repository is not in the database's `allowed_repos`, so no `schemabot.yaml` in it can manage the database and none was searched.
 
-Ask a SchemaBot operator to add this repository to the database's `allowed_repos` if it should manage the database, or check that the database name, from `-d` or from `schemabot.yaml`, names the right database.
+Ask whoever runs SchemaBot to add this repository to the database's `allowed_repos` if it should manage the database, or check that the database name, from `-d` or from `schemabot.yaml`, names the right database.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4299,7 +4756,7 @@ Ask a SchemaBot operator to add this repository to the database's `allowed_repos
 
 GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server, and it has none it can search exhaustively for `payments`: the database is not configured on this instance, or its `allowed_dirs` leave the location of its config open.
 
-Ask a SchemaBot operator to configure the database with an `allowed_dirs` entry naming its schema directory, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
+Ask whoever runs SchemaBot to configure the database with an `allowed_dirs` entry naming its schema directory, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4343,7 +4800,7 @@ This PR changes schema under the following path(s), which SchemaBot is not confi
 
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
-If SchemaBot should manage them, ask a SchemaBot operator to add the directory to the database's `allowed_dirs` in the server config; otherwise remove these schema changes from this PR.
+If SchemaBot should manage them, ask whoever runs SchemaBot to add the directory to the database's `allowed_dirs` in the server config. Otherwise, remove these schema changes from this PR.
 <!-- schemabot:offer-support-channel -->
 
 > 💬 Support: [#schema-help](https://chat.example.com/schema-help).
@@ -4420,6 +4877,19 @@ Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot 
 *Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
 
 A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging` again.
+</details>
+
+<details>
+<summary><a name="start-sent-before-a-later-stop-already-resumed"></a><strong>Start Sent Before A Later Stop, Already Resumed</strong></summary>
+
+
+## ℹ️ Nothing to Start
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.
 </details>
 
 <details>
@@ -4585,7 +5055,7 @@ That command wasn't recognized. Available commands:
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -4703,7 +5173,6 @@ Options: ⏸️ Defer Cutover
 │                                             │
 │  Database: testapp                          │
 │  Environment: staging                       │
-│  Schema name: testapp                       │
 ╰─────────────────────────────────────────────╯
 
      + sessions
@@ -4754,9 +5223,7 @@ Options: ⏸️ Defer Cutover
 📋 Plan: 4 changes refused
 
 ⛔ Cannot apply: 4 changes the engine refuses to execute
-  - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+  - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 
 ```
@@ -4781,13 +5248,11 @@ An apply will fail on these statements. Each reason names its fix: make it and p
 📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
-  - orders: the statement is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
+  - orders: changes the type of a column that view "public"."order_totals" reads. Outside SchemaBot, in one transaction:
       1. Drop the view.
       2. Change the column.
       3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
       4. Commit, then plan again. The table's reads and writes wait until the commit, through the table's rewrite.
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 
 ```
@@ -5026,7 +5491,7 @@ Apply in progress
 
 Plan failed
 
-SchemaBot cannot determine whether this PR contains managed schema changes. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. SchemaBot fails this check closed rather than planning from a partial diff, and retrying the check returns the same incomplete list. Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request.
+SchemaBot cannot determine whether this PR contains managed schema changes. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. SchemaBot fails this check closed rather than planning from a partial diff, and retrying the check returns the same incomplete list. Split this pull request so GitHub reports the full changed-file list. If it carries schema changes, move them into their own smaller pull request.
 </details>
 
 
@@ -5099,7 +5564,7 @@ The plan comment names each blocked change and why. Rewrite the change into a fo
 
 | Database | Type | Change | Status |
 |----------|------|--------|--------|
-| `orders` | mysql | `shop-002` applied; apply the rest of the environment to finish | Pending |
+| `orders` | mysql | `shop-002` applied. Apply the rest of the environment to finish | Pending |
 
 
 **After `schemabot plan -e production`**
@@ -5744,6 +6209,107 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="schema-change-apply-gained-unsafe-changes"></a><strong>Schema Change Apply (Gained Unsafe Changes)</strong></summary>
+
+
+## Schema Change Apply — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+🔒 **Lock acquired by** `acme/myapp#42` at 2026-03-14 10:30:00 UTC
+
+```sql
+DROP TABLE `legacy_audit`;
+```
+
+```sql
+ALTER TABLE `users`
+    DROP COLUMN `created_by`,
+    DROP COLUMN `published_by`;
+```
+
+⚠️ **The database changed since this PR's plan at 2026-03-14 09:00 UTC, so the apply plans different changes**
+- `users` (alter) is new
+
+⚠️ **Not in the plan this PR showed**: 2 unsafe changes
+1. `users`: DROP COLUMN created_by
+2. `users`: DROP COLUMN published_by
+
+⚠️ **Issues**: 3 unsafe changes detected
+1. `legacy_audit`: DROP TABLE removes all data
+2. `users`: DROP COLUMN created_by
+3. `users`: DROP COLUMN published_by
+
+📋 **Plan**: **1** table to alter, **1** table to drop
+
+
+---
+
+**Confirmation required** — review the plan above, then confirm manually.
+
+The `--allow-unsafe` on this apply was given before the plan gained the unsafe changes listed under **Not in the plan this PR showed**, so the command below leaves it out.
+
+To confirm after reading them:
+1. Deploy application code that no longer reads from or writes to the dropped table and any dropped columns.
+2. Add `--allow-unsafe` to confirm 3 unsafe changes on `legacy_audit` and `users`:
+   ```
+   schemabot apply-confirm -e staging
+   ```
+
+🔓 To discard this plan and unlock, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
+<summary><a name="schema-change-apply-unsafe-changes-not-checked"></a><strong>Schema Change Apply (Unsafe Changes Not Checked)</strong></summary>
+
+
+## Schema Change Apply — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+🔒 **Lock acquired by** `acme/myapp#42` at 2026-03-14 10:30:00 UTC
+
+```sql
+DROP TABLE `legacy_audit`;
+```
+
+⚠️ **The plan this PR showed before this apply could not be read**
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `legacy_audit`: DROP TABLE removes all data
+
+📋 **Plan**: **1** table to drop
+
+
+---
+
+**Confirmation required** — review the plan above, then confirm manually.
+
+SchemaBot could not check this plan's unsafe changes against the plan the `--allow-unsafe` on this apply was given for, so the command below leaves it out.
+
+To confirm after reading them:
+1. Deploy application code that no longer reads from or writes to the dropped table.
+2. Add `--allow-unsafe` to confirm 1 unsafe change on `legacy_audit`:
+   ```
+   schemabot apply-confirm -e staging
+   ```
+
+🔓 To discard this plan and unlock, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="schema-change-apply-refused-by-a-change-gate"></a><strong>Schema Change Apply (Refused By A Change Gate)</strong></summary>
 
 
@@ -6086,6 +6652,22 @@ _Requested by @jackjackbits_
 </details>
 
 <details>
+<summary><a name="apply-blocked-symlink-target-changed-since-pr-diverged"></a><strong>Apply Blocked: Symlink Target Changed Since PR Diverged</strong></summary>
+
+
+## ⚠️ Apply rejected — base schema is newer — Staging
+
+**Database**: `testapp`
+
+The base branch contains newer changes to `schema/shared/orders` that are not included in this PR. The schema directory `schema/staging` reads those files through a symlink, so applying this branch could revert those changes.
+
+Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.
+
+_Requested by @jackjackbits_
+
+</details>
+
+<details>
 <summary><a name="apply-blocked-shared-schema-changed-since-pr-diverged"></a><strong>Apply Blocked: Shared Schema Changed Since PR Diverged</strong></summary>
 
 
@@ -6149,7 +6731,7 @@ _Requested by @jackjackbits_
 
 **Database**: `testapp`
 
-The pending confirmation is for `staging`, not `production`; nothing was applied.
+The pending confirmation is for `staging`, not `production`. Nothing was applied.
 
 To apply the `staging` plan:
 
@@ -6176,7 +6758,7 @@ _Requested by @jackjackbits_
 
 **Database**: `testapp`
 
-The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed; nothing was applied.
+The pending confirmation is not backed by a plan SchemaBot can load, so it could not verify which environment was reviewed. Nothing was applied.
 
 To replace that confirmation with a fresh plan and apply it in one step, subject to the environment ordering gate and pausing for `apply-confirm` only if its plan needs it:
 
@@ -6284,6 +6866,24 @@ schemabot apply -e staging
 Staging is currently in progress. Wait for it to complete before applying to production.
 
 Once staging completes, retry:
+```
+schemabot apply -e production
+```
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
+<summary><a name="apply-blocked-by-prior-env-not-yet-on-latest-commit"></a><strong>Apply Blocked By Prior Env (Not Yet On Latest Commit)</strong></summary>
+
+
+## ⏳ Apply Blocked — Production
+
+**Database**: `testapp`
+
+The `SchemaBot (staging)` check last ran on commit `0123456`. It has not run on the latest commit `abcdef1` yet. SchemaBot runs it again after every push.
+
+Wait for the `SchemaBot (staging)` check on `abcdef1` to finish. Then retry:
 ```
 schemabot apply -e production
 ```
@@ -6573,7 +7173,7 @@ ALTER TABLE `orders`
 
 ### Error
 
-> Review gate check failed; see server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.
+> Review gate check failed. See the server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -7449,7 +8049,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 step 2 of 3 · `CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON public.users (last_seen_at)`
 
-📊 1/3 complete · 1 running (10%) · 1 queued
+📊 1/3 complete · 1 running (10.42%) · 1 queued
 
 **Schema `public`**
 
@@ -8514,7 +9114,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **Environment**: `staging`
 **Requested by**: @alice
 
-Start request accepted. SchemaBot will resume this schema change; status remains available from the PR progress comment or CLI.
+Start request accepted. SchemaBot will resume this schema change. The PR progress comment and the CLI show its status.
 
 **Tables selected for start**: 1 started, 0 skipped.
 
@@ -8546,7 +9146,7 @@ Start was already requested. SchemaBot will keep the existing start request pend
 **Environment**: `staging`
 **Requested by**: @alice
 
-Cutover request accepted. SchemaBot will complete this schema change; status remains available from the PR progress comment or CLI.
+Cutover request accepted. SchemaBot will complete this schema change. The PR progress comment and the CLI show its status.
 
 </details>
 
@@ -9088,7 +9688,7 @@ schemabot apply -e staging
 
 *Applied by @jackjackbits at 2026-03-15 14:29:00 UTC*
 
-> ❌ **Error:** existing rows in &#34;orders&#34; hold NULL in column &#34;coupon_code&#34;, which NOT NULL does not allow; list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again
+> ❌ **Error:** existing rows in `orders` hold `NULL` in column `coupon_code`, which `NOT NULL` does not allow. List them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`. Give each of them a value, then apply again
 
 1 of 5 statements completed before failure.
 
@@ -9196,6 +9796,38 @@ ALTER TABLE `audit_logs`
 ALTER TABLE `notifications`
     ADD INDEX `idx_user_status`(`user_id`, `status`);
 ```
+
+</details>
+
+</details>
+
+<details>
+<summary><a name="summary-completed-dropped-table-kept-in-quarantine"></a><strong>Summary: Completed, Dropped Table Kept In Quarantine</strong></summary>
+
+
+## ✅ Schema Change Applied — Staging
+
+**Database**: `testapp`
+
+
+> Applied successfully — your schema changes are live!
+
+<details><summary>Apply details (2 tables)</summary>
+
+_Apply ID: `apply-a1b2c3d4e5f6`_
+
+
+**`orders`**
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
+```
+
+**`legacy_sessions`**
+```sql
+DROP TABLE `legacy_sessions`;
+```
+_Kept in quarantine until 2026-03-22 14:30 UTC. Restore it with `schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging`._
 
 </details>
 
@@ -9625,7 +10257,7 @@ ALTER TABLE `users`
 **⛔ Rollback rejected**: 1 planned change the engine refuses to execute
 - `users`: Spirit cannot change a primary key, and the table has \~48,200 rows, over the 10,000 row bound for direct execution
 
-SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.
 
 </details>
 
@@ -9656,7 +10288,7 @@ ALTER TABLE app.metrics
 **⛔ Rollback rejected**: 1 planned change the engine refuses to execute
 - `metrics`: retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online
 
-SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.
 
 ⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.
 
@@ -10879,11 +11511,6 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
            ◉ fc-fd: 11.00% · 110,440 / 1,004,000 rows · ETA: 4m 38s
            ◉ fd-fe: 11.00% · 110,660 / 1,006,000 rows · ETA: 4m 38s
            ... 222 more copying shards
-           ● -01: waiting for cutover
-           ● 01-02: waiting for cutover
-           ● 02-03: waiting for cutover
-           ● 03-04: waiting for cutover
-           ... 26 more shards past copying
 
 ```
 </details>
@@ -10916,11 +11543,6 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
            ◉ e8-f0: 29.00% · 432,100 / 1,490,000 rows · ETA: 2m 31s
            ◉ e0-e8: 32.00% · 473,600 / 1,480,000 rows · ETA: 2m 28s
            ... 16 more copying shards
-           ● -08: waiting for cutover
-           ● 08-10: waiting for cutover
-           ● 10-18: waiting for cutover
-           ● 18-20: waiting for cutover
-           ... 8 more shards past copying
 
   ── commerce_001 ──
 
@@ -11516,13 +12138,13 @@ ESC detach • s stop
 
 ```
 
-2 active schema changes
+2 active applies
 
   APPLY ID      DATABASE   ENV         STATE                STARTED         SOURCE
   apply_abc123  orders-db  staging     Running              15 minutes ago  https://github.com/acme/shop/pull/412
   apply_def456  users-db   production  Waiting for cutover  45 minutes ago  cli:jdoe
 
-Recent schema changes
+Recent applies
 44 total: 41 Completed · 2 Failed · 1 Stopped
 
   APPLY ID      DATABASE    ENV      STATE      STARTED      SOURCE
@@ -11530,14 +12152,14 @@ Recent schema changes
   apply_jkl012  orders-db   staging  Completed  3 hours ago  https://github.com/acme/shop/pull/415
   apply_mno345  billing-db  staging  Failed     5 hours ago  cli:jdoe
 
-Showing the 3 most recent schema changes. Use --limit N to show more.
+Showing the 3 most recent applies. Use --limit N to show more.
 Use 'schemabot status <apply_id>' to view details
 
 Nothing active:
 
-No active schema changes
+No active applies
 
-Recent schema changes
+Recent applies
 2 total: 1 Completed · 1 Failed
 
   APPLY ID      DATABASE    ENV      STATE      STARTED      SOURCE
@@ -11548,36 +12170,36 @@ Use 'schemabot status <apply_id>' to view details
 
 No applies at all:
 
-No recent schema changes
+No recent applies
 
 More finished applies than the server's cap:
 
-2 active schema changes
+2 active applies
 
   APPLY ID      DATABASE   ENV         STATE                STARTED         SOURCE
   apply_abc123  orders-db  staging     Running              15 minutes ago  https://github.com/acme/shop/pull/412
   apply_def456  users-db   production  Waiting for cutover  45 minutes ago  cli:jdoe
 
-Recent schema changes
+Recent applies
 44 total: 41 Completed · 2 Failed · 1 Stopped
 
   APPLY ID      DATABASE    ENV      STATE      STARTED      SOURCE
   apply_jkl012  orders-db   staging  Completed  3 hours ago  https://github.com/acme/shop/pull/415
   apply_mno345  billing-db  staging  Failed     5 hours ago  cli:jdoe
 
-Showing the 2 most recent schema changes. Add --after apply_mno345 for the next 2.
+Showing the 2 most recent applies. Add --after apply_mno345 for the next 2.
 Use 'schemabot status <apply_id>' to view details
 
 The next page, reached with --after apply_mno345, lists only finished applies:
 
-Recent schema changes
+Recent applies
 44 total: 41 Completed · 2 Failed · 1 Stopped
 
   APPLY ID      DATABASE    ENV      STATE      STARTED      SOURCE
   apply_pqr678  orders-db   staging  Completed  7 hours ago  https://github.com/acme/shop/pull/409
   apply_stu901  billing-db  staging  Failed     9 hours ago  cli:jdoe
 
-Showing 2 more schema changes. Add --after apply_stu901 for the next 2.
+Showing 2 more applies. Add --after apply_stu901 for the next 2.
 Use 'schemabot status <apply_id>' to view details
 
 ```
@@ -11588,34 +12210,34 @@ Use 'schemabot status <apply_id>' to view details
 
 ```
 
-1 active schema change
+1 active apply
 
   APPLY ID              EXTERNAL APPLY ID         EXTERNAL OP ID         DATABASE   ENV         STATE                STARTED        SOURCE
   apply-multi-a1b2c3d4  remote-apply-us-east-001  remote-op-us-east-001  orders-db  production  Waiting for cutover  8 minutes ago  https://github.com/acme/shop/pull/412
 
-No recent finished schema changes
+No recent finished applies
 
 Use 'schemabot status <apply_id>' to view details
 
 Multiple matching operations:
 
-1 active schema change
+1 active apply
 
   APPLY ID                EXTERNAL APPLY ID         DATABASE      ENV         STATE    STARTED        SOURCE
   apply-sharded-d5e6f7g8  remote-apply-us-east-002  inventory-db  production  Running  4 minutes ago  https://github.com/acme/shop/pull/412
 
-No recent finished schema changes
+No recent finished applies
 
 Use 'schemabot status <apply_id>' to view details
 
 No data-plane apply id recorded:
 
-1 active schema change
+1 active apply
 
   APPLY ID                DATABASE     ENV         STATE    STARTED       SOURCE
   apply-pending-l3m4n5o6  payments-db  production  Pending  1 minute ago  https://github.com/acme/shop/pull/412
 
-No recent finished schema changes
+No recent finished applies
 
 Use 'schemabot status <apply_id>' to view details
 
@@ -13085,7 +13707,7 @@ schemabot apply -e production
 
 > ❌ **Failed on 6 of 16 shards:**
 > - shards `-10`, `10-20`, `30-40`, `40-50`, `50-60`: Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again.
-> - shard `20-30`: The schema change ran out of time before it finished; see the server logs for the step that timed out.
+> - shard `20-30`: The schema change ran out of time before it finished. See the server logs for the step that timed out.
 
 #### Keyspace `cdb_resolute_sharded`
 
@@ -13103,7 +13725,7 @@ ALTER TABLE `mutes`
 | --- | --- |
 | `-10` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
 | `10-20` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
-| `20-30` | ❌ failed — The schema change ran out of time before it finished; see the server logs for the step that timed out. |
+| `20-30` | ❌ failed — The schema change ran out of time before it finished. See the server logs for the step that timed out. |
 | `30-40` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
 | `40-50` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
 | `50-60` | ❌ failed — Rows on the shard already share a value in the new unique key, so the key cannot be added. Remove the duplicates or drop the key from the schema, then apply again. |
@@ -13191,7 +13813,77 @@ To stop this schema change:
 schemabot stop apply-a1b2c3d4e5f6 -e production
 ```
 
-A new apply can retry the failure once this one finishes or is stopped; it plans again from the live schema and runs only what is not applied yet.
+A new apply can retry the failure once this one finishes or is stopped. It plans again from the live schema and runs only what is not applied yet.
+
+_Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
+
+</details>
+
+<details>
+<summary><a name="apply-with-shards-waiting-to-retry"></a><strong>Apply With Shards Waiting To Retry</strong></summary>
+
+
+## Schema Change Status — Production
+
+**Database**: `cdb_resolute` | **Type**: `Strata` | **Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+**Status**: Running · 2 shards waiting to retry — 0 of 1 change applied
+
+**Shards**: 2 retrying, 4 running table copy, 10 queued
+
+> ⚠️ **Retrying after a failure on shards `-10`, `10-20`:** lock wait timeout exceeded
+
+#### Keyspace `cdb_resolute_sharded`
+
+**`mutes`**: 🔄 Row copy in progress
+
+```sql
+ALTER TABLE `mutes`
+    ADD UNIQUE `uk_target`(`target_id`);
+```
+- Shards: 16 (4 copying, 12 queued)
+  - ◉ `20-30`: copying
+  - ◉ `30-40`: copying
+  - ◉ `40-50`: copying
+  - ◉ `50-60`: copying
+
+<details>
+<summary>🔁 2 retrying</summary>
+
+| Shard | Status |
+| --- | --- |
+| `-10` | 🔁 retrying — lock wait timeout exceeded |
+| `10-20` | 🔁 retrying — lock wait timeout exceeded |
+
+</details>
+
+<details>
+<summary>🔄 4 running table copy</summary>
+
+```
+20-30  30-40  40-50  50-60
+```
+
+</details>
+
+<details>
+<summary>⏳ 10 queued</summary>
+
+```
+60-70  70-80  80-90  90-a0  a0-b0  b0-c0  c0-d0  d0-e0  e0-f0  f0-
+```
+
+</details>
+
+
+---
+
+An error interrupted this schema change. SchemaBot retries automatically and marks it failed if retries are exhausted. To stop retrying:
+```
+schemabot stop apply-a1b2c3d4e5f6 -e production
+```
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
 
@@ -13465,9 +14157,9 @@ ALTER TABLE `mutes`
 | Shard | Status |
 | --- | --- |
 | `-40` | ❌ failed — resolve shard primary for `-40`: context deadline exceeded |
-| `40-80` | ⏹️ stopped at cutover — -40 failed; copy saved |
-| `80-c0` | ⏹️ stopped at cutover — -40 failed; copy saved |
-| `c0-` | ⏹️ stopped at cutover — -40 failed; copy saved |
+| `40-80` | ⏹️ stopped at cutover — copy saved after -40 failed |
+| `80-c0` | ⏹️ stopped at cutover — copy saved after -40 failed |
+| `c0-` | ⏹️ stopped at cutover — copy saved after -40 failed |
 
 ---
 
@@ -13535,7 +14227,7 @@ schemabot apply -e staging
 
 #### Keyspace `cdb_resolute_sharded`
 
-**`mutes`**: ⊘ Cancelled — applied on 2 of 4 shards
+**`mutes`**: 🚫 Cancelled — applied on 2 of 4 shards
 
 ```sql
 ALTER TABLE `mutes`
@@ -13690,7 +14382,7 @@ To retry once the failure above is resolved — a new apply plans again from the
 
 To stop this schema change:
   schemabot stop apply-multi-a1b2c3d4 -e production
-A new apply can retry the failure once this one finishes or is stopped; it plans again from the live schema and runs only what is not applied yet.
+A new apply can retry the failure once this one finishes or is stopped. It plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -13807,9 +14499,6 @@ To stop this schema change:
        target payments-003
        ALTER TABLE `orders`
            MODIFY COLUMN `source` varchar(32) DEFAULT NULL;
-
-       • Targets: 1 (1 waiting for cutover)
-           ● payments-003: waiting for cutover
 
 To run the cutover for prod/payments-001:
   schemabot cutover apply-multi-a1b2c3d4 -e production
@@ -14614,7 +15303,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests from this caller; retry in 1s
+  Error: too many pull requests from this caller. Retry in 1s
 
 ```
 </details>
@@ -14629,7 +15318,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests; this server does not authenticate callers, so every client shares one request budget; retry in 1s
+  Error: too many pull requests. This server does not authenticate callers, so every client shares one request budget. Retry in 1s
 
 ```
 </details>
@@ -14644,7 +15333,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests for this database and environment; retry in 1s
+  Error: too many pull requests for this database and environment. Retry in 1s
 
 ```
 </details>
@@ -14659,10 +15348,152 @@ Content-Type: application/json
 Retry-After: 1
 
 {
-  "error": "too many pull requests for this database and environment; retry in 1s",
+  "error": "too many pull requests for this database and environment. Retry in 1s",
   "error_code": "rate_limited",
   "retry_after_seconds": 1
 }
+```
+</details>
+
+
+## Pending Drops (CLI)
+
+<details>
+<summary><a name="one-target"></a><strong>One Target</strong></summary>
+
+```
+
+Pending drops on the server that hosts orders (staging): 2 quarantined tables
+
+  20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+  20260108123000000__line_items_new
+    Source:      not recorded
+    Quarantined: 7 days ago
+    Expires:     retention ended 2026-01-15 12:30 UTC. This deployment does not drop it, so drop it by hand when you no longer need it.
+    Size:        ~0 rows, ~16.4 KB
+
+
+```
+</details>
+
+<details>
+<summary><a name="targets-that-share-a-server"></a><strong>Targets That Share A Server</strong></summary>
+
+```
+
+Pending drops on the servers that host orders (staging)
+Targets on the same server list the same tables, so a table listed under two targets is one copy.
+
+Target default/orders-eu: 1 quarantined table
+
+  20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+Target default/orders-us: 1 quarantined table
+
+  20260115133000000_refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+
+```
+</details>
+
+<details>
+<summary><a name="a-copy-other-objects-keep"></a><strong>A Copy Other Objects Keep</strong></summary>
+
+```
+
+Pending drops on the server that hosts orders (staging): 1 quarantined table
+
+  _pending_drops_20260108123000000_refunds.refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      public.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 7 days ago
+    Expires:     retention ended 2026-01-15 12:30 UTC. The objects below keep it. Remove them, and the next attempt, at 2026-01-15 14:34 UTC, drops it.
+    Kept by:     view public.refund_totals, which depends on it
+                 table _pending_drops_20260108123000000_refunds.scratch, which shares its quarantine namespace
+    Size:        ~48.2k rows, ~9.4 MB
+
+
+```
+</details>
+
+<details>
+<summary><a name="nothing-quarantined-quarantine-off"></a><strong>Nothing Quarantined, Quarantine Off</strong></summary>
+
+```
+
+No quarantined tables on the server that hosts orders (staging).
+Pending drops is off, so DROP TABLE runs as written.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-on-one-target"></a><strong>Restore On One Target</strong></summary>
+
+```
+
+Restored orders.refunds.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-that-left-targets-holding-a-copy"></a><strong>Restore That Left Targets Holding A Copy</strong></summary>
+
+```
+
+Restored orders.refunds on 2 of 3 targets.
+Not restored:
+  default/orders-002   20261208143022456_refunds   the target could not be reached
+No copy left on default/orders-004, so nothing was restored there.
+Run the same command again to restore the rest.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-run-again"></a><strong>Restore Run Again</strong></summary>
+
+```
+
+Restored orders.refunds on the last target. All 3 targets are restored.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+
+```
+</details>
+
+<details>
+<summary><a name="restore-that-renamed-nothing"></a><strong>Restore That Renamed Nothing</strong></summary>
+
+```
+
+Did not restore refunds in orders on any of the 2 targets checked.
+Not restored:
+  default/orders-001   20261208143022123_refunds   the target could not be reached
+  default/orders-002                               its copy left the quarantine after the check
+Run the same command again to restore the rest.
 ```
 </details>
 

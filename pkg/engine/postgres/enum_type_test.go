@@ -61,7 +61,7 @@ func TestEnumTypeChangesFailsClosedOnUnexpectedStatements(t *testing.T) {
 			enumLabelStatement("ALTER TYPE public.order_status ADD VALUE 'paid'"),
 		}}
 		_, err := enumTypeChanges("app", "public", report, parser)
-		require.EqualError(t, err, `plan for enum type "order_status" creates the type among 2 statements; a create is the only statement planned for a type`)
+		require.EqualError(t, err, `plan for enum type "order_status" creates the type among 2 statements. A create is the only statement planned for a type`)
 	})
 
 	t.Run("a create of another type", func(t *testing.T) {
@@ -145,7 +145,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `creating enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `creating enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 
 	t.Run("a label addition routed elsewhere is blocked", func(t *testing.T) {
@@ -156,7 +156,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 
 	t.Run("a label that does not print on one line reads as an escape string", func(t *testing.T) {
@@ -167,7 +167,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `adding label E'paid\nlate\tback\\slash' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `adding label E'paid\nlate\tback\\slash' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 }
 
@@ -202,7 +202,7 @@ func TestBlockEnumTypeWithoutAccess(t *testing.T) {
 		require.Len(t, changes, 2)
 		for _, change := range changes {
 			assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
-			assert.Equal(t, `the engine role lacks access to alter enum type "order_status"; provision with: GRANT "owner" TO "app"`, change.ModeReason)
+			assert.Equal(t, `the engine role lacks access to alter enum type "order_status". Provision with: GRANT "owner" TO "app"`, change.ModeReason)
 		}
 	})
 
@@ -214,11 +214,11 @@ func TestBlockEnumTypeWithoutAccess(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `the engine role lacks access to create enum type "order_status"; provision with: GRANT CREATE ON SCHEMA "public" TO "app"`, changes[0].ModeReason)
+		assert.Equal(t, `the engine role lacks access to create enum type "order_status". Provision with: GRANT CREATE ON SCHEMA "public" TO "app"`, changes[0].ModeReason)
 	})
 
 	t.Run("a type that is no longer an enum fails the plan", func(t *testing.T) {
-		gone := fmt.Errorf("%w: no type public.order_status; nothing was executed", preflight.ErrEnumTypeNotFound)
+		gone := fmt.Errorf("%w: no type public.order_status. Nothing was executed", preflight.ErrEnumTypeNotFound)
 		_, err := blockEnumTypeWithoutAccess(t.Context(), "app", report, executable(), false, func(context.Context) error { return gone })
 		require.ErrorIs(t, err, preflight.ErrEnumTypeNotFound)
 		assert.ErrorContains(t, err, `check access to PostgreSQL enum type "public"."order_status"`)
@@ -291,7 +291,7 @@ func TestValidateOptimisticApplyEnumValueAdd(t *testing.T) {
 		{
 			name: "a create in another schema", namespace: "billing", typeName: "order_status",
 			statement: "CREATE TYPE public.order_status AS ENUM ('new')",
-			want:      `apply PostgreSQL enum type "order_status": the planned statement names schema "public" but the apply targets schema "billing"; the target's schema route changed after planning, so plan again`,
+			want:      `apply PostgreSQL enum type "order_status": the planned statement names schema "public" but the apply targets schema "billing". The target's schema route changed after planning, so plan again`,
 		},
 		{
 			name: "an unqualified create", namespace: "public", typeName: "order_status",
@@ -306,7 +306,7 @@ func TestValidateOptimisticApplyEnumValueAdd(t *testing.T) {
 		{
 			name: "another schema", namespace: "billing", typeName: "order_status",
 			statement: "ALTER TYPE public.order_status ADD VALUE 'paid'",
-			want:      `apply PostgreSQL enum type "order_status": the planned statement names schema "public" but the apply targets schema "billing"; the target's schema route changed after planning, so plan again`,
+			want:      `apply PostgreSQL enum type "order_status": the planned statement names schema "public" but the apply targets schema "billing". The target's schema route changed after planning, so plan again`,
 		},
 		{
 			name: "an unqualified type", namespace: "public", typeName: "order_status",
@@ -345,89 +345,89 @@ func TestEnumTypeRefusals(t *testing.T) {
 			err: &enumTypeError{err: fmt.Errorf("check enum type: %w", &preflight.PrivilegeError{Tier: preflight.TierAlterInPlace,
 				Check: "pg_has_role(app, owner, 'USAGE')", Grant: `GRANT "owner" TO "app"`, Hint: "if the owner is an administrative role, transfer the type instead"})},
 			reason: "insufficient-privileges",
-			detail: `the engine role lacks access to alter enum type "order_status"; provision with: GRANT "owner" TO "app"; if the owner is an administrative role, transfer the type instead`,
+			detail: `the engine role lacks access to alter enum type "order_status". Provision with: GRANT "owner" TO "app". If the owner is an administrative role, transfer the type instead`,
 		},
 		{
 			name:   "type gone",
 			err:    &enumTypeError{err: fmt.Errorf("check enum type: %w", preflight.ErrEnumTypeNotFound)},
 			reason: "planned-object-drift",
-			detail: `"order_status" is no longer an enum type on the target; re-plan against the current schema`,
+			detail: `"order_status" is no longer an enum type on the target. Re-plan against the current schema`,
 		},
 		{
 			name: "label added after planning",
 			err: &enumTypeError{label: "paid", err: fmt.Errorf("add label: %w: %w", executor.ErrEnumLabelExists,
 				&pgconn.PgError{Code: "42710", Message: `enum label "paid" already exists`})},
 			reason: "planned-object-drift",
-			detail: `enum type "order_status" already has label 'paid', which another change added after planning; re-plan against the current schema`,
+			detail: `enum type "order_status" already has label 'paid', which another change added after planning. Re-plan against the current schema`,
 		},
 		{
 			name: "placement label renamed after planning",
 			err: &enumTypeError{label: "packed", neighbor: "shipped", err: fmt.Errorf("add label: %w: %w", executor.ErrEnumNeighborMissing,
 				&pgconn.PgError{Code: "22023", Message: `"shipped" is not an existing enum label`})},
 			reason: "planned-object-drift",
-			detail: `'packed' is placed next to label 'shipped', which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`,
+			detail: `'packed' is placed next to label 'shipped', which another change renamed or removed from enum type "order_status" after planning. Re-plan against the current schema`,
 		},
 		{
 			name: "label whose constant outgrows a plain one is cut",
 			err: &enumTypeError{label: strings.Repeat("\a", maxIdentifierLength), err: fmt.Errorf("add label: %w: %w", executor.ErrEnumLabelExists,
 				&pgconn.PgError{Code: "42710", Message: "enum label already exists"})},
 			reason: "planned-object-drift",
-			detail: `enum type "order_status" already has label E'` + strings.Repeat(`\x07`, 14) + `...', which another change added after planning; re-plan against the current schema`,
+			detail: `enum type "order_status" already has label E'` + strings.Repeat(`\x07`, 14) + `...', which another change added after planning. Re-plan against the current schema`,
 		},
 		{
 			name:   "engine invariant violated",
 			err:    &enumTypeError{err: fmt.Errorf("add label: %w", executor.ErrInvariantViolation)},
 			reason: "engine-invariant-violation",
-			detail: `the engine's safety invariants did not hold while changing enum type "order_status"; inspect the target and server logs before re-running`,
+			detail: `the engine's safety invariants did not hold while changing enum type "order_status". Inspect the target and server logs before re-running`,
 		},
 		{
 			name: "missing schema grant for a create",
 			err: &enumTypeError{create: true, err: fmt.Errorf("check creation access: %w", &preflight.PrivilegeError{Tier: preflight.TierCreateTable,
 				Check: "has_schema_privilege(app, public, 'CREATE')", Grant: `GRANT CREATE ON SCHEMA "public" TO "app"`})},
 			reason: "insufficient-privileges",
-			detail: `the engine role lacks access to create enum type "order_status"; provision with: GRANT CREATE ON SCHEMA "public" TO "app"`,
+			detail: `the engine role lacks access to create enum type "order_status". Provision with: GRANT CREATE ON SCHEMA "public" TO "app"`,
 		},
 		{
 			name:   "configured owner missing for a create",
 			err:    &enumTypeError{create: true, err: fmt.Errorf("check creation access: %w", preflight.ErrCreateOwnerNotFound)},
 			reason: "insufficient-privileges",
-			detail: `the configured table owner, which would own enum type "order_status", is not a role on the target; create the role or correct the target's table_owner, then re-plan`,
+			detail: `the configured table owner, which would own enum type "order_status", is not a role on the target. Create the role or correct the target's table_owner, then re-plan`,
 		},
 		{
 			name:   "schema missing for a create",
 			err:    &enumTypeError{create: true, err: fmt.Errorf("check creation access: %w", preflight.ErrSchemaNotFound)},
 			reason: "schema-not-found",
-			detail: `the schema that would hold enum type "order_status" does not exist on the target; create the schema first`,
+			detail: `the schema that would hold enum type "order_status" does not exist on the target. Create the schema first`,
 		},
 		{
 			name:   "name taken before the create",
 			err:    &enumTypeError{create: true, err: fmt.Errorf("verify absent: %w", preflight.ErrTypeExists)},
 			reason: "create-collision",
-			detail: `another type or a table took the name of enum type "order_status" after planning; re-plan, and if it recurs drop or rename the type or table that holds the name`,
+			detail: `another type or a table took the name of enum type "order_status" after planning. Re-plan, and if it recurs drop or rename the type or table that holds the name`,
 		},
 		{
 			name:   "name taken during the create",
 			err:    &enumTypeError{create: true, err: fmt.Errorf("create: %w", executor.ErrCreateCollision)},
 			reason: "create-collision",
-			detail: `another type or a table took the name of enum type "order_status" after planning; re-plan, and if it recurs drop or rename the type or table that holds the name`,
+			detail: `another type or a table took the name of enum type "order_status" after planning. Re-plan, and if it recurs drop or rename the type or table that holds the name`,
 		},
 		{
 			name:   "create did not produce the checked type",
 			err:    &enumTypeError{create: true, err: fmt.Errorf("create: %w", executor.ErrEnumTypeCreateMismatch)},
 			reason: "engine-invariant-violation",
-			detail: `creating enum type "order_status" did not produce the type, labels and owner the engine checked, so nothing was created; inspect the target and server logs before re-running`,
+			detail: `creating enum type "order_status" did not produce the type, labels and owner the engine checked, so nothing was created. Inspect the target and server logs before re-running`,
 		},
 		{
 			name:   "engine invariant violated during a create",
 			err:    &enumTypeError{create: true, err: fmt.Errorf("create: %w", executor.ErrInvariantViolation)},
 			reason: "engine-invariant-violation",
-			detail: `the engine's safety invariants did not hold while creating enum type "order_status"; inspect the target and server logs before re-running`,
+			detail: `the engine's safety invariants did not hold while creating enum type "order_status". Inspect the target and server logs before re-running`,
 		},
 		{
 			name:   "type name moved to another type",
 			err:    &enumTypeError{err: fmt.Errorf("add label: %w", executor.ErrEnumTypeDrift)},
 			reason: "planned-object-drift",
-			detail: `the enum type the planned statement for "order_status" names is a different type than the one checked; re-plan against the current schema`,
+			detail: `the enum type the planned statement for "order_status" names is a different type than the one checked. Re-plan against the current schema`,
 		},
 	}
 	for _, tt := range tests {
@@ -517,16 +517,16 @@ func TestEnumLabelKeptWarningsNameTheTypesSchema(t *testing.T) {
 }
 
 func TestEnumLabelKeptWarningsSpellTheLabelAndTypeAsWritten(t *testing.T) {
-	report := pgplan.Report{Schema: "public", Type: "review; state", Advisories: []schemadiff.Advisory{
-		{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "in; review"},
+	report := pgplan.Report{Schema: "public", Type: "review. State", Advisories: []schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "in. Review"},
 		{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "line\nbreak"},
 	}}
 	warnings := enumLabelKeptWarnings("app", "public", report)
 	require.Len(t, warnings, 2)
-	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label 'in; review' stays on enum type "public"."review; state", and rows can still hold it. Remove it from any code that still writes it`, warnings[0].Message)
-	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label E'line\nbreak' stays on enum type "public"."review; state", and rows can still hold it. Remove it from any code that still writes it`, warnings[1].Message)
+	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label 'in. Review' stays on enum type "public"."review. State", and rows can still hold it. Remove it from any code that still writes it`, warnings[0].Message)
+	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label E'line\nbreak' stays on enum type "public"."review. State", and rows can still hold it. Remove it from any code that still writes it`, warnings[1].Message)
 	for _, w := range warnings {
-		assert.Equal(t, "review; state", w.Table)
+		assert.Equal(t, "review. State", w.Table)
 		assert.Equal(t, linterEnumLabelKept, w.Linter)
 		assert.Equal(t, "warning", w.Severity)
 	}

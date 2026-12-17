@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // LogEntryData is one apply log line rendered into the recent-logs section of
@@ -297,7 +298,7 @@ func formatLogEntryLine(entry LogEntryData) string {
 // comment error sanitizer.
 func sanitizeLogText(text string) string {
 	text = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(text)
-	text = presentation.StripControlText(text)
+	text = ui.StripControlText(text)
 	text = presentation.RedactRowValues(text)
 	for strings.Contains(text, "```") {
 		text = strings.ReplaceAll(text, "```", "`` `")

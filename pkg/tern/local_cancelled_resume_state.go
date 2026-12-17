@@ -134,6 +134,6 @@ func (c *LocalClient) recordReclaimResult(ctx context.Context, apply *storage.Ap
 		c.logger.Warn("the cancelled schema change's work was left in place",
 			append(apply.LogAttrs(), "kept", result.Kept, "reason", result.KeptReason)...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-			fmt.Sprintf("Left in place because %s: %s", result.KeptReason, strings.Join(result.Kept, ", ")), "", "")
+			fmt.Sprintf("Left %s in place, because %s", strings.Join(result.Kept, ", "), result.KeptReason), "", "")
 	}
 }

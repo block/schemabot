@@ -399,6 +399,7 @@ ignore_namespaces:
 - Ignored namespaces are excluded from plans, applies, and merge-gate checks. This applies to both the GitHub PR flow and the CLI (`schemabot plan` / `schemabot apply` read the same `schemabot.yaml`).
 - `{env}` and legacy `$ENV` substitution apply to entries the same way they apply to directory names: `fixtures_{env}` ignores the `fixtures_staging` namespace when planning for staging.
 - Matching is exact and case-sensitive. An entry that matches no namespace directory excludes nothing; the plan proceeds and the unmatched entry is reported (a CLI warning, a server-side log) so a typo or stale entry is visible.
+- An entry for a namespace SchemaBot managed whose directory is gone matches no directory, but it keeps that namespace's live tables out of the "no longer managed" notice. The plan names such namespaces, so the CLI does not warn about their entries.
 - Ignoring every namespace in the schema root is an error: the plan fails rather than reconciling an empty desired state.
 - Ignoring a namespace does not exempt the directory from layout validation; a schema root mixing flat files and subdirectories is still rejected.
 
@@ -429,8 +430,8 @@ a live table that no schema file declares is in every namespace's live schema at
 once, and the deleted file that said which namespace held it is no longer in the
 request. SchemaBot cannot place the `DROP TABLE` in a namespace, so the plan
 fails with an error that names the table, the namespaces and the database. To
-drop it, keep that database's schema files in one namespace directory, or have a
-SchemaBot operator switch the target to a namespace-free DSN. With a single
+drop it, keep that database's schema files in one namespace directory, or ask
+whoever runs SchemaBot to switch the target to a namespace-free DSN. With a single
 namespace, the drop belongs to it and is planned like any other drop.
 
 ## Ignoring Tables
@@ -534,6 +535,14 @@ leaves `_` tables out without disclosing them, and does not skip archive
 tables. The PR comment and CLI name the first 50 tables of a group and count
 the rest.
 
+Namespaces that withhold the same tables for the same reason share one line,
+so a sharded database whose every shard holds an ignored table reads
+`` ℹ️ Tables in 8 namespaces (`app_01`, `app_02`, `app_03`, and 5 more) excluded by `ignore_tables`: … ``.
+The line names up to three namespaces. When it counts more, the PR comment
+lists every one in a collapsed block beneath it, and the CLI prints them on
+the next line. A namespace SchemaBot no longer manages keeps its own line,
+since that line ends with the way forward for that namespace.
+
 A schema file that declares a live table one of these conventions skips is
 refused on MySQL, naming the table: the planner never sees the live table, so
 it would propose creating a table that already exists.
@@ -563,8 +572,9 @@ statement shows in the PR plan comment and in `plan` and `apply` output like any
 other drop, and the drop is listed under unsafe changes, so it needs the same
 consent as any other drop (`--allow-unsafe`). On a deployment with
 [pending drops](pending-drops.md) enabled, the apply moves the table into
-`_pending_drops` rather than dropping it outright, so it can be recovered until
-the retention period ends.
+`_pending_drops` on MySQL, or into a quarantine schema of its own on
+PostgreSQL, rather than dropping it outright, so it can be recovered until the
+retention period ends.
 
 An entry that names no table on the target plans nothing, and the PR plan
 comment and `plan` and `apply` output say so, one line per entry:
@@ -585,7 +595,10 @@ The same rule holds across the targets of an environment that rolls out to
 several. Every target is planned with the same list, so an entry is listed
 only when no target has the table. While one target still has it and plans
 its drop, the entry is not listed. If a target could not be planned, no entry
-is listed, since what that target holds is unknown.
+is listed, since what that target holds is unknown. The line on such a plan
+says no target has the table:
+
+> ⚠️ `drop_tables` entry `_events_olds` names no table on any target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.
 
 ### Rules
 

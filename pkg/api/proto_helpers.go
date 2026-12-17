@@ -310,6 +310,7 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 	httpResp.ExistingCopies = existingCopiesFromProto(resp.ExistingCopies)
 	httpResp.ExemptTables = exemptTablesFromProto(resp.ExemptTables)
 	httpResp.UnmatchedDropTables = resp.GetUnmatchedDropTables()
+	httpResp.IgnoredManagedNamespaces = resp.GetIgnoredManagedNamespaces()
 
 	return httpResp
 }
@@ -541,6 +542,7 @@ func protoShardPlansToStorage(shards []*ternv1.ShardPlan) ([]storage.ShardPlan, 
 		sp := storage.ShardPlan{
 			Shard:     shardName,
 			Namespace: namespace,
+			Placement: strings.TrimSpace(shard.Placement),
 		}
 		// Carry the shard's own changes so the apply-create fan-out can build
 		// per-shard tasks from per-shard DDL. This is remote/untrusted data-plane

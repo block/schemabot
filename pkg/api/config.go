@@ -34,6 +34,7 @@ import (
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/secrets"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/spirit/pkg/dbconn"
 	"gopkg.in/yaml.v3"
 )
@@ -228,13 +229,14 @@ type ServerConfig struct {
 	// SchemaBot checks.
 	SkipUnrequiredBranches bool `yaml:"skip_unrequired_branches,omitempty"`
 
-	// PendingDrops configures the pending drops quarantine for MySQL/Spirit
-	// databases. When enabled, DROP TABLE statements rename the table into the
-	// _pending_drops database instead of dropping it, and the background cleaner
-	// removes it once the retention period expires. The quarantine is off by
-	// default: enable it only on a deployment whose cleaner can reach its own
-	// targets, because a quarantine no cleaner reaps grows on the target server
-	// forever.
+	// PendingDrops configures the pending drops quarantine for MySQL and
+	// PostgreSQL databases. When enabled, DROP TABLE statements move the table
+	// into the _pending_drops database on MySQL, or into a quarantine schema of
+	// its own on PostgreSQL, instead of dropping it. The control plane's pending
+	// drops drivers drop a copy once the retention period expires. The
+	// quarantine is off by default: enable it only on a deployment whose
+	// control plane expires its copies, because a quarantine nothing empties
+	// grows on the target server forever.
 	PendingDrops PendingDropsConfig `yaml:"pending_drops,omitempty"`
 
 	// BranchReconcile configures the reaper pass that finds PlanetScale
@@ -291,16 +293,18 @@ type ServerConfig struct {
 	// for every repository this server manages. Unset or true uses the
 	// delete-based policy: a superseded plan comment no apply ever acted on is
 	// deleted from the PR timeline (its storage row survives for triage), and
-	// a superseded comment whose head an apply owns is minimized so the record
-	// stays expandable. False keeps the minimize-based policy: superseded
-	// unactioned comments are minimized and apply-owned comments stay fully
+	// a superseded comment an apply acted on is minimized so the record stays
+	// expandable. False keeps the minimize-based policy: superseded unactioned
+	// comments are minimized and comments an apply acted on stay fully
 	// expanded.
 	//
-	// "Unactioned" means no apply ran from the comment's head — it says
-	// nothing about human engagement. Deletion is irreversible where
-	// minimizing is not: the comment's reactions are lost and any permalink
-	// to it (in chat, tickets, or other PRs) breaks, and the surviving
-	// storage row keeps the comment's identifiers, not its rendered body.
+	// "Unactioned" means no apply ran from the comment's head, and none ran
+	// at a later head while the comment was still the plan the PR showed for
+	// the apply's environment — it says nothing about human engagement.
+	// Deletion is irreversible where minimizing is not: the comment's
+	// reactions are lost and any permalink to it (in chat, tickets, or other
+	// PRs) breaks, and the surviving storage row keeps the comment's
+	// identifiers, not its rendered body.
 	DeleteUnactionedPlanComments *bool `yaml:"delete_unactioned_plan_comments,omitempty"`
 }
 
@@ -362,25 +366,28 @@ type RateLimitBudgetConfig struct {
 	Burst int `yaml:"burst,omitempty"`
 }
 
-// PendingDropsConfig configures the pending drops quarantine for MySQL/Spirit
-// databases.
+// PendingDropsConfig configures the pending drops quarantine for MySQL and
+// PostgreSQL databases.
 type PendingDropsConfig struct {
 	// Enabled controls the quarantine.
 	// Defaults to false when not configured (nil = disabled), so a DROP TABLE
 	// executes as written.
 	Enabled *bool `yaml:"enabled"`
 
-	// CleanupEnabled controls whether this server process starts the background
-	// cleaner. Defaults to true when the quarantine is enabled. Set this to false
-	// on frequently redeployed executors when another deployment owns cleanup.
+	// CleanupEnabled is retired. It once turned off a background cleaner that
+	// no longer exists: the control plane's drivers expire every copy it
+	// records. Set to true it is ignored with a warning. Set to false on a
+	// deployment whose expiry drops, it fails startup, since ignoring it would
+	// drop copies the operator chose to keep.
 	CleanupEnabled *bool `yaml:"cleanup_enabled"`
 
-	// Retention is how long quarantined tables are kept before the cleaner
-	// drops them permanently, as a Go duration string (e.g. "168h").
-	// Defaults to 7 days.
+	// Retention is how long quarantined tables are kept before the control
+	// plane's drivers drop them permanently, as a Go duration string (e.g.
+	// "168h"). Defaults to 7 days, and may not be shorter than
+	// MinPendingDropsRetention.
 	Retention string `yaml:"retention,omitempty"`
 
-	// DryRun makes the cleaner log the tables it would drop without dropping
+	// DryRun makes the drivers log the tables they would drop without dropping
 	// them. The quarantine itself is unaffected.
 	DryRun bool `yaml:"dry_run,omitempty"`
 }
@@ -630,25 +637,38 @@ func (c SupportChannelConfig) Enabled() bool {
 // PendingDropsEnabled reports whether the pending drops quarantine is enabled.
 // Defaults to false when not configured.
 //
-// Quarantine and reaping are one feature, and a deployment gets both or
-// neither. Defaulting the quarantine on made every deployment rename dropped
-// tables into a schema on the target server, while reaping them required a
-// cleaner reaching that same server, so a deployment that quarantined but could
-// not reap accumulated tables on its targets with nothing scheduled to remove
-// them. Off by default keeps the two halves from being enabled independently:
-// turning the quarantine on is a deliberate statement that this deployment
-// reaps its own targets.
+// Quarantine and expiry are one feature, and a deployment gets both or
+// neither. Defaulting the quarantine on would make every deployment rename
+// dropped tables into a schema on the target server, and an embedder that
+// never runs the pending drops drivers would accumulate them with nothing
+// scheduled to remove them. Off by default makes turning the quarantine on a
+// deliberate statement that this deployment expires its own copies.
 func (c *ServerConfig) PendingDropsEnabled() bool {
 	return c.PendingDrops.Enabled != nil && *c.PendingDrops.Enabled
 }
 
-// PendingDropsCleanupEnabled reports whether this process should run the
-// pending drops cleaner. The cleaner never runs when the quarantine is disabled.
-func (c *ServerConfig) PendingDropsCleanupEnabled() bool {
-	if !c.PendingDropsEnabled() {
-		return false
+// PendingDropsExpiry reports what this deployment does with an expired copy a
+// control plane recorded, on any target it executes against, as one of the
+// tern.PendingDropsCleanup values: off when the quarantine is off, dry run when
+// it is configured, and otherwise drops.
+func (c *ServerConfig) PendingDropsExpiry() string {
+	switch {
+	case !c.PendingDropsEnabled():
+		return tern.PendingDropsCleanupOff
+	case c.PendingDrops.DryRun:
+		return tern.PendingDropsCleanupDryRun
+	default:
+		return tern.PendingDropsCleanupDrops
 	}
-	return c.PendingDrops.CleanupEnabled == nil || *c.PendingDrops.CleanupEnabled
+}
+
+// retiredCleanupKeepsCopies reports whether the config still sets the retired
+// pending_drops.cleanup_enabled to false on a deployment whose expiry drops.
+// The key once kept that deployment from dropping any copy, so ignoring it
+// would quietly turn the operator's choice to keep copies into drops.
+func (c *ServerConfig) retiredCleanupKeepsCopies() bool {
+	cleanup := c.PendingDrops.CleanupEnabled
+	return cleanup != nil && !*cleanup && c.PendingDropsExpiry() == tern.PendingDropsCleanupDrops
 }
 
 // PendingDropsRetention returns the configured retention for quarantined
@@ -661,11 +681,20 @@ func (c *ServerConfig) PendingDropsRetention() (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("parse pending_drops.retention %q: %w", c.PendingDrops.Retention, err)
 	}
-	if d <= 0 {
-		return 0, fmt.Errorf("pending_drops.retention must be positive, got %q", c.PendingDrops.Retention)
+	if d < MinPendingDropsRetention {
+		return 0, fmt.Errorf("pending_drops.retention must be at least %s, got %q", MinPendingDropsRetention, c.PendingDrops.Retention)
 	}
 	return d, nil
 }
+
+// MinPendingDropsRetention bounds pending_drops.retention from below. Drivers
+// look for expired copies once per PendingDropsClaimInterval, so the poll must
+// not be longer than this minimum: a shorter retention would expire no copy
+// sooner. The minimum is its own value, not the poll's, so changing the poll
+// never rejects a retention that a deployment already runs with. A retention
+// this short lets a test watch a copy expire; a deployment keeps a retention
+// long enough for an operator to notice a wrong drop and restore it.
+const MinPendingDropsRetention = time.Minute
 
 // Default pull budgets, sized to what a pull actually costs.
 //
@@ -2830,6 +2859,10 @@ func (c *ServerConfig) Validate() error {
 		if _, err := c.PendingDropsRetention(); err != nil {
 			return err
 		}
+	}
+	if c.retiredCleanupKeepsCopies() {
+		return errors.New("pending_drops.cleanup_enabled is false, but nothing reads that key now, so expired copies would be dropped. " +
+			"To keep them, set pending_drops.dry_run to true, or set pending_drops.enabled to false to turn the quarantine off. Then delete cleanup_enabled")
 	}
 	if c.BranchReconcile.Enabled {
 		if _, err := c.BranchReconcileGrace(); err != nil {

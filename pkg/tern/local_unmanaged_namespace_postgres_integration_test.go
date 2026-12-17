@@ -135,6 +135,9 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 	silent := plan(map[string]*ternv1.SchemaFiles{"keep": keep}, []string{"ns85"}, []string{"ns86"})
 	assert.Empty(t, silent.Changes)
 	assert.Empty(t, unmanaged(silent), "a namespace the config ignores, or a targets entry leaves unselected, draws no notice whether or not its directory exists")
+	assert.Equal(t, []string{"ns85"}, silent.GetIgnoredManagedNamespaces(),
+		"the plan names the ignored namespace it kept out of the notice, so the ignore_namespaces entry for it is not reported as excluding nothing")
+	assert.Empty(t, gone.GetIgnoredManagedNamespaces(), "nothing is kept out when nothing is ignored")
 
 	// A targets entry that selects namespaces leaves the others to another
 	// target, whether or not their directories exist: only a selected namespace

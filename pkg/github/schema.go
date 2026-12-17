@@ -117,15 +117,9 @@ func (ic *InstallationClient) CreateSchemaRequestForConfig(ctx context.Context, 
 			"repo", repo, "pr", pr, "database", config.Database, "environment", environment,
 			"schema_root", schemaRoot, "ignored_namespaces", ignoredNamespaces)
 	}
-	// A configured entry that removed nothing is a typo, a case mismatch, or a
-	// stale entry for a deleted directory — the namespace it names is being
-	// fully reconciled, so surface it rather than letting the config imply an
-	// exclusion that is not happening.
-	if unmatched := schema.UnmatchedIgnoreEntries(config.IgnoreNamespaces, environment, ignoredNamespaces); len(unmatched) > 0 {
-		ic.logger.Warn("ignore_namespaces entries matched no namespace and excluded nothing",
-			"repo", repo, "pr", pr, "database", config.Database, "environment", environment,
-			"schema_root", schemaRoot, "unmatched_entries", unmatched)
-	}
+	// An entry that removed no directory can still keep a retired namespace's
+	// live tables out of the plan, which only the plan can tell, so an entry
+	// that excluded nothing is logged once the plan is known.
 	prFiles, err := ic.FetchPRFiles(ctx, repo, pr)
 	if err != nil {
 		return nil, fmt.Errorf("fetch changed files for %s#%d: %w", repo, pr, err)

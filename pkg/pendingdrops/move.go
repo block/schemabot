@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 )
 
@@ -24,6 +23,10 @@ type QuarantinedTable struct {
 	TableName        string
 	QuarantineSchema string
 	QuarantineTable  string
+	// DropID is the copy's drop identifier, set once the quarantine log
+	// records the move. It is empty for a move the log does not record, and
+	// for a record written before drop identifiers existed.
+	DropID string
 }
 
 // MoveTable quarantines a table by renaming it into the _pending_drops
@@ -31,8 +34,7 @@ type QuarantinedTable struct {
 // _pending_drops database when missing. Returns the quarantine table name.
 //
 // RENAME TABLE is atomic and metadata-only, so the move is fast regardless of
-// table size and the data is preserved until the cleaner's retention period
-// expires.
+// table size and the data is preserved until the retention period expires.
 func MoveTable(ctx context.Context, db *sql.DB, logger *slog.Logger, schemaName, tableName string, now time.Time) (string, error) {
 	moved, err := MoveTables(ctx, db, logger, []TableMove{{SchemaName: schemaName, TableName: tableName}}, now)
 	if err != nil {
@@ -52,24 +54,25 @@ func MoveTables(ctx context.Context, db *sql.DB, logger *slog.Logger, tables []T
 	if err != nil {
 		return nil, err
 	}
-	if err := MoveTablesTo(ctx, db, logger, moved); err != nil {
+	if _, err := Quarantine(ctx, db, logger, "", moved, now); err != nil {
 		return nil, err
 	}
 	return moved, nil
 }
 
-// MoveTablesTo renames each source table to the quarantine destination chosen
-// for it by Destinations, in a single atomic RENAME TABLE statement. A caller
-// that must know the destinations before the rename is issued, because the
-// rename may complete on the server after the client has given up on it (the
-// process can exit mid-rename, or a cancel can fail to confirm that the rename
-// ended), computes them with Destinations, records them, and then calls this.
-func MoveTablesTo(ctx context.Context, db *sql.DB, logger *slog.Logger, moved []QuarantinedTable) error {
+// moveTablesTo renames each source table to the quarantine destination chosen
+// for it by Destinations, in a single atomic RENAME TABLE statement, on s, the
+// session that holds the cleanup lock. A caller that must know the
+// destinations before the rename is issued, because the rename may complete on
+// the server after the client has given up on it (the process can exit
+// mid-rename, or a cancel can fail to confirm that the rename ended), computes
+// them with Destinations and records them before calling this.
+func moveTablesTo(ctx context.Context, s *lockedSession, moved []QuarantinedTable) error {
 	if len(moved) == 0 {
 		return nil
 	}
 
-	if err := dbconn.ExecKillOnCancel(ctx, db, logger, "CREATE DATABASE IF NOT EXISTS %n", Database); err != nil {
+	if err := s.exec(ctx, "CREATE DATABASE IF NOT EXISTS %n", Database); err != nil {
 		return fmt.Errorf("create %s database: %w", Database, err)
 	}
 
@@ -79,13 +82,28 @@ func MoveTablesTo(ctx context.Context, db *sql.DB, logger *slog.Logger, moved []
 	}
 	// Both statements can wait for a metadata lock. A cancel ends each on the
 	// server before returning, so neither takes effect after the caller gave
-	// up; an error wrapping dbconn.ErrCancelledStatementMayStillRun means that
-	// could not be confirmed.
-	if err := dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(renameSQL)); err != nil {
-		return fmt.Errorf("rename tables to pending drops (query = %s): %w", renameSQL, err)
+	// up. The rename's wait is bounded too: it holds the server lock while it
+	// waits, so a transaction that never ends on a source table would
+	// otherwise keep every settle, restore, drop and other move on the server
+	// waiting with it.
+	err = s.withLockWait(ctx, moveRenameLockWait, func() error {
+		return s.exec(ctx, "%r", sqlescape.RawSQL(renameSQL))
+	})
+	if err != nil {
+		return fmt.Errorf("rename tables to pending drops after waiting up to %s for their metadata locks (query = %s): %w",
+			moveRenameLockWait, renameSQL, err)
 	}
 	return nil
 }
+
+// moveRenameLockWait bounds how long a move's rename waits for the metadata
+// locks of its source tables. It is longer than a settle, restore or drop
+// waits for the cleanup lock (restoreLockWait), so a rename that is only
+// briefly queued still lands while a settle that arrives meanwhile is
+// refused. It is short enough that a stuck rename frees the lock, leaving its
+// tables where they were, well before another move gives up waiting for it
+// (moveLockWait).
+var moveRenameLockWait = 30 * time.Second
 
 // Destinations returns the quarantine destination for each source table,
 // stamped with now. It touches no database, so the same tables and now always

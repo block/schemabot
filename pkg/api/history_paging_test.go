@@ -96,17 +96,17 @@ func TestHandleDatabaseHistoryRefusesAPageFromAnotherListing(t *testing.T) {
 		"unknown apply": {
 			database: "orders",
 			query:    url.Values{"starting_after": {"apply-missing"}},
-			want:     "starting_after apply apply-missing does not exist; pass the last apply ID from the previous page",
+			want:     "starting_after apply apply-missing does not exist. Pass the last apply ID from the previous page",
 		},
 		"another environment": {
 			database: "orders",
 			query:    url.Values{"environment": {"production"}, "starting_after": {"apply-20"}},
-			want:     "starting_after apply apply-20 is in environment staging, not production; repeat the previous page's filters",
+			want:     "starting_after apply apply-20 is in environment staging, not production. Repeat the previous page's filters",
 		},
 		"another database": {
 			database: "billing",
 			query:    url.Values{"starting_after": {"apply-20"}},
-			want:     "starting_after apply apply-20 is for database orders, not billing; repeat the previous page's filters",
+			want:     "starting_after apply apply-20 is for database orders, not billing. Repeat the previous page's filters",
 		},
 		"limit not a number": {
 			database: "orders",

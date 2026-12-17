@@ -251,7 +251,7 @@ func TestPlanWithEngineReadsAppliedHistoryOnlyForPostgres(t *testing.T) {
 
 func managedAmong(t *testing.T, history *appliedHistory, namespaces, ignored, unselected, selected []string) []string {
 	t.Helper()
-	got, err := history.Managed(t.Context(), namespaces, ignored, unselected, selected)
+	got, _, err := history.Managed(t.Context(), namespaces, ignored, unselected, selected)
 	require.NoError(t, err)
 	return got
 }
@@ -277,6 +277,12 @@ func TestAppliedHistoryManagedCountsCompletedAppliesOnly(t *testing.T) {
 	assert.Equal(t, []string{"applied"}, managedAmong(t, applied, []string{"applied", "failed", "never_seen"}, nil, nil, nil))
 	assert.Empty(t, managedAmong(t, applied, []string{"applied"}, []string{"applied"}, nil, nil), "an ignored namespace is left alone")
 	assert.Empty(t, managedAmong(t, applied, []string{"applied"}, nil, []string{"applied"}, nil), "an unselected namespace is left alone")
+
+	managed, ignoredManaged, err := applied.Managed(t.Context(), []string{"applied", "failed", "never_seen"}, []string{"applied", "failed", "never_seen"}, nil, nil)
+	require.NoError(t, err)
+	assert.Empty(t, managed)
+	assert.Equal(t, []string{"applied"}, ignoredManaged,
+		"an ignored namespace a completed apply addressed is reported as kept out, so its ignore_namespaces entry excludes something")
 }
 
 // A namespace the engine names under its physical schema is looked up under the
@@ -295,6 +301,10 @@ func TestAppliedHistoryManagedReadsARemappedNamespaceUnderItsCanonicalName(t *te
 
 	assert.Equal(t, []string{"orders_tenant_7"}, managedAmong(t, applied, []string{"orders_tenant_7", "orders", "public"}, nil, nil, nil))
 	assert.Empty(t, managedAmong(t, applied, []string{"orders_tenant_7"}, []string{"orders"}, nil, nil), "the config names the canonical namespace, not the physical schema")
+
+	_, ignoredManaged, err := applied.Managed(t.Context(), []string{"orders_tenant_7"}, []string{"orders"}, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"orders_tenant_7"}, ignoredManaged, "the config names the canonical namespace, and the engine is answered with its physical schema")
 }
 
 // The target's selection is part of the policy: a namespace the entry does not
@@ -323,8 +333,8 @@ func TestPlanWithEnginePassesTheWholePolicyToTheManagedLookup(t *testing.T) {
 	completed := time.Now()
 	var got []string
 	eng := fakePlanEngine{planFn: func(ctx context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
-		var err error
-		got, err = req.NamespacesManaged(ctx, []string{"removed", "ignored", "configured", "other_target", "elsewhere"})
+		answer, err := req.NamespacesManaged(ctx, []string{"removed", "ignored", "configured", "other_target", "elsewhere"})
+		got = answer.Managed
 		return &engine.PlanResult{NoChanges: true}, err
 	}}
 	names := []string{"removed", "ignored", "other_target", "configured"}
@@ -415,4 +425,23 @@ func TestAppliedHistoryIgnoresAppliesOfAnotherDeployment(t *testing.T) {
 	require.NotNil(t, applied)
 
 	assert.Equal(t, []string{"here"}, managedAmong(t, applied, []string{"here", "elsewhere"}, nil, nil, nil))
+}
+
+// On a target that maps canonical namespaces to physical schemas, the plan
+// names each namespace ignore_namespaces kept out by the canonical name its
+// ignore_namespaces entry uses, in name order.
+func TestCanonicalizePlanResultNamesIgnoredManagedNamespacesCanonically(t *testing.T) {
+	client := &LocalClient{
+		config: LocalConfig{
+			Database:        "testapp",
+			Type:            storage.DatabaseTypePostgres,
+			SchemaOverrides: map[string]string{"orders": "orders_tenant_7", "billing": "billing_tenant_7"},
+		},
+		logger: slog.Default(),
+	}
+	result := &engine.PlanResult{IgnoredManagedNamespaces: []string{"orders_tenant_7", "billing_tenant_7"}}
+
+	require.NoError(t, client.canonicalizePlanResult(result))
+
+	assert.Equal(t, []string{"billing", "orders"}, result.IgnoredManagedNamespaces)
 }

@@ -26,15 +26,19 @@ type TableProgressData struct {
 	// ContinuesStep marks a row after the first of a step that runs several
 	// statements as one transaction. It shares the first row's state, and
 	// the step's progress and lock waits render only on that first row.
-	ContinuesStep   bool
-	Namespace       string
-	TableName       string
-	DDL             string
-	Status          string // canonical lowercase: "pending", "running", "completed", etc.
-	RowsCopied      int64
-	RowsTotal       int64
-	PercentComplete int
-	ETASeconds      int64
+	ContinuesStep bool
+	// StatementOmitted marks a table waiting for the cutover while another
+	// table is still in flight, which leaves its statement out
+	// (presentation.OmittedStatements). writeTableProgressSection sets it.
+	StatementOmitted bool
+	Namespace        string
+	TableName        string
+	DDL              string
+	Status           string // canonical lowercase: "pending", "running", "completed", etc.
+	RowsCopied       int64
+	RowsTotal        int64
+	PercentComplete  int
+	ETASeconds       int64
 	// EstimatedBytes is the table's on-disk size when it was planned, shown
 	// beside the row counts. Nil when the plan had no estimate.
 	EstimatedBytes *int64
@@ -65,6 +69,11 @@ type TableProgressData struct {
 	// Started reports that the engine began the table's change: its task
 	// left the queue, whether or not it reported rows before it settled.
 	Started bool
+
+	// Quarantine is the copy the deployment kept of a dropped table's rows,
+	// noted under the table's statement in a summary. Nil for every row whose
+	// statement kept no copy.
+	Quarantine *QuarantinedCopy
 
 	// ErrorMessage is the task's last error. Rendered for states where the
 	// per-table error explains what the user is seeing (e.g. a retrying or
@@ -166,6 +175,10 @@ type ShardProgressData struct {
 	// ahead with no total reported, so a queued target says how much it will
 	// copy.
 	PlannedRows *int64
+	// Throttled reports that the engine's throttler is pausing this shard,
+	// and ThrottleReason names the signal, as the CLI's shard line does.
+	Throttled      bool
+	ThrottleReason string
 }
 
 // part is the shard or target as the shared part listing reads it.
@@ -173,7 +186,10 @@ func (m ShardProgressData) part() presentation.Part {
 	return presentation.Part{
 		Name: m.Shard, Status: m.Status, PercentComplete: m.PercentComplete, RowsCopied: m.RowsCopied, RowsTotal: m.RowsTotal,
 		ChecksumRowsChecked: m.ChecksumRowsChecked, ChecksumRowsTotal: m.ChecksumRowsTotal,
-		PlannedRows: m.PlannedRows,
+		PlannedRows: m.PlannedRows, Throttled: m.Throttled,
+		// The reason is the engine's text, so it is escaped for the PR
+		// comment as the table's throttle note escapes it.
+		ThrottleReason: engineReasonMarkdown(strings.Join(strings.Fields(m.ThrottleReason), " ")),
 	}
 }
 
@@ -739,26 +755,38 @@ func writeCutoverSummary(sb *strings.Builder, tables []TableProgressData) {
 }
 
 // runningPercentText is the percent the progress summary shows beside its
-// running count, or "" when there is none to show truthfully. One running table
-// shows its own percent. Several show the rows copied over the rows to copy
-// across all of them, so the figure does not depend on the order the tables are
-// listed in. When any of them has no row total yet the rows cannot be weighed
+// running count, or "" when there is none to show truthfully. The figure is the
+// rows copied over the rows to copy across the running tables, so it does not
+// depend on the order the tables are listed in. A table whose copy has not moved
+// a row yet counts as none copied, whatever percent its engine reports, so the
+// summary agrees with that table's row, which reads as starting its copy. When
+// no rows have moved at all there is no percent to show.
+//
+// When any running table has no row total yet the rows cannot be weighed
 // against each other, so no percent is shown. That includes a table with no
 // rows copied and no total: it may be empty, or its estimate may not have
 // arrived, and a read cannot tell which, so leaving it out could overstate the
-// progress of the others.
+// progress of the others. A lone running table with no row total shows a
+// percent only when its own line does: a concurrent index build that is not
+// waiting on another session's lock shows the build's percent, as its line
+// does, and any other such table shows none, since its line reads as running
+// with no figure. work is the apply's build work, which only a table that
+// does not continue an earlier step reads.
 //
 // The figure covers only the tables running at this render. It moves when a
 // table joins or leaves that set, so it can fall between polls, for example
 // when a nearly finished table moves on to checksumming; it is not a
 // monotonic progress bar for the apply.
-func runningPercentText(running []TableProgressData) string {
-	if len(running) == 1 {
+func runningPercentText(running []TableProgressData, work apitypes.BuildWork) string {
+	if len(running) == 1 && running[0].RowsTotal <= 0 {
 		t := running[0]
-		if ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied) == 0 {
+		if t.ContinuesStep {
+			work = apitypes.BuildWork{}
+		}
+		if !work.IsConcurrentIndexBuild() || work.HolderWait.Waiting() {
 			return ""
 		}
-		return ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal)
+		return ui.IndexBuildPercentText(t.PercentComplete, work)
 	}
 
 	var copied, total int64
@@ -779,7 +807,7 @@ func runningPercentText(running []TableProgressData) string {
 // For multi-table applies, shows "X/N complete · Y running (Z%) · ..." at a glance.
 // For single-table applies, the summary is skipped — the header and progress bar
 // already communicate the state, making the summary line redundant.
-func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
+func writeProgressSummary(sb *strings.Builder, tables []TableProgressData, work apitypes.BuildWork) {
 	total := len(tables)
 	if total <= 1 {
 		return
@@ -857,7 +885,7 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		}
 		if runningEstimateExceeded {
 			label += " (finalizing copy)"
-		} else if pct := runningPercentText(runningTables); pct != "" {
+		} else if pct := runningPercentText(runningTables, work); pct != "" {
 			label += fmt.Sprintf(" (%s)", pct)
 		}
 		parts = append(parts, label)
@@ -953,7 +981,7 @@ func writeVSchemaStatusWithin(sb *strings.Builder, changes []apitypes.VSchemaCha
 	}
 	sb.WriteString("\n### VSchema\n\n")
 	for _, c := range changes {
-		fmt.Fprintf(sb, "**%s**: %s\n\n", inlineCode(c.Namespace), ui.VSchemaStatusLabel(c.Status))
+		fmt.Fprintf(sb, "**%s**: %s\n\n", ui.CodeSpan(c.Namespace), ui.VSchemaStatusLabel(c.Status))
 		if c.Diff != "" {
 			writeVSchemaDiffFence(sb, c.Diff, budget)
 		}
@@ -975,29 +1003,44 @@ func vschemaDiffBudgetFor(changes []apitypes.VSchemaChange) int {
 
 // writeTableProgressSection writes the per-row progress breakdown, grouped by
 // namespace so the operator can see which schema (MySQL) or keyspace
-// (Vitess/PlanetScale, Strata) each table belongs to. Within a namespace, rows
-// are ordered by sortProgressRows: failed and halted first, then active/running,
-// then pending, then completed last, with a table's rows kept together.
+// (Vitess/PlanetScale, Strata) each table belongs to. Rows are ordered by
+// sortProgressRows across every namespace before they are grouped: failed and
+// halted first, then active/running, then pending, then completed last, with a
+// table's rows kept together. A namespace therefore leads with its most urgent
+// table and the namespaces follow in that order, as the CLI lists them, so a
+// keyspace of tables waiting for cutover never sits above the one still copying.
 func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData, budget *ddlBlockBudget) {
 	// During the resume window the per-table percents are indeterminate (the data
 	// plane has not reported continuation vs fresh copy yet), so the aggregate
 	// running-percent summary would surface stale pre-stop numbers. The per-table
 	// "Resuming…" lines below convey state without it.
 	if data.State != state.Apply.Resuming {
-		writeProgressSummary(sb, data.Tables)
+		writeProgressSummary(sb, data.Tables, data.BuildWork)
 	}
 	sb.WriteString("\n")
 
 	dialect := dialectForEngine(data.Engine, data.ApplyID)
 
-	for _, group := range groupTablesByNamespace(data.Tables) {
+	rows := sortProgressRows(data.Tables)
+	statuses := make([]string, len(rows))
+	for i, table := range rows {
+		statuses[i] = table.Status
+	}
+	// The comment is one section: a rollout renders each member's comment
+	// from that member's own tables.
+	statementsOmitted := presentation.OmittedStatements(statuses, func(int) string { return "" })
+	for i := range rows {
+		rows[i].StatementOmitted = statementsOmitted[i]
+	}
+
+	for _, group := range groupTablesByNamespace(rows) {
 		// Label the group by namespace when one is set. The bold metadata-style
 		// header and the row block below it stand in for a generic section header.
 		if group.namespace != "" {
-			fmt.Fprintf(sb, "**%s %s**\n\n", namespaceLabel(data.Engine), inlineCode(group.namespace))
+			fmt.Fprintf(sb, "**%s %s**\n\n", namespaceLabel(data.Engine), ui.CodeSpan(group.namespace))
 		}
 
-		for _, table := range sortProgressRows(group.tables) {
+		for _, table := range group.tables {
 			// While the apply is resuming, the data plane has not yet reported whether
 			// the schema change continues from its checkpoint or restarts from scratch,
 			// so the row-copy percent is indeterminate. Render state-only until the
@@ -1085,7 +1128,7 @@ func resumesTable(applyState string, table TableProgressData) bool {
 // data plane reports whether the change continues from its checkpoint or restarts
 // from scratch. The percent is intentionally omitted during this window.
 func renderResumingTable(sb *strings.Builder, dialect schema.Dialect, table TableProgressData, budget *ddlBlockBudget) {
-	fmt.Fprintf(sb, "**%s**: \U0001f504 Resuming…\n", inlineCode(table.TableName))
+	fmt.Fprintf(sb, "**%s**: \U0001f504 Resuming…\n", ui.CodeSpan(table.TableName))
 	writeDDLLine(sb, dialect, table.DDL, budget)
 	sb.WriteString("\n")
 }
@@ -1111,7 +1154,7 @@ func summaryStatePriority(tableStatus string) int {
 	}
 }
 
-// sortProgressRows orders one namespace's rows for the progress comment, with
+// sortProgressRows orders the progress comment's rows across every namespace, with
 // failed and halted tables on top, then active ones, and finished ones at the
 // bottom. See sortRowsByTable.
 func sortProgressRows(rows []TableProgressData) []TableProgressData {
@@ -1180,7 +1223,7 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 
 	switch status {
 	case state.Task.Pending:
-		fmt.Fprintf(sb, "**%s**: \u23f3 Queued\n", inlineCode(table.TableName))
+		fmt.Fprintf(sb, "**%s**: \u23f3 Queued\n", ui.CodeSpan(table.TableName))
 		writeDDLLine(sb, dialect, table.DDL, budget)
 		writePlannedRows(sb, table.EstimatedRows, table.EstimatedBytes, "")
 
@@ -1188,27 +1231,29 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		if table.ConstraintsRemoved {
 			// The statement ran, but what it added is gone, so the row drops
 			// the full bar that would read as a change still on the table.
-			fmt.Fprintf(sb, "**%s**: ↩ %s\n", inlineCode(table.TableName), presentation.ConstraintsRemovedLabel)
+			fmt.Fprintf(sb, "**%s**: ↩ %s\n", ui.CodeSpan(table.TableName), presentation.ConstraintsRemovedLabel)
 			writeDDLLine(sb, dialect, table.DDL, budget)
 			break
 		}
 		bar := ui.ProgressBarComplete()
-		fmt.Fprintf(sb, "**%s**: %s \u2705 Complete\n", inlineCode(table.TableName), bar)
+		fmt.Fprintf(sb, "**%s**: %s \u2705 Complete\n", ui.CodeSpan(table.TableName), bar)
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.WaitingForCutover:
-		fmt.Fprintf(sb, "**%s**: %s Waiting for cutover\n", inlineCode(table.TableName), ui.ProgressBarWaitingCutover())
-		writeDDLLine(sb, dialect, table.DDL, budget)
+		fmt.Fprintf(sb, "**%s**: %s Waiting for cutover\n", ui.CodeSpan(table.TableName), ui.ProgressBarWaitingCutover())
+		if !table.StatementOmitted {
+			writeDDLLine(sb, dialect, table.DDL, budget)
+		}
 
 	case state.Task.WaitingForDeploy:
-		fmt.Fprintf(sb, "**%s**: %s\n", inlineCode(table.TableName), ui.WaitingForDeploy)
+		fmt.Fprintf(sb, "**%s**: %s\n", ui.CodeSpan(table.TableName), ui.WaitingForDeploy)
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.Recovering:
 		if ui.RecoveringCopyingRows(table.RowsTotal, table.PercentComplete) {
 			pct := ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied)
 			bar := ui.ProgressBarRowCopy(pct)
-			fmt.Fprintf(sb, "**%s**: %s Row copy in progress (%s)\n", inlineCode(table.TableName), bar,
+			fmt.Fprintf(sb, "**%s**: %s Row copy in progress (%s)\n", ui.CodeSpan(table.TableName), bar,
 				ui.FormatRowCopyPercent(table.PercentComplete, table.RowsCopied, table.RowsTotal))
 			writeDDLLine(sb, dialect, table.DDL, budget)
 			writeRowsAndETA(sb, table)
@@ -1218,21 +1263,21 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		// meaningful percentage — yellow is reserved for states where the
 		// operator holds the next move.
 		bar := ui.ProgressBarActivity()
-		fmt.Fprintf(sb, "**%s**: %s Recovering state...\n", inlineCode(table.TableName), bar)
+		fmt.Fprintf(sb, "**%s**: %s Recovering state...\n", ui.CodeSpan(table.TableName), bar)
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.CuttingOver:
 		bar := ui.ProgressBarActivity() // blue — automatic work, no operator action
-		fmt.Fprintf(sb, "**%s**: %s \U0001f504 Cutting over...\n", inlineCode(table.TableName), bar)
+		fmt.Fprintf(sb, "**%s**: %s \U0001f504 Cutting over...\n", ui.CodeSpan(table.TableName), bar)
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.Failed:
 		// A table that failed before copying a row renders without a bar, as
 		// the CLI's does. The DDL line below names the step that failed.
 		if bar := ui.FailedRowCopyBar(table.PercentComplete, table.RowsCopied); bar != "" {
-			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", inlineCode(table.TableName), bar)
+			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", ui.CodeSpan(table.TableName), bar)
 		} else {
-			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed\n", inlineCode(table.TableName))
+			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed\n", ui.CodeSpan(table.TableName))
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
 		if taskErrorAddsDetail(dialect == schema.DialectPostgres, table.Namespace, table.TableName, table.ErrorMessage, applyError) {
@@ -1243,13 +1288,13 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		bar := ui.ProgressBarStopped(ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied))
 		if state.IsState(applyState, state.Apply.FailedRetryable) {
 			fmt.Fprintf(sb, "**%s**: %s %s (attempt %d/%d)\n",
-				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel, applyAttempt+1, storage.MaxRecoveryAttempts)
+				ui.CodeSpan(table.TableName), bar, presentation.InterruptedRetryingLabel, applyAttempt+1, storage.MaxRecoveryAttempts)
 		} else {
 			// The apply is paused by a data plane that retries on its own; its
 			// attempt count does not cross the wire, so announce the retry
 			// without inventing a number.
 			fmt.Fprintf(sb, "**%s**: %s %s\n",
-				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel)
+				ui.CodeSpan(table.TableName), bar, presentation.InterruptedRetryingLabel)
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
 		if table.ErrorMessage != "" {
@@ -1259,25 +1304,25 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		}
 
 	case state.Task.Cancelled:
-		fmt.Fprintf(sb, "**%s**: 🚫 %s\n", inlineCode(table.TableName), presentation.ReadCancelledTask(tableFacts(table, apitypes.BuildWork{}), tableBegan(table), false).Label)
+		fmt.Fprintf(sb, "**%s**: %s\n", ui.CodeSpan(table.TableName), presentation.ReadCancelledTask(tableFacts(table, apitypes.BuildWork{}), tableBegan(table), false).Headline())
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.RevertWindow:
 		// Deliberately no checkmark: the change is applied but not final while
 		// the revert window is open, and a checkmark reads as "done, walk away".
 		bar := ui.ProgressBarWaitingCutover()
-		fmt.Fprintf(sb, "**%s**: %s Complete (revert window open)\n", inlineCode(table.TableName), bar)
+		fmt.Fprintf(sb, "**%s**: %s Complete (revert window open)\n", ui.CodeSpan(table.TableName), bar)
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.Reverting:
 		bar := ui.ProgressBarWaitingCutover()
-		fmt.Fprintf(sb, "**%s**: %s \u21a9\ufe0f Reverting\n", inlineCode(table.TableName), bar)
+		fmt.Fprintf(sb, "**%s**: %s \u21a9\ufe0f Reverting\n", ui.CodeSpan(table.TableName), bar)
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.Reverted:
 		// The change was applied, then undone at an operator's request. A full
 		// orange bar: settled, and the change is no longer in effect.
-		fmt.Fprintf(sb, "**%s**: %s \u21a9\ufe0f Reverted\n", inlineCode(table.TableName), ui.ProgressBar(100, ui.ColorOrange))
+		fmt.Fprintf(sb, "**%s**: %s \u21a9\ufe0f Reverted\n", ui.CodeSpan(table.TableName), ui.ProgressBar(100, ui.ColorOrange))
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.Stopped:
@@ -1339,18 +1384,21 @@ func renderShardSummary(sb *strings.Builder, table TableProgressData, runningWor
 // (presentation.PendingWord), in the count and on their lines alike, and
 // runningWord names the members working on it (presentation.RunningWord).
 func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []ShardProgressData, pendingWord, runningWord string, budget *ddlBlockBudget) {
-	if len(members) <= 1 {
+	if !presentation.ListsEachPart(len(members)) {
 		return
 	}
+	groups := memberThrottleGroups(members)
+	mixed := presentation.MixedThrottleSignals(groups)
 	part := func(i int) presentation.Part {
 		p := members[i].part()
 		p.RunningLabel = runningWord
-		return p
+		return presentation.MarkThrottleSignal(p, mixed)
 	}
 	c := presentation.CountParts(len(members), func(i int) string { return members[i].Status })
 	c.PendingLabel = pendingWord
 	c.RunningLabel = runningWord
-	fmt.Fprintf(sb, "- %s: %d (%s)\n", ui.CapitalizeFirst(noun.Plural), len(members), strings.Join(c.Phrases(), ", "))
+	c.Throttled = presentation.CountThrottled(groups)
+	fmt.Fprintf(sb, "- %s: %d (%s)\n", ui.CapitalizeFirst(noun.Plural), len(members), c.Summary())
 	if !budget.listsMembers() {
 		return
 	}
@@ -1360,8 +1408,22 @@ func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []Shar
 			continue
 		}
 		p := part(line.Part)
-		fmt.Fprintf(sb, "  - %s %s: %s\n", presentation.PartGlyph(p.Status), inlineCode(p.Name), presentation.PartDetail(p, pendingWord))
+		fmt.Fprintf(sb, "  - %s %s: %s\n", presentation.PartGlyph(p.Status), ui.CodeSpan(p.Name), presentation.PartDetail(p, pendingWord))
 	}
+}
+
+// memberThrottleGroups groups the members the throttler holds back by the
+// signal each names (presentation.GroupThrottledParts). The groups carry the
+// engine's own reasons, which the table's notes escape as they render them
+// (writeTableDetails).
+func memberThrottleGroups(members []ShardProgressData) []presentation.ThrottleGroup {
+	return presentation.GroupThrottledParts(len(members), func(i int) presentation.Part {
+		m := members[i]
+		return presentation.Part{
+			Status: m.Status, PercentComplete: m.PercentComplete, Throttled: m.Throttled,
+			ThrottleReason: strings.Join(strings.Fields(m.ThrottleReason), " "),
+		}
+	})
 }
 
 // renderInFlightTable writes a table the engine is working on as every surface
@@ -1371,7 +1433,7 @@ func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []Shar
 // from.
 func renderInFlightTable(sb *strings.Builder, dialect schema.Dialect, table TableProgressData, work apitypes.BuildWork, budget *ddlBlockBudget) {
 	r := presentation.ReadInFlightTable(tableFacts(table, work))
-	fmt.Fprintf(sb, "**%s**: %s\n", inlineCode(table.TableName), r.Headline())
+	fmt.Fprintf(sb, "**%s**: %s\n", ui.CodeSpan(table.TableName), r.Headline())
 	writeDDLLine(sb, dialect, table.DDL, budget)
 	writeTableDetails(sb, r.Details)
 }
@@ -1401,6 +1463,7 @@ func tableFacts(table TableProgressData, work apitypes.BuildWork) presentation.T
 		ChecksumRowsTotal:   table.ChecksumRowsTotal,
 		Throttled:           table.Throttled,
 		ThrottleReason:      table.ThrottleReason,
+		ThrottleGroups:      memberThrottleGroups(table.Shards),
 		BuildWork:           work,
 		PlannedShards:       table.PlannedShards,
 	}.WithShardCoverage(len(table.Shards), reporting)
@@ -1463,14 +1526,14 @@ func renderStoppedTable(sb *strings.Builder, dialect schema.Dialect, table Table
 	switch {
 	case table.PercentComplete >= 100:
 		bar := ui.ProgressBarStopped(100)
-		fmt.Fprintf(sb, "**%s**: %s \u23f9\ufe0f Stopped (was waiting for cutover)\n", inlineCode(table.TableName), bar)
+		fmt.Fprintf(sb, "**%s**: %s \u23f9\ufe0f Stopped (was waiting for cutover)\n", ui.CodeSpan(table.TableName), bar)
 	case table.PercentComplete > 0 || table.RowsCopied > 0:
 		pct := ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied)
 		bar := ui.ProgressBarStopped(pct)
-		fmt.Fprintf(sb, "**%s**: %s \u23f9\ufe0f Stopped at %s\n", inlineCode(table.TableName), bar,
+		fmt.Fprintf(sb, "**%s**: %s \u23f9\ufe0f Stopped at %s\n", ui.CodeSpan(table.TableName), bar,
 			ui.FormatRowCopyPercent(table.PercentComplete, table.RowsCopied, table.RowsTotal))
 	default:
-		fmt.Fprintf(sb, "**%s**: \u23f9\ufe0f Stopped (not started)\n", inlineCode(table.TableName))
+		fmt.Fprintf(sb, "**%s**: \u23f9\ufe0f Stopped (not started)\n", ui.CodeSpan(table.TableName))
 	}
 
 	writeDDLLine(sb, dialect, table.DDL, budget)
@@ -1902,7 +1965,7 @@ func writeCompletedNamespaceSummary(sb *strings.Builder, data ApplyStatusComment
 		if summary.vschemaUpdates > 0 {
 			parts = append(parts, fmt.Sprintf("%d VSchema %s", summary.vschemaUpdates, pluralize("update", summary.vschemaUpdates)))
 		}
-		fmt.Fprintf(sb, "- %s: %s\n", inlineCode(summary.namespace), strings.Join(parts, ", "))
+		fmt.Fprintf(sb, "- %s: %s\n", ui.CodeSpan(summary.namespace), strings.Join(parts, ", "))
 	}
 	sb.WriteString("\n")
 }
@@ -2074,33 +2137,33 @@ func summaryTableHeading(t TableProgressData, labelCompleted, applyFailed bool) 
 	switch normalized {
 	case state.Task.Completed:
 		if t.ConstraintsRemoved {
-			return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), presentation.ConstraintsRemovedLabel)
+			return fmt.Sprintf("**%s** — %s\n", ui.CodeSpan(t.TableName), presentation.ConstraintsRemovedLabel)
 		}
 		if labelCompleted {
-			return fmt.Sprintf("**%s** — Completed\n", inlineCode(t.TableName))
+			return fmt.Sprintf("**%s** — Completed\n", ui.CodeSpan(t.TableName))
 		}
-		return fmt.Sprintf("**%s**\n", inlineCode(t.TableName))
+		return fmt.Sprintf("**%s**\n", ui.CodeSpan(t.TableName))
 	case state.Task.Failed:
 		label := "Failed"
 		if t.PercentComplete > 0 || t.RowsCopied > 0 {
 			label = fmt.Sprintf("Failed at %s", ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
 		}
-		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), label)
+		return fmt.Sprintf("**%s** — %s\n", ui.CodeSpan(t.TableName), label)
 	case state.Task.Stopped:
 		label := "Stopped"
 		if t.PercentComplete > 0 || t.RowsCopied > 0 {
 			label = fmt.Sprintf("Stopped at %s", ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
 		}
-		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), label)
+		return fmt.Sprintf("**%s** — %s\n", ui.CodeSpan(t.TableName), label)
 	case state.Task.Reverted:
-		return fmt.Sprintf("**%s** — Reverted\n", inlineCode(t.TableName))
+		return fmt.Sprintf("**%s** — Reverted\n", ui.CodeSpan(t.TableName))
 	case state.Task.Cancelled:
-		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), presentation.ReadCancelledTask(tableFacts(t, apitypes.BuildWork{}), tableBegan(t), applyFailed).Label)
+		return fmt.Sprintf("**%s** — %s\n", ui.CodeSpan(t.TableName), presentation.ReadCancelledTask(tableFacts(t, apitypes.BuildWork{}), tableBegan(t), applyFailed).Label)
 	default:
 		// Unknown or in-flight statuses still get a visible label — a bare
 		// table name reads as success, which is wrong for anything but
 		// completed.
-		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), taskOutcomeLabel(normalized))
+		return fmt.Sprintf("**%s** — %s\n", ui.CodeSpan(t.TableName), taskOutcomeLabel(normalized))
 	}
 }
 
@@ -2109,6 +2172,7 @@ func writeSummaryTableDDL(sb *strings.Builder, dialect schema.Dialect, t TablePr
 	if t.DDL != "" {
 		writeSQLFencedBlock(sb, ddl.FormatDDLForDialect(dialect, t.DDL), budget)
 	}
+	sb.WriteString(quarantineNote(t.Quarantine))
 	sb.WriteString("\n")
 }
 
@@ -2163,14 +2227,20 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		data.VSchemaChanges = changes
 	}
 
-	for _, t := range resp.Tables {
+	shardedRows := make([]presentation.ShardedTableRow, len(resp.Tables))
+	for i, t := range resp.Tables {
+		shardedRows[i] = presentation.ProgressTableRow(t, state.NormalizeState(t.Status))
+	}
+	shownStatuses := presentation.ShardedTableStatuses(shardedRows)
+	for i, t := range resp.Tables {
 		if t.TableName == "" {
 			continue
 		}
 		row := TableProgressData{
 			TableName:       t.TableName,
+			Namespace:       t.Keyspace,
 			DDL:             t.DDL,
-			Status:          state.NormalizeState(t.Status),
+			Status:          shownStatuses[i],
 			RowsCopied:      t.RowsCopied,
 			RowsTotal:       t.RowsTotal,
 			PercentComplete: int(t.PercentComplete),
@@ -2256,6 +2326,8 @@ func shardProgressFromResponse(shards []*apitypes.ShardProgressResponse) []Shard
 			RowsTotal:           sh.RowsTotal,
 			ChecksumRowsChecked: sh.ChecksumRowsChecked,
 			ChecksumRowsTotal:   sh.ChecksumRowsTotal,
+			Throttled:           sh.Throttled,
+			ThrottleReason:      sh.ThrottleReason,
 		})
 	}
 	return out

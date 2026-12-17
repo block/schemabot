@@ -359,7 +359,7 @@ func TestRefusedAsFinishedReadsAStartRefusal(t *testing.T) {
 	cases := map[string]string{
 		"schema change already completed and cannot be started":                                         state.Apply.Completed,
 		"schema change failed and cannot be started":                                                    state.Apply.Failed,
-		"schema change was cancelled and cannot be started; open a new schema change to apply it again": state.Apply.Cancelled,
+		"schema change was cancelled and cannot be started. Open a new schema change to apply it again": state.Apply.Cancelled,
 		"schema change was reverted and cannot be started":                                              state.Apply.Reverted,
 	}
 	for detail, want := range cases {
@@ -445,8 +445,8 @@ func renderApplyRejections() map[string]string {
 		"prior environment check missing": templates.RenderApplyBlockedByMissingPriorEnvCheck("staging"),
 		"prior environment check stale":   templates.RenderApplyBlockedByStalePriorEnvCheck("staging", "aaaaaaa", "bbbbbbb"),
 		"prior environment untrusted":     templates.RenderApplyBlockedByUntrustedPriorEnvCheck("staging", "SchemaBot (staging)", []string{"other-app"}),
-		"prior environment in progress":   templates.RenderApplyBlockedByPriorEnvInProgress("testdb", "production", "staging"),
-		"prior environment stopped":       templates.RenderApplyBlockedByStoppedPriorEnvApply("testdb", "production", "staging"),
+		"prior environment in progress":   templates.RenderApplyBlockedByPriorEnvInProgress("testdb", "production", "staging", templates.ApplyRetry("production", "", templates.ApplyCommandOptions{})),
+		"prior environment stopped":       templates.RenderApplyBlockedByStoppedPriorEnvApply("testdb", "production", "staging", templates.ApplyRetry("production", "", templates.ApplyCommandOptions{})),
 		"unlisted environment":            templates.RenderApplyBlockedByUnlistedEnvironment("qa", []string{"staging", "production"}),
 		"stale schema":                    templates.RenderStaleSchemaRejection(templates.StaleSchemaRejectionData{RequestedBy: "octocat", Database: "testdb", Environment: "development", DiscoverySHA: "aaaaaaa", CurrentSHA: "bbbbbbb", Action: "apply"}),
 		"newer base schema":               templates.RenderBaseSchemaFreshnessRejection(templates.BaseSchemaFreshnessRejectionData{RequestedBy: "octocat", Database: "testdb", Environment: "development", SchemaPath: "schema/testdb"}),

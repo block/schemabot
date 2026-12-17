@@ -719,6 +719,27 @@ func TestWritePlanHeader(t *testing.T) {
 	assert.Contains(t, output, "╯", "Expected closing box-drawing character in header")
 }
 
+// A PostgreSQL plan's header carries only the title and the database. The
+// schema directory's name is left out, since in PostgreSQL "schema" means a
+// namespace, which the plan's namespace headers name.
+func TestWritePlanHeaderPostgresShowsTitleAndDatabase(t *testing.T) {
+	output := captureStdout(func() {
+		templates.WritePlanHeader(templates.PlanHeaderData{
+			Engine:     "postgres",
+			Database:   "shop",
+			SchemaName: "schema",
+			IsMySQL:    true,
+		})
+	})
+
+	border := strings.Repeat("─", 45)
+	assert.Equal(t, "╭"+border+"╮\n"+
+		"│  "+fmt.Sprintf("%-43s", "PostgreSQL Schema Change Plan")+"│\n"+
+		"│"+strings.Repeat(" ", 45)+"│\n"+
+		"│  "+fmt.Sprintf("%-43s", "Database: shop")+"│\n"+
+		"╰"+border+"╯\n\n", output)
+}
+
 func TestWritePlanHeader_Vitess(t *testing.T) {
 	output := captureStdout(func() {
 		templates.WritePlanHeader(templates.PlanHeaderData{
@@ -777,7 +798,7 @@ func TestWriteSQLChangesLabelsCatalogOnly(t *testing.T) {
 		templates.WriteSQLChanges(changes, schema.DialectPostgres)
 	}))
 
-	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders\n           ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only; no table rewrite.\n")
+	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders\n           ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only. The table is not rewritten.\n")
 	assert.Equal(t, 1, strings.Count(output, "Changes the catalog only"), output)
 }
 

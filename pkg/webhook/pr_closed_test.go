@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,6 +26,17 @@ type prClosedTestStorage struct {
 	locks   *prClosedLockStore
 	applies storage.ApplyStore
 	checks  *prClosedCheckStore
+	// writeCutoffErr is what WriteCutoff returns instead of the cutoff.
+	writeCutoffErr   error
+	writeCutoffCalls int
+}
+
+func (s *prClosedTestStorage) WriteCutoff(ctx context.Context) (time.Time, error) {
+	s.writeCutoffCalls++
+	if s.writeCutoffErr != nil {
+		return time.Time{}, s.writeCutoffErr
+	}
+	return s.emptyStorage.WriteCutoff(ctx)
 }
 
 func (s *prClosedTestStorage) Locks() storage.LockStore { return s.locks }
@@ -90,11 +102,13 @@ type prClosedCheckStore struct {
 	// kept is what the delete reports it kept because the rows were written
 	// again after the listing.
 	kept []*storage.Check
+	// listedUpdatedAt is when the listed row was last written.
+	listedUpdatedAt time.Time
 }
 
 func (s *prClosedCheckStore) ListRemovableOnPRClose(_ context.Context, repo string, pr int, merged bool) ([]*storage.Check, error) {
 	s.listedMerged = append(s.listedMerged, merged)
-	return []*storage.Check{{ID: 1, Repository: repo, PullRequest: pr}}, nil
+	return []*storage.Check{{ID: 1, Repository: repo, PullRequest: pr, UpdatedAt: s.listedUpdatedAt}}, nil
 }
 
 func (s *prClosedCheckStore) DeleteListedIfUnchanged(_ context.Context, _ []*storage.Check) ([]*storage.Check, error) {
@@ -563,4 +577,94 @@ func TestPRClosedCleanupFailsClosedWhenLivePRUnreadable(t *testing.T) {
 			assert.Equal(t, 0, checkStore.deleteCalls, "no check state is deleted when the live PR state is unknown")
 		})
 	}
+}
+
+// TestPRClosedCleanupKeepsStateWrittenSinceThePassBegan covers a close
+// without merge whose live read finds the PR closed, after which the PR
+// reopens while the pass is still running: its auto-plan writes the PR's plan
+// check state, or its `apply` takes or re-pins the PR's lock. Either write is
+// stamped at or after the pass's write cutoff, so the pass releases no lock,
+// deletes no check state, and returns an error so a retry re-reads the live
+// PR.
+func TestPRClosedCleanupKeepsStateWrittenSinceThePassBegan(t *testing.T) {
+	tests := []struct {
+		name      string
+		checkAt   time.Time
+		lockAt    time.Time
+		wantError string
+	}{
+		{
+			name:      "check state written at the cutoff",
+			checkAt:   emptyStorageWriteCutoff,
+			wantError: "1 stored check rows for closed PR octocat/hello-world#1 were written since close cleanup began; nothing is released or deleted",
+		},
+		{
+			name:      "lock written after the cutoff",
+			lockAt:    emptyStorageWriteCutoff.Add(time.Second),
+			wantError: "1 locks of closed PR octocat/hello-world#1 were written since close cleanup began; no lock is released",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reopened := prClosedLock("orders")
+			reopened.UpdatedAt = tc.lockAt
+			lockStore := &prClosedLockStore{locks: []*storage.Lock{prClosedLock("billing"), reopened}}
+			checkStore := &prClosedCheckStore{listedUpdatedAt: tc.checkAt}
+			st := &prClosedTestStorage{locks: lockStore, applies: &prClosedApplyStore{}, checks: checkStore}
+			factory, fetches := prClosedGitHub(t, "closed", 0)
+
+			h := prClosedTestHandlerWithGitHub(t, st, factory)
+			ran, err := h.runPRCloseCleanup(t.Context(), "octocat/hello-world", 1, 12345, false)
+			require.Error(t, err, "state written since the pass began must fail the delivery so a retry re-reads the live PR")
+			assert.ErrorContains(t, err, tc.wantError)
+			assert.False(t, ran)
+
+			assert.Equal(t, 1, st.writeCutoffCalls)
+			assert.Equal(t, int32(1), fetches.Load())
+			assert.Empty(t, lockStore.releasedRows, "no lock is released, including the one written before the pass began")
+			assert.Equal(t, 0, checkStore.deleteCalls, "no stored check state is deleted")
+		})
+	}
+}
+
+// TestPRClosedCleanupFailsClosedWhenWriteCutoffUnreadable covers a close
+// without merge whose storage clock cannot be read. Without a cutoff the pass
+// cannot tell state a reopen writes during the pass from state the close
+// removes, so it reads nothing from GitHub, releases and deletes nothing, and
+// returns an error so the durable driver retries.
+func TestPRClosedCleanupFailsClosedWhenWriteCutoffUnreadable(t *testing.T) {
+	lockStore := &prClosedLockStore{locks: []*storage.Lock{prClosedLock("orders")}}
+	checkStore := &prClosedCheckStore{}
+	st := &prClosedTestStorage{locks: lockStore, applies: &prClosedApplyStore{}, checks: checkStore, writeCutoffErr: errors.New("storage unavailable")}
+	factory, fetches := prClosedGitHub(t, "closed", 0)
+
+	h := prClosedTestHandlerWithGitHub(t, st, factory)
+	ran, err := h.runPRCloseCleanup(t.Context(), "octocat/hello-world", 1, 12345, false)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "take write cutoff for close cleanup of PR octocat/hello-world#1: storage unavailable")
+	assert.False(t, ran)
+
+	assert.Equal(t, int32(0), fetches.Load(), "the live PR is not read without a cutoff")
+	assert.Empty(t, lockStore.released)
+	assert.Equal(t, 0, checkStore.deleteCalls)
+}
+
+// TestPRClosedCleanupMergedTakesNoWriteCutoff verifies that a merged close
+// removes state written at any time: a merged PR cannot reopen, so the pass
+// takes no cutoff and costs no clock read.
+func TestPRClosedCleanupMergedTakesNoWriteCutoff(t *testing.T) {
+	lock := prClosedLock("orders")
+	lock.UpdatedAt = emptyStorageWriteCutoff.Add(time.Hour)
+	lockStore := &prClosedLockStore{locks: []*storage.Lock{lock}}
+	checkStore := &prClosedCheckStore{listedUpdatedAt: emptyStorageWriteCutoff.Add(time.Hour)}
+	st := &prClosedTestStorage{locks: lockStore, applies: &prClosedApplyStore{}, checks: checkStore}
+
+	h := prClosedTestHandler(t, st)
+	ran, err := h.runPRCloseCleanup(t.Context(), "octocat/hello-world", 1, 12345, true)
+	require.NoError(t, err)
+	assert.True(t, ran)
+
+	assert.Equal(t, 0, st.writeCutoffCalls)
+	assert.Equal(t, []string{"orders"}, lockStore.released)
+	assert.Equal(t, 1, checkStore.deleteCalls)
 }

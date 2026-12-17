@@ -306,7 +306,7 @@ func TestPlanRefusesATableListedUnderDropAndIgnoreTables(t *testing.T) {
 		var body apitypes.ErrorResponse
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 		assert.Equal(t, apitypes.ErrCodeSchemaRefused, body.ErrorCode)
-		assert.Equal(t, "plan failed: "+want, body.Error)
+		assert.Equal(t, want, body.Error)
 		assert.Nil(t, client.planReq)
 	})
 	t.Run("pull request", func(t *testing.T) {

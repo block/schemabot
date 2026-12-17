@@ -46,7 +46,7 @@ func validateEnumTypeStep(req *engine.ApplyRequest, tc engine.TableChange, st pg
 		return nativeApply{}, fmt.Errorf("apply PostgreSQL enum type %q: the planned statement does not name the type's schema, so plan again", tc.Table)
 	}
 	if ref.Schema != namespace {
-		return nativeApply{}, fmt.Errorf("apply PostgreSQL enum type %q: the planned statement names schema %q but the apply targets schema %q; the target's schema route changed after planning, so plan again", tc.Table, ref.Schema, namespace)
+		return nativeApply{}, fmt.Errorf("apply PostgreSQL enum type %q: the planned statement names schema %q but the apply targets schema %q. The target's schema route changed after planning, so plan again", tc.Table, ref.Schema, namespace)
 	}
 	create := st.Kind() == pgstatement.KindCreateEnumType
 	if ref.Name != tc.Table {

@@ -76,6 +76,8 @@ func TestIsRetryableRemoteApplyErrorSeparatesSizeRefusalFromThrottling(t *testin
 				return
 			}
 			assert.Contains(t, explained.Error(), tc.wantSizeError)
+			assert.Contains(t, explained.Error(), "resending it fails the same way. "+ApplySizeRemedy+" gRPC reported: ",
+				"the error gives the remedy the plan-time refusal gives")
 			assert.Contains(t, explained.Error(), status.Convert(tc.err).Message(), "the raw gRPC message stays in the error")
 		})
 	}
@@ -200,6 +202,7 @@ func TestGRPCClient_ApplyOverMessageSizeLimitFailsWithoutRetry(t *testing.T) {
 			size, limit := requireSizeAndLimit(t, apply.ErrorMessage)
 			assert.Equal(t, sizeLimit, limit, "the error names the limit the request crossed")
 			assert.Greater(t, size, len(ddl), "the error names the size of the whole request")
+			assert.Contains(t, apply.ErrorMessage, ApplySizeRemedy, "the stored error tells the operator what to do")
 			assert.Contains(t, err.Error(), apply.ErrorMessage, "the drive returns the same explanation it stored")
 		})
 	}
@@ -435,6 +438,39 @@ func TestApplyRequestSizeMeasuresWhatTheDispatchSends(t *testing.T) {
 	assert.True(t, proto.Equal(counted, carried), "the dispatch carries the schema files and changes the measurement counts: counted %v, sent %v", counted, carried)
 	assert.GreaterOrEqual(t, proto.Size(sent), measured, "the measurement leaves out only fields the dispatch adds")
 	assert.LessOrEqual(t, proto.Size(sent), measured+ApplyDispatchReserveBytes, "what the dispatch adds fits in the room kept for it")
+}
+
+// A sharded plan is dispatched one shard and table at a time, and each
+// dispatch carries that shard's own change. Shard -80 is missing a column that
+// shard 80- has, so its ALTER is longer than the one the namespace records,
+// and the measured size is the size of shard -80's request, not of the
+// namespace's.
+func TestApplyRequestSizeCountsTheLargestShardDispatch(t *testing.T) {
+	short := "ALTER TABLE `users` ADD COLUMN `notes` varchar(255)"
+	long := "ALTER TABLE `users` ADD COLUMN `notes` varchar(255), ADD COLUMN `nickname` varchar(255), ADD COLUMN `timezone` varchar(64)"
+	plan := &storage.Plan{
+		PlanIdentifier: "plan-sharded", Database: "commerce", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+		SchemaFiles: schema.SchemaFiles{"commerce": {Files: map[string]string{
+			"users.sql": "CREATE TABLE `users` (`id` bigint NOT NULL, `notes` varchar(255), `nickname` varchar(255), `timezone` varchar(64), PRIMARY KEY (`id`))",
+		}}},
+		Namespaces: map[string]*storage.NamespacePlanData{"commerce": {Tables: []storage.TableChange{
+			{Namespace: "commerce", Table: "users", DDL: short, Operation: "alter"},
+		}}},
+		Shards: []storage.ShardPlan{
+			{Shard: "80-", Namespace: "commerce", Changes: []storage.TableChange{{Table: "users", DDL: short, Operation: "alter"}}},
+			{Shard: "-80", Namespace: "commerce", Changes: []storage.TableChange{{Table: "users", DDL: long, Operation: "alter"}}},
+		},
+	}
+	request := func(ddl string) *ternv1.ApplyRequest {
+		return &ternv1.ApplyRequest{
+			PlanId: plan.PlanIdentifier, Database: plan.Database, Type: plan.DatabaseType, Environment: plan.Environment,
+			Target: plan.Database, SchemaFiles: schemaFilesToProto(plan.SchemaFiles),
+			DdlChanges: []*ternv1.TableChange{{TableName: "users", Ddl: ddl, ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "commerce"}},
+		}
+	}
+
+	assert.Equal(t, proto.Size(request(long)), ApplyRequestSize(plan), "the size is shard -80's request")
+	assert.Greater(t, ApplyRequestSize(plan), proto.Size(request(short)), "the namespace's request is smaller than shard -80's")
 }
 
 // setUpFinalizerDispatch stores a pending group_finalizer operation whose plan

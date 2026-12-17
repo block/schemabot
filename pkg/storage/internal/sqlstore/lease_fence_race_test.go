@@ -82,22 +82,31 @@ func TestLeaseFencedWritesFailClosedAgainstConcurrentSteal(t *testing.T) {
 // fence that relied on the statement shape to lock the lease row would let a
 // displaced driver's comment upsert land.
 func TestLeaseFencedWritesFailClosedUnderReadCommittedMySQL(t *testing.T) {
-	cfg, err := mysql.ParseDSN(testDSN)
-	require.NoError(t, err)
-	if cfg.Params == nil {
-		cfg.Params = map[string]string{}
-	}
-	cfg.Params["transaction_isolation"] = "'READ-COMMITTED'"
-	readCommitted, err := sql.Open("block-mysql", cfg.FormatDSN())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = readCommitted.Close() })
-	require.NoError(t, readCommitted.PingContext(t.Context()))
+	readCommitted := openReadCommittedMySQL(t)
 
 	testLeaseFencedWritesFailClosedAgainstConcurrentSteal(t, func(t *testing.T) *Storage {
 		t.Helper()
 		clearTables(t)
 		return NewMySQL(readCommitted)
 	}, mysqlLockWaiter(testDB))
+}
+
+// openReadCommittedMySQL opens the test database on sessions that default to
+// READ COMMITTED, which InnoDB reads without locks where REPEATABLE READ
+// locks.
+func openReadCommittedMySQL(t *testing.T) *sql.DB {
+	t.Helper()
+	cfg, err := mysql.ParseDSN(testDSN)
+	require.NoError(t, err)
+	if cfg.Params == nil {
+		cfg.Params = map[string]string{}
+	}
+	cfg.Params["transaction_isolation"] = "'READ-COMMITTED'"
+	db, err := sql.Open("block-mysql", cfg.FormatDSN())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, db.PingContext(t.Context()))
+	return db
 }
 
 // An operation lease speaks only for its own operation's tasks: a driver

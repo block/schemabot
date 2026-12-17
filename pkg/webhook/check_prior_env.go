@@ -51,6 +51,7 @@ func (h *Handler) checkPriorEnvironments(
 	environments []string,
 	installationID int64,
 	suppressRetryComments bool,
+	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	config := h.service.Config()
 
@@ -95,7 +96,7 @@ func (h *Handler) checkPriorEnvironments(
 
 		if config.IsEnvironmentAllowed(priorEnv) {
 			// This instance owns the prior environment — check local database
-			blocked, err := h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, suppressRetryComments)
+			blocked, err := h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, suppressRetryComments, retry)
 			if err != nil {
 				return false, err
 			}
@@ -104,7 +105,7 @@ func (h *Handler) checkPriorEnvironments(
 			}
 		} else {
 			// Another instance owns this environment — check GitHub Checks API
-			blocked, err := h.checkPriorEnvViaGitHub(ctx, repo, pr, database, environment, priorEnv, installationID, suppressRetryComments)
+			blocked, err := h.checkPriorEnvViaGitHub(ctx, repo, pr, database, environment, priorEnv, installationID, suppressRetryComments, retry)
 			if err != nil {
 				return false, err
 			}
@@ -168,6 +169,7 @@ func (h *Handler) checkPriorEnvViaLocal(
 	database, dbType, environment, priorEnv string,
 	installationID int64,
 	suppressRetryComments bool,
+	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	if headSHA == "" {
 		h.logger.Error("PR head commit is unknown, cannot verify prior environment check, stopping apply",
@@ -230,7 +232,7 @@ func (h *Handler) checkPriorEnvViaLocal(
 			"check_status", check.Status, "check_conclusion", check.Conclusion,
 			"attempts", h.priorEnvCheckMaxAttemptCount())
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv))
+			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry))
 		return true, nil
 	case !storedPriorEnvCheckIsForHead(check, headSHA):
 		h.logger.Warn("prior environment check was recorded on a commit other than the PR head, blocking apply",
@@ -353,6 +355,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 	database, environment, priorEnv string,
 	installationID int64,
 	suppressRetryComments bool,
+	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	client, err := h.clientForRepo(repo, installationID)
 	if err != nil {
@@ -413,6 +416,18 @@ func (h *Handler) checkPriorEnvViaGitHub(
 	}
 
 	if checkResult == nil {
+		if lastCheckedSHA := h.priorEnvCheckBeforeHead(ctx, client, repo, pr, database, environment, priorEnv, prInfo.HeadSHA, checkName); lastCheckedSHA != "" {
+			h.logger.Warn("prior environment check has not run on the PR head yet but ran on an earlier commit, blocking apply until it reports on the head",
+				"repo", repo, "pr", pr,
+				"database", database,
+				"environment", environment, "prior_environment", priorEnv,
+				"head_sha", prInfo.HeadSHA, "last_checked_sha", lastCheckedSHA,
+				"check_name", checkName,
+				"attempts", h.priorEnvCheckMaxAttemptCount())
+			h.postComment(repo, pr, installationID,
+				templates.RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, prInfo.HeadSHA, retry))
+			return true, nil
+		}
 		h.logger.Warn("no GitHub check found for prior environment, blocking apply",
 			"repo", repo, "pr", pr,
 			"database", database,
@@ -441,7 +456,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"check_status", checkResult.Status, "check_conclusion", checkResult.Conclusion,
 			"attempts", h.priorEnvCheckMaxAttemptCount())
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv))
+			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry))
 		return true, nil
 	case isStoppedAppliesAggregate(checkResult):
 		h.logger.Info("prior environment GitHub check is held by a stopped apply, blocking apply",
@@ -450,7 +465,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"environment", environment, "prior_environment", priorEnv,
 			"check_name", checkName, "check_title", checkResult.Title)
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv))
+			templates.RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv, retry))
 		return true, nil
 	case checkResult.Conclusion == checkConclusionActionRequired:
 		details := readPendingDatabaseMarker(checkResult.Summary, priorEnv)
@@ -510,6 +525,65 @@ func (h *Handler) waitForGitHubPriorEnvCheck(
 	}
 
 	return nil, untrustedApps, nil
+}
+
+// maxEarlierCommitsForPriorEnvCheck bounds how far back the gate looks for the
+// prior environment's check when the PR head has none. A push can add several
+// commits and only the newest is checked, so the previous head can sit a few
+// commits behind the new one.
+const maxEarlierCommitsForPriorEnvCheck = 3
+
+// priorEnvCheckBeforeHead returns the newest of the few commits before headSHA
+// on the PR that carries a trusted prior-environment Check Run, or "" when
+// none of them does or the lookup fails. A check on an earlier commit means the
+// deployment that owns the prior environment checks this PR, and it checks
+// every push, so its check on the head is on its way.
+//
+// The apply is blocked whatever this returns: the answer only picks the
+// guidance in the comment. A failed lookup is therefore logged and the caller
+// renders the guidance for a missing check, which is true without it.
+func (h *Handler) priorEnvCheckBeforeHead(
+	ctx context.Context, client *ghclient.InstallationClient,
+	repo string, pr int,
+	database, environment, priorEnv, headSHA, checkName string,
+) string {
+	shas, err := client.RecentPullRequestCommits(ctx, repo, pr, maxEarlierCommitsForPriorEnvCheck+1)
+	if err != nil {
+		h.logger.Warn("could not list the PR's commits to find an earlier prior environment check, blocked comment will ask for a prior environment plan",
+			"repo", repo, "pr", pr,
+			"database", database,
+			"environment", environment, "prior_environment", priorEnv,
+			"head_sha", headSHA, "check_name", checkName, "error", err)
+		return ""
+	}
+	if len(shas) == 0 || shas[0] != headSHA {
+		h.logger.Info("PR commit list does not end at the head the gate read, blocked comment will ask for a prior environment plan",
+			"repo", repo, "pr", pr,
+			"database", database,
+			"environment", environment, "prior_environment", priorEnv,
+			"head_sha", headSHA, "listed_commits", len(shas), "check_name", checkName)
+		return ""
+	}
+	for _, sha := range shas[1:] {
+		run, _, err := client.FindCheckRunByName(ctx, repo, sha, checkName)
+		if err != nil {
+			h.logger.Warn("could not read the prior environment check on an earlier PR commit, blocked comment will ask for a prior environment plan",
+				"repo", repo, "pr", pr,
+				"database", database,
+				"environment", environment, "prior_environment", priorEnv,
+				"head_sha", headSHA, "commit_sha", sha, "check_name", checkName, "error", err)
+			return ""
+		}
+		if run != nil {
+			return sha
+		}
+	}
+	h.logger.Info("no prior environment check on the commits before the PR head, blocked comment will ask for a prior environment plan",
+		"repo", repo, "pr", pr,
+		"database", database,
+		"environment", environment, "prior_environment", priorEnv,
+		"head_sha", headSHA, "commits_read", len(shas)-1, "check_name", checkName)
+	return ""
 }
 
 func shouldRetryGitHubPriorEnvCheck(check *ghclient.CheckRunResult) bool {

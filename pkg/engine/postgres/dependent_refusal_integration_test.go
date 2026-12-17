@@ -69,7 +69,7 @@ func TestEnginePlanRefusesARetypeGeneratedColumnsRead(t *testing.T) {
 	prices := byTable["prices"]
 	assert.Equal(t, engine.ExecutionModeBlocked, prices.ExecutionMode)
 	assert.Equal(t, []string{
-		`statement for table "prices" is refused: it changes the type of a column that generated column "public"."prices"."doubled" reads, which SchemaBot cannot run yet; to keep it, make the change outside SchemaBot, through a separately reviewed process, in one transaction:`,
+		`statement for table "prices" is refused: it changes the type of a column that generated column "public"."prices"."doubled" reads, which SchemaBot cannot run yet. To keep it, make the change outside SchemaBot, through a separately reviewed process, in one transaction:`,
 		`  1. Drop the generated column.`,
 		`  2. Change the column.`,
 		`  3. Add the generated column back.`,
@@ -79,7 +79,7 @@ func TestEnginePlanRefusesARetypeGeneratedColumnsRead(t *testing.T) {
 	ledger := byTable["ledger"]
 	assert.Equal(t, engine.ExecutionModeBlocked, ledger.ExecutionMode)
 	assert.Equal(t, []string{
-		`statement for table "ledger" is refused: it changes the type of a column that trigger "ledger_audit" ON "public"."ledger" and generated column "public"."ledger"."doubled" read, which SchemaBot cannot run yet; to keep them, make the change outside SchemaBot, through a separately reviewed process, in one transaction:`,
+		`statement for table "ledger" is refused: it changes the type of a column that trigger "ledger_audit" ON "public"."ledger" and generated column "public"."ledger"."doubled" read, which SchemaBot cannot run yet. To keep them, make the change outside SchemaBot, through a separately reviewed process, in one transaction:`,
 		`  1. Drop the trigger and the generated column.`,
 		`  2. Change the column.`,
 		`  3. Recreate the trigger and the generated column.`,
@@ -129,8 +129,8 @@ func TestEnginePlanRefusesAColumnChangeARuleReads(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, []string{
-		`statement for table "orders" is refused: it drops a column that rule "orders_soft_delete" ON "public"."orders" reads; first change the rule outside SchemaBot so it no longer reads the column, then plan again`,
-		`statement for table "orders" is refused: it changes the type of a column that rule "orders_soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so make it outside SchemaBot, through a separately reviewed process, in one transaction that never leaves the table without it:
+		`statement for table "orders" is refused: it drops a column that rule "orders_soft_delete" ON "public"."orders" reads. First change the rule outside SchemaBot so it no longer reads the column, then plan again`,
+		`statement for table "orders" is refused: it changes the type of a column that rule "orders_soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet. The change does not rewrite the table, so make it outside SchemaBot, through a separately reviewed process, in one transaction that never leaves the table without it:
   1. Drop the rule.
   2. Change the column.
   3. Recreate the rule.

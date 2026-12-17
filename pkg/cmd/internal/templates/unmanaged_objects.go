@@ -6,7 +6,6 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -25,11 +24,11 @@ func UnmanagedObjectLines(objects []apitypes.UnmanagedObject) []string {
 	for _, object := range objects {
 		// Kinds and names come from the database catalog, so terminal escapes
 		// and bidi overrides are stripped before they are printed.
-		kind := presentation.StripControlText(object.Kind)
+		kind := ui.StripControlText(object.Kind)
 		if _, seen := names[kind]; !seen {
 			kinds = append(kinds, kind)
 		}
-		names[kind] = append(names[kind], presentation.StripControlText(object.Name))
+		names[kind] = append(names[kind], ui.StripControlText(object.Name))
 	}
 	lines := make([]string, 0, len(kinds))
 	for _, kind := range kinds {

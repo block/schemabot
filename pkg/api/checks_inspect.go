@@ -94,7 +94,7 @@ func checksInspectRequestFromQuery(query url.Values) (ChecksInspectRequest, erro
 		return req, webhookOpsRequestErrorf("%s", err)
 	}
 	if pr == 0 {
-		return req, webhookOpsRequestErrorf("%q names a repository but no pull request; give the number too", reference)
+		return req, webhookOpsRequestErrorf("%q names a repository but no pull request. Give the number too", reference)
 	}
 	// Compared folded, because every consumer below folds: the storage lookup,
 	// the checks-enabled test, and the app resolution all read a repository
@@ -102,7 +102,7 @@ func checksInspectRequestFromQuery(query url.Values) (ChecksInspectRequest, erro
 	// "Acme/Store" beside a lowercase URL as a contradiction while either
 	// spelling on its own is accepted.
 	if req.Repo != "" && storage.CanonicalKey(req.Repo) != storage.CanonicalKey(repo) {
-		return req, webhookOpsRequestErrorf("repo is %q but pull_request names %q; pass one of the two", req.Repo, repo)
+		return req, webhookOpsRequestErrorf("repo is %q but pull_request names %q. Pass one of the two", req.Repo, repo)
 	}
 	req.Repo = repo
 	req.PullRequest = pr

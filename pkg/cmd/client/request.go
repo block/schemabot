@@ -443,6 +443,39 @@ func (e *UnreadableAnswerError) Unwrap() error {
 	return e.Err
 }
 
+// ServerFailureError means the server answered a request with a server error,
+// a 5xx. The answer says the request failed, not whether it changed anything
+// first: a gateway in front of the server can answer 502, 503 or 504 after the
+// server did the work, and the server answers 500 for a storage error that can
+// follow a write that committed. So when the request changes something, such
+// as taking a lock or a cutover, the message carries the same warning a
+// ResponseReadError does. A 4xx, or a 5xx carrying one of SchemaBot's authored
+// codes, is the server refusing the request before it changed anything, and
+// stays a plain APIError.
+type ServerFailureError struct {
+	Method string
+	Path   string
+	Err    *APIError
+}
+
+func (e *ServerFailureError) Error() string {
+	msg := e.Err.Error()
+	if warning := e.effect().warning(); warning != "" {
+		msg += "\n" + warning
+	}
+	return msg
+}
+
+// effect returns what the request may have left behind on the server, which
+// answered that it failed without saying how far it got.
+func (e *ServerFailureError) effect() requestEffect {
+	return effectOf(e.Method, e.Path)
+}
+
+func (e *ServerFailureError) Unwrap() error {
+	return e.Err
+}
+
 // doSendBody sends a request with a JSON body and checks for success.
 // Used for POST/DELETE operations that don't need to parse the response.
 func doSendBody(endpoint, method, path string, body any) error {
@@ -467,13 +500,29 @@ func doSendBody(endpoint, method, path string, body any) error {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return parseAPIError(resp, respBody)
+		return failedAnswerError(method, path, resp, respBody)
 	}
 	return nil
 }
 
+// failedAnswerError builds the error for a request the server answered with a
+// failure status. A server error that is not one of SchemaBot's own authored
+// refusals does not say whether the request changed anything before it failed,
+// so it is a ServerFailureError, whose message warns the operator when the
+// request changes something. A 4xx, or a 5xx carrying an authored code such as
+// change_gate_unavailable, is the server refusing the request before it
+// changed anything, and stays a plain APIError.
+func failedAnswerError(method, path string, resp *http.Response, body []byte) error {
+	apiErr := parseAPIError(resp, body)
+	if apiErr.Status < http.StatusInternalServerError || apiErr.Authored {
+		return apiErr
+	}
+	return &ServerFailureError{Method: method, Path: path, Err: apiErr}
+}
+
 // doPostInto sends a JSON POST to endpoint+path and unmarshals the JSON response into result.
-// Returns an *APIError for error responses (use IsNotFound to check for 404).
+// An error response yields an *APIError, wrapped in a ServerFailureError when
+// failedAnswerError says the outcome is unknown (use IsNotFound to check for 404).
 func doPostInto(endpoint, path string, body any, result any) error {
 	return doPostIntoWithClient(context.Background(), httpClient, endpoint, path, body, result)
 }
@@ -517,7 +566,7 @@ func doPostIntoWithClient(ctx context.Context, client *http.Client, endpoint, pa
 	// carries the same JSON shape as a 200 and is equally a success. Creating a
 	// freeze answers 201 Created with the new freeze in the body.
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusCreated {
-		return parseAPIError(resp, respBody)
+		return failedAnswerError(http.MethodPost, path, resp, respBody)
 	}
 
 	if err := json.Unmarshal(respBody, result); err != nil {
@@ -525,6 +574,10 @@ func doPostIntoWithClient(ctx context.Context, client *http.Client, endpoint, pa
 	}
 	return nil
 }
+
+// maxHTMLErrorRunes bounds how much of an HTML page's text an error quotes:
+// enough to recognize a sign-in or error page, short enough to stay readable.
+const maxHTMLErrorRunes = 200
 
 // checkNonJSONResponse provides a clear error when the server returns non-JSON
 // (e.g., an HTML auth page from a proxy). Falls back to the original parse error.
@@ -536,10 +589,10 @@ func checkNonJSONResponse(resp *http.Response, body []byte, parseErr error) erro
 		text = strings.Join(strings.Fields(text), " ") // collapse whitespace
 		// The tokenizer decodes character references, so a control rune can
 		// arrive spelled out as one. They are removed before the text is cut to
-		// length.
+		// length, which is counted in runes so the cut never splits one.
 		text = ui.TerminalSafe(text)
-		if len(text) > 200 {
-			text = text[:200] + "..."
+		if runes := []rune(text); len(runes) > maxHTMLErrorRunes {
+			text = string(runes[:maxHTMLErrorRunes]) + "..."
 		}
 		if text != "" {
 			return fmt.Errorf("unexpected response from server (received HTML, expected JSON):\n  %s", text)
@@ -712,21 +765,32 @@ func (e *ConnectionError) effect() requestEffect {
 // ServerMayHaveActed reports whether err is the failure of a request that
 // changes something and that the server may have received: the connection
 // failed after some of the request could have been sent, the answer was cut
-// off, or the server answered with success in a body the client could not
-// decode. These are the failures whose message says the server may already
-// have acted. It is false when the server answered with an error or a readable
-// success, when the request never reached it, and when the request only reads.
+// off, the server answered with success in a body the client could not decode,
+// or it answered with a server error that is not an authored refusal. These
+// are the failures whose message says the server may already have acted. It
+// is false when the server answered with a refusal or a readable success, when
+// the request never reached it, and when the request only reads.
 func ServerMayHaveActed(err error) bool {
+	return failureEffect(err).changes
+}
+
+// failureEffect returns what the failed request that err reports may have left
+// behind on the server, or the zero effect when err is none of the failures
+// that carry one.
+func failureEffect(err error) requestEffect {
 	if connErr, ok := errors.AsType[*ConnectionError](err); ok {
-		return connErr.effect().changes
+		return connErr.effect()
 	}
 	if readErr, ok := errors.AsType[*ResponseReadError](err); ok {
-		return readErr.effect().changes
+		return readErr.effect()
 	}
 	if answerErr, ok := errors.AsType[*UnreadableAnswerError](err); ok {
-		return answerErr.effect().changes
+		return answerErr.effect()
 	}
-	return false
+	if failureErr, ok := errors.AsType[*ServerFailureError](err); ok {
+		return failureErr.effect()
+	}
+	return readsOnly
 }
 
 // WithoutCheckAdvice returns err with the line that tells the operator to
@@ -743,14 +807,7 @@ type checkedRequestError struct{ err error }
 
 func (e checkedRequestError) Error() string {
 	msg := e.err.Error()
-	var warning string
-	if connErr, ok := errors.AsType[*ConnectionError](e.err); ok {
-		warning = connErr.effect().warning()
-	} else if readErr, ok := errors.AsType[*ResponseReadError](e.err); ok {
-		warning = readErr.effect().warning()
-	} else if answerErr, ok := errors.AsType[*UnreadableAnswerError](e.err); ok {
-		warning = answerErr.effect().warning()
-	}
+	warning := failureEffect(e.err).warning()
 	if warning == "" {
 		return msg
 	}
@@ -807,6 +864,9 @@ var requestEffects = map[string]requestEffect{
 	"/api/locks":         shownBy("locks"),
 	"/api/locks/acquire": shownBy("locks"),
 
+	// A restore moves the table out of the quarantine, which the list shows.
+	"/api/pending-drops/restore": shownBy("pending-drops"),
+
 	// Freeze routes carry an ID, so effectOf looks them up by these prefixes.
 	// Setting or lifting a freeze shows in the freeze list, and an override
 	// approval in the override request itself.
@@ -828,9 +888,13 @@ func effectOf(method, path string) requestEffect {
 	if !changesServerState(method) {
 		return readsOnly
 	}
-	// The endpoint may carry a path of its own ahead of the API path.
+	// The endpoint may carry a path of its own ahead of the API path, and the
+	// request may carry a query after it.
 	if i := strings.LastIndex(path, "/api/"); i >= 0 {
 		path = path[i:]
+	}
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
 	}
 	switch {
 	case strings.HasPrefix(path, "/api/freezes/overrides/"):

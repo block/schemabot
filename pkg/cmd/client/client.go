@@ -255,24 +255,31 @@ func (e PlanExclusions) WithoutDropTables() PlanExclusions {
 // rollout-wide plan of an environment with more than one member. A caller that
 // reads the rollout block uses CallPlanAPIForTarget and says so.
 func CallPlanAPI(endpoint, database, dbType, environment, schemaDir, repo string, pr int, exclusions PlanExclusions, groupedExecution bool) (*apitypes.PlanResponse, []string, error) {
-	return callPlanAPI(context.Background(), endpoint, database, dbType, environment, schemaDir, repo, pr, exclusions, groupedExecution, "", false)
+	return callPlanAPI(context.Background(), endpoint, database, dbType, environment, schemaDir, repo, pr, exclusions, groupedExecution, PlanNarrowing{}, false)
 }
 
-// CallPlanAPIForTarget is CallPlanAPI narrowed to the one rollout member target
-// names, by its target or by deployment/target. An empty target plans the
-// whole rollout. rendersRollout says the caller reads the response's rollout
-// block and acts on every member's plan; see apitypes.PlanRequest.RendersRollout.
-func CallPlanAPIForTarget(endpoint, database, dbType, environment, schemaDir, repo string, pr int, exclusions PlanExclusions, groupedExecution bool, target string, rendersRollout bool) (*apitypes.PlanResponse, []string, error) {
-	return callPlanAPI(context.Background(), endpoint, database, dbType, environment, schemaDir, repo, pr, exclusions, groupedExecution, target, rendersRollout)
+// PlanNarrowing is what a plan is narrowed to: one rollout member, named by
+// its target or by deployment/target, or some shards of a sharded target. The
+// zero value plans the whole rollout and every shard.
+type PlanNarrowing struct {
+	Target string
+	Shards []string
+}
+
+// CallPlanAPIForTarget is CallPlanAPI narrowed as narrowing says.
+// rendersRollout says the caller reads the response's rollout block and acts
+// on every member's plan; see apitypes.PlanRequest.RendersRollout.
+func CallPlanAPIForTarget(endpoint, database, dbType, environment, schemaDir, repo string, pr int, exclusions PlanExclusions, groupedExecution bool, narrowing PlanNarrowing, rendersRollout bool) (*apitypes.PlanResponse, []string, error) {
+	return callPlanAPI(context.Background(), endpoint, database, dbType, environment, schemaDir, repo, pr, exclusions, groupedExecution, narrowing, rendersRollout)
 }
 
 // CallPlanAPIWithContext cancels baseline planning with its caller.
 // rendersRollout is as for CallPlanAPIForTarget.
 func CallPlanAPIWithContext(ctx context.Context, endpoint, database, dbType, environment, schemaDir, repo string, pr int, exclusions PlanExclusions, groupedExecution, rendersRollout bool) (*apitypes.PlanResponse, []string, error) {
-	return callPlanAPI(ctx, endpoint, database, dbType, environment, schemaDir, repo, pr, exclusions, groupedExecution, "", rendersRollout)
+	return callPlanAPI(ctx, endpoint, database, dbType, environment, schemaDir, repo, pr, exclusions, groupedExecution, PlanNarrowing{}, rendersRollout)
 }
 
-func callPlanAPI(ctx context.Context, endpoint, database, dbType, environment, schemaDir, repo string, pr int, exclusions PlanExclusions, groupedExecution bool, target string, rendersRollout bool) (*apitypes.PlanResponse, []string, error) {
+func callPlanAPI(ctx context.Context, endpoint, database, dbType, environment, schemaDir, repo string, pr int, exclusions PlanExclusions, groupedExecution bool, narrowing PlanNarrowing, rendersRollout bool) (*apitypes.PlanResponse, []string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -290,7 +297,7 @@ func callPlanAPI(ctx context.Context, endpoint, database, dbType, environment, s
 		}
 		return nil, nil, fmt.Errorf("no .sql files found in %s", schemaRoot)
 	}
-	resp, err := postPlanRequestWithContext(ctx, endpoint, database, dbType, environment, schemaFiles, repo, pr, ignored, schema.ResolveIgnoreNamespaces(exclusions.Namespaces, environment), exclusions.Tables, exclusions.DropTables, groupedExecution, target, rendersRollout)
+	resp, err := postPlanRequestWithContext(ctx, endpoint, database, dbType, environment, schemaFiles, repo, pr, ignored, schema.ResolveIgnoreNamespaces(exclusions.Namespaces, environment), exclusions.Tables, exclusions.DropTables, groupedExecution, narrowing, rendersRollout)
 	if err != nil {
 		return nil, ignored, err
 	}
@@ -301,7 +308,7 @@ func callPlanAPI(ctx context.Context, endpoint, database, dbType, environment, s
 // schema files. It does not say it renders the rollout, so the server refuses
 // it a rollout-wide plan of an environment with more than one member.
 func CallPlanAPIWithFiles(endpoint, database, dbType, environment string, schemaFiles map[string]*apitypes.SchemaFiles, repo string, pr int) (*apitypes.PlanResponse, error) {
-	return postPlanRequestWithContext(context.Background(), endpoint, database, dbType, environment, schemaFiles, repo, pr, nil, nil, nil, nil, false, "", false)
+	return postPlanRequestWithContext(context.Background(), endpoint, database, dbType, environment, schemaFiles, repo, pr, nil, nil, nil, nil, false, PlanNarrowing{}, false)
 }
 
 // postPlanRequestWithContext posts a plan request. ignoredNamespaces names the
@@ -312,7 +319,7 @@ func CallPlanAPIWithFiles(endpoint, database, dbType, environment string, schema
 // rendersRollout is the caller's own statement, never a default: a caller
 // that does not read the rollout block would present the primary's plan as
 // every member's.
-func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType, environment string, schemaFiles map[string]*apitypes.SchemaFiles, repo string, pr int, ignoredNamespaces, ignoreNamespaces, ignoreTables, dropTables []string, groupedExecution bool, target string, rendersRollout bool) (*apitypes.PlanResponse, error) {
+func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType, environment string, schemaFiles map[string]*apitypes.SchemaFiles, repo string, pr int, ignoredNamespaces, ignoreNamespaces, ignoreTables, dropTables []string, groupedExecution bool, narrowing PlanNarrowing, rendersRollout bool) (*apitypes.PlanResponse, error) {
 	req := apitypes.PlanRequest{
 		Database:          database,
 		Type:              dbType,
@@ -324,7 +331,8 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 		IgnoreTables:      ignoreTables,
 		DropTables:        dropTables,
 		GroupedExecution:  groupedExecution,
-		Target:            target,
+		Target:            narrowing.Target,
+		Shards:            narrowing.Shards,
 		RendersRollout:    rendersRollout,
 	}
 	if pr != 0 {
@@ -340,13 +348,16 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 
 // CallRollbackPlanAPI calls the rollback API to generate a plan that reverts
 // the specified apply. The response includes database/environment metadata.
+// It says this client shows the tables the plan restores from quarantine, so
+// the server restores a dropped table whose copy is still there instead of
+// creating it empty.
 func CallRollbackPlanAPI(endpoint, applyID, environment string) (*apitypes.PlanResponse, error) {
 	body := map[string]any{
 		"apply_id":    applyID,
 		"environment": environment,
 	}
 	var result apitypes.PlanResponse
-	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/rollback/plan", body, &result); err != nil {
+	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/rollback/plan?"+apitypes.RollbackPlanShowsRestoresParam+"=true", body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -389,6 +400,12 @@ func CallApplyAPIWithOverride(endpoint, planID, environment, caller, target stri
 	if lockID != 0 {
 		req.LockID = &lockID
 	}
+	return CallApply(endpoint, req)
+}
+
+// CallApply posts an apply request as the caller built it and returns the
+// typed result.
+func CallApply(endpoint string, req apitypes.ApplyRequest) (*apitypes.ApplyResponse, error) {
 	var result apitypes.ApplyResponse
 	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/apply", req, &result); err != nil {
 		return nil, err
@@ -893,6 +910,13 @@ func AcquireLock(endpoint, database, dbType, owner, repo string, pr int) (*LockI
 		return nil, false, ErrLockHeld
 	}
 
+	// A server error does not say whether the lock was taken before it failed,
+	// so it is reported like an answer the client could not read. A refusal
+	// means nothing was taken.
+	if resp.StatusCode >= http.StatusInternalServerError {
+		failure := &ServerFailureError{Method: http.MethodPost, Path: "/api/locks/acquire", Err: parseAPIError(resp, respBody)}
+		return nil, false, fmt.Errorf("acquire lock failed: %w", failure)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("acquire lock failed: %s", FormatAPIError(resp.StatusCode, respBody))
 	}

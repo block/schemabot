@@ -221,6 +221,11 @@ var (
 	// ErrWebhookEventLeaseLost is returned when a driver no longer owns a durable webhook event.
 	ErrWebhookEventLeaseLost = errors.New("webhook event lease lost")
 
+	// ErrWebhookCommandPlanNotRecorded is returned when a PR comment command
+	// marks its plan comment's progress on a delivery that has no plan
+	// recorded since it was last received.
+	ErrWebhookCommandPlanNotRecorded = errors.New("webhook event has no command plan recorded")
+
 	// ErrMergeGateNotFound is returned when a durable merge gate request does not exist.
 	ErrMergeGateNotFound = errors.New("merge gate request not found")
 

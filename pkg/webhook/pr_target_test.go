@@ -99,7 +99,7 @@ func TestExcludedPRCommandsRejectBeforeDiscovery(t *testing.T) {
 			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
 			switch command {
 			case action.Plan:
-				h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", "", 12345, "", "alice", 0)
+				h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", nil, "", 12345, "", "alice", 0)
 			case "plan-all":
 				h.handleMultiEnvPlan("octocat/hello-world", 1, "", "", 12345, "alice", false, 1, true, 0, nil, prSchemaAdmission{})
 			case action.Apply:

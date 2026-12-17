@@ -259,6 +259,29 @@ func TestLoadCLIConfig_RejectsDropTablesPattern(t *testing.T) {
 	assert.Contains(t, err.Error(), `schemabot.yaml: drop_tables entry "/^_.*_old$/" must be an exact table name`)
 }
 
+// plan and apply read a schemabot.yaml that carries an agent policy, and
+// refuse one an agent could misread, as the server does.
+func TestLoadCLIConfig_ReadsAndValidatesTheAgentPolicy(t *testing.T) {
+	dir := t.TempDir()
+	content := "database: mydb\ntype: mysql\nagents:\n  apply:\n    environments:\n      - staging\n    when:\n      - approved\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte(content), 0644))
+
+	cfg, err := LoadCLIConfig(dir)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Agents)
+	require.NotNil(t, cfg.Agents.Apply)
+	assert.Equal(t, []string{"staging"}, cfg.Agents.Apply.Environments)
+	assert.Equal(t, []string{"approved"}, cfg.Agents.Apply.When)
+
+	content = "database: mydb\ntype: mysql\nagents:\n  apply:\n    environments:\n      - staging\n    when:\n      - reviewed\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte(content), 0644))
+
+	cfg, err = LoadCLIConfig(dir)
+	require.Error(t, err)
+	assert.Nil(t, cfg)
+	assert.Contains(t, err.Error(), `schemabot.yaml: agents.apply.when has unknown condition "reviewed". Use approved or checks_passed`)
+}
+
 func TestLoadCLIConfig_RejectsIgnoreTablePaths(t *testing.T) {
 	dir := t.TempDir()
 	content := "database: mydb\ntype: mysql\nignore_tables:\n  - app/flyway_schema_history\n"
@@ -352,16 +375,19 @@ func TestLoadCLIConfigReadsProfile(t *testing.T) {
 }
 
 // The plan names a schemabot.yaml profile only when it is not the one a bare
-// invocation would select anyway.
+// invocation would select anyway, and never a local runtime's, whose name is
+// generated.
 func TestWriteProjectProfileNamesOnlyANonDefaultProfile(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SCHEMABOT_PROFILE", "")
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".schemabot"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(home, ".schemabot", "config.yaml"), []byte("default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n  local:\n    endpoint: http://localhost:13371\n"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".schemabot", "config.yaml"), []byte("default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n  local:\n    endpoint: http://localhost:13371\n  shop-1a2b3c:\n    local_runtime: shop-1a2b3c\n"), 0600))
 
 	var out strings.Builder
 	writeProjectProfile(&out, "petstore")
+	assert.Empty(t, out.String())
+	writeProjectProfile(&out, "shop-1a2b3c")
 	assert.Empty(t, out.String())
 	writeProjectProfile(&out, "local")
 	assert.Equal(t, "Profile: local (from schemabot.yaml)\n\n", out.String())

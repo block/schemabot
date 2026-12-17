@@ -27,6 +27,10 @@ import (
 
 const cliUnmatchedDropLine = `⚠️  drop_tables entry "_jobs_olds" names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.`
 
+// cliUnmatchedDropRolloutLine is cliUnmatchedDropLine on a rollout plan,
+// whose entries are the ones no target matched.
+const cliUnmatchedDropRolloutLine = `⚠️  drop_tables entry "_jobs_olds" names no table on any target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.`
+
 // unmatchedDropTablesTernClient answers a plan the way the MySQL engine does
 // for a drop_tables list with one entry naming a live leftover and one with a
 // typo: the leftover is planned as a drop, and the typo is reported as naming
@@ -325,15 +329,18 @@ func unmatchedDropTablesRollout() *apitypes.PlanResponse {
 // has the table. _jobs_old is missing on the primary target, but the other
 // target drops it, so the output shows that DROP and no line telling the
 // reader to remove the entry it depends on. _jobs_olds names no table on
-// either target, so it is reported once. This holds in the plan layout, the
-// apply layout, and a multi-environment plan.
+// either target, so it is reported once, saying no target has the table so
+// the line does not read as describing the primary target alone. This holds
+// in the plan layout, the apply layout, and a multi-environment plan, where a
+// single-target environment's section keeps "on the target".
 func TestWritePlanBody_RolloutReportsOnlyEntriesNoTargetMatched(t *testing.T) {
 	for name, isApply := range map[string]bool{"plan": false, "apply": true} {
 		t.Run(name, func(t *testing.T) {
 			out := stripAnsi(captureStdout(func() { writePlanBody(unmatchedDropTablesRollout(), "", isApply) }))
 			assert.Contains(t, out, "DROP TABLE `_jobs_old`", out)
 			assert.NotContains(t, out, `entry "_jobs_old" names no table`, out)
-			assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropLine+"\n"), out)
+			assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropRolloutLine+"\n"), out)
+			assert.NotContains(t, out, "names no table on the target", out)
 		})
 	}
 
@@ -344,8 +351,22 @@ func TestWritePlanBody_RolloutReportsOnlyEntriesNoTargetMatched(t *testing.T) {
 		}))
 		assert.Contains(t, out, "DROP TABLE `_jobs_old`", out)
 		assert.NotContains(t, out, `entry "_jobs_old" names no table`, out)
-		assert.Equal(t, 2, strings.Count(out, cliUnmatchedDropLine+"\n"), "each environment's section reports the entry no target matched:\n%s", out)
+		assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropLine+"\n"), "the single-target staging section reports the entry on its target:\n%s", out)
+		assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropRolloutLine+"\n"), "the production rollout section reports the entry no target matched:\n%s", out)
 	})
+}
+
+// A plan narrowed with --target describes that one target, so its unmatched
+// entry names no table "on the target", though the environment is a rollout.
+func TestWritePlanBody_NarrowedRolloutPlanKeepsTheTarget(t *testing.T) {
+	result := unmatchedDropTablesRollout()
+	result.NarrowedTo = "orders-002"
+	result.UnmatchedDropTables = []string{"_jobs_olds"}
+
+	out := stripAnsi(captureStdout(func() { writePlanBody(result, "", false) }))
+
+	assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropLine+"\n"), out)
+	assert.NotContains(t, out, "on any target", out)
 }
 
 // Staging still has _jobs_old, so its plan reports only the typo _jobs_olds,
@@ -363,6 +384,7 @@ func TestOutputMultiEnvPlanResult_RolloutListNarrowedToEntriesEveryEnvironmentRe
 
 	assert.NotContains(t, out, `entry "_jobs_old" names no table`, out)
 	assert.Contains(t, out, cliUnmatchedDropLine, out)
+	assert.Contains(t, out, cliUnmatchedDropRolloutLine, out)
 }
 
 // Apply against a rollout with nothing to reconcile on any target returns
@@ -399,7 +421,7 @@ func TestApplyCmd_RolloutReportsEntriesNoTargetMatchedOnCleanPlan(t *testing.T) 
 
 	assert.Contains(t, out, "No changes. Your schema is up-to-date.", out)
 	assert.NotContains(t, out, `entry "_jobs_old" names no table`, out)
-	assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropLine+"\n"), out)
+	assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropRolloutLine+"\n"), out)
 }
 
 // A drop_tables list with many entries that name no table names the first

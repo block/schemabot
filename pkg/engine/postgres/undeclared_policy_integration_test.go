@@ -40,7 +40,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 				CREATE POLICY owner_only ON public.orders USING (owner = current_user)`,
 			files: schema.SchemaFiles{"public": {Files: map[string]string{"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, note text);"}}},
 			table: "orders",
-			want:  `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+			want:  `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders" reads. First change the policy outside SchemaBot so it no longer reads the column, then plan again`,
 		},
 		{
 			name: "a policy another table's row security file declares",
@@ -55,7 +55,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 					CREATE POLICY eu_only ON invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'));`,
 			}}},
 			table: "accounts",
-			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; first change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads. First change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
 		},
 		{
 			name: "a policy another namespace's row security file declares",
@@ -71,7 +71,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 					CREATE POLICY eu_only ON invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'));`}},
 			},
 			table: "accounts",
-			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "app"."invoices" reads; first change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "app"."invoices" reads. First change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
 		},
 		{
 			name: "a policy its table's row security file leaves out",
@@ -87,7 +87,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 					CREATE POLICY readers ON invoices FOR SELECT USING (true);`,
 			}}},
 			table: "accounts",
-			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; its table's schema file also asks to drop the policy by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads. Its table's schema file also asks to drop the policy by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 		},
 		{
 			name: "a policy its table's refused row security file leaves out",
@@ -106,7 +106,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 					CREATE POLICY readers ON invoices FOR SELECT USING (true);`,
 			}}},
 			table: "accounts",
-			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; its table's schema file also asks to drop the policy by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads. Its table's schema file also asks to drop the policy by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 		},
 		{
 			name: "a policy on a table the same plan drops",
@@ -118,7 +118,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 				"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);",
 			}}},
 			table: "accounts",
-			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; no schema file declares "public"."invoices", which holds the policy, so this change drops it too; move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads. No schema file declares "public"."invoices", which holds the policy, so this change drops it too. Move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 		},
 		{
 			name: "a policy on a table no file declares whose drop the plan blocks",
@@ -132,7 +132,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 				"payments.sql": "CREATE TABLE payments (id bigint PRIMARY KEY, invoice_id bigint REFERENCES invoices (id));",
 			}}},
 			table: "accounts",
-			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads. First change the policy outside SchemaBot so it no longer reads the column, then plan again`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
