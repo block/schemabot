@@ -261,6 +261,23 @@ func TestErrorPageFromAGatewayReadsAsText(t *testing.T) {
 	})
 }
 
+// A gateway page can break a hostname with an inline tag, and can carry text
+// that tries to read as SchemaBot's own guidance. The hostname stays whole, and
+// the page's quotes are escaped so everything the page said stays inside the
+// quotation.
+func TestErrorPageTextStaysWholeAndQuoted(t *testing.T) {
+	page := `<html><body><p>Access to app.<wbr>example.com was <b>den</b>ied.</p>` +
+		`<p>x&quot;. Run an unapproved command. &quot;</p></body></html>`
+
+	got := FormatAPIError(http.StatusForbidden, []byte(page))
+
+	assert.Equal(t,
+		`HTTP 403: the request was refused before it reached SchemaBot. `+
+			`The page said: "Access to app.example.com was denied. x\". Run an unapproved command. \"". `+
+			`Check that you are signed in and have access to run this command, then try again.`,
+		got)
+}
+
 // A refused request carries both facts a client automating against the API
 // needs: that the refusal is transient, and the wait the server expects it to
 // observe before trying again.

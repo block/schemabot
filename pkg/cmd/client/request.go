@@ -624,28 +624,38 @@ func stripHTMLTags(s string) string {
 		switch tt {
 		case html.ErrorToken:
 			return strings.TrimSpace(b.String())
-		case html.StartTagToken:
+		case html.StartTagToken, html.EndTagToken, html.SelfClosingTagToken:
 			tn, _ := tokenizer.TagName()
 			tag := string(tn)
 			if tag == "style" || tag == "script" {
-				skip = true
+				skip = tt == html.StartTagToken
 			}
-		case html.EndTagToken:
-			tn, _ := tokenizer.TagName()
-			tag := string(tn)
-			if tag == "style" || tag == "script" {
-				skip = false
+			// A block boundary or line break separates words, so a heading
+			// and the paragraph after it do not run together. Inline tags
+			// add nothing, so a word split by markup, such as a hostname
+			// with a <wbr> inside it, stays whole.
+			if htmlSeparatorTags[tag] {
+				b.WriteByte(' ')
 			}
 		case html.TextToken:
-			// Each text run is followed by a space so that the words of
-			// adjacent elements, such as a heading and the paragraph after it,
-			// do not run together. Callers collapse the extra white space.
 			if !skip {
 				b.Write(tokenizer.Text())
-				b.WriteByte(' ')
 			}
 		}
 	}
+}
+
+// htmlSeparatorTags are the tags whose boundary starts a new line of visible
+// text on a rendered page.
+var htmlSeparatorTags = map[string]bool{
+	"address": true, "article": true, "aside": true, "blockquote": true,
+	"body": true, "br": true, "dd": true, "div": true, "dl": true, "dt": true,
+	"fieldset": true, "figcaption": true, "figure": true, "footer": true,
+	"form": true, "h1": true, "h2": true, "h3": true, "h4": true, "h5": true,
+	"h6": true, "head": true, "header": true, "hr": true, "html": true,
+	"li": true, "main": true, "nav": true, "ol": true, "p": true, "pre": true,
+	"section": true, "table": true, "td": true, "th": true, "title": true,
+	"tr": true, "ul": true,
 }
 
 // parseAPIError builds an APIError from a non-200 HTTP response, extracting
@@ -1079,7 +1089,7 @@ func htmlErrorText(statusCode int, body []byte) string {
 		fmt.Fprintf(&b, "HTTP %d: the server answered with an HTML page instead of SchemaBot's JSON.", statusCode)
 	}
 	if text := htmlPageText(body); text != "" {
-		fmt.Fprintf(&b, " The page said: \"%s\"", text)
+		fmt.Fprintf(&b, " The page said: %q", text)
 		if !strings.ContainsAny(text[len(text)-1:], ".!?") {
 			b.WriteString(".")
 		}
