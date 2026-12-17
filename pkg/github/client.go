@@ -954,6 +954,9 @@ func isGitHubUnavailable(err error) bool {
 	if isTruncatedJSONBody(err) {
 		return true
 	}
+	if isAbortedHTTP2Answer(err) {
+		return true
+	}
 
 	var ghErr *gh.ErrorResponse
 	if errors.As(err, &ghErr) && ghErr.Response != nil {

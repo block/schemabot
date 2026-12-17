@@ -2036,7 +2036,8 @@ least finished state any target is in (`RollupTaskStatus`), so a table that fail
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
 `AcrossTargetsPercent`, `TableChangeKeys`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
-`ThrottleAcrossTargets` in `pkg/presentation`, and whether the table keeps its bar or reads as its halt,
+`ThrottleAcrossTargets` in `pkg/presentation`; a stored task's row, which `api.StoredTableProgress` builds for both surfaces
+and `templates.TableProgressFromResponse` converts for the PR comment; and whether the table keeps its bar or reads as its halt,
 the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
 (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
