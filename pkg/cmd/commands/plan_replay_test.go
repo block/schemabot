@@ -45,7 +45,9 @@ var (
 	replayDatabase     = flag.String("replay.database", "", "database the plans are for, when they leave it out")
 	replayDatabaseType = flag.String("replay.database-type", "mysql", "database type, when the plans leave it out")
 	replayAtOnce       = flag.String("replay.operations-at-once", "", "operations the server runs at once for an apply, per environment: production=64,sandbox=8")
-	replayPRDatabases  = flag.Int("replay.pr-databases", 1, "databases the PR's schema changes touch; above one, the comment's commands name the database")
+	replayPRDatabases  = flag.Int("replay.pr-databases", 1, "databases the PR's schema changes touch; above one, the auto-plan comment's commands name the database")
+	replayRequestedDB  = flag.String("replay.requested-database", "", "the -d value of the `plan -e` command a single-environment replay renders; empty renders a bare `plan -e`")
+	replayIgnored      = flag.String("replay.ignored-namespaces", "", "comma-separated namespace directories the repository's ignore_namespaces kept out, which plan output does not carry")
 	replayCLIName      = flag.String("replay.cli-name", "", "CLI name the comment's hints use")
 	replayAgentHint    = flag.String("replay.agent-hint", "", "agent hint the comment ends with")
 	replaySchemaDir    = flag.String("replay.schema-dir", "schema", "schema directory the CLI output names")
@@ -64,6 +66,10 @@ func TestReplaySavedPlans(t *testing.T) {
 		CLIName:               *replayCLIName,
 		AgentHint:             *replayAgentHint,
 		CommandScopeDatabases: *replayPRDatabases,
+		RequestedDatabase:     *replayRequestedDB,
+	}
+	if *replayIgnored != "" {
+		opts.IgnoredNamespaces = strings.Split(*replayIgnored, ",")
 	}
 	atOnce, err := parseReplayOperationsAtOnce(*replayAtOnce)
 	require.NoError(t, err)
