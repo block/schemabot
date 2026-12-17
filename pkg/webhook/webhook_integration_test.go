@@ -83,7 +83,7 @@ import (
 	"time"
 
 	mysql "github.com/block/mysql"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 
