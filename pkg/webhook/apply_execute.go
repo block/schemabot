@@ -99,28 +99,13 @@ func (h *Handler) executeApply(
 		result = narrowed
 	}
 	// Re-plan for drift detection
-	prNumber := int32(pr)
-	planReq := api.PlanRequest{
-		Database:          schemaResult.Database,
-		Environment:       environment,
-		Type:              schemaResult.Type,
-		SchemaFiles:       schemaResult.SchemaFiles,
-		Repository:        repo,
-		PullRequest:       &prNumber,
-		HeadSHA:           &schemaResult.HeadSHA,
-		SchemaPath:        schemaResult.SchemaPath,
-		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-		IgnoreTables:      schemaResult.IgnoreTables,
-		DropTables:        schemaResult.DropTables,
-		SourceTrusted:     true,
-		// This re-plan is what the copy-discard gate below reads, so it has to
-		// predict the apply that is about to run, not the default shape. The
-		// command carrying that decision is already resolved here.
-		GroupedExecution: storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover),
-		Target:           result.Target,
-		Shards:           result.Shards,
-	}
+	planReq := prPlanRequest(repo, pr, environment, schemaResult)
+	// This re-plan is what the copy-discard gate below reads, so it has to
+	// predict the apply that is about to run, not the default shape. The
+	// command carrying that decision is already resolved here.
+	planReq.GroupedExecution = storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover)
+	planReq.Target = result.Target
+	planReq.Shards = result.Shards
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if handleAdmissionError(err) {
