@@ -161,6 +161,11 @@ func TestPlanChangeSummary(t *testing.T) {
 			want:    "1 alter",
 		},
 		{
+			name:    "rollback that only restores tables",
+			summary: &apitypes.PlanSummaryResponse{RestoreCount: 2},
+			want:    "2 restore",
+		},
+		{
 			name: "mixed operations in lifecycle order",
 			summary: &apitypes.PlanSummaryResponse{
 				ChangeCounts: map[string]int{"drop": 1, "create": 1, "alter": 2, "create_index": 1},

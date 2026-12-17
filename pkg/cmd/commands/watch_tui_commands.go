@@ -194,6 +194,7 @@ func parseProgressResult(result *apitypes.ProgressResponse) progressMsg {
 		metadata:    data.Metadata,
 		buildWork:   data.BuildWork,
 		stepsTotal:  data.StepsTotal,
+		progress:    result,
 	}
 }
 

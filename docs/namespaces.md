@@ -572,8 +572,9 @@ statement shows in the PR plan comment and in `plan` and `apply` output like any
 other drop, and the drop is listed under unsafe changes, so it needs the same
 consent as any other drop (`--allow-unsafe`). On a deployment with
 [pending drops](pending-drops.md) enabled, the apply moves the table into
-`_pending_drops` rather than dropping it outright, so it can be recovered until
-the retention period ends.
+`_pending_drops` on MySQL, or into a quarantine schema of its own on
+PostgreSQL, rather than dropping it outright, so it can be recovered until the
+retention period ends.
 
 An entry that names no table on the target plans nothing, and the PR plan
 comment and `plan` and `apply` output say so, one line per entry:

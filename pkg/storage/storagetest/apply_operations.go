@@ -70,6 +70,144 @@ func TestApplyOperations(t *testing.T, h Harness) {
 		require.ErrorContains(t, err, "an already converged operation must be completed and never started")
 	})
 
+	// Insert_PlacementRoundTrips verifies that a row inserted with a placement
+	// reads it back, on the row and in an apply's operation list, and that a
+	// row inserted without one reads the empty placement that limits nothing.
+	t.Run("Insert_PlacementRoundTrips", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "operation_placement_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_operation_placement", 933)
+
+		placedID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "primary", OperationKey: "commerce/-80/orders", Placement: "host-a:3306",
+		})
+		require.NoError(t, err)
+		unplacedID := createOperation(t, store, apply.ID, "region-b", "")
+
+		placed, err := store.ApplyOperations().Get(ctx, placedID)
+		require.NoError(t, err)
+		require.NotNil(t, placed)
+		assert.Equal(t, "host-a:3306", placed.Placement)
+
+		unplaced, err := store.ApplyOperations().Get(ctx, unplacedID)
+		require.NoError(t, err)
+		require.NotNil(t, unplaced)
+		assert.Empty(t, unplaced.Placement)
+
+		listed, err := store.ApplyOperations().ListByApply(ctx, apply.ID)
+		require.NoError(t, err)
+		placements := map[int64]string{}
+		for _, op := range listed {
+			placements[op.ID] = op.Placement
+		}
+		assert.Equal(t, map[int64]string{placedID: "host-a:3306", unplacedID: ""}, placements)
+	})
+
+	// FindNextApplyOperation_OneCopyPerPlacement verifies, on every dialect,
+	// that an apply copies one operation per placement at a time: of two
+	// shards on one host and one on another, the driver cap's two claims go to
+	// the two hosts, and the second shard on the first host waits.
+	t.Run("FindNextApplyOperation_OneCopyPerPlacement", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "operation_placement_claim_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_operation_placement_claim", 934)
+
+		hostA := map[int64]bool{}
+		for _, key := range []string{"commerce/-40/orders", "commerce/40-80/orders"} {
+			id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "region-a", OperationKey: key,
+				OperationKind: storage.ApplyOperationKindWork, Placement: "host-a",
+			})
+			require.NoError(t, err)
+			hostA[id] = true
+		}
+		hostB, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "region-a", OperationKey: "commerce/80-/orders",
+			OperationKind: storage.ApplyOperationKindWork, Placement: "host-b",
+		})
+		require.NoError(t, err)
+
+		placements := map[string]int{}
+		claimedB := false
+		var copyingOnA int64
+		for range 3 {
+			claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
+			require.NoError(t, err)
+			if claimed == nil {
+				break
+			}
+			placements[claimed.Placement]++
+			claimedB = claimedB || claimed.ID == hostB
+			if claimed.Placement == "host-a" {
+				assert.True(t, hostA[claimed.ID])
+				copyingOnA = claimed.ID
+			}
+		}
+		assert.Equal(t, map[string]int{"host-a": 1, "host-b": 1}, placements)
+		assert.True(t, claimedB, "the shard on the idle host starts rather than waiting behind host-a")
+
+		// A held deferred cutover leaves the operation running with its table
+		// waiting for the operator, which frees host-a for its other shard.
+		// host-b's shard finishes first so the driver cap has room.
+		require.NotZero(t, copyingOnA)
+		require.NoError(t, store.ApplyOperations().MarkCompleted(ctx, hostB))
+		now := time.Now()
+		_, err = store.Tasks().Create(ctx, &storage.Task{
+			TaskIdentifier: "task_placement_parked", ApplyID: apply.ID, ApplyOperationID: &copyingOnA, PlanID: apply.PlanID,
+			Database: apply.Database, DatabaseType: apply.DatabaseType, Environment: apply.Environment, Engine: apply.Engine,
+			TableName: "orders", State: state.Task.WaitingForCutover, Options: []byte("{}"), CreatedAt: now, UpdatedAt: now,
+		})
+		require.NoError(t, err)
+		next, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
+		require.NoError(t, err)
+		require.NotNil(t, next, "the parked shard frees host-a")
+		assert.True(t, hostA[next.ID])
+		assert.NotEqual(t, copyingOnA, next.ID)
+	})
+
+	// FindNextApplyOperation_PlacementIsPerMember verifies that each rollout
+	// member is scheduled against its own placements: under a parallel
+	// rollout, two members whose plans name the same host, as a mirrored
+	// member's plan carries the primary's, copy at once, whether they differ
+	// by target or by deployment.
+	t.Run("FindNextApplyOperation_PlacementIsPerMember", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "operation_placement_member_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_operation_placement_member", 935)
+
+		insertOnHostA := func(deployment, target string) int64 {
+			id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: deployment, Target: target, OperationKey: target + "/-80/orders",
+				OperationKind: storage.ApplyOperationKindWork, Placement: "host-a",
+				CutoverPolicy: storage.CutoverPolicyParallel,
+			})
+			require.NoError(t, err)
+			return id
+		}
+		east := insertOnHostA("region-a", "us-east")
+		west := insertOnHostA("region-a", "us-west")
+
+		claimed := map[int64]bool{}
+		for range 2 {
+			op, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
+			require.NoError(t, err)
+			require.NotNil(t, op, "another target's copy on the same host does not hold this one back")
+			claimed[op.ID] = true
+		}
+		assert.Equal(t, map[int64]bool{east: true, west: true}, claimed)
+
+		// us-west finishes so the driver cap has room; us-east still copies.
+		require.NoError(t, store.ApplyOperations().MarkCompleted(ctx, west))
+		otherDeployment := insertOnHostA("region-b", "us-east")
+		next, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
+		require.NoError(t, err)
+		require.NotNil(t, next, "another deployment's copy on the same host does not hold this one back")
+		assert.Equal(t, otherDeployment, next.ID)
+	})
+
 	// Insert_RolloutStepRoundTrips verifies that a row inserted with a table
 	// step reads that step back, that a row of a member's whole change reads
 	// step 0, and that a negative step is refused rather than stored as a

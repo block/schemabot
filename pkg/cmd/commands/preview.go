@@ -147,7 +147,8 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentSingleFailed, templates.PreviewCommentSingleStopped,
 		templates.PreviewCommentSummaryCompleted, templates.PreviewCommentSummaryFailed,
 		templates.PreviewCommentSummaryStopped,
-		templates.PreviewCommentSummaryCompletedLarge, templates.PreviewCommentSummaryVitessVSchema,
+		templates.PreviewCommentSummaryCompletedLarge, templates.PreviewCommentSummaryDroppedTable,
+		templates.PreviewCommentSummaryVitessVSchema,
 		templates.PreviewCommentSummaryVitessVSchemaOnly,
 		templates.PreviewCommentSummaryFailedLarge, templates.PreviewCommentSummaryFailedEngineLogs,
 		templates.PreviewCommentSummaryMultiNSFailed, templates.PreviewCommentSummaryMultiNSCompleted,
@@ -259,7 +260,7 @@ Stop/Start Commands:
   start_command         Output when user runs 'schemabot start'
 
 Status:
-  status_list           List of active schema changes
+  status_list           List of active and recent applies
   status_deployment     Deployment-scoped schema change status
   status_history        Database apply history
   plans_list            List of recently generated plans
