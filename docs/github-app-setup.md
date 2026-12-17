@@ -421,7 +421,7 @@ Follow the [pre-merge workflow](pre-merge-workflow.md) to take your first schema
 
 ## Troubleshooting
 
-**Webhook not receiving events**: Check that the webhook URL is reachable from GitHub. Use the **Recent Deliveries** tab on your GitHub App's settings page to see delivery attempts and response codes.
+**Webhook not receiving events**: Check that the webhook URL is reachable from GitHub. Use the **Recent Deliveries** tab on your GitHub App's settings page to see delivery attempts and response codes. GitHub does not resend a failed delivery on its own; [Webhook recovery](webhook-recovery.md) covers how SchemaBot recovers the ones it can, and the signals that show it happening.
 
 **401 Unauthorized on webhook**: The webhook secret in your GitHub App settings doesn't match `GITHUB_WEBHOOK_SECRET`. Regenerate and update both.
 

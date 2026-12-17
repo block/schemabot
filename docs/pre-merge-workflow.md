@@ -297,7 +297,9 @@ If the check is still missing, ask an operator to check event processing and
 branch-protection configuration. Operators can also sweep open PRs for missing
 or stuck checks with
 `schemabot checks backfill`, described in
-[check-runs.md](check-runs.md#backfilling-missing-check-runs). Disabling the
+[check-runs.md](check-runs.md#backfilling-missing-check-runs). SchemaBot also
+recovers a lost webhook on its own, within minutes for a push and within an hour
+or so otherwise; [webhook-recovery.md](webhook-recovery.md) explains how. Disabling the
 required check is the last resort, never the first, because it removes the
 merge gate for every PR in the repository.
 
