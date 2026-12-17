@@ -266,6 +266,7 @@ func PlanRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 	// the response's own lint is the primary's.
 	if resp.Independent {
 		resp.LintResults = lint.results()
+		resp.LintInSeveralNamespaces = lint.oneMemberRaisedSeveralNamespaces()
 	}
 	// The primary is the first member, so its group is already first unless
 	// the primary itself needs attention. Ordering is stated as a property of
@@ -308,6 +309,8 @@ type rolloutLintMerge struct {
 	// the desired schema has no change to lint, so it does not keep a finding
 	// about a change from reading as raised by the whole rollout.
 	withWork []string
+	// raisedIn is, per member, the namespaces it raised findings in.
+	raisedIn map[string][]string
 }
 
 func (m *rolloutLintMerge) add(member string, e, own DeploymentRollupEntry) {
@@ -322,6 +325,7 @@ func (m *rolloutLintMerge) add(member string, e, own DeploymentRollupEntry) {
 			continue
 		}
 		ns := own.LintViolations[j].GetNamespace()
+		m.addRaisedIn(member, ns)
 		i := m.finding(v, ns)
 		if ns != "" && !slices.Contains(m.findings[i].Namespaces, ns) {
 			m.findings[i].Namespaces = append(m.findings[i].Namespaces, ns)
@@ -330,6 +334,31 @@ func (m *rolloutLintMerge) add(member string, e, own DeploymentRollupEntry) {
 			m.raisers[i] = append(m.raisers[i], member)
 		}
 	}
+}
+
+// addRaisedIn records that member raised a finding in namespace.
+func (m *rolloutLintMerge) addRaisedIn(member, namespace string) {
+	if namespace == "" || slices.Contains(m.raisedIn[member], namespace) {
+		return
+	}
+	if m.raisedIn == nil {
+		m.raisedIn = make(map[string][]string)
+	}
+	m.raisedIn[member] = append(m.raisedIn[member], namespace)
+}
+
+// oneMemberRaisedSeveralNamespaces reports whether a member raised findings
+// in more than one namespace, so each finding has to say which namespaces it
+// holds in. The merged findings cannot answer this on their own: a finding
+// raised by two members, each in a namespace of its own, names two namespaces
+// and two members without saying which member raised it where.
+func (m *rolloutLintMerge) oneMemberRaisedSeveralNamespaces() bool {
+	for _, namespaces := range m.raisedIn {
+		if len(namespaces) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // finding is the index of the merged finding v folds into, added when no
