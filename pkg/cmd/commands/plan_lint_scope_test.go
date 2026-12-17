@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
@@ -104,4 +105,20 @@ func TestOutputMultiEnvPlanResult_SameDDLLintInDifferentSchemas(t *testing.T) {
 	assert.NotContains(t, output, "Staging & Production")
 	assert.Contains(t, output, "ledger_a", "%s", output)
 	assert.Contains(t, output, "ledger_b", "%s", output)
+}
+
+// A Vitess plan changes `orders` in keyspace `commerce` and only the VSchema
+// of keyspace `customer`. Both keyspaces have work, so a finding in
+// `commerce` names its keyspace, as the PR comment's line does.
+func TestLintNamespaceScope_CountsAVSchemaOnlyKeyspace(t *testing.T) {
+	commerce := changesIn("commerce")
+	customer := &apitypes.SchemaChangeResponse{Namespace: "customer", Metadata: map[string]string{
+		apitypes.VSchemaChangedMetadataKey: "true",
+		apitypes.VSchemaDiffMetadataKey:    "+ \"orders\": {}",
+	}}
+	lint := []apitypes.LintViolationResponse{{Table: "audit_events", Message: "Column `user_agent` has no index", Severity: "warning", Namespace: "commerce"}}
+	plan := &apitypes.PlanResponse{DatabaseType: "vitess", Changes: append(commerce, customer)}
+	require.True(t, customer.ShowsVSchemaChange(), "the fixture shows a VSchema change")
+
+	assert.Equal(t, presentation.NamespaceScope{Noun: presentation.KeyspaceNoun, Total: 2}, lintNamespaceScope(plan, lint))
 }

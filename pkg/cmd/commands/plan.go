@@ -578,10 +578,10 @@ func rolloutLint(result *apitypes.PlanResponse) []apitypes.LintViolationResponse
 // their own names the targets a finding holds on instead.
 func lintNamespaceScope(result *apitypes.PlanResponse, lint []apitypes.LintViolationResponse) presentation.NamespaceScope {
 	namespaces := make(map[string]bool)
-	several := countChangedNamespaces(result.Changes, namespaces)
+	several := presentation.CountNamespacesWithWork(namespaceWork(result.Changes, result.Shards), namespaces)
 	if rollout := result.WholeRollout(); rollout != nil && rollout.Independent {
 		for _, g := range rollout.Groups {
-			several = countChangedNamespaces(g.Changes, namespaces) || several
+			several = presentation.CountNamespacesWithWork(namespaceWork(g.Changes, g.Shards), namespaces) || several
 			addNamespaces(namespaces, g.MemberNamespaces)
 		}
 		// The server pairs each finding with the member that raised it, which
@@ -615,17 +615,28 @@ func countLintNamespaces(lint []apitypes.LintViolationResponse, members int, nam
 	return several
 }
 
-// countChangedNamespaces adds to namespaces each namespace the changes alter
-// a table in, and reports whether they alter tables in more than one.
-func countChangedNamespaces(changes []*apitypes.SchemaChangeResponse, namespaces map[string]bool) bool {
-	withWork := 0
+// namespaceWork is what a plan runs in each namespace: its table changes,
+// those on its shards, a VSchema change it shows, and a finalize, as the PR
+// comment reads them.
+func namespaceWork(changes []*apitypes.SchemaChangeResponse, shards []*apitypes.ShardPlanResponse) []presentation.NamespaceWork {
+	var work []presentation.NamespaceWork
 	for _, sc := range changes {
-		if len(sc.TableChanges) > 0 {
-			withWork++
-			namespaces[sc.Namespace] = true
+		if sc == nil {
+			continue
+		}
+		work = append(work, presentation.NamespaceWork{
+			Namespace:     sc.Namespace,
+			DDL:           len(sc.TableChanges) > 0,
+			VSchemaChange: sc.ShowsVSchemaChange(),
+			Finalize:      sc.NeedsFinalizer(),
+		})
+	}
+	for _, sp := range shards {
+		if sp != nil {
+			work = append(work, presentation.NamespaceWork{Namespace: sp.Namespace, DDL: len(sp.Changes) > 0})
 		}
 	}
-	return withWork > 1
+	return work
 }
 
 // addNamespaces adds each named namespace to the set.
