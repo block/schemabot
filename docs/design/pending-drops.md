@@ -15,6 +15,7 @@
 - [Workflow: cleanup](#workflow-cleanup)
 - [Decision: the quarantine is an engine capability](#decision-the-quarantine-is-an-engine-capability)
 - [Decision: roll out by deployment, not by database](#decision-roll-out-by-deployment-not-by-database)
+- [Workflow: roll back a drop](#workflow-roll-back-a-drop)
 - [Plans never show the quarantine](#plans-never-show-the-quarantine)
 - [Invariants](#invariants)
 - [Non-goals](#non-goals)
@@ -49,6 +50,9 @@ is restored, every write to it fails, as it would without pending drops.
 - A restore calls only the targets that hold a copy. Nothing searches the
   servers of an environment to find them.
 - A pod roll at any point loses no restore and leaves no copy unaccounted for.
+- Nothing reads every server on a schedule. Storage is the index of what SchemaBot moved, and
+  every call to a target is about one copy SchemaBot recorded or an operator
+  asked for.
 - A restore across hundreds of shards never waits on a request that can time
   out, and running it again finishes whatever is left.
 - Everything works the same in bundled mode and split mode, and on targets a
@@ -111,20 +115,21 @@ or lets it expire:
  1. The apply. Both planes run drivers, as for every apply.
 
  apply driver, apply lease       apply driver, its own lease
- creates the apply, the drop
- row, and an expected row
+ creates the apply
  dispatches, with its own ─────► creates its own apply,
  apply ID                        writes no drop rows
                                  runs the DROP phase ──────────► writes the log row,
                                                                  renames users into
                                                                  _pending_drops
- sees the apply settle ◄──────── reports it settled
+                                 records the copy's name ◄────── the rename lands
+                                 on its task
+ records the task done and ◄──── reports the task done,
+ the drop's quarantined row,     with the copy it moved
+ in one transaction
 
  2. The pending drop. Only the control plane runs a driver.
 
  drop driver, drop lease         no driver, no lease, no rows
- confirm: ListPendingDrops ────► reads the target ─────────────► log row and copy
- records quarantined ◄────────── returns the copy
 
  API records a restore
  restore: RestorePendingDrop ──► takes the server lock, ───────► marks the log row restoring,
@@ -141,8 +146,12 @@ or lets it expire:
 
 - **The DROP phase is the apply's.** The data plane's apply driver moves the
   table under the apply's lease, as it runs every other step of the apply.
-- **Everything after it is the drop's.** Confirming, restoring, and expiring a
-  copy run under the drop's lease on the control plane. One drop can have
+- **The move reports its own copy.** The task that renamed the table records
+  the copy's name and time as its result, under the apply's lease, and the
+  control plane writes the drop's rows in the transaction that records the task
+  done. Nobody has to read the target to learn what the move did.
+- **Everything after it is the drop's.** Restoring and expiring a copy run
+  under the drop's lease on the control plane. One drop can have
   targets behind several data planes, and only the control plane sees all of
   them, so only it can hold one lease over the whole drop.
 - **A data plane call is one step, not a drive.** It takes the server lock,
@@ -154,11 +163,10 @@ or lets it expire:
 
 **On the target.** The quarantined tables and a log, both in the server's
 `_pending_drops` database. The log row says which schema, table, apply, and
-drop ID a copy came from. A `DROP TABLE` writes it before the rename, and so
-does a cancelled schema change for its shadow table and the original it
-swapped out. A move that names no apply will too, so that a copy never exists
-without its record: it will write a row that names no apply instead of
-skipping it. The quarantine
+drop ID a copy came from. A `DROP TABLE` writes it before the rename. A move
+that names no apply will too, so that a copy never exists without its record:
+it will write a row that names no apply instead of skipping it. A cancelled
+schema change writes none, since it drops its copy outright. The quarantine
 belongs to the server, not to a database: every database on a server shares
 one `_pending_drops`. A copy's name starts with the time it was moved, which is
 how its age is told.
@@ -203,8 +211,7 @@ such as `drop-3e9b0c7d21a4f586`.
   apply ID, and the data plane derives every drop ID from it, so both planes
   arrive at the same ID with no mapping between them. The log row still
   records the data plane's apply, which ties back to the control plane's
-  through the drop ID, or for a copy moved before the dispatch carried it,
-  through the operation's external ID (see *Copies with no row*).
+  through the drop ID.
 - **A record older than drop IDs gets the one its columns derive.** A log
   written before drop IDs existed has none, so the next write or cleanup pass
   derives each record's ID from its own apply, schema, and table, the ID every
@@ -213,19 +220,14 @@ such as `drop-3e9b0c7d21a4f586`.
   entry, and one restore.
 - **A restore names the ID, never a table name.** A drop leaves a copy under a
   different name on every target, and an ID cannot collide the way a name can.
-- **A cancelled schema change quarantines what it built, as it does today.**
-  The shadow table, and after cutover the original it swapped out, move to
-  `_pending_drops` under the same retention as a dropped table. A copy that took
-  days to build is at least as recoverable as a dropped table, and after
-  cutover the swapped-out table is the only copy of the table as it was before
-  the change. Each copy gets a drop ID derived from the apply, the schema, and
-  the table it was moved from, so the shadow table and the swapped-out original
-  are two drops. No `DROP TABLE` task names them, so the admission transaction
-  has no row for them. The transaction that cancels the apply writes them
-  instead: a drop for each artifact the engine can leave, with an expected row
-  for each of the table's operations. The confirm arm then claims them like any
-  other drop, and a target it cannot read stays expected until a restore
-  confirms the copy or reports it skipped.
+- **A cancelled schema change drops what it built.** A cancel is final and
+  nothing restores a cancelled change, so its shadow table and checkpoint
+  metadata are dropped outright, never quarantined. The shadow table holds no
+  row the live table lacks, so the drop loses nothing and frees the disk at
+  once. An original a cutover already swapped out is dropped the way a
+  completed cutover drops it; where an engine keeps the original for a revert
+  window, a cancel is refused while the window is open.
+  With nothing moved, a cancel records no pending drop.
 
 ## Decision: drive each pending drop like an apply
 
@@ -234,56 +236,76 @@ apply follows: one driver at a time holds a lease on it, and an acknowledged
 request is recorded before the API answers. When a pod rolls mid-step, the
 lease goes stale, and the next driver claims the drop and finishes the step.
 
-**The rows are written with the apply.** The transaction that creates an apply
-and its tasks also writes a `pending_drops` row for each `DROP TABLE` and an
-`expected` row for each copy it will make: one per target, or one per operation
-where a keyed or sharded apply runs several operations against one target. No
-table a `DROP TABLE` moves has a row in SchemaBot before it moves, the same rule
-the target log follows. A cancel's copies are the one exception, since the cancel
-is not known at admission: the transaction that cancels the apply writes their
-rows, as the cancel decision above says, and the target writes their log rows
-before it moves them.
+**A row is written once its copy exists.** The step that moves a table, a
+`DROP TABLE` task, records the copy it made: its name, which
+carries the time it was moved, and its source schema. The control plane writes
+the drop's `pending_drops` row and a `quarantined` target row for each copy in
+the same transaction that records that step done, so a step is never recorded
+done without the rows for what it moved. Every row is a copy SchemaBot moved
+and will restore or expire, or, rarely, a move it could not yet read, as
+below. Nothing is written for a drop that never ran, so nothing has to be
+checked later to learn whether it did.
+
+**A crash in the move does not lose the copy.** The target writes the log row,
+with the drop ID, before the rename. A move that crashes after the rename and
+before its result is recorded is resumed by the driver that takes over the
+apply's lease, which reads that one table's log row and copy on the target and
+records the copy then, as it resumes every other step of an apply.
+
+**No apply ends with a move unsettled.** An apply can end while a rename is
+in flight: a cancel stops it, or a sibling task fails and fails the apply. The
+rename can still finish, and an apply that has ended is never claimed again.
+So before the apply becomes `failed` or `cancelled`, the driver that holds its
+lease settles every move it started: it reads each started table's log row and
+copy on the target, and records the copy, or that the rename never ran. The
+apply ends in the transaction that writes those rows. A resumed apply settles
+its moves the same way before it acts on a queued cancel.
+
+**Settling never waits on a target for long.** The driver gives each target a
+bounded number of tries, each under the target call deadline. A move it still
+cannot read is written as an `unsettled` target row, and the apply ends
+anyway, so a shard that is down neither holds a driver nor keeps the database
+locked. An `unsettled` row is work like any other: a driver claims it from
+storage, reads that one table's log row and copy, and records the copy as
+`quarantined`, or removes the row if the rename never ran. A restore settles
+the drop's `unsettled` rows first, and reports a copy it still cannot read as
+skipped. So a row is still written only for a move SchemaBot will finish.
 
 **Only the plane that admits the apply writes them.** That is the control plane
 in split mode, and the one server in bundled mode. A data plane creates an apply
 of its own when the control plane dispatches to it, and that apply writes no
-pending drop rows: the data plane's only record of a drop is the log on the
-target. If both planes held rows, each would run drivers for the same drop.
+pending drop rows: it records the copy on its task, which the control plane
+reads with the task's result. If both planes held rows, each would run drivers
+for the same drop.
 
 **Work comes from state.** A driver claims a drop when one of these holds and
 no live lease is on it:
 
 | The drop | The driver |
 |---|---|
-| Its apply has settled, and a target row is still `expected` | asks those targets for their copy and records each as `quarantined` or `never_moved` |
+| Has an `unsettled` copy | reads that copy on its target and records it, or removes the row |
 | Has a restore request | restores every quarantined copy, then clears the request |
 | Has a copy past its retention, and no restore request | drops that copy |
+| Has a copy whose result is final and older than its retention | prunes that copy's log row on the target |
 
 Nothing has to happen when an apply settles, so there is no follow-up step a
 pod roll could lose.
 
 ```
-             apply created: the drop and its target rows, one transaction
+             the move lands; the step that made it is recorded done
+             with the drop and its target rows, one transaction
                                    │
                                    ▼
              ┌───────────────────────────────────────────┐
-             │ expected                                  │
-             │ the apply moves the table, under its own  │
-             │ lease                                     │
-             └─────────────────────┬─────────────────────┘
-                                   │ apply settles; a driver asks the target
-                        ┌──────────┴──────────┐
-                        │ copy found          │ no copy
-                        ▼                     ▼
-       ┌──────────────────────────┐  ┌──────────────────────────┐
-       │ quarantined              │  │ never_moved              │
-       └──────┬────────────┬──────┘  └──────────────────────────┘
-              │ restore    │ past retention
-              ▼            ▼
+             │ quarantined                               │
+             └──────┬────────────────────┬───────────────┘
+                    │ restore            │ past retention
+                    ▼                    ▼
  ┌────────────────────┐ ┌────────────────────┐ ┌────────────────────┐
  │ restored           │ │ dropped            │ │ missing            │
- │ table is back      │ │ DROP TABLE ran     │ │ removed outside    │
- │                    │ │                    │ │ SchemaBot          │
+ │ table is back      │ │ DROP TABLE ran     │ │ the target holds   │
+ │                    │ │                    │ │ no copy: changed   │
+ │                    │ │                    │ │ outside SchemaBot  │
  └────────────────────┘ └────────────────────┘ └────────────────────┘
 ```
 
@@ -449,8 +471,17 @@ should stay open, so no step of it waits on one long call:
 - **Each copy is recorded as it lands,** so the CLI's progress and a driver
   that takes over both see exactly which copies are done.
 
-The confirm and expiry arms run the same way: a bounded number of targets at a
+The expiry and prune arms run the same way: a bounded number of targets at a
 time, a deadline on each call, and a heartbeated lease.
+
+### How soon a driver picks a drop up
+
+A restore is worked at once: the API that records the request wakes a driver,
+and an operator is waiting on it. Expiry and prune can wait. A copy is kept for
+days, so dropping it some minutes after it expires changes nothing, and drivers
+look for that work on a claim poll of their own, every minute, apart
+from the apply poll that schema changes need to be quick. The poll reads
+storage only. A target is called only when one of its copies is due.
 
 ## Workflow: list
 
@@ -486,9 +517,10 @@ To see a database's tables:
   schemabot pending-drops -d <database> -e staging
 ```
 
-A caller sees only the databases they may read. A copy with no log record, or
-whose apply SchemaBot does not know, cannot be restored by ID, and the
-per-database list says so.
+A caller sees only the databases they may read. A copy storage has no row for,
+such as a table someone moved into `_pending_drops` by hand, is listed as
+untracked: SchemaBot neither restores nor drops it, and the per-database list
+says so.
 
 ## Workflow: cleanup
 
@@ -503,9 +535,7 @@ one storage query and call only the targets whose copies are due.
    │
    │ drop the copy                      the target, under its server lock:
    ├───────────────────────────────────►is the copy there, does its log
-   │                                    row name this drop (or, for an
-   │                                    unattributed copy, read as the
-   │                                    daily pass saw it), and is it
+   │                                    row name this drop, and is it
    │                                    past retention by its own clock?
    │◄───────────────────────────────────then DROP TABLE, else refuse
    │ record dropped, or the refusal
@@ -520,37 +550,47 @@ one storage query and call only the targets whose copies are due.
 - **A copy belongs to its own deployment.** Two deployments can reach one
   server with different retention. A target row names the deployment its apply
   ran on, so that deployment's retention governs it.
-- **The data plane's cleaner is removed, but nothing it drops is left
-  behind.** It reached only targets with a configured DSN. The control plane
-  knows every target, and the pass below gives every copy the cleaner would
-  have dropped a row, so the cleaner goes only once that pass and the drivers
-  cover every copy, including the ones SchemaBot cannot attribute.
+- **SchemaBot drops only what it recorded.** A copy with no row is never
+  dropped or restored by SchemaBot, so a table someone moved into
+  `_pending_drops` by hand stays until someone removes it by hand. Disk is the
+  cost, never a table.
 
-**Copies with no row.** Some copies have no row in storage: one moved before
-these tables existed, one a data plane moved under its own apply ID before the
-dispatch carried the control plane's, and one moved by hand. Once a day an
-elected control-plane instance lists each server once and records a row for
-each of them, and the drivers take it from there:
+**Changes made by hand reconcile from the row.** Every action on a copy asks
+the target about that one copy, under the server lock, before it changes
+anything. A copy someone renamed back or dropped by hand answers that it is
+not there, and its row is recorded as `missing`. A copy someone restored by
+hand keeps its table back, and a restore of the drop reports it skipped
+because the source table exists. Storage is never wrong for long: the next
+action on the row corrects it, and nothing has to search the servers to find
+out.
 
-- **A copy whose log names an apply SchemaBot knows** joins that apply's drop.
-  It is listed, restored, and expired like any other copy. A log row that names
-  a data plane's apply counts: the control plane maps it to its own apply
-  through the operation's external ID, as it does for every dispatched
-  operation.
-- **A copy SchemaBot cannot attribute** is recorded as unattributed. That
-  covers a copy with no log record, a log row that names no apply, and a log row
-  whose apply matches no apply SchemaBot knows, or more than one. It is listed,
-  and it expires by the time in its name. Nobody knows whose copy it is, so it
-  takes the most conservative policy among the deployments that reach its
-  server. It waits for the longest retention among them, and it is never
-  dropped while any of them keeps expired copies or cannot be read. Its drop
-  carries the log as the pass saw it, and the target refuses it if the log has
-  changed since. With no apply to authorize a restore against, the API refuses
-  to restore it, and an operator restores it by hand, as the operator guide
-  describes.
+**Copies from before the rows.** A deployment that already quarantines drops
+holds copies moved before these rows existed, and two deployments can share a
+server. So the handover is marked on the server, not in a deployment's config:
+the target's log row for a copy says whether a control plane records it. Only
+a driver drops a recorded copy, under its own deployment's retention, and the
+cleaner of an older release that reaches the server leaves one alone. A control
+plane asks for the mark when its own
+quarantine is on, and the data plane that moves the copy sets it only when its
+own expiry policy would act on a driver's drop, so a marked copy always has a
+driver that can expire it. It sets the mark when the task that moved the copy
+ends, whether a progress poll or a settle ends it, because the control plane
+records the copy only from an ended task; a stopped apply's copy stays unmarked
+until the apply ends. An absent mark is never read as one, so a control
+plane from before the mark leaves every copy unmarked. No deployment
+has to upgrade first: a cleaner from before the mark treats a marked copy like
+any other and drops it once its own retention passes, which is what every
+cleaner on a shared server did before the mark existed.
 
-This pass is the only thing that reads every server, and it never changes a
-target.
+**The release that records copies removes the cleaner, and leaves older copies
+to the operator.** No release runs a cleaner beside the drivers. A copy no
+control plane recorded, made before the upgrade or while a control plane ran
+an older release than its data plane, stays until an operator drops it, and
+the operator guide says how. Keeping a cleaner until it had drained those
+copies would make the upgrade depend on the order and timing of each
+deployment's rollout, which an operator who installs the latest release cannot
+see. Disk is the cost, never a table. The same holds for a copy whose name
+carries no valid time, which SchemaBot never drops.
 
 ## Decision: the quarantine is an engine capability
 
@@ -577,13 +617,76 @@ production. There is no per-database opt-in.
 
 Production waits for three gates:
 
-1. **Every server is reached.** The list shows a deployment cleaning up each
-   server.
+1. **Every server is reached.** The list shows a deployment expiring the
+   copies of each server that holds a recorded copy.
 2. **A plan blocks a drop the target cannot quarantine**, for a missing
    privilege or a table with triggers, so the failure shows on the PR, not
    part-way through an apply.
 3. **A plan blocks dropping a referenced parent.** MySQL renames a table other
    tables reference, and the references then block its final drop.
+
+## Workflow: roll back a drop
+
+Apply `apply-7f3c` drops `orders`, and the PR rolls it back. Without pending drops, the
+rollback can only plan `CREATE TABLE orders`, which brings the table back empty. With the
+copy still in quarantine, the rollback restores it, rows included:
+
+```
+ rollback plan                           rollback apply
+ ┌──────────────────────────────────┐    ┌──────────────────────────────────┐
+ │ read apply-7f3c's drops          │    │ hold app's apply target          │
+ │ orders: drop-3e9b, quarantined   │    │ refuse while an apply can run    │
+ │                                  │    │ restore drop-3e9b: check, rename │
+ │ withhold orders from the DDL     │───►│ release the target               │
+ │ record: restore drop-3e9b        │    │                                  │
+ │ plan the rest (ALTER on users)   │    │ admit the apply: ALTER on users  │
+ └──────────────────────────────────┘    └──────────────────────────────────┘
+```
+
+- **The plan decides, from storage.** For each table the source apply dropped, the rollback
+  plan reads the pending drop recorded for that apply and table. When every copy of it is
+  quarantined, the plan withholds the table from its DDL, the way it withholds a table the
+  apply never changed, and records the restore with the drop ID, the copy's size, and when it
+  expires. The data plane's re-plan of the dispatch then matches, because the table is
+  withheld there too.
+- **Otherwise the table comes back empty, and the plan says so.** A copy that expired or was
+  dropped, a drop with no record, and a deployment with the quarantine off all keep the
+  `CREATE TABLE`. A copy that was already restored keeps it only when a later apply dropped
+  the restored table again; while the restored table is live, the diff has no `CREATE TABLE`
+  for it and the table keeps its rows. The plan names each table that comes back empty and
+  why it comes back without its rows.
+- **The restore runs before the apply exists.** The confirmed rollback restores through the
+  path `pending-drops restore` uses: it holds the database's apply target, refuses while any
+  apply of the database can still run, checks the copy, and renames it back. Only then is the
+  rollback apply admitted for the remaining changes. The rule that a restore never runs while
+  an apply can still drop the table needs no exception, because no rollback apply is running
+  yet.
+- **A refused restore refuses the rollback.** If the copy expired since the plan, or the
+  table's name is taken, no apply is admitted. The restores are not one transaction: when
+  the apply dropped several tables, each table restored before the refusal stays restored,
+  with its rows. The refusal names the table that was not restored. Planning the rollback
+  again finds the restored tables in place, restores the rest, and plans what is left.
+- **A retry starts from a fresh plan.** A rollback whose apply was not admitted after its
+  restore landed, for example because another apply started in between, finishes when the
+  operator plans it again: the new plan reads the restored table as it is now. Confirming
+  the old plan again refuses when the restore finds the copy already renamed back, because
+  an apply since may have dropped the table again, and the old plan would withhold it from
+  its DDL and finish with the table missing. Here the rollback reads the restore's answer the
+  opposite way from `pending-drops restore`: the CLI reports a copy already renamed back as
+  success ("was already restored"), while the rollback treats that same answer as a refusal.
+- **A rollback that only restores admits no apply.** From the CLI, its result is the
+  restore's and the rollback's lock is released. From a PR comment, no rollback apply will
+  reach the terminal state that moves the check to `action_required`, so the confirm writes
+  `action_required` to the stored check state and the Check Run before it restores
+  anything (MG-7). A restart after that write leaves the check blocking, never green, and a
+  refused restore leaves it blocking with a summary that says the rollback did not start.
+  The PR then gets one summary comment naming the restored tables, and the lock is released.
+  Until the PR comment flow does this, it keeps planning every dropped table as a
+  `CREATE TABLE`.
+- **Rollback runs on one target.** Rollback is refused for an apply in an environment with
+  several targets, so a rollback restores one copy on one target.
+- **Both quarantine engines share the decision.** MySQL and PostgreSQL differ only in the
+  rename each target runs. Vitess keeps its own table lifecycle and is unchanged.
 
 ## Plans never show the quarantine
 
@@ -595,27 +698,39 @@ pins it: a target that holds copies never shows a `_pending_drops` table.
 
 - **RV-5** (a drop is never silent, and its recovery window is honored).
   Upheld: list and restore never drop a copy, a restore refuses rather than
-  overwrites, and cleanup drops only past retention by the target's clock. The
-  enforcement moves from the cleaner to the control-plane drivers and the
-  target's checks, and the cleaner goes only once they cover every copy it
-  drops, so no copy is kept forever and none is dropped early.
+  overwrites, and expiry drops only past retention by the target's clock. The
+  enforcement lives in the control-plane drivers and the target's checks. A
+  recorded copy is dropped only under its own deployment's retention, and an
+  older release's cleaner skips it. A copy no control plane recorded stays
+  until an operator removes it, which costs disk and never the recovery
+  window.
 - **OW-1, OW-2, OW-6, OW-10** (work runs under a claim, writes carry the lease
   token, there is one way to claim, and only drivers write to targets).
   Extended to pending drops.
 - **CO-1, CO-2** (durable before acknowledged, and every command resolves).
-  Extended to restore.
+  Extended to restore, and upheld for a cancel that settles its moves: the
+  request is acknowledged at once, and settling is bounded, so the apply
+  reaches `cancelled` even while a shard is down.
 - **AZ-1, AZ-2** (the server decides where a change runs, and authorization
   fails closed). Upheld: a restore derives the database from the apply, and a
   copy whose apply SchemaBot cannot find is refused.
-- **New:** a pending drop's rows are written with the apply that will drop the
-  table, only by the plane that admitted the apply, and its target rows change
-  only under the drop's lease.
+- **OW-12** (a pending drop has one plane and one driver). Revised: a pending
+  drop's rows are written in the transaction that records the step that moved
+  its copy done, not the one that creates the apply. They are still written
+  only by the plane that admitted the apply, and its target rows still change
+  only under the drop's lease. SchemaBot drops only a copy it has a row for.
+  The entry and its *Enforced:* line change with the layer that moves the
+  write.
 
 ## Non-goals
 
 - Treating storage as the truth about a target. A row says where to look, and
   the target decides.
+- Finding copies SchemaBot did not move. Nothing searches the servers for
+  them. The per-database list shows them as untracked, and an operator
+  handles them by hand.
 - Retrying a restore until it succeeds. The operator decides whether to run it
   again.
 - Restoring rows into a table that already exists. A restore renames the copy
-  back or refuses.
+  back or refuses. A rollback whose table the restore cannot put back refuses
+  rather than creating an empty one in its place.

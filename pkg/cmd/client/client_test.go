@@ -19,6 +19,27 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
+// The CLI's rollback plan request says the CLI shows the tables a rollback
+// restores from quarantine, so the server plans those restores for it.
+func TestCallRollbackPlanAPIDeclaresItShowsRestores(t *testing.T) {
+	var gotReq apitypes.ControlRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/api/rollback/plan", r.URL.Path)
+		assert.Equal(t, "true", r.URL.Query().Get(apitypes.RollbackPlanShowsRestoresParam))
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(apitypes.PlanResponse{PlanID: "plan-rollback"}))
+	}))
+	defer server.Close()
+
+	resp, err := CallRollbackPlanAPI(server.URL, "apply-8c2f4e1a", "staging")
+	require.NoError(t, err)
+	assert.Equal(t, "plan-rollback", resp.PlanID)
+	assert.Equal(t, "apply-8c2f4e1a", gotReq.ApplyID)
+	assert.Equal(t, "staging", gotReq.Environment)
+}
+
 func TestCallPullSchemaAPI(t *testing.T) {
 	var gotReq apitypes.PullSchemaRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

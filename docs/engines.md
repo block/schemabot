@@ -404,10 +404,11 @@ For MySQL, [throttling](mysql.md#throttling) explains each Spirit throttle signa
 Where a `DROP TABLE` can run at all, it needs explicit approval first, and that part always holds
 (RV-3). What happens to the data afterwards depends on the engine.
 
-- **Spirit** can quarantine the table instead of dropping it, renaming it into a holding area with
-  a timestamp. This is **opt-in and off unless someone enables it** in server config, so on an
-  unconfigured deployment the drop runs and the data is gone immediately. Where it is enabled, the
-  table is held until it ages out and is then dropped for real. See
+- **Spirit** and the **PostgreSQL** engine can quarantine the table instead of dropping it. Spirit
+  renames it into a holding database with a timestamp, and the PostgreSQL engine moves it into a
+  timestamped schema of its own. This is **opt-in and off unless someone enables it** in server
+  config, so on an unconfigured deployment the drop runs and the data is gone immediately. Where it
+  is enabled, the table is held until it ages out and is then dropped for real. See
   [pending-drops.md](pending-drops.md).
 - **PlanetScale** has no separate mechanism. A dropped table is recoverable because the drop can
   be reverted like any other deploy request, so the recovery window is the revert window, and it

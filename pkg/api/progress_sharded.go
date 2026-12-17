@@ -176,6 +176,8 @@ func shardedTableRow(namespace, table string, tableOps []*storage.ApplyOperation
 			ChecksumRowsChecked: sc.ChecksumRowsChecked,
 			ChecksumRowsTotal:   sc.ChecksumRowsTotal,
 			CopiesNoRows:        presentation.TasksCopyNoRows(tasksByOp[op.ID]),
+			Throttled:           sc.Throttled,
+			ThrottleReason:      sc.ThrottleReason,
 		})
 		shardChanges = append(shardChanges, presentation.TaskTableChanges(tasksByOp[op.ID]))
 		shardRows := rowsByOp[op.ID]

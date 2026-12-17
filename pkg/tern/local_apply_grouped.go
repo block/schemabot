@@ -820,6 +820,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	if c.driveCancelled(ctx, apply, "before a progress tick") {
 		return true
 	}
+	c.retryUnstoredRevertSkip(ctx, logger, apply, ps)
 	// A run of failed reads ends only at the read after the progress sync,
 	// the one revert handling and settlement act on. Ending it here would
 	// let a tick whose later read fails every time keep the run from ever
@@ -1180,8 +1181,11 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 				c.resolveOrRetryRevertPhaseRequest(ctx, logger, apply, storage.ControlOperationSkipRevert,
 					storage.LogEventSkipRevertTriggered, pending, engine.NewSettledOutcomeError("%s", refusal))
 			default:
-				c.markRevertSkipped(ctx, apply)
-				ps.revertSkipped = true
+				// The engine accepted the skip, so the request completes even when
+				// the apply's own record of it could not be written: that write
+				// is retried at every progress tick, and a request left pending
+				// would never be answered once the drive stops sending the skip.
+				c.acceptRevertSkip(ctx, logger, apply, ps)
 				if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationSkipRevert); err != nil {
 					logger.Warn("failed to complete skip-revert control request", "error", err)
 				}
@@ -1532,9 +1536,10 @@ func (c *LocalClient) settleLostEngineWorkForTasks(ctx context.Context, apply *s
 	if err != nil {
 		return settled, fmt.Errorf("verify target schema for apply %s: %w", apply.ApplyIdentifier, err)
 	}
+	copies := c.quarantineCopiesFor(apply)
 	for _, task := range unverified {
 		verdict, _ := replanVerdictForTask(replanDDL, c.enginePlansEachShard(), task)
-		if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState); err != nil {
+		if err := c.settleLostVerifiedTask(ctx, apply, task, verdict, engineState, copies); err != nil {
 			return settled, err
 		}
 		settled.add(task)
@@ -1705,14 +1710,62 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 	return false
 }
 
-// markRevertSkipped records skip-revert on the apply so progress consumers know
-// finalization is in progress.
-func (c *LocalClient) markRevertSkipped(ctx context.Context, apply *storage.Apply) {
-	// Keep skip-revert persistence warnings attributable to their apply.
-	logger := c.logger.With(apply.IdentityLogAttrs()...)
-	if err := c.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
-		logger.Warn("failed to record skip-revert on apply", append(apply.MutableLogAttrs(), "error", err)...)
+// markRevertSkipped records skip-revert on the apply at the given time so
+// progress consumers know finalization is in progress, and so a driver that
+// claims the apply later does not send the skip again.
+func (c *LocalClient) markRevertSkipped(ctx context.Context, apply *storage.Apply, at time.Time) error {
+	if err := c.storage.Applies().SetRevertSkipped(ctx, apply.ID, at); err != nil {
+		return fmt.Errorf("record skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
 	}
+	return nil
+}
+
+// acceptRevertSkip takes the engine's acceptance of a skip-revert into the
+// drive: the drive does not send the skip again, and the apply shows
+// skipping_revert from here on. The acceptance is recorded on the apply too. When
+// that write fails the engine has still accepted the skip, so the drive keeps
+// going and retries the write at every progress tick (see
+// retryUnstoredRevertSkip) rather than leaving storage as the one place that
+// does not know.
+func (c *LocalClient) acceptRevertSkip(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
+	ps.revertSkipped = true
+	acceptedAt := time.Now()
+	if err := c.markRevertSkipped(ctx, apply, acceptedAt); err != nil {
+		ps.unstoredRevertSkipAt = acceptedAt
+		logger.Warn("the engine accepted skip-revert but recording it on the apply failed; the drive retries the write at every progress tick",
+			append(apply.MutableLogAttrs(), "error", err)...)
+	}
+}
+
+// retryUnstoredRevertSkip retries the revert_skipped_at write of a skip-revert
+// the engine accepted, with the time it accepted it. It does nothing once the
+// write has landed. It runs every progress tick whatever the engine reports,
+// because the skip is already accepted and storage is the record a later driver
+// claim reads. A failure stays at Warn while it is recent and escalates to Error
+// logging plus a one-time timeline event once it has outlived
+// autoSkipRevertEscalationAfter, as a failing automatic skip does.
+func (c *LocalClient) retryUnstoredRevertSkip(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
+	if ps.unstoredRevertSkipAt.IsZero() {
+		return
+	}
+	if err := c.markRevertSkipped(ctx, apply, ps.unstoredRevertSkipAt); err != nil {
+		unstoredFor := time.Since(ps.unstoredRevertSkipAt)
+		if unstoredFor < autoSkipRevertEscalationAfter {
+			logger.Warn("recording the accepted skip-revert on the apply failed again; the drive retries the write at the next progress tick",
+				append(apply.MutableLogAttrs(), "unstored_for", unstoredFor, "error", err)...)
+			return
+		}
+		if !ps.unstoredRevertSkipEscalated {
+			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+				fmt.Sprintf("The engine accepted the skip-revert, but SchemaBot has not been able to record it for %s. SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(unstoredFor.Round(time.Second))), "", "")
+			ps.unstoredRevertSkipEscalated = true
+		}
+		logger.Error("recording the accepted skip-revert on the apply has been failing beyond the escalation window; a driver that claims this apply before the write lands does not know the skip was accepted, and this drive keeps retrying",
+			append(apply.MutableLogAttrs(), "unstored_for", unstoredFor, "error", err)...)
+		return
+	}
+	logger.Info("recorded the accepted skip-revert on the apply", apply.MutableLogAttrs()...)
+	ps.unstoredRevertSkipAt = time.Time{}
 }
 
 // revertAccepted reports whether the engine has accepted an operator revert for
@@ -1796,10 +1849,9 @@ func (c *LocalClient) autoSkipRevert(ctx context.Context, logger *slog.Logger, e
 		c.resolveOrRetryAutoSkipRevert(ctx, logger, apply, ps, now, trigger, engine.NewSettledOutcomeError("%s", refusal))
 	default:
 		logger.Info("skip-revert triggered", "reason", trigger.reason)
-		c.markRevertSkipped(ctx, apply)
+		c.acceptRevertSkip(ctx, logger, apply, ps)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventSkipRevertTriggered, storage.LogSourceSchemaBot,
 			trigger.skippedEvent, state.Apply.RevertWindow, state.Apply.SkippingRevert)
-		ps.revertSkipped = true
 	}
 }
 
@@ -2023,10 +2075,14 @@ func (c *LocalClient) syncAtomicTaskProgress(ctx context.Context, logger *slog.L
 			c.unrecognizedStatuses.observeTaskStatus(ctx, logger, task, tp.State)
 		}
 		c.refreshTaskDisplayFromEngine(ctx, logger, task, tp, poll)
+		c.recordTaskMovedCopies(logger, task, result.MovedCopies, true)
+		prevState := task.State
 		if err := c.advanceTaskFromEngineProgress(ctx, task, tp, poll); err != nil {
 			logger.Warn("failed to persist task progress", append(task.LogAttrs(), "error", err)...)
 			writeErrs = append(writeErrs, err)
+			continue
 		}
+		c.markPolledCopies(ctx, nil, task, prevState)
 	}
 	return errors.Join(writeErrs...)
 }

@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/block/schemabot/pkg/pendingdrops"
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -40,32 +40,32 @@ func TestGRPCClientRestorePendingDrop(t *testing.T) {
 	t.Run("a refusal passes through", func(t *testing.T) {
 		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
 			Refusal:        ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS,
-			RefusedCopy:    &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users"},
+			RefusedCopy:    &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users"},
 			ServerIdentity: "3e9b0c7d-21a4-11ef-a586-0242ac120002",
 		}}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		resp, err := client.RestorePendingDrop(t.Context(), req)
 		require.NoError(t, err)
 		assert.Equal(t, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS, resp.GetRefusal())
-		assert.Equal(t, "shop_eu", resp.GetRefusedCopy().GetSourceSchema())
+		assert.Equal(t, "shop_eu", resp.GetRefusedCopy().GetSourceNamespace())
 		assert.Equal(t, "3e9b0c7d-21a4-11ef-a586-0242ac120002", resp.GetServerIdentity())
 	})
 	t.Run("a check returns the copies it would restore", func(t *testing.T) {
 		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
 			Copies: []*ternv1.PendingDropCopy{
-				{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
-				{Table: "20261208143022123_users_1a2b", SourceSchema: "shop_eu_archive", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
+				{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
+				{Table: "20261208143022123_users_1a2b", SourceNamespace: "shop_eu_archive", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
 			},
 		}}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		resp, err := client.RestorePendingDrop(t.Context(), req)
 		require.NoError(t, err)
 		require.Len(t, resp.GetCopies(), 2)
-		assert.Equal(t, "shop_eu_archive", resp.GetCopies()[1].GetSourceSchema())
+		assert.Equal(t, "shop_eu_archive", resp.GetCopies()[1].GetSourceNamespace())
 	})
 	t.Run("an incomplete restore says which copy is left", func(t *testing.T) {
 		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
-			Copies:      []*ternv1.PendingDropCopy{{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users"}},
+			Copies:      []*ternv1.PendingDropCopy{{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users"}},
 			Incomplete:  true,
 			FailedTable: "20261208143022123_users_1a2b",
 		}}
@@ -89,7 +89,7 @@ func TestGRPCClientRestorePendingDrop(t *testing.T) {
 	})
 	t.Run("a retry reports the copies an earlier restore renamed back", func(t *testing.T) {
 		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
-			AlreadyRestored: []*ternv1.PendingDropCopy{{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"}},
+			AlreadyRestored: []*ternv1.PendingDropCopy{{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"}},
 		}}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		resp, err := client.RestorePendingDrop(t.Context(), req)
@@ -114,16 +114,16 @@ func TestGRPCClientRestorePendingDrop(t *testing.T) {
 // about, so the operator is told what to fix instead of reading an internal
 // error.
 func TestRestoreRefusalOfCoversEveryRefusal(t *testing.T) {
-	about := pendingdrops.Copy{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
+	about := engine.PendingDrop{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
 	for _, mapped := range restoreRefusals {
-		refusal, copied, ok := restoreRefusalOf(fmt.Errorf("restore: %w", &pendingdrops.RefusedError{Copy: about, Reason: mapped.err}))
+		refusal, copied, ok := restoreRefusalOf(fmt.Errorf("restore: %w", &engine.PendingDropRefusedError{Copy: about, Reason: mapped.err}))
 		assert.True(t, ok, "%v", mapped.err)
 		assert.Equal(t, mapped.refusal, refusal)
-		assert.Equal(t, "shop_eu", copied.GetSourceSchema(), "%v", mapped.err)
+		assert.Equal(t, "shop_eu", copied.GetSourceNamespace(), "%v", mapped.err)
 	}
 	assert.Len(t, restoreRefusals, len(ternv1.RestorePendingDropRefusal_name)-1, "every refusal value but UNSPECIFIED has an error")
 
-	_, copied, ok := restoreRefusalOf(&pendingdrops.RefusedError{Reason: pendingdrops.ErrCopyNotFound})
+	_, copied, ok := restoreRefusalOf(&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropNotFound})
 	assert.True(t, ok)
 	assert.Nil(t, copied, "a refusal about the whole drop names no copy")
 	_, _, ok = restoreRefusalOf(errors.New("connection reset"))
@@ -132,10 +132,10 @@ func TestRestoreRefusalOfCoversEveryRefusal(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// The quarantine is built for MySQL, so a local client of any other type
-// refuses to restore rather than open its target.
-func TestLocalClientRestorePendingDropRefusesOtherTypes(t *testing.T) {
-	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
+// A local client whose engine has no quarantine refuses to restore rather
+// than open its target.
+func TestLocalClientRestorePendingDropRefusesEnginesWithoutAQuarantine(t *testing.T) {
+	for _, databaseType := range []string{storage.DatabaseTypeVitess} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
 			_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop"})
@@ -146,16 +146,63 @@ func TestLocalClientRestorePendingDropRefusesOtherTypes(t *testing.T) {
 
 // A restore covers only the schemas the target serves, since the quarantine
 // log proves where a copy came from, not that this target may write there.
-// With schema overrides those are the physical schemas the overrides map to,
-// and a target whose DSN names its database serves that database alone.
+// With schema overrides those are the physical schemas the overrides map to.
+// Without them the client names none, and the engine works them out from the
+// target, so a client never reads its target the way one engine would.
 func TestLocalClientRestoreSchemas(t *testing.T) {
 	client := newResolveTestClient(storage.DatabaseTypeMySQL, "unused", map[string]string{"shop_archive": "shop_eu_archive", "shop": "shop_eu"})
-	schemas, err := client.restoreSchemas(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, schemas)
+	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, client.overriddenSchemas())
 
-	bound := newResolveTestClient(storage.DatabaseTypeMySQL, "tern:secret@tcp(127.0.0.1:3306)/shop_eu", nil)
-	schemas, err = bound.restoreSchemas(t.Context())
+	eng := &quarantineEngine{}
+	unmapped := newResolveTestClient("examplesql", "examplesql://shop", nil)
+	unmapped.customEngine = eng
+	_, err := unmapped.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586", CheckOnly: true})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"shop_eu"}, schemas)
+	require.NotNil(t, eng.restored)
+	assert.Empty(t, eng.restored.Namespaces)
+}
+
+// A restore names each copy by its table and, where the engine keeps copies
+// in more than one namespace, by the namespace that holds it. The namespaces
+// reach the engine in the order of the tables they name, and lists of
+// different lengths name no set of copies, so the engine is never asked.
+func TestLocalClientRestoreQuarantineNamespaces(t *testing.T) {
+	newClient := func() (*LocalClient, *quarantineEngine) {
+		eng := &quarantineEngine{}
+		client := newResolveTestClient("examplesql", "examplesql://shop", nil)
+		client.customEngine = eng
+		return client, eng
+	}
+	t.Run("each namespace reaches the engine beside its table", func(t *testing.T) {
+		client, eng := newClient()
+		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586",
+			Tables: []string{"refunds", "orders"}, QuarantineNamespaces: []string{"quarantine_refunds", "quarantine_orders"}})
+		require.NoError(t, err)
+		require.NotNil(t, eng.restored)
+		assert.Equal(t, []string{"refunds", "orders"}, eng.restored.Tables)
+		assert.Equal(t, []string{"quarantine_refunds", "quarantine_orders"}, eng.restored.QuarantineNamespaces)
+	})
+	t.Run("tables alone name copies by table", func(t *testing.T) {
+		client, eng := newClient()
+		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586",
+			Tables: []string{"refunds"}})
+		require.NoError(t, err)
+		require.NotNil(t, eng.restored)
+		assert.Empty(t, eng.restored.QuarantineNamespaces)
+	})
+	t.Run("a namespace for every table or none", func(t *testing.T) {
+		client, eng := newClient()
+		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586",
+			Tables: []string{"refunds", "orders"}, QuarantineNamespaces: []string{"quarantine_refunds"}})
+		require.ErrorContains(t, err, "1 quarantine namespaces cannot name 2 tables")
+		assert.Nil(t, eng.restored, "the engine is never asked")
+	})
+	t.Run("a check ignores both lists", func(t *testing.T) {
+		client, eng := newClient()
+		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586",
+			CheckOnly: true, Tables: []string{"refunds", "orders"}, QuarantineNamespaces: []string{"quarantine_refunds"}})
+		require.NoError(t, err)
+		require.NotNil(t, eng.restored)
+		assert.True(t, eng.restored.CheckOnly)
+	})
 }

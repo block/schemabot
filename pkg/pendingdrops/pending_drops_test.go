@@ -117,7 +117,7 @@ func TestDestinationsAreUniqueWithinOneMove(t *testing.T) {
 				assert.LessOrEqual(t, len(table.QuarantineTable), 64)
 				assert.Equal(t, Database, table.QuarantineSchema)
 				parsed, ok := ParseTimestamp(table.QuarantineTable)
-				require.True(t, ok, "cleaner must recognize %q", table.QuarantineTable)
+				require.True(t, ok, "the copy name %q must parse back to its timestamp", table.QuarantineTable)
 				assert.Equal(t, now, parsed)
 			}
 
