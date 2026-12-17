@@ -121,6 +121,53 @@ func TestGRPCClient_ProcessPendingControlRequestsAtPoll(t *testing.T) {
 	})
 }
 
+// The data plane accepts a pending skip-revert and the write that records it on
+// the apply fails. The accepted skip can no longer be sent, so the request
+// completes, and a later poll writes revert_skipped_at from the completed
+// request once storage recovers. The apply is never left with a completed
+// request and no recorded skip.
+func TestGRPCClient_RecordsAcceptedSkipRevertAfterFailedWrite(t *testing.T) {
+	server := &capturingTernServer{}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+	apply := &storage.Apply{
+		ID: 1, ApplyIdentifier: "apply-skiprevert-write-fails",
+		Database: "testdb", DatabaseType: storage.DatabaseTypeVitess,
+		Environment: "staging", Engine: storage.EnginePlanetScale,
+		ExternalID: "remote-skiprevert-write-fails", State: state.Apply.RevertWindow,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID: apply.ID, Operation: storage.ControlOperationSkipRevert,
+		Status: storage.ControlRequestPending, RequestedBy: "cli:alice",
+	}}}
+	stored := *apply
+	applies := &mockApplyStore{apply: &stored, revertSkippedErr: errors.New("storage unavailable")}
+	client.storage = &mockStorage{applies: applies, tasks: &mockTaskStore{}, logs: &mockApplyLogStore{}, controlRequests: controlRequests}
+
+	_, err := client.processPendingControlRequestsAtPoll(t.Context(), apply, applyTaskScope{}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "remote-skiprevert-write-fails", server.getSkipRevertApplyID(), "the skip is sent to the data plane")
+	assert.Nil(t, applies.revertSkippedAt, "the failed write recorded nothing")
+	got, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationSkipRevert)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, storage.ControlRequestCompleted, got.Status, "the data plane accepted the skip, so the request completes")
+
+	_, err = client.processPendingControlRequestsAtPoll(t.Context(), apply, applyTaskScope{}, nil)
+	require.NoError(t, err)
+	assert.Nil(t, applies.revertSkippedAt, "a failing write is retried at the next poll and still records nothing")
+
+	applies.revertSkippedErr = nil
+	_, err = client.processPendingControlRequestsAtPoll(t.Context(), apply, applyTaskScope{}, nil)
+	require.NoError(t, err)
+	assert.NotNil(t, applies.revertSkippedAt, "the poll after storage recovers records the accepted skip")
+
+	writes := applies.revertSkippedWrites
+	_, err = client.processPendingControlRequestsAtPoll(t.Context(), apply, applyTaskScope{}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, writes, applies.revertSkippedWrites, "a recorded skip is not written again")
+}
+
 // The set reports an operation pending when any request for it is in the
 // apply's pending read, and nothing else.
 func TestPendingControlOperations(t *testing.T) {

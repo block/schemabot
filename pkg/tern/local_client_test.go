@@ -5566,6 +5566,54 @@ func TestHandleAtomicProgressTickKeepsRetryingFailedRevertSkippedWrite(t *testin
 	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
 }
 
+// The API's skip-revert is accepted by the engine and completes its request,
+// but the API's own revert_skipped_at write fails. This drive never saw the
+// acceptance, so it records the skip from the completed request at the first
+// tick storage allows, treats the skip as accepted from then on, and never
+// sends the skip to the engine itself.
+func TestHandleAtomicProgressTickRecordsSkipRevertAcceptedByAPI(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.apply.Engine = storage.EnginePlanetScale
+	f.apply.State = state.Apply.RevertWindow
+	f.ps.stateEnteredAt = time.Now() // the window is still open, so nothing skips it automatically
+	f.recordControlRequest(storage.ControlOperationSkipRevert, storage.ControlRequestCompleted)
+	f.applies.failRevertSkippedWrites = 1
+
+	assert.False(t, f.tick(t))
+	assert.Nil(t, f.applies.stored.RevertSkippedAt, "the failed write left nothing stored")
+	assert.False(t, f.ps.revertSkipped, "a skip that is not recorded is retried before the drive treats it as accepted")
+
+	assert.False(t, f.tick(t))
+	assert.NotNil(t, f.applies.stored.RevertSkippedAt, "the next tick records the accepted skip")
+	assert.True(t, f.ps.revertSkipped)
+	assert.Equal(t, 2, f.applies.revertSkippedWrites)
+
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 2, f.applies.revertSkippedWrites, "a recorded skip is not written again")
+	assert.Zero(t, f.eng.skipRevertCount, "the drive never sends a skip the API already got accepted")
+}
+
+// The API's skip-revert is accepted by the engine and the API records it on the
+// apply. The drive's copy of the apply still shows no skip, so it reads the
+// stored value back rather than writing it again, and treats the skip as
+// accepted from then on.
+func TestHandleAtomicProgressTickAdoptsSkipRevertTheAPIRecorded(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.apply.Engine = storage.EnginePlanetScale
+	f.apply.State = state.Apply.RevertWindow
+	f.ps.stateEnteredAt = time.Now() // the window is still open, so nothing skips it automatically
+	f.recordControlRequest(storage.ControlOperationSkipRevert, storage.ControlRequestCompleted)
+	recordedByAPI := time.Now().Add(-time.Minute).Truncate(time.Second)
+	f.applies.stored.RevertSkippedAt = &recordedByAPI
+
+	assert.False(t, f.tick(t))
+	assert.Zero(t, f.applies.revertSkippedWrites, "the value the API stored is not written again")
+	require.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.True(t, recordedByAPI.Equal(*f.applies.stored.RevertSkippedAt), "the API's time is kept")
+	assert.True(t, f.ps.revertSkipped, "the drive treats the recorded skip as accepted")
+	assert.Zero(t, f.eng.skipRevertCount, "the drive never sends a skip the API already got accepted")
+}
+
 // A revert_skipped_at write that keeps failing stays at Warn while the failure
 // is recent. Once it has outlived the escalation window the apply timeline
 // records it once, the retries keep going, and a write that lands still

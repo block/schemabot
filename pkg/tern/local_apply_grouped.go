@@ -821,6 +821,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		return true
 	}
 	c.retryUnstoredRevertSkip(ctx, logger, apply, ps)
+	c.reconcileRevertSkipAcceptedElsewhere(ctx, logger, apply, ps)
 	// A run of failed reads ends only at the read after the progress sync,
 	// the one revert handling and settlement act on. Ending it here would
 	// let a tick whose later read fails every time keep the run from ever
@@ -1766,6 +1767,29 @@ func (c *LocalClient) retryUnstoredRevertSkip(ctx context.Context, logger *slog.
 	}
 	logger.Info("recorded the accepted skip-revert on the apply", apply.MutableLogAttrs()...)
 	ps.unstoredRevertSkipAt = time.Time{}
+}
+
+// reconcileRevertSkipAcceptedElsewhere records a skip-revert the engine accepted
+// through the API rather than through this drive. The API completes the request
+// when the engine accepts it, and when its own revert_skipped_at write fails the
+// drive is the only one left to record it. This drive has not seen the
+// acceptance itself, so it takes it as accepted from here on, as it does for a
+// skip a previous driver recorded. A drive that accepted the skip itself keeps
+// its own retry (retryUnstoredRevertSkip) and reads nothing here. A failed
+// write is retried at the next progress tick.
+func (c *LocalClient) reconcileRevertSkipAcceptedElsewhere(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
+	if ps.revertSkipped {
+		return
+	}
+	recorded, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, apply)
+	if err != nil {
+		logger.Warn("recording the accepted skip-revert on the apply failed; the drive retries the write at the next progress tick",
+			append(apply.MutableLogAttrs(), "error", err)...)
+		return
+	}
+	if recorded {
+		ps.revertSkipped = true
+	}
 }
 
 // revertAccepted reports whether the engine has accepted an operator revert for

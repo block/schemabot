@@ -1239,8 +1239,11 @@ func (c *GRPCClient) processPendingSkipRevertControlRequest(ctx context.Context,
 		return failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationSkipRevert, message, remoteID)
 	}
 	if apply.Engine == storage.EnginePlanetScale {
+		// The data plane accepted the skip, so the request completes even when
+		// this write fails: the skip is never sent again, and the drive's poll
+		// records the value from the completed request (reconcileAcceptedRevertSkip).
 		if err := c.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
-			c.applyLogger(apply).WarnContext(ctx, "failed to record skip-revert on apply",
+			c.applyLogger(apply).ErrorContext(ctx, "the data plane accepted skip-revert but recording it on the apply failed; the drive records it from the completed request on a later poll",
 				append(apply.MutableLogAttrs(), "error", err)...)
 		}
 	}
@@ -6148,9 +6151,16 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 // is settling the apply and the drive should exit. An error means the drive
 // exits for the operator to retry, leaving the request pending. parked, when
 // set, is told what the read found, so a drive held at a deferred cutover
-// stays at full cadence behind a request it consumes here.
+// stays at full cadence behind a request it consumes here. Before it reads the
+// pending requests, a revert-window apply whose skip-revert the engine accepted
+// gets its revert_skipped_at recorded from the completed request, which is the
+// one read a quiet poll makes beyond the pending read.
 func (c *GRPCClient) processPendingControlRequestsAtPoll(ctx context.Context, apply *storage.Apply, scope applyTaskScope, parked *parkedPoll) (standDown bool, err error) {
 	logger := c.applyLogger(apply)
+	if _, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, apply); err != nil {
+		logger.WarnContext(ctx, "recording the accepted skip-revert on the apply failed; the drive retries at the next poll",
+			append(apply.MutableLogAttrs(), "error", err)...)
+	}
 	pending, err := loadPendingControlOperations(ctx, c.storage, apply)
 	if err != nil {
 		logger.WarnContext(ctx, "pending gRPC control request read failed; current apply owner will exit for operator retry",
