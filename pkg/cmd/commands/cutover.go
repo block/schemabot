@@ -91,6 +91,8 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 		return nil
 	}
 
-	// Watch progress until completion - cutover already triggered, so skip waiting instructions
-	return WatchApplyProgressAfterCutover(ctx, ep, cmd.ApplyID, cmd.Environment)
+	// Watch progress until completion - cutover already triggered, so skip
+	// waiting instructions. The progress read before the request tells the
+	// watch whose cutover was requested.
+	return watchAfterCutover(newProgressPoller(ctx, ep, cmd.ApplyID, cmd.Environment), result)
 }

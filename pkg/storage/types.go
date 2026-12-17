@@ -2493,12 +2493,13 @@ type ApplyOptions struct {
 
 	// MarkPendingDropCopies says the plane that admitted the apply records
 	// each copy the apply moves into pending drops and expires it, so the
-	// copy's quarantine log record is marked recorded and every cleaner leaves
-	// it alone. Unset, the copy stays with the cleaners: a marked copy that no
-	// plane expires would stay in the quarantine forever. The admitting plane
-	// sets it from its own configuration, and it reaches a data plane in the
-	// apply's options. Absent means unset, so an older control plane, which
-	// never sends it, leaves every copy with the cleaners as it always did.
+	// copy's quarantine log record is marked recorded: the drivers drop only
+	// a marked copy, and an older release's cleaner leaves one alone. Unset,
+	// the copy stays unmarked, since a marked copy that no plane expires would
+	// stay in the quarantine forever. The admitting plane sets it from its own
+	// configuration, and it reaches a data plane in the apply's options.
+	// Absent means unset, so an older control plane, which never sends it,
+	// leaves every copy unmarked.
 	MarkPendingDropCopies bool `json:"mark_pending_drop_copies,omitempty"`
 
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
@@ -3121,6 +3122,31 @@ func (r *ApplyControlRequest) WithCutoverOutcomeUnknownSince(operationID int64, 
 		return nil, fmt.Errorf("encode %s of %s control request %d: %w", cutoverOutcomeUnknownSinceMetadataKey, r.Operation, r.ID, err)
 	}
 	fields[cutoverOutcomeUnknownSinceMetadataKey] = raw
+	metadata, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("encode metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return metadata, nil
+}
+
+// WithoutOutcomeUnknownSince returns the request's metadata without the stamp
+// for operationID, keeping every other key and every other operation's stamp.
+// A send that is answered ends the run of lost answers the stamp measured.
+func (r *ApplyControlRequest) WithoutOutcomeUnknownSince(operationID int64) ([]byte, error) {
+	fields, stamps, err := r.cutoverOutcomeUnknownStamps()
+	if err != nil {
+		return nil, err
+	}
+	delete(stamps, strconv.FormatInt(operationID, 10))
+	if len(stamps) == 0 {
+		delete(fields, cutoverOutcomeUnknownSinceMetadataKey)
+	} else {
+		raw, err := json.Marshal(stamps)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s of %s control request %d: %w", cutoverOutcomeUnknownSinceMetadataKey, r.Operation, r.ID, err)
+		}
+		fields[cutoverOutcomeUnknownSinceMetadataKey] = raw
+	}
 	metadata, err := json.Marshal(fields)
 	if err != nil {
 		return nil, fmt.Errorf("encode metadata of %s control request %d: %w", r.Operation, r.ID, err)

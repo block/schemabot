@@ -44,7 +44,7 @@ func createMoveSource(t *testing.T, db *sql.DB, schema, table string) {
 // fence or marked an intent an earlier attempt left.
 func TestAFencedMoveRenamesNothing(t *testing.T) {
 	t.Run("a fence the settle wrote", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		createMoveSource(t, db, "fence_written", "fence_orders")
 		moved := moveIntent(t, "fence_written", "fence_orders", time.Now().UTC())
 		settled, err := Settle(t.Context(), db, slog.Default(), settleRequest("fence_written", "fence_orders", moved[0].DropID, SettleFinal))
@@ -59,7 +59,7 @@ func TestAFencedMoveRenamesNothing(t *testing.T) {
 	})
 
 	t.Run("an intent a final settle fenced", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupQuarantineTest(t)
 		dropID, _ := writeMoveIntent(t, db, "fence_intent", "fence_orders")
 		settled, err := Settle(t.Context(), db, slog.Default(), settleRequest("fence_intent", "fence_orders", dropID, SettleFinal))
 		require.NoError(t, err)
@@ -79,7 +79,7 @@ func TestAMoveWaitsForTheCleanupLock(t *testing.T) {
 	original := moveLockWait
 	moveLockWait = 100 * time.Millisecond
 	t.Cleanup(func() { moveLockWait = original })
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	createMoveSource(t, db, "move_locked", "move_orders")
 
 	conn, err := db.Conn(t.Context())
@@ -104,7 +104,7 @@ func TestASettleWaitsOutARenameInFlight(t *testing.T) {
 	original := restoreLockWait
 	restoreLockWait = 200 * time.Millisecond
 	t.Cleanup(func() { restoreLockWait = original })
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	createMoveSource(t, db, "move_inflight", "move_orders")
 
 	reader, err := db.Conn(t.Context())
@@ -176,7 +176,7 @@ func TestAMoveGivesUpARenameThatWaitsTooLong(t *testing.T) {
 	original := moveRenameLockWait
 	moveRenameLockWait = time.Second
 	t.Cleanup(func() { moveRenameLockWait = original })
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	createMoveSource(t, db, "move_stuck", "move_orders")
 
 	reader, err := db.Conn(t.Context())

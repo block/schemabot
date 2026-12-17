@@ -96,7 +96,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		})
 		movedAt := time.Date(2026, 12, 13, 4, 5, 6, 789*int(time.Millisecond), time.UTC)
 		finishDropTask(t, store, "t-finish-a", state.Task.Completed, []engine.MovedCopy{{
-			SourceSchema: "shop_-80", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			SourceNamespace: "shop_-80", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders",
 			DropID: engine.PendingDropID("apply-pd-finish", "shop", "orders"), QuarantinedAt: movedAt,
 		}})
 
@@ -105,12 +105,14 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		recorded, running := copies[0], copies[1]
 		assert.Equal(t, "-80", recorded.OperationKey)
 		assert.Equal(t, storage.PendingDropTargetQuarantined, recorded.State)
-		assert.Equal(t, "shop_-80", recorded.SourceSchema)
+		assert.Equal(t, "shop_-80", recorded.SourceNamespace)
+		assert.Equal(t, "_pending_drops", recorded.QuarantineNamespace)
 		assert.Equal(t, "20261213040506789_orders", recorded.QuarantineTable)
 		require.NotNil(t, recorded.QuarantinedAt)
 		assert.WithinDuration(t, movedAt, *recorded.QuarantinedAt, time.Millisecond, "quarantined_at is the copy's own time")
 		assert.Equal(t, "80-", running.OperationKey)
 		assert.Equal(t, storage.PendingDropTargetExpected, running.State, "a task still running records nothing")
+		assert.Empty(t, running.QuarantineNamespace)
 		assert.Empty(t, running.QuarantineTable)
 	})
 
@@ -125,7 +127,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-early", "shop", "orders", state.Task.Running)),
 		})
 		finishDropTask(t, store, "t-early", state.Task.Running, []engine.MovedCopy{{
-			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			SourceNamespace: "shop", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders",
 		}})
 		assert.Equal(t, storage.PendingDropTargetExpected, pendingDropCopies(t, store, applyID)[0].State, "a running task records nothing yet")
 
@@ -150,7 +152,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-expire", "shop", "orders", state.Task.Running)),
 		})
 		finishDropTask(t, store, "t-expire", state.Task.Running, []engine.MovedCopy{{
-			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			SourceNamespace: "shop", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders",
 			DropID: engine.PendingDropID("apply-pd-expire", "shop", "orders"),
 		}})
 		apply.ID = applyID
@@ -194,7 +196,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		task.State = state.Task.Completed
 		task.MovedCopies = []engine.MovedCopy{{
-			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops",
+			SourceNamespace: "shop", SourceTable: "orders", QuarantineNamespace: "_pending_drops",
 			QuarantineTable: "20261213040506789_" + strings.Repeat("o", 64),
 			DropID:          engine.PendingDropID("apply-pd-rollback", "shop", "orders"),
 		}}
@@ -225,7 +227,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		require.NoError(t, store.Applies().AttachOperationWithTasks(ctx, stored, attached.Operation, attached.Tasks))
 
 		finishDropTask(t, store, "t-insert-b", state.Task.Completed, []engine.MovedCopy{{
-			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			SourceNamespace: "shop", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders",
 			DropID: engine.PendingDropID("apply-pd-insert", "shop", "orders"),
 		}})
 		copies := pendingDropCopies(t, store, applyID)
@@ -248,7 +250,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 			pendingDropGroup("primary", "db-a", "80-", dropTask(apply, "t-settled-b", "shop", "orders", state.Task.Completed)),
 		})
 		moved := []engine.MovedCopy{{
-			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			SourceNamespace: "shop", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders",
 			DropID: engine.PendingDropID("apply-pd-settled", "shop", "orders"),
 		}}
 		finishDropTask(t, store, "t-settled-a", state.Task.Completed, moved)
@@ -277,7 +279,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-remote", "shop", "orders", state.Task.Running)),
 		})
 		finishDropTask(t, store, "t-remote", state.Task.Completed, []engine.MovedCopy{{
-			SourceSchema: "shop", SourceTable: "orders", QuarantineSchema: "_pending_drops", QuarantineTable: "20261213040506789_orders",
+			SourceNamespace: "shop", SourceTable: "orders", QuarantineNamespace: "_pending_drops", QuarantineTable: "20261213040506789_orders",
 			DropID: engine.PendingDropID("apply-pd-remote", "shop", "orders"),
 		}})
 		task, err := store.Tasks().Get(ctx, "t-remote")
@@ -460,7 +462,8 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		drop, copies := claimedSettledDrop(t, store, "apply-pd-update")
 		quarantinedAt := time.Now().UTC().Truncate(time.Second)
 		copies[0].State = storage.PendingDropTargetQuarantined
-		copies[0].SourceSchema = "shop_0"
+		copies[0].SourceNamespace = "shop_0"
+		copies[0].QuarantineNamespace = "_pending_drops"
 		copies[0].QuarantineTable = "_20261210T010203Z_orders"
 		copies[0].QuarantinedAt = &quarantinedAt
 		copies[0].RetentionSeconds = 604800
@@ -471,7 +474,8 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		require.Len(t, after, 1)
 		assert.Equal(t, storage.PendingDropTargetQuarantined, after[0].State)
-		assert.Equal(t, "shop_0", after[0].SourceSchema)
+		assert.Equal(t, "shop_0", after[0].SourceNamespace)
+		assert.Equal(t, "_pending_drops", after[0].QuarantineNamespace)
 		assert.Equal(t, "_20261210T010203Z_orders", after[0].QuarantineTable)
 		require.NotNil(t, after[0].QuarantinedAt)
 		assert.WithinDuration(t, quarantinedAt, *after[0].QuarantinedAt, time.Second)
@@ -544,7 +548,7 @@ func TestPendingDrops(t *testing.T, h Harness) {
 				if tc.state != "" {
 					target.State = tc.state
 				}
-				target.SourceSchema = "shop"
+				target.SourceNamespace = "shop"
 				target.QuarantineTable = "_20261203T140509Z_orders"
 				if !tc.noTime {
 					target.QuarantinedAt = &quarantinedAt
@@ -598,7 +602,7 @@ func TestExpiryClaimSkipsADropWithAnOpenRequest(t *testing.T, store storage.Stor
 	quarantinedAt := time.Now().UTC().Add(-8 * 24 * time.Hour)
 	target := copies[0]
 	target.State = storage.PendingDropTargetQuarantined
-	target.SourceSchema = "shop"
+	target.SourceNamespace = "shop"
 	target.QuarantineTable = "_20261203T140509Z_orders"
 	target.QuarantinedAt = &quarantinedAt
 	target.RetentionSeconds = 7 * 24 * 60 * 60

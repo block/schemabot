@@ -504,6 +504,7 @@ func shardedTableStatusesByKeyspace(ops []*storage.ApplyOperation, tasksByOp map
 	shardsByTable := make(map[keyspaceTable][]templates.ShardProgressData)
 	copiesByTable := make(map[keyspaceTable][]presentation.ShardCopy)
 	changesByTable := make(map[keyspaceTable][][]presentation.TableChange)
+	tasksByTable := make(map[keyspaceTable][]*storage.Task)
 	for _, op := range ops {
 		ns, shard, table, ok := state.ShardWorkKey(op.OperationKey)
 		if !ok {
@@ -515,6 +516,7 @@ func shardedTableStatusesByKeyspace(ops []*storage.ApplyOperation, tasksByOp map
 			order = append(order, key)
 		}
 		changesByTable[key] = append(changesByTable[key], presentation.TaskTableChanges(tasksByOp[op.ID]))
+		tasksByTable[key] = append(tasksByTable[key], tasksByOp[op.ID]...)
 		sp := shardOperationCopy(op, tasksByOp[op.ID])
 		sp.PlannedRows = view.shardCopyEstimate(ns, shard, table)
 		sp.CopiesNoRows = presentation.TasksCopyNoRows(tasksByOp[op.ID])
@@ -549,6 +551,7 @@ func shardedTableStatusesByKeyspace(ops []*storage.ApplyOperation, tasksByOp map
 			PlannedShards:    plannedShards,
 			CopiesNoRows:     presentation.ShardedTableCopiesNoRows(changesByTable[key], view.plannedChange(key.namespace, key.table)),
 			Shards:           shardsByTable[key],
+			Quarantine:       quarantinedCopyAcross(tasksByTable[key]),
 		})
 	}
 	return out
