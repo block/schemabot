@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 )
 
 // CheckRun is the state of one named Check Run on a commit.
@@ -98,11 +98,23 @@ func NewGitHubApp(repo string, appID int64, privateKey []byte) (*GitHubApp, erro
 // that is not installed on the repository, or SchemaBot's own App fails here,
 // before the run touches anything. Both reads only read, so a server error, a
 // rate limit, or a connection that got no answer wraps ErrInconclusive.
+// newClient builds an API client that sends requests through transport, at
+// the fake API when tests set one.
+func (a *GitHubApp) newClient(transport http.RoundTripper) (*github.Client, error) {
+	opts := []github.ClientOptionsFunc{github.WithHTTPClient(&http.Client{Transport: transport, Timeout: 30 * time.Second})}
+	if a.apiURL != nil {
+		opts = append(opts, github.WithURLs(new(a.apiURL.String()), nil))
+	}
+	return github.NewClient(opts...)
+}
+
 func (a *GitHubApp) SignIn(ctx context.Context, schemaBotSlug string) (GitHub, error) {
-	appClient := github.NewClient(&http.Client{Transport: a.apps, Timeout: 30 * time.Second})
 	if a.apiURL != nil {
 		a.apps.BaseURL = strings.TrimSuffix(a.apiURL.String(), "/")
-		appClient.BaseURL = a.apiURL
+	}
+	appClient, err := a.newClient(a.apps)
+	if err != nil {
+		return nil, fmt.Errorf("create the API client of GitHub App %d: %w", a.appID, err)
 	}
 	app, _, err := appClient.Apps.Get(ctx, "")
 	if err != nil {
@@ -111,15 +123,15 @@ func (a *GitHubApp) SignIn(ctx context.Context, schemaBotSlug string) (GitHub, e
 	if strings.EqualFold(app.GetSlug(), schemaBotSlug) {
 		return nil, fmt.Errorf("GitHub App %d is %s, the SchemaBot App under test; the runner needs an App of its own, listed in the test database's command_apps", a.appID, app.GetSlug())
 	}
-	installation, _, err := appClient.Apps.FindRepositoryInstallation(ctx, a.owner, a.repo)
+	installation, _, err := appClient.Apps.GetRepositoryInstallation(ctx, a.owner, a.repo)
 	if err != nil {
 		return nil, inconclusiveWhenSignInUnanswered(
 			fmt.Errorf("find the installation of GitHub App %d on %s/%s: %w", a.appID, a.owner, a.repo, err))
 	}
 	tokens := ghinstallation.NewFromAppsTransport(a.apps, installation.GetID())
-	client := github.NewClient(&http.Client{Transport: tokens, Timeout: 30 * time.Second})
-	if a.apiURL != nil {
-		client.BaseURL = a.apiURL
+	client, err := a.newClient(tokens)
+	if err != nil {
+		return nil, fmt.Errorf("create the installation client of GitHub App %d on %s/%s: %w", a.appID, a.owner, a.repo, err)
 	}
 	return &apiGitHub{client: client, owner: a.owner, repo: a.repo}, nil
 }
@@ -211,10 +223,10 @@ func (g *apiGitHub) PutFile(ctx context.Context, branch, path, message string, c
 }
 
 func (g *apiGitHub) OpenPullRequest(ctx context.Context, head, base, title, body string) (int, error) {
-	pr, _, err := g.client.PullRequests.Create(ctx, g.owner, g.repo, &github.NewPullRequest{
+	pr, _, err := g.client.PullRequests.Create(ctx, g.owner, g.repo, github.CreatePullRequest{
 		Title: new(title),
-		Head:  new(head),
-		Base:  new(base),
+		Head:  head,
+		Base:  base,
 		Body:  new(body),
 	})
 	if err != nil {
@@ -277,7 +289,7 @@ func (g *apiGitHub) PullRequestsForBranch(ctx context.Context, branch string) ([
 }
 
 func (g *apiGitHub) CreateComment(ctx context.Context, number int, body string) (int64, error) {
-	c, _, err := g.client.Issues.CreateComment(ctx, g.owner, g.repo, number, &github.IssueComment{Body: new(body)})
+	c, _, err := g.client.Issues.CreateComment(ctx, g.owner, g.repo, number, github.IssueCommentRequest{Body: body})
 	if err != nil {
 		return 0, fmt.Errorf("comment on pull request %s/%s#%d: %w", g.owner, g.repo, number, err)
 	}

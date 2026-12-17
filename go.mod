@@ -74,8 +74,6 @@ require (
 	vitess.io/vitess v0.24.6
 )
 
-require github.com/google/go-github/v86 v86.0.0
-
 require (
 	dario.cat/mergo v1.0.2 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect

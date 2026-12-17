@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/block/schemabot/pkg/metrics"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 )
 
 // pullRequestWithStack preserves native stack metadata not yet modeled by go-github.
@@ -169,7 +168,7 @@ func (ic *InstallationClient) fetchRequiredChecks(ctx context.Context, repo, bra
 	for page := 1; page != 0; {
 		var resp *gh.Response
 		rules, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchBranchRules, "read active branch rules", []any{"repo", repo, "branch", branch, "page", page}, func(ctx context.Context) (*gh.BranchRules, error) {
-			rules, rulesResp, err := ic.client.Repositories.GetRulesForBranch(ctx, owner, name, url.PathEscape(branch), &gh.ListOptions{Page: page, PerPage: 100})
+			rules, rulesResp, err := ic.client.Repositories.ListRulesForBranch(ctx, owner, name, branch, &gh.ListOptions{Page: page, PerPage: 100})
 			resp = rulesResp
 			return rules, classifyGitHubAPIError(err)
 		})
