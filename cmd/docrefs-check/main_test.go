@@ -18,6 +18,10 @@ type Widget struct{ Name string }
 func (w *Widget) Spin() {}
 
 func NewWidget() *Widget { return &Widget{} }
+
+type Alias = Widget
+
+type Count int
 `
 
 // writeTree writes files, keyed by slash path, under a fresh directory.
@@ -55,6 +59,8 @@ func TestDocRefsReportsOnlyWhatDoesNotResolve(t *testing.T) {
 		{"missing qualified name", "`widget.Gone`", []string{"widget.Gone"}},
 		{"method and field", "`widget.Widget.Spin` and `widget.Widget.Name`", nil},
 		{"missing method", "`widget.Widget.Stop`", []string{"widget.Widget.Stop"}},
+		{"alias member is not checked", "`widget.Alias.Spin` and `widget.Alias.Anything`", nil},
+		{"type over a builtin keeps its members checked", "`widget.Count.Add`", []string{"widget.Count.Add"}},
 		{"package outside the module is skipped", "`http.Client` and `time.Duration`", nil},
 	}
 	for _, tt := range tests {

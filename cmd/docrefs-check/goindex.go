@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path"
 	"path/filepath"
@@ -140,7 +141,27 @@ func (s *nameSet) addSpec(spec ast.Spec) {
 		case *ast.InterfaceType:
 			s.addFields(sp.Name.Name, t.Methods)
 		}
+		if borrowsMembers(sp) {
+			s.names[sp.Name.Name+".*"] = true
+		}
 	}
+}
+
+// borrowsMembers reports whether a type's members come from a type this index
+// does not follow: an alias such as `type Storage = sqlstore.Storage`, or a
+// type defined from another named type. Like an embedded type, its members are
+// not checked.
+func borrowsMembers(sp *ast.TypeSpec) bool {
+	if sp.Assign.IsValid() {
+		return true
+	}
+	switch t := sp.Type.(type) {
+	case *ast.SelectorExpr:
+		return true
+	case *ast.Ident:
+		return types.Universe.Lookup(t.Name) == nil
+	}
+	return false
 }
 
 // addFields records the named members of a struct or interface. An unnamed
