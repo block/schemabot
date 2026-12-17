@@ -65,6 +65,9 @@ type namespaceArtifacts struct {
 	// adders are the completed tasks that added constraints, in plan order,
 	// so the release can mark each task whose constraints it removed.
 	adders []constraintAdder
+	// startedStatements names, per table, the statements of the tasks that
+	// began to run and did not complete, in plan order.
+	startedStatements map[string][]string
 }
 
 // constraintAdder is a completed task and the constraints its statement added
@@ -361,8 +364,12 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		return false, nil, fmt.Errorf("resolve the schema to reclaim artifacts in %s: %w", namespace, err)
 	}
 	added, leftDefinitions := artifacts.addedConstraints, map[string]map[string]string(nil)
+	started := artifacts.startedStatements
 	if kind.left != nil {
 		added, leftDefinitions = retriedConstraints(physical, artifacts.addedConstraints, kind.left)
+		// A retry removes only what the earlier release left and reported,
+		// and an index it left is not tracked for one.
+		started = nil
 	}
 	supported, result, err := kind.release(ctx, eng, &engine.ReleaseArtifactsRequest{
 		Database:             physical,
@@ -371,6 +378,7 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		AddedConstraints:     added,
 		ValidatedConstraints: artifacts.validatedConstraints,
 		LeftDefinitions:      leftDefinitions,
+		StartedStatements:    started,
 	})
 	if !supported {
 		// The engine leaves nothing on the target that this way of stopping
@@ -536,7 +544,8 @@ func (c *LocalClient) recordReleaseResult(ctx context.Context, apply *storage.Ap
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
 			preexistingConstraintMessage(constraint, outcome), "", "")
 	}
-	reclaimed := len(result.Discarded) > 0 || len(result.RemovedConstraints) > 0
+	c.recordIndexRelease(ctx, apply, outcome, result)
+	reclaimed := len(result.Discarded) > 0 || len(result.RemovedConstraints) > 0 || len(result.RemovedIndexes) > 0
 	if len(result.Discarded) > 0 {
 		c.logger.Info("reclaimed cancelled schema change artifacts",
 			append(apply.LogAttrs(),
@@ -560,6 +569,26 @@ func (c *LocalClient) recordReleaseResult(ctx context.Context, apply *storage.Ap
 			retainedArtifactsMessage(result), "", "")
 	}
 	return reclaimed
+}
+
+// recordIndexRelease writes the indexes one schema's release dropped, and the
+// ones it found and could not drop, to the server log and the apply log. Each
+// index is named with its schema. An index left in place goes on being
+// maintained on every write, which the operator cannot know unless something
+// says so.
+func (c *LocalClient) recordIndexRelease(ctx context.Context, apply *storage.Apply, outcome string, result *engine.ReleaseArtifactsResult) {
+	for _, index := range result.RemovedIndexes {
+		c.logger.Info("removed an invalid index the schema change's build left on a live table",
+			append(apply.LogAttrs(), "outcome", outcome, "index", index)...)
+		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventInfo, storage.LogSourceSchemaBot,
+			fmt.Sprintf("Removed invalid index %s. The %s schema change's build left it, and it was maintained on every write", index, outcome), "", "")
+	}
+	for _, index := range result.RemainingIndexes {
+		c.logger.Warn("an invalid index the schema change's build left is still on a live table",
+			append(apply.LogAttrs(), "outcome", outcome, "index", index.Name)...)
+		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
+			fmt.Sprintf("Invalid index %s is still on the target. The %s schema change's build left it, and it is maintained on every write until it is dropped. Drop it with: %s", index.Name, outcome, index.Removal), "", "")
+	}
 }
 
 // markRemovedConstraintTasks marks each completed task whose constraints the
@@ -710,6 +739,9 @@ func (c *LocalClient) cancelledArtifactTables(apply *storage.Apply, tasks []*sto
 		if len(constraints.added) > 0 {
 			entry.adders = append(entry.adders, constraintAdder{task: task, names: constraints.added})
 		}
+		if taskStartedWithoutCompleting(task) {
+			entry.startedStatements = appendTableNames(entry.startedStatements, task.TableName, []string{task.DDL})
+		}
 		entry.validatedConstraints = appendTableNames(entry.validatedConstraints, task.TableName, constraints.validated)
 		entry.droppedConstraints = appendTableNames(entry.droppedConstraints, task.TableName,
 			withoutNames(constraints.dropped, entry.plannedConstraints[task.TableName]))
@@ -722,6 +754,13 @@ func (c *LocalClient) cancelledArtifactTables(apply *storage.Apply, tasks []*sto
 		c.withholdReplacedConstraints(apply, entry)
 	}
 	return byNamespace
+}
+
+// taskStartedWithoutCompleting reports whether a drive began to run the task's
+// statement and the statement did not finish, so it may have left debris on its
+// table. A task that never started ran nothing, and a completed one finished.
+func taskStartedWithoutCompleting(task *storage.Task) bool {
+	return task.StartedAt != nil && task.DDL != "" && !state.IsState(task.State, state.Task.Completed)
 }
 
 // inPlanOrder returns tasks in the order the apply's plan runs them, as

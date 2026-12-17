@@ -415,6 +415,13 @@ type ReleaseArtifactsRequest struct {
 	// unchanged, and reports one that differs as preexisting: it was replaced
 	// under the name since, so it is not the one the apply added.
 	LeftDefinitions map[string]map[string]string
+	// StartedStatements names, per table, the statements of the apply's tasks
+	// that began to run and did not finish, in plan order. A statement that
+	// stops part-way can leave debris on the table, and an engine removes the
+	// debris of a statement that is in this list and only of one. Nil means
+	// the caller did not state them, as a retry of an earlier release does
+	// not, and the release removes nothing on their account.
+	StartedStatements map[string][]string
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
@@ -450,6 +457,21 @@ type ReleaseArtifactsResult struct {
 	// the statement that drops it by hand. It still checks the application's
 	// writes.
 	PreexistingConstraints []EngineConstraint
+	// RemovedIndexes names each index the release dropped, as schema.index:
+	// the unfinished index a started statement left on a live table.
+	RemovedIndexes []string
+	// RemainingIndexes names each such index the release found and could not
+	// drop, with the statement that drops it by hand. It still checks the
+	// application's writes.
+	RemainingIndexes []EngineIndex
+}
+
+// EngineIndex is an index a stopped schema change left on a live table.
+type EngineIndex struct {
+	// Name is the index's name, as schema.index.
+	Name string
+	// Removal is the statement that drops the index by hand.
+	Removal string
 }
 
 // EngineConstraint is a constraint an engine added to a live table as a step
