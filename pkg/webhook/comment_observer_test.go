@@ -217,7 +217,7 @@ func TestFormatStatusCommentFallsBackOnLoadError(t *testing.T) {
 // A multi-deployment terminal apply renders the aggregated summary: the observer
 // loads the operation rows and routes through the multi-deployment summary
 // layout.
-func TestFormatTerminalSummaryCommentRoutesMultiDeployment(t *testing.T) {
+func TestTerminalSummaryRoutesMultiDeployment(t *testing.T) {
 	o := newDispatchTestObserver(&stubApplyOperationStore{ops: []*storage.ApplyOperation{
 		{ID: 1, Deployment: "eu", State: state.ApplyOperation.Completed},
 		{ID: 2, Deployment: "us", State: state.ApplyOperation.Completed},
@@ -233,7 +233,7 @@ func TestFormatTerminalSummaryCommentRoutesMultiDeployment(t *testing.T) {
 
 // A single-operation terminal apply renders the single-deployment summary
 // unchanged — no aggregate header.
-func TestFormatTerminalSummaryCommentRoutesSingleDeployment(t *testing.T) {
+func TestTerminalSummaryRoutesSingleDeployment(t *testing.T) {
 	o := newDispatchTestObserver(&stubApplyOperationStore{ops: []*storage.ApplyOperation{
 		{ID: 1, Deployment: "eu", State: state.ApplyOperation.Completed},
 	}})
@@ -246,7 +246,7 @@ func TestFormatTerminalSummaryCommentRoutesSingleDeployment(t *testing.T) {
 
 // A transient operation-load failure falls back to the single-deployment summary
 // so a storage error never blocks the terminal comment.
-func TestFormatTerminalSummaryCommentFallsBackOnLoadError(t *testing.T) {
+func TestTerminalSummaryFallsBackOnLoadError(t *testing.T) {
 	o := newDispatchTestObserver(&stubApplyOperationStore{err: errors.New("db unavailable")})
 
 	body := terminalSummary(t, o, completedApply())
