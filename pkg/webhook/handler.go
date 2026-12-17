@@ -556,6 +556,8 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 			return nil
 		}
 
+		service.OnRestoreOnlyRollbackStored = h.refreshRestoreOnlyRollbackCheck
+
 		// Wake the merge gate processor as soon as a drive tail records a
 		// request, so sibling PR checks re-plan without waiting for the next
 		// poll tick. The durable request row stays the source of truth: a
@@ -662,6 +664,29 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 		return
 	}
 	h.publishTerminalApplyOutcome(ctx, a, logCtx, fields)
+}
+
+// refreshRestoreOnlyRollbackCheck refreshes the PR check of a rollback whose
+// only work was restoring tables. Its apply is stored already completed, so no
+// drive runs the terminal refresh that leaves a completed rollback's check
+// action_required (MG-7); this runs it, off the request's goroutine on a copy
+// of the apply.
+func (h *Handler) refreshRestoreOnlyRollbackCheck(apply *storage.Apply) {
+	if !applyHasGitHubDestination(apply) {
+		h.logger.Debug("restore-only rollback stored; no Check Run to refresh: apply has no GitHub destination",
+			apply.LogAttrs()...)
+		return
+	}
+	stored := *apply
+	h.goSafe(stored.Repository, stored.PullRequest, stored.InstallationID, "", func() {
+		h.refreshChecksForTerminalApply(context.Background(), &stored, "restore-only rollback")
+	})
+}
+
+// applyHasGitHubDestination reports whether apply names the pull request, and
+// the installation that reaches it, whose Check Run a refresh publishes to.
+func applyHasGitHubDestination(apply *storage.Apply) bool {
+	return apply.Repository != "" && apply.PullRequest != 0 && apply.InstallationID != 0
 }
 
 // republishTerminalApplyOutcome publishes the outcome a terminal apply already

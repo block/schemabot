@@ -10,12 +10,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -241,8 +240,7 @@ func TestE2EStaleCheckCleanup(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -364,8 +362,7 @@ func TestE2EStaleCheckCleanupDatabaseTypeChanged(t *testing.T) {
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 
 	h := newE2EHandler(t, svc, client)
@@ -420,8 +417,7 @@ func TestE2EStaleCheckCleanupTwoDatabasesTypeChangedWaitsForBothPlans(t *testing
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 	servePRWithoutSchemaFiles(t, mux)
 	// The second fold looks up the aggregate the first one published.
@@ -461,8 +457,7 @@ func TestE2EStaleCheckCleanupDatabaseTypeChangedKeepsFailedEnvironmentBlocking(t
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 
 	h := newE2EHandler(t, svc, client)
@@ -500,8 +495,7 @@ func TestE2EStaleCheckCleanupDatabaseTypeChangedPlanOnSupersededCommitSettlesNot
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha333")
 
 	h := newE2EHandler(t, svc, client)
@@ -526,8 +520,7 @@ func TestE2EStaleCheckCleanupPlanWithoutOldTypeRowsReadsNoPullRequest(t *testing
 
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	h := newE2EHandler(t, svc, client)
 	ghClient, err := h.clientForRepo("octocat/hello-world", 0)
@@ -542,8 +535,7 @@ func newFakeGitHubWithHead(t *testing.T, headSHA string) (*gh.Client, chan check
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	servePRWithoutSchemaFiles(t, mux)
 	return client, setupFakeGitHubHeadAndCheckRuns(t, mux, headSHA)
 }
@@ -718,8 +710,7 @@ func TestE2EPlanWithRowsOnlyInConfiguredEnvironmentsReadsNoPullRequest(t *testin
 
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	h := newE2EHandler(t, svc, client)
 	ghClient, err := h.clientForRepo("octocat/hello-world", 0)
@@ -786,8 +777,7 @@ func newPlanHandler(t *testing.T, svc *api.Service, dbName string) (*Handler, *p
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
 		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
 	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
@@ -884,8 +874,7 @@ func TestE2EStaleCheckCleanupWithNothingPlannedPublishesAggregate(t *testing.T) 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 	servePRWithoutSchemaFiles(t, mux)
 
@@ -980,8 +969,7 @@ func TestE2EStaleCheckCleanupLeavesRowReleasedAfterRead(t *testing.T) {
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 
 	h := newE2EHandler(t, svc, client)
@@ -1039,8 +1027,7 @@ func TestE2EStaleCheckCleanupDatabaseTypeChangedKeepsStartedApplyBlocking(t *tes
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 
 	h := newE2EHandler(t, svc, client)
@@ -1125,8 +1112,7 @@ func TestE2EReconcileStaleInProgressCheck(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	result := setupFakeGitHubForPlan(t, mux, nil, "", dbName)
 	h := newE2EHandler(t, svc, client)
@@ -1220,8 +1206,7 @@ func TestE2EReconcileStaleInProgressCheckFailure(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	// Fake GitHub provides current PR metadata so reconciliation can safely
 	// update the aggregate check on the current commit SHA.
@@ -1319,8 +1304,7 @@ func TestE2EReconcileRollbackThatNeverClaimedCheck(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	setupFakeGitHubForPlan(t, mux, nil, "", dbName)
 	h := newE2EHandler(t, svc, client)
@@ -1403,8 +1387,7 @@ func TestE2EPRCloseReopenRetainsStartedApplyBlock(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	// Fake GitHub serves a PR whose current diff has no schema files, matching
 	// a PR whose later commit reverted the applied schema change.
@@ -1545,8 +1528,7 @@ func TestE2EUnmergedCloseRetainsSuccessfulApplyOwnedCheck(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	// Fake GitHub serves a PR whose current diff has no schema files, matching
 	// a PR whose later commit reverted the applied schema change.

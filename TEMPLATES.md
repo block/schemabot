@@ -10441,6 +10441,73 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="rollback-plan-restores-a-dropped-table"></a><strong>Rollback Plan (Restores A Dropped Table)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+**Rolling back `apply-8c2f4e1a` restores these tables from quarantine with their rows, before it runs anything else:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB · kept until 2026-03-22 09:30 UTC
+
+```sql
+ALTER TABLE `users`
+    DROP INDEX `idx_email`;
+```
+
+📋 **Plan**: **1** table to alter
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
+<summary><a name="rollback-confirm-tables-restored"></a><strong>Rollback Confirm: Tables Restored</strong></summary>
+
+
+## Tables Restored
+
+**Database**: `testapp` | **Environment**: `staging`
+
+**Restored from quarantine with their rows:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB
+
+The rest of the rollback starts next.
+
+</details>
+
+<details>
+<summary><a name="rollback-confirm-restored-only"></a><strong>Rollback Confirm: Restored Only</strong></summary>
+
+
+## Rollback Complete
+
+**Database**: `testapp` | **Environment**: `staging`
+
+**Restored from quarantine with their rows:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB
+
+Rollback complete: restoring these tables was all it had to do. Lock released.
+
+</details>
+
+<details>
 <summary><a name="rollback-rejected-engineblocked-changes"></a><strong>Rollback Rejected (Engine-blocked Changes)</strong></summary>
 
 
@@ -14790,6 +14857,37 @@ To stop this schema change:
 
 To resume from where it stopped:
   schemabot start apply-multi-a1b2c3d4 -e production
+
+```
+</details>
+
+<details>
+<summary><a name="multitarget-rollout-copying-a-large-table"></a><strong>Multi-target Rollout Copying A Large Table</strong></summary>
+
+```
+
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-example-75     │
+│  Environment:  production           │
+│  State:        running              │
+│  Started:      Jan 12 14:30:00 UTC  │
+│  Duration:     3d                   │
+│  Targets:      2 running            │
+└─────────────────────────────────────┘
+
+
+  ── shop ──
+
+     ~ orders: 🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 3.33%
+       ALTER TABLE `orders`
+           ADD COLUMN `gift_message` varchar(255) DEFAULT NULL;
+       • Rows: 2,000,000,000 / 60,000,000,000 · ~110 TB · ETA: 1w 2d
+       • Targets: 2 (2 copying)
+           ◉ shop-001: 4.17% · 1,250,000,000 / 30,000,000,000 rows · ETA: 1w 2d
+           ◉ shop-002: 2.50% · 750,000,000 / 30,000,000,000 rows · ETA: 6d
+
+To stop this schema change:
+  schemabot stop apply-example-75 -e production
 
 ```
 </details>

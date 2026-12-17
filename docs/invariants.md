@@ -827,7 +827,8 @@ it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGu
 Rollback completion moves the check to `action_required` without ever passing through `success`.
 The rollback reverted the PR's change, so the live database no longer matches the PR. Only a fresh
 plan finding no diff may turn the gate green. *Enforced:* rollback-aware terminal check writes
-(`pkg/webhook/check_publisher.go`).
+(`pkg/webhook/check_publisher.go`), and for a rollback that restores tables from quarantine, the
+write before the first restore (`pkg/webhook/rollback_restores.go`).
 
 ### MG-8: Check trust is by App identity, never by name
 
@@ -2039,8 +2040,12 @@ along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows
 the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
 (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
-`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
-`TestThrottledTableReadsTheSameRolledUpAsOnOneTarget` in `pkg/cmd/internal/templates`).
+`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`,
+`TestThrottledTableReadsTheSameRolledUpAsOnOneTarget`, and
+`TestStoredRolloutReadsTheSameInTheCLIAndThePRComment`, which starts both surfaces
+from the same stored tasks, in `pkg/cmd/internal/templates`), and a completeness test that
+fails when a field the two surfaces' rows share leaves one stored task with different values
+(`TestStoredTaskReachesTheCLIAndThePRCommentAlike` in `pkg/webhook`).
 
 ### UX-8: A table in flight reads the same on every surface, whichever engine runs it
 

@@ -12,7 +12,10 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/metrics"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -307,10 +310,14 @@ func (s *Service) restoreRollbackDrops(ctx context.Context, plan *storage.Plan, 
 	if err := s.refuseChangedRollbackPin(ctx, plan, req); err != nil {
 		return err
 	}
+	// A refusal part-way leaves the tables restored before it in place, so
+	// the refusal names them.
+	var restored []string
 	for _, entry := range entries {
 		if err := s.restoreRollbackDrop(ctx, plan, entry); err != nil {
-			return err
+			return s.keepRestoresNamed(plan, req, restored, err)
 		}
+		restored = append(restored, entry.label())
 	}
 	return nil
 }
@@ -332,9 +339,44 @@ func isRestoreOnlyRollback(plan *storage.Plan, req ApplyRequest) bool {
 }
 
 // restoreOnlyRollback restores the tables of a rollback plan that has nothing
-// else to run, and stores no apply. The lock the caller named must still be
-// held, as it must for an apply.
-func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, req ApplyRequest) (*apitypes.ApplyResponse, error) {
+// else to run, then stores the rollback as an apply that is already
+// completed. The lock the caller named must still be held, as it must for an
+// apply.
+//
+// The stored apply is what makes the restores count as a completed rollback:
+// the PR check reaches action_required (MG-7), and the merge gate request it
+// records fences plans read before the restores and re-plans the target's
+// other PRs (MG-1). The restores run first, because an apply stored before
+// them would claim a change a failed restore never made. Should storing it
+// fail, the tables stay restored and the refusal names them.
+func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, req ApplyRequest, options map[string]string) (*apitypes.ApplyResponse, int64, error) {
+	apply, err := s.admitRestoreOnlyRollback(ctx, plan, req, options)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := s.restoreRollbackDrops(ctx, plan, req); err != nil {
+		return nil, 0, err
+	}
+	storedApplyID, err := s.storage.Applies().Create(ctx, apply)
+	if err != nil {
+		return nil, 0, s.keepRestoresNamed(plan, req, rollbackRestoreLabels(plan, req), applyCreationError(plan, req.LockID, apply, err))
+	}
+	apply.ID = storedApplyID
+	restored := rollbackRestoresMade(plan, req)
+	s.logger.Info("rollback restored its tables from quarantine and had nothing else to run, so it is stored as a completed rollback apply",
+		append(apply.LogAttrs(), "plan_id", plan.PlanIdentifier, "restored", len(restored))...)
+	s.finishRestoreOnlyRollback(ctx, apply)
+	return &apitypes.ApplyResponse{Accepted: true, ApplyID: apply.ApplyIdentifier, Restored: restored, RestoredOnly: true}, storedApplyID, nil
+}
+
+// admitRestoreOnlyRollback checks a rollback whose only work is restoring
+// tables the way an apply of its plan is checked, and builds the completed
+// apply that will record it. The lock the caller named must still be held,
+// and the selector must name the plan's target, so a request naming another
+// rollout member restores nothing. The apply carries the lock intent an apply
+// of the plan would, so storing it is refused when the lock no longer pins
+// the plan or the rollback plan already ran.
+func (s *Service) admitRestoreOnlyRollback(ctx context.Context, plan *storage.Plan, req ApplyRequest, options map[string]string) (*storage.Apply, error) {
 	lock, err := s.storage.Locks().Get(ctx, plan.Database, plan.DatabaseType)
 	if err != nil {
 		return nil, fmt.Errorf("look up the lock on %s/%s before restoring the tables of rollback plan %s: %w", plan.Database, plan.DatabaseType, plan.PlanIdentifier, err)
@@ -342,26 +384,70 @@ func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, r
 	if err := refuseNamedLockNotHeld(plan.Database, plan.DatabaseType, req.LockID, lock); err != nil {
 		return nil, err
 	}
-	// The selector is checked against the plan as it is for an apply, so a
-	// request naming another rollout member restores nothing.
-	if _, _, err := s.applyTargets(plan, req); err != nil {
+	targets, narrowedTo, err := s.applyTargets(plan, req)
+	if err != nil {
 		return nil, err
 	}
-	if err := s.restoreRollbackDrops(ctx, plan, req); err != nil {
-		return nil, err
+	now := time.Now()
+	opts := storage.ApplyOptionsFromMap(options)
+	opts.Rollback = true
+	opts.PinnedRollback = isPinnedRollback(plan, req)
+	opts.NarrowedTo = narrowedTo
+	if req.freezeOverride != nil {
+		opts.FreezeOverride = req.freezeOverride.Identifier
 	}
-	restored := rollbackRestoresMade(plan, req)
-	s.logger.Info("rollback restored its tables from quarantine and has nothing else to run, so no apply is stored",
-		"plan_id", plan.PlanIdentifier, "database", plan.Database, "deployment", plan.Deployment, "environment", req.Environment,
-		"repository", plan.Repository, "pull_request", plan.PullRequest, "restored", len(restored))
-	return &apitypes.ApplyResponse{Accepted: true, Restored: restored}, nil
+	var lockID int64
+	if lock != nil {
+		lockID = lock.ID
+	}
+	return &storage.Apply{
+		ApplyIdentifier:       engine.NewApplyID(),
+		LockID:                lockID,
+		ExpectedLockOwner:     req.ExpectedLockOwner,
+		ExpectedPendingPlanID: req.ExpectedPendingPlanID,
+		PlanID:                plan.ID,
+		Database:              plan.Database,
+		DatabaseType:          plan.DatabaseType,
+		Repository:            plan.Repository,
+		PullRequest:           plan.PullRequest,
+		Environment:           req.Environment,
+		Deployment:            targets[0].Deployment,
+		Caller:                resolveCaller(ctx, req.Caller),
+		InstallationID:        req.InstallationID,
+		Engine:                storage.EngineForType(plan.DatabaseType),
+		State:                 state.Apply.Completed,
+		Options:               storage.MarshalApplyOptions(opts),
+		StartedAt:             &now,
+		CompletedAt:           &now,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+	}, nil
+}
+
+// finishRestoreOnlyRollback runs for a rollback stored already completed what
+// a drive's terminal tail runs for one it completes: it records the merge gate
+// request and refreshes the PR check. Each step is logged and left to its
+// reconciler on failure, as it is after a drive; the apply stays completed.
+func (s *Service) finishRestoreOnlyRollback(ctx context.Context, apply *storage.Apply) {
+	if s.hasMergeGateConsumer() {
+		s.recordMergeGateRequest(ctx, apply, metrics.MergeGateSourceRestoreOnlyRollback)
+	} else {
+		s.logger.Debug("no merge gate consumer registered on this server; no merge gate request recorded for the restore-only rollback",
+			apply.LogAttrs()...)
+	}
+	if s.OnRestoreOnlyRollbackStored == nil {
+		s.logger.Debug("no check refresh registered for a restore-only rollback on this server; its PR check is left as it is",
+			apply.LogAttrs()...)
+		return
+	}
+	s.OnRestoreOnlyRollbackStored(apply)
 }
 
 // refuseRestoresUnshownByCaller refuses an apply over HTTP of a plan that
 // restores tables from quarantine when the caller does not say it showed the
 // restores (apitypes.ApplyRequest.ShowsRestores). A client that predates
 // restores would otherwise confirm renames it never showed. The webhook calls
-// the service in process and plans no restores.
+// the service in process, and its rollback plan comment shows the restores.
 func refuseRestoresUnshownByCaller(plan *storage.Plan, req ApplyRequest) error {
 	if !req.viaHTTP || req.ShowsRestores {
 		return nil
@@ -417,7 +503,7 @@ func (s *Service) rollbackDropToRestore(ctx context.Context, plan *storage.Plan,
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID,
 			"table", entry.label(), "source_apply_id", entry.SourceApply, "recorded_apply_id", drop.Apply.ApplyIdentifier, "recorded_database", drop.Database)
 		return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"The quarantined copy %s of %s does not belong to apply %s, so the rollback did not start. Plan the rollback again.",
+			"The quarantined copy %s of %s does not belong to apply %s, so the rollback stopped before restoring it. Plan the rollback again.",
 			entry.DropID, entry.label(), entry.SourceApply)
 	}
 	return drop, nil
@@ -444,7 +530,7 @@ func (s *Service) restoreRollbackDrop(ctx context.Context, plan *storage.Plan, e
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID,
 			"table", entry.label(), "targets", restoreTargetOutcomes(resp))
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"SchemaBot could not restore %s from %s on every target, so the rollback did not start: %s. Run 'schemabot pending-drops -d %s -e %s' to see where each copy is, then plan the rollback again.",
+			"SchemaBot could not restore %s from %s on every target, so the rollback stopped: %s. Run 'schemabot pending-drops -d %s -e %s' to see where each copy is, then plan the rollback again.",
 			entry.label(), entry.DropID, restoreTargetOutcomes(resp), plan.Database, plan.Environment)
 	}
 	if earlier := restoredBeforeThisRollback(resp); earlier != "" {
@@ -456,7 +542,7 @@ func (s *Service) restoreRollbackDrop(ctx context.Context, plan *storage.Plan, e
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID,
 			"table", entry.label(), "targets", earlier)
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"An earlier restore already brought %s back from %s, so this rollback plan no longer shows what the rollback would change, and the rollback did not start. Plan the rollback again.",
+			"An earlier restore already brought %s back from %s, so this rollback plan no longer shows what the rollback would change, and the rollback stopped. Plan the rollback again.",
 			entry.label(), entry.DropID)
 	}
 	s.logger.Info("rollback restored a dropped table from quarantine before storing its apply",
@@ -472,7 +558,7 @@ func (s *Service) refuseRollbackOnOutdatedDataPlane(plan *storage.Plan, entry ro
 		"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID,
 		"table", entry.label(), "error", err)
 	return refuseRestore(apitypes.ErrCodeDataPlaneOutdated, http.StatusNotImplemented,
-		"A data plane for %s runs a SchemaBot version that cannot restore pending drops, so %s was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+		"A data plane for %s runs a SchemaBot version that cannot restore pending drops, so %s was not restored and the rollback stopped. Upgrade it, then plan the rollback again.",
 		plan.Environment, entry.label())
 }
 
@@ -531,33 +617,33 @@ func rollbackWithheldDescription(apply *storage.Apply, leftAlone []*apitypes.Rol
 	return strings.Join(parts, " and ")
 }
 
-// rollbackRestoresKeptError is a failure to store the apply of a rollback
-// that had already restored its tables from quarantine. The restores are not
-// undone, so the refusal names the tables that are back and the operator
-// needs no pending-drops lookup to find them. Its text is the wrapped
-// failure's; restoredTablesNote adds the names to the answer.
-type rollbackRestoresKeptError struct {
+// RollbackRestoresKeptError is a failure of a rollback that had already
+// restored tables from quarantine: a refusal of a later table, or a failure to
+// store the apply. The restores are not undone, so the refusal names the
+// tables that are back and the operator needs no pending-drops lookup to find
+// them. Its text is the wrapped failure's; WithRestoredTables adds the names
+// to the answer.
+type RollbackRestoresKeptError struct {
 	// Tables names each restored table as namespace.table.
 	Tables []string
 	Err    error
 }
 
-func (e *rollbackRestoresKeptError) Error() string { return e.Err.Error() }
+func (e *RollbackRestoresKeptError) Error() string { return e.Err.Error() }
 
-func (e *rollbackRestoresKeptError) Unwrap() error { return e.Err }
+func (e *RollbackRestoresKeptError) Unwrap() error { return e.Err }
 
-// keepRestoresNamed wraps err, the failure to store the apply of plan, so the
-// refusal names the tables the rollback already restored. A request that
-// restored nothing gets err back unchanged.
-func (s *Service) keepRestoresNamed(plan *storage.Plan, req ApplyRequest, err error) error {
-	tables := rollbackRestoreLabels(plan, req)
+// keepRestoresNamed wraps err, a failure of the rollback of plan after it
+// restored tables, as namespace.table, from quarantine, so the refusal names
+// them. A rollback that restored nothing gets err back unchanged.
+func (s *Service) keepRestoresNamed(plan *storage.Plan, req ApplyRequest, tables []string, err error) error {
 	if len(tables) == 0 {
 		return err
 	}
-	s.logger.Warn("rollback restored its tables from quarantine, but storing its apply failed; the tables stay restored",
+	s.logger.Warn("rollback restored tables from quarantine, then failed before its apply was stored; the tables stay restored",
 		"plan_id", plan.PlanIdentifier, "database", plan.Database, "database_type", plan.DatabaseType, "deployment", plan.Deployment,
 		"environment", req.Environment, "repo", plan.Repository, "pr", plan.PullRequest, "restored", tables, "error", err)
-	return &rollbackRestoresKeptError{Tables: tables, Err: err}
+	return &RollbackRestoresKeptError{Tables: tables, Err: err}
 }
 
 // rollbackRestoreLabels names the tables an apply of plan restored from
@@ -573,10 +659,10 @@ func rollbackRestoreLabels(plan *storage.Plan, req ApplyRequest) []string {
 	return labels
 }
 
-// withRestoredTables ends message with the tables the rollback restored
-// before err stopped its apply, when it restored any.
-func withRestoredTables(message string, err error) string {
-	kept, ok := errors.AsType[*rollbackRestoresKeptError](err)
+// WithRestoredTables ends message with the tables the rollback restored
+// before err stopped it, when it restored any.
+func WithRestoredTables(message string, err error) string {
+	kept, ok := errors.AsType[*RollbackRestoresKeptError](err)
 	if !ok {
 		return message
 	}

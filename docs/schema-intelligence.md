@@ -1524,7 +1524,8 @@ Response excerpt (illustrative values):
       "rows_total": 8000000,
       "estimated_bytes": 2600000000,
       "estimated_rows": 7900000,
-      "percent_complete": 25
+      "percent_complete": 25,
+      "eta_seconds": 1800
     }
   ]
 }
@@ -1533,6 +1534,10 @@ Response excerpt (illustrative values):
 Both rows report the same table under the same deployment; `target` names
 which member owns each copy. Each row's `estimated_bytes` and `estimated_rows`
 are that target's own copy of the table.
+
+A rollout's progress is read from storage, so each row's `eta_seconds` is the
+last estimate that target's driver saved, not a fresh countdown. The CLI and
+the PR comment both show the table's ETA as the slowest running target's.
 
 `already_converged` marks an operation the apply recorded completed when it was
 created, because its target already had the change: nothing ran there, so it
@@ -1791,8 +1796,9 @@ a queued one as 0, and stays below 100 until every target is done.
 The numbers come from the engine while the apply is active, so they are as
 fresh as the last poll. Once the apply is terminal, the same endpoint answers
 from storage: rows, throttle state, and checksum counts are preserved on the
-task record along with `estimated_bytes`, and `metadata` holds the last position the engine reported; ETA
-and per-shard rows are not persisted in this view. A new attempt can display
+task record along with `estimated_bytes`, and `metadata` holds the last position the engine reported.
+`eta_seconds` is the last estimate the driver saved, and per-shard rows are not
+persisted in this view. A new attempt can display
 the prior attempt's position until its first progress save.
 
 ## What’s running across the fleet?

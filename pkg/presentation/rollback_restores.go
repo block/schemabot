@@ -41,5 +41,5 @@ func RollbackRestoreItem(table, dropID string, restore *apitypes.RollbackRestore
 }
 
 // RollbackRestoredOnly ends a rollback that restored its tables and had
-// nothing else to run, so no apply was started.
+// nothing else to run, so its apply was stored already completed.
 const RollbackRestoredOnly = "Rollback complete: restoring these tables was all it had to do."
