@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,7 +15,7 @@ import (
 	"time"
 
 	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -476,10 +475,7 @@ func TestActiveInstallationIDsPagesAndSkipsSuspended(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := gh.NewClient(srv.Client())
-	base, err := url.Parse(srv.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = base
+	client := newGitHubClient(t, gh.WithHTTPClient(srv.Client()), gh.WithURLs(new(srv.URL+"/"), nil))
 
 	ids, err := activeInstallationIDs(t.Context(), client, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
@@ -505,7 +501,7 @@ func TestRateLimitReadRecordsInstallationSnapshot(t *testing.T) {
 		body := fmt.Sprintf(`{"resources": {"core": {"limit": 15000, "remaining": 14250, "used": 750, "reset": %d}}}`, reset)
 		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	}), 42, func() string { return "example-app" })
-	ic := NewInstallationClient(gh.NewClient(&http.Client{Transport: rt}), slog.New(slog.DiscardHandler))
+	ic := NewInstallationClient(newGitHubClient(t, gh.WithTransport(rt)), slog.New(slog.DiscardHandler))
 
 	remaining, limit, _, err := ic.CoreRateLimit(t.Context())
 	require.NoError(t, err)
@@ -589,7 +585,7 @@ func TestRateLimitReadReachesGitHubAfterQuotaExhaustion(t *testing.T) {
 	var quotaErr *github_primary_ratelimit.RateLimitReachedError
 	require.ErrorAs(t, readPullRequest(), &quotaErr, "GitHub's quota error should exhaust the installation's core budget")
 
-	ic := NewInstallationClient(gh.NewClient(&http.Client{Transport: rt}), slog.New(slog.DiscardHandler))
+	ic := NewInstallationClient(newGitHubClient(t, gh.WithTransport(rt)), slog.New(slog.DiscardHandler))
 	remaining, limit, _, err := ic.CoreRateLimit(t.Context())
 	require.NoError(t, err, "the budget read must not be refused locally while the budget is exhausted")
 	assert.Equal(t, 0, remaining)

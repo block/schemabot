@@ -10,11 +10,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"sync/atomic"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -79,8 +77,7 @@ func rollbackConfirmWithCheckStartFailure(t *testing.T, dbName string, failing *
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
 		"users.sql": rollbackTestSchemaWithIndex,
 	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
@@ -128,8 +125,7 @@ func TestE2EDurableRollbackConfirmCheckClaimFailureIsHealedByTheReDrive(t *testi
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
 		"users.sql": rollbackTestSchemaWithIndex,
 	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)

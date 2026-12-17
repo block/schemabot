@@ -12,12 +12,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -156,8 +154,7 @@ func newRollbackRedriveFixture(t *testing.T, dbName string) *rollbackRedriveFixt
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	f.result = setupFakeGitHubForPlan(t, mux, map[string]string{
 		"users.sql": rollbackTestSchemaWithIndex,
 	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)

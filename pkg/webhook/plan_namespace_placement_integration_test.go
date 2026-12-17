@@ -10,12 +10,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -134,8 +132,7 @@ func newMultiEnvPlanHarnessWithRepo(t *testing.T, productionTargets []api.Target
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	result := setupFakeGitHubForPlan(t, mux, files, "database: "+dbName+"\ntype: mysql\n"+configExtra, dbName)
 

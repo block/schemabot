@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"net/url"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 )
 
 // HookDeliveryPage is one page of the App's webhook delivery log, newest

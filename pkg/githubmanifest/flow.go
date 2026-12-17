@@ -11,11 +11,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 )
 
 const (
@@ -78,7 +79,11 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 		cfg.GitHubURL = DefaultGitHubURL
 	}
 	if cfg.Client == nil {
-		cfg.Client = github.NewClient(nil)
+		client, err := github.NewClient()
+		if err != nil {
+			return Saved{}, fmt.Errorf("create GitHub API client: %w", err)
+		}
+		cfg.Client = client
 	}
 	if cfg.CredentialsDir == "" {
 		return Saved{}, fmt.Errorf("credentials directory is required")
@@ -87,7 +92,10 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 		return Saved{}, fmt.Errorf("a browser opener is required")
 	}
 	if cfg.VerifyInstallation == nil {
-		apiURL := cfg.Client.BaseURL
+		apiURL, err := url.Parse(cfg.Client.BaseURL())
+		if err != nil {
+			return Saved{}, fmt.Errorf("parse GitHub API URL %q: %w", cfg.Client.BaseURL(), err)
+		}
 		cfg.VerifyInstallation = func(ctx context.Context, saved Saved, id int64) (Installation, error) {
 			return VerifyInstallation(ctx, apiURL, saved, id)
 		}
