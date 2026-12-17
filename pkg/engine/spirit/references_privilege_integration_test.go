@@ -35,6 +35,9 @@ func setupReferencesPrivilegeTarget(t *testing.T) (*sql.DB, string) {
 	cleanupTables(t, db)
 	_, err := db.ExecContext(t.Context(), refPrivParent)
 	require.NoError(t, err, "create refpriv_parent")
+	// Children before the parent, so a child a failed test left behind does
+	// not block the parent's drop.
+	dropTablesOnCleanup(t, db, "refpriv_child", "refpriv_plain", "refpriv_parent")
 
 	_, err = db.ExecContext(t.Context(), "CREATE USER IF NOT EXISTS '"+refPrivUser+"'@'%' IDENTIFIED BY '"+refPrivPassword+"'")
 	require.NoError(t, err, "create user")
@@ -96,6 +99,32 @@ func TestEngine_Plan_BlocksCreateTableWithoutReferencesPrivilege(t *testing.T) {
 	assert.Empty(t, change.ModeReason)
 }
 
+// REFERENCES granted to a role the user activates at login counts the same
+// as a direct grant, so the plan does not block a statement MySQL will run.
+func TestEngine_Plan_CountsReferencesHeldThroughDefaultRole(t *testing.T) {
+	db, dsn := setupReferencesPrivilegeTarget(t)
+
+	const role = "refpriv_role"
+	cleanupCtx := context.WithoutCancel(t.Context())
+	t.Cleanup(func() {
+		_, err := db.ExecContext(cleanupCtx, "DROP ROLE IF EXISTS '"+role+"'")
+		assert.NoError(t, err, "drop role")
+	})
+	for _, stmt := range []string{
+		"CREATE ROLE IF NOT EXISTS '" + role + "'",
+		"GRANT REFERENCES ON `testdb`.`refpriv_parent` TO '" + role + "'",
+		"GRANT '" + role + "' TO '" + refPrivUser + "'@'%'",
+		"SET DEFAULT ROLE '" + role + "' TO '" + refPrivUser + "'@'%'",
+	} {
+		_, err := db.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, stmt)
+	}
+
+	change := planReferencesPrivilege(t, dsn)
+	assert.Empty(t, change.ExecutionMode, "a default role's grant clears the verdict")
+	assert.Empty(t, change.ModeReason)
+}
+
 // An apply whose CREATE TABLE needs a privilege the target's user lacks fails
 // before it creates any table, with a permanent failure that names the grant
 // to add rather than MySQL's generic access-denied error. The table listed
@@ -103,7 +132,6 @@ func TestEngine_Plan_BlocksCreateTableWithoutReferencesPrivilege(t *testing.T) {
 // again starts from the same target.
 func TestEngine_Apply_FailsCreateTableWithoutReferencesPrivilege(t *testing.T) {
 	db, dsn := setupReferencesPrivilegeTarget(t)
-	dropTablesOnCleanup(t, db, "refpriv_plain")
 
 	eng := newDrainOutcomeTestEngine()
 	result, err := eng.Apply(t.Context(), &engine.ApplyRequest{
