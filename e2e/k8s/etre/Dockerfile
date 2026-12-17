@@ -6,7 +6,7 @@
 # the same image works for any datasource.
 #
 # Each apk add is retried with backoff; deploy/Dockerfile explains why.
-FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+FROM golang:1.27.4-alpine AS builder
 WORKDIR /app
 RUN for attempt in 1 2 3 4 5; do \
         apk add --no-cache git && break; \
