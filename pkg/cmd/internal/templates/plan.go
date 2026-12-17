@@ -598,6 +598,12 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 				fmt.Printf("    %s\n", line)
 			}
 		}
+		// A line that counts the namespaces rather than naming them lists them
+		// here, as the PR comment does beneath its line, so the plan the comment
+		// sends readers to names every namespace that raised the finding.
+		if presentation.NamesSomeOfMany(f.heldIn, f.namespaces.Total) {
+			fmt.Printf("    %s: %s\n", presentation.NamespaceListTitle(f.namespaces.Noun), ui.TerminalSafeLine(strings.Join(f.heldIn, ", ")))
+		}
 	}
 	fmt.Println()
 }
