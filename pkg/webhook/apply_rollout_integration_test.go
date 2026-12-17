@@ -59,11 +59,7 @@ func runRolloutCommandWithFiles(t *testing.T, svc *api.Service, dbName, command 
 func runRolloutWebhookWithFiles(t *testing.T, svc *api.Service, dbName string, req *http.Request, files map[string]string, register ...func(*http.ServeMux, *planFlowResult)) *planFlowResult {
 	t.Helper()
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, files, schemabotConfig, dbName)
