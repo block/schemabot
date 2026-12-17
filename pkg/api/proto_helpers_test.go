@@ -568,3 +568,23 @@ func TestTableChangeResponseCarriesNotes(t *testing.T) {
 	assert.Equal(t, notes, tableChangeResponseFromProto(&ternv1.TableChange{TableName: "events", Notes: notes}).Notes, "from proto")
 	assert.Equal(t, notes, tableChangeResponseFromStorage(storage.TableChange{Table: "events", Notes: notes}).Notes, "from storage")
 }
+
+// Every lint finding field reaches the HTTP form, from one plan and from a
+// rollout's merged findings, and a merged finding names the schema of the
+// target that raised it rather than the schema on the grouped copy.
+func TestLintViolationResponseFromProtoCarriesEveryField(t *testing.T) {
+	lint := func(namespace string) *ternv1.LintViolation {
+		return &ternv1.LintViolation{Message: "Column `note` has no default", Table: "users", Column: "note", Linter: "missing_default",
+			Severity: "warning", FixType: "add_default", Suggestion: "Add DEFAULT ''", Context: map[string]string{"column_type": "text"}, Namespace: namespace}
+	}
+	want := &apitypes.LintViolationResponse{Message: "Column `note` has no default", Table: "users", Column: "note", Linter: "missing_default",
+		Severity: "warning", FixType: "add_default", Suggestion: "Add DEFAULT ''", Context: map[string]string{"column_type": "text"}, Namespace: "grouped"}
+	plan := planResponseFromProto(&ternv1.PlanResponse{LintViolations: []*ternv1.LintViolation{lint("grouped")}})
+	assert.Equal(t, []*apitypes.LintViolationResponse{want}, plan.LintResults)
+
+	var merge rolloutLintMerge
+	merge.add("eu/app-001", DeploymentRollupEntry{LintViolations: []*ternv1.LintViolation{lint("grouped")}},
+		DeploymentRollupEntry{LintViolations: []*ternv1.LintViolation{lint("ledger_a")}})
+	want.Namespace, want.Namespaces = "ledger_a", []string{"ledger_a"}
+	assert.Equal(t, []*apitypes.LintViolationResponse{want}, merge.results())
+}
