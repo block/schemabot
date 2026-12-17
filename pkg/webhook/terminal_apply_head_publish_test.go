@@ -35,7 +35,8 @@ import (
 //
 // The initial head answers both the publish target and the fold's currency
 // check. A final uncached read verifies that target just before publication.
-// The PR is closed so no re-plan follows the terminal refresh.
+// The PR is closed so no re-plan follows the terminal refresh, and close
+// cleanup runs instead.
 func TestRefreshChecksForTerminalApplyPublishesOnPRHead(t *testing.T) {
 	ctx := t.Context()
 
@@ -140,6 +141,6 @@ func TestRefreshChecksForTerminalApplyPublishesOnPRHead(t *testing.T) {
 		require.FailNow(t, "terminal refresh published no aggregate Check Run")
 	}
 
-	assert.Equal(t, int64(2), prFetches.Load(),
-		"the fold reuses the publish target, then re-verifies the head just before publication")
+	assert.Equal(t, int64(3), prFetches.Load(),
+		"the fold reuses the publish target and re-verifies the head just before publication, then close cleanup reads the closed PR once")
 }

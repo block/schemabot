@@ -1311,7 +1311,9 @@ check records for the PR. It does not cancel in-flight applies. Those applies
 continue to their terminal state in Tern. A lock that an apply which has not
 settled still records, including a stopped apply, is kept along with the PR's
 stored check records, so the apply stays protected until an operator resumes
-or cancels it and unlocks.
+or cancels it. When the last apply of the closed PR reaches a terminal state,
+SchemaBot reads the PR from GitHub and runs the same cleanup. If that cleanup
+fails, the lock stays held and `schemabot unlock` releases it.
 
 GitHub check runs already published to commits remain in GitHub history, but
 SchemaBot removes its internal PR safety state because the PR is no longer

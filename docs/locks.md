@@ -84,7 +84,8 @@ gone, or the work has moved to someone else.
 - **On a PR, it does not release a lock an apply still needs.** While an apply
   for the database is running or stopped, the `unlock` comment and closing the
   PR both keep the lock, and the comment names the apply. Wait for it or cancel
-  it if it is running; resume or cancel it if it is stopped. The CLI's
+  it if it is running; resume or cancel it if it is stopped. A PR closed while
+  its apply runs releases its locks when the apply finishes. The CLI's
   `unlock` makes no such check, so run `schemabot status` and settle any apply
   before you release a lock from the terminal.
 - **It does not pass the check.** If the PR still has unapplied schema changes,
