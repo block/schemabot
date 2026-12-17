@@ -419,6 +419,10 @@ type PlanCommentData struct {
 	// RollbackKeeps holds, on a rollback plan comment only, what the apply
 	// being rolled back changed that the rollback leaves in place.
 	RollbackKeeps RollbackKeptData
+	// RollbackRestores lists, on a rollback plan comment only, the tables the
+	// rollback restores from quarantine, rows included, before it runs
+	// anything else.
+	RollbackRestores []*apitypes.RollbackRestore
 
 	// ApplyAuthorization lists who may run the apply the comment offers. Nil
 	// when PR command authorization is off or the reader may run the apply.

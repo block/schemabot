@@ -19,12 +19,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -144,8 +142,7 @@ func TestE2EMergeGateRecordedOnApplyTerminalSuccess(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -246,7 +243,7 @@ func TestE2EMergeGateSweepBackfillsMissedApply(t *testing.T) {
 	ctx := t.Context()
 	clearMergeGateSweepFloor(t, svc)
 
-	h := newE2EHandler(t, svc, gh.NewClient(nil))
+	h := newE2EHandler(t, svc, newGitHubClient(t))
 	h.sweepMergeGateRequests(ctx)
 	floor, err := svc.Storage().Settings().Get(ctx, storage.MergeGateSweepFloorSettingKey)
 	require.NoError(t, err)
@@ -295,7 +292,7 @@ func TestE2EMergeGateFirstSweepSkipsAppliesBeforeTheFloor(t *testing.T) {
 
 	before := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_mergegate_before_floor_%d", time.Now().UnixNano()), time.Now().Add(-time.Hour))
 
-	h := newE2EHandler(t, svc, gh.NewClient(nil))
+	h := newE2EHandler(t, svc, newGitHubClient(t))
 	h.sweepMergeGateRequests(ctx)
 
 	gateReq, err := svc.Storage().MergeGateRequests().GetByApplyID(ctx, before.ID)
@@ -318,7 +315,7 @@ func TestE2EMergeGateSweepFloorIsTheServerStartTime(t *testing.T) {
 	ctx := t.Context()
 	clearMergeGateSweepFloor(t, svc)
 
-	h := newE2EHandler(t, svc, gh.NewClient(nil))
+	h := newE2EHandler(t, svc, newGitHubClient(t))
 	h.mergeGateSweepFloorCandidate = time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
 	missed := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_mergegate_floor_start_%d", time.Now().UnixNano()), time.Now().Add(-5*time.Minute))
 
@@ -348,12 +345,12 @@ func TestE2EMergeGateSweepFloorLowersToAnEarlierServerStart(t *testing.T) {
 	clearMergeGateSweepFloor(t, svc)
 	now := time.Now().UTC().Truncate(time.Second)
 
-	serverA := newE2EHandler(t, svc, gh.NewClient(nil))
+	serverA := newE2EHandler(t, svc, newGitHubClient(t))
 	serverA.mergeGateSweepFloorCandidate = now.Add(-5 * time.Minute)
 	serverA.sweepMergeGateRequests(ctx)
 
 	missed := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_mergegate_floor_lower_%d", time.Now().UnixNano()), now.Add(-7*time.Minute))
-	serverB := newE2EHandler(t, svc, gh.NewClient(nil))
+	serverB := newE2EHandler(t, svc, newGitHubClient(t))
 	serverB.mergeGateSweepFloorCandidate = now.Add(-10 * time.Minute)
 	serverB.sweepMergeGateRequests(ctx)
 
@@ -366,7 +363,7 @@ func TestE2EMergeGateSweepFloorLowersToAnEarlierServerStart(t *testing.T) {
 	require.NotNil(t, gateReq, "an apply the earlier server completed before the later server started is backfilled")
 	assert.Equal(t, missed.ApplyIdentifier, gateReq.ApplyIdentifier)
 
-	serverC := newE2EHandler(t, svc, gh.NewClient(nil))
+	serverC := newE2EHandler(t, svc, newGitHubClient(t))
 	serverC.mergeGateSweepFloorCandidate = now.Add(-time.Minute)
 	serverC.sweepMergeGateRequests(ctx)
 	still, err := svc.Storage().Settings().Get(ctx, storage.MergeGateSweepFloorSettingKey)
@@ -391,8 +388,7 @@ func TestE2EMergeGateReplansSiblingPRAndSkipsOriginator(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -469,8 +465,7 @@ func TestE2EMergeGateReplanFailureFailsCheckClosed(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -526,10 +521,9 @@ func TestE2EMergeGateLeavesInFlightApplyCheckUntouched(t *testing.T) {
 
 	// No GitHub fixtures at all: the in-flight guard fires before any GitHub
 	// call, so a fetch attempt for this PR fails the drain loudly.
-	client := gh.NewClient(nil)
 	server := httptest.NewServer(http.NewServeMux())
 	t.Cleanup(server.Close)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	inFlight := seedRefreshTargetCheck(t, svc, 1, "staging", dbName,
 		checkStatusInProgress, "", "apply in flight")
@@ -575,10 +569,9 @@ func TestE2EMergeGateCoalescesPendingSiblingRequests(t *testing.T) {
 	// storage-backed service is enough — no target database or operator.
 	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
 
-	client := gh.NewClient(nil)
 	server := httptest.NewServer(http.NewServeMux())
 	t.Cleanup(server.Close)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	h := newE2EHandler(t, svc, client)
 
@@ -627,10 +620,9 @@ func TestE2EMergeGateKickDrainsWithoutTick(t *testing.T) {
 	// operator.
 	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
 
-	client := gh.NewClient(nil)
 	server := httptest.NewServer(http.NewServeMux())
 	t.Cleanup(server.Close)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	h := newE2EHandler(t, svc, client)
 	require.NotNil(t, svc.OnMergeGateRecorded,
@@ -693,10 +685,9 @@ func TestE2EMergeGateKeepsSiblingFromDifferentChangePending(t *testing.T) {
 	dbName := "webhook_mergegate_two_changes"
 	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
 
-	client := gh.NewClient(nil)
 	server := httptest.NewServer(http.NewServeMux())
 	t.Cleanup(server.Close)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	h := newE2EHandler(t, svc, client)
 
@@ -738,7 +729,7 @@ func TestE2EMergeGateKeepsSiblingFromDifferentChangePending(t *testing.T) {
 // first page would leave the last sibling PR's stale plan in place.
 func TestE2EMergeGateListsEveryTargetCheckAcrossPages(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
-	h := newE2EHandler(t, svc, gh.NewClient(nil))
+	h := newE2EHandler(t, svc, newGitHubClient(t))
 	dbName := fmt.Sprintf("paged_target_%d", time.Now().UnixNano())
 
 	seeded := mergeGateCheckPageSize + 1

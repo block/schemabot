@@ -8,11 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -141,10 +139,7 @@ func TestE2EPausedRolloutApplyAsksForUnsafeConsentAgainWhenOnlyAnotherTargetChan
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": usersWithEmailSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	handler := newE2EHandler(t, f.svc, client)
@@ -159,7 +154,7 @@ func TestE2EPausedRolloutApplyAsksForUnsafeConsentAgainWhenOnlyAnotherTargetChan
 	planned := awaitCommentContaining(t, result, "ADD COLUMN `email`")
 	require.NotContains(t, planned, "DROP COLUMN", "the PR's plan drops no column")
 
-	_, err = openDriftDB(t, driftDSN(t, dbName+"_us")).ExecContext(t.Context(), "ALTER TABLE `users` ADD COLUMN `legacy` varchar(64) DEFAULT NULL")
+	_, err := openDriftDB(t, driftDSN(t, dbName+"_us")).ExecContext(t.Context(), "ALTER TABLE `users` ADD COLUMN `legacy` varchar(64) DEFAULT NULL")
 	require.NoError(t, err)
 
 	comment("schemabot apply -e " + driftEnv + " --allow-unsafe")

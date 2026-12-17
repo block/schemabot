@@ -239,6 +239,11 @@ type mockStorageWithApplyStores struct {
 	operations storage.ApplyOperationStore
 	freezes    storage.FreezeStore
 	overrides  storage.FreezeOverrideStore
+	mergeGate  storage.MergeGateRequestStore
+}
+
+func (m *mockStorageWithApplyStores) MergeGateRequests() storage.MergeGateRequestStore {
+	return m.mergeGate
 }
 
 func (m *mockStorageWithApplyStores) Plans() storage.PlanStore         { return m.plans }

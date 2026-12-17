@@ -4791,6 +4791,58 @@ func PreviewCommentRollbackPlanLeavesTablesAlone() string {
 	})
 }
 
+// sampleRollbackRestore is the quarantined copy of a refunds table that a
+// rollback restores, as the rollback previews show it.
+func sampleRollbackRestore() *apitypes.RollbackRestore {
+	rows, bytes := int64(48_200), int64(9_437_184)
+	expires := time.Date(2026, time.March, 22, 9, 30, 0, 0, time.UTC)
+	return &apitypes.RollbackRestore{
+		Namespace: "testapp", Table: "refunds", DropID: "drop-7d3e9f",
+		EstimatedRows: &rows, EstimatedBytes: &bytes, ExpiresAt: &expires,
+	}
+}
+
+// PreviewCommentRollbackPlanRestores renders a rollback plan comment for an
+// apply that dropped refunds and added an index to users: the rollback
+// restores refunds from quarantine with its rows, then drops the index.
+func PreviewCommentRollbackPlanRestores() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply-8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
+		}},
+		RollbackRestores: []*apitypes.RollbackRestore{sampleRollbackRestore()},
+	})
+}
+
+// PreviewCommentRollbackRestoredOnly renders the comment rollback-confirm
+// posts when restoring refunds was all the rollback had to do.
+func PreviewCommentRollbackRestoredOnly() string {
+	restore := sampleRollbackRestore()
+	restore.ExpiresAt = nil
+	return RenderRollbackRestored(RollbackRestoredData{
+		Database: "testapp", Environment: "staging",
+		Restored: []*apitypes.RollbackRestore{restore}, RestoredOnly: true,
+	})
+}
+
+// PreviewCommentRollbackTablesRestored renders the comment rollback-confirm
+// posts when it restored refunds and goes on to run the rest of the rollback.
+func PreviewCommentRollbackTablesRestored() string {
+	restore := sampleRollbackRestore()
+	restore.ExpiresAt = nil
+	return RenderRollbackRestored(RollbackRestoredData{
+		Database: "testapp", Environment: "staging",
+		Restored: []*apitypes.RollbackRestore{restore},
+	})
+}
+
 // PreviewCommentRollbackBlockedRejected renders the rejection posted when a
 // rollback's reverse plan contains a statement the engine refuses: the table
 // grew past the direct execution bound since the apply ran, so restoring its

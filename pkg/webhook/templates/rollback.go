@@ -34,12 +34,13 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 	totalChanges := totalStatements + keyspaceUpdates
 
 	// Summary
-	if totalChanges == 0 {
+	if data.rollbackHasNoWork(totalChanges) {
 		sb.WriteString("**No schema changes detected** — the database already matches the original schema.\n\n")
 		return appendAgentHint(sb.String(), data.AgentHint)
 	}
 
-	// Detailed changes
+	// The restores run first, so they are listed first.
+	writeRollbackRestores(&sb, presentation.RollbackRestores("`"+data.ApplyID+"`"), data.RollbackRestores)
 	writeKeyspaceChanges(&sb, data, budget)
 	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
 		data.RollbackKeeps.Changes)
@@ -73,7 +74,7 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 	}
 
 	// Summary (after DDL, matching CLI layout)
-	writePlanSummary(&sb, data, totalStatements, keyspaceUpdates)
+	writeRollbackPlanSummary(&sb, data, totalStatements, keyspaceUpdates)
 
 	// Rollback confirmation requires the operator to type the consent flag.
 	sb.WriteString("---\n\n")
@@ -90,6 +91,24 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 	return appendAgentHint(sb.String(), data.AgentHint)
 }
 
+// rollbackHasNoWork reports that a rollback plan neither runs a statement nor
+// restores a table: the database already matches the original schema.
+func (d PlanCommentData) rollbackHasNoWork(totalChanges int) bool {
+	return totalChanges == 0 && len(d.RollbackRestores) == 0
+}
+
+// writeRollbackPlanSummary writes the rollback plan's summary line. A
+// rollback that only restores tables has no statement to count, so it counts
+// the restores.
+func writeRollbackPlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements, keyspaceUpdates int) {
+	if totalStatements+keyspaceUpdates > 0 {
+		writePlanSummary(sb, data, totalStatements, keyspaceUpdates)
+		return
+	}
+	restores := len(data.RollbackRestores)
+	fmt.Fprintf(sb, "📋 **Plan**: **%d** %s to restore\n\n", restores, pluralize("table", restores))
+}
+
 func writeRollbackCancel(sb *strings.Builder, tenant string) {
 	sb.WriteString("To cancel, comment:\n")
 	fmt.Fprintf(sb, "```\n%s\n```\n", AppendTenantFlag("schemabot unlock", tenant))
@@ -97,11 +116,11 @@ func writeRollbackCancel(sb *strings.Builder, tenant string) {
 
 // RenderRollbackUnsafeChangesBlocked renders the refusal posted when
 // rollback-confirm is given without `--allow-unsafe` and the pinned rollback
-// plan carries unsafe changes. It mirrors the apply refusal: the rollback plan,
-// each unsafe change, and the rollback-confirm command to post, with
-// `--allow-unsafe` already in it. Nothing ran and the lock still pins the
-// rollback plan, so posting that command confirms the plan this comment shows,
-// and unlock cancels it.
+// plan carries unsafe changes. It mirrors the apply refusal: the rollback plan
+// with the tables it restores, each unsafe change, and the rollback-confirm
+// command to post, with `--allow-unsafe` already in it. Nothing ran and the
+// lock still pins the rollback plan, so posting that command confirms the plan
+// this comment shows, and unlock cancels it.
 func RenderRollbackUnsafeChangesBlocked(data PlanCommentData) string {
 	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
 		return renderRollbackUnsafeChangesBlocked(data, budget)
@@ -116,6 +135,9 @@ func renderRollbackUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBu
 	writeRequesterOrTimestamp(&sb, data.RequestedBy)
 	sb.WriteString("\n")
 
+	// The retry below confirms this same plan, so the refusal lists the
+	// tables it restores from quarantine first, as the plan comment does.
+	writeRollbackRestores(&sb, presentation.StoredRollbackRestores, data.RollbackRestores)
 	totalStatements, keyspaceUpdates := countChanges(data.Changes)
 	if totalStatements+keyspaceUpdates > 0 {
 		writeKeyspaceChanges(&sb, data, budget)
@@ -441,6 +463,59 @@ func RenderRollbackNothingToDo(database, environment, applyID, cliName string, k
 	writeRollbackKeeps(&sb, applyID, storedPlanRef{cliName: cliName, environment: environment, id: kept.PlanID}, kept.Changes)
 	writeRollbackLeavesAlone(&sb, applyID, kept.LeftAlone)
 	sb.WriteString(presentation.RollbackNothingElse)
+	return sb.String()
+}
+
+// writeRollbackRestores lists, under heading, the tables a rollback restores
+// or restored from quarantine, or writes nothing when there are none.
+func writeRollbackRestores(sb *strings.Builder, heading string, restores []*apitypes.RollbackRestore) {
+	if len(restores) == 0 {
+		return
+	}
+	fmt.Fprintf(sb, "**%s**\n\n", heading)
+	for _, restore := range restores {
+		table := ui.CodeSpan(restore.Namespace + "." + restore.Table)
+		sb.WriteString("- " + presentation.RollbackRestoreItem(table, ui.CodeSpan(restore.DropID), restore) + "\n")
+	}
+	sb.WriteString("\n")
+}
+
+// RollbackRestoredData is what a rollback-confirm restored from quarantine
+// before it started anything else.
+type RollbackRestoredData struct {
+	Database    string
+	Environment string
+	Restored    []*apitypes.RollbackRestore
+	// RestoredOnly says restoring the tables was all the rollback had to do,
+	// so its apply is stored already completed and nothing runs.
+	RestoredOnly bool
+	// LockHeldBy names the lock owner when a rollback that only restored
+	// could not release the database lock.
+	LockHeldBy string
+	Tenant     string
+}
+
+// RenderRollbackRestored reports the tables a rollback-confirm restored from
+// quarantine. A rollback that only restored ends here, so the comment says
+// whether its lock was released.
+func RenderRollbackRestored(data RollbackRestoredData) string {
+	var sb strings.Builder
+	title := "## Tables Restored"
+	if data.RestoredOnly {
+		title = "## Rollback Complete"
+	}
+	fmt.Fprintf(&sb, "%s\n\n**Database**: `%s` | **Environment**: `%s`\n\n", title, data.Database, data.Environment)
+	writeRollbackRestores(&sb, presentation.RollbackRestored, data.Restored)
+	switch {
+	case !data.RestoredOnly:
+		sb.WriteString("The rest of the rollback starts next.\n")
+	case data.LockHeldBy == "":
+		sb.WriteString(presentation.RollbackRestoredOnly + " Lock released.\n")
+	default:
+		fmt.Fprintf(&sb, "%s SchemaBot failed to release the lock held by %s, so applies on this database are blocked until it is released.\n\n"+
+			"Release it by commenting:\n```\n%s\n```\n",
+			presentation.RollbackRestoredOnly, CallerMarkdown(data.LockHeldBy), AppendTenantFlag("schemabot unlock", data.Tenant))
+	}
 	return sb.String()
 }
 
