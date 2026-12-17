@@ -17,12 +17,12 @@ import (
 
 // The CLI's progress for an apply served from storage and the PR comment's
 // progress both read a stored task through the row the progress API serves;
-// the comment then converts that row to its own type. A progress fact the driver saved has to reach both
-// surfaces with the same value, or the CLI and the PR comment disagree about
-// one table (UX-7). Both rows are spelled out here, including the facts the two
-// types name differently, and every comment field is either checked or named as
-// one a stored task does not carry, so a field added to either row fails this
-// test until it is classified.
+// the comment then converts that row to its own type. A progress fact the
+// driver saved has to reach both surfaces with the same value, or the CLI and
+// the PR comment disagree about one table (UX-7). Both rows are spelled out
+// here, including the facts the two types name differently, and every comment
+// field is either checked or named as one a stored task does not carry, so a
+// field added to either row fails this test until it is classified.
 func TestStoredTaskReachesTheCLIAndThePRCommentAlike(t *testing.T) {
 	started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	bytes, rows := int64(55_000_000), int64(60_000)
