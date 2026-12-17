@@ -76,14 +76,14 @@ func replayRoundTrip(t *testing.T, diffs []api.DeploymentPlanDiff, planning api.
 	want.DeploymentDrift = reviewDriftPreview(rollup)
 	want.IgnoredNamespaces = excludedNamespaces(schema, &served, want.DeploymentDrift)
 
-	got, err := ReplayPlanCommentData(&printed, "production", PlanReplayOptions{
+	got, err := replayPlanCommentData(&printed, "production", PlanReplayOptions{
 		Database:     "ledger",
 		DatabaseType: "mysql",
 		Repository:   "example/app",
 		PullRequest:  7,
 		HeadSHA:      replayTestSHA,
 		RequestedBy:  "octocat",
-	})
+	}, true)
 	require.NoError(t, err)
 	// The two renders can straddle a second, so compare them without the
 	// timestamp each one stamps.
@@ -326,6 +326,55 @@ func TestReplayMultiEnvPlanComment_EnvironmentOrderAndDatabaseScope(t *testing.T
 // server would not post.
 func TestReplayPlanCommentData_RefusesNarrowedPlan(t *testing.T) {
 	plan := &apitypes.PlanResponse{PlanID: "plan-narrow", NarrowedTo: "commerce/ledger-002"}
-	_, err := ReplayPlanCommentData(plan, "production", PlanReplayOptions{Database: "ledger", DatabaseType: "mysql"})
+	_, err := replayPlanCommentData(plan, "production", PlanReplayOptions{Database: "ledger", DatabaseType: "mysql"}, true)
 	assert.ErrorContains(t, err, "narrowed")
+}
+
+// A `plan -e` comment's commands name the database its command named, however
+// many databases the PR touches: a bare `plan -e staging` posts bare
+// commands, and `plan -e staging -d ledger` posts commands with `-d ledger`.
+func TestReplayPlanComment_NamesTheDatabaseTheCommandNamed(t *testing.T) {
+	plan := &apitypes.PlanResponse{
+		PlanID: "plan-scope",
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "ledger",
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName:  "entries",
+				DDL:        "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)",
+				ChangeType: "alter",
+			}},
+		}},
+	}
+	opts := PlanReplayOptions{Database: "ledger", DatabaseType: "mysql", CommandScopeDatabases: 2}
+
+	bare, err := ReplayPlanComment(plan, "staging", opts)
+	require.NoError(t, err)
+	assert.Contains(t, bare, "schemabot apply -e staging")
+	assert.NotContains(t, bare, "-d ledger", "a bare plan -e posts bare commands")
+
+	opts.RequestedDatabase = "ledger"
+	scoped, err := ReplayPlanComment(plan, "staging", opts)
+	require.NoError(t, err)
+	assert.Contains(t, scoped, "-d ledger", "commands repeat the database the command named")
+}
+
+// The namespaces ignore_namespaces kept out come from the options, since a
+// plan response does not carry them, and the comment lists them.
+func TestReplayPlanComment_ListsIgnoredNamespacesFromTheOptions(t *testing.T) {
+	plan := &apitypes.PlanResponse{
+		PlanID: "plan-ignored",
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "ledger",
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName:  "entries",
+				DDL:        "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)",
+				ChangeType: "alter",
+			}},
+		}},
+	}
+	body, err := ReplayPlanComment(plan, "staging", PlanReplayOptions{
+		Database: "ledger", DatabaseType: "mysql", IgnoredNamespaces: []string{"ledger_archive"},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, body, "ledger_archive")
 }

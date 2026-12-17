@@ -57,7 +57,7 @@ go test ./pkg/cmd/commands -run TestReplaySavedPlans -count=1 -args -replay.plan
 go test ./pkg/cmd/commands -run TestReplaySavedPlans -count=1 -args -replay.plans "$PWD/plans.json" -replay.surface cli -replay.out "$PWD/cli.txt"
 ```
 
-Use a CLI at least as new as the server that made the plans, since an older one drops fields it does not know. Pass absolute paths, since `go test` runs in the package directory. The `-replay.*` flags in `pkg/cmd/commands/plan_replay_test.go` match a deployment's comment, such as `-replay.environments` and `-replay.operations-at-once`.
+Use a CLI at least as new as the server that made the plans, since an older one drops fields it does not know. Pass absolute paths, since `go test` runs in the package directory. The `-replay.*` flags in `pkg/cmd/commands/plan_replay_test.go` match a deployment's comment, such as `-replay.environments` and `-replay.operations-at-once`. Plan output does not carry what ignore_namespaces kept out, so pass those directories with `-replay.ignored-namespaces`. With one environment, the replay renders a `plan -e` comment, and `-replay.requested-database` sets the `-d` that command named.
 
 See [docs/architecture.md](./docs/architecture.md) for an overview of how SchemaBot works.
 
