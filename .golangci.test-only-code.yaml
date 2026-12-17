@@ -1,0 +1,27 @@
+version: "2"
+# Finds production code that only tests call. The main config's unused linter
+# counts a call from a test as a use, so when a change moves the last
+# production caller to a new function, the old one stays alive through its
+# tests. This config runs unused over production files alone, with every test
+# build tag so tagged production files count as callers.
+run:
+  tests: false
+  build-tags:
+    - integration
+    - e2e
+linters:
+  default: none
+  enable:
+    - unused
+  exclusions:
+    rules:
+      # Values that exist for a completeness test, which ranges over them so a
+      # new case cannot land without its expected behavior. Add a name here
+      # only for that reason; anything else only tests use belongs in a test
+      # file or should be deleted.
+      - linters:
+          - unused
+        text: ^(const|var) (presentationStateCount|replanVerdictCount|allCheckBlockReasons|engineMethodExclusions) is unused$
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
