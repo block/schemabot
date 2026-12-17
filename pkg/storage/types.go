@@ -4386,6 +4386,17 @@ type WebhookEvent struct {
 	CommandProgress *WebhookCommandProgress
 }
 
+// WebhookEventLease names the lease an attempt holds on a durable webhook
+// delivery: the delivery's row ID and the lease token it was claimed under. A
+// write conditional on it applies only while the delivery still carries that
+// token.
+type WebhookEventLease struct {
+	// ID is the webhook_events row ID of the delivery.
+	ID int64
+	// Token is the lease token the attempt claimed the delivery under.
+	Token string
+}
+
 // WebhookCommandPlan identifies the plan a PR comment command pinned on a
 // database lock while driving one delivery. It is what a later attempt at the
 // same delivery compares with the live lock to tell whether its pin is intact.

@@ -419,7 +419,9 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		}); err != nil {
 			h.logger.Error("failed to record the pinned rollback plan on the delivery, which no later attempt could find; the pin is withdrawn unless an apply already ran from the plan",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID, "error", err)...)
-			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, lock, lockAcquiredByCommand)
+			// The plan is not recorded, so no other attempt can find this pin
+			// or post its comment, and the withdrawal needs no lease.
+			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, lock, lockAcquiredByCommand, nil)
 			return rollbackPlanNotShownOutcome(
 				fmt.Errorf("rollback command record plan %s on delivery %s %s#%d: %w", planResp.PlanID, result.DeliveryID, repo, pr, err),
 				withdrawErr)
@@ -455,7 +457,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 			}
 			h.logger.Error("failed to record that the rollback plan comment is being posted; the pin is withdrawn unless an apply already ran from the plan, so rollback-confirm cannot run a plan that was never shown",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
-			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
+			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand, delivery)
 			return rollbackPlanNotShownOutcome(
 				fmt.Errorf("rollback command mark plan %s comment posting on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err),
 				withdrawErr)
@@ -488,7 +490,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 		}
 		h.logger.Error("failed to post the rollback plan comment the pinned rollback is confirmed against; the pin is withdrawn unless an apply already ran from the plan, so rollback-confirm cannot run a plan that was never shown",
 			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "error", err)...)
-		withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
+		withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand, delivery)
 		return rollbackPlanNotShownOutcome(
 			fmt.Errorf("rollback command post plan comment %s#%d database %s plan %s: %w", repo, pr, apply.Database, planID, err),
 			withdrawErr)
@@ -684,20 +686,35 @@ func (h *Handler) storedRollbackPlanComment(ctx context.Context, apply *storage.
 // every later confirm find it through (ST-2). When storage refuses for that
 // reason the returned error matches storage.ErrRollbackPlanAlreadyApplied and
 // the lock is untouched.
-func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *storage.Lock, acquiredByCommand bool) error {
+//
+// A non-nil delivery, which has recorded the pin, makes both writes also
+// conditional on the attempt still holding the delivery's lease, so an attempt
+// another driver displaced since its last heartbeat leaves the pin for the
+// driver that holds the delivery, which resumes from it and may already have
+// posted its comment. The returned error then matches
+// storage.ErrWebhookEventLeaseLost and the lock is untouched.
+func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *storage.Lock, acquiredByCommand bool, delivery *storage.WebhookEvent) error {
 	withdrawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
 	defer cancel()
 	locks := h.service.Storage().Locks()
+	var lease *storage.WebhookEventLease
+	if delivery != nil {
+		lease = &storage.WebhookEventLease{ID: delivery.ID, Token: delivery.LeaseToken}
+	}
 	var withdrawn bool
 	var err error
 	if acquiredByCommand {
-		withdrawn, err = locks.ReleaseUnconsumedRollbackPin(withdrawCtx, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, pinned.PendingPlanID)
+		withdrawn, err = locks.ReleaseUnconsumedRollbackPin(withdrawCtx, pinned, lease)
 	} else {
-		withdrawn, err = locks.ClearPendingPlanID(withdrawCtx, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, pinned.PendingPlanID)
+		withdrawn, err = locks.ClearPendingPlanID(withdrawCtx, pinned, lease)
 	}
 	attrs := []any{"repo", pinned.Repository, "pr", pinned.PullRequest, "database", pinned.DatabaseName,
 		"database_type", pinned.DatabaseType, "owner", pinned.Owner, "expected_pending_plan_id", pinned.PendingPlanID,
 		"acquired_by_command", acquiredByCommand}
+	if errors.Is(err, storage.ErrWebhookEventLeaseLost) {
+		h.logger.Warn("kept the rollback pin after a failed plan comment because this attempt lost the delivery; the attempt that holds it resumes from the recorded pin",
+			append(attrs, "delivery_id", delivery.DeliveryID, "error", err)...)
+	}
 	if errors.Is(err, storage.ErrRollbackPlanAlreadyApplied) {
 		h.logger.Warn("kept the rollback pin after a failed plan comment because rollback-confirm already started an apply from the plan; the pin stays for the confirms that find that apply",
 			append(attrs, "error", err)...)

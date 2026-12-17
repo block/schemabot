@@ -329,7 +329,9 @@ terminated visibly rather than retried forever or dropped in silence. *Enforced:
 webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` and
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
 (`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
-(`resumeRollbackCommand`, `pkg/webhook/rollback.go`; `resumeApplyCommand`,
+(`resumeRollbackCommand`, `pkg/webhook/rollback.go`, and the delivery lease that a rollback pin's
+withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsumedRollbackPin`,
+`pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`).
 
@@ -1305,7 +1307,8 @@ check on every lease-scoped storage write
 (`pkg/storage/internal/sqlstore/applies.go`, `pkg/storage/internal/sqlstore/apply_operations.go`,
 `pkg/storage/internal/sqlstore/tasks.go`, `pkg/storage/internal/sqlstore/apply_comments.go`,
 `pkg/storage/internal/sqlstore/apply_logs.go`, `pkg/storage/internal/sqlstore/checks.go`,
-`pkg/storage/internal/sqlstore/control_requests.go`), and the lease-token match in
+`pkg/storage/internal/sqlstore/control_requests.go`), the delivery lease a rollback pin's
+withdrawal holds (`pkg/storage/internal/sqlstore/locks.go`), and the lease-token match in
 `outcomeWriteLanded` (`pkg/tern/local_apply_failure.go`) before a drive adopts an outcome write
 that returned an error.
 
