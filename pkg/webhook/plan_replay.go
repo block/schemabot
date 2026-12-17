@@ -364,8 +364,28 @@ func replayGroupMemberDiff(plan *apitypes.PlanResponse, group *apitypes.PlanMemb
 		sp.Namespace = rename(sp.Namespace)
 		replayMemberTables(sp.Changes, rename, sizes, i == 0)
 	}
-	diff.LintViolations = replayMemberLint(plan.Rollout, group, name, rename)
+	namespaces := replayDiffNamespaces(diff)
+	diff.LintViolations = replayMemberLint(plan.Rollout, group, name, func(f *apitypes.LintViolationResponse) []string {
+		return replayFindingNamespaces(f, namespaces, rename)
+	})
 	return diff
+}
+
+// replayDiffNamespaces is the namespaces a member's changes run under.
+func replayDiffNamespaces(diff api.DeploymentPlanDiff) []string {
+	var namespaces []string
+	add := func(ns string) {
+		if ns != "" && !slices.Contains(namespaces, ns) {
+			namespaces = append(namespaces, ns)
+		}
+	}
+	for _, sc := range diff.Changes {
+		add(sc.Namespace)
+	}
+	for _, sp := range diff.Shards {
+		add(sp.Namespace)
+	}
+	return namespaces
 }
 
 // replayMemberRename maps the namespace a group's changes name, its first
@@ -420,20 +440,39 @@ func replayMemberSizes(rollout *apitypes.PlanRolloutResponse, member string) map
 // finding once, naming the members that raised it, or none when every member
 // it speaks for did. A member raised an unnamed finding when its plan has
 // table changes, or when the finding is about the live schema, which every
-// member's plan checks.
-func replayMemberLint(rollout *apitypes.PlanRolloutResponse, group *apitypes.PlanMemberGroupResponse, member string, rename func(string) string) []*ternv1.LintViolation {
+// member's plan checks. A member's plan reports a finding once per schema
+// that raised it, so the finding is listed under each of the member's own
+// namespaces among those the rollout names, which raisedIn gives.
+func replayMemberLint(rollout *apitypes.PlanRolloutResponse, group *apitypes.PlanMemberGroupResponse, member string, raisedIn func(*apitypes.LintViolationResponse) []string) []*ternv1.LintViolation {
 	hasWork := replayGroupHasWork(group)
-	var raised []*apitypes.LintViolationResponse
+	var out []*ternv1.LintViolation
 	for _, f := range rollout.LintResults {
-		if replayMemberRaised(f, member, hasWork) {
-			raised = append(raised, f)
+		if !replayMemberRaised(f, member, hasWork) {
+			continue
+		}
+		for _, ns := range raisedIn(f) {
+			v := lintViolationsToProto([]*apitypes.LintViolationResponse{f})[0]
+			v.Namespace = ns
+			out = append(out, v)
 		}
 	}
-	out := lintViolationsToProto(raised)
-	for _, v := range out {
-		v.Namespace = rename(v.Namespace)
-	}
 	return out
+}
+
+// replayFindingNamespaces is the namespaces of a member's under which it
+// raised finding f: those of its namespaces the finding names, or the
+// finding's own namespace in the member's words when it names none of them.
+func replayFindingNamespaces(f *apitypes.LintViolationResponse, namespaces []string, rename func(string) string) []string {
+	var raised []string
+	for _, ns := range namespaces {
+		if slices.Contains(f.Namespaces, ns) {
+			raised = append(raised, ns)
+		}
+	}
+	if len(raised) == 0 {
+		return []string{rename(f.Namespace)}
+	}
+	return raised
 }
 
 // replayGroupHasWork reports whether a group's plan changes any table.
@@ -520,6 +559,26 @@ func tableChangeToProto(tc *apitypes.TableChangeResponse) *ternv1.TableChange {
 		})
 	}
 	return pc
+}
+
+// lintResponses is a member's findings as its plan reports them, the inverse
+// of lintViolationsToProto.
+func lintResponses(findings []*ternv1.LintViolation) []*apitypes.LintViolationResponse {
+	out := make([]*apitypes.LintViolationResponse, 0, len(findings))
+	for _, v := range findings {
+		out = append(out, &apitypes.LintViolationResponse{
+			Message:    v.GetMessage(),
+			Table:      v.GetTable(),
+			Column:     v.GetColumn(),
+			Linter:     v.GetLinter(),
+			Severity:   v.GetSeverity(),
+			FixType:    v.GetFixType(),
+			Suggestion: v.GetSuggestion(),
+			Context:    maps.Clone(v.GetContext()),
+			Namespace:  v.GetNamespace(),
+		})
+	}
+	return out
 }
 
 func lintViolationsToProto(findings []*apitypes.LintViolationResponse) []*ternv1.LintViolation {

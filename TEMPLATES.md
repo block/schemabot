@@ -3630,8 +3630,8 @@ ALTER TABLE `orders`
 
 On targets `us/testapp_001`, `us/testapp_002`, `us/testapp_003`, `us/testapp_004`:
 
-3. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
-4. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+3. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+4. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to all 32 targets
 
@@ -3764,8 +3764,8 @@ ALTER TABLE `orders`
 
 On targets `us/testapp_001`, `us/testapp_002`, `us/testapp_003`, `us/testapp_004`:
 
-3. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
-4. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+3. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+4. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to all 128 targets
 

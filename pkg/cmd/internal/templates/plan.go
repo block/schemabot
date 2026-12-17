@@ -577,8 +577,8 @@ func WriteOptions(deferCutover bool, skipRevert bool) {
 
 // WriteLintViolations writes advisory lint findings, mirroring the unsafe
 // changes list shape: a count in the header and "table: message" items.
-func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
-	WriteRolloutLintViolations(warnings, presentation.TargetNoun, 0)
+func WriteLintViolations(warnings []apitypes.LintViolationResponse, namespaces presentation.NamespaceScope) {
+	WriteRolloutLintViolations(warnings, presentation.TargetNoun, 0, namespaces)
 }
 
 // WriteRolloutLintViolations writes a rollout's advisory lint findings the
@@ -590,16 +590,20 @@ func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
 // whoever opened the PR rather than the operator reading the plan, so its
 // control runes are removed. Its label and its message stay on the line that
 // lists the finding.
-func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int) {
+//
+// A finding raised in several namespaces is listed once. When namespaces has
+// a Total, its line names the namespaces it holds in, out of that many, the
+// way the PR comment's does (see lintNamespaceScope in the plan command).
+func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int, namespaces presentation.NamespaceScope) {
 	if len(warnings) == 0 {
 		return
 	}
-	findings := foldLintTies(warnings)
+	findings := foldLintTies(foldLintNamespaces(warnings, namespaces))
 	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(findings))
 	for _, f := range findings {
 		w := f.LintViolationResponse
 		message := ui.TerminalSafeInline(w.Message)
-		if label := lintLabel(w, noun, total); label != "" {
+		if label := lintLabel(f, noun, total); label != "" {
 			fmt.Printf("  • %s: %s\n", ui.TerminalSafeLine(label), message)
 		} else {
 			fmt.Printf("  • %s\n", message)
@@ -624,16 +628,37 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 type lintFinding struct {
 	apitypes.LintViolationResponse
 	tieValues []presentation.LintTieValue
+	// namespaces is how the line names the namespaces this finding holds in;
+	// a zero Total names none.
+	namespaces presentation.NamespaceScope
+	// heldIn is the namespaces that raised the finding.
+	heldIn []string
+}
+
+// foldLintNamespaces folds the copies of a finding that each namespace raised
+// into one finding that names them, the way the PR comment does. A rollout's
+// findings arrive folded, with the namespaces the server gathered.
+func foldLintNamespaces(warnings []apitypes.LintViolationResponse, namespaces presentation.NamespaceScope) []lintFinding {
+	folds := presentation.FoldNamespaces(warnings,
+		func(w apitypes.LintViolationResponse) string { return w.Namespace },
+		func(w apitypes.LintViolationResponse) string {
+			return fmt.Sprintf("%q %q %q %q %q", w.Table, w.Column, w.Message, w.Targets, w.Namespaces)
+		})
+	findings := make([]lintFinding, len(folds))
+	for i, fold := range folds {
+		heldIn := fold.Item.Namespaces
+		if len(heldIn) == 0 {
+			heldIn = fold.Namespaces
+		}
+		findings[i] = lintFinding{LintViolationResponse: fold.Item, namespaces: namespaces, heldIn: heldIn}
+	}
+	return findings
 }
 
 // foldLintTies folds each cross-table tie into its first finding, the way the
 // PR comment does, so both list a column split evenly between collations or
 // types as one finding that names every table.
-func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
-	findings := make([]lintFinding, len(warnings))
-	for i, w := range warnings {
-		findings[i] = lintFinding{LintViolationResponse: w}
-	}
+func foldLintTies(findings []lintFinding) []lintFinding {
 	return presentation.FoldLintTies(findings,
 		func(f lintFinding) presentation.LintTieFacts {
 			return presentation.LintTieFacts{
@@ -641,7 +666,7 @@ func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
 				Table:     f.Table,
 				Column:    f.Column,
 				Context:   f.Context,
-				Namespace: f.Namespace,
+				Namespace: strings.Join(f.heldIn, ","),
 				Scope:     strings.Join(f.Targets, ","),
 			}
 		},
@@ -653,15 +678,21 @@ func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
 
 // lintLabel is the label a lint finding's line leads with: its table, if
 // given, and the rollout members that raised it when not every member did.
-func lintLabel(w apitypes.LintViolationResponse, noun presentation.Noun, total int) string {
+func lintLabel(f lintFinding, noun presentation.Noun, total int) string {
+	w := f.LintViolationResponse
+	label := w.Table
+	if f.namespaces.Total > 0 && len(f.heldIn) > 0 {
+		phrase := presentation.NamespacesPhrase(f.namespaces.Noun, f.heldIn, f.namespaces.Total, func(s string) string { return s })
+		label = strings.TrimPrefix(label+" in "+phrase, " ")
+	}
 	if len(w.Targets) == 0 {
-		return w.Table
+		return label
 	}
 	targets := lintMembers(w.Targets, noun, total)
-	if w.Table == "" {
+	if label == "" {
 		return "on " + targets
 	}
-	return w.Table + " on " + targets
+	return label + " on " + targets
 }
 
 // lintMembers names the members that raised a finding: by name when few did,

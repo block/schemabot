@@ -1855,6 +1855,17 @@ type UnsafeChange struct {
 	Reasons    []string `json:",omitempty"`
 	DDL        string
 	ChangeType string
+	// Namespace is the namespace whose table the change alters, set when the
+	// change was read from a plan. Empty for a VSchema change, whose Table
+	// already names its namespace.
+	Namespace string `json:",omitempty"`
+	// PlanNamespaces is how many namespaces the plan the change was read from
+	// changes a table in, so a renderer can say a change it lists once runs in
+	// "all 8 schemas". Zero when the change was not read from a plan.
+	PlanNamespaces int `json:",omitempty"`
+	// PlanDatabaseType is the database type of the plan the change was read
+	// from, which decides whether its namespaces are schemas or keyspaces.
+	PlanDatabaseType string `json:",omitempty"`
 }
 
 // UnsafeChanges returns all changes marked as unsafe across all namespaces:
@@ -1905,6 +1916,7 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 	}
 	type statement struct{ namespace, table, ddl string }
 	seen := make(map[statement]struct{})
+	planNamespaces := r.NamespacesWithTableChanges()
 	add := func(namespace string, t *TableChangeResponse) {
 		unsafeChange, ok := view(t)
 		if !ok {
@@ -1915,6 +1927,9 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 			return
 		}
 		seen[key] = struct{}{}
+		unsafeChange.Namespace = namespace
+		unsafeChange.PlanNamespaces = planNamespaces
+		unsafeChange.PlanDatabaseType = r.DatabaseType
 		fn(namespace, unsafeChange)
 	}
 	for _, sc := range r.Changes {
@@ -1936,6 +1951,23 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 			add(sp.Namespace, t)
 		}
 	}
+}
+
+// NamespacesWithTableChanges counts the namespaces the plan changes a table
+// in, from either the namespace or the per-shard view.
+func (r *PlanResponse) NamespacesWithTableChanges() int {
+	namespaces := make(map[string]bool)
+	for _, sc := range r.Changes {
+		if sc != nil && len(sc.TableChanges) > 0 {
+			namespaces[sc.Namespace] = true
+		}
+	}
+	for _, sp := range r.Shards {
+		if sp != nil && len(sp.Changes) > 0 {
+			namespaces[sp.Namespace] = true
+		}
+	}
+	return len(namespaces)
 }
 
 // HasBlockedChanges reports whether any planned change carries the blocked
@@ -2688,6 +2720,10 @@ type LintViolationResponse struct {
 	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
 	// finding was raised in, set when the plan covers more than one.
 	Namespace string `json:"namespace,omitempty"`
+	// Namespaces names every namespace that raised the finding, set only in a
+	// rollout's lint results, which list a finding raised in several
+	// namespaces once. Namespace is then the first of them.
+	Namespaces []string `json:"namespaces,omitempty"`
 	// Targets names the rollout members that raised the finding, set only in
 	// a rollout's lint results when some members with changes did not.
 	Targets []string `json:"targets,omitempty"`

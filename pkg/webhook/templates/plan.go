@@ -51,6 +51,18 @@ type LintViolationData struct {
 	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
 	// finding was raised in, set when the plan covers more than one.
 	Namespace string
+	// Namespaces names every namespace that raised the finding, once the
+	// section has folded the copies each namespace raised into one finding.
+	Namespaces []string
+	// TotalNamespaces is how many namespaces the plan's findings can be raised
+	// in, when the finding's line names the namespaces it holds in: a plan in
+	// which one target runs work in several namespaces. Zero otherwise, as in
+	// a plan whose targets each run it in a namespace of their own, where the
+	// targets a finding names already say where it holds.
+	TotalNamespaces int
+	// namespaceNoun is what the plan calls its namespaces, set with
+	// TotalNamespaces.
+	namespaceNoun presentation.Noun
 	// TieValues lists, for a finding that stands for a whole cross-table tie,
 	// each value the column takes with the tables that take it. The section
 	// sets it when it folds a tie; it is empty otherwise.
@@ -68,7 +80,7 @@ func foldLintTies(warnings []LintViolationData) []LintViolationData {
 				Table:     w.Table,
 				Column:    w.Column,
 				Context:   w.Context,
-				Namespace: w.Namespace,
+				Namespace: lintNamespacesKey(w),
 				Scope:     fmt.Sprintf("%d:%s", w.TotalTargets, strings.Join(w.Targets, ",")),
 			}
 		},
@@ -111,6 +123,15 @@ type UnsafeChangeData struct {
 	// VSchemaNamespace names the namespace whose VSchema this change alters.
 	// Empty for a change to a table.
 	VSchemaNamespace string
+}
+
+// NamespaceNounFor is what a plan calls its namespaces: the schemas of a
+// MySQL or PostgreSQL database, the keyspaces of a Vitess or Strata one.
+func NamespaceNounFor(isMySQL bool, databaseType string) presentation.Noun {
+	if isMySQL {
+		return presentation.SchemaNoun
+	}
+	return presentation.NamespaceNounFor(databaseType)
 }
 
 // BlockedChangeData is a planned change the engine deterministically refuses:
@@ -1040,7 +1061,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		// A plan with nothing to run can still carry a finding, such as an
 		// enum label the file dropped that stays on the type, and the reader
 		// needs it most when the plan otherwise reads as matching the file.
-		if lint := planLint(data.LintViolations, data.DeploymentDrift); !data.IsLocked && len(lint) > 0 {
+		if lint := planLint(data); !data.IsLocked && len(lint) > 0 {
 			sb.WriteString("\n")
 			writeLintViolationsWithin(&sb, lint, budget, planCommandFor(data.CLIName, data.Environment))
 		}
@@ -1127,7 +1148,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// locked apply comment where they are noise (the operator already reviewed
 	// them at plan time).
 	if !data.IsLocked {
-		writePlanWideLint(&sb, data.LintViolations, data.DeploymentDrift, budget, data.CLIName, data.Environment)
+		writePlanWideLint(&sb, data, budget)
 	}
 	writeRelatedGuidance(&sb, data.disclosesEverySeverity())
 
@@ -2287,7 +2308,7 @@ func writeMultiEnvLint(sb *strings.Builder, data MultiEnvPlanCommentData, budget
 // one has something for the reader to act on.
 func AnyEnvHasLintFindings(data MultiEnvPlanCommentData) bool {
 	for _, plan := range data.Plans {
-		if plan != nil && len(planLint(plan.LintViolations, plan.DeploymentDrift)) > 0 {
+		if plan != nil && len(planLint(*plan)) > 0 {
 			return true
 		}
 	}
@@ -2311,7 +2332,7 @@ func multiEnvPlanLint(data MultiEnvPlanCommentData, env string) []LintViolationD
 	if !ok || plan == nil {
 		return nil
 	}
-	return planLint(plan.LintViolations, plan.DeploymentDrift)
+	return planLint(*plan)
 }
 
 // sameAttributedLintFinding reports whether two findings say the same thing
@@ -2821,6 +2842,21 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			}
 		}
 	}
+}
+
+// keyspaceHasWork reports whether a keyspace has anything to render: DDL, a
+// VSchema change when the plan renders them, or a finalize.
+func keyspaceHasWork(ks KeyspaceChangeData, vschema bool) bool {
+	if keyspaceHasDDL(ks) || ks.Finalize {
+		return true
+	}
+	return vschema && ks.VSchemaChanged
+}
+
+// keyspaceHasDDL reports whether a keyspace has DDL to render, in its own
+// statements or on any of its shards.
+func keyspaceHasDDL(ks KeyspaceChangeData) bool {
+	return len(ks.Statements) > 0 || len(ks.Shards) > 0
 }
 
 // keyspaceFinalizeNote is the plan comment's line for a keyspace whose only
@@ -5353,9 +5389,19 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 	if w.Suggestion != "" {
 		fmt.Fprintf(sb, "%s*%s*\n", indent, markdownReason(w.Suggestion))
 	}
+	if lintNamesSomeOfManyNamespaces(w) {
+		writeCollapsedNameGrid(sb, indent, "Schema names", w.Namespaces)
+	}
 	if len(w.Targets) > shardNamesInlineLimit {
 		writeCollapsedNameGrid(sb, indent, "Target names", w.Targets)
 	}
+}
+
+// lintNamesSomeOfManyNamespaces reports whether a finding's line counts its
+// namespaces rather than naming them: it holds in too many to name inline,
+// though not in every one.
+func lintNamesSomeOfManyNamespaces(w LintViolationData) bool {
+	return w.TotalNamespaces > 0 && len(w.Namespaces) > shardNamesInlineLimit && len(w.Namespaces) < w.TotalNamespaces
 }
 
 // lintLabel is the label a lint finding's line leads with: its table, if
@@ -5364,6 +5410,14 @@ func lintLabel(table string, w LintViolationData) string {
 	var label string
 	if table != "" {
 		label = ui.CodeSpan(table)
+	}
+	if w.TotalNamespaces > 0 && len(w.Namespaces) > 0 {
+		namespaces := presentation.NamespacesPhrase(w.namespaceNoun, w.Namespaces, w.TotalNamespaces, ui.CodeSpan)
+		if label == "" {
+			label = "in " + namespaces
+		} else {
+			label += " in " + namespaces
+		}
 	}
 	if len(w.Targets) == 0 {
 		return label
@@ -5383,8 +5437,8 @@ func lintLabel(table string, w LintViolationData) string {
 // The section draws on what the comment's budget leaves for lint, and names
 // the CLI plan for the environment as the place every finding is listed: a
 // stored plan does not keep its lint findings.
-func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *DeploymentDriftData, budget *ddlBlockBudget, cliName, environment string) {
-	writeLintViolationsWithin(sb, planLint(own, drift), budget, planCommandFor(cliName, environment))
+func writePlanWideLint(sb *strings.Builder, plan PlanCommentData, budget *ddlBlockBudget) {
+	writeLintViolationsWithin(sb, planLint(plan), budget, planCommandFor(plan.CLIName, plan.Environment))
 }
 
 // planCommandFor is the CLI plan for an environment, the place a lint section
@@ -5398,15 +5452,17 @@ func planCommandFor(cliName, environment string) string {
 // or not any target has work: a target already at the desired schema can
 // still raise one, such as an enum label the file dropped that stays on its
 // type. Any other plan carries its own.
-func planLint(own []LintViolationData, drift *DeploymentDriftData) []LintViolationData {
-	if drift == nil || len(drift.Plans) == 0 {
-		return own
+func planLint(plan PlanCommentData) []LintViolationData {
+	drift := plan.DeploymentDrift
+	lint := plan.LintViolations
+	if drift != nil && len(drift.Plans) > 0 {
+		lint = targetLint(drift)
 	}
-	return targetLint(drift)
+	return foldLintNamespaces(lint, NamespaceNounFor(plan.IsMySQL, plan.DatabaseType), lintNamespaceTotal(plan.Changes, drift, lint))
 }
 
-// targetLint merges the target groups' lint findings into one list, sorted by
-// table so a table's findings sit together. A finding every target with work
+// targetLint merges the target groups' lint findings into one list, in
+// presentation.CompareLintFindings order so a table's findings sit together. A finding every target with work
 // raised names no targets, reading as a single-target plan's would. One only
 // some targets raised, as drift in a table's other columns or a table's own
 // AUTO_INCREMENT counter can cause, names them in rollout order. A target
@@ -5419,7 +5475,7 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 	var raisers [][]string
 	for _, g := range drift.Plans {
 		for _, f := range g.LintViolations {
-			i := slices.IndexFunc(merged, func(m LintViolationData) bool { return sameLintFinding(m, f) })
+			i := slices.IndexFunc(merged, func(m LintViolationData) bool { return sameFindingInAnyNamespace(m, f) })
 			if i < 0 {
 				merged = append(merged, LintViolationData{
 					Message:    f.Message,
@@ -5434,6 +5490,7 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 				raisers = append(raisers, nil)
 				i = len(merged) - 1
 			}
+			merged[i].Namespaces = appendMissing(merged[i].Namespaces, groupLintNamespaces(g, f))
 			raisers[i] = append(raisers[i], groupLintRaisers(g, f)...)
 		}
 	}
@@ -5447,8 +5504,42 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 		merged[i].Targets = slices.Compact(targets)
 		merged[i].TotalTargets = len(drift.Deployments)
 	}
-	slices.SortStableFunc(merged, func(a, b LintViolationData) int { return strings.Compare(a.Table, b.Table) })
+	slices.SortStableFunc(merged, func(a, b LintViolationData) int {
+		return presentation.CompareLintFindings(
+			presentation.LintFindingKey{Table: a.Table, Column: a.Column, Linter: a.LinterName, Message: a.Message},
+			presentation.LintFindingKey{Table: b.Table, Column: b.Column, Linter: b.LinterName, Message: b.Message})
+	})
 	return merged
+}
+
+// appendMissing appends each of values that list does not already hold.
+func appendMissing(list, values []string) []string {
+	for _, v := range values {
+		if !slices.Contains(list, v) {
+			list = append(list, v)
+		}
+	}
+	return list
+}
+
+// groupLintNamespaces is the namespaces a group's finding was raised in. A
+// group whose members each hold its plan under a schema of their own lists
+// its findings in its first member's schema, so a finding in that schema was
+// raised in the own schema of each member that raised it.
+func groupLintNamespaces(g DeploymentPlanGroup, f LintViolationData) []string {
+	if f.Namespace == "" {
+		return nil
+	}
+	if len(g.MemberNamespaces) != len(g.Members) || f.Namespace != g.MemberNamespaces[0] {
+		return []string{f.Namespace}
+	}
+	var namespaces []string
+	for _, target := range groupLintRaisers(g, f) {
+		if i := slices.Index(g.Members, target); i >= 0 {
+			namespaces = append(namespaces, g.MemberNamespaces[i])
+		}
+	}
+	return namespaces
 }
 
 // groupLintRaisers names the group's targets that raised a finding: those it
@@ -5485,7 +5576,147 @@ func describesLiveSchema(f LintViolationData) bool {
 }
 
 func sameLintFinding(a, b LintViolationData) bool {
-	return a.Namespace == b.Namespace && a.Table == b.Table && a.Message == b.Message
+	return slices.Equal(a.Namespaces, b.Namespaces) && a.Table == b.Table && a.Message == b.Message
+}
+
+// sameFindingInAnyNamespace reports whether two findings say the same thing
+// about the same table, whichever namespace each was raised in. A database
+// split into schemas raises the same finding in every schema that runs the
+// same change, and the section lists it once, naming those schemas.
+func sameFindingInAnyNamespace(a, b LintViolationData) bool {
+	return a.Table == b.Table && a.Column == b.Column && a.Message == b.Message
+}
+
+// foldLintNamespaces folds the copies of a finding that each namespace raised
+// into one finding that names them. total is how many namespaces the plan's
+// findings can be raised in, which the finding's line counts its namespaces
+// against, or zero when its line names none (see TotalNamespaces). Findings a
+// target group already folded keep the namespaces it gathered.
+func foldLintNamespaces(warnings []LintViolationData, noun presentation.Noun, total int) []LintViolationData {
+	folds := presentation.FoldNamespaces(warnings,
+		func(w LintViolationData) string { return w.Namespace },
+		func(w LintViolationData) string {
+			return fmt.Sprintf("%q %q %q %q %d %q", w.Table, w.Column, w.Message, w.Targets, w.TotalTargets, w.Namespaces)
+		})
+	folded := make([]LintViolationData, 0, len(folds))
+	for _, fold := range folds {
+		w := fold.Item
+		if len(w.Namespaces) == 0 {
+			w.Namespaces = fold.Namespaces
+		}
+		w.TotalNamespaces = total
+		w.namespaceNoun = noun
+		folded = append(folded, w)
+	}
+	return folded
+}
+
+// lintNamespaceTotal is how many namespaces a plan's lint findings can be
+// raised in when the findings' lines should name theirs: when the plan, or
+// one target group's plan, has work in more than one namespace. It counts
+// every namespace with work and every namespace a finding names. Zero when
+// each plan has work in one namespace at most, where a finding's table, and
+// the targets it names, already say where it holds.
+func lintNamespaceTotal(changes []KeyspaceChangeData, drift *DeploymentDriftData, lint []LintViolationData) int {
+	namespaces := make(map[string]bool)
+	several := countKeyspacesWithWork(changes, namespaces)
+	if drift != nil {
+		several = countDriftNamespaces(drift, namespaces) || several
+	} else {
+		several = several || lintSpansSeveralNamespaces(lint)
+	}
+	if !several {
+		return 0
+	}
+	for _, w := range lint {
+		addNamespaces(namespaces, append([]string{w.Namespace}, w.Namespaces...))
+	}
+	return len(namespaces)
+}
+
+// countKeyspacesWithWork adds to namespaces each keyspace a plan has work in,
+// and reports whether it has work in more than one.
+func countKeyspacesWithWork(plan []KeyspaceChangeData, namespaces map[string]bool) bool {
+	withWork := 0
+	for _, ks := range plan {
+		if keyspaceHasWork(ks, true) {
+			withWork++
+			namespaces[ks.Keyspace] = true
+		}
+	}
+	return withWork > 1
+}
+
+// countDriftNamespaces adds to namespaces every namespace a target group has
+// work in or holds its plan under, and reports whether one group's plan has
+// work in more than one namespace or one target raised findings in more than
+// one.
+func countDriftNamespaces(drift *DeploymentDriftData, namespaces map[string]bool) bool {
+	several := false
+	for _, g := range drift.Plans {
+		several = countKeyspacesWithWork(g.Changes, namespaces) || several
+		addNamespaces(namespaces, g.MemberNamespaces)
+		several = several || oneTargetRaisedLintInSeveralNamespaces(g)
+	}
+	return several
+}
+
+// addNamespaces adds each named namespace to the set.
+func addNamespaces(set map[string]bool, namespaces []string) {
+	for _, ns := range namespaces {
+		if ns != "" {
+			set[ns] = true
+		}
+	}
+}
+
+// oneTargetRaisedLintInSeveralNamespaces reports whether a target of the group
+// raised findings in more than one namespace, so its findings need to say
+// which namespace each holds in.
+func oneTargetRaisedLintInSeveralNamespaces(g DeploymentPlanGroup) bool {
+	for _, findings := range lintByRaiser(g) {
+		if lintSpansSeveralNamespaces(findings) {
+			return true
+		}
+	}
+	return false
+}
+
+// lintByRaiser is the group's findings keyed by each target that raised them.
+func lintByRaiser(g DeploymentPlanGroup) map[string][]LintViolationData {
+	byTarget := make(map[string][]LintViolationData)
+	for _, f := range g.LintViolations {
+		for _, target := range groupLintRaisers(g, f) {
+			byTarget[target] = append(byTarget[target], f)
+		}
+	}
+	return byTarget
+}
+
+// lintSpansSeveralNamespaces reports whether findings were raised in more than
+// one namespace.
+func lintSpansSeveralNamespaces(findings []LintViolationData) bool {
+	first := ""
+	for _, f := range findings {
+		if f.Namespace == "" {
+			continue
+		}
+		if first == "" {
+			first = f.Namespace
+		} else if f.Namespace != first {
+			return true
+		}
+	}
+	return false
+}
+
+// lintNamespacesKey identifies the namespaces a finding holds in, so findings
+// fold into one cross-table tie only when they hold in the same namespaces.
+func lintNamespacesKey(w LintViolationData) string {
+	if len(w.Namespaces) > 0 {
+		return strings.Join(w.Namespaces, ",")
+	}
+	return w.Namespace
 }
 
 // groupLintWarningsByTable groups warnings by table in first-appearance order,
@@ -5879,7 +6110,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	if totalChanges == 0 && len(plan.BlockedChanges) == 0 {
 		if targetPlans {
 			writeTableSizesSection(sb, summary)
-			writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
+			writePlanWideLint(sb, *plan, budget)
 			writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
 			if plan.MemberApplyRefusal != "" {
 				writeMemberApplyRefusal(sb, plan.MemberApplyRefusalTarget, plan.MemberApplyRefusal)
@@ -5890,7 +6121,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 		sb.WriteString(noChangesDetected + "\n\n")
 		// A plan with nothing to run can still carry a finding, such as an
 		// enum label the file dropped that stays on the type.
-		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
+		writePlanWideLint(sb, *plan, budget)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
 		writeExemptTables(sb, plan.ExemptTables, plan.Environment)
 		writeUnmatchedDropTables(sb, *plan)
@@ -5944,7 +6175,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	}
 
 	// Lint violations.
-	writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
+	writePlanWideLint(sb, *plan, budget)
 
 	// Errors
 	if len(plan.Errors) > 0 {

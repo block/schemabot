@@ -505,7 +505,7 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 		rolloutWork = append(rolloutWork, work[i])
 	}
 	if lint := rolloutLint(result); len(lint) > 0 {
-		templates.WriteRolloutLintViolations(lint, noun, rollout.Members)
+		templates.WriteRolloutLintViolations(lint, noun, rollout.Members, lintNamespaceScope(result, lint))
 	}
 	writePlanGuidance(result, isApply)
 	// The summary counts what the rollout runs the way the PR comment does,
@@ -565,6 +565,89 @@ func rolloutLint(result *apitypes.PlanResponse) []apitypes.LintViolationResponse
 		lint = append(lint, *v)
 	}
 	return lint
+}
+
+// lintNamespaceScope is how a plan's lint findings name the namespaces they
+// hold in: the plan's word for its namespaces and how many they can be raised
+// in, when each finding's line should name the namespaces it holds in,
+// by the PR comment's rule: when the plan, or one rollout group's plan, has
+// work in more than one namespace, or one target raised findings in more than
+// one. It counts every namespace with work and every namespace a finding
+// names. A zero scope otherwise: a plan whose targets each run it in a
+// namespace of their own names the targets a finding holds on instead.
+func lintNamespaceScope(result *apitypes.PlanResponse, lint []apitypes.LintViolationResponse) presentation.NamespaceScope {
+	namespaces := make(map[string]bool)
+	several := countChangedNamespaces(result.Changes, namespaces)
+	if rollout := result.WholeRollout(); rollout != nil && rollout.Independent {
+		for _, g := range rollout.Groups {
+			several = countChangedNamespaces(g.Changes, namespaces) || several
+		}
+		several = countLintNamespaces(lint, rollout.Members, namespaces) || several
+	} else {
+		several = countLintNamespaces(lint, 1, namespaces) || several || lintNamespaces(lint) > 1
+	}
+	if !several {
+		return presentation.NamespaceScope{}
+	}
+	return presentation.NamespaceScope{Noun: presentation.NamespaceNounFor(result.DatabaseType), Total: len(namespaces)}
+}
+
+// countLintNamespaces adds to namespaces each namespace a finding holds in,
+// and reports whether one finding holds in more namespaces than targets
+// raised it, so some target raised it in more than one. members is how many
+// targets raised a finding that names none.
+func countLintNamespaces(lint []apitypes.LintViolationResponse, members int, namespaces map[string]bool) bool {
+	several := false
+	for _, w := range lint {
+		held := lintHeldIn(w)
+		several = several || len(held) > lintRaiserCount(w, members)
+		for _, ns := range held {
+			namespaces[ns] = true
+		}
+	}
+	return several
+}
+
+// countChangedNamespaces adds to namespaces each namespace the changes alter
+// a table in, and reports whether they alter tables in more than one.
+func countChangedNamespaces(changes []*apitypes.SchemaChangeResponse, namespaces map[string]bool) bool {
+	withWork := 0
+	for _, sc := range changes {
+		if len(sc.TableChanges) > 0 {
+			withWork++
+			namespaces[sc.Namespace] = true
+		}
+	}
+	return withWork > 1
+}
+
+// lintHeldIn is the namespaces a finding holds in: those the server folded
+// into it, or the one it was raised in.
+func lintHeldIn(w apitypes.LintViolationResponse) []string {
+	if len(w.Namespaces) == 0 && w.Namespace != "" {
+		return []string{w.Namespace}
+	}
+	return w.Namespaces
+}
+
+// lintRaiserCount is how many targets raised a finding: those it names, or
+// every member when it names none.
+func lintRaiserCount(w apitypes.LintViolationResponse, members int) int {
+	if len(w.Targets) > 0 {
+		return len(w.Targets)
+	}
+	return members
+}
+
+// lintNamespaces counts the namespaces findings were raised in.
+func lintNamespaces(lint []apitypes.LintViolationResponse) int {
+	seen := make(map[string]bool)
+	for _, w := range lint {
+		if w.Namespace != "" {
+			seen[w.Namespace] = true
+		}
+	}
+	return len(seen)
 }
 
 // shownUnmatchedDropTables is the unmatched drop_tables entries the plan
@@ -849,7 +932,7 @@ func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply
 		// A plan with nothing to run can still carry a finding, such as an
 		// enum label the file dropped that stays on the type.
 		if lint := result.LintNonErrors(); len(lint) > 0 {
-			templates.WriteLintViolations(lint)
+			templates.WriteLintViolations(lint, lintNamespaceScope(result, lint))
 		}
 		templates.WriteExemptTables(result.ExemptTables, environment)
 		writeUnmatchedDropTables(result)
@@ -860,7 +943,7 @@ func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply
 	// Show advisory (non-error) lint violations
 	lintViolations := result.LintNonErrors()
 	if len(lintViolations) > 0 {
-		templates.WriteLintViolations(lintViolations)
+		templates.WriteLintViolations(lintViolations, lintNamespaceScope(result, lintViolations))
 	}
 	writePlanGuidance(result, isApply)
 

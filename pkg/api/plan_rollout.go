@@ -252,10 +252,11 @@ func PlanRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		group.Members = append(group.Members, names[i])
 		group.MemberNamespaces = append(group.MemberNamespaces, e.WorkNamespace)
 		resp.TableSizes = append(resp.TableSizes, memberTableSizes(names[i], e, logAttrs...)...)
-		// A finding names the namespace it was raised in, and a member grouped
-		// under a schema of its own raised it in that schema, so it is read
-		// in the group's first member's words before the findings merge.
-		lint.add(names[i], e.InGroupOf(groupFirst[group]))
+		// A member grouped under a schema of its own words a finding about
+		// that schema in it, so the finding is read in the group's first
+		// member's words before the findings merge, and listed under the
+		// member's own schema.
+		lint.add(names[i], e.InGroupOf(groupFirst[group]), e)
 	}
 	for _, g := range resp.Groups {
 		g.MemberNamespaces = GroupMemberNamespaces(g.MemberNamespaces)
@@ -309,34 +310,21 @@ type rolloutLintMerge struct {
 	withWork []string
 }
 
-func (m *rolloutLintMerge) add(member string, e DeploymentRollupEntry) {
+func (m *rolloutLintMerge) add(member string, e, own DeploymentRollupEntry) {
 	m.planned = append(m.planned, member)
 	if changeSetHasTableChanges(e.ChangeSet) {
 		m.withWork = append(m.withWork, member)
 	}
-	for _, v := range e.LintViolations {
+	for j, v := range e.LintViolations {
 		if v.GetSeverity() == "error" {
 			slog.Debug("lint error is reported among the plan's errors, not its advisory findings",
 				"member", member, "table", v.GetTable(), "linter", v.GetLinter())
 			continue
 		}
-		i := slices.IndexFunc(m.findings, func(f *apitypes.LintViolationResponse) bool {
-			return f.Namespace == v.GetNamespace() && f.Table == v.GetTable() && f.Message == v.GetMessage()
-		})
-		if i < 0 {
-			m.findings = append(m.findings, &apitypes.LintViolationResponse{
-				Message:    v.GetMessage(),
-				Table:      v.GetTable(),
-				Column:     v.GetColumn(),
-				Linter:     v.GetLinter(),
-				Severity:   v.GetSeverity(),
-				FixType:    v.GetFixType(),
-				Suggestion: v.GetSuggestion(),
-				Context:    v.GetContext(),
-				Namespace:  v.GetNamespace(),
-			})
-			m.raisers = append(m.raisers, nil)
-			i = len(m.findings) - 1
+		ns := own.LintViolations[j].GetNamespace()
+		i := m.finding(v, ns)
+		if ns != "" && !slices.Contains(m.findings[i].Namespaces, ns) {
+			m.findings[i].Namespaces = append(m.findings[i].Namespaces, ns)
 		}
 		if !slices.Contains(m.raisers[i], member) {
 			m.raisers[i] = append(m.raisers[i], member)
@@ -344,8 +332,35 @@ func (m *rolloutLintMerge) add(member string, e DeploymentRollupEntry) {
 	}
 }
 
-// results is the merged findings sorted by table, so a table's findings sit
-// together, the way the PR comment lists them. A finding every member it
+// finding is the index of the merged finding v folds into, added when no
+// earlier member raised it. A database split into schemas raises the same
+// finding in every schema that runs the same change, so the finding is listed
+// once, naming each of those schemas and the members that raised it. namespace
+// is the schema v was raised in, in the raising member's own words.
+func (m *rolloutLintMerge) finding(v *ternv1.LintViolation, namespace string) int {
+	i := slices.IndexFunc(m.findings, func(f *apitypes.LintViolationResponse) bool {
+		return f.Table == v.GetTable() && f.Column == v.GetColumn() && f.Message == v.GetMessage()
+	})
+	if i >= 0 {
+		return i
+	}
+	m.findings = append(m.findings, &apitypes.LintViolationResponse{
+		Message:    v.GetMessage(),
+		Table:      v.GetTable(),
+		Column:     v.GetColumn(),
+		Linter:     v.GetLinter(),
+		Severity:   v.GetSeverity(),
+		FixType:    v.GetFixType(),
+		Suggestion: v.GetSuggestion(),
+		Context:    v.GetContext(),
+		Namespace:  namespace,
+	})
+	m.raisers = append(m.raisers, nil)
+	return len(m.findings) - 1
+}
+
+// results is the merged findings in presentation.CompareLintFindings order,
+// the way the PR comment lists them. A finding every member it
 // speaks for raised names no members; one only some raised names them in
 // rollout order.
 func (m *rolloutLintMerge) results() []*apitypes.LintViolationResponse {
@@ -355,7 +370,11 @@ func (m *rolloutLintMerge) results() []*apitypes.LintViolationResponse {
 		}
 		f.Targets = m.raisers[i]
 	}
-	slices.SortStableFunc(m.findings, func(a, b *apitypes.LintViolationResponse) int { return strings.Compare(a.Table, b.Table) })
+	slices.SortStableFunc(m.findings, func(a, b *apitypes.LintViolationResponse) int {
+		return presentation.CompareLintFindings(
+			presentation.LintFindingKey{Table: a.Table, Column: a.Column, Linter: a.Linter, Message: a.Message},
+			presentation.LintFindingKey{Table: b.Table, Column: b.Column, Linter: b.Linter, Message: b.Message})
+	})
 	return m.findings
 }
 

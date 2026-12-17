@@ -58,6 +58,7 @@ func replayRoundTrip(t *testing.T, diffs []api.DeploymentPlanDiff, planning api.
 		PlanID:                   "plan-replay",
 		Changes:                  rollout.Groups[0].Changes,
 		Shards:                   rollout.Groups[0].Shards,
+		LintResults:              lintResponses(diffs[0].LintViolations),
 		UnmatchedDropTables:      diffs[0].UnmatchedDropTables,
 		IgnoredManagedNamespaces: diffs[0].IgnoredManagedNamespaces,
 		Rollout:                  rollout,
