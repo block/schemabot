@@ -827,7 +827,8 @@ it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGu
 Rollback completion moves the check to `action_required` without ever passing through `success`.
 The rollback reverted the PR's change, so the live database no longer matches the PR. Only a fresh
 plan finding no diff may turn the gate green. *Enforced:* rollback-aware terminal check writes
-(`pkg/webhook/check_publisher.go`).
+(`pkg/webhook/check_publisher.go`), and for a rollback that restores tables from quarantine, the
+write before the first restore (`pkg/webhook/rollback_restores.go`).
 
 ### MG-8: Check trust is by App identity, never by name
 

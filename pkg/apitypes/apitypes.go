@@ -1114,6 +1114,14 @@ type ApplyRequest struct {
 	// rollout-wide apply of an environment with more than one member from a
 	// caller that does not set it.
 	RendersRollout bool `json:"renders_rollout,omitempty"`
+	// ShowsRestores is a client capability flag: it says this client showed
+	// the tables a rollback plan restores from quarantine
+	// (PlanResponse.RollbackRestores) before applying it. Like RendersRollout
+	// it is not operator consent. The server refuses an apply of a plan that
+	// restores tables from a caller that does not set it, and a client sets
+	// it only when the plan listed restores, so a server that predates them
+	// never receives it.
+	ShowsRestores bool `json:"shows_restores,omitempty"`
 	// Override is the reason to ask for a freeze override when a freeze
 	// refuses the apply. At most 500 characters after trimming.
 	Override string `json:"override,omitempty"`
@@ -1125,6 +1133,14 @@ type ApplyRequest struct {
 	// as absent.
 	LockID *int64 `json:"lock_id,omitempty"`
 }
+
+// RollbackPlanShowsRestoresParam is the query parameter a client sets on POST
+// /api/rollback/plan to say it shows the tables a rollback plan restores from
+// quarantine (PlanResponse.RollbackRestores). A server plans those restores
+// only for a client that sets it. It travels in the query rather than the
+// body because the body is decoded strictly, so a server that predates it
+// would refuse the plan instead of ignoring the flag.
+const RollbackPlanShowsRestoresParam = "shows_restores"
 
 // ControlRequest is the HTTP request body for control operations
 // (stop, start, cutover, revert, skip-revert).
@@ -1261,6 +1277,27 @@ type PlanResponse struct {
 	// since. A rollback runs only the inverse of its apply, so it leaves these
 	// tables as they are and plans nothing for them. Empty on every other plan.
 	RollbackLeavesAlone []*RollbackLeftTable `json:"rollback_leaves_alone,omitempty"`
+	// RollbackRestores lists, on a rollback plan only, the tables the apply
+	// being rolled back dropped that the rollback restores from quarantine,
+	// rows included. The plan has no statement for them: an apply of the plan
+	// renames each copy back before it runs anything else. Empty on every
+	// other plan.
+	RollbackRestores []*RollbackRestore `json:"rollback_restores,omitempty"`
+}
+
+// RollbackRestore is a table a rollback restores from quarantine
+// (PlanResponse.RollbackRestores, ApplyResponse.Restored).
+type RollbackRestore struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	DropID    string `json:"drop_id"`
+	// EstimatedRows and EstimatedBytes are the table's size when the rolled
+	// back apply planned its drop, when the engine reported one.
+	EstimatedRows  *int64 `json:"estimated_rows,omitempty"`
+	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
+	// ExpiresAt is the earliest time a copy is due to be dropped for good,
+	// unset while a target has not reported its retention.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // RollbackLeftTable is a table a rollback leaves as it is
@@ -1757,6 +1794,10 @@ type PlanSummaryResponse struct {
 	// work an apply runs, so a plan whose only work is a finalize is not a
 	// no-change plan.
 	FinalizeCount int `json:"finalize_count,omitempty"`
+	// RestoreCount is how many tables a rollback plan restores from
+	// quarantine (PlanResponse.RollbackRestores). A restore is work an apply
+	// runs, so a plan whose only work is restoring is not a no-change plan.
+	RestoreCount int `json:"restore_count,omitempty"`
 }
 
 // PlansResponse is the HTTP response for GET /api/plans.
@@ -2419,8 +2460,9 @@ func (r *PlanResponse) FinalizesOnly(sc *SchemaChangeResponse) bool {
 }
 
 // HasChanges reports whether the plan carries any work an apply would execute:
-// table DDL in any namespace or on any shard, a VSchema update, or a finalizer
-// the engine asked for. Gates that decide whether a plan is actionable must use
+// table DDL in any namespace or on any shard, a VSchema update, a finalizer
+// the engine asked for, or, on a rollback, a table to restore from quarantine.
+// Gates that decide whether a plan is actionable must use
 // this rather than counting table changes alone — a VSchema-only or
 // finalizer-only plan has zero table changes but still requires an apply. A
 // shard row's DDL is work even when the namespace view carries none, since the
@@ -2433,6 +2475,9 @@ func (r *PlanResponse) HasChanges() bool {
 		if len(sc.TableChanges) > 0 || sc.HasVSchemaChange() || sc.NeedsFinalizer() {
 			return true
 		}
+	}
+	if len(r.RollbackRestores) > 0 {
+		return true
 	}
 	return slices.ContainsFunc(r.Shards, func(sp *ShardPlanResponse) bool {
 		return sp != nil && len(sp.Changes) > 0
@@ -2657,6 +2702,12 @@ type ApplyResponse struct {
 	// FreezeOverride is the override request that let this apply through
 	// the freezes holding its environment. Empty when no freeze held it.
 	FreezeOverride string `json:"freeze_override,omitempty"`
+	// Restored lists the tables a rollback restored from quarantine before its
+	// apply was stored.
+	Restored []*RollbackRestore `json:"restored,omitempty"`
+	// RestoredOnly says restoring the tables was all the rollback had to do.
+	// Its apply, ApplyID, is stored already completed, with nothing to watch.
+	RestoredOnly bool `json:"restored_only,omitempty"`
 }
 
 // ControlResponse is the HTTP response for simple control operations

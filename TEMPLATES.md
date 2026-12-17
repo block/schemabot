@@ -8049,7 +8049,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 step 2 of 3 · `CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON public.users (last_seen_at)`
 
-📊 1/3 complete · 1 running (10%) · 1 queued
+📊 1/3 complete · 1 running (10.42%) · 1 queued
 
 **Schema `public`**
 
@@ -10282,6 +10282,73 @@ To cancel, comment:
 ```
 schemabot unlock
 ```
+
+</details>
+
+<details>
+<summary><a name="rollback-plan-restores-a-dropped-table"></a><strong>Rollback Plan (Restores A Dropped Table)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+**Rolling back `apply-8c2f4e1a` restores these tables from quarantine with their rows, before it runs anything else:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB · kept until 2026-03-22 09:30 UTC
+
+```sql
+ALTER TABLE `users`
+    DROP INDEX `idx_email`;
+```
+
+📋 **Plan**: **1** table to alter
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
+<summary><a name="rollback-confirm-tables-restored"></a><strong>Rollback Confirm: Tables Restored</strong></summary>
+
+
+## Tables Restored
+
+**Database**: `testapp` | **Environment**: `staging`
+
+**Restored from quarantine with their rows:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB
+
+The rest of the rollback starts next.
+
+</details>
+
+<details>
+<summary><a name="rollback-confirm-restored-only"></a><strong>Rollback Confirm: Restored Only</strong></summary>
+
+
+## Rollback Complete
+
+**Database**: `testapp` | **Environment**: `staging`
+
+**Restored from quarantine with their rows:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB
+
+Rollback complete: restoring these tables was all it had to do. Lock released.
 
 </details>
 

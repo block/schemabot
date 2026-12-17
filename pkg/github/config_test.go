@@ -9,13 +9,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -640,8 +639,7 @@ func (rt refuseContentReadTransport) RoundTrip(req *http.Request) (*http.Respons
 func TestFindAllConfigsReturnsQuotaReserveRefusalInsteadOfInvalidConfig(t *testing.T) {
 	plain, mux := setupConfigTestGitHubServer(t)
 	resetAt := time.Date(2026, 11, 22, 15, 4, 30, 0, time.UTC)
-	client := gh.NewClient(&http.Client{Transport: refuseContentReadTransport{path: "billing/schemabot.yaml", resetAt: resetAt}})
-	client.BaseURL = plain.BaseURL
+	client := newGitHubClient(t, gh.WithTransport(refuseContentReadTransport{path: "billing/schemabot.yaml", resetAt: resetAt}), gh.WithURLs(new(plain.BaseURL()), nil))
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": []any{
 			map[string]any{"path": "orders/schemabot.yaml", "type": "blob", "sha": "blob-orders"},
@@ -666,8 +664,7 @@ func TestFindAllConfigsReturnsQuotaReserveRefusalInsteadOfInvalidConfig(t *testi
 func newRefusingConfigTestClient(t *testing.T, refusedPath string, resetAt time.Time) (*InstallationClient, *http.ServeMux) {
 	t.Helper()
 	plain, mux := setupConfigTestGitHubServer(t)
-	client := gh.NewClient(&http.Client{Transport: refuseContentReadTransport{path: refusedPath, resetAt: resetAt}})
-	client.BaseURL = plain.BaseURL
+	client := newGitHubClient(t, gh.WithTransport(refuseContentReadTransport{path: refusedPath, resetAt: resetAt}), gh.WithURLs(new(plain.BaseURL()), nil))
 	return NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil))), mux
 }
 
@@ -1157,10 +1154,7 @@ func setupConfigTestGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL)
 
 	return client, mux
 }
@@ -1279,7 +1273,7 @@ func registerGitBlob(t *testing.T, mux *http.ServeMux, sha, content string) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/"+sha, func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{
-			Content:  new(base64.StdEncoding.EncodeToString([]byte(content))),
+			Content:  (base64.StdEncoding.EncodeToString([]byte(content))),
 			Encoding: new("base64"),
 		}))
 	})

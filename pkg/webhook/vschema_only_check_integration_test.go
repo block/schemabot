@@ -9,11 +9,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -69,9 +68,7 @@ func TestUpsertPlanCheckRecord_VSchemaOnlyPlanRequiresApply(t *testing.T) {
 		})
 	})
 
-	ghc := gh.NewClient(nil)
-	ghc.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	ghc := newFakeGitHubClient(t, server.URL)
 	installClient := ghclient.NewInstallationClient(ghc, logger)
 	factory := &fakeClientFactory{client: installClient}
 	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())

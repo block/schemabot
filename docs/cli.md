@@ -1519,6 +1519,13 @@ checks that fails does not stop the sweep either: the PRs' checks are still
 recreated, the groups in that request are reported as failed, and the run
 exits nonzero.
 
+A request to recreate a batch of PRs' checks that fails does not stop the
+sweep. The remaining batches are still sent, and the report lists every PR in
+the failed batch as failed, because the server may have recreated some of
+their Check Runs before the request failed. The run prints the full report and
+then exits nonzero. Run the command again to recreate the Check Runs still
+missing.
+
 `--skip-repo` leaves repositories out of an `--all-repos` sweep, for example
 one you have already backfilled by hand. Separate names with commas or repeat
 the flag. A name the server does not declare stops the sweep, so a typo
@@ -1972,7 +1979,10 @@ and exits 130, the status a shell reports for an interrupted process, so a
 script can tell an interrupted watch from an apply that failed. The apply
 itself runs on unaffected. A Ctrl-C that lands before the apply or rollback
 has been submitted ends the command before anything is started, with a notice
-saying so, and the same exit status.
+saying so, and the same exit status. A Ctrl-C at any confirmation prompt also
+exits 130, after the prompt's own cancellation line. Answering anything other
+than `yes`, or closing stdin without an answer, declines the prompt and exits 0,
+except for `cancel`, which exits 1 because the schema change was not cancelled.
 
 A Ctrl-C or SIGTERM during the convergence of `storage apply`, during the `init`
 wizard, during the connection checks `init` runs before it registers its

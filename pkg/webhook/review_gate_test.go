@@ -13,7 +13,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -22,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -75,10 +74,7 @@ func setupReviewGateHandler(t *testing.T, config *api.ServerConfig) (*Handler, *
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 
@@ -1334,7 +1330,7 @@ func registerReviewGateGitObjects(t *testing.T, mux *http.ServeMux, commits map[
 		}
 		encoded := base64.StdEncoding.EncodeToString([]byte(content))
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(&gh.Blob{Content: &encoded, Encoding: new("base64")})
+		_ = json.NewEncoder(w).Encode(&gh.Blob{Content: encoded, Encoding: new("base64")})
 	})
 	return blobReads
 }

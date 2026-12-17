@@ -175,6 +175,39 @@ exits non-zero, and running it again restores the rest. Pressing Ctrl+C stops
 the command waiting, but the server still finishes the restore it started, so
 run the command again to see what it did.
 
+### Rolling back the apply that dropped it
+
+`schemabot rollback` from the CLI restores a dropped table from its
+quarantined copy, rows included, instead of creating it empty. The rollback
+plan lists each table it restores, with the size it had and when its copy
+expires:
+
+```console
+$ schemabot rollback apply_7f3c9a21 -e staging
+...
+Rolling back apply_7f3c9a21 restores these tables from quarantine with their rows, before it runs anything else:
+
+  - app.users (drop-3e9b0c7d21a4f586) · ~48.2k rows · ~9.4 MB · kept until 2026-06-17 14:30 UTC
+```
+
+When you confirm, SchemaBot restores each table the way
+`schemabot pending-drops restore` does, then starts the rest of the rollback.
+It refuses for the same reasons the restore command does, and starts nothing
+unless every table is back on every target. Tables restored before a refusal
+stay restored, with their rows. Run `schemabot rollback` again after you fix
+the cause: the new plan finds them in place and restores the rest. A rollback
+whose only work is restoring tables reports the rollback complete. It is
+recorded as a completed rollback apply with nothing to run, so the pull
+request's check is blocked and other pull requests against the database are
+planned again, as after any rollback.
+
+A dropped table comes back empty when no copy is left to restore: the copy
+expired and was dropped, or the table was dropped while pending drops was off. The plan then shows the `CREATE TABLE`.
+
+A rollback from a PR comment restores the same way. Before it restores
+anything, it blocks the pull request's check, and the confirm comment names
+the tables it restored.
+
 ### Renaming a copy back by hand
 
 A few refusals name no step SchemaBot can take: two copies of the drop in one

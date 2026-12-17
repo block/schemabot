@@ -9,14 +9,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -499,8 +497,7 @@ func newPRFakeGitHubServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
 // the request-scoped cache (if any) lives on ctx.
 func newPRTestInstallationClient(t *testing.T, server *httptest.Server) *InstallationClient {
 	t.Helper()
-	ghc := gh.NewClient(nil)
-	ghc.BaseURL, _ = url.Parse(server.URL + "/")
+	ghc := newFakeGitHubClient(t, server.URL)
 	return &InstallationClient{
 		client: ghc,
 		logger: slog.New(slog.NewTextHandler(prDiscardWriter{}, &slog.HandlerOptions{Level: slog.LevelError})),
