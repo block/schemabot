@@ -86,8 +86,11 @@ type restoreTarget struct {
 	// not answer, and stopsAnswering fails only the calls after the search.
 	unreachable    bool
 	stopsAnswering bool
-	// outdated answers the search as a data plane that predates listing.
-	outdated bool
+	// outdated answers the search as a data plane that predates listing, and
+	// restoreOutdated answers the restore as one that lists but predates
+	// restoring.
+	outdated        bool
+	restoreOutdated bool
 	// noQuarantine answers the search as a target whose engine has no
 	// quarantine.
 	noQuarantine bool
@@ -95,6 +98,9 @@ type restoreTarget struct {
 	expires bool
 	// incomplete fails the rename of the last table.
 	incomplete bool
+	// restoredEarlier lists the target's copies but answers every restore as
+	// one an earlier restore already renamed back.
+	restoredEarlier bool
 }
 
 // restoreTernClient is a data plane holding one quarantine per target. It
@@ -139,11 +145,17 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 	if target.unreachable || target.stopsAnswering {
 		return nil, grpcstatus.Error(grpccodes.Unavailable, "connection refused")
 	}
+	if target.restoreOutdated {
+		return nil, fmt.Errorf("restore pending drop on %s: %w", req.GetTarget(), tern.ErrPendingDropRestoreUnimplemented)
+	}
 	var copies []*ternv1.PendingDropCopy
 	for _, copied := range target.copies {
 		if copied.GetDropId() == req.GetDropId() {
 			copies = append(copies, copied)
 		}
+	}
+	if target.restoredEarlier && len(copies) > 0 {
+		return &ternv1.RestorePendingDropResponse{AlreadyRestored: copies, ServerIdentity: target.server}, nil
 	}
 	if len(copies) == 0 {
 		if len(target.landed) > 0 {
@@ -203,12 +215,24 @@ func completedDropApply() *storage.Apply {
 // plane's apply identifier to the control plane's apply that dispatched it.
 func newRestoreService(t *testing.T, applies *restoreApplyStore, remote map[string]string, client *restoreTernClient) *Service {
 	t.Helper()
-	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{remote: remote}}, &ServerConfig{
+	return newRestoreServiceWithStorage(t, &mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{remote: remote}}, client, "shop-001", "shop-002")
+}
+
+// newRestoreServiceWithStorage is newRestoreService over a storage the test
+// builds, such as one that also stores the applies a rollback queues, with
+// shop on targets.
+func newRestoreServiceWithStorage(t *testing.T, store storage.Storage, client *restoreTernClient, targets ...string) *Service {
+	t.Helper()
+	entries := make([]TargetEntry, 0, len(targets))
+	for _, target := range targets {
+		entries = append(entries, TargetEntry{Target: target})
+	}
+	svc := New(store, &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"shop": {
 				Type: storage.DatabaseTypeMySQL,
 				Environments: map[string]EnvironmentConfig{
-					"staging": {Deployment: "dataplane", Targets: []TargetEntry{{Target: "shop-001"}, {Target: "shop-002"}}},
+					"staging": {Deployment: "dataplane", Targets: entries},
 				},
 			},
 		},

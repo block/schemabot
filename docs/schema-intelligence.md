@@ -2372,7 +2372,10 @@ part of that work, so it is not counted, and a namespace whose VSchema change
 the engine generates entirely from the plan's DDL has nothing to review, so it
 is counted by its DDL alone. A plan with no changes omits every count; a plan
 whose only work is a finalize carries `finalize_count` alone, and
-`list-plans` renders it as `1 finalize` rather than `no changes`. The
+`list-plans` renders it as `1 finalize` rather than `no changes`. A rollback
+plan also carries `restore_count`, the number of tables it restores from
+quarantine, so a rollback that only restores tables renders as `2 restore`
+rather than `no changes`. The
 repository, PR, and
 head SHA it was planned from appear when the plan came from a PR (an ad-hoc
 CLI plan has none, and older plans may lack the SHA); `deployment` names the
@@ -2388,7 +2391,7 @@ that member's `deployment/target` as `narrowed_to`; it says nothing about the
 environment's other members and is applied to that member alone. A plan of the
 whole rollout omits the field. Likewise, a plan of a sharded target made for
 some of its shards first carries those shards, sorted, as `narrowed_to_shards`;
-it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. Because a plan is
+it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. A rollback plan that brings dropped tables back from quarantine lists them as `rollback_restores`, each with its `namespace`, `table`, `drop_id`, and, when known, `estimated_rows`, `estimated_bytes`, and `expires_at`; the apply restores them, rows included, before it runs anything else. Because a plan is
 stamped with the commit it was computed from, a caller can join it back to the
 repository to inspect the proposed change at that commit. To establish what
 actually ran, inspect the apply's task DDL and outcome through progress.
