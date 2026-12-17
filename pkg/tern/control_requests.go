@@ -642,15 +642,7 @@ func workRowsForMemberOutcomes(ops []*storage.ApplyOperation) []presentation.Ope
 		if op == nil || op.OperationKind == storage.ApplyOperationKindGroupFinalizer {
 			continue
 		}
-		rows = append(rows, presentation.Operation{
-			Deployment:   op.Deployment,
-			Target:       op.Target,
-			State:        op.State,
-			OperationKey: op.OperationKey,
-			Work:         op.OperationKind == storage.ApplyOperationKindWork,
-			NeverStarted: op.StartedAt == nil,
-			RolloutStep:  op.RolloutStep,
-		})
+		rows = append(rows, presentation.StoredOperation(op, false))
 	}
 	return rows
 }
