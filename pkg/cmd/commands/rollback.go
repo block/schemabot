@@ -202,8 +202,9 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	if err != nil {
 		return err
 	}
-	// A rollback that only restores tables stores no apply to release the
-	// lock when it finishes, so the lock this command took is released here.
+	// A rollback that only restores tables is stored already completed, so no
+	// drive releases the lock when it finishes, and the lock this command took
+	// is released here. applyAndWatch returns no apply ID for it.
 	if applyID == "" && lockCreated {
 		return releaseRestoreOnlyRollbackLock(ep, database, dbType, owner, lockID)
 	}

@@ -1816,7 +1816,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, storage.ErrActiveApplyExists) {
 			s.logger.Warn("apply blocked by active apply", "plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, withRestoredTables(activeApplyConflictMessage(err), err))
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, WithRestoredTables(activeApplyConflictMessage(err), err))
 			return
 		}
 		if _, ok := errors.AsType[*DropTablesInUseError](err); ok {
@@ -1826,7 +1826,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		if released, ok := errors.AsType[*applyLockReleasedError](err); ok {
 			s.logger.Warn("apply rejected: the database lock it would record was released or acquired again while it was being queued; no apply was created",
 				"plan_id", req.PlanID, "database", released.Database, "environment", req.Environment, "error", released.Err)
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, withRestoredTables(rejectionMessage("apply", apitypes.ErrCodeLockChanged, err), err))
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, WithRestoredTables(rejectionMessage("apply", apitypes.ErrCodeLockChanged, err), err))
 			return
 		}
 		if _, ok := errors.AsType[*SourcePolicyError](err); ok {
@@ -1892,7 +1892,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		}
 		if refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err); ok {
 			s.logger.Warn("apply rejected: a rollback could not restore its tables from quarantine", "plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, refusal.status, refusal.code, refusal.message)
+			s.writeErrorCode(w, refusal.status, refusal.code, WithRestoredTables(refusal.message, err))
 			return
 		}
 		if refused, ok := errors.AsType[*DeferredCutoverCapacityError](err); ok {
@@ -1902,7 +1902,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		if storageErr, ok := errors.AsType[*applyStorageError](err); ok {
 			s.logger.Error("apply failed: storage failure while queueing the apply",
 				append(storageErr.LogAttrs(), "environment", req.Environment, "error", err)...)
-			s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, withRestoredTables(applyStorageFailedMessage(req.PlanID), err))
+			s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, WithRestoredTables(applyStorageFailedMessage(req.PlanID), err))
 			return
 		}
 		attrs := []any{"plan_id", req.PlanID}
@@ -1910,7 +1910,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			attrs = planErr.LogAttrs()
 		}
 		s.logger.Error("apply failed", append(attrs, "environment", req.Environment, "error", err)...)
-		s.writeError(w, http.StatusInternalServerError, withRestoredTables(applyFailureMessage(req.PlanID, err), err))
+		s.writeError(w, http.StatusInternalServerError, WithRestoredTables(applyFailureMessage(req.PlanID, err), err))
 		return
 	}
 
@@ -2830,12 +2830,12 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 			req.freezeOverride = override
 		}
 	}
-	// A rollback whose only work is restoring tables from quarantine stores no
-	// apply: there is nothing left for one to run.
+	// A rollback whose only work is restoring tables from quarantine has
+	// nothing for a drive to run, so its apply is stored already completed.
 	if isRestoreOnlyRollback(plan, req) {
-		resp, err := s.restoreOnlyRollback(admitCtx, plan, req)
+		resp, storedApplyID, err := s.restoreOnlyRollback(admitCtx, plan, req, options)
 		recordApplyOutcome("restore from quarantine", err)
-		return resp, 0, err
+		return resp, storedApplyID, err
 	}
 	applyIdentifier, storedApplyID, err := s.enqueueApply(admitCtx, plan, req, options, attachObserver)
 	if err != nil {
@@ -3148,7 +3148,7 @@ func (s *Service) createStoredApply(
 	apply.RecordsPendingDrops = true
 	storedApplyID, err := s.storage.Applies().CreateWithGroupedOperations(ctx, apply, groups)
 	if err != nil {
-		return nil, 0, s.keepRestoresNamed(plan, req, applyCreationError(plan, req.LockID, apply, err))
+		return nil, 0, s.keepRestoresNamed(plan, req, rollbackRestoreLabels(plan, req), applyCreationError(plan, req.LockID, apply, err))
 	}
 	apply.ID = storedApplyID
 
@@ -4343,8 +4343,8 @@ const (
 )
 
 // ExecuteRollbackPlanForApply generates a rollback plan for a specific apply,
-// planning every table the apply dropped as a CREATE. The PR comment flow
-// plans this way, since its comment and confirm do not show restores.
+// planning every table the apply dropped as a CREATE. A rollback for a client
+// that does not show restores plans this way.
 func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storage.Apply) (*apitypes.PlanResponse, error) {
 	return s.executeRollbackPlan(ctx, apply, rollbackCreatesDrops)
 }
