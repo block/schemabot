@@ -31,6 +31,10 @@ workflows:
         - 'actions/create-github-app-token@v3.3.0'
         - 'actions/setup-go@v6.1.0'
         - 'goreleaser/goreleaser-action@v6.1.0'
+    '.github/workflows/seed-go-cache.yaml':
+        - 'actions/cache@v4.3.0'
+        - 'actions/checkout@v6.0.0'
+        - 'actions/setup-go@v6.1.0'
     '.github/workflows/test.yaml':
         - 'actions/cache@v4.3.0'
         - 'actions/checkout@v6.0.0'
