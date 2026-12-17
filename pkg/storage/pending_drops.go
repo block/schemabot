@@ -83,6 +83,12 @@ const (
 	// PendingDropOutcomeRestored is the refusal of a target whose copy a
 	// restore renamed back to its source.
 	PendingDropOutcomeRestored = "RESTORED"
+	// PendingDropOutcomeNamespaceHoldsOtherObjects is the refusal of a target
+	// whose copy shares its quarantine namespace with other objects.
+	PendingDropOutcomeNamespaceHoldsOtherObjects = "NAMESPACE_HOLDS_OTHER_OBJECTS"
+	// PendingDropOutcomeCopyHasDependents is the refusal of a target where
+	// another object depends on the copy.
+	PendingDropOutcomeCopyHasDependents = "COPY_HAS_DEPENDENTS"
 	// PendingDropOutcomeError is a call that failed without an answer.
 	PendingDropOutcomeError = "ERROR"
 )
@@ -92,14 +98,16 @@ const (
 	// target for waits before a claim takes it again. It is longer than the
 	// claim poll, so a target that refused a copy, such as one whose clock
 	// says the copy has not yet expired, is asked again every few minutes
-	// rather than on every poll of every server process.
+	// rather than on every poll of every server process. A copy whose drop
+	// another object blocks waits only this long too, so a drop goes ahead
+	// within minutes of the operator removing the object.
 	PendingDropRetryAfter = 5 * time.Minute
 	// PendingDropBackoff is how long a copy waits after an outcome that a
 	// later poll would only repeat: the deployment's cleanup is off or a dry
 	// run or reports no retention, the target has no quarantine, the log no
 	// longer records the copy as this drop's, the copy's age is unknown, or
 	// the data plane predates the call. Each changes only when an operator
-	// acts.
+	// changes the deployment or the record.
 	PendingDropBackoff = 6 * time.Hour
 )
 
@@ -171,12 +179,14 @@ type PendingDropTarget struct {
 	// OperationKey tells apart the operations of a keyed or sharded apply
 	// that run against one target, each on a physical schema of its own.
 	OperationKey string
-	// SourceSchema is the physical schema the copy came from, recorded at
+	// SourceNamespace is the physical namespace the copy came from, recorded at
 	// confirm.
-	SourceSchema string
-	// QuarantineTable is the copy's name in the target's quarantine, once
-	// confirmed.
-	QuarantineTable string
+	SourceNamespace string
+	// QuarantineNamespace and QuarantineTable are where the target's quarantine
+	// holds the copy, once confirmed. QuarantineNamespace is empty for a copy
+	// recorded before it was kept.
+	QuarantineNamespace string
+	QuarantineTable     string
 	// QuarantinedAt is the time in the copy's name, once confirmed.
 	QuarantinedAt *time.Time
 	// RetentionSeconds is the deployment's retention as it last reported it.
@@ -241,12 +251,19 @@ func (t *PendingDropTarget) ExpiryDue(now time.Time) bool {
 	if t.RetentionSeconds > 0 && now.Before(t.QuarantinedAt.Add(time.Duration(t.RetentionSeconds)*time.Second)) {
 		return false
 	}
+	next, ok := t.NextExpiryAttemptAt()
+	return !ok || !now.Before(next)
+}
+
+// NextExpiryAttemptAt is the earliest a driver tries the copy again after its
+// last outcome, and false when the copy has no outcome to wait out.
+func (t *PendingDropTarget) NextExpiryAttemptAt() (time.Time, bool) {
 	if t.OutcomeAt == nil {
-		return true
+		return time.Time{}, false
 	}
 	wait := PendingDropRetryAfter
 	if slices.Contains(PendingDropBackoffOutcomes, t.Outcome) {
 		wait = PendingDropBackoff
 	}
-	return !now.Before(t.OutcomeAt.Add(wait))
+	return t.OutcomeAt.Add(wait), true
 }

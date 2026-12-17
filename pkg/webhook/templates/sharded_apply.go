@@ -117,6 +117,10 @@ type ShardedKeyspace struct {
 type ShardedTableStatus struct {
 	Table string
 
+	// Quarantine is what the table's DROP kept in pending drops across its
+	// shards, nil when it kept nothing; the note under its statement says so.
+	Quarantine *QuarantinedCopy
+
 	// Status is the table's aggregate state in canonical task vocabulary.
 	Status string
 
@@ -538,6 +542,7 @@ func writeShardKeyspaceSections(sb *strings.Builder, data ShardedApplyData, form
 					return
 				}
 				writeShardedTableDDL(sb, shardedTableDDLGroups(ks, t.Table), len(ks.Shards), formatter, budget)
+				sb.WriteString(quarantineNote(t.Quarantine))
 			})
 		}
 		writeShardDetail(sb, ks, applyHasShardFailure)

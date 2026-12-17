@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/engine"
 )
 
 // A restore whose caller names no schemas covers the schemas the target
@@ -25,11 +27,11 @@ func TestServedSchemas(t *testing.T) {
 		})
 	}
 
-	bound, err := servedSchemas(t.Context(), db, "shop_eu")
+	bound, err := mysqlServer{}.ServedSchemas(t.Context(), db, &engine.Credentials{DSN: "tern@tcp(127.0.0.1:3306)/shop_eu"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"shop_eu"}, bound)
 
-	served, err := servedSchemas(t.Context(), db, "")
+	served, err := mysqlServer{}.ServedSchemas(t.Context(), db, &engine.Credentials{DSN: "tern@tcp(127.0.0.1:3306)/"})
 	require.NoError(t, err)
 	assert.Contains(t, served, "shop_eu")
 	assert.Contains(t, served, testDatabase)

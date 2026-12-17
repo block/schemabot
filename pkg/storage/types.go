@@ -1231,6 +1231,25 @@ type RollbackBlocker struct {
 	Reason string `json:"reason"`
 }
 
+// PlanRestore is a table a rollback plan restores from quarantine
+// (NamespacePlanData.Restores).
+type PlanRestore struct {
+	Table string `json:"table"`
+	// DropID is the pending drop whose copy the rollback restores.
+	DropID string `json:"drop_id"`
+	// SourceApply is the identifier of the apply that dropped the table, the
+	// apply the rollback reverses. An apply of the plan restores the drop only
+	// while its quarantine records still name this apply.
+	SourceApply string `json:"source_apply"`
+	// EstimatedRows and EstimatedBytes are the table's size when the source
+	// apply planned its drop, when the engine reported one.
+	EstimatedRows  *int64 `json:"estimated_rows,omitempty"`
+	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
+	// ExpiresAt is the earliest time a copy of the drop is due to be dropped
+	// for good, unset while a target has not reported its retention.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
 // NamespacePlanData contains plan data for a single namespace. OriginalFiles is
 // captured once for the namespace and applies to every table/artifact change in
 // Tables and Artifacts.
@@ -1293,6 +1312,12 @@ type NamespacePlanData struct {
 	// record: a namespace carrying Metadata without a VSchema document is one
 	// the gate treats as divergent and fails closed on.
 	Finalize bool `json:"finalize,omitempty"`
+
+	// Restores lists, on a rollback plan only, the tables of this namespace
+	// the rollback puts back by restoring the copy the rolled-back apply
+	// quarantined, rows included, instead of creating them empty. The plan
+	// withholds these tables, so it carries no statement for them.
+	Restores []PlanRestore `json:"restores,omitempty"`
 }
 
 // ChangesVSchema reports whether this namespace carries a VSchema change.
@@ -1744,6 +1769,46 @@ func (p *Plan) DropTables() []string {
 	}
 	sort.Strings(tables)
 	return slices.Compact(tables)
+}
+
+// RecordRestores stores the tables a rollback plan restores from quarantine,
+// keyed by namespace. A restored table is withheld from the plan, so its
+// namespace can have no other change; the namespace is added for it then.
+// Record restores before ignore_tables, which every stored namespace carries.
+func (p *Plan) RecordRestores(restores map[string][]PlanRestore) {
+	if p == nil || len(restores) == 0 {
+		return
+	}
+	if p.Namespaces == nil {
+		p.Namespaces = make(map[string]*NamespacePlanData, len(restores))
+	}
+	for ns, tables := range restores {
+		nsData := p.Namespaces[ns]
+		if nsData == nil {
+			nsData = &NamespacePlanData{}
+			p.Namespaces[ns] = nsData
+		}
+		nsData.Restores = slices.Clone(tables)
+	}
+}
+
+// Restores returns the tables the plan restores from quarantine, keyed by
+// namespace. It is empty on every plan but a rollback that restores a table.
+func (p *Plan) Restores() map[string][]PlanRestore {
+	if p == nil {
+		return nil
+	}
+	var restores map[string][]PlanRestore
+	for ns, nsData := range p.Namespaces {
+		if nsData == nil || len(nsData.Restores) == 0 {
+			continue
+		}
+		if restores == nil {
+			restores = make(map[string][]PlanRestore)
+		}
+		restores[ns] = nsData.Restores
+	}
+	return restores
 }
 
 // VSchemaNamespaces returns, in sorted order, every namespace in the plan that
@@ -2493,12 +2558,13 @@ type ApplyOptions struct {
 
 	// MarkPendingDropCopies says the plane that admitted the apply records
 	// each copy the apply moves into pending drops and expires it, so the
-	// copy's quarantine log record is marked recorded and every cleaner leaves
-	// it alone. Unset, the copy stays with the cleaners: a marked copy that no
-	// plane expires would stay in the quarantine forever. The admitting plane
-	// sets it from its own configuration, and it reaches a data plane in the
-	// apply's options. Absent means unset, so an older control plane, which
-	// never sends it, leaves every copy with the cleaners as it always did.
+	// copy's quarantine log record is marked recorded: the drivers drop only
+	// a marked copy, and an older release's cleaner leaves one alone. Unset,
+	// the copy stays unmarked, since a marked copy that no plane expires would
+	// stay in the quarantine forever. The admitting plane sets it from its own
+	// configuration, and it reaches a data plane in the apply's options.
+	// Absent means unset, so an older control plane, which never sends it,
+	// leaves every copy unmarked.
 	MarkPendingDropCopies bool `json:"mark_pending_drop_copies,omitempty"`
 
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
@@ -3121,6 +3187,31 @@ func (r *ApplyControlRequest) WithCutoverOutcomeUnknownSince(operationID int64, 
 		return nil, fmt.Errorf("encode %s of %s control request %d: %w", cutoverOutcomeUnknownSinceMetadataKey, r.Operation, r.ID, err)
 	}
 	fields[cutoverOutcomeUnknownSinceMetadataKey] = raw
+	metadata, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("encode metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return metadata, nil
+}
+
+// WithoutOutcomeUnknownSince returns the request's metadata without the stamp
+// for operationID, keeping every other key and every other operation's stamp.
+// A send that is answered ends the run of lost answers the stamp measured.
+func (r *ApplyControlRequest) WithoutOutcomeUnknownSince(operationID int64) ([]byte, error) {
+	fields, stamps, err := r.cutoverOutcomeUnknownStamps()
+	if err != nil {
+		return nil, err
+	}
+	delete(stamps, strconv.FormatInt(operationID, 10))
+	if len(stamps) == 0 {
+		delete(fields, cutoverOutcomeUnknownSinceMetadataKey)
+	} else {
+		raw, err := json.Marshal(stamps)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s of %s control request %d: %w", cutoverOutcomeUnknownSinceMetadataKey, r.Operation, r.ID, err)
+		}
+		fields[cutoverOutcomeUnknownSinceMetadataKey] = raw
+	}
 	metadata, err := json.Marshal(fields)
 	if err != nil {
 		return nil, fmt.Errorf("encode metadata of %s control request %d: %w", r.Operation, r.ID, err)
