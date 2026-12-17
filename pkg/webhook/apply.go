@@ -429,6 +429,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Started:             t.StartedAt != nil,
 			ErrorMessage:        t.ErrorMessage,
 			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
+			Quarantine:          quarantinedCopyOf(t, shardsByTable[shardCommentTableKey(t.ApplyOperationID, t.Namespace, t.TableName)]),
 		}
 		out = append(out, rowsPerStatement(t, row)...)
 	}
@@ -472,6 +473,8 @@ func shardProgressForTable(shardsByTable map[string][]*storage.Task, applyOperat
 
 			ChecksumRowsChecked: r.ChecksumRowsChecked,
 			ChecksumRowsTotal:   r.ChecksumRowsTotal,
+			Throttled:           r.Throttled,
+			ThrottleReason:      r.ThrottleReason,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Shard < out[j].Shard })

@@ -104,12 +104,10 @@ func targetsThrottle(cells []TableProgressData) presentation.TableFacts {
 }
 
 // writeThrottleNote writes the reason the throttler gives for holding back a
-// table rolled up across targets (presentation.ThrottleNote), in the PR
+// table rolled up across targets (presentation.ThrottleNotes), in the PR
 // comment's markup for a note.
 func writeThrottleNote(sb *strings.Builder, throttle presentation.TableFacts) {
-	if note, ok := presentation.ThrottleNote(throttle); ok {
-		writeTableDetails(sb, []presentation.TableDetail{note})
-	}
+	writeTableDetails(sb, presentation.ThrottleNotes(throttle))
 }
 
 // lineRunsIndexBuild reports whether a target running the line's table is in
@@ -239,8 +237,10 @@ func lineTargets(data MultiDeploymentApplyData, g presentation.Group, line targe
 // target that runs it. Lines come in plan order: the first reporting target's
 // tables, then any table only a later target runs. A table changed by two
 // statements, or by different DDL on different targets, gets a line per
-// statement. A target with no table detail yet runs no line: missing detail
-// is not a different change.
+// statement. Targets that keep the table in schemas of different names share
+// its line (presentation.TableChangeKeys), and the line then names no one
+// schema. A target with no table detail yet runs no line: missing detail is
+// not a different change.
 func targetTableLines(data MultiDeploymentApplyData, g presentation.Group) []targetTableLine {
 	var lines []targetTableLine
 	byKey := make(map[string]int)
@@ -249,14 +249,17 @@ func targetTableLines(data MultiDeploymentApplyData, g presentation.Group) []tar
 		if detail == nil {
 			continue
 		}
-		for _, t := range detail.Tables {
+		keys := presentation.TableChangeKeys(targetTableChanges(detail.Tables))
+		for k, t := range detail.Tables {
 			t.Status = presentation.RolloutTableStatus(data.Model.State, t.Status)
-			key := tableChangeKey(t)
-			li, seen := byKey[key]
+			li, seen := byKey[keys[k]]
 			if !seen {
 				li = len(lines)
-				byKey[key] = li
+				byKey[keys[k]] = li
 				lines = append(lines, targetTableLine{table: t})
+			}
+			if lines[li].table.Namespace != t.Namespace {
+				lines[li].table.Namespace = ""
 			}
 			lines[li].cells = append(lines[li].cells, t)
 			lines[li].members = append(lines[li].members, i)
@@ -277,7 +280,7 @@ func targetsDiverge(data MultiDeploymentApplyData, g presentation.Group) bool {
 		if detail == nil || len(detail.Tables) == 0 {
 			continue
 		}
-		s := tableChangeSignature(detail.Tables)
+		s := presentation.TableChangeSignature(presentation.TableChangeKeys(targetTableChanges(detail.Tables)))
 		if seen && s != signature {
 			return true
 		}
@@ -286,20 +289,14 @@ func targetsDiverge(data MultiDeploymentApplyData, g presentation.Group) bool {
 	return false
 }
 
-// tableChangeKey keys one table change by its namespace, table and DDL.
-func tableChangeKey(t TableProgressData) string {
-	return t.Namespace + "\x00" + t.TableName + "\x00" + t.DDL
-}
-
-// tableChangeSignature keys the change a target runs by its tables and their
-// DDL, independent of the order its tasks were listed in.
-func tableChangeSignature(tables []TableProgressData) string {
-	parts := make([]string, len(tables))
+// targetTableChanges is the table changes one target runs, for
+// presentation.TableChangeKeys.
+func targetTableChanges(tables []TableProgressData) []presentation.TargetTableChange {
+	changes := make([]presentation.TargetTableChange, len(tables))
 	for i, t := range tables {
-		parts[i] = tableChangeKey(t)
+		changes[i] = presentation.TargetTableChange{Namespace: t.Namespace, Table: t.TableName, DDL: t.DDL}
 	}
-	slices.Sort(parts)
-	return strings.Join(parts, "\x01")
+	return changes
 }
 
 // rankTargetTableLines orders a rollup's table lines by
@@ -315,8 +312,11 @@ func rankTargetTableLines(lines []targetTableLine) {
 		}
 		lines[li].rank = presentation.TableRolloutRank(statuses)
 	}
+	groups := presentation.TableGroupKeys(len(lines),
+		func(i int) string { return lines[i].table.Namespace },
+		func(i int) string { return lines[i].table.TableName })
 	order := presentation.TableChangeOrder(len(lines),
-		func(i int) string { return lines[i].table.Namespace + "\x00" + lines[i].table.TableName },
+		func(i int) string { return groups[i] },
 		func(i int) int { return lines[i].rank })
 	sorted := make([]targetTableLine, len(lines))
 	for i, j := range order {

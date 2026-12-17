@@ -135,11 +135,11 @@ func grantsCommand(policies []schemadiff.Policy, command schemadiff.PolicyComman
 }
 
 // rowSecurityUnsafeReason is the unsafe reason a row security change carries:
-// review the replacement, plus, when the change takes access away, what it
-// takes. Each is its own finding, so they are joined with "; ", the separator
-// that gives each finding its own line in the plan.
+// review each policy and setting it changes, plus, when it takes access away,
+// what it takes. Each is its own finding, so they are joined with "; ", the
+// separator that gives each finding its own line in the plan.
 func rowSecurityUnsafeReason(live, wanted schemadiff.RowSecurity) string {
-	reason := "Row security changes alter who can access rows, so review the complete policy and settings replacement"
+	reason := "Row security changes alter who can access rows, so review each policy and setting the plan changes"
 	if denied := newlyDeniedCommands(live, wanted); len(denied) > 0 {
 		reason += "; " + denyReason(denied)
 	}

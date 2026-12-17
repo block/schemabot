@@ -11,7 +11,7 @@ func TestPreviewCommentPostgresMultiStatement(t *testing.T) {
 	t.Run("running progress lists every statement under its table", func(t *testing.T) {
 		out := PreviewCommentApplyPostgresMultiStatement()
 
-		assert.Contains(t, out, "1/3 complete · 1 running (10%) · 1 queued")
+		assert.Contains(t, out, "1/3 complete · 1 running (10.42%) · 1 queued")
 		assert.Contains(t, out, "**Schema `public`**")
 		assert.Contains(t, out, "ALTER TABLE users\n    ADD COLUMN last_seen_at timestamptz;")
 		assert.Contains(t, out, "CREATE INDEX CONCURRENTLY idx_users_last_seen_at\n    ON users USING btree (last_seen_at);")

@@ -16,6 +16,10 @@ package tern
 // already plans each target's namespaces alone; that is a property of where
 // the namespaces live, not a step an operator takes, so the remedy leaves it
 // out.
-const ApplySizeRemedy = "Every apply carries the schema files of every namespace it plans, not only the ones that changed. " +
-	"This release of SchemaBot has no setting that raises the limit, so these schema changes cannot be applied until a release raises it. " +
-	"Tell whoever runs SchemaBot that this database has outgrown the limit."
+//
+// The next step comes before the explanation, because a rollout member's
+// refusal is clamped to one line on the CLI and the pull request, and the
+// clamp must cut the explanation rather than what to do.
+const ApplySizeRemedy = "This release of SchemaBot has no setting that raises the limit, so these schema changes cannot be applied until a release raises it. " +
+	"Tell whoever runs SchemaBot that this database has outgrown the limit. " +
+	"Every apply carries the schema files of every namespace it plans, not only the ones that changed."

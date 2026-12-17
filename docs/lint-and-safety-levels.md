@@ -227,8 +227,9 @@ executing it on the strength of a merged diff alone.
 For destructive drops, the plan comment also includes guidance: deploy
 application code that no longer uses a table or column before dropping it, and
 make an index invisible (and watch query performance) before dropping it. On
-MySQL, `DROP TABLE` is additionally quarantined rather than executed
-immediately — see [pending-drops.md](./pending-drops.md).
+MySQL and PostgreSQL, a deployment with pending drops turned on also
+quarantines a `DROP TABLE` rather than executing it immediately — see
+[pending-drops.md](./pending-drops.md).
 
 ## Issues versus the unsafe-changes rejection
 
