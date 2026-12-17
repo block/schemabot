@@ -279,6 +279,11 @@ var githubRoutePatterns = []githubRoutePattern{
 	},
 	{
 		method:    http.MethodGet,
+		path:      "/repos/{owner}/{repo}/pulls/{pull_number}/commits",
+		operation: metrics.GitHubOperationListPullRequestCommits,
+	},
+	{
+		method:    http.MethodGet,
 		path:      "/repos/{owner}/{repo}/pulls/{pull_number}/reviews",
 		operation: metrics.GitHubOperationListReviews,
 	},
@@ -496,6 +501,7 @@ func gitHubRequestCategory(operation string) string {
 		metrics.GitHubOperationListAppInstallations,
 		metrics.GitHubOperationListCheckRunsForRef,
 		metrics.GitHubOperationListPRFiles,
+		metrics.GitHubOperationListPullRequestCommits,
 		metrics.GitHubOperationListReviews,
 		metrics.GitHubOperationListTeamMembers:
 		return metrics.GitHubRequestCategoryRead

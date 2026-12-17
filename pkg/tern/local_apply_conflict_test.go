@@ -513,8 +513,8 @@ func TestConflictCheckSettlesAStaleDropsMove(t *testing.T) {
 				client.config.Metadata = map[string]string{"pending_drops": "true"}
 				apply := staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")
 				client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: apply}
-				copied := engine.PendingDrop{QuarantineSchema: "_pending_drops", Table: "20261208143022123_users",
-					SourceSchema: "testdb", SourceTable: "users", DropID: "drop-users", ApplyIdentifier: apply.ApplyIdentifier}
+				copied := engine.PendingDrop{QuarantineNamespace: "_pending_drops", Table: "20261208143022123_users",
+					SourceNamespace: "testdb", SourceTable: "users", DropID: "drop-users", ApplyIdentifier: apply.ApplyIdentifier}
 				eng := &quarantineSettlingEngine{
 					controlCaptureEngine: &controlCaptureEngine{progressResult: tc.report},
 					results:              map[string]*engine.SettlePendingDropResult{"users": {Outcome: engine.PendingDropSettleMoved, Copy: copied}},

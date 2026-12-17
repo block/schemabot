@@ -721,12 +721,12 @@ func TestEngine_ResumeDropPhase_RecognizesItsCopyAfterARestart(t *testing.T) {
 	quarantinedAt, ok := pendingdrops.ParseTimestamp(recorded[0].QuarantineTable)
 	require.True(t, ok, "the copy's name carries its quarantine time: %s", recorded[0].QuarantineTable)
 	want := []engine.MovedCopy{{
-		SourceSchema:     database,
-		SourceTable:      "durable_orders",
-		QuarantineSchema: pendingdrops.Database,
-		QuarantineTable:  recorded[0].QuarantineTable,
-		DropID:           engine.PendingDropID("apply-orders", database, "durable_orders"),
-		QuarantinedAt:    quarantinedAt,
+		SourceNamespace:     database,
+		SourceTable:         "durable_orders",
+		QuarantineNamespace: pendingdrops.Database,
+		QuarantineTable:     recorded[0].QuarantineTable,
+		DropID:              engine.PendingDropID("apply-orders", database, "durable_orders"),
+		QuarantinedAt:       quarantinedAt,
 	}}
 	assert.Equal(t, want, firstReport, "the attempt that moved the table reports its copy")
 
@@ -895,12 +895,12 @@ func TestEngine_Apply_RecordsWhichApplyQuarantinedTheTable(t *testing.T) {
 	quarantinedAt, ok := pendingdrops.ParseTimestamp(recorded[0].QuarantineTable)
 	require.True(t, ok, "the copy's name carries its quarantine time: %s", recorded[0].QuarantineTable)
 	want := []engine.MovedCopy{{
-		SourceSchema:     "testdb",
-		SourceTable:      "apply_drops_me",
-		QuarantineSchema: pendingdrops.Database,
-		QuarantineTable:  recorded[0].QuarantineTable,
-		DropID:           engine.PendingDropID("apply-drops-me", "testdb", "apply_drops_me"),
-		QuarantinedAt:    quarantinedAt,
+		SourceNamespace:     "testdb",
+		SourceTable:         "apply_drops_me",
+		QuarantineNamespace: pendingdrops.Database,
+		QuarantineTable:     recorded[0].QuarantineTable,
+		DropID:              engine.PendingDropID("apply-drops-me", "testdb", "apply_drops_me"),
+		QuarantinedAt:       quarantinedAt,
 	}}
 	progress, err := eng.Progress(t.Context(), &engine.ProgressRequest{Database: "testdb"})
 	require.NoError(t, err)
@@ -1536,14 +1536,14 @@ func TestEngine_SettlePendingDrop_ReportsWhatBecameOfEachMove(t *testing.T) {
 	settle := func(table string) *engine.SettlePendingDropResult {
 		t.Helper()
 		result, err := eng.SettlePendingDrop(t.Context(), &engine.SettlePendingDropRequest{
-			Credentials:  &engine.Credentials{DSN: dsn},
-			Database:     database,
-			Environment:  "staging",
-			SourceSchema: database,
-			SourceTable:  table,
-			DropID:       engine.PendingDropID("apply-settle", database, table),
-			Mode:         engine.PendingDropSettleFinal,
-			Record:       true,
+			Credentials:     &engine.Credentials{DSN: dsn},
+			Database:        database,
+			Environment:     "staging",
+			SourceNamespace: database,
+			SourceTable:     table,
+			DropID:          engine.PendingDropID("apply-settle", database, table),
+			Mode:            engine.PendingDropSettleFinal,
+			Record:          true,
 		})
 		require.NoError(t, err)
 		require.NotEmpty(t, result.ServerIdentity)
@@ -1554,7 +1554,7 @@ func TestEngine_SettlePendingDrop_ReportsWhatBecameOfEachMove(t *testing.T) {
 	assert.Equal(t, engine.PendingDropSettleMoved, moved.Outcome)
 	assert.False(t, moved.Fenced)
 	assert.Equal(t, recorded[0].QuarantineTable, moved.Copy.Table)
-	assert.Equal(t, database, moved.Copy.SourceSchema)
+	assert.Equal(t, database, moved.Copy.SourceNamespace)
 	assert.Equal(t, "settle_moved", moved.Copy.SourceTable)
 
 	unmoved := settle("settle_unmoved")
@@ -1580,14 +1580,14 @@ func TestEngine_PrunePendingDropRecords_DeletesOnlyFinishedRecords(t *testing.T)
 		require.NoError(t, err, "create %s", table)
 		require.NoError(t, eng.quarantineDroppedTables(t.Context(), host, username, password, database, "DROP TABLE `"+table+"`"))
 		settled, err := eng.SettlePendingDrop(t.Context(), &engine.SettlePendingDropRequest{
-			Credentials:  &engine.Credentials{DSN: dsn},
-			Database:     database,
-			Environment:  "staging",
-			SourceSchema: database,
-			SourceTable:  table,
-			DropID:       engine.PendingDropID("apply-prune", database, table),
-			Mode:         engine.PendingDropSettleFinal,
-			Record:       true,
+			Credentials:     &engine.Credentials{DSN: dsn},
+			Database:        database,
+			Environment:     "staging",
+			SourceNamespace: database,
+			SourceTable:     table,
+			DropID:          engine.PendingDropID("apply-prune", database, table),
+			Mode:            engine.PendingDropSettleFinal,
+			Record:          true,
 		})
 		require.NoError(t, err)
 		require.Equal(t, engine.PendingDropSettleMoved, settled.Outcome)

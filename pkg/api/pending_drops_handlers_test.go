@@ -38,7 +38,12 @@ func (c *pendingDropsTernClient) ListPendingDrops(_ context.Context, req *ternv1
 
 func newPendingDropsService(t *testing.T, client tern.Client) *Service {
 	t.Helper()
-	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, &ServerConfig{
+	return newPendingDropsServiceWith(t, &mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, client)
+}
+
+func newPendingDropsServiceWith(t *testing.T, store storage.Storage, client tern.Client) *Service {
+	t.Helper()
+	svc := New(store, &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"shop": {
 				Type: storage.DatabaseTypeMySQL,
@@ -64,14 +69,14 @@ func getPendingDrops(t *testing.T, svc *Service, path string) *httptest.Response
 
 // An operator lists a database's quarantined tables. The request reaches the
 // deployment that executes against the environment's target, and each copy
-// comes back with when the cleaner drops it under that deployment's retention.
+// comes back with when it expires under that deployment's retention.
 func TestHandlePendingDropsListAnswersFromTheTargetsDeployment(t *testing.T) {
 	client := &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{
 		QuarantineEnabled: true,
 		RetentionSeconds:  int64((72 * time.Hour).Seconds()),
 		Cleanup:           ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN,
 		Copies: []*ternv1.PendingDropCopy{
-			{Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceSchema: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", Rows: 12, Bytes: 16384},
+			{Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceNamespace: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", Rows: 12, Bytes: 16384},
 			{Table: "hand_made"},
 		},
 	}}
@@ -95,9 +100,146 @@ func TestHandlePendingDropsListAnswersFromTheTargetsDeployment(t *testing.T) {
 	require.Len(t, target.Copies, 2)
 	assert.Equal(t, apitypes.PendingDropCopy{
 		Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z", ExpiresAt: "2026-12-11T14:30:22Z",
-		SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 12, Bytes: 16384,
+		SourceNamespace: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 12, Bytes: 16384,
 	}, target.Copies[0])
 	assert.Equal(t, apitypes.PendingDropCopy{Table: "hand_made"}, target.Copies[1], "a copy with no timestamp has no expiry")
+}
+
+// listedDropsStorage serves the pending drops this server recorded.
+type listedDropsStorage struct {
+	mockStorageWithApplyStores
+	drops storage.PendingDropStore
+}
+
+func (s *listedDropsStorage) PendingDrops() storage.PendingDropStore { return s.drops }
+
+// countedDrops counts the reads a list makes of the pending drops it holds.
+type countedDrops struct {
+	*expiryDrops
+	gets, lists int
+}
+
+func (d *countedDrops) Get(ctx context.Context, dropID string) (*storage.PendingDrop, error) {
+	d.gets++
+	return d.expiryDrops.Get(ctx, dropID)
+}
+
+func (d *countedDrops) ListTargets(ctx context.Context, pendingDropID int64) ([]*storage.PendingDropTarget, error) {
+	d.lists++
+	return d.expiryDrops.ListTargets(ctx, pendingDropID)
+}
+
+// A list reads each pending drop once, however many listed copies share its
+// drop ID, as every shard's copy of one drop does.
+func TestListPendingDropsReadsEachRecordedDropOnce(t *testing.T) {
+	quarantinedAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	drops := &countedDrops{expiryDrops: &expiryDrops{
+		drop: &storage.PendingDrop{ID: 7, DropIdentifier: "drop-3e9b0c7d21a4f586", Database: "shop"},
+		targets: []*storage.PendingDropTarget{
+			{ID: 1, PendingDropID: 7, Deployment: "dataplane", Target: "shop-eu", OperationKey: "-80", QuarantineNamespace: "_pending_drops_20261201090000000_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined, Outcome: storage.PendingDropOutcomeCopyHasDependents},
+			{ID: 2, PendingDropID: 7, Deployment: "dataplane", Target: "shop-eu", OperationKey: "80-", QuarantineNamespace: "_pending_drops_20261201090000001_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined},
+		},
+	}}
+	client := &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: []*ternv1.PendingDropCopy{
+		{QuarantineNamespace: "_pending_drops_20261201090000000_users", Table: "users", DropId: "drop-3e9b0c7d21a4f586", Recorded: true},
+		{QuarantineNamespace: "_pending_drops_20261201090000001_users", Table: "users", DropId: "drop-3e9b0c7d21a4f586", Recorded: true},
+	}}}
+	store := &listedDropsStorage{mockStorageWithApplyStores: mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, drops: drops}
+
+	resp, err := newPendingDropsServiceWith(t, store, client).ListPendingDrops(t.Context(), "shop", "staging")
+	require.NoError(t, err)
+	require.Len(t, resp.Targets, 1)
+	require.Len(t, resp.Targets[0].Copies, 2)
+	assert.Equal(t, apitypes.PendingDropRefusalCopyHasDependents, resp.Targets[0].Copies[0].DropRefusal)
+	assert.Empty(t, resp.Targets[0].Copies[1].DropRefusal)
+	assert.Equal(t, 1, drops.gets, "the drop is read once")
+	assert.Equal(t, 1, drops.lists, "its copies are read once")
+}
+
+// A recorded copy whose drop this server keeps being refused, because another
+// object depends on it, is listed with that refusal, so the operator is not
+// told to wait for a drop that will not happen. A copy refused for a reason
+// that clears on its own, and one recorded on another target, list none.
+func TestHandlePendingDropsListNamesTheRefusalThatKeepsACopy(t *testing.T) {
+	quarantinedAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	drops := &expiryDrops{
+		drop: &storage.PendingDrop{ID: 7, DropIdentifier: "drop-3e9b0c7d21a4f586", Database: "shop"},
+		targets: []*storage.PendingDropTarget{
+			{ID: 1, PendingDropID: 7, Deployment: "dataplane", Target: "shop-us", QuarantineNamespace: "_pending_drops_20261201090000000_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined, Outcome: storage.PendingDropOutcomeCleanupOff},
+			{ID: 2, PendingDropID: 7, Deployment: "dataplane", Target: "shop-eu", QuarantineNamespace: "_pending_drops_20261201090000000_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined, Outcome: storage.PendingDropOutcomeCopyHasDependents},
+		},
+	}
+	recorded := &ternv1.PendingDropCopy{
+		QuarantineNamespace: "_pending_drops_20261201090000000_users", Table: "users", DropId: "drop-3e9b0c7d21a4f586",
+		QuarantinedAt: "2026-12-01T09:00:00Z", Recorded: true,
+	}
+	client := &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: []*ternv1.PendingDropCopy{recorded}}}
+	store := &listedDropsStorage{mockStorageWithApplyStores: mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, drops: drops}
+
+	list := func() apitypes.PendingDropCopy {
+		t.Helper()
+		resp, err := newPendingDropsServiceWith(t, store, client).ListPendingDrops(t.Context(), "shop", "staging")
+		require.NoError(t, err)
+		require.Len(t, resp.Targets, 1)
+		require.Len(t, resp.Targets[0].Copies, 1)
+		return resp.Targets[0].Copies[0]
+	}
+	assert.Equal(t, apitypes.PendingDropRefusalCopyHasDependents, list().DropRefusal)
+
+	drops.targets[1].Outcome = storage.PendingDropOutcomeNamespaceHoldsOtherObjects
+	assert.Equal(t, apitypes.PendingDropRefusalNamespaceHoldsOtherObjects, list().DropRefusal)
+
+	drops.targets[1].Outcome = storage.PendingDropOutcomeError
+	assert.Empty(t, list().DropRefusal, "a failed call is retried, so nothing waits for an operator")
+
+	drops.targets[1].Outcome = storage.PendingDropOutcomeCopyHasDependents
+	drops.targets[1].QuarantineNamespace = "_pending_drops_20261202090000000_users"
+	assert.Empty(t, list().DropRefusal, "a refusal of another copy of the table is not this copy's")
+}
+
+// A data plane ran the drop of shop's users table under an apply of its own,
+// and its list names that apply, which the control plane's status and logs
+// commands cannot find. The control plane recorded the drop under its own
+// apply, so the list names that one. The copy's drop was refused at 09:31
+// because a view depends on it, and the list says when the next attempt
+// runs and passes on the objects that keep the copy, as the data plane
+// describes them.
+func TestHandlePendingDropsListNamesTheControlPlaneApplyAndWhatKeepsACopy(t *testing.T) {
+	quarantinedAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	refusedAt := time.Date(2026, 12, 8, 9, 31, 0, 0, time.UTC)
+	drops := &expiryDrops{
+		drop: &storage.PendingDrop{ID: 7, DropIdentifier: "drop-3e9b0c7d21a4f586", Database: "shop", ApplyID: 41},
+		targets: []*storage.PendingDropTarget{
+			{ID: 1, PendingDropID: 7, Deployment: "dataplane", Target: "shop-eu", QuarantineNamespace: "_pending_drops_20261201090000000_users",
+				QuarantineTable: "users", QuarantinedAt: &quarantinedAt, State: storage.PendingDropTargetQuarantined,
+				Outcome: storage.PendingDropOutcomeCopyHasDependents, OutcomeAt: &refusedAt},
+		},
+	}
+	client := &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: []*ternv1.PendingDropCopy{{
+		QuarantineNamespace: "_pending_drops_20261201090000000_users", Table: "users", DropId: "drop-3e9b0c7d21a4f586",
+		QuarantinedAt: "2026-12-01T09:00:00Z", Recorded: true, ApplyIdentifier: "apply-5378a62321ef4960",
+		SourceNamespace: "public", SourceTable: "users",
+		Dependents: []string{"view public.user_emails"}, NamespaceObjects: []string{"table _pending_drops_20261201090000000_users.scratch"},
+		BlockersReported: true,
+	}}}}
+	applies := &staticApplyStore{applies: []*storage.Apply{{ID: 41, ApplyIdentifier: "apply-71adcac109024ea1"}}}
+	store := &listedDropsStorage{mockStorageWithApplyStores: mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies}, drops: drops}
+
+	resp, err := newPendingDropsServiceWith(t, store, client).ListPendingDrops(t.Context(), "shop", "staging")
+	require.NoError(t, err)
+	require.Len(t, resp.Targets, 1)
+	require.Len(t, resp.Targets[0].Copies, 1)
+	copied := resp.Targets[0].Copies[0]
+	assert.Equal(t, "apply-71adcac109024ea1", copied.ApplyID)
+	assert.Equal(t, apitypes.PendingDropRefusalCopyHasDependents, copied.DropRefusal)
+	assert.Equal(t, "2026-12-08T09:36:00Z", copied.NextDropAttemptAt, "a blocked drop is tried again within minutes")
+	assert.Equal(t, []string{"view public.user_emails"}, copied.Dependents)
+	assert.Equal(t, []string{"table _pending_drops_20261201090000000_users.scratch"}, copied.NamespaceObjects)
+	assert.True(t, copied.BlockersReported)
 }
 
 // Each way a list can fail answers with its own status and an actionable line,
