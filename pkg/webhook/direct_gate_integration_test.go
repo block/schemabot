@@ -8,13 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -72,8 +70,7 @@ func TestE2EDirectPlanAppliesInOneStep(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)
@@ -151,8 +148,7 @@ func TestE2EDeferCutoverRejectedOnAllDirectPlan(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)
@@ -213,8 +209,7 @@ func setupNewlyDirectFixtureWithStorage(t *testing.T, dbName string, wrapStorage
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)
@@ -547,8 +542,7 @@ func TestE2EAutomaticApplyDoesNotDispatchWhenCheckStateCannotBeStored(t *testing
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)

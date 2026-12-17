@@ -6,13 +6,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
+
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	ghclient "github.com/block/schemabot/pkg/github"
 )
@@ -44,10 +43,7 @@ func scopeFixtureClient(t *testing.T, configs map[string]string, serveErrors boo
 			path, base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "database: %s\ntype: mysql\n", database)))
 	})
 
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 	return ghclient.NewInstallationClient(client, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
 }
 

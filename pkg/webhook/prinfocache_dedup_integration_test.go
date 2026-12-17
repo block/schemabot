@@ -6,12 +6,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"sync/atomic"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -55,8 +55,7 @@ func TestRollbackConfirmHandlerDoesNotFetchPRForNoLock(t *testing.T) {
 	_ = setupFakeGitHubForPlan(t, mux, schemaSQL, schemabotConfig, dbName)
 
 	httpClient := &http.Client{Transport: &prFetchCountingTransport{base: http.DefaultTransport, count: &prFetchCalls}}
-	client := gh.NewClient(httpClient)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newGitHubClient(t, gh.WithHTTPClient(httpClient), gh.WithURLs(new(server.URL+"/"), nil))
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
