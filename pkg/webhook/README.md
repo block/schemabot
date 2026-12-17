@@ -170,10 +170,10 @@ See [Check Runs](../../docs/check-runs.md) for the current lifecycle, `apply_id`
 ## Command Syntax
 
 ```text
-schemabot <command> [args] [-e <environment>] [-d <database>] [--target <target>] [--shard <shards>] [--defer-cutover] [--allow-unsafe] [--skip-revert] [--force] [--override "<reason>"]
+schemabot <command> [args] [-e <environment>] [-d <database>] [-t <tenant>] [--target <target>] [--shard <shards>] [--defer-cutover] [--allow-unsafe] [--skip-revert] [--force] [--override "<reason>"]
 ```
 
-Each command accepts only the flags its entry in `commandSpecs` (`commands.go`) declares, and `CommandFlags()` lists every flag the parser recognizes.
+Each command accepts the flags its entry in `commandSpecs` (`commands.go`) declares, plus the shared `--tenant`/`-t` routing flag, which every command accepts. `CommandFlags()` lists every flag the parser recognizes. On a deployment configured with a tenant, a work command that omits `--tenant` is ignored unless the deployment fans unscoped commands out across the repos it shares.
 
 | Command | `-e` required | Description |
 |---|---|---|
