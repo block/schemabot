@@ -237,6 +237,6 @@ func TestLockStore_ListErrorReturnsNoLocks(t *testing.T) {
 		locks, err := newStubLockStore(t, stubConn{rowsErr: errStub}).List(t.Context())
 		require.ErrorIs(t, err, errStub)
 		assert.Nil(t, locks)
-		assert.Contains(t, err.Error(), "iterate lock rows")
+		assert.Contains(t, err.Error(), "read all locks")
 	})
 }

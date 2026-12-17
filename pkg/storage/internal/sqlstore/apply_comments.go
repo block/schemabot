@@ -119,7 +119,7 @@ func (s *applyCommentStore) ListByApply(ctx context.Context, applyID int64) ([]*
 	}
 	defer utils.CloseAndLog(rows)
 
-	return scanApplyComments(rows)
+	return scanRows(rows, scanApplyCommentInto)
 }
 
 // IncrementEditCount atomically increments the edit count and updates last_edited_at.
@@ -599,19 +599,6 @@ func scanApplyComment(row *sql.Row) (*storage.ApplyComment, error) {
 		return nil, nil
 	}
 	return comment, err
-}
-
-// scanApplyComments scans multiple apply comment rows.
-func scanApplyComments(rows *sql.Rows) ([]*storage.ApplyComment, error) {
-	var comments []*storage.ApplyComment
-	for rows.Next() {
-		comment, err := scanApplyCommentInto(rows)
-		if err != nil {
-			return nil, err
-		}
-		comments = append(comments, comment)
-	}
-	return comments, rows.Err()
 }
 
 // scanApplyCommentInto scans apply comment data from any scanner (Row or Rows).

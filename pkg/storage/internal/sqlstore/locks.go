@@ -758,7 +758,11 @@ func (s *lockStore) List(ctx context.Context) ([]*storage.Lock, error) {
 	}
 	defer utils.CloseAndLog(rows)
 
-	return scanLocks(rows)
+	locks, err := scanRows(rows, scanLockInto)
+	if err != nil {
+		return nil, fmt.Errorf("read all locks: %w", err)
+	}
+	return locks, nil
 }
 
 // Update touches updated_at to mark lock liveness. The touch is owner-scoped,
@@ -820,7 +824,11 @@ func (s *lockStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storag
 	}
 	defer utils.CloseAndLog(rows)
 
-	return scanLocks(rows)
+	locks, err := scanRows(rows, scanLockInto)
+	if err != nil {
+		return nil, fmt.Errorf("read locks for %s#%d: %w", repo, pr, err)
+	}
+	return locks, nil
 }
 
 // scanLock scans a single lock row, returning nil if not found.
@@ -830,22 +838,6 @@ func scanLock(row *sql.Row) (*storage.Lock, error) {
 		return nil, nil
 	}
 	return lock, err
-}
-
-// scanLocks scans multiple lock rows.
-func scanLocks(rows *sql.Rows) ([]*storage.Lock, error) {
-	var locks []*storage.Lock
-	for rows.Next() {
-		lock, err := scanLockInto(rows)
-		if err != nil {
-			return nil, err
-		}
-		locks = append(locks, lock)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate lock rows: %w", err)
-	}
-	return locks, nil
 }
 
 // scanLockInto scans lock data from any scanner (Row or Rows).
