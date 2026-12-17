@@ -212,7 +212,7 @@ commenter and the author, and only a pull request approves it: the API route
 refuses it, since a GitHub login cannot be matched to an API subject. The
 command that approves it is `schemabot freeze approve <ovr-id>`, commented on
 that pull request by a member of a `freeze.github_teams` team
-(`handleFreezeApproveCommand`). It takes no `-e` and does not plan or check
+(`freezeApproveCommandCore`). It takes no `-e` and does not plan or check
 anything; the delivery's signature is the only authorization it needs, since
 approvers are their own list and not the admins and operators of PR commands.
 `api.Service.ApprovePullRequestOverride` decides it: the ID's shape, the team

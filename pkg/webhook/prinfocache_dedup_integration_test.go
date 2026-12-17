@@ -78,10 +78,10 @@ func TestRollbackConfirmHandlerDoesNotFetchPRForNoLock(t *testing.T) {
 	// Call the handler entry point synchronously. No lock is acquired, so the
 	// handler must bail out without fetching the PR or discovering current schema
 	// files.
-	h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "testuser", CommandResult{
+	_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", CommandResult{
 		Environment: "staging",
 	})
 
 	assert.Equal(t, int32(0), prFetchCalls.Load(),
-		"handleRollbackConfirmCommand must not fetch the PR when no rollback lock is pending")
+		"rollbackConfirmCommandCore must not fetch the PR when no rollback lock is pending")
 }
