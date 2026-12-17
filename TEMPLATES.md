@@ -14656,6 +14656,37 @@ To resume from where it stopped:
 </details>
 
 <details>
+<summary><a name="multitarget-rollout-copying-a-large-table"></a><strong>Multi-target Rollout Copying A Large Table</strong></summary>
+
+```
+
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-example-75     │
+│  Environment:  production           │
+│  State:        running              │
+│  Started:      Jan 12 14:30:00 UTC  │
+│  Duration:     3d                   │
+│  Targets:      2 running            │
+└─────────────────────────────────────┘
+
+
+  ── shop ──
+
+     ~ orders: 🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 3.33%
+       ALTER TABLE `orders`
+           ADD COLUMN `gift_message` varchar(255) DEFAULT NULL;
+       • Rows: 2,000,000,000 / 60,000,000,000 · ~110 TB · ETA: 1w 2d
+       • Targets: 2 (2 copying)
+           ◉ shop-001: 4.17% · 1,250,000,000 / 30,000,000,000 rows · ETA: 1w 2d
+           ◉ shop-002: 2.50% · 750,000,000 / 30,000,000,000 rows · ETA: 6d
+
+To stop this schema change:
+  schemabot stop apply-example-75 -e production
+
+```
+</details>
+
+<details>
 <summary><a name="sharded-apply-on-a-keyspaces-only-shard"></a><strong>Sharded Apply On A Keyspace's Only Shard</strong></summary>
 
 ```

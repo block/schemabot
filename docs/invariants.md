@@ -2040,8 +2040,12 @@ along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows
 the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
 (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
-`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
-`TestThrottledTableReadsTheSameRolledUpAsOnOneTarget` in `pkg/cmd/internal/templates`).
+`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`,
+`TestThrottledTableReadsTheSameRolledUpAsOnOneTarget`, and
+`TestStoredRolloutReadsTheSameInTheCLIAndThePRComment`, which starts both surfaces
+from the same stored tasks, in `pkg/cmd/internal/templates`), and a completeness test that
+fails when a field the two surfaces' rows share leaves one stored task with different values
+(`TestStoredTaskReachesTheCLIAndThePRCommentAlike` in `pkg/webhook`).
 
 ### UX-8: A table in flight reads the same on every surface, whichever engine runs it
 
