@@ -43,8 +43,13 @@ const (
 // http2TransientErrCodes are the HTTP/2 error codes with which a server says
 // it stopped serving a request for its own reasons: it refused the stream
 // without processing it, cancelled it, failed internally, or is shedding load.
-// The same request can succeed on a new attempt. A graceful shutdown carries
-// NO_ERROR. The other codes say the exchange itself was malformed, which a
+// A graceful shutdown carries NO_ERROR. The same request can succeed on a new
+// attempt, so reads repeat it. Only REFUSED_STREAM promises the server did not
+// process the request: after any other of these codes, a lost ping, or a
+// shutdown, GitHub may already have applied a write, and a caller that repeats
+// the write can apply it twice. The comment post is the only write that
+// repeats on GitHub being unavailable, and it is documented to deliver at
+// least once. The other codes say the exchange itself was malformed, which a
 // retry would repeat, so they stay final.
 var http2TransientErrCodes = []string{
 	"NO_ERROR",
