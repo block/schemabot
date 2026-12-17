@@ -1357,6 +1357,11 @@ type PlanRolloutResponse struct {
 	// some of the members with changes did. Empty for a mirrored rollout,
 	// whose lint is the response's own.
 	LintResults []*LintViolationResponse `json:"lint_results,omitempty"`
+	// LintInSeveralNamespaces is set when one member raised LintResults
+	// findings in more than one namespace, so each finding's line names the
+	// namespaces it holds in. LintResults cannot say this on its own, since a
+	// finding names its namespaces and its members without pairing them.
+	LintInSeveralNamespaces bool `json:"lint_in_several_namespaces,omitempty"`
 }
 
 // PlanMemberTableSizeResponse is one rollout member's plan-time size estimate

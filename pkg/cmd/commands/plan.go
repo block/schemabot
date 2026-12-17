@@ -572,16 +572,23 @@ func rolloutLint(result *apitypes.PlanResponse) []apitypes.LintViolationResponse
 // in, when each finding's line should name the namespaces it holds in,
 // by the PR comment's rule: when the plan, or one rollout group's plan, has
 // work in more than one namespace, or one target raised findings in more than
-// one. It counts every namespace with work and every namespace a finding
-// names. A zero scope otherwise: a plan whose targets each run it in a
-// namespace of their own names the targets a finding holds on instead.
+// one. It counts every namespace with work, every namespace a rollout group's
+// members hold the database under, and every namespace a finding names. A
+// zero scope otherwise: a plan whose targets each run it in a namespace of
+// their own names the targets a finding holds on instead.
 func lintNamespaceScope(result *apitypes.PlanResponse, lint []apitypes.LintViolationResponse) presentation.NamespaceScope {
 	namespaces := make(map[string]bool)
 	several := countChangedNamespaces(result.Changes, namespaces)
 	if rollout := result.WholeRollout(); rollout != nil && rollout.Independent {
 		for _, g := range rollout.Groups {
 			several = countChangedNamespaces(g.Changes, namespaces) || several
+			addNamespaces(namespaces, g.MemberNamespaces)
 		}
+		// The server pairs each finding with the member that raised it, which
+		// the merged findings below no longer do. An older server leaves the
+		// flag unset, and the findings still show a member that raised one
+		// finding in several namespaces.
+		several = rollout.LintInSeveralNamespaces || several
 		several = countLintNamespaces(lint, rollout.Members, namespaces) || several
 	} else {
 		several = countLintNamespaces(lint, 1, namespaces) || several || lintNamespaces(lint) > 1
@@ -619,6 +626,15 @@ func countChangedNamespaces(changes []*apitypes.SchemaChangeResponse, namespaces
 		}
 	}
 	return withWork > 1
+}
+
+// addNamespaces adds each named namespace to the set.
+func addNamespaces(set map[string]bool, namespaces []string) {
+	for _, ns := range namespaces {
+		if ns != "" {
+			set[ns] = true
+		}
+	}
 }
 
 // lintHeldIn is the namespaces a finding holds in: those the server folded
@@ -1170,9 +1186,13 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 	for _, bc := range result.BlockedChanges() {
 		blocked = append(blocked, fmt.Sprintf("%s:%s:%d:%s:%s:%d", bc.Table, bc.Reason, bc.Steps, strings.Join(bc.Shards, ","), strings.Join(bc.Statements, ";"), bc.Unrefused))
 	}
-	var lint []string
-	for _, violation := range result.LintNonErrors() {
-		lint = append(lint, violation.Table+":"+violation.Message)
+	// A finding's line names the namespaces it holds in, counted against the
+	// plan's scope, so two environments whose findings hold in different
+	// namespaces render apart even when the findings read the same.
+	lintFindings := result.LintNonErrors()
+	lint := []string{fmt.Sprintf("scope:%+v", lintNamespaceScope(result, lintFindings))}
+	for _, violation := range lintFindings {
+		lint = append(lint, fmt.Sprintf("%s:%s:%s:%q", violation.Table, violation.Column, violation.Message, lintHeldIn(violation)))
 	}
 
 	var exempt []string
