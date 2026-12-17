@@ -1317,8 +1317,11 @@ const (
 	RollbackEmptyCopyMissing = "copy_missing"
 	// RollbackEmptyCopyRestored means the copy was already restored.
 	RollbackEmptyCopyRestored = "copy_restored"
+	// RollbackEmptyCopyNeverMoved means the drop never moved the table into
+	// quarantine, so no copy of it exists and none will.
+	RollbackEmptyCopyNeverMoved = "copy_never_moved"
 	// RollbackEmptyCopyUnconfirmed means the copy is not yet confirmed in
-	// quarantine.
+	// quarantine. Planning the rollback again once it is restores the rows.
 	RollbackEmptyCopyUnconfirmed = "copy_unconfirmed"
 	// RollbackEmptyNameShared means the rollback also changes a table of the
 	// same name in another namespace, and restoring this one would hold that

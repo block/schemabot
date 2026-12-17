@@ -634,12 +634,11 @@ func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackK
 		return
 	}
 	fmt.Fprintf(sb, "\n%s %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabels)
-	for _, change := range labels[:min(len(labels), maxRollbackListed)] {
-		sb.WriteString("- " + presentation.RollbackKeptLabel(ui.CodeSpan(change.Label), ui.CodeSpan(change.Namespace+"."+change.Name)) + "\n")
+	items := make([]string, 0, len(labels))
+	for _, change := range labels {
+		items = append(items, presentation.RollbackKeptLabel(ui.CodeSpan(change.Label), ui.CodeSpan(change.Namespace+"."+change.Name)))
 	}
-	if rest := len(labels) - maxRollbackListed; rest > 0 {
-		fmt.Fprintf(sb, "- and %d more\n", rest)
-	}
+	writeRollbackList(sb, items, "")
 }
 
 // RenderRollbackLockNotOwned renders the message posted when rollback-confirm is

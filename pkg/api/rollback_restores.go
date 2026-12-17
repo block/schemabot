@@ -242,14 +242,11 @@ func (s *Service) recreatedDrop(apply *storage.Apply, drop *storage.PendingDrop,
 // or create it empty and say why. It is created empty when its copy cannot
 // be restored, or when the rollback also changes a table of the same name in
 // another namespace, since the rollback withholds a restored table by its
-// name alone and would withhold that other table's change too.
+// name alone and would withhold that other table's change too. The copies are
+// read first, so a table whose copy is gone says so rather than suggesting a
+// copy it could restore.
 func (s *Service) planRecordedDrop(ctx context.Context, apply *storage.Apply, drop *storage.PendingDrop, dropped storage.TableChange, changed rollbackTableNamespaces) (*storage.PlanRestore, *apitypes.RollbackEmptyTable, error) {
 	key := rollbackTableKey{namespace: drop.SchemaName, table: drop.TableName}
-	if other := changed.otherNamespace(key); other != "" {
-		s.logger.Info("rollback plan creates a dropped table empty because it also changes a table of the same name in another namespace",
-			append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table, "other_namespace", other)...)
-		return nil, &apitypes.RollbackEmptyTable{Namespace: key.namespace, Table: key.table, Reason: apitypes.RollbackEmptyNameShared}, nil
-	}
 	targets, err := s.storage.PendingDrops().ListTargets(ctx, drop.ID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list the copies of pending drop %s (%s.%s): %w", drop.DropIdentifier, key.namespace, key.table, err)
@@ -258,6 +255,11 @@ func (s *Service) planRecordedDrop(ctx context.Context, apply *storage.Apply, dr
 		s.logger.Info("rollback plan creates a dropped table empty because its copy cannot be restored",
 			append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table, "reason", detail)...)
 		return nil, &apitypes.RollbackEmptyTable{Namespace: key.namespace, Table: key.table, Reason: reason}, nil
+	}
+	if other := changed.otherNamespace(key); other != "" {
+		s.logger.Info("rollback plan creates a dropped table empty because it also changes a table of the same name in another namespace",
+			append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table, "other_namespace", other)...)
+		return nil, &apitypes.RollbackEmptyTable{Namespace: key.namespace, Table: key.table, Reason: apitypes.RollbackEmptyNameShared}, nil
 	}
 	return &storage.PlanRestore{
 		Table:          key.table,
@@ -370,6 +372,8 @@ func rollbackEmptyReasonForCopy(state storage.PendingDropTargetState) string {
 		return apitypes.RollbackEmptyCopyDropped
 	case storage.PendingDropTargetMissing:
 		return apitypes.RollbackEmptyCopyMissing
+	case storage.PendingDropTargetNeverMoved:
+		return apitypes.RollbackEmptyCopyNeverMoved
 	default:
 		return apitypes.RollbackEmptyCopyUnconfirmed
 	}

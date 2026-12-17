@@ -55,7 +55,8 @@ var rollbackEmptyReasons = map[string]string{
 	apitypes.RollbackEmptyCopyDropped:     "its copy in quarantine was dropped",
 	apitypes.RollbackEmptyCopyMissing:     "its copy is no longer in quarantine, and no restore or drop of it is recorded",
 	apitypes.RollbackEmptyCopyRestored:    "its copy was already restored once",
-	apitypes.RollbackEmptyCopyUnconfirmed: "its copy is not confirmed in quarantine yet",
+	apitypes.RollbackEmptyCopyNeverMoved:  "it was never moved into quarantine, so no copy of it exists",
+	apitypes.RollbackEmptyCopyUnconfirmed: "its copy is not confirmed in quarantine yet, and planning the rollback again once it is restores its rows",
 	apitypes.RollbackEmptyNameShared:      "the rollback also changes a table of the same name in another namespace",
 }
 
