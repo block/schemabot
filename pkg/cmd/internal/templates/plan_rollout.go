@@ -171,6 +171,13 @@ func WriteRolloutApplyRefused(noun presentation.Noun, refused []*apitypes.PlanMe
 		fmt.Printf("No apply can run the changes of the %d %s whose engine refuses them. Change the schema files so each target's engine accepts them.\n", blocked, noun.Label(blocked))
 		fmt.Println()
 	}
+	if withheld := countWithheldReruns(refused); withheld == 1 {
+		fmt.Println("No command is suggested for 1 " + noun.Singular + ", because its target name has control characters. Fix the name in the deployment config before applying it.")
+		fmt.Println()
+	} else if withheld > 1 {
+		fmt.Printf("No command is suggested for %d %s, because their target names have control characters. Fix the names in the deployment config before applying them.\n", withheld, noun.Label(withheld))
+		fmt.Println()
+	}
 	if len(reruns) == 0 {
 		return
 	}
@@ -189,6 +196,18 @@ func WriteRolloutApplyRefused(noun presentation.Noun, refused []*apitypes.PlanMe
 		fmt.Printf("  and the same for %d more %s\n", rest, noun.Label(rest))
 	}
 	fmt.Println()
+}
+
+// countWithheldReruns counts the refused members a narrowed apply would run
+// but no rerun names, because their target would not print as sent.
+func countWithheldReruns(refused []*apitypes.PlanMemberRefusalResponse) int {
+	n := 0
+	for _, r := range refused {
+		if r.Reason != apitypes.PlanMemberBlocked && !ui.PrintsAsSent(r.Target) {
+			n++
+		}
+	}
+	return n
 }
 
 // countBlockedRefusals counts the refused members whose change their engine

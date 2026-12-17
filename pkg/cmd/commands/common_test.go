@@ -259,6 +259,29 @@ func TestLoadCLIConfig_RejectsDropTablesPattern(t *testing.T) {
 	assert.Contains(t, err.Error(), `schemabot.yaml: drop_tables entry "/^_.*_old$/" must be an exact table name`)
 }
 
+// plan and apply read a schemabot.yaml that carries an agent policy, and
+// refuse one an agent could misread, as the server does.
+func TestLoadCLIConfig_ReadsAndValidatesTheAgentPolicy(t *testing.T) {
+	dir := t.TempDir()
+	content := "database: mydb\ntype: mysql\nagents:\n  apply:\n    environments:\n      - staging\n    when:\n      - approved\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte(content), 0644))
+
+	cfg, err := LoadCLIConfig(dir)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Agents)
+	require.NotNil(t, cfg.Agents.Apply)
+	assert.Equal(t, []string{"staging"}, cfg.Agents.Apply.Environments)
+	assert.Equal(t, []string{"approved"}, cfg.Agents.Apply.When)
+
+	content = "database: mydb\ntype: mysql\nagents:\n  apply:\n    environments:\n      - staging\n    when:\n      - reviewed\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte(content), 0644))
+
+	cfg, err = LoadCLIConfig(dir)
+	require.Error(t, err)
+	assert.Nil(t, cfg)
+	assert.Contains(t, err.Error(), `schemabot.yaml: agents.apply.when has unknown condition "reviewed". Use approved or checks_passed`)
+}
+
 func TestLoadCLIConfig_RejectsIgnoreTablePaths(t *testing.T) {
 	dir := t.TempDir()
 	content := "database: mydb\ntype: mysql\nignore_tables:\n  - app/flyway_schema_history\n"

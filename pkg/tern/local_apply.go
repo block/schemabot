@@ -482,6 +482,13 @@ func (c *LocalClient) settleOrphanedTask(ctx context.Context, t *storage.Task, a
 		append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_state", apply.State, "settled_state", settledState)...)
 
 	previous := *t
+	copies := c.quarantineCopiesFor(apply)
+	if err := copies.recordOn(ctx, t, settledState); err != nil {
+		*t = previous
+		c.logger.Warn("conflict check: orphaned task keeps blocking the database: could not settle what its DROP moved before settling it",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error", err)...)
+		return
+	}
 	now := time.Now()
 	t.State = settledState
 	t.UpdatedAt = now
@@ -504,6 +511,10 @@ func (c *LocalClient) settleOrphanedTask(ctx context.Context, t *storage.Task, a
 		c.logger.Error("conflict check: failed to persist orphaned task settlement; the task keeps blocking the database",
 			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error", err)...)
 		return
+	}
+	if err := copies.afterWrite(ctx, t); err != nil {
+		c.logger.Error("conflict check: settled an orphaned DROP task but could not finish its settle on the target",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error", err)...)
 	}
 	taskID := t.ID
 	c.logApplyEvent(ctx, apply.ID, &taskID, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
@@ -744,6 +755,13 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 		// drive that owned the task wrote and outranks this process's memory.
 		previous := *t
 		settledState := taskStateFromProgressResult(result)
+		copies := c.quarantineCopiesFor(apply)
+		if err := copies.recordOn(settlementCtx, t, settledState); err != nil {
+			*t = previous
+			c.logger.Warn("conflict check: stale task keeps blocking: could not settle what its DROP moved before recording the engine's terminal report",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error", err)...)
+			return false
+		}
 		rests := staleTaskSettlementRests(settledState)
 		if !rests {
 			now := time.Now()
@@ -756,6 +774,10 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 			*t = previous
 			c.logStaleTaskSettlementRefused(t, apply, settledState, err)
 			return false
+		}
+		if err := copies.afterWrite(settlementCtx, t); err != nil {
+			c.logger.Error("conflict check: settled a stale DROP task but could not finish its settle on the target",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error", err)...)
 		}
 		if rests {
 			c.logger.Info("conflict check: settled a stale task into a resting state; it keeps blocking the database while its apply is still claimable",
@@ -792,6 +814,13 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 		// As with a terminal report, the task stops blocking only once its
 		// failure is durable, and the write carries the same absence guard.
 		previous := *t
+		copies := c.quarantineCopiesFor(apply)
+		if err := copies.recordOn(settlementCtx, t, state.Task.Failed); err != nil {
+			*t = previous
+			c.logger.Warn("conflict check: abandoned task keeps blocking: could not settle what its DROP moved before failing it",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
+			return false
+		}
 		now := time.Now()
 		t.ErrorMessage = "Task abandoned: engine has no active schema change (server may have crashed)"
 		t.CompletedAt = &now
@@ -799,6 +828,10 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 			*t = previous
 			c.logStaleTaskSettlementRefused(t, apply, state.Task.Failed, err)
 			return false
+		}
+		if err := copies.afterWrite(settlementCtx, t); err != nil {
+			c.logger.Error("conflict check: failed an abandoned DROP task but could not finish its settle on the target",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
 		}
 		return true
 	}

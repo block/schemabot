@@ -215,7 +215,7 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 			continue
 		}
 		reporting = append(reporting, i)
-		signatures[tableChangeSignature(tables)] = true
+		signatures[memberChangeSignature(tables)] = true
 	}
 	// A target that has not reported has started no table, and no table
 	// detail is no evidence of a different change, so a block that runs on
@@ -245,17 +245,7 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 		}
 	}
 	sortRolledTables(rolled)
-	// Tables are grouped under their namespace whenever they carry one, so
-	// the same table changed in two schemas reads as two changes.
-	if hasTableNamespaces(rolled) {
-		b.WriteString(FormatNamespacedTables(rolled))
-	} else {
-		b.WriteString("\n")
-		for _, t := range rolled {
-			b.WriteString(FormatTableProgress(t))
-			b.WriteString("\n")
-		}
-	}
+	writeRolledTables(b, rolled)
 	if converged > 0 {
 		fmt.Fprintf(b, "  %s%d of %d targets already had this schema; nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
 	}
@@ -269,19 +259,19 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 
 // rolledTargetTables rolls each table and DDL the reporting members run up
 // across the members that run it, in plan order: the first member's tables,
-// then any table only a later member runs.
-func rolledTargetTables(v RolloutView, byMember map[rolloutMemberKey][]TableProgress, members []int) []TableProgress {
+// then any table only a later member runs. Members that keep the table in
+// schemas of different names share one roll (presentation.TableChangeKeys).
+func rolledTargetTables(v RolloutView, byMember map[rolloutMemberKey][]memberTable, members []int) []TableProgress {
 	var rolled []TableProgress
 	seen := make(map[string]bool)
 	for _, i := range members {
 		d := v.Model.Deployments[i]
-		for _, t := range byMember[rolloutMemberKey{d.Deployment, d.Target}] {
-			key := tableChangeKey(t)
-			if seen[key] {
+		for _, table := range byMember[rolloutMemberKey{d.Deployment, d.Target}] {
+			if seen[table.key] {
 				continue
 			}
-			seen[key] = true
-			rolled = append(rolled, tableAcrossTargets(v, byMember, members, t))
+			seen[table.key] = true
+			rolled = append(rolled, tableAcrossTargets(v, byMember, members, table))
 		}
 	}
 	return rolled
@@ -313,8 +303,11 @@ func targetSubsetLabel(targets []ShardProgress, total int) string {
 // Each table's rank is computed once, so a watch frame does not rebuild it on
 // every comparison.
 func sortRolledTables(tables []TableProgress) {
+	groups := presentation.TableGroupKeys(len(tables),
+		func(i int) string { return tables[i].Namespace },
+		func(i int) string { return tables[i].TableName })
 	order := presentation.TableChangeOrder(len(tables),
-		func(i int) string { return tables[i].Namespace + "\x00" + tables[i].TableName },
+		func(i int) string { return groups[i] },
 		func(i int) int { return rolledTableRank(tables[i]) })
 	sorted := make([]TableProgress, len(tables))
 	for i, j := range order {
@@ -338,50 +331,103 @@ type rolloutMemberKey struct {
 	deployment, target string
 }
 
+// memberTable is one table a rollout member changes, with the key that puts
+// it on the same rollup line as the matching change on the other members
+// (presentation.TableChangeKeys).
+type memberTable struct {
+	TableProgress
+	key string
+}
+
 // tablesByMember indexes the tables each rollout member copies, by both
-// halves of the routing pair, as activeTablesForMember selects them. The
+// halves of the routing pair, as activeTablesForMember selects them, each
+// keyed for the rollup among the member's own tables. The
 // rollup reads one member's tables once per table it rolls up, and the watch
 // view renders on every frame, so the tables are walked once per render
 // rather than once per lookup.
-func tablesByMember(tables []TableProgress) map[rolloutMemberKey][]TableProgress {
-	byMember := make(map[rolloutMemberKey][]TableProgress)
+func tablesByMember(tables []TableProgress) map[rolloutMemberKey][]memberTable {
+	byMember := make(map[rolloutMemberKey][]memberTable)
 	for _, table := range tables {
 		if table.TableName == "" {
 			continue
 		}
 		key := rolloutMemberKey{table.Deployment, table.Target}
-		byMember[key] = append(byMember[key], table)
+		byMember[key] = append(byMember[key], memberTable{TableProgress: table})
+	}
+	for _, member := range byMember {
+		keyMemberTables(member)
 	}
 	return byMember
 }
 
-// tableChangeKey keys one table change by its namespace, table and DDL.
-func tableChangeKey(t TableProgress) string {
-	return t.Namespace + "\x00" + t.TableName + "\x00" + t.DDL
+// keyMemberTables keys one member's tables for the rollup, which needs all of
+// them at once: the same change in two of the member's schemas is two tables.
+func keyMemberTables(member []memberTable) {
+	for i, key := range presentation.TableChangeKeys(rolloutTableChanges(member)) {
+		member[i].key = key
+	}
 }
 
-// tableChangeSignature keys the change a target runs by its tables and their
-// DDL, independent of the order its tasks were listed in.
-func tableChangeSignature(tables []TableProgress) string {
-	parts := make([]string, len(tables))
+// rolloutTableChanges is the table changes one member runs, for
+// presentation.TableChangeKeys.
+func rolloutTableChanges(tables []memberTable) []presentation.TargetTableChange {
+	changes := make([]presentation.TargetTableChange, len(tables))
 	for i, t := range tables {
-		parts[i] = tableChangeKey(t)
+		changes[i] = presentation.TargetTableChange{Namespace: t.Namespace, Table: t.TableName, DDL: t.DDL}
 	}
-	slices.Sort(parts)
-	return strings.Join(parts, "\x01")
+	return changes
+}
+
+// memberChangeSignature keys everything one member changes, so members that
+// run the same changes share it (presentation.TableChangeSignature).
+func memberChangeSignature(tables []memberTable) string {
+	keys := make([]string, len(tables))
+	for i, t := range tables {
+		keys[i] = t.key
+	}
+	return presentation.TableChangeSignature(keys)
+}
+
+// writeRolledTables writes a rollup's tables, each under the namespace it
+// names, so the same table changed in two schemas on a target reads as two
+// changes. A table whose targets keep it in schemas of different names names
+// none, and a heading of one schema would misplace it, so once any table does,
+// every table is listed in the order the PR comment lists them, with no
+// headings, and a table kept in one schema names it in front of the table.
+func writeRolledTables(b *strings.Builder, rolled []TableProgress) {
+	if !slices.ContainsFunc(rolled, spansSchemas) {
+		b.WriteString(FormatNamespacedTables(rolled))
+		return
+	}
+	b.WriteString("\n")
+	for _, t := range rolled {
+		if t.Namespace != "" {
+			t.TableName = t.Namespace + "." + t.TableName
+		}
+		b.WriteString(FormatTableProgress(t))
+		b.WriteString("\n")
+	}
+}
+
+// spansSchemas reports whether a rolled-up table's targets keep it in schemas
+// of different names, so it names no one schema (tableAcrossTargets).
+func spansSchemas(t TableProgress) bool {
+	return t.Namespace == ""
 }
 
 // tableAcrossTargets rolls table up across members: one entry per target,
 // in the rollout's order, and the rows and ETA the engines reported for the
 // targets that have started the change and not halted. A target's entry
-// matches on DDL as well as table, so a table changed by two statements rolls
-// up once per statement. The change reads as instant only when every target
-// that ran it reports it instant: an engine decides that per target, so one
-// target's instant ALTER says nothing about how another applied it. Once a
-// target has halted, its status speaks for the table even while another
-// target is still working on the change, and the table renders as that halt
-// (formatHaltedAcrossTargets) whenever no bar is drawn for it.
-func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProgress, members []int, table TableProgress) TableProgress {
+// matches on its key (presentation.TableChangeKeys), its table and DDL, so a
+// table changed by two statements rolls up once per statement, and the roll
+// names the table's schema only when every target keeps it in the same one.
+// The change reads as instant only when every target that ran it reports it
+// instant: an engine decides that per target, so one target's instant ALTER
+// says nothing about how another applied it. Once a target has halted, its
+// status speaks for the table even while another target is still working on
+// the change, and the table renders as that halt (formatHaltedAcrossTargets)
+// whenever no bar is drawn for it.
+func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]memberTable, members []int, table memberTable) TableProgress {
 	rolled := TableProgress{
 		TableName:     table.TableName,
 		Namespace:     table.Namespace,
@@ -414,8 +460,11 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 			continue
 		}
 		for _, t := range tables {
-			if t.Namespace != table.Namespace || t.TableName != table.TableName || t.DDL != table.DDL {
+			if t.key != table.key {
 				continue
+			}
+			if t.Namespace != rolled.Namespace {
+				rolled.Namespace = ""
 			}
 			status := presentation.RolloutTableStatus(v.Model.State, state.NormalizeTaskStatus(t.Status))
 			statuses = append(statuses, status)
@@ -818,14 +867,7 @@ func FormatRolloutFooter(v RolloutView) string {
 	next := v.Model.NextAction
 	switch next.Kind {
 	case presentation.NextActionCutover:
-		// Only an apply started with --defer-cutover waits for an operator at
-		// each cutover; otherwise SchemaBot cuts the ready member over itself,
-		// and offering the command would contradict that.
-		if !v.DeferCutover {
-			fmt.Fprintf(&b, "SchemaBot will run the cutover for %s next — no action needed.\n", next.Name)
-			break
-		}
-		writeRolloutCommand(&b, fmt.Sprintf("To run the cutover for %s", next.Name), applyCommand("cutover"))
+		b.WriteString(FormatNextCutover(v))
 	case presentation.NextActionResume:
 		writeRolloutCommand(&b, ResumeLabel, applyCommand("start"))
 	case presentation.NextActionReviewFailure:
@@ -860,6 +902,23 @@ func FormatRolloutFooter(v RolloutView) string {
 		fmt.Fprintf(&b, "%s\n", presentation.RetryOnceSettledNote)
 	}
 	return b.String()
+}
+
+// FormatNextCutover writes the cutover the rollout runs next, naming the
+// member whose turn it is. It is empty when no member is ready for its
+// cutover.
+func FormatNextCutover(v RolloutView) string {
+	next := v.Model.NextAction
+	if next.Kind != presentation.NextActionCutover {
+		return ""
+	}
+	// Only an apply started with --defer-cutover waits for an operator at
+	// each cutover; otherwise SchemaBot cuts the ready member over itself,
+	// and offering the command would contradict that.
+	if !v.DeferCutover {
+		return fmt.Sprintf("SchemaBot will run the cutover for %s next — no action needed.\n", next.Name)
+	}
+	return FormatNextCommand(fmt.Sprintf("To run the cutover for %s", next.Name), ControlCommand("cutover", v.ApplyID, v.Environment))
 }
 
 // writeRolloutCommand writes one labelled command of the rollout footer.

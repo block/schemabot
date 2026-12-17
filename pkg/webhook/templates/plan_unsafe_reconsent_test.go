@@ -107,6 +107,18 @@ func TestRenderPlanComment_PausedApplyLeavesUnsafeConsentOutWhenItCouldNotCompar
 		"   ```\n   schemabot apply-confirm -e staging\n   ```\n")
 	assert.NotContains(t, body, "--allow-unsafe\n", "the copyable apply-confirm never carries the earlier consent")
 
+	// When the comparison failed because targets had no plan when the flag was
+	// given, the footer names them in place of the generic reason.
+	unplanned := data
+	unplanned.UnsafeConsentUnplannedTargets = []string{"ap", "us"}
+	named := RenderPlanComment(unplanned)
+	assert.Contains(t, named, "**Confirmation required** — review the plan above, then confirm manually.\n\n"+
+		"The `--allow-unsafe` on this apply was given before targets `ap` and `us` were planned, and those targets have unsafe changes, so the command below leaves it out.\n\n")
+	assert.NotContains(t, named, "could not check", "the footer says why rather than that the check failed")
+	unplanned.UnsafeConsentUnplannedTargets = []string{"us"}
+	assert.Contains(t, RenderPlanComment(unplanned),
+		"The `--allow-unsafe` on this apply was given before target `us` was planned, and that target has unsafe changes, so the command below leaves it out.\n\n")
+
 	// With no unsafe change to consent to, the flag is left out and the footer
 	// is the plain one.
 	data.HasUnsafeChanges = false
