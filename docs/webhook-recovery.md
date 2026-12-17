@@ -119,10 +119,11 @@ A `failed` or dead lettered row is not lost, but it needs a lever:
   A new push to the pull request creates a fresh delivery, and so does
   re-running the SchemaBot check.
 
-A row stuck in `processing` is the one state with no lever of its own. A driver
-killed on its last attempt leaves its row `processing` with an expired lease and
-no attempts left, so no driver will claim it. The reconciler marks such rows
-`failed` on every pass and once when it starts, with the reason
+A driver killed on its last attempt leaves its row `processing` with an expired
+lease and no attempts left, so no driver will claim it. For an organic delivery,
+**Redeliver** reopens it as soon as the lease has expired, the same as a finished
+row. Otherwise the reconciler marks such rows `failed` on every pass and once when
+it starts, with the reason
 `terminated by reconciler: processing lease expired at attempt cap without a terminal write`.
 
 ## The reconciler
@@ -321,8 +322,12 @@ all metrics.
 
 ### Inbox health
 
-Sampled every 30 seconds from the inbox table. Every replica reads the same table,
-so aggregate across replicas with `max`, not `sum`.
+The gauges (`inbox_claimable_depth`, `inbox_oldest_claimable_age_seconds`,
+`inbox_stuck_processing`, `inbox_depth`) are sampled every 30 seconds from the
+inbox table. Every replica reads the same table, so aggregate those across
+replicas with `max`, not `sum`. The collection failure counter and the two
+histograms are recorded by each replica for its own work, so sum their rates and
+buckets across replicas.
 
 | Instrument | Healthy | Unhealthy |
 | --- | --- | --- |
@@ -350,7 +355,7 @@ The `check_suite_recovery_total` outcomes:
 
 | `outcome` | Meaning |
 | --- | --- |
-| `covered` | The `pull_request` delivery arrived and planned the head, so recovery had nothing to do. This is the healthy steady state. |
+| `covered` | An inbox delivery already covers the head, so recovery stored nothing. The delivery may still be pending or retrying, or may have been dead lettered, so this does not mean the plan succeeded. Normally it is the `pull_request` delivery that arrived, which makes this the healthy steady state. |
 | `no_pr_at_ingress` | A same-repository suite with no open pull request, dropped at the endpoint. The most common outcome by volume. |
 | `synthesized` | The `pull_request` delivery was lost and recovery stored a plan for it. |
 | `resynthesized` | Recovery reopened a recovery delivery that had failed. |

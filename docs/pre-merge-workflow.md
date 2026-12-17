@@ -298,8 +298,11 @@ branch-protection configuration. Operators can also sweep open PRs for missing
 or stuck checks with
 `schemabot checks backfill`, described in
 [check-runs.md](check-runs.md#backfilling-missing-check-runs). SchemaBot also
-recovers a lost webhook on its own, within minutes for a push and within an hour
-or so otherwise; [webhook-recovery.md](webhook-recovery.md) explains how. Disabling the
+recovers many lost webhooks on its own: within minutes for a push, and otherwise
+on a later reconciler pass, for a repository listed under `repos:` and a pull
+request updated within the reconciler's lookback. A repository with many open
+pull requests can take several passes. Outside those limits a check needs the
+backfill; [webhook-recovery.md](webhook-recovery.md) explains how. Disabling the
 required check is the last resort, never the first, because it removes the
 merge gate for every PR in the repository.
 
