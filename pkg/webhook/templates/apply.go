@@ -766,20 +766,27 @@ func writeCutoverSummary(sb *strings.Builder, tables []TableProgressData) {
 // against each other, so no percent is shown. That includes a table with no
 // rows copied and no total: it may be empty, or its estimate may not have
 // arrived, and a read cannot tell which, so leaving it out could overstate the
-// progress of the others. A lone running table with no row total, such as an
-// index build, shows the engine's own percent instead.
+// progress of the others. A lone running table with no row total shows a
+// percent only when its own line does: a concurrent index build that is not
+// waiting on another session's lock shows the build's percent, as its line
+// does, and any other such table shows none, since its line reads as running
+// with no figure. work is the apply's build work, which only a table that
+// does not continue an earlier step reads.
 //
 // The figure covers only the tables running at this render. It moves when a
 // table joins or leaves that set, so it can fall between polls, for example
 // when a nearly finished table moves on to checksumming; it is not a
 // monotonic progress bar for the apply.
-func runningPercentText(running []TableProgressData) string {
+func runningPercentText(running []TableProgressData, work apitypes.BuildWork) string {
 	if len(running) == 1 && running[0].RowsTotal <= 0 {
 		t := running[0]
-		if ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied) == 0 {
+		if t.ContinuesStep {
+			work = apitypes.BuildWork{}
+		}
+		if !work.IsConcurrentIndexBuild() || work.HolderWait.Waiting() {
 			return ""
 		}
-		return ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal)
+		return ui.IndexBuildPercentText(t.PercentComplete, work)
 	}
 
 	var copied, total int64
@@ -800,7 +807,7 @@ func runningPercentText(running []TableProgressData) string {
 // For multi-table applies, shows "X/N complete · Y running (Z%) · ..." at a glance.
 // For single-table applies, the summary is skipped — the header and progress bar
 // already communicate the state, making the summary line redundant.
-func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
+func writeProgressSummary(sb *strings.Builder, tables []TableProgressData, work apitypes.BuildWork) {
 	total := len(tables)
 	if total <= 1 {
 		return
@@ -878,7 +885,7 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		}
 		if runningEstimateExceeded {
 			label += " (finalizing copy)"
-		} else if pct := runningPercentText(runningTables); pct != "" {
+		} else if pct := runningPercentText(runningTables, work); pct != "" {
 			label += fmt.Sprintf(" (%s)", pct)
 		}
 		parts = append(parts, label)
@@ -1008,7 +1015,7 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 	// running-percent summary would surface stale pre-stop numbers. The per-table
 	// "Resuming…" lines below convey state without it.
 	if data.State != state.Apply.Resuming {
-		writeProgressSummary(sb, data.Tables)
+		writeProgressSummary(sb, data.Tables, data.BuildWork)
 	}
 	sb.WriteString("\n")
 

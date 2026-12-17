@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,14 +58,15 @@ func TestRenderApplyStatusComment_RunningSummaryWeighsRowsAcrossTables(t *testin
 	})
 }
 
-// A single copying table keeps its own percent; several show no percent when it
-// cannot be computed from rows.
+// A lone running table shows the percent its own line shows, read from its rows
+// when it has a row total. Several running tables show no percent when it cannot
+// be computed from rows.
 func TestRenderApplyStatusComment_RunningSummaryOmitsPercentItCannotWeigh(t *testing.T) {
 	queued := TableProgressData{
 		Namespace: "orders", TableName: "refunds", DDL: "ALTER TABLE refunds ADD COLUMN c int", Status: state.Task.Pending,
 	}
 
-	t.Run("one running table shows its own percent", func(t *testing.T) {
+	t.Run("one running table shows the percent its rows give", func(t *testing.T) {
 		out := RenderApplyStatusComment(multiStatementApplyData(state.Apply.Running, []TableProgressData{
 			runningTable("users", 9000, 10000, 90), queued,
 		}))
@@ -102,6 +104,45 @@ func TestRenderApplyStatusComment_RunningSummaryOmitsPercentItCannotWeigh(t *tes
 		assert.Equal(t, "📊 1 running (100.00%) · 1 queued", progressSummaryLine(t, out))
 	})
 
+	// A lone table with no row total shows a percent only when its line does. An
+	// index build's line shows the build's percent, so the summary shows the
+	// same figure. Any other such table reads as running with no figure, so the
+	// summary shows none either, whatever percent the engine reports.
+	t.Run("one running table with no row total that is not an index build", func(t *testing.T) {
+		out := RenderApplyStatusComment(multiStatementApplyData(state.Apply.Running, []TableProgressData{
+			runningTable("users", 500, 0, 5), queued,
+		}))
+
+		assert.Equal(t, "📊 1 running · 1 queued", progressSummaryLine(t, out))
+		assert.Contains(t, out, "Running...")
+		assert.NotContains(t, out, "5%")
+	})
+
+	t.Run("one running index build", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			work      apitypes.BuildWork
+			continues bool
+			want      string
+		}{
+			{"with a precise percent", apitypes.BuildWork{Operation: "concurrent-index-build", HasPercent: true, Percent: 40.5}, false, "📊 1 running (40.50%) · 1 queued"},
+			{"with a whole percent", apitypes.BuildWork{Operation: "concurrent-index-build"}, false, "📊 1 running (40%) · 1 queued"},
+			{"waiting on a lock holder", apitypes.BuildWork{Operation: "concurrent-index-build", HolderWait: apitypes.LockHolderWait{PID: 4242}}, false, "📊 1 running · 1 queued"},
+			{"continuing an earlier step", apitypes.BuildWork{Operation: "concurrent-index-build", HasPercent: true, Percent: 40.5}, true, "📊 1 running · 1 queued"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				build := runningTable("users", 0, 0, 40)
+				build.ContinuesStep = tc.continues
+				data := multiStatementApplyData(state.Apply.Running, []TableProgressData{build, queued})
+				data.BuildWork = tc.work
+
+				out := RenderApplyStatusComment(data)
+
+				assert.Equal(t, tc.want, progressSummaryLine(t, out))
+			})
+		}
+	})
+
 	t.Run("a running table with no row total yet", func(t *testing.T) {
 		out := RenderApplyStatusComment(multiStatementApplyData(state.Apply.Running, []TableProgressData{
 			runningTable("events", 0, 0, 0), runningTable("users", 9000, 10000, 90),
@@ -126,7 +167,7 @@ func TestRenderApplyStatusComment_RunningSummaryOmitsPercentItCannotWeigh(t *tes
 func TestRunningPercentTextCountsAnOvershootAsFullyCopied(t *testing.T) {
 	got := runningPercentText([]TableProgressData{
 		runningTable("events", 1500, 1000, 100), runningTable("users", 0, 1000, 0),
-	})
+	}, apitypes.BuildWork{})
 
 	assert.Equal(t, "50.00%", got)
 }
