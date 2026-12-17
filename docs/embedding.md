@@ -80,11 +80,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -132,7 +134,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	go func() { _ = gs.Serve(lis) }()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- gs.Serve(lis) }()
 
 	// The background work must outlive the signal, so give it a context the
 	// signal does not cancel. Close ends it, in its own order.
@@ -140,11 +143,32 @@ func run() error {
 	defer cancelBackground()
 	srv.Start(bgCtx)
 
-	<-sigCtx.Done()
+	// Stop on a signal, or when the listener fails: an operator that keeps
+	// claiming applies with no reachable endpoint helps nobody.
+	var failure error
+	select {
+	case <-sigCtx.Done():
+	case failure = <-serveErr:
+	}
 
-	srv.Service().StopClaiming() // claim no new applies while the listeners drain
-	gs.GracefulStop()            // stop the host's own listeners first
-	return srv.Close()           // then end the drives and release resources
+	// Claim no new applies while the listeners drain.
+	srv.Service().StopClaiming()
+	// Stop the host's own listeners first, within a budget.
+	drainGRPC(gs, 30*time.Second)
+	// Then end the drives and release resources.
+	return errors.Join(failure, srv.Close())
+}
+
+// drainGRPC lets in-flight RPCs finish, but never waits past the budget: a stuck
+// RPC must not keep the process from reaching Close. Run does the same.
+func drainGRPC(gs *grpc.Server, budget time.Duration) {
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); gs.GracefulStop() }()
+	select {
+	case <-stopped:
+	case <-time.After(budget):
+		gs.Stop()
+	}
 }
 ```
 
@@ -167,7 +191,9 @@ before `Close`, next to the gRPC server.
   gRPC's 4 MiB default, a database with a few thousand tables is refused with
   `ResourceExhausted`. `tern.DefaultMaxRecvMsgBytes` is 16 MiB, the limit the standalone
   server uses.
-- **Shutdown order.** Stop claiming, drain the host's listeners, then `Close`. `Close` stops the
+- **Shutdown order.** Stop claiming, drain the host's listeners within a budget, then `Close`.
+  `GracefulStop` alone waits for every in-flight RPC, so one stuck RPC would keep the drives
+  running after the signal ([AV-14](invariants.md#av-14-an-instance-that-is-told-to-stop-stops)). `Close` stops the
   target probe, the merge gate processor and the webhook drain, then the operator, and only then
   closes the clients and storage. It does not stop a gRPC server the host owns. Every stage that
   waits has its own bound, so `Close` returns even when a stage does not.
@@ -312,7 +338,13 @@ assemble the router itself:
 2. Build a router with `tern.NewTargetRouter(tern.TargetRouterConfig{...})`, passing the
    resolver, `srv.Service().Storage()` and a `LocalClientFactory`.
 3. Make it the service's default client with `Service.SetDefaultTernClient`, and serve it with
-   `tern.NewServer(router, logger).Register(gs)` in place of `RegisterGRPC`.
+   `tern.NewServer(router, logger, tern.WithDriverCapacity(...)).Register(gs)` in place of
+   `RegisterGRPC`. Pass `srv.Service().Storage().DriverPools()` and `cfg.OperationsAtOnce()`, as
+   `RegisterGRPC` does. Without the option, the `DriverCapacity` RPC answers `Unimplemented`, and
+   the control plane refuses deferred applies that hold several operations at once.
+4. Close the router yourself. `SetDefaultTernClient` does not hand over ownership, so
+   `srv.Close()` leaves the router's current and retiring clients open. `srv.Close()` stops the
+   drives and closes storage in one call, so call `TargetRouter.Close` after it returns.
 
 This path skips what `Build` layers onto each `LocalClient` through its own factory: the server's
 pending drops, Spirit and direct execution policy, the PostgreSQL limits, the operator wake-up
@@ -449,3 +481,12 @@ route the reviewer saw the route that runs.
 who can reach it can read and change your databases. A host that mounts it publicly sets up
 [authentication](auth.md). A data plane that only serves gRPC does not need to mount the handler
 at all.
+
+### Protecting the gRPC port
+
+The Tern gRPC service has no authentication of its own. Neither the HTTP `auth` configuration nor
+the recovery interceptors apply to gRPC callers, so anyone who can reach the port can submit plans
+and applies without the control-plane checks above. The sketch listens on every interface for
+brevity: restrict the port to the control plane with network policy, or put it behind a service
+mesh that authenticates callers. See
+[Protect the other server connections](auth.md#protect-the-other-server-connections).
