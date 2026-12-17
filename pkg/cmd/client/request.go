@@ -888,9 +888,13 @@ func effectOf(method, path string) requestEffect {
 	if !changesServerState(method) {
 		return readsOnly
 	}
-	// The endpoint may carry a path of its own ahead of the API path.
+	// The endpoint may carry a path of its own ahead of the API path, and the
+	// request may carry a query after it.
 	if i := strings.LastIndex(path, "/api/"); i >= 0 {
 		path = path[i:]
+	}
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
 	}
 	switch {
 	case strings.HasPrefix(path, "/api/freezes/overrides/"):

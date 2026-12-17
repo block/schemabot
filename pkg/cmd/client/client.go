@@ -348,13 +348,16 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 
 // CallRollbackPlanAPI calls the rollback API to generate a plan that reverts
 // the specified apply. The response includes database/environment metadata.
+// It says this client shows the tables the plan restores from quarantine, so
+// the server restores a dropped table whose copy is still there instead of
+// creating it empty.
 func CallRollbackPlanAPI(endpoint, applyID, environment string) (*apitypes.PlanResponse, error) {
 	body := map[string]any{
 		"apply_id":    applyID,
 		"environment": environment,
 	}
 	var result apitypes.PlanResponse
-	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/rollback/plan", body, &result); err != nil {
+	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/rollback/plan?"+apitypes.RollbackPlanShowsRestoresParam+"=true", body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil

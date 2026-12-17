@@ -1134,6 +1134,14 @@ type ApplyRequest struct {
 	LockID *int64 `json:"lock_id,omitempty"`
 }
 
+// RollbackPlanShowsRestoresParam is the query parameter a client sets on POST
+// /api/rollback/plan to say it shows the tables a rollback plan restores from
+// quarantine (PlanResponse.RollbackRestores). A server plans those restores
+// only for a client that sets it. It travels in the query rather than the
+// body because the body is decoded strictly, so a server that predates it
+// would refuse the plan instead of ignoring the flag.
+const RollbackPlanShowsRestoresParam = "shows_restores"
+
 // ControlRequest is the HTTP request body for control operations
 // (stop, start, cutover, revert, skip-revert).
 type ControlRequest struct {

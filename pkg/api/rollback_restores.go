@@ -3,6 +3,7 @@ package api
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // rollbackRestores is what a rollback puts back from quarantine instead of
@@ -107,7 +109,9 @@ func (s *Service) rollbackRestoresFor(ctx context.Context, drops rollbackDrops, 
 // The records decide, so the plan states what an apply of it will try; the
 // apply checks every target again before it renames anything. A dropped table
 // whose copy is gone, or that was dropped with no copy kept, stays a CREATE
-// TABLE and comes back empty.
+// TABLE and comes back empty. So does a dropped table whose name the rollback
+// also changes in another namespace: the rollback withholds a restored table
+// by its name alone, which would withhold that other table's change too.
 func (s *Service) quarantinedDropsToRestore(ctx context.Context, apply *storage.Apply, source *storage.Plan, full rollbackPlannedChanges) (rollbackRestores, error) {
 	recreated := rollbackRecreatedDrops(full, source)
 	if len(recreated) == 0 {
@@ -118,12 +122,11 @@ func (s *Service) quarantinedDropsToRestore(ctx context.Context, apply *storage.
 		return nil, fmt.Errorf("list the pending drops of apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	restores := rollbackRestores{}
+	changed := rollbackChangedTableNamespaces(full)
 	for _, drop := range drops {
 		key := rollbackTableKey{namespace: drop.SchemaName, table: drop.TableName}
-		dropped, ok := recreated[key]
+		dropped, ok := s.recreatedDropToRestore(apply, drop, recreated, changed)
 		if !ok {
-			s.logger.Debug("rollback plan does not create the table of this pending drop, so it has nothing to restore",
-				append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table)...)
 			continue
 		}
 		targets, err := s.storage.PendingDrops().ListTargets(ctx, drop.ID)
@@ -150,6 +153,26 @@ func (s *Service) quarantinedDropsToRestore(ctx context.Context, apply *storage.
 	return restores, nil
 }
 
+// recreatedDropToRestore returns the source plan's DROP TABLE change for the
+// table of drop when the rollback may restore it rather than create it: the
+// rollback creates the table, and changes no table of the same name in
+// another namespace.
+func (s *Service) recreatedDropToRestore(apply *storage.Apply, drop *storage.PendingDrop, recreated map[rollbackTableKey]storage.TableChange, changed rollbackTableNamespaces) (storage.TableChange, bool) {
+	key := rollbackTableKey{namespace: drop.SchemaName, table: drop.TableName}
+	dropped, ok := recreated[key]
+	if !ok {
+		s.logger.Debug("rollback plan does not create the table of this pending drop, so it has nothing to restore",
+			append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table)...)
+		return storage.TableChange{}, false
+	}
+	if other := changed.otherNamespace(key); other != "" {
+		s.logger.Info("rollback plan creates a dropped table empty because it also changes a table of the same name in another namespace",
+			append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table, "other_namespace", other)...)
+		return storage.TableChange{}, false
+	}
+	return dropped, true
+}
+
 // rollbackRecreatedDrops is the source plan's DROP TABLE changes for the
 // tables the full rollback plan creates, keyed by table.
 func rollbackRecreatedDrops(full rollbackPlannedChanges, source *storage.Plan) map[rollbackTableKey]storage.TableChange {
@@ -162,6 +185,42 @@ func rollbackRecreatedDrops(full rollbackPlannedChanges, source *storage.Plan) m
 		}
 	}
 	return recreated
+}
+
+// rollbackTableNamespaces is, for each table name a rollback plan changes, the
+// namespaces it changes a table of that name in.
+type rollbackTableNamespaces map[string][]string
+
+// otherNamespace returns a namespace other than key's in which the rollback
+// changes a table named key.table, or "" when there is none.
+func (n rollbackTableNamespaces) otherNamespace(key rollbackTableKey) string {
+	for _, namespace := range n[key.table] {
+		if namespace != key.namespace {
+			return namespace
+		}
+	}
+	return ""
+}
+
+// rollbackChangedTableNamespaces is every table a rollback plan changes, in
+// any way, across its namespace changes and its per-shard plans.
+func rollbackChangedTableNamespaces(resp rollbackPlannedChanges) rollbackTableNamespaces {
+	changed := rollbackTableNamespaces{}
+	add := func(namespace string, changes []*ternv1.TableChange) {
+		for _, tc := range changes {
+			ns := cmp.Or(tc.GetNamespace(), namespace)
+			if !slices.Contains(changed[tc.GetTableName()], ns) {
+				changed[tc.GetTableName()] = append(changed[tc.GetTableName()], ns)
+			}
+		}
+	}
+	for _, change := range resp.GetChanges() {
+		add(change.GetNamespace(), change.GetTableChanges())
+	}
+	for _, shard := range resp.GetShards() {
+		add(shard.GetNamespace(), shard.GetChanges())
+	}
+	return changed
 }
 
 // rollbackCreatedTables is the set of tables a rollback plan creates, across
@@ -332,27 +391,44 @@ func lockPinsRollback(lock *storage.Lock, req ApplyRequest) bool {
 	return lock != nil && lock.Owner == req.ExpectedLockOwner && lock.PendingPlanID == req.ExpectedPendingPlanID
 }
 
-// restoreRollbackDrop restores one table of a rollback plan.
-func (s *Service) restoreRollbackDrop(ctx context.Context, plan *storage.Plan, entry rollbackRestoreEntry) error {
+// rollbackDropToRestore finds the pending drop one table of a rollback plan
+// restores, as the restore command finds it, and refuses it unless it still
+// belongs to the apply the rollback reverses.
+func (s *Service) rollbackDropToRestore(ctx context.Context, plan *storage.Plan, entry rollbackRestoreEntry) (*pendingDrop, error) {
 	drop, err := s.findPendingDrop(ctx, plan.Environment, entry.DropID)
+	if dataPlaneCannotRestore(err) {
+		return nil, s.refuseRollbackOnOutdatedDataPlane(plan, entry, err)
+	}
 	if err != nil {
-		return fmt.Errorf("find pending drop %s to restore %s for rollback plan %s: %w", entry.DropID, entry.label(), plan.PlanIdentifier, err)
+		return nil, fmt.Errorf("find pending drop %s to restore %s for rollback plan %s: %w", entry.DropID, entry.label(), plan.PlanIdentifier, err)
 	}
 	if drop.refusal != nil {
-		return drop.refusal
+		return nil, drop.refusal
 	}
 	if drop.Apply.ApplyIdentifier != entry.SourceApply || drop.Database != storage.CanonicalKey(plan.Database) {
 		s.logger.Error("rollback refused: the quarantined copy no longer belongs to the apply the rollback reverses",
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID,
 			"table", entry.label(), "source_apply_id", entry.SourceApply, "recorded_apply_id", drop.Apply.ApplyIdentifier, "recorded_database", drop.Database)
-		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+		return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 			"The quarantined copy %s of %s does not belong to apply %s, so the rollback did not start. Plan the rollback again.",
 			entry.DropID, entry.label(), entry.SourceApply)
+	}
+	return drop, nil
+}
+
+// restoreRollbackDrop restores one table of a rollback plan.
+func (s *Service) restoreRollbackDrop(ctx context.Context, plan *storage.Plan, entry rollbackRestoreEntry) error {
+	drop, err := s.rollbackDropToRestore(ctx, plan, entry)
+	if err != nil {
+		return err
 	}
 	// The renames run to the end even when the caller hangs up, as the
 	// restore command's do: a restore cut off part-way leaves some targets
 	// holding their copy.
 	resp, err := s.RestorePendingDrop(context.WithoutCancel(ctx), *drop)
+	if dataPlaneCannotRestore(err) {
+		return s.refuseRollbackOnOutdatedDataPlane(plan, entry, err)
+	}
 	if err != nil {
 		return fmt.Errorf("restore %s from pending drop %s for rollback plan %s: %w", entry.label(), entry.DropID, plan.PlanIdentifier, err)
 	}
@@ -361,7 +437,7 @@ func (s *Service) restoreRollbackDrop(ctx context.Context, plan *storage.Plan, e
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID,
 			"table", entry.label(), "targets", restoreTargetOutcomes(resp))
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"SchemaBot could not restore %s from %s on every target, so the rollback did not start: %s. Run 'schemabot pending-drops -d %s -e %s' to see where each copy is, then confirm the rollback again.",
+			"SchemaBot could not restore %s from %s on every target, so the rollback did not start: %s. Run 'schemabot pending-drops -d %s -e %s' to see where each copy is, then plan the rollback again.",
 			entry.label(), entry.DropID, restoreTargetOutcomes(resp), plan.Database, plan.Environment)
 	}
 	if earlier := restoredBeforeThisRollback(resp); earlier != "" {
@@ -381,7 +457,24 @@ func (s *Service) restoreRollbackDrop(ctx context.Context, plan *storage.Plan, e
 	return nil
 }
 
-// restoreTargetOutcomes describes the targets a restore left a copy on.
+// refuseRollbackOnOutdatedDataPlane refuses a rollback whose restore reached a
+// data plane that predates restoring pending drops. Nothing on that target was
+// renamed, and the operator's way forward is an upgrade, not a retry.
+func (s *Service) refuseRollbackOnOutdatedDataPlane(plan *storage.Plan, entry rollbackRestoreEntry, err error) error {
+	s.logger.Warn("rollback refused: a data plane predates restoring pending drops, so the table was not restored",
+		"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment, "drop_id", entry.DropID,
+		"table", entry.label(), "error", err)
+	return refuseRestore(apitypes.ErrCodeDataPlaneOutdated, http.StatusNotImplemented,
+		"A data plane for %s runs a SchemaBot version that cannot restore pending drops, so %s was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+		plan.Environment, entry.label())
+}
+
+// dataPlaneCannotRestore reports whether err says the target's data plane
+// predates restoring pending drops.
+func dataPlaneCannotRestore(err error) bool {
+	return errors.Is(err, tern.ErrPendingDropsUnimplemented) || errors.Is(err, tern.ErrPendingDropRestoreUnimplemented)
+}
+
 // restoredBeforeThisRollback names the targets whose copy an earlier restore
 // had already renamed back, or returns "" when this restore renamed every one.
 func restoredBeforeThisRollback(resp *apitypes.PendingDropRestoreResponse) string {
@@ -394,6 +487,7 @@ func restoredBeforeThisRollback(resp *apitypes.PendingDropRestoreResponse) strin
 	return strings.Join(targets, ", ")
 }
 
+// restoreTargetOutcomes describes the targets a restore left a copy on.
 func restoreTargetOutcomes(resp *apitypes.PendingDropRestoreResponse) string {
 	var outcomes []string
 	for _, target := range resp.Targets {
@@ -428,4 +522,55 @@ func rollbackWithheldDescription(apply *storage.Apply, leftAlone []*apitypes.Rol
 		parts = append(parts, fmt.Sprintf("the tables apply %s dropped that the rollback restores from quarantine (%s)", apply.ApplyIdentifier, strings.Join(labels, ", ")))
 	}
 	return strings.Join(parts, " and ")
+}
+
+// rollbackRestoresKeptError is a failure to store the apply of a rollback
+// that had already restored its tables from quarantine. The restores are not
+// undone, so the refusal names the tables that are back and the operator
+// needs no pending-drops lookup to find them. Its text is the wrapped
+// failure's; restoredTablesNote adds the names to the answer.
+type rollbackRestoresKeptError struct {
+	// Tables names each restored table as namespace.table.
+	Tables []string
+	Err    error
+}
+
+func (e *rollbackRestoresKeptError) Error() string { return e.Err.Error() }
+
+func (e *rollbackRestoresKeptError) Unwrap() error { return e.Err }
+
+// keepRestoresNamed wraps err, the failure to store the apply of plan, so the
+// refusal names the tables the rollback already restored. A request that
+// restored nothing gets err back unchanged.
+func (s *Service) keepRestoresNamed(plan *storage.Plan, req ApplyRequest, err error) error {
+	restored := rollbackRestoresMade(plan, req)
+	if len(restored) == 0 {
+		return err
+	}
+	tables := make([]string, 0, len(restored))
+	for _, table := range restored {
+		tables = append(tables, qualifiedRestoreName(table))
+	}
+	s.logger.Warn("rollback restored its tables from quarantine, but storing its apply failed; the tables stay restored",
+		"plan_id", plan.PlanIdentifier, "database", plan.Database, "database_type", plan.DatabaseType, "deployment", plan.Deployment,
+		"environment", req.Environment, "repo", plan.Repository, "pr", plan.PullRequest, "restored", tables, "error", err)
+	return &rollbackRestoresKeptError{Tables: tables, Err: err}
+}
+
+func qualifiedRestoreName(table *apitypes.RollbackRestore) string {
+	if table.Namespace == "" {
+		return table.Table
+	}
+	return table.Namespace + "." + table.Table
+}
+
+// withRestoredTables ends message with the tables the rollback restored
+// before err stopped its apply, when it restored any.
+func withRestoredTables(message string, err error) string {
+	kept, ok := errors.AsType[*rollbackRestoresKeptError](err)
+	if !ok {
+		return message
+	}
+	return fmt.Sprintf("%s The rollback already restored `%s` from quarantine. They stay restored, and planning the rollback again plans only the rest.",
+		endSentence(message), strings.Join(kept.Tables, "`, `"))
 }

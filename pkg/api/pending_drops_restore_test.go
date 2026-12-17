@@ -86,8 +86,11 @@ type restoreTarget struct {
 	// not answer, and stopsAnswering fails only the calls after the search.
 	unreachable    bool
 	stopsAnswering bool
-	// outdated answers the search as a data plane that predates listing.
-	outdated bool
+	// outdated answers the search as a data plane that predates listing, and
+	// restoreOutdated answers the restore as one that lists but predates
+	// restoring.
+	outdated        bool
+	restoreOutdated bool
 	// noQuarantine answers the search as a target whose engine has no
 	// quarantine.
 	noQuarantine bool
@@ -141,6 +144,9 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 	}
 	if target.unreachable || target.stopsAnswering {
 		return nil, grpcstatus.Error(grpccodes.Unavailable, "connection refused")
+	}
+	if target.restoreOutdated {
+		return nil, fmt.Errorf("restore pending drop on %s: %w", req.GetTarget(), tern.ErrPendingDropRestoreUnimplemented)
 	}
 	var copies []*ternv1.PendingDropCopy
 	for _, copied := range target.copies {

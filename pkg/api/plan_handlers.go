@@ -1816,7 +1816,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, storage.ErrActiveApplyExists) {
 			s.logger.Warn("apply blocked by active apply", "plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, activeApplyConflictMessage(err))
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, withRestoredTables(activeApplyConflictMessage(err), err))
 			return
 		}
 		if _, ok := errors.AsType[*DropTablesInUseError](err); ok {
@@ -1826,7 +1826,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		if released, ok := errors.AsType[*applyLockReleasedError](err); ok {
 			s.logger.Warn("apply rejected: the database lock it would record was released or acquired again while it was being queued; no apply was created",
 				"plan_id", req.PlanID, "database", released.Database, "environment", req.Environment, "error", released.Err)
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, rejectionMessage("apply", apitypes.ErrCodeLockChanged, err))
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, withRestoredTables(rejectionMessage("apply", apitypes.ErrCodeLockChanged, err), err))
 			return
 		}
 		if _, ok := errors.AsType[*SourcePolicyError](err); ok {
@@ -1902,7 +1902,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		if storageErr, ok := errors.AsType[*applyStorageError](err); ok {
 			s.logger.Error("apply failed: storage failure while queueing the apply",
 				append(storageErr.LogAttrs(), "environment", req.Environment, "error", err)...)
-			s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, applyStorageFailedMessage(req.PlanID))
+			s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, withRestoredTables(applyStorageFailedMessage(req.PlanID), err))
 			return
 		}
 		attrs := []any{"plan_id", req.PlanID}
@@ -1910,7 +1910,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			attrs = planErr.LogAttrs()
 		}
 		s.logger.Error("apply failed", append(attrs, "environment", req.Environment, "error", err)...)
-		s.writeError(w, http.StatusInternalServerError, applyFailureMessage(req.PlanID, err))
+		s.writeError(w, http.StatusInternalServerError, withRestoredTables(applyFailureMessage(req.PlanID, err), err))
 		return
 	}
 
@@ -3148,23 +3148,7 @@ func (s *Service) createStoredApply(
 	apply.RecordsPendingDrops = true
 	storedApplyID, err := s.storage.Applies().CreateWithGroupedOperations(ctx, apply, groups)
 	if err != nil {
-		if isRecordedLockGone(err) {
-			released := &applyLockReleasedError{Database: plan.Database, Err: err}
-			if req.LockID != nil {
-				released.NamedLockID = *req.LockID
-			}
-			return nil, 0, released
-		}
-		if isApplyCreationStorageRefusal(err) {
-			return nil, 0, fmt.Errorf("store apply and tasks: %w", err)
-		}
-		return nil, 0, &applyStorageError{
-			Operation:       "store apply and tasks",
-			Plan:            plan,
-			ApplyIdentifier: applyIdentifier,
-			Caller:          caller,
-			Err:             err,
-		}
+		return nil, 0, s.keepRestoresNamed(plan, req, applyCreationError(plan, req.LockID, apply, err))
 	}
 	apply.ID = storedApplyID
 
@@ -3184,6 +3168,29 @@ func (s *Service) createStoredApply(
 	s.logFreezeOverrideForApply(ctx, apply, caller, storage.LogEventInfo, req.freezeOverride)
 
 	return apply, storedApplyID, nil
+}
+
+// applyCreationError classifies err, the failure to store the apply of plan:
+// a lock released while the apply was queued, a refusal storage made for the
+// state of the database, or a storage failure.
+func applyCreationError(plan *storage.Plan, namedLockID *int64, apply *storage.Apply, err error) error {
+	if isRecordedLockGone(err) {
+		released := &applyLockReleasedError{Database: plan.Database, Err: err}
+		if namedLockID != nil {
+			released.NamedLockID = *namedLockID
+		}
+		return released
+	}
+	if isApplyCreationStorageRefusal(err) {
+		return fmt.Errorf("store apply and tasks: %w", err)
+	}
+	return &applyStorageError{
+		Operation:       "store apply and tasks",
+		Plan:            plan,
+		ApplyIdentifier: apply.ApplyIdentifier,
+		Caller:          apply.Caller,
+		Err:             err,
+	}
 }
 
 // MemberPlanRefusal is why apply creation refused one rollout member's own plan.
