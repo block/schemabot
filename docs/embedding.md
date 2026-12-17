@@ -8,7 +8,6 @@
 - [The embedding seam](#the-embedding-seam)
 - [Register a custom engine](#register-a-custom-engine)
 - [Resolve targets](#resolve-targets)
-- [The two routing layers](#the-two-routing-layers)
 - [The authorization boundary](#the-authorization-boundary)
 - [What you can rely on](#what-you-can-rely-on)
 
@@ -71,111 +70,31 @@ data plane needs no `github` block (AV-1 in the [safety invariants](invariants.m
 The authorizer and the target resolver have no option. Auth comes from the `auth` config, and
 the resolver comes from `target_resolver`.
 
-### A data plane in one process
+### The minimum data plane
 
-This program builds a data plane, serves the Tern service on the host's own gRPC server, and shuts
-down in the order `Run` uses. It is also in the repository as a program that builds with the rest
-of the module, [`examples/embedded-data-plane/main.go`](../examples/embedded-data-plane/main.go),
-and its comments give the reasons for each step. `TestEmbeddingDocProgramMatchesExample` fails when
-the two differ, so change both together:
+These are the calls a host makes, in order. The complete program, with signal handling, errors
+and the reason for each step, is
+[`examples/embedded-data-plane/main.go`](../examples/embedded-data-plane/main.go). It builds
+with the rest of the module, and `TestEmbeddingDocSketchMatchesExample` fails when a call below
+is missing from it.
 
 ```go
-package main
+srv, err := serve.Build(ctx, cfg, serve.WithLogger(logger)) // storage up, no listeners yet
 
-import (
-	"context"
-	"errors"
-	"log/slog"
-	"net"
-	"os"
-	"os/signal"
-	"syscall"
-	"time"
-
-	"google.golang.org/grpc"
-
-	"github.com/block/schemabot/pkg/api"
-	"github.com/block/schemabot/pkg/serve"
-	"github.com/block/schemabot/pkg/tern"
+gs := grpc.NewServer(
+	grpc.MaxRecvMsgSize(tern.DefaultMaxRecvMsgBytes),
+	grpc.ChainUnaryInterceptor(serve.RecoveryUnaryInterceptor(logger)),
+	grpc.ChainStreamInterceptor(serve.RecoveryStreamInterceptor(logger)),
 )
+err = srv.RegisterGRPC(ctx, gs)
+go gs.Serve(lis) // bind before Start
+srv.Start(bgCtx) // the operator starts claiming applies
 
-func main() {
-	if err := run(); err != nil {
-		slog.Error("data plane stopped", "error", err)
-		os.Exit(1)
-	}
-}
+// ... the host waits for its own stop signal ...
 
-func run() error {
-	// The host owns signal handling. SchemaBot installs no handler of its own here.
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-
-	cfg, err := api.LoadServerConfig()
-	if err != nil {
-		return err
-	}
-	// Build retries while storage is unreachable, so give it a context that ends
-	// when the host is told to stop.
-	srv, err := serve.Build(sigCtx, cfg, serve.WithLogger(logger))
-	if err != nil {
-		return err
-	}
-
-	// Raise the receive limit and contain handler panics. RegisterGRPC cannot do
-	// either on a server that already exists.
-	gs := grpc.NewServer(
-		grpc.MaxRecvMsgSize(tern.DefaultMaxRecvMsgBytes),
-		grpc.ChainUnaryInterceptor(serve.RecoveryUnaryInterceptor(logger)),
-		grpc.ChainStreamInterceptor(serve.RecoveryStreamInterceptor(logger)),
-	)
-	if err := srv.RegisterGRPC(sigCtx, gs); err != nil {
-		return err
-	}
-
-	// Bind before Start: the operator claims work as soon as Start returns.
-	lis, err := (&net.ListenConfig{}).Listen(sigCtx, "tcp", ":9090")
-	if err != nil {
-		return err
-	}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- gs.Serve(lis) }()
-
-	// The background work must outlive the signal, so give it a context the
-	// signal does not cancel. Close ends it, in its own order.
-	bgCtx, cancelBackground := context.WithCancel(context.WithoutCancel(sigCtx))
-	defer cancelBackground()
-	srv.Start(bgCtx)
-
-	// Stop on a signal, or when the listener fails: an operator that keeps
-	// claiming applies with no reachable endpoint helps nobody.
-	var failure error
-	select {
-	case <-sigCtx.Done():
-	case failure = <-serveErr:
-	}
-
-	// Claim no new applies while the listeners drain.
-	srv.Service().StopClaiming()
-	// Stop the host's own listeners first, within a budget.
-	drainGRPC(gs, 30*time.Second)
-	// Then end the drives and release resources.
-	return errors.Join(failure, srv.Close())
-}
-
-// drainGRPC lets in-flight RPCs finish, but never waits past the budget: a stuck
-// RPC must not keep the process from reaching Close. Run does the same.
-func drainGRPC(gs *grpc.Server, budget time.Duration) {
-	stopped := make(chan struct{})
-	go func() { defer close(stopped); gs.GracefulStop() }()
-	select {
-	case <-stopped:
-	case <-time.After(budget):
-		gs.Stop()
-	}
-}
+srv.Service().StopClaiming()
+drainGRPC(gs, 30*time.Second) // GracefulStop, then Stop once the budget runs out
+err = srv.Close()
 ```
 
 A host that also serves HTTP puts an `http.Server` around `srv.Handler()` and shuts it down before
@@ -252,6 +171,15 @@ requires exactly one discovery backend. The Etre keys are in
 [Etre inventory environment mapping](configuration.md#etre-inventory-environment-mapping) and
 [PostgreSQL Etre targets](configuration.md#postgresql-etre-targets).
 
+The control plane picks the deployment and target for a plan, and an apply and its controls keep
+the route stored with the plan, never current config
+([AZ-1](invariants.md#az-1-the-server-decides-where-a-change-runs)). The data plane resolves that
+target when the request arrives.
+
+With no `target_resolver`, `RegisterGRPC` serves the one database that has a local DSN for the
+`TERN_ENVIRONMENT` environment variable, which is required in this mode. Zero matches, or more
+than one, is a startup error.
+
 ### A resolver of your own
 
 `serve.Build` accepts no resolver as an option. `BuildResolver` is exported for a host that wants
@@ -267,29 +195,8 @@ router itself:
 4. Call `TargetRouter.Close` after `srv.Close()` returns. `SetDefaultTernClient` does not hand over
    ownership.
 
-This path skips what `Build` layers onto each client: the server's pending drops, the Spirit and
-direct execution policy, the PostgreSQL limits, the operator wake-up and the registered engines.
-The host must set those itself.
-
-## The two routing layers
-
-Two clients route requests, one on each plane. The control plane decides which deployment runs a
-change, and the data plane decides how to connect to the target.
-
-- **Control plane: `tern.RoutingClient`.** For a plan, it picks the deployment and target from
-  config. For an apply and the controls after it, it uses the deployment and target stored with
-  the plan, never current config, so a change in flight keeps the target it was planned for
-  ([AZ-1](invariants.md#az-1-the-server-decides-where-a-change-runs)).
-- **Data plane: `tern.TargetRouter`.** It resolves the opaque target through its
-  `inventory.Resolver` and keeps one client for each route. It rebuilds a client after a
-  credential change, but keeps one that owns an applying change open until that change settles
-  ([AV-2](invariants.md#av-2-outages-degrade-never-destroy),
-  [OW-3](invariants.md#ow-3-a-driver-stops-before-a-peer-may-reclaim)). It retries a read once
-  after an authentication failure, and never an apply or a control call.
-
-With no `target_resolver`, `RegisterGRPC` serves the one database that has a local DSN for the
-`TERN_ENVIRONMENT` environment variable, which is required in this mode. Zero matches, or more
-than one, is a startup error.
+On this path the host takes over the per-client settings that `Build` applies, such as pending
+drops, execution policy and registered engines.
 
 ## The authorization boundary
 
@@ -330,7 +237,7 @@ can reach it can read and change your databases, so a host that mounts it public
 
 The Tern gRPC service has no authentication of its own. Neither the HTTP `auth` configuration nor
 the recovery interceptors apply to gRPC callers, so anyone who can reach the port can submit plans
-and applies without the control-plane checks above. The program above listens on every interface
+and applies without the control-plane checks above. The example listens on every interface
 for brevity. Restrict the port to the control plane with network policy, or put it behind a
 service mesh that authenticates callers. See
 [Protect the other server connections](auth.md#protect-the-other-server-connections).
@@ -341,6 +248,5 @@ The names in this guide are the embedding surface: `serve.Build`, the `serve.Opt
 `*serve.Server` methods, `Service.EnqueueAuthorizedApply`, `tern.NewTargetRouter`,
 `tern.WithDriverCapacity`, `tern.DefaultMaxRecvMsgBytes` and the `engine.Engine` interface.
 SchemaBot is pre-1.0 and its version number is not a semver promise, so read the release notes
-before you upgrade. Code that this guide describes carries a comment that names it, which is how
-a change to that code updates the guide in the same PR. See
+before you upgrade. See
 [What the version number means](release.md#what-the-version-number-means).

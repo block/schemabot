@@ -128,4 +128,4 @@ Use `deploy/aws/scripts/setup-test-repo.sh` to push this layout to a test repo.
 `embedded-data-plane/main.go` runs SchemaBot as a data plane inside a Go program: it builds the
 server with `serve.Build`, serves the Tern service on its own gRPC server, and shuts down in order.
 It builds with the rest of the module. [Embedding SchemaBot](../docs/embedding.md) walks through it,
-and `TestEmbeddingDocProgramMatchesExample` keeps the two identical.
+and `TestEmbeddingDocSketchMatchesExample` checks that every call its sketch names is made here.
