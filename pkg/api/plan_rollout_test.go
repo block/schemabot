@@ -498,8 +498,9 @@ func TestRolloutLintMergeNamesTheTargetsWhoseLiveSchemaRaisedAFinding(t *testing
 	invalid := &ternv1.LintViolation{Table: "events", Message: "Invalid index `public.events_name_key` is not in any schema file, so this plan leaves it in place.",
 		Linter: presentation.LinterInvalidIndexUndeclared, Severity: "warning", Namespace: "public"}
 	var unchanged rolloutLintMerge
-	unchanged.add("eu/app-001", DeploymentRollupEntry{})
-	unchanged.add("eu/app-002", DeploymentRollupEntry{LintViolations: []*ternv1.LintViolation{invalid}})
+	unchanged.add("eu/app-001", DeploymentRollupEntry{}, DeploymentRollupEntry{})
+	invalidOnly := DeploymentRollupEntry{LintViolations: []*ternv1.LintViolation{invalid}}
+	unchanged.add("eu/app-002", invalidOnly, invalidOnly)
 
 	results := unchanged.results()
 	require.Len(t, results, 1)
@@ -508,8 +509,9 @@ func TestRolloutLintMergeNamesTheTargetsWhoseLiveSchemaRaisedAFinding(t *testing
 	withWork := tern.ChangeSet{Changes: []*ternv1.SchemaChange{{Namespace: "public", TableChanges: []*ternv1.TableChange{{TableName: "users", Ddl: "ALTER TABLE users ADD COLUMN email text"}}}}}
 	planned := &ternv1.LintViolation{Table: "users", Message: "Column `email` has no index", Linter: "missing_index", Severity: "warning", Namespace: "public"}
 	var mixed rolloutLintMerge
-	mixed.add("eu/app-001", DeploymentRollupEntry{ChangeSet: withWork, LintViolations: []*ternv1.LintViolation{planned, invalid}})
-	mixed.add("eu/app-002", DeploymentRollupEntry{})
+	both := DeploymentRollupEntry{ChangeSet: withWork, LintViolations: []*ternv1.LintViolation{planned, invalid}}
+	mixed.add("eu/app-001", both, both)
+	mixed.add("eu/app-002", DeploymentRollupEntry{}, DeploymentRollupEntry{})
 
 	results = mixed.results()
 	require.Len(t, results, 2)
