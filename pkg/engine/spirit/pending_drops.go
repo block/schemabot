@@ -99,9 +99,10 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 	// landed the source table still exists and is quarantined again under a
 	// new destination; if it landed the recorded copy exists and the replay
 	// skips the table. A new destination is added to the record rather than
-	// replacing it, because the abandoned RENAME can still be queued on the
-	// server when the replay records its own, and then lands at the older
-	// destination while the replay's RENAME finds no table.
+	// replacing it, so a retry never loses the destination of a RENAME that
+	// may yet land. A move holds the cleanup lock until its RENAME ends, so
+	// the replay's record waits for an abandoned RENAME on the same server to
+	// finish, and the earlier destination stays recorded in case it landed.
 	moved, err := pendingdrops.Destinations(tables, time.Now())
 	if err != nil {
 		return fmt.Errorf("quarantine DROP TABLE targets: %w", err)
@@ -110,28 +111,29 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 		e.recordQuarantinedDrop(table)
 	}
 	// The durable record follows the same rule as the one in memory: it is
-	// written before the RENAME. A drop that cannot record which apply moved
-	// the table does not run, so no copy lands in pending drops that a later
-	// attempt cannot recognize as its own.
+	// written before the RENAME, under the same hold of the server's cleanup
+	// lock. A drop that cannot record which apply moved the table does not
+	// run, so no copy lands in pending drops that a later attempt cannot
+	// recognize as its own, and a drop a settle has fenced renames nothing.
+	applyIdentifier := ""
 	if running := e.runningDropIdentity(); running != nil {
-		applyIdentifier := running.applyIdentifier
+		applyIdentifier = running.ApplyIdentifier
 		for i := range moved {
-			moved[i].DropID = running.dropID(moved[i].SchemaName, moved[i].TableName)
+			moved[i].DropID = running.DropID(moved[i].SchemaName, moved[i].TableName)
 		}
-		recorded, err := pendingdrops.RecordQuarantines(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now())
-		if err != nil {
-			return fmt.Errorf("record which apply quarantines the DROP TABLE targets before moving them: %w", err)
-		}
-		// The same destinations, each with the drop identifier its record
-		// carries.
-		moved = recorded
 	} else {
 		e.changeLogger().Debug("schema change names no apply; the quarantine is recorded in this process only and a replay in another process will not recognize the copies",
 			"database", database,
 			"tables", quarantinedSourceTables(moved),
 		)
 	}
-	if err := pendingdrops.MoveTablesTo(ctx, db, e.changeLogger(), moved); err != nil {
+	recorded, err := pendingdrops.Quarantine(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now())
+	if recorded != nil {
+		// The same destinations, each with the drop identifier its record
+		// carries.
+		moved = recorded
+	}
+	if err != nil {
 		// ER_NO_SUCH_TABLE is what the RENAME returns when a source table is
 		// gone by the time the server runs it.
 		if !mysqlerr.Is(err, mysqlerr.NoSuchTable) {
@@ -155,6 +157,7 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 		// to the copy that holds its rows.
 		e.emitTableLog(table.TableName, quarantinedLogLine(table))
 		metrics.RecordPendingDropMoved(ctx, table.SchemaName)
+		e.recordMovedCopy(table)
 	}
 	return nil
 }
@@ -232,6 +235,7 @@ func (e *Engine) resolveOvertakenQuarantine(ctx context.Context, db *sql.DB, mov
 		e.emitTableLog(prior.TableName,
 			fmt.Sprintf("table `%s`.`%s` already quarantined as `%s`.`%s` earlier in this schema change; recoverable until the pending drops retention period expires",
 				prior.SchemaName, prior.TableName, prior.QuarantineSchema, prior.QuarantineTable))
+		e.recordMovedCopy(prior)
 	}
 	return nil
 }
@@ -283,6 +287,7 @@ func (e *Engine) resolveMissingDropTarget(ctx context.Context, db *sql.DB, targe
 		e.emitTableLog(target.table,
 			fmt.Sprintf("table already quarantined as `%s`.`%s` earlier in this schema change; nothing left to quarantine",
 				prior.QuarantineSchema, prior.QuarantineTable))
+		e.recordMovedCopy(prior)
 		return nil
 	}
 	if ifExists {
@@ -328,6 +333,60 @@ func (e *Engine) recordQuarantinedDrop(table pendingdrops.QuarantinedTable) {
 	rm.quarantinedDrops[key] = append(rm.quarantinedDrops[key], table)
 }
 
+// recordMovedCopy adds a copy known to hold a dropped table's data to the
+// copies the running schema change reports, once per quarantine table. A copy
+// read back from the quarantine log carries no drop ID, so it gets the one the
+// running schema change derives, which is the ID its record was written with.
+func (e *Engine) recordMovedCopy(table pendingdrops.QuarantinedTable) {
+	dropID := table.DropID
+	if dropID == "" {
+		if running := e.runningDropIdentity(); running != nil {
+			dropID = running.DropID(table.SchemaName, table.TableName)
+		}
+	}
+	moved := engine.MovedCopy{
+		SourceNamespace:     table.SchemaName,
+		SourceTable:         table.TableName,
+		QuarantineNamespace: table.QuarantineSchema,
+		QuarantineTable:     table.QuarantineTable,
+		DropID:              dropID,
+	}
+	if quarantinedAt, ok := pendingdrops.ParseTimestamp(table.QuarantineTable); ok {
+		moved.QuarantinedAt = quarantinedAt
+	} else {
+		e.logger.Warn("moved copy name carries no quarantine time; its pending drop is recorded without one",
+			"database", table.SchemaName,
+			"table", table.TableName,
+			"quarantine_table", table.QuarantineTable,
+		)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rm := e.runningSchemaChange
+	if rm == nil {
+		// Only a concurrent Drain clears the tracked change while a
+		// quarantine is in flight. The copy is in place and in the
+		// quarantine log; only this attempt's report of it is lost.
+		e.logger.Warn("no running schema change to report the moved copy on; the copy stays in pending drops but this attempt's progress does not list it",
+			"database", moved.SourceNamespace,
+			"table", moved.SourceTable,
+			"quarantine_table", moved.QuarantineTable,
+		)
+		return
+	}
+	for _, existing := range rm.movedCopies {
+		if existing.QuarantineNamespace == moved.QuarantineNamespace && existing.QuarantineTable == moved.QuarantineTable {
+			e.logger.Debug("moved copy already reported by this schema change",
+				"database", moved.SourceNamespace,
+				"table", moved.SourceTable,
+				"quarantine_table", moved.QuarantineTable,
+			)
+			return
+		}
+	}
+	rm.movedCopies = append(rm.movedCopies, moved)
+}
+
 // recordedQuarantines returns every destination recorded for target by the
 // running schema change: the target's quarantine log for its apply first, then
 // the in-memory record, without repeating a destination both hold. A log that
@@ -358,47 +417,23 @@ func (e *Engine) recordedQuarantines(ctx context.Context, db *sql.DB, target dro
 // to, or "" when there is none or it names no apply.
 func (e *Engine) runningApplyIdentifier() string {
 	if running := e.runningDropIdentity(); running != nil {
-		return running.applyIdentifier
+		return running.ApplyIdentifier
 	}
 	return ""
 }
 
-// dropIdentity is what a schema change derives its quarantined tables' drop
-// IDs from: the apply as the control plane that admitted it names it, and the
-// schema repository's name for each physical schema, both the same on every
-// target of the apply.
-type dropIdentity struct {
-	applyIdentifier       string
-	originApplyIdentifier string
-	canonicalSchemas      map[string]string
-}
-
-// dropID returns the drop ID of the schema's table. The origin is
-// applyIdentifier itself when the control plane named none, as when one
-// server admits and drives the apply.
-func (d *dropIdentity) dropID(schemaName, tableName string) string {
-	origin := d.originApplyIdentifier
-	if origin == "" {
-		origin = d.applyIdentifier
-	}
-	if canonical, ok := d.canonicalSchemas[schemaName]; ok {
-		schemaName = canonical
-	}
-	return engine.PendingDropID(origin, schemaName, tableName)
-}
-
 // runningDropIdentity returns the drop identity of the running schema change,
 // or nil when there is none or it names no apply.
-func (e *Engine) runningDropIdentity() *dropIdentity {
+func (e *Engine) runningDropIdentity() *engine.DropIdentity {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.runningSchemaChange == nil || e.runningSchemaChange.applyIdentifier == "" {
 		return nil
 	}
-	return &dropIdentity{
-		applyIdentifier:       e.runningSchemaChange.applyIdentifier,
-		originApplyIdentifier: e.runningSchemaChange.originApplyIdentifier,
-		canonicalSchemas:      e.runningSchemaChange.canonicalSchemas,
+	return &engine.DropIdentity{
+		ApplyIdentifier:       e.runningSchemaChange.applyIdentifier,
+		OriginApplyIdentifier: e.runningSchemaChange.originApplyIdentifier,
+		CanonicalSchemas:      e.runningSchemaChange.canonicalSchemas,
 	}
 }
 

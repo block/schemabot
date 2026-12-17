@@ -3,8 +3,8 @@
 //
 // Instead of executing DROP TABLE, the Spirit engine renames a MySQL table
 // into a _pending_drops database with a timestamp prefix. The table keeps its
-// data and can be recovered with a manual RENAME TABLE until the cleaner
-// removes it after the retention period.
+// data and can be recovered with a manual RENAME TABLE until the control
+// plane drops it after the retention period.
 //
 // A PostgreSQL table is quarantined in a schema of its own instead, named by
 // QuarantineSchemaName, so it keeps its own name and the names of the indexes
@@ -27,7 +27,7 @@ const (
 	Database = "_pending_drops"
 
 	// DefaultRetention is how long quarantined tables are kept before the
-	// cleaner drops them permanently.
+	// control plane drops them permanently.
 	DefaultRetention = 7 * 24 * time.Hour
 
 	// QuarantineSchemaPrefix starts the name of every PostgreSQL quarantine
@@ -70,7 +70,7 @@ var (
 
 // TableName returns the quarantine table name for a dropped table, capped at
 // MySQL's 64-character limit. The timestamp prefix is UTC and records when the
-// table was quarantined so the cleaner can compute its age from the name alone.
+// table was quarantined so its age can be read from the name alone.
 // ParseTimestamp reads the prefix back as UTC, so both sides agree on the
 // instant regardless of the server's local time zone.
 //
@@ -108,11 +108,11 @@ func QuarantineSchemaName(schemaName, tableName string, now time.Time, attempt i
 // ParseQuarantineSchemaTimestamp extracts the quarantine time from a schema
 // name produced by QuarantineSchemaName. It returns false for a name that
 // does not start with QuarantineSchemaPrefix followed by a valid timestamp
-// prefix; the cleaner must never drop such a schema, since its age, and
-// whose it is, are unknown. A name that parses is not proof on its own that
+// prefix; SchemaBot must never drop such a schema, since its age, and whose
+// it is, are unknown. A name that parses is not proof on its own that
 // SchemaBot made the schema: quarantine schemas sit among the target's own
-// schemas, so a user schema can carry such a name. A cleaner drops a schema
-// only when SchemaBot's quarantine record also names it.
+// schemas, so a user schema can carry such a name. A schema is dropped only
+// when SchemaBot's quarantine record also names it.
 func ParseQuarantineSchemaTimestamp(name string) (time.Time, bool) {
 	rest, ok := strings.CutPrefix(name, QuarantineSchemaPrefix)
 	if !ok {
@@ -163,7 +163,7 @@ func disambiguatedName(prefix, schemaName, tableName string, attempt int, limit 
 
 // ParseTimestamp extracts the quarantine time from a table name produced by
 // TableName. It returns false for names that do not carry a valid timestamp
-// prefix; the cleaner must never drop those tables because their age is
+// prefix; SchemaBot must never drop those tables because their age is
 // unknown.
 func ParseTimestamp(name string) (time.Time, bool) {
 	if len(name) < timestampLen {
@@ -197,3 +197,11 @@ func allASCIIDigits(s string) bool {
 	}
 	return true
 }
+
+// serverLockName is the pending drops lock, one name for the whole server.
+// The pending drops database belongs to the server, not to any one SchemaBot
+// database, so every move, restore, drop, and prune on the server takes this
+// one lock, as does the cleaner of a SchemaBot release that still runs one. A
+// MySQL named lock is held across the whole server, so the name needs no
+// server in it.
+const serverLockName = "schemabot_pending_drops"

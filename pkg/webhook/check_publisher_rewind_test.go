@@ -95,6 +95,7 @@ func TestAggregateRecomputeOnConcludedRunReusesItWhenStillCompleted(t *testing.T
 	}
 	h, mux, client := newFoldHandler(t, nonAggregateConfig(), store)
 	serveHeadSHA(t, mux, "abc123")
+	servePRWithoutSchemaFiles(t, mux)
 	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "abc123", ghclient.CheckRunResult{
 		ID: 555, Name: aggregateCheckName,
 		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired,
@@ -204,6 +205,7 @@ func TestAggregateFoldAdoptsNewestCheckRun(t *testing.T) {
 	}
 	h, mux, client := newFoldHandler(t, nonAggregateConfig(), store)
 	serveHeadSHA(t, mux, "abc123")
+	servePRWithoutSchemaFiles(t, mux)
 	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "abc123",
 		ghclient.CheckRunResult{
 			ID: 555, Name: aggregateCheckName,

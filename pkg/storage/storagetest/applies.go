@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,6 +89,113 @@ func TestApplies(t *testing.T, h Harness) {
 		}, pin))
 		_, err = store.Applies().Create(ctx, rollbackApply("apply_forward", "forward-plan"))
 		require.NoError(t, err)
+	})
+
+	// An apply created against a lock's pending plan pin records that pin, so
+	// a later attempt of the command that pinned the plan can ask whether it
+	// already created its apply. Each create path records it; the lookup
+	// finds only applies made on that lock against that pin, and never an
+	// apply created without an expected pin.
+	t.Run("GetByLockAndPendingPlan_FindsAppliesCreatedAgainstThePin", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		const owner = "org/repo#124"
+		acquire := func(database, pin, observed string) *storage.Lock {
+			t.Helper()
+			require.NoError(t, store.Locks().AcquireIfPendingPlanID(ctx, &storage.Lock{
+				DatabaseName:  database,
+				DatabaseType:  storage.DatabaseTypeMySQL,
+				Repository:    "org/repo",
+				PullRequest:   124,
+				Owner:         owner,
+				PendingPlanID: pin,
+			}, observed))
+			lock, err := store.Locks().Get(ctx, database, storage.DatabaseTypeMySQL)
+			require.NoError(t, err)
+			require.NotNil(t, lock)
+			return lock
+		}
+		pinnedApply := func(id, database, environment, pin string) *storage.Apply {
+			return &storage.Apply{
+				ApplyIdentifier:       id,
+				ExpectedLockOwner:     owner,
+				ExpectedPendingPlanID: pin,
+				PlanID:                30,
+				Database:              database,
+				DatabaseType:          storage.DatabaseTypeMySQL,
+				Repository:            "org/repo",
+				PullRequest:           124,
+				Environment:           environment,
+				Deployment:            "default",
+				Engine:                storage.EngineSpirit,
+				State:                 state.Apply.Pending,
+			}
+		}
+		identifiers := func(applies []*storage.Apply) []string {
+			ids := make([]string, 0, len(applies))
+			for _, apply := range applies {
+				ids = append(ids, apply.ApplyIdentifier)
+			}
+			return ids
+		}
+
+		ordersLock := acquire("pin_lookup_orders", "plan-p1", "")
+		_, err := store.Applies().Create(ctx, pinnedApply("apply_pin_p1", "pin_lookup_orders", "staging", "plan-p1"))
+		require.NoError(t, err)
+		_, err = store.Applies().Create(ctx, &storage.Apply{
+			ApplyIdentifier: "apply_no_pin",
+			LockID:          ordersLock.ID,
+			PlanID:          31,
+			Database:        "pin_lookup_orders",
+			DatabaseType:    storage.DatabaseTypeMySQL,
+			Repository:      "org/repo",
+			PullRequest:     124,
+			Environment:     "sandbox",
+			Deployment:      "default",
+			Engine:          storage.EngineSpirit,
+			State:           state.Apply.Pending,
+		})
+		require.NoError(t, err)
+
+		acquire("pin_lookup_orders", "plan-p2", "plan-p1")
+		_, err = store.Applies().CreateWithTasks(ctx, pinnedApply("apply_pin_p2", "pin_lookup_orders", "production", "plan-p2"), nil)
+		require.NoError(t, err)
+
+		usersLock := acquire("pin_lookup_users", "plan-p1", "")
+		require.NotEqual(t, ordersLock.ID, usersLock.ID)
+		_, err = store.Applies().Create(ctx, pinnedApply("apply_users_p1", "pin_lookup_users", "staging", "plan-p1"))
+		require.NoError(t, err)
+
+		found, err := store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_pin_p1"}, identifiers(found),
+			"the lock's apply against plan-p1, not its unpinned apply, its plan-p2 apply, or another lock's plan-p1 apply")
+		require.Len(t, found, 1)
+		assert.Equal(t, ordersLock.ID, found[0].LockID)
+		assert.Equal(t, "pin_lookup_orders", found[0].Database)
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p2")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_pin_p2"}, identifiers(found), "CreateWithTasks records the pin too")
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, usersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_users_p1"}, identifiers(found))
+
+		// A second apply against the same pin comes back first, so a caller
+		// that takes the first row takes the newest.
+		_, err = store.Applies().Create(ctx, pinnedApply("apply_users_p1_again", "pin_lookup_users", "production", "plan-p1"))
+		require.NoError(t, err)
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, usersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_users_p1_again", "apply_users_p1"}, identifiers(found), "newest first")
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p3")
+		require.NoError(t, err)
+		assert.Empty(t, found, "no apply was created against a pin the lock never held")
+
+		_, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "")
+		require.Error(t, err, "no apply records an empty pin, so the lookup refuses one")
 	})
 
 	t.Run("IdentityKeys_AreCaseInsensitive", func(t *testing.T) {
@@ -1597,6 +1705,146 @@ func TestApplies(t *testing.T, h Harness) {
 		}
 	})
 
+	// A single-operation drive completes its schema change on region-a and
+	// records the outcome on the apply. The operation row settles in the same
+	// write, so a follow-up apply on region-a is admitted at once instead of
+	// being refused while the drive is still returning. The sequential drive
+	// writes the apply directly and the grouped drive through the projection;
+	// both settle the operation.
+	t.Run("Update_SettlesTheDrivenOperationWithItsCompletedApply", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			complete func(ctx context.Context, store storage.Storage, apply *storage.Apply)
+		}{
+			{name: "direct", complete: func(ctx context.Context, store storage.Storage, apply *storage.Apply) {
+				apply.State = state.Apply.Completed
+				require.NoError(t, store.Applies().Update(ctx, apply))
+			}},
+			{name: "projection", complete: func(ctx context.Context, store storage.Storage, apply *storage.Apply) {
+				now := time.Now()
+				swapped, err := store.Applies().UpdateDerivedState(ctx, apply.ID, apply.State, state.Apply.Completed, "", apply.StartedAt, &now)
+				require.NoError(t, err)
+				require.True(t, swapped)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				store := h.NewStorage(t)
+				lock := CreateLock(t, store, "apply_settles_op_db", storage.DatabaseTypeMySQL)
+				apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_settles_op", 9320)
+
+				tc.complete(driveCtx, store, apply)
+
+				settled, err := store.ApplyOperations().Get(ctx, op.ID)
+				require.NoError(t, err)
+				require.NotNil(t, settled)
+				assert.Equal(t, state.ApplyOperation.Completed, settled.State, "the operation settles with its apply")
+				assert.NotNil(t, settled.CompletedAt, "a settled operation records when it finished")
+				assert.Equal(t, op.LeaseToken, settled.LeaseToken, "the drive still holds the operation it settled")
+
+				require.NoError(t, createApplyOnDeployment(t, store, lock, "apply_settles_op_follow_up", 9321, "region-a"),
+					"a follow-up apply on the deployment is admitted once the apply is completed")
+
+				require.NoError(t, store.ApplyOperations().MarkCompleted(driveCtx, op.ID),
+					"the drive's own later write of the outcome stays idempotent")
+			})
+		}
+	})
+
+	// The operation is stored with its own completed state whatever spelling
+	// of completed the projection was given, so it reads as settled.
+	t.Run("UpdateDerivedState_SettlesTheOperationAsCompletedWhateverTheSpelling", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "apply_settles_spelling_db", storage.DatabaseTypeMySQL)
+		apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_settles_spelling", 9328)
+
+		now := time.Now()
+		swapped, err := store.Applies().UpdateDerivedState(driveCtx, apply.ID, apply.State, strings.ToUpper(state.Apply.Completed), "", apply.StartedAt, &now)
+		require.NoError(t, err)
+		require.True(t, swapped)
+
+		settled, err := store.ApplyOperations().Get(ctx, op.ID)
+		require.NoError(t, err)
+		require.NotNil(t, settled)
+		assert.Equal(t, state.ApplyOperation.Completed, settled.State, "the operation is stored with its own completed state")
+	})
+
+	// A failed or cancelled apply can be recorded while its engine is still
+	// being halted, so its operation stays in progress, and its deployment
+	// reserved, until the drive records the operation's own outcome.
+	t.Run("Update_KeepsTheDrivenOperationOfAnApplyThatDidNotComplete", func(t *testing.T) {
+		for _, outcome := range []string{state.Apply.Failed, state.Apply.Cancelled, state.Apply.Stopped} {
+			t.Run(outcome, func(t *testing.T) {
+				ctx := t.Context()
+				store := h.NewStorage(t)
+				lock := CreateLock(t, store, "apply_keeps_op_db", storage.DatabaseTypeMySQL)
+				apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_keeps_op", 9325)
+
+				apply.State = outcome
+				apply.ErrorMessage = "copy of orders failed"
+				require.NoError(t, store.Applies().Update(driveCtx, apply))
+
+				untouched, err := store.ApplyOperations().Get(ctx, op.ID)
+				require.NoError(t, err)
+				require.NotNil(t, untouched)
+				assert.Equal(t, state.ApplyOperation.Running, untouched.State, "the operation waits for the drive to record its outcome")
+				assert.Nil(t, untouched.CompletedAt)
+				if outcome != state.Apply.Stopped {
+					require.ErrorIs(t, createApplyOnDeployment(t, store, lock, "apply_keeps_op_follow_up", 9326, "region-a"), storage.ErrActiveApplyExists,
+						"the deployment stays reserved until the operation settles")
+				}
+			})
+		}
+	})
+
+	// A rollout member holds only its operation lease. Its projection of the
+	// parent leaves the operation row to the member's own outcome write.
+	t.Run("UpdateDerivedState_LeavesARolloutMembersOperation", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "apply_member_op_db", storage.DatabaseTypeMySQL)
+		apply, op, _ := createDrivenSingleOperationApply(t, store, lock, "apply_member_op", 9327)
+		memberCtx := storage.WithOperationLease(ctx, storage.OperationLease{ApplyID: apply.ID, OperationID: op.ID, Owner: op.LeaseOwner, Token: op.LeaseToken})
+
+		now := time.Now()
+		swapped, err := store.Applies().UpdateDerivedState(memberCtx, apply.ID, apply.State, state.Apply.Completed, "", apply.StartedAt, &now)
+		require.NoError(t, err)
+		require.True(t, swapped)
+
+		untouched, err := store.ApplyOperations().Get(ctx, op.ID)
+		require.NoError(t, err)
+		require.NotNil(t, untouched)
+		assert.Equal(t, state.ApplyOperation.Running, untouched.State, "a member's projection leaves its operation to the member's own write")
+	})
+
+	// A drive that lost its operation lease records the apply's outcome. The
+	// apply write lands under the apply lease, but the operation row belongs to
+	// whoever holds it now, so it is left as it was and keeps its deployment
+	// reserved until that holder settles it.
+	t.Run("Update_LeavesAnOperationTheDriveNoLongerHolds", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "apply_lost_op_lease_db", storage.DatabaseTypeMySQL)
+		apply, op, driveCtx := createDrivenSingleOperationApply(t, store, lock, "apply_lost_op_lease", 9322)
+		staleCtx := storage.WithOperationLease(driveCtx, storage.OperationLease{ApplyID: apply.ID, OperationID: op.ID, Owner: op.LeaseOwner, Token: "stale-token"})
+
+		apply.State = state.Apply.Completed
+		require.NoError(t, store.Applies().Update(staleCtx, apply))
+
+		stored, err := store.Applies().Get(ctx, apply.ID)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, state.Apply.Completed, stored.State, "the apply lease authorizes the apply write")
+		untouched, err := store.ApplyOperations().Get(ctx, op.ID)
+		require.NoError(t, err)
+		require.NotNil(t, untouched)
+		assert.Equal(t, state.ApplyOperation.Running, untouched.State, "an operation the drive no longer holds is left to its holder")
+		assert.Nil(t, untouched.CompletedAt)
+		require.ErrorIs(t, createApplyOnDeployment(t, store, lock, "apply_lost_op_lease_follow_up", 9323, "region-a"), storage.ErrActiveApplyExists,
+			"the unsettled operation keeps its deployment reserved")
+	})
+
 	// A driver claims a rollout's operation and then loses it, so the operation
 	// is left running with its lease handed back and its heartbeat stale. Its
 	// parent records failed in the meantime. The deployment stays reserved: the
@@ -2507,6 +2755,10 @@ func TestApplies(t *testing.T, h Harness) {
 			_, err := store.GetByLock(t.Context(), 1)
 			return err
 		},
+		"GetByLockAndPendingPlan_DBError": func(t *testing.T, store storage.ApplyStore) error {
+			_, err := store.GetByLockAndPendingPlan(t.Context(), 1, "plan-p1")
+			return err
+		},
 		"GetByDatabase_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			_, err := store.GetByDatabase(t.Context(), "db", storage.DatabaseTypeMySQL, "staging")
 			return err
@@ -2663,6 +2915,34 @@ func createStaleRunningApplyWithOperation(t *testing.T, store storage.Storage, l
 	require.NoError(t, err)
 	require.True(t, released)
 	return claimed, op
+}
+
+// createDrivenSingleOperationApply creates a production apply on region-a with
+// one operation, claims both the way a single-operation drive does, and
+// returns them with a context carrying both leases.
+func createDrivenSingleOperationApply(t *testing.T, store storage.Storage, lock *storage.Lock, identifier string, planID int64) (*storage.Apply, *storage.ApplyOperation, context.Context) {
+	t.Helper()
+	ctx := t.Context()
+	apply := CreateApplyWithStateEnvDeployment(t, store, lock, identifier, planID, state.Apply.Pending, "production", "region-a")
+	operationID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{ApplyID: apply.ID, Deployment: "region-a", OperationKey: "schema"})
+	require.NoError(t, err)
+
+	op, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a")
+	require.NoError(t, err)
+	require.NotNil(t, op, "the pending operation under an active parent must be claimable")
+	require.Equal(t, operationID, op.ID)
+	claimed, err := store.Applies().ClaimApplyByID(ctx, apply.ID, "driver-a")
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "a pending apply with an operation row must be claimable")
+
+	stored, err := store.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	claimed.State = stored.State
+
+	driveCtx := storage.WithApplyLease(ctx, claimed.Lease())
+	driveCtx = storage.WithOperationLease(driveCtx, storage.OperationLease{ApplyID: apply.ID, OperationID: op.ID, Owner: op.LeaseOwner, Token: op.LeaseToken})
+	return claimed, op, driveCtx
 }
 
 // createApplyOnDeployment creates a pending production apply on one deployment of

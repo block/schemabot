@@ -198,9 +198,13 @@ func RecordPlan(ctx context.Context, repo, database, deployment, environment, st
 // "guard_error" (apply-ownership lookup failed, comment left untouched fail
 // closed — investigate storage), "minimize_error" / "delete_error" (the
 // GitHub call failed; retried on the next supersede — investigate GitHub API
-// health), "minimize_mark_error" / "delete_mark_error" (GitHub succeeded but
-// the storage mark failed; the next supersede retries the mark idempotently —
-// investigate storage).
+// health), "minimize_mark_error" (GitHub succeeded but the storage mark
+// failed; the next supersede retries the mark idempotently — investigate
+// storage), "delete_mark_error" (the storage mark made before the GitHub
+// delete failed, so nothing was deleted and the comment was minimized —
+// investigate storage), "delete_unmark_error" (the mark could not be cleared
+// for a comment that stays on the timeline, so it was minimized or keeps both
+// marks — investigate storage).
 func RecordPlanCommentRetirement(ctx context.Context, repo, outcome string) {
 	addCounter(ctx, "schemabot.plan_comment_retirement.total",
 		"Total number of superseded plan-comment retirement attempts by outcome", "{comment}",
@@ -1629,6 +1633,7 @@ const (
 	GitHubOperationListIssueTimeline             = "list_issue_timeline"
 	GitHubOperationListMatchingRefs              = "list_matching_refs"
 	GitHubOperationListPRFiles                   = "list_pr_files"
+	GitHubOperationListPullRequestCommits        = "list_pull_request_commits"
 	GitHubOperationListPullRequests              = "list_pull_requests"
 	GitHubOperationListPullRequestsForCommit     = "list_pull_requests_for_commit"
 	GitHubOperationListReviews                   = "list_reviews"
@@ -1853,6 +1858,7 @@ func isKnownGitHubOperation(operation string) bool {
 		GitHubOperationListIssueTimeline,
 		GitHubOperationListMatchingRefs,
 		GitHubOperationListPRFiles,
+		GitHubOperationListPullRequestCommits,
 		GitHubOperationListPullRequests,
 		GitHubOperationListPullRequestsForCommit,
 		GitHubOperationListReviews,
@@ -2660,51 +2666,6 @@ func RecordDirectExecution(ctx context.Context, database, outcome string) {
 		attribute.String("database", database),
 		attribute.String("outcome", outcome),
 		EnvironmentAttribute(""),
-	)
-}
-
-// RecordPendingDropsCleanupDropped increments the counter for expired
-// quarantined tables permanently dropped by the pending drops cleaner.
-func RecordPendingDropsCleanupDropped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_dropped_total",
-		"Total number of expired quarantined tables dropped by the pending drops cleaner", "{table}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupSkipped increments the counter for quarantined
-// tables the cleaner skipped because their names carry no valid timestamp
-// prefix. A sustained nonzero rate means tables are accumulating that an
-// operator must inspect and remove manually.
-func RecordPendingDropsCleanupSkipped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_skipped_total",
-		"Total number of quarantined tables skipped by the cleaner due to unparseable names", "{table}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupLockSkipped increments the counter for cleanup
-// passes skipped because another SchemaBot instance owns the per-target
-// advisory lock.
-func RecordPendingDropsCleanupLockSkipped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_lock_skipped_total",
-		"Total number of pending drops cleanup target passes skipped because another instance held the cleanup lock", "{pass}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupError increments the counter for pending drops
-// cleanup failures. Failed targets and tables are retried on the next cleanup
-// pass.
-func RecordPendingDropsCleanupError(ctx context.Context, database, environment, reason string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_errors_total",
-		"Total number of pending drops cleanup failures", "{error}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-		attribute.String("reason", reason),
 	)
 }
 

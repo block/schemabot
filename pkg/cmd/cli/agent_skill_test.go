@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/cmd/commands"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/webhook"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
@@ -180,10 +183,11 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("never posts a production command", func(t *testing.T) {
-		production := markdownSection(t, policy, "## Production: never post")
-		assert.Contains(t, production, "Never post a production command")
-		assert.Contains(t, skill, "**Production: never post.**")
+	t.Run("hands over production unless the database opted in", func(t *testing.T) {
+		production := markdownSection(t, policy, "## Production: hand over unless the database opted in")
+		assert.Contains(t, production, "Hand the human the exact production command and stop")
+		assert.Contains(t, production, "an `apply` that the database's [agent policy](#the-databases-agent-policy) allows in production")
+		assert.Contains(t, skill, "**Production: hand over unless the database opted in.**")
 	})
 
 	t.Run("never posts an unsafe, skip-revert, override, or forced command", func(t *testing.T) {
@@ -210,6 +214,24 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 		assert.Contains(t, other, "treat anything you cannot confirm as shared")
 	})
 
+	t.Run("follows the database's agent policy", func(t *testing.T) {
+		agentPolicy := markdownSection(t, policy, "## The database's agent policy")
+		assert.Contains(t, agentPolicy, "from the repository's default branch, never from the PR")
+		assert.Contains(t, agentPolicy, "An approval of an earlier commit doesn't count")
+		assert.Contains(t, agentPolicy, "if no required check is left once SchemaBot's are set aside, the condition does not hold")
+		assert.Contains(t, agentPolicy, "it takes effect once that PR merges")
+		assert.Contains(t, agentPolicy, "Don't add it or widen it on your own")
+		assert.Contains(t, agentPolicy, "The policy decides `apply` only")
+		assert.Contains(t, agentPolicy, "warn the user and ask if they are sure")
+		assert.Contains(t, agentPolicy, "no production command other than an `apply` the policy allows")
+		assert.Contains(t, agentPolicy, "If the user says they post every command themselves, that wins over the policy")
+		for _, condition := range schema.AgentApplyConditions() {
+			assert.Contains(t, agentPolicy, "**`"+condition+"`**",
+				"schemabot.yaml accepts the agents.apply.when condition %q, so the command policy must say how an agent checks it", condition)
+		}
+		assert.Contains(t, skill, "`agents.apply`")
+	})
+
 	t.Run("stops when SchemaBot refuses", func(t *testing.T) {
 		refused := markdownSection(t, policy, "## When SchemaBot blocks or refuses a change")
 		assert.Contains(t, refused, "Never get past a refusal by repeating the command, adding a flag, or trying another environment")
@@ -228,6 +250,25 @@ func TestAgentSkillCommandPolicy(t *testing.T) {
 	})
 }
 
+// An agent that changes a schemabot.yaml needs to know what each key does and
+// when it may touch it, and the file is parsed strictly, so a key the skill
+// leaves out is one an agent guesses at. Every key the CLI accepts must have a
+// row in the skill's schemabot.yaml reference.
+func TestAgentSkillExplainsEverySchemabotYAMLKey(t *testing.T) {
+	reference := readSkillFile(t, "references/schemabot-yaml.md")
+	keys := markdownSection(t, reference, "## The keys")
+	config := reflect.TypeFor[commands.CLIConfig]()
+	for field := range config.Fields() {
+		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		assert.Contains(t, keys, "| `"+name+"` |",
+			"schemabot.yaml accepts %q, so the skill's schemabot.yaml reference must say what it does and when an agent may change it", name)
+	}
+	assert.Contains(t, readSkillFile(t, "SKILL.md"), "(references/schemabot-yaml.md)")
+}
+
 // disposition is what an agent does with a command: the at-a-glance table in
 // the command policy states one per command per environment kind.
 type disposition string
@@ -239,7 +280,13 @@ const (
 	// byWhoItAffects posts or hands over depending on who else the database
 	// affects, and hands over when that cannot be confirmed.
 	byWhoItAffects disposition = "by who it affects"
-	inTerminal     disposition = "run in the terminal"
+	// byAgentPolicy posts or hands over as the database's schemabot.yaml
+	// agent policy says, and without one by who else the database affects.
+	byAgentPolicy disposition = "by the agent policy"
+	// byProductionOptIn hands over unless the database's schemabot.yaml agent
+	// policy lists production, and then posts as that policy says.
+	byProductionOptIn disposition = "hand over unless the agent policy lists production"
+	inTerminal        disposition = "run in the terminal"
 )
 
 // policyRule is one row of the command policy's at-a-glance table.
@@ -254,7 +301,7 @@ type policyRule struct {
 var expectedPolicy = map[string]policyRule{
 	"plan":             {production: postFreely, other: postFreely},
 	"help":             {production: postFreely, other: postFreely},
-	"apply":            {production: handOver, other: byWhoItAffects},
+	"apply":            {production: byProductionOptIn, other: byAgentPolicy},
 	"stop":             {production: handOver, other: byWhoItAffects},
 	"start":            {production: handOver, other: byWhoItAffects},
 	"cutover":          {production: handOver, other: byWhoItAffects},
@@ -403,10 +450,14 @@ func readDisposition(t *testing.T, cell string, production disposition) disposit
 	switch {
 	case strings.HasPrefix(text, "Same") && production != "":
 		return production
+	case strings.HasPrefix(text, "Post or hand over, by the database's [agent policy]"):
+		return byAgentPolicy
 	case strings.HasPrefix(text, "Post or hand over"):
 		return byWhoItAffects
 	case strings.HasPrefix(text, "Post freely"):
 		return postFreely
+	case strings.HasPrefix(text, "Hand over, unless the database's [agent policy]"):
+		return byProductionOptIn
 	case strings.HasPrefix(text, "Hand over"):
 		return handOver
 	case strings.HasPrefix(text, "Ask first"):
