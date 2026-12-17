@@ -213,7 +213,7 @@ func TestRenderTableProgress_RemovedConstraintStep(t *testing.T) {
 	writeProgressSummary(&summary, []TableProgressData{
 		{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true},
 		{TableName: "sessions", Status: state.Task.Completed},
-	})
+	}, apitypes.BuildWork{})
 	assert.Contains(t, summary.String(), "1/2 complete")
 	assert.Contains(t, summary.String(), "1 constraint added, then removed")
 
@@ -221,7 +221,7 @@ func TestRenderTableProgress_RemovedConstraintStep(t *testing.T) {
 	writeProgressSummary(&plural, []TableProgressData{
 		{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true},
 		{TableName: "sessions", Status: state.Task.Completed, ConstraintsRemoved: true},
-	})
+	}, apitypes.BuildWork{})
 	assert.Contains(t, plural.String(), "2 constraints added, then removed")
 }
 

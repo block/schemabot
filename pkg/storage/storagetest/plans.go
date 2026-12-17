@@ -250,6 +250,101 @@ func TestPlans(t *testing.T, h Harness) {
 		require.NoError(t, store.Plans().ClearPosting(ctx, nil))
 	})
 
+	// A comment about an older plan is claimed as posting only while no newer
+	// primary plan of the same PR, database, database type and environment has
+	// begun posting. A refused claim stamps nothing.
+	t.Run("MarkPostingUnlessNewerPosting_ClaimsOnlyWhileNoNewerPlanPosts", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		create := func(identifier string, edit func(*storage.Plan)) *storage.Plan {
+			t.Helper()
+			plan := &storage.Plan{
+				PlanIdentifier: identifier, Database: "orders", DatabaseType: "mysql",
+				Repository: "octocat/hello-world", PullRequest: 7, Environment: "staging",
+				CreatedAt: time.Now().UTC().Truncate(time.Second),
+			}
+			if edit != nil {
+				edit(plan)
+			}
+			id, err := store.Plans().Create(ctx, plan)
+			require.NoError(t, err)
+			plan.ID = id
+			return plan
+		}
+		posting := func(identifier string) *time.Time {
+			t.Helper()
+			plan, err := store.Plans().Get(ctx, identifier)
+			require.NoError(t, err)
+			require.NotNil(t, plan)
+			return plan.PostingAt
+		}
+
+		older := create("plan_claim_older", nil)
+		claimant := create("plan_claim", nil)
+
+		// None of the plans stored after the claimant is posting, whatever else
+		// is stored: another environment, database, database type or PR, a
+		// rollout member's plan, and a plan stored before it that is posting.
+		create("plan_claim_other_env", func(p *storage.Plan) { p.Environment = "production" })
+		create("plan_claim_other_db", func(p *storage.Plan) { p.Database = "payments" })
+		create("plan_claim_other_type", func(p *storage.Plan) { p.DatabaseType = "vitess" })
+		create("plan_claim_other_pr", func(p *storage.Plan) { p.PullRequest = 8 })
+		create("plan_claim_other_repo", func(p *storage.Plan) { p.Repository = "octocat/other" })
+		create("plan_claim_member", func(p *storage.Plan) { p.PrimaryPlanIdentifier = "plan_claim" })
+		for _, id := range []string{"plan_claim_other_env", "plan_claim_other_db", "plan_claim_other_type", "plan_claim_other_pr", "plan_claim_other_repo", "plan_claim_member", "plan_claim_older"} {
+			require.NoError(t, store.Plans().MarkPosting(ctx, []string{id}))
+		}
+		newer, err := store.Plans().MarkPostingUnlessNewerPosting(ctx, []string{"plan_claim"}, claimant)
+		require.NoError(t, err)
+		assert.Empty(t, newer, "no newer plan of the scope posts")
+		assert.NotNil(t, posting("plan_claim"), "the claim stamps the plan")
+		assert.NotNil(t, posting("plan_claim_older"), "an older plan that is posting is left alone")
+
+		// A posting_at left on the claimant's own row by an earlier attempt is
+		// no newer plan, so the claim still succeeds.
+		newer, err = store.Plans().MarkPostingUnlessNewerPosting(ctx, []string{"plan_claim"}, claimant)
+		require.NoError(t, err)
+		assert.Empty(t, newer, "the claimant's own posting record does not refuse its claim")
+
+		// A plan of the same scope stored after the claimant that has not begun
+		// posting does not refuse a claim either.
+		require.NoError(t, store.Plans().ClearPosting(ctx, []string{"plan_claim"}))
+		create("plan_claim_newer", nil)
+		newer, err = store.Plans().MarkPostingUnlessNewerPosting(ctx, []string{"plan_claim"}, claimant)
+		require.NoError(t, err)
+		assert.Empty(t, newer, "a newer plan that has not begun posting does not refuse")
+		assert.NotNil(t, posting("plan_claim"))
+
+		// Once the newer plan begins posting, claims by the plans stored before
+		// it are refused, name it, and stamp nothing, the claim of a plan
+		// stored before the claimant included. Its own claim still succeeds.
+		require.NoError(t, store.Plans().ClearPosting(ctx, []string{"plan_claim", "plan_claim_older"}))
+		require.NoError(t, store.Plans().MarkPosting(ctx, []string{"plan_claim_newer"}))
+		for _, plan := range []*storage.Plan{claimant, older} {
+			newer, err = store.Plans().MarkPostingUnlessNewerPosting(ctx, []string{plan.PlanIdentifier}, plan)
+			require.NoError(t, err)
+			assert.Equal(t, "plan_claim_newer", newer, "the newer plan that began posting refuses the claim")
+			assert.Nil(t, posting(plan.PlanIdentifier), "a refused claim stamps nothing")
+		}
+		newest, err := store.Plans().Get(ctx, "plan_claim_newer")
+		require.NoError(t, err)
+		require.NotNil(t, newest)
+		newer, err = store.Plans().MarkPostingUnlessNewerPosting(ctx, []string{"plan_claim_newer"}, newest)
+		require.NoError(t, err)
+		assert.Empty(t, newer, "the newest plan of the scope claims")
+
+		// The identity is folded the way stored plans are, and a claim for no
+		// plans refuses nothing.
+		folded := *claimant
+		folded.Repository, folded.Database, folded.DatabaseType, folded.Environment = "Octocat/Hello-World", "Orders", "MySQL", "Staging"
+		newer, err = store.Plans().MarkPostingUnlessNewerPosting(ctx, []string{"plan_claim"}, &folded)
+		require.NoError(t, err)
+		assert.Equal(t, "plan_claim_newer", newer, "the scope matches however the plan's identity is spelled")
+		newer, err = store.Plans().MarkPostingUnlessNewerPosting(ctx, nil, claimant)
+		require.NoError(t, err)
+		assert.Empty(t, newer)
+	})
+
 	t.Run("MarkShown_StampsOnlyTheFirstPost", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

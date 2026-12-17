@@ -4294,6 +4294,26 @@ type RollbackPlanRequest struct {
 	Environment string `json:"environment"`
 }
 
+// rollbackPlanShowsRestores reports whether the rollback plan request comes
+// from a client that shows restores.
+func rollbackPlanShowsRestores(r *http.Request) bool {
+	return r.URL.Query().Get(apitypes.RollbackPlanShowsRestoresParam) == "true"
+}
+
+// rollbackPlanFor plans the rollback of apply. A client that shows restores
+// gets a plan that restores each dropped table whose copy is still
+// quarantined. Any other client gets the CREATE TABLE it can show, since a
+// plan whose only work is a restore would look empty to it and the dropped
+// table would stay dropped.
+func (s *Service) rollbackPlanFor(ctx context.Context, apply *storage.Apply, showsRestores bool) (*apitypes.PlanResponse, error) {
+	if showsRestores {
+		return s.ExecuteRollbackPlanRestoringDrops(ctx, apply)
+	}
+	s.logger.Info("rollback plan offers no restores because the client does not show them; a table the apply dropped is planned as a CREATE TABLE",
+		append(apply.LogAttrs(), "operation", "rollback_plan")...)
+	return s.ExecuteRollbackPlanForApply(ctx, apply)
+}
+
 // handleRollbackPlan handles POST /api/rollback/plan requests.
 // Looks up the specified apply to determine database/environment, then generates
 // a plan to revert to the schema state before that apply.
@@ -4327,7 +4347,7 @@ func (s *Service) handleRollbackPlan(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := s.extendOperatorWriteDeadline(w, r, s.planBudget)
 	defer cancel()
-	resp, err := s.ExecuteRollbackPlanForApply(ctx, apply)
+	resp, err := s.rollbackPlanFor(ctx, apply, rollbackPlanShowsRestores(r))
 	if err != nil {
 		metrics.RecordControlOperation(r.Context(), "rollback_plan", apply.Database, apply.Deployment, apply.Environment, "error")
 		if planBudgetExceeded(ctx) {

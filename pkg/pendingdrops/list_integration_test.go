@@ -19,7 +19,7 @@ import (
 // never arrived, and still shows a copy the log has no record of, last when
 // its age is unknown.
 func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 
 	copies, err := List(t.Context(), db)
 	require.NoError(t, err)
@@ -33,13 +33,15 @@ func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
 	recordQuarantine(t, db, "apply-c", "never_arrived", now)
 	unrecorded := createQuarantinedTable(t, db, "_users_new", now.Add(-2*time.Hour))
 	createUnparseableQuarantineTable(t, db, "hand_made")
+	_, err = db.ExecContext(t.Context(), "UPDATE `"+Database+"`.`"+LogTable+"` SET `"+recordedColumn+"` = 1 WHERE quarantine_table = ?", newer)
+	require.NoError(t, err, "a control plane records the newer copy")
 
 	copies, err = List(t.Context(), db)
 	require.NoError(t, err)
 	require.Len(t, copies, 4)
 
-	assert.Equal(t, Copy{Table: newer, DropID: recordedDropID(t, db, newer), QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-b"},
-		withoutSize(copies[0]))
+	assert.Equal(t, Copy{Table: newer, DropID: recordedDropID(t, db, newer), QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-b", Recorded: true},
+		withoutSize(copies[0]), "a copy a control plane recorded says so")
 	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, copies[0].DropID, "a recorded copy carries its drop identifier")
 	assert.Equal(t, Copy{Table: unrecorded, QuarantinedAt: now.Add(-2 * time.Hour)}, withoutSize(copies[1]),
 		"a copy the log has no record of is still listed, with no source")
@@ -49,7 +51,7 @@ func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
 	assert.Equal(t, Copy{Table: "hand_made"}, withoutSize(copies[3]), "a copy whose age is unknown is listed last")
 
 	assert.Equal(t, now.Add(-time.Hour).Add(DefaultRetention), copies[0].ExpiresAt(DefaultRetention))
-	assert.True(t, copies[3].ExpiresAt(DefaultRetention).IsZero(), "the cleaner never drops a copy whose age is unknown")
+	assert.True(t, copies[3].ExpiresAt(DefaultRetention).IsZero(), "a copy whose age is unknown never expires")
 	assert.True(t, copies[0].ExpiresAt(0).IsZero(), "an unknown retention has no expiry")
 }
 
@@ -58,7 +60,7 @@ func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
 // reporting an empty quarantine, so the operator does not conclude a dropped
 // table is gone.
 func TestListFailsWhenTheAccountCannotReadThePendingDropsDatabase(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	createRecordedCopy(t, db, recordQuarantine(t, db, "apply-a", "orders", time.Now().UTC()))
 
 	for _, stmt := range []string{

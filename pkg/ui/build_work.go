@@ -94,18 +94,37 @@ func formatTuples(label string, work apitypes.BuildWork) string {
 // that has not started does. The PR comment and the CLI both render the build
 // through this, so they show the same number.
 func IndexBuildProgress(percent int, work apitypes.BuildWork) string {
+	text, bar := indexBuildPercent(percent, work)
+	if text == "" {
+		return indexBuildStarting
+	}
+	return ProgressBarRowCopy(bar) + " " + text
+}
+
+// IndexBuildPercentText is the percent IndexBuildProgress shows for a running
+// concurrent index build, without its bar, or empty before the build reports
+// any progress. A summary that names the build's percent uses it, so it shows
+// the same figure as the build's own line.
+func IndexBuildPercentText(percent int, work apitypes.BuildWork) string {
+	text, _ := indexBuildPercent(percent, work)
+	return text
+}
+
+// indexBuildPercent returns an index build's percent text, empty before it
+// has any, and the whole percent its bar draws.
+func indexBuildPercent(percent int, work apitypes.BuildWork) (text string, bar int) {
 	if work.HasPercent {
 		precise := math.Min(math.Max(work.Percent, 0), 100)
 		if precise == 0 {
-			return indexBuildStarting
+			return "", 0
 		}
-		return fmt.Sprintf("%s %.2f%%", ProgressBarRowCopy(int(math.Floor(precise))), precise)
+		return fmt.Sprintf("%.2f%%", precise), int(math.Floor(precise))
 	}
 	pct := ClampPercent(percent)
 	if pct == 0 {
-		return indexBuildStarting
+		return "", 0
 	}
-	return fmt.Sprintf("%s %d%%", ProgressBarRowCopy(pct), pct)
+	return fmt.Sprintf("%d%%", pct), pct
 }
 
 const indexBuildStarting = "⏳ Starting index build..."
