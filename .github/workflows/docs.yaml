@@ -43,9 +43,9 @@ jobs:
       - name: Check that "schema change" is unhyphenated in prose
         run: make check-terminology
 
-  # A refactor that renames or moves code is most likely to leave a stale
-  # path or name in a docs-only PR's neighbor, and a docs-only PR can add
-  # one. The check parses the module's Go files, so it needs Go but no build.
+  # A rename or a move in code can leave a doc citing a path or name that no
+  # longer exists, and a docs-only PR can add one. The check parses the
+  # module's Go files, so it needs Go but no build.
   check-docs-refs:
     name: "Docs references"
     runs-on: ubuntu-latest

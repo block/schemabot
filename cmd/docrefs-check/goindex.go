@@ -4,7 +4,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -23,8 +26,13 @@ type goIndex map[string]*nameSet
 
 // buildGoIndex parses the Go files among files, which are slash paths under
 // root. Test files count toward their package, because docs name tests too.
+//
+// A package name the module shares with a package it imports from outside,
+// such as grpc, is left out: a doc's grpc.NewServer means
+// google.golang.org/grpc, and this index cannot see that package's names.
 func buildGoIndex(root string, files []string) (goIndex, error) {
 	idx := goIndex{}
+	external := readExternalImports(root)
 	fset := token.NewFileSet()
 	for _, rel := range files {
 		if !strings.HasSuffix(rel, ".go") {
@@ -39,8 +47,61 @@ func buildGoIndex(root string, files []string) (goIndex, error) {
 			idx[pkg] = &nameSet{names: map[string]bool{}, types: map[string]bool{}}
 		}
 		idx[pkg].addFile(file)
+		external.add(file)
 	}
+	external.prune(idx)
 	return idx, nil
+}
+
+var (
+	majorVersionElem = regexp.MustCompile(`^v[0-9]+$`)
+	moduleLine       = regexp.MustCompile(`(?m)^module\s+(\S+)`)
+)
+
+// externalImports collects the default package name of each import from
+// outside the module.
+type externalImports struct {
+	module string // empty when the tree has no go.mod
+	names  map[string]bool
+}
+
+// readExternalImports starts a collection for the module in root's go.mod. A
+// tree with no go.mod has no module, so every import counts as external.
+func readExternalImports(root string) *externalImports {
+	data, _ := os.ReadFile(filepath.Join(root, "go.mod"))
+	e := &externalImports{names: map[string]bool{}}
+	if m := moduleLine.FindSubmatch(data); m != nil {
+		e.module = string(m[1])
+	}
+	return e
+}
+
+// add records the name of each of file's imports from outside the module.
+func (e *externalImports) add(file *ast.File) {
+	for _, imp := range file.Imports {
+		importPath := strings.Trim(imp.Path.Value, `"`)
+		if e.module != "" && strings.HasPrefix(importPath+"/", e.module+"/") {
+			continue
+		}
+		e.names[importName(importPath)] = true
+	}
+}
+
+// importName is the package name an import gets by default: the last path
+// element, or the one before a /vN suffix, without dashes.
+func importName(importPath string) string {
+	dir, name := path.Split(importPath)
+	if majorVersionElem.MatchString(name) {
+		name = path.Base(dir)
+	}
+	return strings.ReplaceAll(name, "-", "")
+}
+
+// prune drops from idx every package name an external import also uses.
+func (e *externalImports) prune(idx goIndex) {
+	for name := range e.names {
+		delete(idx, name)
+	}
 }
 
 func (s *nameSet) addFile(file *ast.File) {

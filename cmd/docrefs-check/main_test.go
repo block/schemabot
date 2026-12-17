@@ -74,6 +74,22 @@ func TestDocRefsReportsOnlyWhatDoesNotResolve(t *testing.T) {
 	}
 }
 
+// The module's own grpc package must not stand in for google.golang.org/grpc,
+// whose names the index cannot see.
+func TestDocRefsSkipsAPackageNameSharedWithAnExternalImport(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.mod":               "module example.com/m\n",
+		"e2e/grpc/helpers.go":  "package grpc\n\nfunc Dial() {}\n",
+		"pkg/server/server.go": "package server\n\nimport _ \"google.golang.org/grpc\"\n",
+		"pkg/widget/widget.go": widgetSource,
+		"docs/doc.md":          "`grpc.NewServer` and `*grpc.Server`, but not `widget.Gone`",
+	})
+	problems, err := run(root, filepath.Join(root, "allowlist.txt"))
+	require.NoError(t, err)
+	require.Len(t, problems, 1, "%v", problems)
+	assert.Contains(t, problems[0], "`widget.Gone`")
+}
+
 func TestDocRefsChecksOnlyTheDocsInScope(t *testing.T) {
 	root := writeTree(t, map[string]string{
 		"README.md":                "`pkg/gone.go`",
