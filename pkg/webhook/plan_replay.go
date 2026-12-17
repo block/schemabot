@@ -366,7 +366,11 @@ func replayGroupMemberDiff(plan *apitypes.PlanResponse, group *apitypes.PlanMemb
 	}
 	namespaces := replayDiffNamespaces(diff)
 	diff.LintViolations = replayMemberLint(plan.Rollout, group, name, func(f *apitypes.LintViolationResponse) []string {
-		return replayFindingNamespaces(f, namespaces, rename)
+		raised := replayFindingNamespaces(f, namespaces, rename)
+		if !replayEachRaiserHeldOne(plan.Rollout, f) {
+			return raised
+		}
+		return []string{replayRaiserNamespace(raised, replayRaiserOrdinal(f, name, i))}
 	})
 	return diff
 }
@@ -460,8 +464,10 @@ func replayMemberLint(rollout *apitypes.PlanRolloutResponse, group *apitypes.Pla
 }
 
 // replayFindingNamespaces is the namespaces of a member's under which it
-// raised finding f: those of its namespaces the finding names, or the
-// finding's own namespace in the member's words when it names none of them.
+// may have raised finding f: those of its namespaces the finding names, or,
+// when it names none of them, each namespace the finding names in the
+// member's words. A finding about the live schema holds in namespaces the
+// member's changes need not touch.
 func replayFindingNamespaces(f *apitypes.LintViolationResponse, namespaces []string, rename func(string) string) []string {
 	var raised []string
 	for _, ns := range namespaces {
@@ -469,10 +475,52 @@ func replayFindingNamespaces(f *apitypes.LintViolationResponse, namespaces []str
 			raised = append(raised, ns)
 		}
 	}
-	if len(raised) == 0 {
-		return []string{rename(f.Namespace)}
+	if len(raised) > 0 {
+		return raised
+	}
+	for _, ns := range append([]string{f.Namespace}, f.Namespaces...) {
+		if own := rename(ns); !slices.Contains(raised, own) {
+			raised = append(raised, own)
+		}
 	}
 	return raised
+}
+
+// replayEachRaiserHeldOne reports whether each member that raised finding f
+// raised it in one namespace: the rollout records that no member raised
+// findings in more than one, and the finding has a member for each namespace
+// it holds in. A plan from a server that does not record it leaves it unset,
+// and a finding with fewer members than namespaces shows that one member
+// raised it in several.
+func replayEachRaiserHeldOne(rollout *apitypes.PlanRolloutResponse, f *apitypes.LintViolationResponse) bool {
+	if rollout.LintInSeveralNamespaces {
+		return false
+	}
+	raisers := len(f.Targets)
+	if raisers == 0 {
+		raisers = rollout.Members
+	}
+	return raisers >= len(f.Namespaces)
+}
+
+// replayRaiserNamespace is the one namespace a member raised a finding in when
+// the rollout records that no member raised findings in more than one. The
+// merged finding no longer pairs its members with its namespaces, so the
+// members that raised it take the namespaces it may hold in by turns, and
+// between them they hold it in every namespace it names, as the live plans
+// did. ordinal is the member's place among them.
+func replayRaiserNamespace(raised []string, ordinal int) string {
+	return raised[ordinal%len(raised)]
+}
+
+// replayRaiserOrdinal is a member's place among the members that raised
+// finding f: its place in the finding's targets, or its place in its group
+// when every member raised it.
+func replayRaiserOrdinal(f *apitypes.LintViolationResponse, member string, inGroup int) int {
+	if i := slices.Index(f.Targets, member); i >= 0 {
+		return i
+	}
+	return inGroup
 }
 
 // replayGroupHasWork reports whether a group's plan changes any table.

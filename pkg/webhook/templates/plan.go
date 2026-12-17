@@ -2844,15 +2844,6 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 	}
 }
 
-// keyspaceHasWork reports whether a keyspace has anything to render: DDL, a
-// VSchema change when the plan renders them, or a finalize.
-func keyspaceHasWork(ks KeyspaceChangeData, vschema bool) bool {
-	if keyspaceHasDDL(ks) || ks.Finalize {
-		return true
-	}
-	return vschema && ks.VSchemaChanged
-}
-
 // keyspaceHasDDL reports whether a keyspace has DDL to render, in its own
 // statements or on any of its shards.
 func keyspaceHasDDL(ks KeyspaceChangeData) bool {
@@ -5389,19 +5380,12 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 	if w.Suggestion != "" {
 		fmt.Fprintf(sb, "%s*%s*\n", indent, markdownReason(w.Suggestion))
 	}
-	if lintNamesSomeOfManyNamespaces(w) {
-		writeCollapsedNameGrid(sb, indent, "Schema names", w.Namespaces)
+	if presentation.NamesSomeOfMany(w.Namespaces, w.TotalNamespaces) {
+		writeCollapsedNameGrid(sb, indent, presentation.NamespaceListTitle(w.namespaceNoun), w.Namespaces)
 	}
 	if len(w.Targets) > shardNamesInlineLimit {
 		writeCollapsedNameGrid(sb, indent, "Target names", w.Targets)
 	}
-}
-
-// lintNamesSomeOfManyNamespaces reports whether a finding's line counts its
-// namespaces rather than naming them: it holds in too many to name inline,
-// though not in every one.
-func lintNamesSomeOfManyNamespaces(w LintViolationData) bool {
-	return w.TotalNamespaces > 0 && len(w.Namespaces) > shardNamesInlineLimit && len(w.Namespaces) < w.TotalNamespaces
 }
 
 // lintLabel is the label a lint finding's line leads with: its table, if
@@ -5637,14 +5621,11 @@ func lintNamespaceTotal(changes []KeyspaceChangeData, drift *DeploymentDriftData
 // countKeyspacesWithWork adds to namespaces each keyspace a plan has work in,
 // and reports whether it has work in more than one.
 func countKeyspacesWithWork(plan []KeyspaceChangeData, namespaces map[string]bool) bool {
-	withWork := 0
-	for _, ks := range plan {
-		if keyspaceHasWork(ks, true) {
-			withWork++
-			namespaces[ks.Keyspace] = true
-		}
+	work := make([]presentation.NamespaceWork, len(plan))
+	for i, ks := range plan {
+		work[i] = presentation.NamespaceWork{Namespace: ks.Keyspace, DDL: keyspaceHasDDL(ks), VSchemaChange: ks.VSchemaChanged, Finalize: ks.Finalize}
 	}
-	return withWork > 1
+	return presentation.CountNamespacesWithWork(work, namespaces)
 }
 
 // countDriftNamespaces adds to namespaces every namespace a target group has

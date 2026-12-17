@@ -93,3 +93,54 @@ func NamespacesPhrase(noun Noun, namespaces []string, total int, quote func(stri
 	}
 	return noun.Plural + " " + strings.Join(quoted, ", ")
 }
+
+// NamespaceWork is what a plan runs in one namespace, as far as deciding
+// whether a list's items name the namespaces they hold in.
+type NamespaceWork struct {
+	Namespace string
+	// DDL is set when the plan changes a table in the namespace, directly or
+	// on any of its shards.
+	DDL bool
+	// VSchemaChange is set when the plan shows a VSchema change for it.
+	VSchemaChange bool
+	// Finalize is set when the engine finalizes the namespace.
+	Finalize bool
+}
+
+// HasWork reports whether the plan runs anything in the namespace.
+func (w NamespaceWork) HasWork() bool {
+	return w.DDL || w.VSchemaChange || w.Finalize
+}
+
+// CountNamespacesWithWork adds to set each namespace a plan has work in, and
+// reports whether it has work in more than one. A VSchema change or a finalize
+// is work as much as DDL is, so a plan with DDL in one keyspace and only a
+// VSchema change in another has work in two. Both surfaces count with this
+// one function, so they agree on when a finding's line names its namespaces.
+func CountNamespacesWithWork(work []NamespaceWork, set map[string]bool) bool {
+	withWork := make(map[string]bool)
+	for _, w := range work {
+		if w.HasWork() {
+			withWork[w.Namespace] = true
+			set[w.Namespace] = true
+		}
+	}
+	return len(withWork) > 1
+}
+
+// NamesSomeOfMany reports whether an item's line counts the namespaces it
+// holds in rather than naming them: it holds in too many to name inline,
+// though not in every one. Such an item lists its namespaces beneath its
+// line, under NamespaceListTitle.
+func NamesSomeOfMany(namespaces []string, total int) bool {
+	return total > 0 && len(namespaces) > MemberNamesInlineLimit && len(namespaces) < total
+}
+
+// NamespaceListTitle is the title of the list of namespaces an item holds in:
+// "Schema names" or "Keyspace names".
+func NamespaceListTitle(noun Noun) string {
+	if noun.Singular == "" {
+		return "Names"
+	}
+	return strings.ToUpper(noun.Singular[:1]) + noun.Singular[1:] + " names"
+}

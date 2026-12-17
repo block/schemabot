@@ -2,6 +2,7 @@ package templates
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -46,4 +47,21 @@ func TestWriteLintViolations_FoldsTheSameFindingAcrossSchemas(t *testing.T) {
 		WriteLintViolations(warnings[:2], presentation.NamespaceScope{Noun: presentation.SchemaNoun, Total: 8})
 	})
 	assert.Contains(t, some, "  • estimates in schemas ledger_1, ledger_2: Column `digest` has no index\n", "%s", some)
+}
+
+// A finding holds in 12 of a Vitess plan's 32 keyspaces, too many to name on
+// its line. The CLI lists them beneath it, as the PR comment does, so the
+// plan the comment points to shows every keyspace that raised the finding.
+func TestWriteLintViolations_ListsTheKeyspacesItCounts(t *testing.T) {
+	var held []string
+	for i := range 12 {
+		held = append(held, fmt.Sprintf("ks_%02d", i))
+	}
+	out := captureStdout(t, func() {
+		WriteLintViolations([]apitypes.LintViolationResponse{{
+			Table: "orders", Message: "Column `memo` has no index", Namespace: held[0], Namespaces: held,
+		}}, presentation.NamespaceScope{Noun: presentation.KeyspaceNoun, Total: 32})
+	})
+	assert.Contains(t, out, "  • orders in 12 of 32 keyspaces: Column `memo` has no index\n", "%s", out)
+	assert.Contains(t, out, "    Keyspace names: "+strings.Join(held, ", ")+"\n", "%s", out)
 }
