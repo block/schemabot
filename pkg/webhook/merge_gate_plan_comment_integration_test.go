@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -101,8 +99,7 @@ func startReplanCommentScenario(t *testing.T, dbName, commenter string, configur
 		logged.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	s.result = setupFakeGitHubForPlan(t, s.mux, map[string]string{"users.sql": replanCommentUsersSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)

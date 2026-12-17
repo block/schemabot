@@ -5,10 +5,8 @@ package webhook
 import (
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -29,8 +27,7 @@ func TestE2EPlanCheckWriteReportsApplyOwnedRefusal(t *testing.T) {
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	setupFakeGitHubHeadAndCheckRuns(t, mux, "headsha333")
 
 	h := newE2EHandler(t, svc, client)

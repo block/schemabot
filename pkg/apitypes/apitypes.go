@@ -2784,9 +2784,11 @@ type ApplyResponse struct {
 	// the freezes holding its environment. Empty when no freeze held it.
 	FreezeOverride string `json:"freeze_override,omitempty"`
 	// Restored lists the tables a rollback restored from quarantine before its
-	// apply was stored. A rollback that only restores tables stores no apply,
-	// so it is accepted with an empty ApplyID.
+	// apply was stored.
 	Restored []*RollbackRestore `json:"restored,omitempty"`
+	// RestoredOnly says restoring the tables was all the rollback had to do.
+	// Its apply, ApplyID, is stored already completed, with nothing to watch.
+	RestoredOnly bool `json:"restored_only,omitempty"`
 }
 
 // ControlResponse is the HTTP response for simple control operations
