@@ -677,6 +677,50 @@ An apply request carries the schema files of every namespace the plan covers and
 
 The example above is a single SchemaBot deployment that owns both environments. In environment-isolated deployments, each SchemaBot config should contain only the targets for the environments that instance owns. Use `allowed_environments` to scope each instance.
 
+### Connecting through a service mesh or gateway
+
+SchemaBot dials each address under `tern_deployments` itself and has no setting for how it connects. If a service mesh or gateway sits between the control plane and a data plane, configure the mesh to match what the client sends. The code is in `NewGRPCClient` (`pkg/tern/grpc_client.go`).
+
+```
++-------------------+            +-------------------+            +-------------------+
+| Control plane     |   HTTP/2   | Mesh or gateway   |   HTTP/2   | Data plane        |
+|                   |  no TLS    |                   |            |                   |
+| dials host:port   | ---------> | listens on port   | ---------> | serves Tern on    |
+| :authority = host |            | routes on host    |            | GRPC_PORT         |
++-------------------+            +-------------------+            +-------------------+
+```
+
+| Setting | What the control plane does |
+|---|---|
+| Address | The value must be `host:port`, because the client splits it with `net.SplitHostPort`. A value with no port, or with a scheme such as `dns:///host:9090` or `http://host:9090`, is refused as a configuration error. An IPv6 address needs brackets: `[::1]:9090`. |
+| Encryption | None. The client always uses plain-text HTTP/2. It has no TLS, mTLS, or token setting, and the Tern gRPC server that `GRPC_PORT` starts accepts plain-text connections only. To encrypt the connection, terminate TLS or mTLS in the mesh: the sidecar or gateway on the control plane side originates it, and the one on the data plane side ends it. |
+| Authority | The `:authority` header is the hostname from the address without the port. `tern.example.com:9090` sends `tern.example.com`. Match routes on the bare hostname, not on `host:port`. The port picks where the connection goes, and the host picks the route. |
+| Protocol | gRPC over HTTP/2. Every call is a unary RPC, so the mesh does not need to carry streams. Configure the listener and the upstream both for HTTP/2. |
+| Connections | The client dials on first use, one client per deployment and environment. Each client holds two connections to the address: one for most calls, and a second one, with no retries, for plans that a pull request must authorize. Expect two connections from each server for each deployment and environment you list. |
+| Load balancing | The client sets no balancing policy, so grpc-go's default applies, which uses one resolved address at a time. Point the address at one stable name, such as a mesh virtual host or a gateway, and let the mesh spread the calls. |
+| Message size | The client accepts responses up to 16 MiB, and the Tern gRPC server accepts requests up to 16 MiB. Raise any request or response size limit in the mesh to at least that. Neither limit is configurable (see [gRPC Mode](#grpc-mode)). |
+| Keepalive | The client sets no keepalive pings. The control plane calls each deployment's `Health` RPC every 30 seconds, each call bounded by 5 seconds, so a connection carries traffic at least that often. Set mesh idle timeouts above 30 seconds. |
+
+Set per-call timeouts in the mesh above the deadlines the client applies when the caller sets none:
+
+| Calls | Default deadline |
+|---|---|
+| Progress polls, control requests (stop, start, cutover, cancel), `Health`, and every call not in the next two rows | 60 seconds |
+| `Plan`, `PlanDiff`, `PullSchema`, `Apply`, `Revert`, `SkipRevert`, `CompareSchemaFileChange`, `StorageSchemaPlan` | 5 minutes |
+| `StorageSchemaApply` | The storage apply budget plus 60 seconds |
+
+A mesh that enforces a shorter route timeout ends those calls early. A caller that sets its own deadline keeps it.
+
+The client retries a call that fails with `UNAVAILABLE`, which is how a refused connection, a reset, or a mesh drain shows up. Reads that a person or review waits on (`PullSchema`, `Plan`, `PlanDiff`, `CompareSchemaFileChange`, `ResolveNamespaces`, `ListPendingDrops`) get up to five attempts over about fifteen seconds. Polls (`Progress`, `BatchProgress`, `Health`, `DriverCapacity`) get up to three attempts over about a second. State-changing calls (`Apply`, `Cutover`, `Stop`, `Cancel`, `Start`, `Revert`, `SkipRevert`) are never retried by the client, because the operator owns their redelivery. Do not add mesh-level retries for them. The retries the client already does cover a pod restart or a mesh drain that ends within the budget.
+
+On the mesh side, match three things for each environment:
+
+1. **Port.** The listener must accept the port in the address. It forwards to the port the data plane serves the Tern service on, which is the `GRPC_PORT` the data plane server starts with. That is a separate listener from its HTTP `PORT`, which does not serve the Tern service.
+2. **Host.** Route on the hostname in the address, as the `:authority` value the client sends.
+3. **Protocol.** HTTP/2 on both sides, with no TLS from the client.
+
+To check the path, call `GET /tern-health/{deployment}/{environment}` on the control plane. It sends a `Health` RPC through the same client and the same route as the rest of the traffic. The control plane also records the result of its own 30-second check as the `schemabot.remote_deployment.health` gauge. For who may reach the data plane port, see [Protect the other server connections](auth.md#protect-the-other-server-connections).
+
 ## Multi-Deployment Environments
 
 A single environment can fan out to multiple Tern deployments by replacing the scalar `target` / `deployment` pair with a `deployments` map. Each entry's key is a Tern deployment name (which MUST also exist as a key in `tern_deployments`), and each value carries the per-deployment `target`.
