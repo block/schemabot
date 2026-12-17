@@ -18,6 +18,7 @@ make test-e2e             # E2E tests (docker-compose: local + gRPC)
 make test-e2e-local       # E2E local tests only
 make test-e2e-grpc        # E2E gRPC tests only
 make lint                 # golangci-lint via Docker
+make check-docs-refs      # Docs cite repo paths and Go names that exist
 ```
 
 **Always run `make test` (full suite)** to validate changes before a PR push when the scope of the change is unclear or crosses package boundaries. Only use `make test-unit` or `make test-integration` when you are confident the change is scoped to a single layer.
@@ -140,6 +141,8 @@ The hook uses `--new-from-rev` to only flag issues introduced by the current bra
 **Hook setup:** Run `make setup` to configure git hooks (sets `core.hooksPath` to `.githooks/`). This uses a relative path so it works in worktrees too. After creating a worktree with `git worktree add`, run `scripts/worktree-init.sh` to ensure hooks and tooling are configured.
 
 ## Guidelines
+
+**Docs cite exported names and repo paths.** A doc names the exported entry point, such as `storage.MaxWebhookEventAttempts`, and a repo path such as `pkg/tern/grpc_client.go`, so a rename or a move shows up as a failure rather than a stale sentence. When the behavior sits behind an unexported name, describe the behavior, or cite the exported function that reaches it. `make check-docs-refs` (`cmd/docrefs-check`) runs in CI on every PR. In `docs/**/*.md`, the top-level README, and `pkg/**/README.md`, it checks that a backticked repo path or relative link exists, that a qualified name such as `state.FullKeyRangeShard` is declared in a package of that name, and that a bare name beside a Go path in the same sentence is declared somewhere in the module. Fenced code blocks are skipped. A reference that is meant to point outside this checkout, such as a path in an operator's own repository, goes in `cmd/docrefs-check/allowlist.txt` with the reason.
 
 **Keep CLI GIFs in sync.** When changing CLI output, formatting, prompts, keybindings, defaults, or workflows shown in a CLI GIF, update the affected fixtures and regenerate the affected GIFs in the same PR. Use production command handlers and templates with fictional fixture data, keep the accompanying documentation consistent, and visually check SQL formatting, headers, controls, timing, clipping, and completion. Regenerate only the GIFs affected by the change.
 

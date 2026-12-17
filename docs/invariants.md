@@ -2592,7 +2592,7 @@ resolver identity assertions (`pkg/inventory/overrides.go`), discovery scoped to
 configured inventory environment (`pkg/etre/resolver.go`), rollout member selection
 (`pkg/api/rollout_member_selector.go`, `applyTargets` in `pkg/api/plan_handlers.go`), the PostgreSQL
 apply's check that planned DDL names the schema it targets (`pkg/engine/postgres/apply.go`, and
-`validateEnumValueAdd` in `pkg/engine/postgres/enum_type_apply.go` for an enum label addition), and
+`validateEnumTypeStep` in `pkg/engine/postgres/enum_type_apply.go` for an enum type step), and
 source policy (`pkg/webhook/schema_source_policy.go`).
 
 ### AZ-2: Authorization fails closed at every tier
