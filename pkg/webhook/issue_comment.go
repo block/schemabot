@@ -60,6 +60,7 @@ const (
 	issueCommentGateDeferCutover        issueCommentGateBlockReason = "defer-cutover flag unsupported for command"
 	issueCommentGateDatabase            issueCommentGateBlockReason = "database flag unsupported for command"
 	issueCommentGateTarget              issueCommentGateBlockReason = "target flag unsupported for command"
+	issueCommentGateShard               issueCommentGateBlockReason = "shard flag unsupported for command"
 	issueCommentGateOverride            issueCommentGateBlockReason = "override flag unsupported for command"
 	issueCommentGateOverrideReason      issueCommentGateBlockReason = "override reason invalid"
 )
@@ -108,6 +109,9 @@ func (h *Handler) issueCommentGateBlock(repo string, result CommandResult, parse
 	}
 	if !commandSupportsTargetFlag(result.Action) && parser.HasTargetFlag(commentBody) {
 		return issueCommentGateTarget
+	}
+	if !commandSupportsShardFlag(result.Action) && parser.HasShardFlag(commentBody) {
+		return issueCommentGateShard
 	}
 	if !commandSupportsOverrideFlag(result.Action) && parser.HasOverrideFlag(commentBody) {
 		return issueCommentGateOverride
@@ -314,7 +318,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 	// exactly one deployment: participants defer to the leader on an aggregate
 	// repo, and the respond_to_unscoped policy picks one responder otherwise.
 	if gateReason == issueCommentGateMissingEnvironment {
-		if result.Action == action.Plan && result.Target == "" {
+		if result.Action == action.Plan && result.Target == "" && len(result.Shards) == 0 {
 			// Plan without -e: run for all configured environments. The same
 			// acknowledgment split as scoped commands applies: repos without an
 			// aggregate role and -t-scoped plans acknowledge at dispatch, while
@@ -368,6 +372,13 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			// A target is a member of one environment's rollout, so a
 			// narrowed command never fans out across environments.
 			h.postComment(repo, pr, installationID, templates.RenderTargetMissingEnv(result.Action, result.Target))
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing environment flag"})
+			return
+		}
+		if len(result.Shards) > 0 {
+			// Shards belong to one environment's target, so a command
+			// narrowed to them never fans out across environments.
+			h.postComment(repo, pr, installationID, templates.RenderShardMissingEnv(result.Action, result.Shards))
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing environment flag"})
 			return
 		}
@@ -492,6 +503,19 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		return
 	}
 
+	if gateReason == issueCommentGateShard {
+		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
+			h.logger.Info("skipping unsupported shard flag reply for unscoped fan-out; the leader posts it once",
+				"repo", repo, "pr", pr, "action", result.Action)
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
+			return
+		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
+		h.postComment(repo, pr, installationID, templates.RenderUnsupportedShardFlag(result.Action))
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
+		return
+	}
+
 	if gateReason == issueCommentGateOverride || gateReason == issueCommentGateOverrideReason {
 		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
 			h.logger.Info("skipping override flag reply for unscoped fan-out; the leader posts it once",
@@ -528,9 +552,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 	// scoped means this deployment is the addressee). Unscoped commands on
 	// aggregate-role repos defer to each handler's act-point, after the
 	// fan-out silent-skip gates, where ownership is actually known.
-	if h.service == nil || h.service.Config().AggregateRoleForRepo(repo) == "" || result.Tenant != "" {
-		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
-	}
+	acknowledgeAtDispatch := h.service == nil || h.service.Config().AggregateRoleForRepo(repo) == "" || result.Tenant != ""
 
 	h.logger.Info("processing command",
 		"action", result.Action,
@@ -539,53 +561,49 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		"pr", pr,
 	)
 
+	// A durably dispatched command is queued for the driver, which runs the
+	// core durableIssueCommentCores names for it. The switch below runs the
+	// same commands in a goroutine when durable dispatch is off. A durable
+	// command is acknowledged only once the inbox holds it, so a failed write
+	// leaves no reaction on a command SchemaBot never stored, and GitHub's
+	// redelivery of it is acknowledged when its write succeeds.
+	if h.durableWebhookDispatch && durableIssueCommentCommandReady(result) {
+		if h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action) && acknowledgeAtDispatch {
+			h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
+		}
+		return
+	}
+	if acknowledgeAtDispatch {
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
+	}
+
 	switch result.Action {
 	case action.Plan:
-		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
+		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Shards, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
 	case action.Help:
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})
 	case action.Apply:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleApplyCommand(repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "apply started"})
 	case action.ApplyConfirm:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleApplyConfirmCommand(repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "apply-confirm started"})
 	case action.Unlock:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleUnlockCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unlock started"})
 	case action.Rollback:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleRollbackCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "rollback started"})
 	case action.RollbackConfirm:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleRollbackConfirmCommand(repo, pr, result.Environment, installationID, requestedBy, result)
 		})
@@ -606,46 +624,26 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "start started"})
 	case action.Release:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleReleaseCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "release started"})
 	case action.Cutover:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleCutoverCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "cutover started"})
 	case action.Freeze:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleFreezeApproveCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "freeze approve started"})
 	case action.SkipRevert:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleSkipRevertCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "skip-revert started"})
 	case action.Revert:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleRevertCommand(repo, pr, installationID, requestedBy, result)
 		})
@@ -767,6 +765,85 @@ func (h *Handler) postCommentReportingID(repo string, pr int, installationID int
 // counts it as suppressed.
 func (h *Handler) postComment(repo string, pr int, installationID int64, body string) {
 	h.postCommentBestEffortID(repo, pr, installationID, body)
+}
+
+// errAnswerNotPosted marks a durable command whose answer, a refusal or a
+// failure no retry could fix, did not reach the PR because GitHub refused the
+// post in a way a later request may clear. The command itself produced nothing
+// to redo, so the driver's re-drive exists only to post the answer again.
+var errAnswerNotPosted = errors.New("the command's answer was not posted to the pull request")
+
+// postTerminalAnswer posts the answer that ends a command and returns the
+// disposition the command core hands its caller. It is for an answer the
+// command has nothing to add to: a refusal or a failure that re-running the
+// command would only reproduce. A core's "(false, nil)" tells the durable
+// driver the delivery is done, so a post GitHub failed to take would otherwise
+// finish the delivery with no answer on the PR (AV-7).
+//
+//   - The post landed, or the repository is listen-only and SchemaBot never
+//     writes to it: terminal, no retry.
+//   - Run synchronously, nothing re-drives the command, so a failed post is
+//     logged and the command still ends.
+//   - Run by the durable driver, a post failure GitHub may clear (a 5xx, a
+//     rate limit, a timeout, a dropped connection) is returned as a retryable
+//     error, and the re-drive runs the command again to reach the same answer.
+//   - Any other failure (the comment is rejected, the PR is gone, the App may
+//     not write) would be rejected the same way on every attempt, so the
+//     delivery ends and the log carries the identifiers to triage it.
+//
+// The re-drive delivers the answer at least once, not exactly once. GitHub can
+// store a comment and still fail to answer (a gateway timeout, a dropped
+// connection, the post's own deadline), and a pod whose lease expires during
+// the post can finish it while another pod re-drives; either way the PR shows
+// the answer twice. The re-drive also runs the command again rather than
+// replaying the first answer, so it answers with what the command decides on
+// that attempt.
+func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, result CommandResult, body string) (retry bool, err error) {
+	postErr := h.postCommentReportingError(repo, pr, installationID, body)
+	if postErr == nil {
+		return false, nil
+	}
+	attrs := []any{
+		"repo", repo, "pr", pr, "installation_id", installationID, "command", result.Action,
+		"delivery_id", result.DeliveryID, "command_comment_id", result.CommentID,
+	}
+	switch {
+	case errors.Is(postErr, ghclient.ErrListenOnlyRepository):
+		h.logger.Info("answer not posted: repository is listen-only", attrs...)
+		return false, nil
+	case !result.SuppressRetryComments:
+		h.logger.Error("failed to post the command's answer; nothing retries a command run synchronously",
+			append(attrs, "error", postErr)...)
+		return false, nil
+	case answerPostMayClear(postErr):
+		h.logger.Warn("the command's answer was not posted and will be posted again when the delivery is re-driven",
+			append(attrs, "error", postErr)...)
+		return true, fmt.Errorf("%w: %w", errAnswerNotPosted, postErr)
+	default:
+		h.logger.Error("GitHub rejected the command's answer and would reject it again; the delivery completes with no answer on the PR",
+			append(attrs, "error", postErr)...)
+		return false, nil
+	}
+}
+
+// answerPostMayClear reports whether GitHub refused a comment post for a
+// reason that a later attempt may not repeat: GitHub being unavailable, the
+// installation's primary rate limit, or GitHub failing to mint the
+// installation token for one of those reasons. A rejection of the request
+// itself is not one.
+func answerPostMayClear(err error) bool {
+	if ghclient.IsUnavailableError(err) {
+		return true
+	}
+	if ghclient.IsPrimaryRateLimitError(err) {
+		// A limit with no reported reset still clears; the driver waits for
+		// its normal backoff instead of the reset.
+		return true
+	}
+	if status, ok := ghclient.InstallationTokenStatus(err); ok {
+		return status >= http.StatusInternalServerError || status == http.StatusTooManyRequests
+	}
+	return false
 }
 
 // postCommentBestEffortID is postComment for a caller that may edit the comment
@@ -1062,25 +1139,26 @@ func appendSupportChannelFooter(body string, support api.SupportChannelConfig) s
 // command.
 // Enqueue failure is a deliberate 500 with no in-process fallback — it fails
 // loudly (a red delivery in GitHub's webhook UI) so an operator can Redeliver.
-func (h *Handler) enqueueDurableIssueCommentCommand(ctx context.Context, w http.ResponseWriter, metricApp string, body []byte, deliveryID, repo string, pr int, installationID int64, commandAction string) {
+func (h *Handler) enqueueDurableIssueCommentCommand(ctx context.Context, w http.ResponseWriter, metricApp string, body []byte, deliveryID, repo string, pr int, installationID int64, commandAction string) bool {
 	inserted, err := h.enqueueDurableIssueComment(ctx, body, deliveryID, repo, pr, installationID)
 	if err != nil {
-		h.logger.Error("failed to enqueue durable issue_comment command",
+		h.logger.Error("failed to enqueue durable issue_comment command; the command is not acknowledged on the PR",
 			"repo", repo, "pr", pr, "command", commandAction,
 			"installation_id", installationID, "delivery_id", deliveryID, "error", err)
 		metrics.RecordWebhookEvent(ctx, metricApp, "issue_comment", "created", repo, "durable_enqueue_failed")
 		h.writeError(w, http.StatusInternalServerError, "failed to enqueue webhook delivery")
-		return
+		return false
 	}
 	if !inserted {
 		h.logger.Info("durable issue_comment command already queued",
 			"repo", repo, "pr", pr, "command", commandAction, "delivery_id", deliveryID)
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": commandAction + " already queued"})
-		return
+		return true
 	}
 	h.logger.Info("durable issue_comment command queued",
 		"repo", repo, "pr", pr, "command", commandAction, "delivery_id", deliveryID)
 	h.writeJSON(w, http.StatusOK, map[string]string{"message": commandAction + " queued"})
+	return true
 }
 
 // enqueueDurableIssueComment persists an issue_comment delivery in the inbox.
@@ -1102,8 +1180,9 @@ func (h *Handler) enqueueDurableIssueComment(ctx context.Context, body []byte, d
 
 // processDurableIssueComment re-drives a durably dispatched command from
 // a claimed issue_comment delivery. The request path runs the synchronous
-// routing gates (tenant addressing, environment ownership, usage errors) and
-// the acknowledgment reaction before enqueueing, so the driver's job is the
+// routing gates (tenant addressing, environment ownership, usage errors)
+// before enqueueing, and the acknowledgment reaction once the inbox holds the
+// delivery, so the driver's job is the
 // command itself: it re-parses the stored comment — parsing is deterministic
 // on the payload — and routes to the command core, whose (retry, err)
 // disposition drives the lease. Every enqueue-time gate is re-validated
@@ -1174,19 +1253,36 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	result.CommentID = payload.Comment.ID
 	result.RequestedAt = payload.Comment.CreatedAt
 	result.DeliveryID = event.DeliveryID
+	result.Delivery = event
 	result.SuppressRetryComments = true
-	// The two drop paths below can swallow a command the user already saw
-	// acknowledged: a config or command-spec change between enqueue and drive
-	// reclassifies a legitimately enqueued row, and the user is left waiting on
-	// the acknowledgment reaction. Warn plus a distinct completion status keeps
-	// the swallow operator-visible so the delivery can be found and redelivered.
+	// The request path queues only a command it has a core for, so a row whose
+	// comment this binary has no core for was most likely queued by a newer
+	// release during a rolling deploy: a new command, a new flag, or a command
+	// that moved to the inbox. It is left for a pod that drives it rather than
+	// completed unrun (AV-6). The driver reschedules it without spending an
+	// attempt for a bounded window and charges attempts after that, so a row
+	// no running release drives still ends.
 	if !durableIssueCommentCommandReady(result) {
-		h.logger.Warn("durable issue_comment delivery completed without dispatch because its comment is not a durably dispatched command",
-			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "command", result.Action)
-		metrics.RecordWebhookEvent(ctx, h.metricAppForRepo(repo), "issue_comment", payload.Action, repo, "durable_command_not_ready")
-		return false, nil
+		h.logger.Info("durable issue_comment delivery left for a newer release because this release does not drive its comment as a command",
+			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "command", result.Action,
+			"attempts", event.Attempts, "received_at", event.ReceivedAt)
+		return true, fmt.Errorf("durable issue_comment delivery %s: %w", event.DeliveryID, errDurableCommandNotDriven)
 	}
+	// The drop paths below can swallow a command the user already saw
+	// acknowledged: a config change between enqueue and drive reclassifies a
+	// legitimately enqueued row, and the user is left waiting on the
+	// acknowledgment reaction. Warn plus a distinct completion status keeps the
+	// swallow operator-visible so the delivery can be found and redelivered.
 	if reason := h.issueCommentGateBlock(repo, result, parser, payload.Comment.Body); reason != issueCommentGatePass {
+		if gateBlocksAFlagThisReleaseDoesNotSupport(reason) {
+			// The request path refuses this flag with a usage reply and never
+			// queues it, so a queued row carrying it was most likely queued by
+			// a newer release that supports the flag for this command.
+			h.logger.Info("durable issue_comment delivery left for a newer release because this release does not support a flag on its command",
+				"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "command", result.Action, "reason", reason,
+				"attempts", event.Attempts, "received_at", event.ReceivedAt)
+			return true, fmt.Errorf("durable issue_comment delivery %s: %s: %w", event.DeliveryID, reason, errDurableCommandNotDriven)
+		}
 		if reason == issueCommentGateInvalidTenant ||
 			reason == issueCommentGateInvalidEnvironment || reason == issueCommentGateMissingEnvironment {
 			h.logger.Warn("durable issue_comment delivery completed without dispatch because its command is malformed",
@@ -1200,39 +1296,20 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		return false, nil
 	}
 
-	var coreRetry bool
-	var coreErr error
-	switch result.Action {
-	case action.Apply:
-		coreRetry, coreErr = h.applyCommandCore(ctx, repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
-	case action.ApplyConfirm:
-		coreRetry, coreErr = h.applyConfirmCommandCore(ctx, repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
-	case action.Unlock:
-		coreRetry, coreErr = h.unlockCommandCore(ctx, event.ReceivedAt, repo, pr, installationID, requestedBy, result)
-	case action.Rollback:
-		coreRetry, coreErr = h.rollbackCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.RollbackConfirm:
-		coreRetry, coreErr = h.rollbackConfirmCommandCore(ctx, repo, pr, result.Environment, installationID, requestedBy, result)
-	case action.Cutover:
-		coreRetry, coreErr = h.cutoverCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.Release:
-		coreRetry, coreErr = h.releaseCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.Freeze:
-		coreRetry, coreErr = h.freezeApproveCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.Revert:
-		coreRetry, coreErr = h.revertCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.SkipRevert:
-		coreRetry, coreErr = h.skipRevertCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	default:
-		// The ready-check and this routing switch are two enumerations of the
-		// durably dispatched command set; a command admitted by one and missing
-		// from the other would swallow work the user already saw acknowledged.
-		// Keep the swallow operator-visible the same way as a ready-check miss.
-		h.logger.Warn("durable issue_comment delivery completed without dispatch because its command has no durable driver",
-			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "command", result.Action)
-		metrics.RecordWebhookEvent(ctx, h.metricAppForRepo(repo), "issue_comment", payload.Action, repo, "durable_command_unrouted")
-		return false, nil
+	core, ok := durableIssueCommentCores[result.Action]
+	if !ok {
+		// The ready check above reads the same table, so a miss means the two
+		// have drifted apart; fail the delivery rather than call a nil core.
+		return false, fmt.Errorf("durable issue_comment delivery %s has no command core for %q", event.DeliveryID, result.Action)
 	}
+	coreRetry, coreErr := core(ctx, h, durableCommand{
+		receivedAt:     event.ReceivedAt,
+		repo:           repo,
+		pr:             pr,
+		installationID: installationID,
+		requestedBy:    requestedBy,
+		result:         result,
+	})
 	if coreErr != nil {
 		return coreRetry, coreErr
 	}
@@ -1284,18 +1361,87 @@ func durableIssueCommentCommand(event *storage.WebhookEvent) (CommandResult, str
 	return result, repo, payload.Issue.Number, installationID, requestedBy, nil
 }
 
+// durableCommand is a re-parsed PR comment command with the delivery facts
+// its core needs.
+type durableCommand struct {
+	// receivedAt is when the delivery reached SchemaBot.
+	receivedAt     time.Time
+	repo           string
+	pr             int
+	installationID int64
+	requestedBy    string
+	result         CommandResult
+}
+
+// durableIssueCommentCores maps each durably dispatched command to the core
+// the driver runs for it. It is the one list of that command set: the request
+// path enqueues a command when it is here, the driver drives it when it is
+// here, and terminal notification answers it when it is here. A command added
+// to the table is enqueued and driven together, so the request path can never
+// queue a command the driver of the same release would complete unrun.
+var durableIssueCommentCores = map[string]func(ctx context.Context, h *Handler, c durableCommand) (retry bool, err error){
+	action.Apply: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.applyCommandCore(ctx, c.repo, c.pr, c.result.Environment, c.result.Database, c.installationID, c.requestedBy, c.result)
+	},
+	action.ApplyConfirm: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.applyConfirmCommandCore(ctx, c.repo, c.pr, c.result.Environment, c.result.Database, c.installationID, c.requestedBy, c.result)
+	},
+	action.Unlock: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.unlockCommandCore(ctx, c.receivedAt, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Rollback: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.rollbackCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.RollbackConfirm: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.rollbackConfirmCommandCore(ctx, c.repo, c.pr, c.result.Environment, c.installationID, c.requestedBy, c.result)
+	},
+	action.Cutover: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.cutoverCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Start: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.startCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Release: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.releaseCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Freeze: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.freezeApproveCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Revert: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.revertCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.SkipRevert: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.skipRevertCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+}
+
+// errDurableCommandNotDriven marks a queued PR comment whose command this
+// release has no core for. The driver reschedules such a delivery without
+// spending an attempt while it is within unchargedRefusalWindow of receipt, so a
+// pod on a newer release can claim it (AV-6).
+var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command; leaving it for a release that does")
+
+// gateBlocksAFlagThisReleaseDoesNotSupport reports whether the gate refused a
+// flag that this release's parser reads but does not support on the command.
+// A later release can add that support, so a queued row refused this way is
+// treated like a command this release does not drive.
+func gateBlocksAFlagThisReleaseDoesNotSupport(reason issueCommentGateBlockReason) bool {
+	switch reason {
+	case issueCommentGateAutoConfirm, issueCommentGateDeferCutover, issueCommentGateDatabase,
+		issueCommentGateTarget, issueCommentGateShard, issueCommentGateOverride:
+		return true
+	default:
+		return false
+	}
+}
+
 // durableIssueCommentCommandReady reports whether the driver implements the
 // re-parsed command. Routing and usage validity are evaluated by the shared
 // gate predicate after this command-set check, so a command outside the
 // durable set classifies as not-ready even when it also trips a gate.
 func durableIssueCommentCommandReady(result CommandResult) bool {
-	switch result.Action {
-	case action.Apply, action.ApplyConfirm, action.Unlock, action.Rollback, action.RollbackConfirm, action.Cutover, action.Release, action.Freeze,
-		action.Revert, action.SkipRevert:
-		return true
-	default:
-		return false
-	}
+	_, ok := durableIssueCommentCores[result.Action]
+	return ok
 }
 
 // settledSummaryAlreadyPosted reports whether the apply settled and its

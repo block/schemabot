@@ -20,7 +20,7 @@ type PullCmd struct {
 	Environment   string   `short:"e" required:"" help:"Source environment to pull from"`
 	Type          string   `help:"Database type override; resolved from the server's registered config when omitted"`
 	Namespaces    []string `name:"namespace" help:"Concrete live namespace to pull. Repeat for multiple namespaces. Omit to discover all non-reserved namespaces."`
-	Table         string   `help:"Only show tables whose name contains this string, case-insensitively; a prefix matches every table in its family. Applies in every namespace and output format."`
+	Table         string   `help:"Only show tables whose name contains this string, case-insensitively. For example, --table orders matches orders and orders_archive, but not order_items. Applies in every namespace and output format."`
 	CatalogDetail string   `help:"Structured catalog detail to include" default:"basic" enum:"basic,detailed"`
 	Lint          bool     `help:"Run the schema linters over every pulled table and include the violations per namespace"`
 	Output        string   `short:"o" help:"Output format: pretty renders the schema as readable SQL, json emits the API response after any --table filter" default:"pretty" enum:"pretty,json"`
@@ -53,7 +53,9 @@ func (cmd *PullCmd) Run(g *Globals) error {
 		return pullErr
 	})
 	if err != nil {
-		if outputSchemaPullRequestError("Pull", cmd.Database, cmd.Environment, err) {
+		// A JSON pull fails as the JSON error main writes, so a script
+		// reading stdout gets the server's code and message, not text.
+		if !cmd.outputJSON() && outputSchemaPullRequestError("Pull", cmd.Database, cmd.Environment, err) {
 			return ErrSilent
 		}
 		return fmt.Errorf("pull schema for database %s environment %s: %w", cmd.Database, cmd.Environment, err)
@@ -81,7 +83,7 @@ const maxTablesInFilterError = 20
 // filterPullSchemaTables narrows a pulled schema to the tables whose name
 // contains the filter, case-insensitively — the same matching the databases
 // list uses for --name — so an operator can read one table without scrolling
-// a full database dump, select a prefix family in one flag, or diff the same
+// a full database dump, select tables sharing a name fragment in one flag, or diff the same
 // table across environments from two filtered pulls. The filter is a
 // client-side projection over the API response: each namespace keeps only the
 // matching tables with their catalog entries and lint findings, a namespace

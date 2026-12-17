@@ -189,7 +189,7 @@ func TestApprovePullRequestOverrideNeedsACommenter(t *testing.T) {
 			Login: login, Repository: "octocat/hello-world", PullRequest: 7, ID: "ovr-0123456789abcdef", IsApprover: allowApprover,
 		})
 
-		require.Error(t, err, login)
+		require.ErrorIs(t, err, ErrPullRequestCommenterUnknown, login)
 		stored, getErr := store.Get(t.Context(), "ovr-0123456789abcdef")
 		require.NoError(t, getErr)
 		assert.Nil(t, stored.ApprovedAt, login)
@@ -212,6 +212,18 @@ func TestServerConfig_ValidateFreezeGitHubTeams(t *testing.T) {
 		config.Freeze.GitHubTeams = teams
 		require.ErrorContains(t, config.Validate(), "freeze.github_teams", name)
 	}
+}
+
+// A server with no freeze override storage approves nothing, and says so with
+// a cause the webhook can tell apart from a storage call that failed.
+func TestApprovePullRequestOverrideWithoutStorage(t *testing.T) {
+	svc := &Service{}
+	_, err := svc.ApprovePullRequestOverride(t.Context(), PullRequestApproval{
+		Login: "dave", Repository: "octocat/hello-world", PullRequest: 7, ID: "ovr-0123456789abcdef", IsApprover: allowApprover,
+	})
+	require.ErrorIs(t, err, ErrFreezeOverrideStorageUnavailable)
+	_, refused := errors.AsType[*PullRequestApprovalRefusedError](err)
+	assert.False(t, refused)
 }
 
 // The refusal of a malformed ID does not repeat the commenter's word, which

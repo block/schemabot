@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
 )
 
@@ -253,7 +254,7 @@ func TestCancelIsRefusedOverAFailedChange(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.True(t, engine.IsSettledOutcome(err), "a failed change is a settled outcome: %v", err)
-	assert.Contains(t, err.Error(), "failed before the cancel took effect")
+	assert.Contains(t, err.Error(), "had already failed")
 }
 
 // A cancel that arrives after the drive published answers from that result
@@ -792,7 +793,7 @@ func TestCancelDuringCommitFailsClosedOnTheUnknownOutcome(t *testing.T) {
 			assert.Equal(t, engine.StateFailed, terminal.State)
 			assert.NotEqual(t, stepCancelledDetail, terminal.ErrorMessage)
 			assert.Contains(t, terminal.ErrorMessage, "committed is unknown")
-			assert.Contains(t, terminal.ErrorMessage, "inspect the target catalog before re-running")
+			assert.Contains(t, terminal.ErrorMessage, "Inspect the target catalog before re-running")
 		})
 	}
 }
@@ -822,8 +823,52 @@ func TestCancelDeclinesARunningStatementForThatStepOnly(t *testing.T) {
 			_, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
 			require.Error(t, err)
 			assert.True(t, engine.DeclinesRunningStepOnly(err))
-			assert.Equal(t, "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own", err.Error())
+			assert.Equal(t, "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own", err.Error())
 			assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a declined cancel leaves the step running")
+		})
+	}
+}
+
+// Progress tells a caller ahead of time whether a cancel of the running step
+// would be declined, from the same decision Cancel makes: an index build and
+// a single-transaction step still waiting for its lock can be cancelled, so
+// they publish no reason; a step running its statement publishes the reason
+// Cancel would give.
+func TestPublishCancelDeclineMatchesTheCancelDecision(t *testing.T) {
+	const holder = "48213"
+	cases := []struct {
+		name    string
+		build   bool
+		single  bool
+		waiting bool
+		bound   time.Duration
+		want    string
+	}{
+		{name: "index build", build: true},
+		{name: "single-transaction step waiting for its lock", single: true, waiting: true},
+		{name: "running statement", single: true,
+			want: "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"},
+		{name: "running constraint validation", bound: 24 * time.Hour,
+			want: "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint `NOT VALID` if the scan runs out of time"},
+		{name: "multi-transaction step waiting for its lock", waiting: true,
+			want: "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := engine.ProgressResult{Metadata: map[string]string{apitypes.CancelDeclineMetadataKey: "stale"}}
+			if tc.waiting {
+				result.Metadata[apitypes.LockHolderPIDMetadataKey] = holder
+			}
+			publishCancelDecline(&result, tc.build, tc.single, tc.bound)
+			reason, ok := result.Metadata[apitypes.CancelDeclineMetadataKey]
+			if tc.want == "" {
+				assert.False(t, ok, "a cancel could act, so no reason is published")
+				return
+			}
+			assert.Equal(t, tc.want, reason)
+			decline := runningStepCancelDecline(tc.single, tc.waiting, tc.bound)
+			require.Error(t, decline)
+			assert.Equal(t, decline.Error(), reason, "the published reason is the one Cancel gives")
 		})
 	}
 }

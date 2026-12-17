@@ -8,10 +8,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/mysql"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 type initConnectionEditor struct {
@@ -50,7 +49,7 @@ func (m *initWizard) useDraftConnection(dsn string) tea.Cmd {
 	m.input.EchoMode = textinput.EchoNormal
 	m.connectionSummary = initConnectionDestination(m.fields[0].value, dsn)
 	m.connectionEditor.mode = "ready"
-	return tea.Batch(m.checkConnection(), m.spinner.Tick)
+	return tea.Batch(m.checkConnection(), m.spin())
 }
 func (m *initWizard) loadConnectionDetail() {
 	e := &m.connectionEditor
@@ -62,9 +61,16 @@ func (m *initWizard) loadConnectionDetail() {
 	m.input.CursorEnd()
 }
 
+// connectionMenuShown is whether the connection step is showing its source
+// menu, where keys choose an option and no text is entered.
+func (m *initWizard) connectionMenuShown() bool {
+	onConnectionStep := m.step == 3 || m.step == 4 && !m.choosingStorage
+	return onConnectionStep && m.connectionEditor.mode == "menu"
+}
+
 // Returns handled=false for the existing connection check/continue and global
 // cancellation paths. Draft credentials never enter field labels or review text.
-func (m *initWizard) connectionKey(msg tea.KeyMsg) (bool, tea.Cmd) {
+func (m *initWizard) connectionKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	e := &m.connectionEditor
 	key := msg.String()
 	if key == "esc" || key == "ctrl+c" {
@@ -108,7 +114,7 @@ func (m *initWizard) connectionKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 					m.input.SetValue(m.fields[m.step].value)
 					m.connectionSummary = initConnectionDestination(m.fields[0].value, dsn)
 					e.mode = "ready"
-					return true, tea.Batch(m.checkConnection(), m.spinner.Tick)
+					return true, tea.Batch(m.checkConnection(), m.spin())
 				}
 				choice--
 			}
@@ -190,10 +196,8 @@ func (m *initWizard) connectionKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 
 func (m *initWizard) connectionEditorView() string {
 	e := m.connectionEditor
-	muted := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#59636E", Dark: "#9DA7B3"})
-	accent := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#0969DA", Dark: "#79C0FF"}).Bold(true)
-	success := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#7EE787"})
-	failure := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#CF222E", Dark: "#FF7B72"})
+	s := m.styles
+	accent, success, failure := s.Accent.Bold(true), s.Success, s.Danger
 	var b strings.Builder
 	switch e.mode {
 	case "menu":
@@ -221,7 +225,7 @@ func (m *initWizard) connectionEditorView() string {
 			}
 			b.WriteString(line + "\n")
 		}
-		b.WriteString("\n" + muted.Render("↑/↓ choose · enter continue · shift+tab back · esc cancel"))
+		b.WriteString("\n" + s.Hints("↑/↓ choose", "enter continue", "shift+tab back", "esc cancel"))
 	case "paste":
 		b.WriteString("Paste your connection string. Input is hidden.\n\n" + m.input.View())
 	case "details":
@@ -235,25 +239,25 @@ func (m *initWizard) connectionEditorView() string {
 	if e.mode == "menu" {
 		return b.String()
 	}
-	help := "enter continue · shift+tab back · esc cancel"
+	help := s.Hints("enter continue", "shift+tab back", "esc cancel")
 	if e.mode == "ready" || e.mode == "reference" {
 		switch {
 		case m.checkingConnection:
-			b.WriteString("\n\n" + m.spinner.View() + " Checking connection…")
-			help = "shift+tab back · esc cancel"
+			b.WriteString("\n\n" + m.waiting() + " Checking connection…")
+			help = s.Hints("shift+tab back", "esc cancel")
 		case m.err != "":
 			b.WriteString("\n\n" + failure.Render(initConnectionFailure(m.err)))
-			help = "enter retry · shift+tab back · esc cancel"
+			help = s.Hints("enter retry", "shift+tab back", "esc cancel")
 		case m.connectionChecked:
 			b.WriteString("\n\n" + success.Render("✓ Connected"))
-			help = "shift+tab back · esc cancel"
+			help = s.Hints("shift+tab back", "esc cancel")
 		default:
-			help = "enter check connection · shift+tab back · esc cancel"
+			help = s.Keys("enter", "check connection", "shift+tab", "back", "esc", "cancel")
 		}
 	} else if m.err != "" {
 		b.WriteString("\n\n" + failure.Render(m.err))
 	}
-	b.WriteString("\n\n" + muted.Render(help))
+	b.WriteString("\n\n" + help)
 	return b.String()
 }
 

@@ -1,10 +1,14 @@
 package api
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -291,4 +295,116 @@ func TestPlanDeploymentDiffs_NoTargetsError(t *testing.T) {
 	_, err := svc.PlanDeploymentDiffs(t.Context(), planDiffReq(t), nil, routing.ExecutionTarget{}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no deployment targets")
+}
+
+// leavingCallerTernClient answers a member's diff the way a data plane does
+// when the caller closes the request mid-plan: the caller's context ends while
+// the diff is in flight, and the diff fails on it.
+type leavingCallerTernClient struct {
+	*mockTernClient
+	leave context.CancelFunc
+}
+
+func (c *leavingCallerTernClient) PlanDiff(ctx context.Context, _ *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	c.leave()
+	<-ctx.Done()
+	return nil, fmt.Errorf("rpc error: code = Canceled desc = %w", ctx.Err())
+}
+
+// levelRecorder keeps the level of every record logged through it.
+type levelRecorder struct {
+	mu     sync.Mutex
+	levels []slog.Level
+	msgs   []string
+}
+
+func (r *levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (r *levelRecorder) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.levels = append(r.levels, rec.Level)
+	r.msgs = append(r.msgs, rec.Message)
+	return nil
+}
+func (r *levelRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *levelRecorder) WithGroup(string) slog.Handler      { return r }
+
+func (r *levelRecorder) atOrAbove(level slog.Level) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var msgs []string
+	for i, l := range r.levels {
+		if l >= level {
+			msgs = append(msgs, r.msgs[i])
+		}
+	}
+	return msgs
+}
+
+// An operator plans a wide environment from the CLI and the CLI gives up while
+// members are still being diffed. The plan fails once, saying how far it got,
+// and no member logs a failure of its own: the members were not at fault, and
+// one error per member is a burst that reads as an outage.
+func TestPlanDeploymentDiffs_CallerLeavingMidPlanFailsOnceWithoutMemberErrors(t *testing.T) {
+	ctx, leave := context.WithCancel(t.Context())
+	defer leave()
+	eu := &mockTernClient{planDiffResp: alterUsersDiff("ALTER TABLE `users` ADD COLUMN `email` varchar(255)")}
+	us := &leavingCallerTernClient{mockTernClient: &mockTernClient{}, leave: leave}
+	svc := twoDeploymentService(t, eu, &mockTernClient{})
+	svc.ternClients["us/production"] = us
+	logs := &levelRecorder{}
+	svc.logger = slog.New(logs)
+
+	results, err := svc.PlanDeploymentDiffs(ctx, planDiffReq(t), nil, routing.ExecutionTarget{}, productionTargets(t, svc))
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, "plan deployment diffs for testapp/production stopped with")
+	assert.ErrorContains(t, err, "of 2 rollout members finished")
+	assert.Nil(t, results, "a stopped plan has no rollup to report")
+	assert.Empty(t, logs.atOrAbove(slog.LevelWarn), "the members a stopped plan left unfinished log no failure of their own")
+}
+
+// hangingTernClient is a data plane that never answers a diff: the call
+// returns only when the plan's context ends, with the deadline status a
+// remote call reports.
+type hangingTernClient struct {
+	*mockTernClient
+}
+
+func (c *hangingTernClient) PlanDiff(ctx context.Context, _ *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	<-ctx.Done()
+	return nil, fmt.Errorf("rpc error: code = DeadlineExceeded desc = %w", ctx.Err())
+}
+
+// One deployment's data plane hangs until the plan runs out of budget. The
+// plan still fails as a whole, but the hung member is not a stop the caller
+// chose: it is logged as a failed diff naming its deployment, so the operator
+// can find the deployment that held the plan up.
+func TestPlanDeploymentDiffs_MemberHungPastTheBudgetIsLoggedAsAFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	eu := &mockTernClient{planDiffResp: alterUsersDiff("ALTER TABLE `users` ADD COLUMN `email` varchar(255)")}
+	svc := twoDeploymentService(t, eu, &mockTernClient{})
+	svc.ternClients["us/production"] = &hangingTernClient{mockTernClient: &mockTernClient{}}
+	logs := &levelRecorder{}
+	svc.logger = slog.New(logs)
+
+	results, err := svc.PlanDeploymentDiffs(ctx, planDiffReq(t), nil, routing.ExecutionTarget{}, productionTargets(t, svc))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorContains(t, err, "plan deployment diffs for testapp/production stopped with")
+	assert.ErrorContains(t, err, "of 2 rollout members finished")
+	assert.Nil(t, results, "a plan that ran out of budget has no rollup to report")
+	assert.Equal(t, []string{"plan deployment diff failed; deployment will block the review rollup"}, logs.atOrAbove(slog.LevelWarn),
+		"the member that hung is logged as a failed diff")
+}
+
+// A stopped plan counts a member as finished when its diff came back on its
+// own: with a result, or with a failure while the plan was still running. A
+// diff cut off by the stop is not finished.
+func TestDiffReturnedBeforeStop(t *testing.T) {
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+
+	assert.True(t, diffReturnedBeforeStop(stopped, nil), "a diff that returned a result is finished")
+	assert.True(t, diffReturnedBeforeStop(t.Context(), errors.New("deployment unreachable")), "a diff that failed while the plan ran is finished")
+	assert.False(t, diffReturnedBeforeStop(stopped, context.Canceled), "a diff the stop cut off is not finished")
 }

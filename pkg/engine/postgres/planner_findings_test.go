@@ -40,7 +40,7 @@ func planOrders(t *testing.T, report pgplan.Report) engine.TableChange {
 	t.Helper()
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	require.NoError(t, err)
-	changes, _, _, err := tableChanges(report, parser)
+	changes, _, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 1)
 	return changes[0]

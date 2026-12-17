@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/localsetup"
-	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/block/mysql"
 	"github.com/jackc/pgx/v5"

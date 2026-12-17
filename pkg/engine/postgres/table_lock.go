@@ -49,7 +49,7 @@ type tableLockedError struct {
 }
 
 func (e *tableLockedError) Error() string {
-	return fmt.Sprintf("%s holds the lock on table %s.%s, so this apply did not start",
+	return fmt.Sprintf("%s is changing table %s.%s on the database, so this apply did not start",
 		describeTableLockHolder(e.holder), e.namespace, e.table)
 }
 

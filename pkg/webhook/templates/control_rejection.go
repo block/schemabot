@@ -38,7 +38,7 @@ func RenderControlRejections(rejections []ControlRejectionData) string {
 	for _, r := range rejections {
 		fmt.Fprintf(&sb, "> - `%s` was accepted but did not take effect", sanitizeCommentError(r.Operation))
 		if storage.ControlRequestNamesAnOperator(r.RequestedBy) {
-			fmt.Fprintf(&sb, " (requested by `%s`)", sanitizeCommentError(r.RequestedBy))
+			fmt.Fprintf(&sb, " (requested by %s)", CallerMarkdown(r.RequestedBy))
 		}
 		if msg := sanitizeCommentError(r.Message); msg != "" {
 			fmt.Fprintf(&sb, ": %s", quoteBlockLines(errorDetailMarkdown(msg)))

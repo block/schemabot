@@ -1,10 +1,12 @@
 package tern
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1429,7 +1431,7 @@ func TestResumeApplyWithTasks_FailedTaskWhoseTableLeftTheDiffKeepsItsVerdict(t *
 	assert.Equal(t, state.Apply.Failed, observer.terminal[0].State)
 }
 
-// An apply paused for operator retry holds a permanently failed task ahead of
+// An apply paused for an automatic retry holds a permanently failed task ahead of
 // a task that never ran, and an operator's start admits the claim. The stored
 // failure is the first thing the sequential drive would read, so the apply
 // fails from it without resuming anything, and the start is answered with that
@@ -2422,6 +2424,48 @@ func (s *resumeStateReadsThenFail) GetEngineResumeState(ctx context.Context, ope
 	}
 	s.reads--
 	return s.exactProgressApplyOperationStore.GetEngineResumeState(ctx, operationID)
+}
+
+// A Vitess apply whose driver went away while PlanetScale was deploying is
+// recovered by the next claim, and the recovery re-plan cannot read the stored
+// resume state that names the accepted deploy request. The drive exits with the
+// read error and writes nothing: the apply and its tasks stay as they were, so a
+// later claim can reattach to the deploy request, instead of the tasks being
+// rewritten to a pause or a failure that loses track of it.
+func TestRecoveryExitsWithoutWritesWhenReplanCannotReadResumeState(t *testing.T) {
+	eng := &acceptedCutoverEngine{}
+	client, apply, tasks, applies := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.CuttingOver, eng)
+	apply.State = state.Apply.CuttingOver
+	applies.stored = *apply
+	store := client.storage.(*exactProgressStorage)
+	store.applyOperations = &resumeStateReadsThenFail{
+		exactProgressApplyOperationStore: store.applyOperations.(*exactProgressApplyOperationStore),
+		err:                              errors.New("storage unavailable"),
+	}
+	taskStore := client.storage.Tasks().(*stateRecordingTaskStore)
+	var logged bytes.Buffer
+	client.logger = slog.New(slog.NewTextHandler(&logged, nil))
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, map[string]string{}, false, false)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errGroupedResumeStateUnavailable)
+	assert.Contains(t, err.Error(), "storage unavailable")
+	warning := ""
+	for line := range strings.Lines(logged.String()) {
+		if strings.Contains(line, "recovery re-plan could not load persisted engine resume state") {
+			warning = line
+		}
+	}
+	require.NotEmpty(t, warning, "the recovery logs why it left the apply as found")
+	assert.Contains(t, warning, "apply_id="+apply.ApplyIdentifier, "the warning names the apply an operator has to triage")
+	assert.Contains(t, warning, "database="+apply.Database)
+	assert.Empty(t, eng.reattached, "the engine is not handed a resume the drive could not verify")
+	assert.Equal(t, state.Apply.CuttingOver, applies.stored.State, "the apply row keeps the state it was claimed in")
+	assert.Empty(t, taskStore.states, "no task is rewritten")
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.CuttingOver, task.State, "table %s keeps its stored state", task.TableName)
+	}
 }
 
 // A paused Vitess apply resumes with its stored resume state readable, so the

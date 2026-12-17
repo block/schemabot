@@ -33,12 +33,12 @@ func TestWritePlanBody_ExemptTablesDisclosed(t *testing.T) {
 
 	for name, isApply := range map[string]bool{"plan": false, "apply": true} {
 		t.Run(name, func(t *testing.T) {
-			out := stripAnsi(captureStdout(func() { writePlanBody(withChanges, isApply) }))
+			out := stripAnsi(captureStdout(func() { writePlanBody(withChanges, "", isApply) }))
 			summaryAt := strings.Index(out, "📋 Plan: 1 table to create")
 			exemptAt := strings.Index(out, cliExemptLine)
 			assert.Greater(t, exemptAt, summaryAt, "disclosure follows the summary:\n%s", out)
 
-			out = stripAnsi(captureStdout(func() { writePlanBody(noChanges, isApply) }))
+			out = stripAnsi(captureStdout(func() { writePlanBody(noChanges, "", isApply) }))
 			noChangesAt := strings.Index(out, "No schema changes detected")
 			exemptAt = strings.Index(out, cliExemptLine)
 			assert.Greater(t, exemptAt, noChangesAt, "disclosure follows the no-changes message:\n%s", out)
@@ -53,8 +53,8 @@ func TestWritePlanBody_EmptyExemptGroupsRenderNothing(t *testing.T) {
 	withEmpty := planWithTablesAndEngine("postgres", createUsers())
 	withEmpty.ExemptTables = []*apitypes.ExemptTablesResponse{nil, {Namespace: "app", Reason: "archive naming"}}
 
-	want := captureStdout(func() { writePlanBody(plain, false) })
-	got := captureStdout(func() { writePlanBody(withEmpty, false) })
+	want := captureStdout(func() { writePlanBody(plain, "", false) })
+	got := captureStdout(func() { writePlanBody(withEmpty, "", false) })
 	assert.Equal(t, want, got)
 	assert.NotContains(t, want, "Tables in ")
 }

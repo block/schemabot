@@ -63,6 +63,12 @@ type SchemabotConfig struct {
 	// shows every table a plan will drop. MySQL only. Each drop is an unsafe
 	// change and goes through the usual review.
 	DropTables []string `yaml:"drop_tables,omitempty" json:"drop_tables,omitempty"`
+	// Agents is the database's agent policy: where and when a coding agent may
+	// post an apply on its own. The server does not act on it, since it cannot
+	// tell an agent's comment from its user's; the agent skill reads it from
+	// the default branch. It is declared and validated so the strict parse
+	// accepts a file that carries it and refuses one an agent could misread.
+	Agents *schema.Agents `yaml:"agents,omitempty" json:"-"`
 }
 
 // GetType returns the database type. Type is always set — FetchConfig rejects empty values.
@@ -97,8 +103,9 @@ var (
 	// ErrConfigDiscoveryTruncated is the config-discovery case of
 	// ErrGitTreeTruncated, which it wraps: the tree was truncated and the
 	// server-configured schema directories could not bound where a
-	// schemabot.yaml may live, so no scoped probe could stand in for the
-	// whole-repository scan. Schema-file loading below an already discovered
+	// schemabot.yaml may live, either because they leave it open or because
+	// one of them is itself too large to list, so no scoped probe could stand
+	// in for the whole-repository scan. Schema-file loading below an already discovered
 	// config returns the bare ErrGitTreeTruncated instead, so callers can tell
 	// "could not find the config" from "found it, could not list its files".
 	ErrConfigDiscoveryTruncated = fmt.Errorf("%w; the configured schema directories do not bound where schemabot.yaml may live", ErrGitTreeTruncated)
@@ -198,14 +205,13 @@ func (e *DatabaseNotFoundError) Error() string {
 		e.DatabaseName, strings.Join(e.AvailableDatabases, ", "))
 }
 
-// InvalidConfigInfo holds information about an invalid config file.
+// InvalidConfigInfo holds information about an invalid config file: one that
+// failed to parse or validate, or that the tree lists and GitHub answers with
+// not-found. A file GitHub failed to serve with any other error is never
+// recorded here, because a retry can fix it.
 type InvalidConfigInfo struct {
 	Path  string
 	Error string
-	// Err is the error that made the config unusable. A *ConfigReadError
-	// means GitHub could not return the file, which a retry can fix; anything
-	// else is a config that was read and failed to parse or validate.
-	Err error
 }
 
 // ConfigReadError reports that a schemabot.yaml could not be read from GitHub,
@@ -240,10 +246,11 @@ func (e *invalidConfigError) Unwrap() []error { return []error{ErrInvalidConfig,
 
 // FetchConfig fetches and parses the schemabot.yaml config file from a specific path.
 // A file that was read and is not a valid config returns an error matching
-// ErrInvalidConfig. A file GitHub could not return is a *ConfigReadError,
+// ErrInvalidConfig. A file GitHub answers with not-found returns ErrNoConfig.
+// A file GitHub failed to serve with any other error is a *ConfigReadError,
 // which a retry can fix, and never matches ErrInvalidConfig.
 func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath, ref string) (*SchemabotConfig, error) {
-	content, err := ic.FetchFileContent(ctx, repo, configPath, ref)
+	content, err := ic.fetchConfigContent(ctx, repo, configPath, ref)
 	if err != nil {
 		if IsNotFoundError(err) {
 			return nil, ErrNoConfig
@@ -281,8 +288,105 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 	if _, err := engine.NewDroppedTables(config.DropTables); err != nil {
 		return nil, &invalidConfigError{path: configPath, cause: err}
 	}
+	if err := schema.ValidateAgents(config.Agents); err != nil {
+		return nil, &invalidConfigError{path: configPath, cause: err}
+	}
 
 	return &config, nil
+}
+
+// fetchConfigContent reads the file at configPath on ref. Once a read at a
+// full commit SHA has returned a file, a later read of the same path at the
+// same commit is served from the installation's blob cache without a request.
+// A file GitHub did not return, missing or failed, is read again every time:
+// GitHub can briefly answer not-found for a commit it has just received.
+//
+// Callers that miss on the same path at the same full commit SHA at the same
+// time share one read, which answers each of them alike, so overlapping
+// deliveries on one head send one request. Each caller returns its own
+// context's error as soon as that context ends, and the read continues for
+// the others.
+func (ic *InstallationClient) fetchConfigContent(ctx context.Context, repo, configPath, ref string) (string, error) {
+	if content, ok := ic.indexedConfigContent(repo, configPath, ref); ok {
+		return content, nil
+	}
+	if !fullObjectSHA.MatchString(ref) {
+		// A branch name or short SHA can name another commit by the time a
+		// second caller reads it, so its reads are not shared.
+		return ic.readConfigContent(ctx, repo, configPath, ref)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	flight := ic.configReads.DoChan(repo+"\x00"+ref+"\x00"+configPath, func() (any, error) {
+		// A read may have landed between the first miss and the start of
+		// this flight.
+		if content, ok := ic.indexedConfigContent(repo, configPath, ref); ok {
+			return content, nil
+		}
+		// The read is detached from the caller that started it, so its giving
+		// up does not fail the others, and it is capped at sharedFetchTimeout.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedFetchTimeout)
+		defer cancel()
+		content, err := ic.readConfigContent(fetchCtx, repo, configPath, ref)
+		if err != nil {
+			return nil, sharedReadError(fetchCtx, err)
+		}
+		return content, nil
+	})
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case result := <-flight:
+		if result.Err != nil {
+			return "", result.Err
+		}
+		return result.Val.(string), nil
+	}
+}
+
+// indexedConfigContent returns the content of the blob the index records for
+// configPath at ref, when the blob cache still holds it.
+func (ic *InstallationClient) indexedConfigContent(repo, configPath, ref string) (string, bool) {
+	sha, ok := ic.configBlobs.get(repo, ref, configPath)
+	if !ok {
+		return "", false
+	}
+	content, ok := ic.blobs.get(repo, sha)
+	if !ok {
+		ic.logger.Debug("config blob left the blob cache; reading the config from GitHub again",
+			"repo", repo, "ref", ref, "path", configPath, "blob_sha", sha)
+	}
+	return content, ok
+}
+
+// readConfigContent reads the file at configPath on ref from GitHub and
+// records it for later reads at that commit when its content is the blob
+// GitHub reported.
+func (ic *InstallationClient) readConfigContent(ctx context.Context, repo, configPath, ref string) (string, error) {
+	result, err := ic.getRepositoryContents(ctx, repo, configPath, ref, "fetch file content")
+	if err != nil {
+		return "", err
+	}
+	if result.fileContent == nil {
+		return "", fmt.Errorf("file not found: %s", configPath)
+	}
+	content, err := result.fileContent.GetContent()
+	if err != nil {
+		return "", fmt.Errorf("decode file content: %w", err)
+	}
+	// The path is indexed only under the blob its content hashes to. A
+	// reported SHA that names other content could already be in the blob
+	// cache as another file, which a later read would then return.
+	sha := result.fileContent.GetSHA()
+	if !isBlobContent(sha, content) {
+		ic.logger.Debug("config content does not hash to the blob SHA GitHub reported; reading it from GitHub every time",
+			"repo", repo, "ref", ref, "path", configPath, "blob_sha", sha)
+		return content, nil
+	}
+	ic.blobs.put(repo, sha, content)
+	ic.configBlobs.put(repo, ref, configPath, sha)
+	return content, nil
 }
 
 // FindAllConfigsResult contains both valid and invalid config information.
@@ -330,7 +434,8 @@ func (ic *InstallationClient) FindAllConfigs(ctx context.Context, repo, ref stri
 
 // collectConfigsFromTree fetches and parses every schemabot.yaml among the
 // given tree entries. Unparseable configs are reported as invalid rather than
-// failing the whole discovery. A read the quota reserve refused says nothing
+// failing the whole discovery, and so is a listed file GitHub answers with
+// not-found. A file GitHub failed to serve with any other error says nothing
 // about the config, so it fails the walk instead of being reported as invalid.
 func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, ref string, entries []TreeEntry) (*FindAllConfigsResult, error) {
 	result := &FindAllConfigsResult{}
@@ -338,26 +443,56 @@ func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, 
 		if entry.Type != "blob" || !isConfigFile(entry.Path) {
 			continue
 		}
-		config, err := ic.FetchConfig(ctx, repo, entry.Path, ref)
-		if errors.Is(err, ErrGitHubQuotaReserved) {
-			return nil, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", entry.Path, repo, ref, err)
-		}
+		file, err := ic.readConfigFile(ctx, repo, ref, entry.Path)
 		if err != nil {
-			ic.logger.Warn("failed to parse config", "path", entry.Path, "error", err)
-			result.InvalidConfigs = append(result.InvalidConfigs, InvalidConfigInfo{
-				Path:  entry.Path,
-				Error: err.Error(),
-				Err:   err,
-			})
-			continue
+			return nil, err
 		}
-		result.ValidConfigs = append(result.ValidConfigs, DiscoveredConfig{
-			Config:    config,
-			Path:      entry.Path,
-			SchemaDir: path.Dir(entry.Path),
-		})
+		result.addConfig(file)
 	}
 	return result, nil
+}
+
+// configFile is the outcome of reading one schemabot.yaml that GitHub
+// returned: the valid config, or the reason the file is not one.
+type configFile struct {
+	path    string
+	config  *SchemabotConfig
+	invalid error
+}
+
+// readConfigFile reads the schemabot.yaml at configPath. A file that was read
+// and failed to parse or validate is an outcome of the read, kept in the
+// result, as is a listed file GitHub answers with not-found. A file GitHub
+// failed to serve with any other error, such as a refused read or a server
+// error, says nothing about the config, so it is returned as an error that
+// wraps the *ConfigReadError: recording it as invalid would let a caller act on
+// a partial list as if the file were known to be bad.
+func (ic *InstallationClient) readConfigFile(ctx context.Context, repo, ref, configPath string) (configFile, error) {
+	config, err := ic.FetchConfig(ctx, repo, configPath, ref)
+	if readErr, ok := errors.AsType[*ConfigReadError](err); ok {
+		return configFile{}, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", configPath, repo, ref, readErr)
+	}
+	if err != nil {
+		ic.logger.Warn("failed to parse config", "path", configPath, "error", err)
+	}
+	return configFile{path: configPath, config: config, invalid: err}, nil
+}
+
+// addConfig adds a file read by readConfigFile to the result as a valid or an
+// invalid config.
+func (r *FindAllConfigsResult) addConfig(file configFile) {
+	if file.invalid != nil {
+		r.InvalidConfigs = append(r.InvalidConfigs, InvalidConfigInfo{
+			Path:  file.path,
+			Error: file.invalid.Error(),
+		})
+		return
+	}
+	r.ValidConfigs = append(r.ValidConfigs, DiscoveredConfig{
+		Config:    file.config,
+		Path:      file.path,
+		SchemaDir: path.Dir(file.path),
+	})
 }
 
 // findAllConfigsForDatabase discovers configs for a database-scoped lookup.
@@ -477,6 +612,12 @@ func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, 
 	levelCache := make(map[string][]TreeEntry)
 	for _, dir := range dirs {
 		entries, found, err := ic.fetchGitSubtreeCached(ctx, repo, ref, dir, levelCache)
+		if errors.Is(err, ErrGitTreeTruncated) {
+			// A configured directory too large to list leaves where a config
+			// may live as open as the truncated repository tree did, and only
+			// a narrower allowed_dirs entry, not the author, can bound it.
+			return nil, fmt.Errorf("scan configured schema dir %s: %w: %w", dir, ErrConfigDiscoveryTruncated, err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("scan configured schema dir %s: %w", dir, err)
 		}
@@ -496,24 +637,11 @@ func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, 
 			}
 			seen[configPath] = struct{}{}
 
-			config, err := ic.FetchConfig(ctx, repo, configPath, ref)
-			if errors.Is(err, ErrGitHubQuotaReserved) {
-				return nil, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", configPath, repo, ref, err)
-			}
+			file, err := ic.readConfigFile(ctx, repo, ref, configPath)
 			if err != nil {
-				ic.logger.Warn("failed to parse config", "path", configPath, "error", err)
-				result.InvalidConfigs = append(result.InvalidConfigs, InvalidConfigInfo{
-					Path:  configPath,
-					Error: err.Error(),
-					Err:   err,
-				})
-				continue
+				return nil, err
 			}
-			result.ValidConfigs = append(result.ValidConfigs, DiscoveredConfig{
-				Config:    config,
-				Path:      configPath,
-				SchemaDir: path.Dir(configPath),
-			})
+			result.addConfig(file)
 		}
 	}
 	return result, nil
@@ -542,11 +670,6 @@ func (ic *InstallationClient) FindConfigByDatabaseNameInItsDirs(ctx context.Cont
 	result, err := ic.scanHintDirsForConfigs(ctx, repo, ref, dirs)
 	if err != nil {
 		return nil, "", true, fmt.Errorf("scan the configured schema dirs of database %s in repo %s ref %s: %w", databaseName, repo, ref, err)
-	}
-	for _, invalid := range result.InvalidConfigs {
-		if readErr, ok := errors.AsType[*ConfigReadError](invalid.Err); ok {
-			return nil, "", true, fmt.Errorf("read the configs in the schema dirs of database %s in repo %s ref %s: %w", databaseName, repo, ref, readErr)
-		}
 	}
 	if len(result.InvalidConfigs) > 0 {
 		return nil, "", true, fmt.Errorf("%w at %s", ErrInvalidConfig, strings.Join(invalidConfigPaths(result.InvalidConfigs), ", "))
@@ -753,8 +876,19 @@ func (ic *InstallationClient) FindConfigsForPRFiles(ctx context.Context, repo, r
 		probes[configDir] = config
 	}
 
-	for _, schemaFile := range DiscoverySchemaPaths(files) {
-		config, configDir, err := ic.findNearestConfig(ctx, repo, ref, schemaFile, probes)
+	scope := ic.managedConfigScope(repo)
+	for _, input := range discoverySchemaInputs(files) {
+		if input.vacated && scope.rulesOutConfigsAbove(path.Dir(input.path)) {
+			// With the server's directories covering every config location, a
+			// config above a schema path vacated outside them, by a removal or by
+			// a rename that moved the file away, is one this server never
+			// manages, and vacating a path there is not a change to managed
+			// schema, so the walk would only spend requests.
+			ic.logger.Debug("vacated schema path is outside every configured schema directory, so the directories above it are not probed for a config",
+				"repo", repo, "ref", ref, "path", input.path)
+			continue
+		}
+		config, configDir, err := ic.findNearestConfig(ctx, repo, ref, input.path, probes)
 		if err != nil {
 			return nil, err
 		}
@@ -895,14 +1029,30 @@ func isRenamedPRFile(status string) bool {
 // path is never read as "no schema files changed".
 func DiscoverySchemaPaths(files []PRFile) []string {
 	var result []string
+	for _, input := range discoverySchemaInputs(files) {
+		result = append(result, input.path)
+	}
+	return result
+}
+
+// discoverySchemaInput is a schema path discovery walks up from. vacated is
+// set when the change takes the path away from the default branch's schema:
+// the file was removed, or a rename moved it away.
+type discoverySchemaInput struct {
+	path    string
+	vacated bool
+}
+
+func discoverySchemaInputs(files []PRFile) []discoverySchemaInput {
+	var result []discoverySchemaInput
 	for _, file := range files {
 		// A changed symlink, such as an environment link, sits inside the
 		// config directory it changes, so discovery walks up from it too.
 		if file.Symlink || IsSchemaFile(file.Filename) {
-			result = append(result, file.Filename)
+			result = append(result, discoverySchemaInput{path: file.Filename, vacated: isRemovedPRFile(file.Status)})
 		}
 		if vacated, ok := renamedAwaySchemaPath(file); ok {
-			result = append(result, vacated)
+			result = append(result, discoverySchemaInput{path: vacated, vacated: true})
 		}
 	}
 	return result

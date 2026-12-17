@@ -13,6 +13,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // redriveTestCheckStore serves the PR's stored check row, if any, and records
@@ -147,7 +148,10 @@ func TestRollbackConfirmFinishesTheStartOfARunningRollback(t *testing.T) {
 	answer := requireComment(t, comments, "already running answer")
 	assert.Contains(t, answer, "## Rollback Already Running")
 	progress := requireComment(t, comments, "progress comment for the running rollback")
-	assert.Contains(t, progress, formatProgressComment(prior, nil, nil, "", freshProgressCommentCadence()))
+	// The comment stamps the time it renders, so the two renders compare with
+	// their timestamps collapsed.
+	assert.Contains(t, templates.CommentContentKey(progress),
+		templates.CommentContentKey(formatProgressComment(prior, nil, nil, "", freshProgressCommentCadence())))
 	assert.Empty(t, comments, "the answer and the progress comment must be the only comments")
 	require.Len(t, st.applyComment.upserts, 1, "the progress comment is tracked so the observer can edit it")
 	assert.Equal(t, prior.ID, st.applyComment.upserts[0].ApplyID)

@@ -38,7 +38,7 @@ func TestReviewGateErrorDetailTeamMembership(t *testing.T) {
 
 	detail := reviewGateErrorDetail(err)
 
-	assert.Contains(t, detail, "Review gate check failed; see server logs for details")
+	assert.Contains(t, detail, "Review gate check failed. See the server logs for details")
 	assert.Contains(t, detail, "GitHub App can read organization members")
 	assert.NotContains(t, detail, "expand team @octocat/schema-admins",
 		"raw error text must never render in PR markdown")
@@ -47,7 +47,7 @@ func TestReviewGateErrorDetailTeamMembership(t *testing.T) {
 func TestReviewGateErrorDetailGeneric(t *testing.T) {
 	detail := reviewGateErrorDetail(assert.AnError)
 
-	assert.Contains(t, detail, "Review gate check failed; see server logs for details")
+	assert.Contains(t, detail, "Review gate check failed. See the server logs for details")
 	assert.NotContains(t, detail, assert.AnError.Error(),
 		"raw error text must never render in PR markdown")
 	assert.NotContains(t, detail, "GitHub App can read organization members")
@@ -2552,7 +2552,7 @@ func TestEnforceReviewGate(t *testing.T) {
 
 		select {
 		case body := <-comments:
-			assert.Contains(t, body, "Review gate check failed; see server logs")
+			assert.Contains(t, body, "Review gate check failed. See the server logs")
 			assert.NotContains(t, body, "Resource not accessible", "raw GitHub error text must never render in PR markdown")
 		case <-time.After(2 * time.Second):
 			require.Fail(t, "timed out waiting for evaluation-failure comment")
@@ -2777,9 +2777,9 @@ func TestEnforceReviewGate(t *testing.T) {
 			assert.Equal(t, int64(3), blobReads.Load(), "the DDL reuses the base, approved, and head contents the comparison read")
 			assert.Contains(t, body, "<details>\n<summary>How <code>schema/testdb/orders.sql</code> changed since the approval</summary>\n\n"+
 				"Approved at `"+reviewGateApproved+"`:\n\n"+
-				"```sql\nALTER TABLE `orders` MODIFY COLUMN `label` binary(32) NULL DEFAULT NULL COMMENT 'NULL until printed';\n```\n\n"+
+				"```sql\nALTER TABLE `orders`\n    MODIFY COLUMN `label` binary(32) NULL DEFAULT NULL COMMENT 'NULL until printed';\n```\n\n"+
 				"Latest commit `"+reviewGateTestHeadSHA+"`:\n\n"+
-				"```sql\nALTER TABLE `orders` MODIFY COLUMN `label` binary(32) NULL DEFAULT NULL;\n```\n\n</details>\n")
+				"```sql\nALTER TABLE `orders`\n    MODIFY COLUMN `label` binary(32) NULL DEFAULT NULL;\n```\n\n</details>\n")
 		case <-time.After(2 * time.Second):
 			require.Fail(t, "timed out waiting for review-required comment")
 		}

@@ -11,6 +11,10 @@ import (
 // control. It is metadata for grouping, not a SQL statement sent to an engine.
 const EmptyNamespaceDeclaration = "-- This namespace is empty. Add CREATE TABLE declarations here.\n"
 
+// utf8ByteOrderMark is the byte order mark an editor can write at the start of
+// a UTF-8 file.
+const utf8ByteOrderMark = "\ufeff"
+
 // GroupFilesByNamespace groups schema files by namespace using their relative paths.
 // An explicit empty-namespace marker retains the namespace with an empty Files map;
 // the marker itself is metadata and is not sent to an engine.
@@ -73,6 +77,10 @@ func GroupFilesByNamespace(files map[string]string, defaultNamespace string, env
 
 	for relativePath, content := range files {
 		filename := path.Base(relativePath)
+		// An editor can save a file with a UTF-8 byte order mark. It is an
+		// encoding marker, not part of the schema, and no SQL parser reads
+		// it, so it is dropped before the file is grouped.
+		content = strings.TrimPrefix(content, utf8ByteOrderMark)
 
 		// Skip non-schema files
 		if !strings.HasSuffix(filename, ".sql") && filename != "vschema.json" {

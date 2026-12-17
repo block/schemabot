@@ -192,14 +192,19 @@ func RecordPlan(ctx context.Context, repo, database, deployment, environment, st
 // as the record of what was planned), "deleted" (no apply ever acted on the
 // plan and the deployment uses the default delete-based policy, so the comment
 // is removed from the timeline), "apply_owned" (kept fully expanded because an
-// apply owns the plan's head and the deployment opted out to the
+// apply acted on the plan, from the plan's head or from a later head while it
+// was the plan the PR showed, and the deployment opted out to the
 // minimize-based policy),
 // "guard_error" (apply-ownership lookup failed, comment left untouched fail
 // closed — investigate storage), "minimize_error" / "delete_error" (the
 // GitHub call failed; retried on the next supersede — investigate GitHub API
-// health), "minimize_mark_error" / "delete_mark_error" (GitHub succeeded but
-// the storage mark failed; the next supersede retries the mark idempotently —
-// investigate storage).
+// health), "minimize_mark_error" (GitHub succeeded but the storage mark
+// failed; the next supersede retries the mark idempotently — investigate
+// storage), "delete_mark_error" (the storage mark made before the GitHub
+// delete failed, so nothing was deleted and the comment was minimized —
+// investigate storage), "delete_unmark_error" (the mark could not be cleared
+// for a comment that stays on the timeline, so it was minimized or keeps both
+// marks — investigate storage).
 func RecordPlanCommentRetirement(ctx context.Context, repo, outcome string) {
 	addCounter(ctx, "schemabot.plan_comment_retirement.total",
 		"Total number of superseded plan-comment retirement attempts by outcome", "{comment}",
@@ -604,6 +609,8 @@ var knownDirectWriteAuthOperations = map[string]bool{
 	"settings_set":       true,
 	"freeze_create":      true,
 	"freeze_lift":        true,
+
+	"restore_pending_drop": true,
 
 	"freeze_override_approve": true,
 
@@ -1490,6 +1497,7 @@ var knownRecoveredPanicOperations = map[string]bool{
 	"grpc_handler":           true,
 	"target_probe":           true,
 	"quota_probe":            true,
+	"polled_delivery":        true,
 }
 
 // RecordRecoveredPanic increments the recovered-panic counter for a background
@@ -1625,6 +1633,7 @@ const (
 	GitHubOperationListIssueTimeline             = "list_issue_timeline"
 	GitHubOperationListMatchingRefs              = "list_matching_refs"
 	GitHubOperationListPRFiles                   = "list_pr_files"
+	GitHubOperationListPullRequestCommits        = "list_pull_request_commits"
 	GitHubOperationListPullRequests              = "list_pull_requests"
 	GitHubOperationListPullRequestsForCommit     = "list_pull_requests_for_commit"
 	GitHubOperationListReviews                   = "list_reviews"
@@ -1849,6 +1858,7 @@ func isKnownGitHubOperation(operation string) bool {
 		GitHubOperationListIssueTimeline,
 		GitHubOperationListMatchingRefs,
 		GitHubOperationListPRFiles,
+		GitHubOperationListPullRequestCommits,
 		GitHubOperationListPullRequests,
 		GitHubOperationListPullRequestsForCommit,
 		GitHubOperationListReviews,
@@ -1919,7 +1929,11 @@ const (
 	WebhookFailureInvalidConfig   WebhookFailureReason = "invalid_config"
 	WebhookFailureInvalidPayload  WebhookFailureReason = "invalid_payload"
 	WebhookFailureUnresolvedRoute WebhookFailureReason = "unresolved_route"
-	WebhookFailureOther           WebhookFailureReason = "other"
+	// WebhookFailureRecoveryExhausted is a reconciler recovery delivery whose
+	// head failed to plan on every recovery its budget allows. The cause was
+	// never proven permanent, so it is worth an operator's look.
+	WebhookFailureRecoveryExhausted WebhookFailureReason = "recovery_exhausted"
+	WebhookFailureOther             WebhookFailureReason = "other"
 )
 
 // RecordWebhookPermanentFailure records the existing permanent-failure event
@@ -1928,7 +1942,8 @@ const (
 // in logs, not additional metric dimensions.
 func RecordWebhookPermanentFailure(ctx context.Context, appName, eventType, action, repo string, reason WebhookFailureReason) {
 	switch reason {
-	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
+	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute,
+		WebhookFailureRecoveryExhausted:
 	default:
 		reason = WebhookFailureOther
 	}
@@ -2263,6 +2278,21 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     (the quota reserve did not keep it back); the row waits for the limit
 //     to reset and the claim's attempt was refunded. Any sustained rate means
 //     the installation is exhausting its quota and check runs are at risk.
+//   - "command_not_driven_deferred": the claimed PR comment command is one
+//     this release does not drive, so the row was left in the inbox for a pod
+//     on a release that does and the claim's attempt was refunded. Expected
+//     briefly during a rolling deploy; a sustained rate outside one means no
+//     running release drives the command.
+//   - "github_unavailable_deferred": a PR close cleanup could not read the
+//     live pull request because GitHub was unavailable, so it released no
+//     lock; the row waits for GitHub and the claim's attempt was refunded. A
+//     sustained rate means GitHub is unreachable and closed PRs keep their
+//     database locks until it answers.
+//   - "pr_not_found_deferred": a PR close cleanup got a 404 for the live
+//     pull request or its repository, so it released no lock; the row waits
+//     and the claim's attempt was refunded. A 404 can pass, but a sustained
+//     rate for one PR means GitHub no longer shows it to the App, and its
+//     lock stays held until an operator releases it.
 //   - "superseded": the claimed auto-plan delivery planned nothing, for one
 //     of two reasons. Either it was discarded without processing because a
 //     newer covering delivery exists for the same pull request, which
@@ -2277,16 +2307,19 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     outcome; the row stays processing until lease expiry hands it to
 //     another driver — investigate storage health.
 var knownWebhookDispatchOutcomes = map[string]bool{
-	"completed":              true,
-	"failed":                 true,
-	"failed_permanent":       true,
-	"retrying":               true,
-	"quota_reserve_deferred": true,
-	"rate_limit_deferred":    true,
-	"superseded":             true,
-	"released":               true,
-	"lease_lost":             true,
-	"finish_error":           true,
+	"completed":                   true,
+	"failed":                      true,
+	"failed_permanent":            true,
+	"retrying":                    true,
+	"quota_reserve_deferred":      true,
+	"rate_limit_deferred":         true,
+	"command_not_driven_deferred": true,
+	"github_unavailable_deferred": true,
+	"pr_not_found_deferred":       true,
+	"superseded":                  true,
+	"released":                    true,
+	"lease_lost":                  true,
+	"finish_error":                true,
 }
 
 // RecordWebhookDispatchDuration records how long one dispatch claim held a
@@ -2636,51 +2669,6 @@ func RecordDirectExecution(ctx context.Context, database, outcome string) {
 		attribute.String("database", database),
 		attribute.String("outcome", outcome),
 		EnvironmentAttribute(""),
-	)
-}
-
-// RecordPendingDropsCleanupDropped increments the counter for expired
-// quarantined tables permanently dropped by the pending drops cleaner.
-func RecordPendingDropsCleanupDropped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_dropped_total",
-		"Total number of expired quarantined tables dropped by the pending drops cleaner", "{table}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupSkipped increments the counter for quarantined
-// tables the cleaner skipped because their names carry no valid timestamp
-// prefix. A sustained nonzero rate means tables are accumulating that an
-// operator must inspect and remove manually.
-func RecordPendingDropsCleanupSkipped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_skipped_total",
-		"Total number of quarantined tables skipped by the cleaner due to unparseable names", "{table}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupLockSkipped increments the counter for cleanup
-// passes skipped because another SchemaBot instance owns the per-target
-// advisory lock.
-func RecordPendingDropsCleanupLockSkipped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_lock_skipped_total",
-		"Total number of pending drops cleanup target passes skipped because another instance held the cleanup lock", "{pass}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupError increments the counter for pending drops
-// cleanup failures. Failed targets and tables are retried on the next cleanup
-// pass.
-func RecordPendingDropsCleanupError(ctx context.Context, database, environment, reason string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_errors_total",
-		"Total number of pending drops cleanup failures", "{error}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-		attribute.String("reason", reason),
 	)
 }
 

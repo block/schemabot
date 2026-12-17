@@ -11,7 +11,8 @@ import (
 // The primary key rule judges the type the column stores: an integer key is
 // flagged whether it is declared inline or at table level, a bigint or uuid
 // key passes, and a composite key is judged column by column so only the
-// offending column is named.
+// offending column is named. A partitioned table's partition key column is
+// left alone: PostgreSQL requires it in the key, so its type is not a choice.
 func TestLintPostgresSchema_PrimaryKeyType(t *testing.T) {
 	tests := []struct {
 		name string
@@ -36,6 +37,43 @@ func TestLintPostgresSchema_PrimaryKeyType(t *testing.T) {
 			name: "uuid key",
 			ddl:  `CREATE TABLE orders (id uuid PRIMARY KEY);`,
 			want: nil,
+		},
+		{
+			name: "a partitioned table's partition key column is not judged",
+			ddl:  `CREATE TABLE events (id bigint NOT NULL, created_on date NOT NULL, PRIMARY KEY (id, created_on)) PARTITION BY RANGE (created_on);`,
+			want: nil,
+		},
+		{
+			name: "a timestamptz partition key column is not judged",
+			ddl:  `CREATE TABLE events (id bigint NOT NULL, created_at timestamptz NOT NULL, PRIMARY KEY (id, created_at)) PARTITION BY RANGE (created_at);`,
+			want: nil,
+		},
+		{
+			name: "a timestamptz key column outside the partition key is still judged",
+			ddl:  `CREATE TABLE events (id bigint NOT NULL, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, PRIMARY KEY (id, created_at, updated_at)) PARTITION BY RANGE (created_at);`,
+			want: []Result{{
+				Table: "events", Column: "updated_at", Linter: "primary_key", Severity: "warning",
+				Message:    `Primary key column "updated_at" in table "events" uses "timestamp with time zone"`,
+				Suggestion: `Change column "updated_at" to a supported column type ("bigint", "uuid")`,
+			}},
+		},
+		{
+			name: "a timestamptz key column of a table that is not partitioned is judged",
+			ddl:  `CREATE TABLE events (id bigint NOT NULL, created_at timestamptz NOT NULL, PRIMARY KEY (id, created_at));`,
+			want: []Result{{
+				Table: "events", Column: "created_at", Linter: "primary_key", Severity: "warning",
+				Message:    `Primary key column "created_at" in table "events" uses "timestamp with time zone"`,
+				Suggestion: `Change column "created_at" to a supported column type ("bigint", "uuid")`,
+			}},
+		},
+		{
+			name: "a partitioned table's other key column is still judged",
+			ddl:  `CREATE TABLE events (id integer NOT NULL, created_on date NOT NULL, PRIMARY KEY (id, created_on)) PARTITION BY RANGE (created_on);`,
+			want: []Result{{
+				Table: "events", Column: "id", Linter: "primary_key", Severity: "warning",
+				Message:    `Primary key column "id" in table "events" uses "integer"`,
+				Suggestion: `Change column "id" to a supported column type ("bigint", "uuid")`,
+			}},
 		},
 		{
 			name: "composite key flags only the integer column",

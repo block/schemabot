@@ -56,7 +56,7 @@ func writePlanFreezes(sb *strings.Builder, environment string, notice *PlanFreez
 	if !notice.HasFreezes() {
 		return
 	}
-	env := inlineCode(environment)
+	env := ui.CodeSpan(environment)
 	if len(notice.InEffect) > 0 {
 		fmt.Fprintf(sb, "%s **%s is frozen, so applying this plan would be refused now.**\n\n", glyph.Frozen, env)
 		writeRefusingFreezes(sb, notice.InEffect)
@@ -67,7 +67,7 @@ func writePlanFreezes(sb *strings.Builder, environment string, notice *PlanFreez
 		case len(notice.Approvers) > 0:
 			teams := make([]string, 0, len(notice.Approvers))
 			for _, team := range notice.Approvers {
-				teams = append(teams, inlineCode(team))
+				teams = append(teams, ui.CodeSpan(team))
 			}
 			fmt.Fprintf(sb, "Wait for %s to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does. A freeze approver other than you and the PR author, a member of %s, must approve it, and then you run the command again.\n\n",
 				theFreezes(len(notice.InEffect)), joinWithOr(teams))

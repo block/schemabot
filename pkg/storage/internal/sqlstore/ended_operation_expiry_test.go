@@ -11,7 +11,6 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 func TestMySQLEndedOperationStopAndRetryExpiry(t *testing.T) {
@@ -22,7 +21,7 @@ func TestMySQLEndedOperationStopAndRetryExpiry(t *testing.T) {
 }
 
 func TestPostgresEndedOperationStopAndRetryExpiry(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "ended_operation_expiry")
+	db, _, _ := startStoragePostgres(t, "ended_operation_expiry")
 	applyPostgresTestSchema(t, db)
 	testEndedOperationStopAndRetryExpiry(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -55,9 +54,7 @@ func testEndedOperationStopAndRetryExpiry(t *testing.T, newStore func(*testing.T
 			require.NoError(t, err)
 		}},
 		{"recovery window passed", func(t *testing.T, store *Storage, applyID int64) {
-			_, err := store.db.ExecContext(t.Context(),
-				"UPDATE applies SET updated_at = "+agedHeartbeatExpr(store, 2*24*time.Hour)+" WHERE id = ?", applyID)
-			require.NoError(t, err)
+			backdateApplyHeartbeat(t, t.Context(), store, applyID, 2*24*time.Hour)
 		}},
 	}
 	for _, cause := range causes {

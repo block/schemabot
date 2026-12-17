@@ -58,6 +58,30 @@ const MaxWebhookEventAttempts = 5
 // holds row locks on a table that stores whole payloads.
 const MaxWebhookEventPurgeBatch = 10000
 
+// WebhookEventPurgeCursor marks how far a run of
+// WebhookEventStore.DeleteTerminalOlderThan calls has walked through the
+// webhook inbox, in the order the purge takes rows: received_at, then id. It
+// names the last row the walk has finished with, so the next call starts after
+// it instead of reading again every row the purge keeps, such as the newest
+// covering row of each pull request, that an earlier call already passed.
+//
+// The zero value starts the walk at the row received longest ago. A caller
+// passes back the cursor the previous call returned and otherwise treats it as
+// opaque. A row can become deletable behind the cursor, such as a kept row
+// whose pull request gets a newer covering row, and only a walk that starts
+// from the zero value finds it, so a call that reaches the end of the walk
+// returns the zero value.
+type WebhookEventPurgeCursor struct {
+	ReceivedAt time.Time
+	ID         int64
+}
+
+// IsStart reports whether the cursor starts the walk at the row received
+// longest ago.
+func (c WebhookEventPurgeCursor) IsStart() bool {
+	return c.ID == 0
+}
+
 // Cutover policies control how a multi-member rollout sequences the copy and
 // cutover phases of its members: the deployments of a deployments map, or the
 // targets of a targets list, each ordered the same way. The value is resolved from the
@@ -465,6 +489,23 @@ type Check struct {
 	// a render-only rewrite from an untouched row; other reads do not load it.
 	// Empty on per-database rows.
 	AggregateRender []byte `json:"-"`
+
+	// OutcomePublishToken is set by every write that records an apply's
+	// terminal outcome on the row, in the same statement, and names that
+	// write. It stays set until an aggregate fold that started after the
+	// write either writes the GitHub Check Run that gates the row's
+	// environment or finds that SchemaBot gates nothing on the PR, and
+	// clears it with ClearOutcomePublishToken. A row that still carries one
+	// has a stored outcome no Check Run is known to show, and terminal check
+	// reconciliation publishes it again. Empty when nothing is owed.
+	OutcomePublishToken string `json:"-"`
+
+	// WriteRevision counts the writes to the row since it was inserted. Every
+	// write that updates the row raises it, including one that stores the
+	// values the row already holds, so close cleanup can tell a rewrite from
+	// an untouched row when both carry the same whole-second timestamp.
+	// ListRemovableOnPRClose loads it; other reads do not.
+	WriteRevision int64 `json:"-"`
 
 	// CreatedAt is when the check was created.
 	CreatedAt time.Time
@@ -1190,6 +1231,25 @@ type RollbackBlocker struct {
 	Reason string `json:"reason"`
 }
 
+// PlanRestore is a table a rollback plan restores from quarantine
+// (NamespacePlanData.Restores).
+type PlanRestore struct {
+	Table string `json:"table"`
+	// DropID is the pending drop whose copy the rollback restores.
+	DropID string `json:"drop_id"`
+	// SourceApply is the identifier of the apply that dropped the table, the
+	// apply the rollback reverses. An apply of the plan restores the drop only
+	// while its quarantine records still name this apply.
+	SourceApply string `json:"source_apply"`
+	// EstimatedRows and EstimatedBytes are the table's size when the source
+	// apply planned its drop, when the engine reported one.
+	EstimatedRows  *int64 `json:"estimated_rows,omitempty"`
+	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
+	// ExpiresAt is the earliest time a copy of the drop is due to be dropped
+	// for good, unset while a target has not reported its retention.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
 // NamespacePlanData contains plan data for a single namespace. OriginalFiles is
 // captured once for the namespace and applies to every table/artifact change in
 // Tables and Artifacts.
@@ -1252,6 +1312,12 @@ type NamespacePlanData struct {
 	// record: a namespace carrying Metadata without a VSchema document is one
 	// the gate treats as divergent and fails closed on.
 	Finalize bool `json:"finalize,omitempty"`
+
+	// Restores lists, on a rollback plan only, the tables of this namespace
+	// the rollback puts back by restoring the copy the rolled-back apply
+	// quarantined, rows included, instead of creating them empty. The plan
+	// withholds these tables, so it carries no statement for them.
+	Restores []PlanRestore `json:"restores,omitempty"`
 }
 
 // ChangesVSchema reports whether this namespace carries a VSchema change.
@@ -1315,7 +1381,16 @@ type ShardPlan struct {
 	// canary rollout — be represented per shard, and makes the reviewed DDL the
 	// exact DDL that gets applied.
 	Changes []TableChange `json:"changes,omitempty"`
+	// Placement names where the engine runs this shard's copy, in its own
+	// terms. The shard's operations carry it, and an apply copies one of them
+	// at a time per placement. Empty places no limit. It describes where the
+	// work runs at plan time, never what the plan changes.
+	Placement string `json:"placement,omitempty"`
 }
+
+// PlacementMaxLen is the longest placement an apply operation stores, the
+// width of apply_operations.placement.
+const PlacementMaxLen = 255
 
 // Plan represents a schema change plan generated by tern.Client.Plan().
 // Plans are immutable after creation - they capture the schema state at plan time.
@@ -1407,6 +1482,14 @@ type Plan struct {
 	// Empty for a plan of the whole rollout. A narrowed plan says nothing
 	// about the other members, so an apply of it runs on that member alone.
 	NarrowedTo string
+
+	// NarrowedToShards names, in sorted order, the shards a plan narrowed to
+	// some of its shards was made for, as a canary rollout plans its first
+	// step. Empty for a plan of every shard it changes. A shard named here is
+	// that shard of every namespace the plan changes it in. An apply of the
+	// plan changes those shards alone and holds each namespace's finalizer,
+	// which waits for the apply that brings every shard the change.
+	NarrowedToShards []string
 
 	// PostingAt is when a PR comment rendering this plan was first about to be
 	// posted, recorded before the post and cleared when the post fails. With
@@ -1535,15 +1618,17 @@ func (p *Plan) FlatDDLChanges() []TableChange {
 // of the plan runs them. A rollback of that apply leaves every one in place:
 // the originals a plan captures describe only the namespace's tables, so the
 // rollback restores tables, and PostgreSQL cannot drop an enum label at all.
-// A type created together with the new tables that use it travels inside that
-// change's DDL, so each such type is returned as a change of its own.
+// A type created together with the tables that use it travels inside that
+// change's DDL, so each such type is returned as a change of its own. A set
+// that creates no table is stored as an alter of the first existing table it
+// adds a column to, so an alter is read for types the same way.
 func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 	var kept []TableChange
 	for _, tc := range p.FlatDDLChanges() {
 		switch ddl.OpToStatementType(tc.Operation) {
 		case ddl.StatementCreateType, ddl.StatementAlterType:
 			kept = append(kept, tc)
-		case ddl.StatementCreateTable:
+		case ddl.StatementCreateTable, ddl.StatementAlterTable:
 			types, err := p.typesCreatedWith(tc)
 			if err != nil {
 				return nil, err
@@ -1555,8 +1640,8 @@ func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 }
 
 // typesCreatedWith returns a create type change for each enum type a set of
-// new objects creates along with tc's table. A change that is not such a set
-// creates no type.
+// new objects creates along with tc's table, whether the set creates the table
+// or adds columns to it. A change that is not such a set creates no type.
 func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
 	set, isSet, err := ReadNewObjectSet(p.DatabaseType, tc.DDL)
 	if err != nil {
@@ -1564,7 +1649,7 @@ func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
 	}
 	if !isSet {
 		// A create that starts with its table, alone or with its indexes,
-		// creates no type.
+		// creates no type, and neither does a plain alter.
 		return nil, nil
 	}
 	types := make([]TableChange, 0, len(set.Types))
@@ -1684,6 +1769,46 @@ func (p *Plan) DropTables() []string {
 	}
 	sort.Strings(tables)
 	return slices.Compact(tables)
+}
+
+// RecordRestores stores the tables a rollback plan restores from quarantine,
+// keyed by namespace. A restored table is withheld from the plan, so its
+// namespace can have no other change; the namespace is added for it then.
+// Record restores before ignore_tables, which every stored namespace carries.
+func (p *Plan) RecordRestores(restores map[string][]PlanRestore) {
+	if p == nil || len(restores) == 0 {
+		return
+	}
+	if p.Namespaces == nil {
+		p.Namespaces = make(map[string]*NamespacePlanData, len(restores))
+	}
+	for ns, tables := range restores {
+		nsData := p.Namespaces[ns]
+		if nsData == nil {
+			nsData = &NamespacePlanData{}
+			p.Namespaces[ns] = nsData
+		}
+		nsData.Restores = slices.Clone(tables)
+	}
+}
+
+// Restores returns the tables the plan restores from quarantine, keyed by
+// namespace. It is empty on every plan but a rollback that restores a table.
+func (p *Plan) Restores() map[string][]PlanRestore {
+	if p == nil {
+		return nil
+	}
+	var restores map[string][]PlanRestore
+	for ns, nsData := range p.Namespaces {
+		if nsData == nil || len(nsData.Restores) == 0 {
+			continue
+		}
+		if restores == nil {
+			restores = make(map[string][]PlanRestore)
+		}
+		restores[ns] = nsData.Restores
+	}
+	return restores
 }
 
 // VSchemaNamespaces returns, in sorted order, every namespace in the plan that
@@ -1859,7 +1984,11 @@ type Apply struct {
 
 	// ExpectedLockOwner and ExpectedPendingPlanID are optional creation-time
 	// guards. When set, the apply store verifies the captured lock intent in
-	// the same transaction that makes the apply durable. They are not persisted.
+	// the same transaction that makes the apply durable. ExpectedLockOwner is
+	// not persisted. A non-empty ExpectedPendingPlanID is recorded on the row
+	// as the pin the apply was created against, which
+	// ApplyStore.GetByLockAndPendingPlan looks up; reads do not fill it back
+	// in, so an apply that is read and stored again carries no guard.
 	ExpectedLockOwner     string
 	ExpectedPendingPlanID string
 
@@ -1925,6 +2054,15 @@ type Apply struct {
 	// and the handoff become visible together or not at all. It is never stored
 	// on this apply's own row.
 	TakesOverApplyIDs []int64
+
+	// RecordsPendingDrops says this apply is being admitted on the plane that
+	// tracks its pending drops. CreateWithGroupedOperations then writes a
+	// pending drop for each table the apply drops in the transaction that
+	// creates it, and every other create path refuses an apply that sets it.
+	// A data plane's own apply for a dispatched
+	// operation leaves it unset, so only one plane ever drives a drop. It is
+	// never stored on the apply's row.
+	RecordsPendingDrops bool
 
 	// Engine is the schema change engine: "spirit", "planetscale", etc.
 	Engine string
@@ -2085,8 +2223,13 @@ type DriverPool struct {
 	// ServerID identifies one run of a server's operator.
 	ServerID string
 	// Drivers is how many drivers the operator runs.
-	Drivers   int
-	CreatedAt time.Time
+	Drivers int
+	// MovesHonorPendingDropFence says the operator's drivers move a dropped
+	// table into the pending drops quarantine only under the server lock, and
+	// rename nothing once a settle fenced the drop. A row an older release
+	// wrote reads false.
+	MovesHonorPendingDropFence bool
+	CreatedAt                  time.Time
 	// UpdatedAt is the server's last heartbeat, at the database's clock.
 	UpdatedAt time.Time
 }
@@ -2276,6 +2419,12 @@ type ApplyOperation struct {
 	// a member's whole change.
 	RolloutStep int
 
+	// Placement names where the engine runs this operation's copy, taken from
+	// its shard's plan. An apply copies at most one operation per placement at
+	// a time, so shards that share a host take turns rather than contending
+	// for it. Empty places no limit.
+	Placement string
+
 	// EndedByOperationID names the sibling operation whose failure ended this
 	// one, or 0 when it ended on its own outcome. It is set when an apply that
 	// deferred its cutover fails because one operation ended before the
@@ -2400,6 +2549,24 @@ type ApplyOptions struct {
 	// options.
 	ChangeEventApp string `json:"change_event_app,omitempty"`
 
+	// OriginApplyIdentifier names the apply as the control plane that
+	// dispatched it names it, so a resumed drive passes the engine the same
+	// origin as the first (engine.ApplyRequest.OriginApplyIdentifier). It is
+	// stored on the data plane's apply and kept out of engine options, and is
+	// empty when this server admitted the apply itself.
+	OriginApplyIdentifier string `json:"origin_apply_identifier,omitempty"`
+
+	// MarkPendingDropCopies says the plane that admitted the apply records
+	// each copy the apply moves into pending drops and expires it, so the
+	// copy's quarantine log record is marked recorded: the drivers drop only
+	// a marked copy, and an older release's cleaner leaves one alone. Unset,
+	// the copy stays unmarked, since a marked copy that no plane expires would
+	// stay in the quarantine forever. The admitting plane sets it from its own
+	// configuration, and it reaches a data plane in the apply's options.
+	// Absent means unset, so an older control plane, which never sends it,
+	// leaves every copy unmarked.
+	MarkPendingDropCopies bool `json:"mark_pending_drop_copies,omitempty"`
+
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
 	AllowUnsafe bool `json:"allow_unsafe,omitempty"`
 
@@ -2459,6 +2626,13 @@ type ApplyOptions struct {
 	// recorded at creation and never read from caller options, so a rollback
 	// can tell an apply that changed one member from one that changed them all.
 	NarrowedTo string `json:"narrowed_to,omitempty"`
+
+	// NarrowedToShards names, in sorted order, the shards an apply narrowed to
+	// some of its plan's shards ran on. Empty for an apply of every shard the
+	// plan changes. It is recorded at creation from the plan and never read
+	// from caller options, so the apply's success is never read as the whole
+	// environment having the change.
+	NarrowedToShards []string `json:"narrowed_to_shards,omitempty"`
 
 	// OperationKeysLeadWithTarget marks an apply whose operations are each
 	// keyed behind their own target (storage.TargetOperationKey): a data-plane
@@ -2684,6 +2858,73 @@ func WithControlCommandID(metadata []byte, commandID string) ([]byte, error) {
 	return encoded, nil
 }
 
+// stopSentAtMetadataKey records on an apply's stop request when the latest
+// stop to reach it was sent. A start sent before then is refused, so a start
+// that is delivered late never undoes a stop sent after it (CO-4).
+const stopSentAtMetadataKey = "sent_at"
+
+// WithStopSentAt returns stop request metadata with sentAt recorded as when
+// its stop was sent, keeping a later time already recorded there, so the
+// record only moves forward. changed is false when metadata already records
+// sentAt or a later time, and metadata is then returned as it is.
+func WithStopSentAt(metadata []byte, sentAt time.Time) (updated []byte, changed bool, err error) {
+	payload := map[string]any{}
+	if len(metadata) > 0 {
+		if err := json.Unmarshal(metadata, &payload); err != nil {
+			return nil, false, fmt.Errorf("parse stop request metadata to record when the stop was sent: %w", err)
+		}
+	}
+	recorded, found, err := stopSentAtFromPayload(payload)
+	if err != nil {
+		return nil, false, err
+	}
+	if found && !sentAt.After(recorded) {
+		return metadata, false, nil
+	}
+	payload[stopSentAtMetadataKey] = sentAt.UTC().Format(time.RFC3339Nano)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode stop request metadata with when the stop was sent: %w", err)
+	}
+	return encoded, true, nil
+}
+
+// StopSentAt returns when the latest stop to reach this stop request was sent
+// (WithStopSentAt). found is false when the request records no time, as a
+// stop recorded by an older server does. Metadata that does not parse is an
+// error, so a start is never let through on a record that could not be read.
+func (r *ApplyControlRequest) StopSentAt() (sentAt time.Time, found bool, err error) {
+	if r == nil || len(r.Metadata) == 0 {
+		return time.Time{}, false, nil
+	}
+	payload := map[string]any{}
+	if err := json.Unmarshal(r.Metadata, &payload); err != nil {
+		return time.Time{}, false, fmt.Errorf("parse metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	sentAt, found, err = stopSentAtFromPayload(payload)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("read metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return sentAt, found, nil
+}
+
+// stopSentAtFromPayload reads the stop's sent time from decoded metadata.
+func stopSentAtFromPayload(payload map[string]any) (time.Time, bool, error) {
+	raw, found := payload[stopSentAtMetadataKey]
+	if !found {
+		return time.Time{}, false, nil
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return time.Time{}, false, fmt.Errorf("stop request %s is %T, not a timestamp", stopSentAtMetadataKey, raw)
+	}
+	sentAt, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("parse stop request %s %q: %w", stopSentAtMetadataKey, text, err)
+	}
+	return sentAt, true, nil
+}
+
 // NewControlCommandID names an operator command sent from another plane by
 // where it was issued (origin) and its place in the commands issued there
 // (sequence). Commands from one origin are ordered by sequence, so a data plane
@@ -2760,7 +3001,19 @@ func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, 
 // command re-arms it. A request answers only one such command, so a producer
 // of unordered ids cannot rely on its joiners being recorded.
 func (r *ApplyControlRequest) JoinedByControlCommand(commandID string) (bool, error) {
-	if r == nil || commandID == "" || r.Status != ControlRequestPending {
+	if r == nil || r.Status != ControlRequestPending {
+		return false, nil
+	}
+	return r.TakesControlCommand(commandID)
+}
+
+// TakesControlCommand is the rule JoinedByControlCommand applies, whatever r's
+// status: r carries no command yet, or carries an earlier command from the
+// same origin. A command that found r pending and reaches it only after it
+// settled is recorded by this rule, so a re-send of that command finds r
+// settled (SettledByControlCommand) rather than starting r's operation again.
+func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" {
 		return false, nil
 	}
 	recorded, err := r.ControlCommandID()
@@ -2771,6 +3024,32 @@ func (r *ApplyControlRequest) JoinedByControlCommand(commandID string) (bool, er
 		return true, nil
 	}
 	return supersedesControlCommand(commandID, recorded), nil
+}
+
+// CommandRecordOutcome is what ControlRequestStore.RecordCommandOnObserved did
+// with the command it was asked to record.
+type CommandRecordOutcome string
+
+const (
+	// CommandRecorded means the command is now the one the request carries.
+	CommandRecorded CommandRecordOutcome = "recorded"
+	// CommandKept means the request keeps the command it already carries,
+	// because the given command is the same, an earlier one from the same
+	// origin, one with no order against it, or none at all.
+	CommandKept CommandRecordOutcome = "kept"
+	// CommandRevisionMoved means the request was re-armed after the caller read
+	// it. It is a later request and is left as it is.
+	CommandRevisionMoved CommandRecordOutcome = "revision_moved"
+	// CommandRequestMissing means the apply has no request for the operation.
+	CommandRequestMissing CommandRecordOutcome = "request_missing"
+)
+
+// CommandRecord is the answer of ControlRequestStore.RecordCommandOnObserved.
+// Request is the request as it stands after the call, in whatever status it
+// has reached, and is nil when Outcome is CommandRequestMissing.
+type CommandRecord struct {
+	Outcome CommandRecordOutcome
+	Request *ApplyControlRequest
 }
 
 // supersedesControlCommand reports whether the recorded command was issued
@@ -2915,6 +3194,31 @@ func (r *ApplyControlRequest) WithCutoverOutcomeUnknownSince(operationID int64, 
 	return metadata, nil
 }
 
+// WithoutOutcomeUnknownSince returns the request's metadata without the stamp
+// for operationID, keeping every other key and every other operation's stamp.
+// A send that is answered ends the run of lost answers the stamp measured.
+func (r *ApplyControlRequest) WithoutOutcomeUnknownSince(operationID int64) ([]byte, error) {
+	fields, stamps, err := r.cutoverOutcomeUnknownStamps()
+	if err != nil {
+		return nil, err
+	}
+	delete(stamps, strconv.FormatInt(operationID, 10))
+	if len(stamps) == 0 {
+		delete(fields, cutoverOutcomeUnknownSinceMetadataKey)
+	} else {
+		raw, err := json.Marshal(stamps)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s of %s control request %d: %w", cutoverOutcomeUnknownSinceMetadataKey, r.Operation, r.ID, err)
+		}
+		fields[cutoverOutcomeUnknownSinceMetadataKey] = raw
+	}
+	metadata, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("encode metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return metadata, nil
+}
+
 // ForwardingControlRequestCaller is the requester recorded for a control
 // request that reached this plane over the data-plane RPC boundary. The control
 // RPCs carry no operator identity, so this names the path the request arrived
@@ -3040,6 +3344,10 @@ func (r *ApplyControlRequest) ReleasesPausedRollout() bool {
 		(r.Status == ControlRequestPending || r.Status == ControlRequestCompleted)
 }
 
+// MarkPendingDropCopiesOption is the apply option that carries
+// ApplyOptions.MarkPendingDropCopies from the control plane to a data plane.
+const MarkPendingDropCopiesOption = "mark_pending_drop_copies"
+
 // ApplyOptionsFromMap converts API/proto option strings into typed storage options.
 func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 	opts := ApplyOptions{
@@ -3050,6 +3358,11 @@ func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 		SkipRevert:   options["skip_revert"] == "true",
 		Target:       options["target"],
 		Rollback:     options["rollback"] == "true",
+		// Only the plane that admitted the apply decides this; the control
+		// plane overwrites whatever a caller's options said before it stores
+		// the apply, so here the key only carries that decision to a data
+		// plane.
+		MarkPendingDropCopies: options[MarkPendingDropCopiesOption] == "true",
 	}
 	opts.DirectExecution = directExecutionPolicyFromMap(options)
 	return opts
@@ -3145,6 +3458,9 @@ func (opts ApplyOptions) Map() map[string]string {
 	if opts.Rollback {
 		options["rollback"] = "true"
 	}
+	if opts.MarkPendingDropCopies {
+		options[MarkPendingDropCopiesOption] = "true"
+	}
 	if policy := opts.DirectExecution; policy != nil {
 		// A disabled policy still states itself, so the drive can tell "the
 		// caller turned direct execution off for this apply" from "the caller
@@ -3173,6 +3489,45 @@ func (op *ApplyOperation) ParseProgressMetadata() (map[string]string, error) {
 		metadata = make(map[string]string)
 	}
 	return metadata, nil
+}
+
+// Narrowed reports whether the apply ran on part of its environment: one
+// rollout member of several, or some shards of its one target. Either way its
+// success says nothing about the rest, so it never passes a check.
+func (o ApplyOptions) Narrowed() bool {
+	return o.NarrowedTo != "" || len(o.NarrowedToShards) > 0
+}
+
+// NormalizeShardNarrowing returns the shard names a plan or apply is narrowed
+// to in the form both record them: sorted, without repeats, and nil for a
+// narrowing to no shards, which is no narrowing at all.
+func NormalizeShardNarrowing(shards []string) []string {
+	if len(shards) == 0 {
+		return nil
+	}
+	normalized := slices.Clone(shards)
+	sort.Strings(normalized)
+	return slices.Compact(normalized)
+}
+
+// ShardsOutsideChanges reports how a shard narrowing falls outside the shards
+// a plan changes: the named shards the plan does not change, and whether the
+// narrowing names every shard the plan does change, which leaves none for
+// later. A shard changes when it carries changes of its own.
+func ShardsOutsideChanges(shards []ShardPlan, narrowing []string) (unchanged []string, namesEvery bool) {
+	changing := make(map[string]bool)
+	for _, shard := range shards {
+		if len(shard.Changes) > 0 {
+			changing[shard.Shard] = true
+		}
+	}
+	named := NormalizeShardNarrowing(narrowing)
+	for _, name := range named {
+		if !changing[name] {
+			unchanged = append(unchanged, name)
+		}
+	}
+	return unchanged, len(named) > 0 && len(named)-len(unchanged) == len(changing)
 }
 
 // ParseApplyOptions parses the JSON options into ApplyOptions.
@@ -3321,6 +3676,17 @@ type Task struct {
 	// ModeReason is the admitting deployment's reason for ExecutionMode.
 	ModeReason      string
 	CutoverAttempts int // Number of cutover attempts for this shard
+	// ConstraintsRemoved marks a completed task whose constraints a release
+	// removed after the apply failed or was cancelled: the statement ran, but
+	// what it added to the table is gone. The task stays completed, since its
+	// state records what the statement did; this records what became of it.
+	ConstraintsRemoved bool
+	// MovedCopies lists the tables the task's statement moved into the
+	// target's pending drops quarantine instead of dropping, as the engine
+	// reported them. A write never clears them: a write with none keeps the
+	// copies already recorded, since a copy that landed stays in pending drops
+	// whatever happens to the task afterwards.
+	MovedCopies []engine.MovedCopy
 
 	// Execution flags
 	IsInstant         bool   // True if INSTANT DDL (no copy needed)
@@ -3469,8 +3835,8 @@ type ApplyComment struct {
 // PlanComment tracks a plan comment posted on a PR so a newer plan comment for
 // the same database can retire it on GitHub. Rows are written only when a
 // comment is actually posted — a plan whose comment was suppressed leaves no
-// row. Retirement takes one of two forms: a comment whose head an apply owns
-// is minimized (collapsed in the PR timeline but still expandable as the
+// row. Retirement takes one of two forms: a comment an apply acted on is
+// minimized (collapsed in the PR timeline but still expandable as the
 // record of what was planned for that apply), while a comment no apply ever
 // acted on is deleted from the timeline entirely. The row itself is never
 // deleted, so the identifiers of a deleted comment remain available for
@@ -3535,7 +3901,9 @@ type PlanComment struct {
 	// fully visible on the PR.
 	DeletedAt *time.Time
 
-	// CreatedAt is when the comment was posted.
+	// CreatedAt is when the comment's row was recorded, just after GitHub
+	// published the comment, so the comment can have been on the PR a little
+	// earlier.
 	CreatedAt time.Time
 
 	// UpdatedAt is when this record last changed.
@@ -3752,7 +4120,9 @@ const (
 //     reconciler sweep terminalized a wedged row), but a later attempt could
 //     still succeed — the cause was transient or unproven. GitHub Redeliver
 //     reopens it. A synthesized row (SynthesizedWebhookDeliveryIDPrefix) has
-//     no Redeliver lever, so the reconciler re-synthesizes its head at once;
+//     no Redeliver lever, so the reconciler re-synthesizes its head at once,
+//     which reopens it and counts the reopen in Reopens, until the driver
+//     dead-letters a recovery that has been reopened too often;
 //     an organic row stops covering its head after
 //     WebhookEventFailedCoverageCoolOff, so the reconciler re-plans it even
 //     when nobody redelivers it.
@@ -4003,4 +4373,76 @@ type WebhookEvent struct {
 	// the PR: a crash, a listen-only repository, or a failed post leaves it set
 	// with no comment. Nil means no note was attempted.
 	QuotaWaitNotedAt *time.Time
+	// Reopens counts how many times a later Create of the same delivery GUID
+	// reopened this row after it had finished or been abandoned. Each reopen
+	// resets Attempts, so Reopens is the only count of how many attempt
+	// budgets the delivery has spent. For a synthesized recovery delivery it
+	// counts the recoveries of its head after the first.
+	Reopens int
+	// CommandProgress is what the PR comment command this delivery carries
+	// recorded, through RecordCommandPlan and the comment marks, about the
+	// plan it pinned and the comment that discloses it. Nil means no plan was
+	// recorded for this delivery.
+	CommandProgress *WebhookCommandProgress
+}
+
+// WebhookCommandPlan identifies the plan a PR comment command pinned on a
+// database lock while driving one delivery. It is what a later attempt at the
+// same delivery compares with the live lock to tell whether its pin is intact.
+type WebhookCommandPlan struct {
+	// PlanID is the plan the command made.
+	PlanID string
+	// LockOwner is the lock owner the command pinned the plan under.
+	LockOwner string
+}
+
+// WebhookCommandProgress is a delivery's recorded plan and the progress of
+// the comment that discloses it to the pull request. Its timestamps are for
+// display: they can be stored at a precision of one second, so two of them
+// can tie. Test whether each is set rather than comparing them.
+type WebhookCommandProgress struct {
+	WebhookCommandPlan
+	// CommentPostingAt is when the command recorded that it was about to post
+	// the plan comment. It is written before the post, so a set value with no
+	// CommentPostedAt means a post was attempted and its result is unknown:
+	// the comment may or may not be on the PR.
+	CommentPostingAt *time.Time
+	// CommentPostedAt is when the command recorded the posted plan comment.
+	CommentPostedAt *time.Time
+	// CommentID is the GitHub ID of the posted plan comment, zero until
+	// CommentPostedAt is set.
+	CommentID int64
+	// CommentKind is what the plan comment the command last began posting asks
+	// of the operator, recorded with CommentPostingAt. Empty means no post was
+	// recorded, or a release that did not record the kind recorded it, so
+	// which comment the PR shows is unknown.
+	CommentKind WebhookCommandCommentKind
+	// HandedOverAt is when the command recorded that it handed the recorded
+	// plan over to run as an apply. It is written before the apply is
+	// created, so a set value means the apply may or may not exist: the
+	// applies created against the recorded pin tell which.
+	HandedOverAt *time.Time
+}
+
+// WebhookCommandCommentKind names what a PR comment command's plan comment
+// asks of the operator.
+type WebhookCommandCommentKind string
+
+const (
+	// WebhookCommandCommentPendingConfirmation is a plan comment that waits
+	// for a confirm command, such as apply-confirm or rollback-confirm,
+	// before anything runs.
+	WebhookCommandCommentPendingConfirmation WebhookCommandCommentKind = "pending_confirmation"
+	// WebhookCommandCommentAutomaticApply is a plan comment that announces an
+	// apply running without a confirmation.
+	WebhookCommandCommentAutomaticApply WebhookCommandCommentKind = "automatic_apply"
+)
+
+// Valid reports whether k is one of the comment kinds a command records.
+func (k WebhookCommandCommentKind) Valid() bool {
+	switch k {
+	case WebhookCommandCommentPendingConfirmation, WebhookCommandCommentAutomaticApply:
+		return true
+	}
+	return false
 }

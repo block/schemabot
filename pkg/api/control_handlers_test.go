@@ -36,7 +36,7 @@ func TestIsInternalControlError(t *testing.T) {
 	})
 
 	t.Run("wrapped rejection keeps its classification", func(t *testing.T) {
-		wrapped := fmt.Errorf("execute start: %w", controlConflictf("schema change is still running; stop it before starting it again"))
+		wrapped := fmt.Errorf("execute start: %w", controlConflictf("schema change is still running. Stop it before starting it again"))
 		assert.False(t, IsInternalControlError(wrapped))
 	})
 
@@ -75,7 +75,7 @@ func TestIsTerminalControlError(t *testing.T) {
 	})
 
 	t.Run("guardrail conflict is terminal", func(t *testing.T) {
-		assert.True(t, IsTerminalControlError(controlConflictf("apply is in state %q; only completed applies can be rolled back", "running")))
+		assert.True(t, IsTerminalControlError(controlConflictf("apply is in state %q. Only completed applies can be rolled back", "running")))
 	})
 
 	t.Run("client-facing status is terminal", func(t *testing.T) {
@@ -187,7 +187,7 @@ func TestControlRoutesAnswerForTernClientFailure(t *testing.T) {
 			dsn:        "file:" + missingDSNFile,
 			wantStatus: http.StatusInternalServerError,
 			wantMessage: `the server configuration for database "testdb" (deployment="brokendb", environment="staging") cannot produce a client for the schema change engine, so retrying will not help. ` +
-				"A SchemaBot operator can find the cause in the server log and fix the configuration",
+				"Whoever runs SchemaBot can find the cause in the server log and fix the configuration",
 			wantTerminal:  true,
 			wantInternal:  true,
 			wantLogged:    true,
@@ -448,67 +448,6 @@ func TestControlTernClientFailure(t *testing.T) {
 		assert.True(t, IsInternalControlError(err))
 		assert.False(t, IsTerminalControlError(err))
 	})
-}
-
-// A stop or cancel reports how many tables it acts on and how many it leaves
-// alone because they already finished. A table counts once however many tasks
-// it carries: the steps of a staged change on one table, or one task per shard.
-func TestStopRequestCountsCountTables(t *testing.T) {
-	task := func(id int64, namespace, table, taskState string) *storage.Task {
-		return &storage.Task{ID: id, Namespace: namespace, TableName: table, State: taskState}
-	}
-	cases := map[string]struct {
-		tasks       []*storage.Task
-		wantActive  int64
-		wantSkipped int64
-	}{
-		"staged change on one table with one step done": {
-			tasks: []*storage.Task{
-				task(1, "public", "users", state.Task.Completed),
-				task(2, "public", "users", state.Task.FailedRetryable),
-				task(3, "public", "users", state.Task.Pending),
-				task(4, "public", "users", state.Task.Pending),
-			},
-			wantActive: 1,
-		},
-		"one table done and one still running": {
-			tasks: []*storage.Task{
-				task(1, "app", "orders", state.Task.Completed),
-				task(2, "app", "customers", state.Task.Running),
-			},
-			wantActive:  1,
-			wantSkipped: 1,
-		},
-		"one table across shards": {
-			tasks: []*storage.Task{
-				task(1, "commerce", "orders", state.Task.Running),
-				task(2, "commerce", "orders", state.Task.Completed),
-			},
-			wantActive: 1,
-		},
-		"same table name in two namespaces": {
-			tasks: []*storage.Task{
-				task(1, "billing", "accounts", state.Task.Running),
-				task(2, "identity", "accounts", state.Task.Running),
-			},
-			wantActive: 2,
-		},
-		"tasks that name no table count one each": {
-			tasks: []*storage.Task{
-				task(1, "app", "", state.Task.Running),
-				task(2, "app", "", state.Task.Completed),
-			},
-			wantActive:  1,
-			wantSkipped: 1,
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			active, skipped := stopRequestCounts(tc.tasks)
-			assert.Equal(t, tc.wantActive, active, "tables acted on")
-			assert.Equal(t, tc.wantSkipped, skipped, "tables already finished")
-		})
-	}
 }
 
 // A stop or cancel of a schema change that already finished says how it

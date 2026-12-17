@@ -573,7 +573,7 @@ func TestNewRateLimitedResponseAdvertisesAWholeSecondWait(t *testing.T) {
 			assert.Equal(t, tc.want, resp.RetryAfterSeconds)
 			assert.Equal(t, ErrCodeRateLimited, resp.ErrorCode)
 			assert.True(t, IsRetryableErrorCode(resp.ErrorCode), "a limited caller should retry rather than fail the command")
-			assert.Equal(t, fmt.Sprintf("%s; retry in %ds", PullRateLimitTargetReason, tc.want), resp.Error)
+			assert.Equal(t, fmt.Sprintf("%s. Retry in %ds", PullRateLimitTargetReason, tc.want), resp.Error)
 		})
 	}
 }
@@ -796,8 +796,8 @@ func TestPlanResponse_BlockedChangesInShardedAndUnshardedNamespaces(t *testing.T
 		},
 	}
 	assert.Equal(t, []BlockedChange{
-		{Namespace: "commerce", Table: "commerce.events", Reason: "too large", Steps: 1, Shards: []string{"-80"}, TotalShards: 2},
-		{Namespace: "lookup", Table: "lookup.codes", Reason: "collation change", Steps: 1},
+		{Namespace: "commerce", Table: "commerce.events", TableName: "events", Reason: "too large", Steps: 1, Shards: []string{"-80"}, TotalShards: 2},
+		{Namespace: "lookup", Table: "lookup.codes", TableName: "codes", Reason: "collation change", Steps: 1, WithoutStatement: 1},
 	}, plan.BlockedChanges())
 }
 
@@ -813,8 +813,25 @@ func TestPlanResponse_BlockedChangesKeepNamespacesApart(t *testing.T) {
 		},
 	}
 	assert.Equal(t, []BlockedChange{
-		{Namespace: "public", Table: "public.events", Reason: "too large", Steps: 3},
-		{Namespace: "archive", Table: "archive.events", Reason: "too large", Steps: 1},
+		{Namespace: "public", Table: "public.events", TableName: "events", Reason: "too large", Steps: 3, WithoutStatement: 3},
+		{Namespace: "archive", Table: "archive.events", TableName: "events", Reason: "too large", Steps: 1, WithoutStatement: 1},
+	}, plan.BlockedChanges())
+}
+
+// A refused schema file is a blocked change with no statement. It counts
+// as one step, like a refused statement, and WithoutStatement says that no
+// statement stands for it, so a plan summary can count it as refused.
+func TestPlanResponse_BlockedChangesCountARefusalWithoutAStatement(t *testing.T) {
+	plan := &PlanResponse{
+		Database: "orders",
+		Changes: []*SchemaChangeResponse{{Namespace: "public", TableChanges: []*TableChangeResponse{
+			{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT gen_random_uuid()", ExecutionMode: "blocked", ModeReason: "volatile default"},
+			{TableName: "accounts", ExecutionMode: "blocked", ModeReason: "public/accounts.sql: unsupported schema change"},
+		}}},
+	}
+	assert.Equal(t, []BlockedChange{
+		{Namespace: "public", Table: "posts", TableName: "posts", Reason: "volatile default", Steps: 1},
+		{Namespace: "public", Table: "accounts", TableName: "accounts", Reason: "public/accounts.sql: unsupported schema change", Steps: 1, WithoutStatement: 1},
 	}, plan.BlockedChanges())
 }
 
@@ -830,7 +847,7 @@ func TestPlanResponse_BlockedChangesFallBackToTheNamespaceView(t *testing.T) {
 			{Namespace: "commerce", Shard: "-80", Changes: []*TableChangeResponse{{TableName: "events"}}},
 		},
 	}
-	assert.Equal(t, []BlockedChange{{Namespace: "commerce", Table: "events", Reason: "too large", Steps: 1}}, plan.BlockedChanges())
+	assert.Equal(t, []BlockedChange{{Namespace: "commerce", Table: "events", TableName: "events", Reason: "too large", Steps: 1, WithoutStatement: 1}}, plan.BlockedChanges())
 }
 
 // A sharded namespace lists the refusals its shard rows carry and, beside
@@ -853,9 +870,9 @@ func TestPlanResponse_BlockedChangesUnionShardAndNamespaceRefusals(t *testing.T)
 		},
 	}
 	assert.Equal(t, []BlockedChange{
-		{Namespace: "commerce", Table: "events", Reason: "too large", Steps: 1, Shards: []string{"-80", "80-"}, TotalShards: 2},
-		{Namespace: "commerce", Table: "codes", Reason: "collation change", Steps: 1},
-		{Namespace: "commerce", Table: "refunds", Reason: "type narrowing", Steps: 1},
+		{Namespace: "commerce", Table: "events", TableName: "events", Reason: "too large", Steps: 1, Shards: []string{"-80", "80-"}, TotalShards: 2},
+		{Namespace: "commerce", Table: "codes", TableName: "codes", Reason: "collation change", Steps: 1, WithoutStatement: 1},
+		{Namespace: "commerce", Table: "refunds", TableName: "refunds", Reason: "type narrowing", Steps: 1, WithoutStatement: 1},
 	}, plan.BlockedChanges())
 }
 
@@ -952,4 +969,94 @@ func TestPlanResponse_BlockedChangesNameEveryRefusedStatement(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Empty(t, got[0].Statements)
 	assert.Zero(t, got[0].Unrefused)
+}
+
+// A namespace ignore_namespaces kept out is excluded whether the primary target
+// or another rollout member reported it, each once. A plan narrowed to one
+// member says nothing about the others, so its rollout block is not read.
+func TestExcludedManagedNamespaces(t *testing.T) {
+	assert.Nil(t, (*PlanResponse)(nil).ExcludedManagedNamespaces())
+	assert.Equal(t, []string{"ns58", "ns85"}, (&PlanResponse{
+		IgnoredManagedNamespaces: []string{"ns85"},
+		Rollout:                  &PlanRolloutResponse{IgnoredManagedNamespaces: []string{"ns58", "ns85"}},
+	}).ExcludedManagedNamespaces())
+	assert.Equal(t, []string{"ns85"}, (&PlanResponse{
+		NarrowedTo:               "eu/testapp-002",
+		IgnoredManagedNamespaces: []string{"ns85"},
+		Rollout:                  &PlanRolloutResponse{IgnoredManagedNamespaces: []string{"ns58"}},
+	}).ExcludedManagedNamespaces())
+}
+
+// A plan narrowed to shard -80 keeps only that shard and the tables it
+// changes. Where the two shards need different statements for one table, the
+// namespace's entry carries -80's statement and keeps the table's sizes. A plan
+// of every shard is left as it is.
+func TestPlanResponse_KeepNarrowedShards(t *testing.T) {
+	rows := int64(1200)
+	plan := func(narrowing ...string) *PlanResponse {
+		return &PlanResponse{
+			NarrowedToShards: narrowing,
+			Changes: []*SchemaChangeResponse{{
+				Namespace: "shop",
+				TableChanges: []*TableChangeResponse{
+					{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`), DROP COLUMN `note`", ChangeType: "alter", IsUnsafe: true, EstimatedRows: &rows, ShardCount: 2},
+					{TableName: "legacy", DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true},
+				},
+			}},
+			Shards: []*ShardPlanResponse{
+				{Namespace: "shop", Shard: "80-", Changes: []*TableChangeResponse{
+					{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`), DROP COLUMN `note`", ChangeType: "alter", IsUnsafe: true},
+					{TableName: "legacy", DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true},
+				}},
+				{Namespace: "shop", Shard: "-80", Changes: []*TableChangeResponse{
+					{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)", ChangeType: "alter"},
+				}},
+			},
+		}
+	}
+
+	narrowed := plan("-80")
+	narrowed.KeepNarrowedShards()
+	require.Len(t, narrowed.Shards, 1)
+	assert.Equal(t, "-80", narrowed.Shards[0].Shard)
+	require.Len(t, narrowed.Changes[0].TableChanges, 1, "shard -80 does not drop legacy")
+	orders := narrowed.Changes[0].TableChanges[0]
+	assert.Equal(t, "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)", orders.DDL)
+	assert.False(t, orders.IsUnsafe)
+	assert.Equal(t, &rows, orders.EstimatedRows)
+	assert.Equal(t, 2, orders.ShardCount)
+	assert.Empty(t, narrowed.UnsafeChanges())
+
+	whole := plan()
+	whole.KeepNarrowedShards()
+	assert.Len(t, whole.Shards, 2)
+	assert.Len(t, whole.Changes[0].TableChanges, 2)
+}
+
+// A narrowed plan keeps every statement a named shard runs on one table, in
+// the shard's order, and drops the finalizer and VSchema work its apply holds
+// back for the apply that finishes every shard.
+func TestPlanResponse_KeepNarrowedShardsKeepsEveryStatementOfATable(t *testing.T) {
+	index := &TableChangeResponse{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)", ChangeType: "alter"}
+	column := &TableChangeResponse{TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `note` text", ChangeType: "alter"}
+	plan := &PlanResponse{
+		NarrowedToShards: []string{"-80"},
+		Changes: []*SchemaChangeResponse{{
+			Namespace:    "shop",
+			TableChanges: []*TableChangeResponse{index, column},
+			Metadata:     map[string]string{NeedsFinalizerMetadataKey: "true", VSchemaChangedMetadataKey: "true"},
+		}},
+		Shards: []*ShardPlanResponse{
+			{Namespace: "shop", Shard: "-80", Changes: []*TableChangeResponse{index, column}},
+			{Namespace: "shop", Shard: "80-", Changes: []*TableChangeResponse{index, column}},
+		},
+	}
+
+	plan.KeepNarrowedShards()
+
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 2)
+	assert.Equal(t, index.DDL, plan.Changes[0].TableChanges[0].DDL)
+	assert.Equal(t, column.DDL, plan.Changes[0].TableChanges[1].DDL)
+	assert.Empty(t, plan.Changes[0].Metadata)
 }

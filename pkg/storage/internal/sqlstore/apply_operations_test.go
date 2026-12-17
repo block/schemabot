@@ -21,7 +21,6 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/storagetest"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 // The behavioral suite for ApplyOperationStore lives in
@@ -2745,7 +2744,7 @@ func TestApplyOperationStore_FindNextApplyOperation_FailedRetryableRedispatchAdm
 		testFailedRetryableRedispatchAdmitsOneDriver(t, NewMySQL(testDB))
 	})
 	t.Run("PostgreSQL", func(t *testing.T) {
-		_, db := testutil.StartSharedPostgres(t, "retry_claim_lease")
+		db, _, _ := startStoragePostgres(t, "retry_claim_lease")
 		applyPostgresTestSchema(t, db)
 		testFailedRetryableRedispatchAdmitsOneDriver(t, NewPostgres(db))
 	})

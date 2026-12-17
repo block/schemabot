@@ -800,3 +800,47 @@ func TestFailedAggregateTitleNamesACancelAfterPartRan(t *testing.T) {
 	assert.Equal(t, "Cancelled after part ran", checkStatusLabel(partlyCancelled, stoppedApplyIDs{}, rolloutProgress{}),
 		"the database's row names the cancel too")
 }
+
+// A sibling PR whose plan the live schema outgrew is blocked by the merge gate
+// until it is re-planned. The aggregate names that re-plan rather than counting
+// the row as a pending apply, alone and beside a real pending apply.
+func TestAggregateSummaryNamesAReplanForAChangedSchema(t *testing.T) {
+	replan := func(block checkBlockReason) *storage.Check {
+		return &storage.Check{DatabaseName: "orders", DatabaseType: "postgres", Environment: "staging",
+			Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, BlockingReason: block.blockingReason,
+			ChangeSummary: "schema for orders in staging changed (apply apply-1); re-run this check to re-plan"}
+	}
+	pendingApply := &storage.Check{DatabaseName: "users", DatabaseType: "postgres", Environment: "staging",
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true, ChangeSummary: "1 alter"}
+
+	stoppedApply := &storage.Check{DatabaseName: "ledger", DatabaseType: "postgres", Environment: "staging",
+		ApplyID: 7, Status: checkStatusInProgress, HasChanges: true}
+	stopped := stoppedApplyIDs{7: true}
+	fold := func(checks ...*storage.Check) (conclusion, status, title string) {
+		conclusion, status = computeAggregate(checks, stopped)
+		title, _ = aggregateSummary(checks, conclusion, stopped, nil, "")
+		return conclusion, status, title
+	}
+
+	for _, block := range []checkBlockReason{schemaChangedReplanDeferredBlock, schemaChangedReplanFailedBlock} {
+		for _, tc := range []struct {
+			name   string
+			checks []*storage.Check
+			want   string
+		}{
+			{name: "alone", checks: []*storage.Check{replan(block)}, want: "Re-plan needed: the live schema changed"},
+			{name: "beside a pending apply", checks: []*storage.Check{replan(block), pendingApply}, want: "1 apply pending, re-plan needed"},
+			{name: "beside a stopped apply", checks: []*storage.Check{replan(block), stoppedApply}, want: "1 apply stopped, re-plan needed"},
+			{name: "beside a pending and a stopped apply", checks: []*storage.Check{replan(block), pendingApply, stoppedApply}, want: "1 apply pending (1 stopped), re-plan needed"},
+		} {
+			t.Run(block.blockingReason+" "+tc.name, func(t *testing.T) {
+				conclusion, status, title := fold(tc.checks...)
+				assert.Equal(t, checkStatusCompleted, status, "the check stays completed")
+				assert.Equal(t, checkConclusionActionRequired, conclusion, "the check keeps blocking merge")
+				assert.Equal(t, tc.want, title)
+				assert.Equal(t, "Re-plan needed", checkStatusLabel(tc.checks[0], stopped, rolloutProgress{}),
+					"the database's row names the re-plan too")
+			})
+		}
+	}
+}

@@ -3,21 +3,41 @@
 package pendingdrops
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/block/mysql"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
+
+// recordQuarantines records that applyIdentifier is moving each table in moved,
+// each under the drop identifier the apply derives for it, and returns moved
+// with each drop identifier as recorded.
+func recordQuarantines(t *testing.T, db *sql.DB, applyIdentifier string, moved []QuarantinedTable, now time.Time) []QuarantinedTable {
+	t.Helper()
+	recorded, err := RecordQuarantines(t.Context(), db, slog.Default(), applyIdentifier, withDropIDs(applyIdentifier, moved), now)
+	require.NoError(t, err)
+	return recorded
+}
+
+// withDropIDs returns moved with each table's drop identifier derived from
+// applyIdentifier, as an engine sets it before recording the quarantine.
+func withDropIDs(applyIdentifier string, moved []QuarantinedTable) []QuarantinedTable {
+	identified := slices.Clone(moved)
+	for i := range identified {
+		identified[i].DropID = engine.PendingDropID(applyIdentifier, identified[i].SchemaName, identified[i].TableName)
+	}
+	return identified
+}
 
 // recordQuarantine records that applyIdentifier quarantined testdb.table as the
 // copy named for quarantinedAt, and returns that copy's name.
@@ -25,7 +45,7 @@ func recordQuarantine(t *testing.T, db *sql.DB, applyIdentifier, table string, q
 	t.Helper()
 	moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: table}}, quarantinedAt)
 	require.NoError(t, err)
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), applyIdentifier, moved, quarantinedAt))
+	recordQuarantines(t, db, applyIdentifier, moved, quarantinedAt)
 	return moved[0].QuarantineTable
 }
 
@@ -45,7 +65,7 @@ func recordedNames(t *testing.T, db *sql.DB, applyIdentifier, table string) []st
 // log answers for the apply that asks: both of its destinations, oldest first,
 // and none of the other apply's.
 func TestQuarantineLogAnswersForTheApplyThatAsks(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	now := time.Now()
 
 	assert.Empty(t, recordedNames(t, db, "apply-a", "orders"), "a target with no log has no records")
@@ -65,7 +85,7 @@ func TestQuarantineLogAnswersForTheApplyThatAsks(t *testing.T) {
 // or for another source table, is refused rather than overwritten, and the
 // record it already has is kept.
 func TestQuarantineLogAcceptsARepeatAndRefusesAnotherOwner(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	now := time.Now()
 	moved, err := Destinations([]TableMove{
 		{SchemaName: "testdb", TableName: "orders"},
@@ -73,23 +93,106 @@ func TestQuarantineLogAcceptsARepeatAndRefusesAnotherOwner(t *testing.T) {
 	}, now)
 	require.NoError(t, err)
 
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", moved, now))
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", moved, now))
+	first := recordQuarantines(t, db, "apply-a", moved, now)
+	again := recordQuarantines(t, db, "apply-a", moved, now)
+	require.Len(t, first, 2)
+	assert.Equal(t, engine.PendingDropID("apply-a", "testdb", "orders"), first[0].DropID, "the record carries the identifier the apply derived")
+	assert.Equal(t, engine.PendingDropID("apply-a", "testdb", "customers"), first[1].DropID)
+	assert.Equal(t, first, again, "a repeat keeps the drop identifiers the first attempt recorded")
 	assert.Equal(t, []string{moved[0].QuarantineTable}, recordedNames(t, db, "apply-a", "orders"))
 	assert.Equal(t, []string{moved[1].QuarantineTable}, recordedNames(t, db, "apply-a", "customers"))
 
-	err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", moved, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", withDropIDs("apply-b", moved), now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), moved[0].QuarantineTable)
 	assert.Contains(t, err.Error(), "apply-a")
 	assert.Empty(t, recordedNames(t, db, "apply-b", "orders"))
 
 	otherSource := []QuarantinedTable{{SchemaName: "testdb", TableName: "invoices", QuarantineSchema: Database, QuarantineTable: moved[0].QuarantineTable}}
-	err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", otherSource, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", withDropIDs("apply-a", otherSource), now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "testdb.orders")
 	assert.Empty(t, recordedNames(t, db, "apply-a", "invoices"))
 	assert.Equal(t, []string{moved[0].QuarantineTable}, recordedNames(t, db, "apply-a", "orders"), "the existing record is untouched")
+}
+
+// A server quarantined a table before drop identifiers existed, so its log has
+// no drop identifier column. The list still reads that log, and the next
+// quarantine adds the column, records its own copy under the identifier its
+// apply derived, and gives the earlier record the identifier its own apply
+// would have derived, so that copy can be restored by the drop's ID as well.
+func TestQuarantineLogWrittenBeforeDropIdentifiersExisted(t *testing.T) {
+	db := setupQuarantineTest(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	earlier := recordBeforeDropIdentifiers(t, db, "orders", now.Add(-time.Hour))
+
+	copies, err := List(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, copies, 1)
+	assert.Equal(t, Copy{Table: earlier, QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-old"},
+		withoutSize(copies[0]), "a record written before drop identifiers is listed without one")
+
+	moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: "customers"}}, now)
+	require.NoError(t, err)
+	recorded := recordQuarantines(t, db, "apply-new", moved, now)
+	require.Len(t, recorded, 1)
+	assert.Equal(t, engine.PendingDropID("apply-new", "testdb", "customers"), recorded[0].DropID)
+	assert.Equal(t, recorded[0].DropID, recordedDropID(t, db, moved[0].QuarantineTable))
+	earlierID := recordedDropID(t, db, earlier)
+	assert.Equal(t, engine.PendingDropID("apply-old", "testdb", "orders"), earlierID,
+		"the earlier record gets the identifier its apply would have derived")
+
+	again := recordQuarantines(t, db, "apply-new", moved, now)
+	assert.Equal(t, recorded, again, "the next write keeps the identifiers already recorded")
+	assert.Equal(t, earlierID, recordedDropID(t, db, earlier))
+}
+
+// Two targets of one apply share a server under physical schemas of their
+// own, so the server holds a copy of the same drop for each. Both record the
+// one drop ID, and neither record displaces the other.
+func TestQuarantineLogKeepsOneDropsCopyForEachSchemaOnAServer(t *testing.T) {
+	db := setupQuarantineTest(t)
+	now := time.Now()
+	dropID := engine.PendingDropID("apply-control", "bikeshare", "orders")
+	moved, err := Destinations([]TableMove{
+		{SchemaName: "bikeshare_eu_qa", TableName: "orders"},
+		{SchemaName: "bikeshare_us_qa", TableName: "orders"},
+	}, now)
+	require.NoError(t, err)
+	for i := range moved {
+		moved[i].DropID = dropID
+	}
+
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-eu", moved[:1], now)
+	require.NoError(t, err)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-us", moved[1:], now)
+	require.NoError(t, err)
+	assert.Equal(t, dropID, recordedDropID(t, db, moved[0].QuarantineTable))
+	assert.Equal(t, dropID, recordedDropID(t, db, moved[1].QuarantineTable))
+}
+
+// recordBeforeDropIdentifiers creates a quarantine log as it was before drop
+// identifiers existed, with a record of apply-old quarantining testdb.table at
+// quarantinedAt and the copy it names, and returns the copy's name.
+func recordBeforeDropIdentifiers(t *testing.T, db *sql.DB, table string, quarantinedAt time.Time) string {
+	t.Helper()
+	_, err := db.ExecContext(t.Context(), "CREATE DATABASE `"+Database+"`")
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "CREATE TABLE `"+Database+"`.`"+LogTable+"` ("+
+		"`quarantine_table` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci NOT NULL, "+
+		"`source_schema` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`source_table` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`apply_identifier` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`quarantined_at` datetime(3) NOT NULL, "+
+		"PRIMARY KEY (`quarantine_table`), "+
+		"KEY `idx_apply_source` (`apply_identifier`, `source_schema`, `source_table`)"+
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
+	require.NoError(t, err, "create a quarantine log without drop identifiers")
+	name := TableName("testdb", table, quarantinedAt)
+	_, err = db.ExecContext(t.Context(), "INSERT INTO `"+Database+"`.`"+LogTable+"` VALUES (?, 'testdb', ?, 'apply-old', ?)", name, table, quarantinedAt)
+	require.NoError(t, err)
+	createRecordedCopy(t, db, name)
+	return name
 }
 
 // One DROP TABLE names `cafe` and `café`, two tables MySQL keeps apart. The
@@ -97,7 +200,7 @@ func TestQuarantineLogAcceptsARepeatAndRefusesAnotherOwner(t *testing.T) {
 // destination that differs from a recorded one only by case is still the same
 // copy, as it is on a server that folds table names.
 func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 	now := time.Now()
 	moved, err := Destinations([]TableMove{
 		{SchemaName: "testdb", TableName: "cafe"},
@@ -106,7 +209,7 @@ func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, moved[0].QuarantineTable, moved[1].QuarantineTable)
 
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", moved, now))
+	recordQuarantines(t, db, "apply-a", moved, now)
 	assert.Equal(t, []string{moved[0].QuarantineTable}, recordedNames(t, db, "apply-a", "cafe"))
 	assert.Equal(t, []string{moved[1].QuarantineTable}, recordedNames(t, db, "apply-a", "café"))
 
@@ -121,12 +224,13 @@ func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
 		_, err := db.ExecContext(context.WithoutCancel(t.Context()), "DROP TABLE IF EXISTS `testdb`.`cafe`, `testdb`.`café`")
 		assert.NoError(t, err, "drop accent tables")
 	})
-	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
+	_, err = Quarantine(t.Context(), db, slog.Default(), "", moved, now)
+	require.NoError(t, err)
 	assert.Contains(t, quarantinedTables(t, db), moved[0].QuarantineTable)
 	assert.Contains(t, quarantinedTables(t, db), moved[1].QuarantineTable)
 
 	folded := []QuarantinedTable{{SchemaName: "testdb", TableName: "cafe", QuarantineSchema: Database, QuarantineTable: strings.ToUpper(moved[0].QuarantineTable)}}
-	err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", folded, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", withDropIDs("apply-b", folded), now)
 	require.Error(t, err, "a destination differing only by case is the recorded copy")
 	assert.Contains(t, err.Error(), "apply-a")
 }
@@ -137,7 +241,7 @@ func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
 // empty would let a DROP TABLE IF EXISTS of a table this apply already moved
 // report the drop done without finding its copy.
 func TestRecordedQuarantinesDistinguishesNoLogFromAnUnreadableOne(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupQuarantineTest(t)
 
 	t.Run("no pending drops database", func(t *testing.T) {
 		assert.Empty(t, recordedNames(t, db, "apply-a", "orders"))
@@ -152,20 +256,7 @@ func TestRecordedQuarantinesDistinguishesNoLogFromAnUnreadableOne(t *testing.T) 
 	t.Run("a log the account cannot read", func(t *testing.T) {
 		recordQuarantine(t, db, "apply-a", "orders", time.Now())
 
-		const user, password = "pending_drops_blind", "no-pending-drops-pw"
-		_, err := db.ExecContext(t.Context(), "CREATE USER IF NOT EXISTS '"+user+"'@'%' IDENTIFIED BY '"+password+"'")
-		require.NoError(t, err, "create user without pending drops access")
-		t.Cleanup(func() {
-			_, err := db.ExecContext(context.WithoutCancel(t.Context()), "DROP USER IF EXISTS '"+user+"'@'%'")
-			assert.NoError(t, err, "drop user without pending drops access")
-		})
-		_, err = db.ExecContext(t.Context(), "GRANT SELECT ON `testdb`.* TO '"+user+"'@'%'")
-		require.NoError(t, err, "grant select on testdb")
-
-		cfg, err := mysql.ParseDSN(sharedDSN)
-		require.NoError(t, err)
-		cfg.User, cfg.Passwd = user, password
-		limited, err := sql.Open("block-mysql", cfg.FormatDSN())
+		limited, err := sql.Open("block-mysql", mysqlUserDSN(t, db, "pending_drops_blind", "GRANT SELECT ON `testdb`.* TO %s"))
 		require.NoError(t, err)
 		t.Cleanup(func() { utils.CloseAndLog(limited) })
 		require.NoError(t, limited.PingContext(t.Context()))
@@ -177,176 +268,26 @@ func TestRecordedQuarantinesDistinguishesNoLogFromAnUnreadableOne(t *testing.T) 
 	})
 }
 
-// A quarantine log the cleaner cannot read fails the pass under its own
-// reason, after the expired copies have still been dropped. When a drop fails
-// in the same pass, the error names both failures, so neither is hidden
-// behind the other.
-func TestCleaner_ReportsAQuarantineLogItCannotRead(t *testing.T) {
-	old := time.Now().Add(-8 * 24 * time.Hour)
-
-	t.Run("the log alone", func(t *testing.T) {
-		db := setupCleanerTest(t)
-		expired := createQuarantinedTable(t, db, "old_orders", old)
-		breakQuarantineLog(t, db)
-		reader := newManualMetricReader(t)
-
-		err := testCleaner(t, DefaultRetention, false).Run(t.Context())
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), LogTable)
-		assert.Equal(t, map[string]string{"testdb": "log_error"}, cleanupErrorReasonsByDatabase(t, reader))
-		assert.NotContains(t, quarantinedTables(t, db), expired, "the copies are still dropped")
-	})
-
-	t.Run("with a copy that cannot be dropped", func(t *testing.T) {
-		db := setupCleanerTest(t)
-		expired := createUndroppableQuarantinedTable(t, db, "parent_table", old)
-		breakQuarantineLog(t, db)
-
-		err := testCleaner(t, DefaultRetention, false).Run(t.Context())
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "drop expired pending drops tables")
-		assert.Contains(t, err.Error(), "prune "+Database+"."+LogTable)
-		assert.Contains(t, quarantinedTables(t, db), expired)
-	})
-}
-
-// makeQuarantineLogReadOnly replaces the quarantine log with a view that lists
-// the given records but refuses deletes, as a log the account can read but not
-// write does.
-func makeQuarantineLogReadOnly(t *testing.T, db *sql.DB, records ...string) {
+// mysqlUserDSN creates a user holding only grants, each a GRANT statement
+// with %s where the account goes, and returns a DSN that connects as it. The
+// user is dropped when the test ends.
+func mysqlUserDSN(t *testing.T, db *sql.DB, user string, grants ...string) string {
 	t.Helper()
-	for _, stmt := range []string{
-		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", Database),
-		fmt.Sprintf("DROP TABLE IF EXISTS `%s`.`%s`", Database, LogTable),
-		fmt.Sprintf("CREATE TABLE `%s`.`log_base` (quarantine_table varchar(64) NOT NULL)", Database),
-		fmt.Sprintf("CREATE VIEW `%s`.`%s` AS SELECT DISTINCT quarantine_table FROM `%s`.`log_base`", Database, LogTable, Database),
-	} {
+	const password = "pending-drops-test-pw"
+	account := "'" + user + "'@'%'"
+	_, err := db.ExecContext(t.Context(), "CREATE USER IF NOT EXISTS "+account+" IDENTIFIED BY '"+password+"'")
+	require.NoError(t, err, "create user %s", user)
+	t.Cleanup(func() {
+		_, err := db.ExecContext(context.WithoutCancel(t.Context()), "DROP USER IF EXISTS "+account)
+		assert.NoError(t, err, "drop user %s", user)
+	})
+	for _, grant := range grants {
+		stmt := fmt.Sprintf(grant, account)
 		_, err := db.ExecContext(t.Context(), stmt)
 		require.NoError(t, err, stmt)
 	}
-	for _, name := range records {
-		_, err := db.ExecContext(t.Context(),
-			fmt.Sprintf("INSERT INTO `%s`.`log_base` (quarantine_table) VALUES (?)", Database), name)
-		require.NoError(t, err)
-	}
-}
-
-// makeQuarantineLogWritable replaces the read-only quarantine log built by
-// makeQuarantineLogReadOnly with a view over the same records that accepts
-// deletes, as when the account is given write access to the log.
-func makeQuarantineLogWritable(t *testing.T, db *sql.DB) {
-	t.Helper()
-	_, err := db.ExecContext(t.Context(),
-		fmt.Sprintf("CREATE OR REPLACE VIEW `%s`.`%s` AS SELECT quarantine_table FROM `%s`.`log_base`", Database, LogTable, Database))
-	require.NoError(t, err, "make the quarantine log writable")
-}
-
-// quarantineLogRecords returns the copies the quarantine log lists.
-func quarantineLogRecords(t *testing.T, db *sql.DB) []string {
-	t.Helper()
-	rows, err := db.QueryContext(t.Context(),
-		fmt.Sprintf("SELECT quarantine_table FROM `%s`.`%s` ORDER BY quarantine_table", Database, LogTable))
-	require.NoError(t, err, "read the quarantine log")
-	defer utils.CloseAndLog(rows)
-
-	var names []string
-	for rows.Next() {
-		var name string
-		require.NoError(t, rows.Scan(&name), "scan quarantine log record")
-		names = append(names, name)
-	}
-	require.NoError(t, rows.Err(), "iterate quarantine log records")
-	return names
-}
-
-// A pass drops an expired copy and then cannot delete that copy's quarantine
-// log record, because it can read the log but not write it. The pass fails
-// under log_error, naming the record in its error and in its log, and the
-// record stays. Once the log can be written, the next pass deletes the record
-// and drops nothing more.
-func TestCleaner_ReportsALogRecordItCannotDelete(t *testing.T) {
-	db := setupCleanerTest(t)
-	ctx := boundedContext(t)
-	expired := createQuarantinedTable(t, db, "old_orders", time.Now().Add(-8*24*time.Hour))
-	makeQuarantineLogReadOnly(t, db, expired)
-	reader := newManualMetricReader(t)
-	var logs bytes.Buffer
-	cleaner := testCleanerLoggingTo(t, &logs, DefaultRetention, false)
-
-	err := cleaner.Run(ctx)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "prune "+Database+"."+LogTable)
-	assert.Contains(t, err.Error(), "delete log record of "+expired)
-	assert.Equal(t, map[string]string{"testdb": "log_error"}, cleanupErrorReasonsByDatabase(t, reader))
-	assert.NotContains(t, quarantinedTables(t, db), expired, "the copy is still dropped")
-	assert.Equal(t, int64(1), counterTotal(t, reader, "schemabot.pending_drops.cleanup_dropped_total"))
-	assert.Equal(t, []string{expired}, quarantineLogRecords(t, db), "the record the pass could not delete is still there")
-	assert.Contains(t, logs.String(), "could not delete the quarantine log record of a copy that is gone")
-	assert.Contains(t, logs.String(), "quarantine_table="+expired)
-
-	makeQuarantineLogWritable(t, db)
-	require.NoError(t, cleaner.Run(ctx))
-	assert.Empty(t, quarantineLogRecords(t, db), "a later pass that can write the log deletes the record")
-	assert.Equal(t, int64(1), counterTotal(t, reader, "schemabot.pending_drops.cleanup_dropped_total"), "the later pass drops nothing more")
-}
-
-// The quarantine log lives in the pending drops database beside the copies it
-// describes. The cleaner never drops it or reports it unparseable, deletes the
-// record of a copy once that copy is gone and past retention, whether the
-// cleaner dropped it or its RENAME never landed, and keeps every record whose
-// copy still exists or is still within retention. A dry run deletes nothing
-// and reports the records a live pass would delete.
-func TestCleaner_KeepsTheQuarantineLogInStepWithTheCopies(t *testing.T) {
-	now := time.Now()
-	old := now.Add(-8 * 24 * time.Hour)
-
-	seed := func(t *testing.T) (*sql.DB, map[string]string) {
-		db := setupCleanerTest(t)
-		names := map[string]string{
-			"expired copy":       createQuarantinedTable(t, db, "old_orders", old),
-			"fresh copy":         createQuarantinedTable(t, db, "new_orders", now),
-			"expired, no copy":   recordQuarantine(t, db, "apply-a", "never_moved", old),
-			"fresh, no copy yet": recordQuarantine(t, db, "apply-a", "moving", now),
-		}
-		require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", []QuarantinedTable{
-			{SchemaName: "testdb", TableName: "old_orders", QuarantineSchema: Database, QuarantineTable: names["expired copy"]},
-			{SchemaName: "testdb", TableName: "new_orders", QuarantineSchema: Database, QuarantineTable: names["fresh copy"]},
-		}, now))
-		return db, names
-	}
-	logged := func(t *testing.T, db *sql.DB) []string {
-		var names []string
-		for _, table := range []string{"old_orders", "new_orders", "never_moved", "moving"} {
-			names = append(names, recordedNames(t, db, "apply-a", table)...)
-		}
-		return names
-	}
-
-	t.Run("a cleaning pass", func(t *testing.T) {
-		db, names := seed(t)
-		reader := newManualMetricReader(t)
-		require.NoError(t, testCleaner(t, DefaultRetention, false).Run(t.Context()))
-
-		assert.Contains(t, quarantinedTables(t, db), LogTable, "the log is never dropped")
-		var rm metricdata.ResourceMetrics
-		require.NoError(t, reader.Collect(t.Context(), &rm))
-		for _, sm := range rm.ScopeMetrics {
-			for _, m := range sm.Metrics {
-				assert.NotEqual(t, "schemabot.pending_drops.cleanup_skipped_total", m.Name, "the log is not reported as an unparseable quarantine")
-			}
-		}
-		assert.Empty(t, cleanupErrorReasonsByDatabase(t, reader))
-		assert.ElementsMatch(t, []string{names["fresh copy"], names["fresh, no copy yet"]}, logged(t, db))
-	})
-
-	t.Run("a dry run", func(t *testing.T) {
-		db, names := seed(t)
-		var logs bytes.Buffer
-		require.NoError(t, testCleanerLoggingTo(t, &logs, DefaultRetention, true).Run(t.Context()))
-
-		assert.ElementsMatch(t, []string{names["expired copy"], names["fresh copy"], names["expired, no copy"], names["fresh, no copy yet"]}, logged(t, db))
-		assert.Contains(t, logs.String(), "would_prune_log_records=1")
-		assert.Contains(t, logs.String(), "quarantine_table="+names["expired, no copy"], "the record a live pass would delete is named")
-		assert.NotContains(t, logs.String(), "quarantine_table="+names["expired copy"], "a copy a dry run leaves in place keeps its record")
-	})
+	cfg, err := mysql.ParseDSN(sharedDSN)
+	require.NoError(t, err)
+	cfg.User, cfg.Passwd = user, password
+	return cfg.FormatDSN()
 }

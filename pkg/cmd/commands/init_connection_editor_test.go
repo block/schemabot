@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/mysql"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,23 +24,23 @@ func TestInitAdaptivePasteOnlySavesAfterConfirmation(t *testing.T) {
 	m := newInitWizard(&cmd, "demo", io.Discard)
 	require.Equal(t, 3, m.step)
 	require.Contains(t, m.contentView(), "Paste a connection string")
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, textinput.EchoPassword, m.input.EchoMode)
 	secret := "mysql://demo:very-secret@localhost:3306/shop"
 	m.input.SetValue(secret)
-	require.NotContains(t, m.View(), "very-secret")
-	wizardKey(m, tea.KeyEnter)
+	require.NotContains(t, m.View().Content, "very-secret")
+	wizardKey(m, keyEnter)
 	require.True(t, m.checkingConnection)
-	require.NotContains(t, m.View(), "very-secret")
+	require.NotContains(t, m.View().Content, "very-secret")
 	m.Update(initConnectionMsg{generation: m.generation})
-	wizardKey(m, tea.KeyEnter) // storage choice
-	wizardKey(m, tea.KeyEnter) // integrated -> review
+	wizardKey(m, keyEnter) // storage choice
+	wizardKey(m, keyEnter) // integrated -> review
 	require.Equal(t, len(m.fields), m.step)
 	require.Contains(t, m.contentView(), "unencrypted")
 	require.NotContains(t, m.contentView(), "very-secret")
 	require.NoDirExists(t, filepath.Join(home, ".schemabot"))
 	require.ErrorIs(t, m.copyToCommand(&cmd, &Globals{}), ErrSilent)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.NoError(t, m.copyToCommand(&cmd, &Globals{}))
 	require.True(t, strings.HasPrefix(cmd.DSN, "file:"))
 	dsn, err := resolveInitConnection(cmd.DSN)
@@ -66,11 +66,11 @@ func TestInitAdaptiveDetailsAndCancellation(t *testing.T) {
 			t.Setenv("HOME", home)
 			t.Setenv("DATABASE_URL", "")
 			m := newInitWizard(&InitCmd{Type: engine, Database: "shop"}, "default", io.Discard)
-			wizardKey(m, tea.KeyDown)
-			wizardKey(m, tea.KeyEnter)
+			wizardKey(m, keyDown)
+			wizardKey(m, keyEnter)
 			for _, value := range []string{"localhost", "1234", "shop", "demo", "secret@:/"} {
 				m.input.SetValue(value)
-				wizardKey(m, tea.KeyEnter)
+				wizardKey(m, keyEnter)
 			}
 			dsn, err := m.resolveConnection(m.input.Value())
 			require.NoError(t, err)
@@ -84,8 +84,8 @@ func TestInitAdaptiveDetailsAndCancellation(t *testing.T) {
 				require.Equal(t, "secret@:/", cfg.Password)
 				require.Equal(t, "shop", cfg.Database)
 			}
-			require.NotContains(t, m.View(), "secret@:/")
-			wizardKey(m, tea.KeyEsc)
+			require.NotContains(t, m.View().Content, "secret@:/")
+			wizardKey(m, keyEsc)
 			require.True(t, m.cancelled)
 			require.NoDirExists(t, filepath.Join(home, ".schemabot"))
 		})
@@ -109,26 +109,26 @@ func TestInitConnectionFileAndPrivateStorage(t *testing.T) {
 func TestInitConnectionScreenStates(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
 	m := newInitWizard(&InitCmd{Type: "mysql", Database: "shop"}, "default", io.Discard)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	m.input.SetValue("mysql://demo:secret@127.0.0.1:13361/shop")
-	wizardKey(m, tea.KeyEnter)
-	checking := stripANSI(m.View())
+	wizardKey(m, keyEnter)
+	checking := stripANSI(m.View().Content)
 	require.Contains(t, checking, "Checking connection")
 	require.NotContains(t, checking, "enter continue")
 	require.NotContains(t, checking, "unencrypted")
 	m.Update(initConnectionMsg{generation: m.generation, err: errors.New("the server refused the connection; check that the database is running and that the host and port are right")})
-	failed := stripANSI(m.View())
+	failed := stripANSI(m.View().Content)
 	require.Contains(t, failed, "The server refused the connection. Check that the database is running")
 	require.Contains(t, failed, "enter retry")
 	require.NotContains(t, failed, "VPN")
 	require.NotContains(t, failed, "enter continue")
 	require.Less(t, strings.Index(failed, "The server refused the connection"), strings.Index(failed, "enter retry"))
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Empty(t, m.err)
 	require.True(t, m.checkingConnection)
-	require.NotContains(t, stripANSI(m.View()), "The server refused the connection")
+	require.NotContains(t, stripANSI(m.View().Content), "The server refused the connection")
 	m.Update(initConnectionMsg{generation: m.generation})
-	connected := stripANSI(m.View())
+	connected := stripANSI(m.View().Content)
 	require.Contains(t, connected, "✓ Connected")
 	require.NotContains(t, connected, "enter continue")
 	require.NotContains(t, connected, "retry")
@@ -138,32 +138,32 @@ func TestInitConnectionScreenStates(t *testing.T) {
 func TestInitPasteBackToConnectionChoices(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
 	m := newInitWizard(&InitCmd{Type: "mysql", Database: "shop"}, "default", io.Discard)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, "paste", m.connectionEditor.mode)
 	m.input.SetValue("mysql://demo:private-password@localhost/shop")
-	require.Contains(t, stripANSI(m.View()), "shift+tab back")
-	wizardKey(m, tea.KeyShiftTab)
+	require.Contains(t, stripANSI(m.View().Content), "shift+tab back")
+	wizardKey(m, keyShiftTab)
 	require.Equal(t, "menu", m.connectionEditor.mode)
 	require.Equal(t, 3, m.step)
 	require.False(t, m.cancelled)
-	require.NotContains(t, m.View(), "private-password")
-	wizardKey(m, tea.KeyDown)
-	wizardKey(m, tea.KeyEnter)
+	require.NotContains(t, m.View().Content, "private-password")
+	wizardKey(m, keyDown)
+	wizardKey(m, keyEnter)
 	require.Equal(t, "details", m.connectionEditor.mode)
-	require.Contains(t, m.View(), "Host")
+	require.Contains(t, m.View().Content, "Host")
 }
 
 func TestInitReferenceEntryCursorStartsAtEnd(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
 	m := newInitWizard(&InitCmd{Type: "mysql", Database: "shop"}, "default", io.Discard)
-	wizardKey(m, tea.KeyDown)
-	wizardKey(m, tea.KeyDown)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyDown)
+	wizardKey(m, keyDown)
+	wizardKey(m, keyEnter)
 	require.Equal(t, "reference", m.connectionEditor.mode)
 	require.Equal(t, "env:DATABASE_URL", m.input.Value())
 	require.Equal(t, len([]rune(m.input.Value())), m.input.Position())
-	require.NotContains(t, m.View(), "Choose a connection source")
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("_TEST")})
+	require.NotContains(t, m.View().Content, "Choose a connection source")
+	m.Update(typed("_TEST"))
 	require.Equal(t, "env:DATABASE_URL_TEST", m.input.Value())
 }
 
@@ -172,23 +172,23 @@ func TestInitConnectionAutoAdvance(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			t.Setenv("DATABASE_URL", "root@tcp(localhost:3306)/shop")
 			m := newInitWizard(&InitCmd{Type: "mysql", Database: "shop"}, "default", io.Discard)
-			wizardKey(m, tea.KeyEnter)
+			wizardKey(m, keyEnter)
 			generation := m.generation
 			_, cmd := m.Update(initConnectionMsg{generation: generation})
 			require.NotNil(t, cmd)
-			require.Contains(t, stripANSI(m.View()), "✓ Connected")
+			require.Contains(t, stripANSI(m.View().Content), "✓ Connected")
 			switch action {
 			case "back":
-				wizardKey(m, tea.KeyShiftTab)
+				wizardKey(m, keyShiftTab)
 			case "cancel":
-				wizardKey(m, tea.KeyEsc)
+				wizardKey(m, keyEsc)
 			case "edit":
 				m.connectionChecked = false
 			}
 			m.Update(initConnectionAdvanceMsg{generation: generation, step: 3})
 			if action == "advance" {
 				require.Equal(t, 4, m.step)
-				require.Contains(t, stripANSI(m.View()), "✓ Database connected")
+				require.Contains(t, stripANSI(m.View().Content), "✓ Database connected")
 				require.Equal(t, "env:DATABASE_URL", m.fields[3].value)
 				require.False(t, m.confirmed)
 				m.Update(initConnectionAdvanceMsg{generation: generation, step: 3})
@@ -229,4 +229,32 @@ func TestInitConnectionFailureKeepsAQuotedName(t *testing.T) {
 			assert.Equal(t, tc.want, initConnectionFailure(tc.message))
 		})
 	}
+}
+
+// A paste on the connection source menu is dropped, as a typed key is: the
+// menu's hidden input still holds the saved connection, so the pasted text
+// must not reach it, be saved with it on shift+tab, or show up on screen.
+func TestInitConnectionMenuDropsAPaste(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	m := newInitWizard(&InitCmd{Type: "mysql", Database: "shop"}, "default", io.Discard)
+	require.Equal(t, 3, m.step)
+	require.Equal(t, "menu", m.connectionEditor.mode)
+	saved, input := m.fields[3].value, m.input.Value()
+	m.Update(tea.PasteMsg{Content: "mysql://demo:menu-secret@db/shop"})
+	assert.Equal(t, input, m.input.Value())
+	assert.Equal(t, "menu", m.connectionEditor.mode)
+	assert.NotContains(t, m.View().Content, "menu-secret")
+	wizardKey(m, keyShiftTab)
+	assert.Equal(t, saved, m.fields[3].value)
+	assert.NotContains(t, m.fields[3].value, "menu-secret")
+}
+
+// A connection string pasted into the terminal arrives as one paste rather
+// than as key presses, and lands in the connection field whole.
+func TestInitConnectionAcceptsAPastedConnectionString(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	m := newInitWizard(&InitCmd{Type: "mysql", Database: "shop"}, "default", io.Discard)
+	wizardKey(m, keyEnter)
+	m.Update(tea.PasteMsg{Content: "mysql://demo:secret@127.0.0.1:13361/shop"})
+	require.Equal(t, "mysql://demo:secret@127.0.0.1:13361/shop", m.input.Value())
 }

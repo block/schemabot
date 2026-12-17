@@ -64,7 +64,15 @@ func registrationConfig(data []byte, r Registration) ([]byte, error) {
 		wantedStorage := requested.Storage
 		wantedStorage.Pool = existing.Storage.Pool
 		if !reflect.DeepEqual(existing.Storage, wantedStorage) {
-			return nil, fmt.Errorf("runtime storage differs; registration cannot replace durable state storage")
+			joins, err := joinsIntegratedStorage(existing, &requested)
+			if err != nil {
+				return nil, err
+			}
+			if !joins {
+				return nil, storageDiffersError(existing, requested.Storage, r.Connection.DSN)
+			}
+			// The runtime keeps the storage reference it was set up with, so
+			// where its durable state lives does not change.
 		}
 		cfg = *existing
 		if cfg.Databases == nil {

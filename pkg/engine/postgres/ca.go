@@ -68,7 +68,7 @@ func caCertPath(creds *engine.Credentials) (string, error) {
 			return "", fmt.Errorf("resolve PostgreSQL CA reference %q: %w", ref, err)
 		}
 		if !verifies {
-			return "", fmt.Errorf("resolve PostgreSQL CA reference %q: DSN sslmode does not verify the server certificate, so the pinned bundle would never be consulted; use sslmode=verify-full or verify-ca", ref)
+			return "", fmt.Errorf("resolve PostgreSQL CA reference %q: DSN sslmode does not verify the server certificate, so the pinned bundle would never be consulted. Use sslmode=verify-full or verify-ca", ref)
 		}
 		return path, nil
 	default:

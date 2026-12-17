@@ -21,7 +21,7 @@ func TestStoredPlanSaysWhyItsApplyCannotBeRolledBack(t *testing.T) {
 		TableChanges: []*ternv1.TableChange{{
 			TableName: "users", Ddl: "ALTER TABLE users ADD COLUMN email text", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
 		}},
-		RollbackBlockers: []*ternv1.SkippedTable{{Table: "orders", Reason: "foreign keys are not supported in desired row security"}},
+		RollbackBlockers: []*ternv1.SkippedTable{{Table: "orders", Reason: "unlogged tables cannot be rendered as a desired schema"}},
 	}}, nil)
 	require.NoError(t, err)
 
@@ -36,6 +36,6 @@ func TestStoredPlanSaysWhyItsApplyCannotBeRolledBack(t *testing.T) {
 	})
 
 	require.Len(t, resp.Changes, 1)
-	assert.Equal(t, []apitypes.SkippedTable{{Table: "orders", Reason: "foreign keys are not supported in desired row security"}},
+	assert.Equal(t, []apitypes.SkippedTable{{Table: "orders", Reason: "unlogged tables cannot be rendered as a desired schema"}},
 		resp.Changes[0].RollbackBlockers)
 }

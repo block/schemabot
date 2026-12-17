@@ -251,7 +251,7 @@ func TestHandlersAnswer409ForADropOfAnUnsettledApplysWorkingTable(t *testing.T) 
 
 		assert.Equal(t, http.StatusConflict, rec.Code)
 		assert.Contains(t, rec.Body.String(), apitypes.ErrCodeActiveApplyExists)
-		assert.Contains(t, rec.Body.String(), "plan rejected: drop_tables entry \\\"_users_new\\\" is a working table of apply apply-7f3a")
+		assert.Contains(t, rec.Body.String(), "drop_tables entry \\\"_users_new\\\" is a working table of apply apply-7f3a")
 		assert.Nil(t, client.planReq)
 	})
 	t.Run("apply", func(t *testing.T) {
@@ -260,7 +260,7 @@ func TestHandlersAnswer409ForADropOfAnUnsettledApplysWorkingTable(t *testing.T) 
 
 		assert.Equal(t, http.StatusConflict, rec.Code)
 		assert.Contains(t, rec.Body.String(), apitypes.ErrCodeActiveApplyExists)
-		assert.Contains(t, rec.Body.String(), "apply rejected: drop_tables entry \\\"_users_new\\\" is a working table of apply apply-7f3a")
+		assert.Contains(t, rec.Body.String(), "drop_tables entry \\\"_users_new\\\" is a working table of apply apply-7f3a")
 		assert.Nil(t, created.apply)
 	})
 }
@@ -306,7 +306,7 @@ func TestPlanRefusesATableListedUnderDropAndIgnoreTables(t *testing.T) {
 		var body apitypes.ErrorResponse
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 		assert.Equal(t, apitypes.ErrCodeSchemaRefused, body.ErrorCode)
-		assert.Equal(t, "plan failed: "+want, body.Error)
+		assert.Equal(t, want, body.Error)
 		assert.Nil(t, client.planReq)
 	})
 	t.Run("pull request", func(t *testing.T) {

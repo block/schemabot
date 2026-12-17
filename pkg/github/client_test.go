@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -643,12 +644,15 @@ func TestSchemaPathsChangedSinceMergeBase(t *testing.T) {
 			}
 			registerRootTree("GET /repos/octocat/hello-world/git/trees/merge-base-sha", tt.mergeHasPath, tt.mergeTreeSHA)
 			registerRootTree("GET /repos/octocat/hello-world/git/trees/base-tip-sha", tt.tipHasPath, tt.tipTreeSHA)
+			registerRootTree("GET /repos/octocat/hello-world/git/trees/head-sha", true, "schema-tree")
+			registerEmptyTree(t, mux, "schema-tree")
 
 			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+			changed, linkTargets, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantChanged, changed)
+			assert.Nil(t, linkTargets, "a change to the path itself names no link target")
 			assert.Equal(t, "base-tip-sha", baseTipSHA)
 		})
 	}
@@ -678,7 +682,7 @@ func TestSchemaPathsChangedSinceMergeBaseKeepsChangedPathsBesideReadError(t *tes
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema", "links/staging"})
+	changed, _, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema", "links/staging"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resolve schema path links/staging")
@@ -694,7 +698,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWithoutMergeBase(t *testing.T) {
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "returned no merge base")
@@ -707,7 +711,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWhenBaseRefUnresolvable(t *testing
 	client, _ := setupRateLimitedTestGitHubServer(t)
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "get ref heads/main")
@@ -720,7 +724,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWhenBaseRefHasNoCommit(t *testing.
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resolved to no commit")
@@ -728,7 +732,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWhenBaseRefHasNoCommit(t *testing.
 
 func TestSchemaPathsChangedSinceMergeBaseDetectsSymlinkRetarget(t *testing.T) {
 	client, mux := setupRateLimitedTestGitHubServer(t)
-	var mergeRootRequests, baseRootRequests atomic.Int32
+	var mergeRootRequests, baseRootRequests, headRootRequests atomic.Int32
 	var mergeSchemaRequests, baseSchemaRequests atomic.Int32
 	registerBaseTipRef(t, mux, "base-tip-sha")
 	mux.HandleFunc("GET /repos/octocat/hello-world/compare/base-tip-sha...head-sha", func(w http.ResponseWriter, _ *http.Request) {
@@ -748,6 +752,12 @@ func TestSchemaPathsChangedSinceMergeBaseDetectsSymlinkRetarget(t *testing.T) {
 			{Path: new("schema"), Type: new("tree"), SHA: new("base-schema-tree")},
 		}}))
 	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/head-sha", func(w http.ResponseWriter, _ *http.Request) {
+		headRootRequests.Add(1)
+		require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{Entries: []*gh.TreeEntry{
+			{Path: new("schema"), Type: new("tree"), SHA: new("base-schema-tree")},
+		}}))
+	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/merge-schema-tree", func(w http.ResponseWriter, _ *http.Request) {
 		mergeSchemaRequests.Add(1)
 		require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{Entries: []*gh.TreeEntry{
@@ -762,15 +772,18 @@ func TestSchemaPathsChangedSinceMergeBaseDetectsSymlinkRetarget(t *testing.T) {
 			{Path: new("production"), Type: new("blob"), Mode: new(gitSymlinkMode), SHA: new("new-link")},
 		}}))
 	})
+	registerEmptyTree(t, mux, "resolved-schema-tree")
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema/base", "schema/production"})
+	changed, linkTargets, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema/base", "schema/production"})
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"schema/production"}, changed, "only the retargeted symlink changed")
+	assert.Nil(t, linkTargets, "the symlink itself changed, so no link target is named")
 	assert.Equal(t, "base-tip-sha", baseTipSHA)
 	assert.Equal(t, int32(1), mergeRootRequests.Load())
 	assert.Equal(t, int32(1), baseRootRequests.Load())
+	assert.Equal(t, int32(1), headRootRequests.Load(), "the head shares the base tip's schema directory, so the head costs one root read")
 	assert.Equal(t, int32(1), mergeSchemaRequests.Load())
 	assert.Equal(t, int32(1), baseSchemaRequests.Load())
 }
@@ -783,17 +796,302 @@ func TestSchemaPathsChangedSinceMergeBaseUsesRootTreeSHA(t *testing.T) {
 			MergeBaseCommit: &gh.RepositoryCommit{SHA: new("merge-base-sha")},
 		}))
 	})
-	for _, ref := range []string{"merge-base-sha", "base-tip-sha"} {
+	for _, ref := range []string{"merge-base-sha", "base-tip-sha", "head-sha"} {
 		mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/"+ref, func(w http.ResponseWriter, _ *http.Request) {
 			require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{SHA: new("same-root-tree")}))
 		})
 	}
+	registerEmptyTree(t, mux, "same-root-tree")
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"."})
+	changed, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"."})
 
 	require.NoError(t, err)
 	assert.Empty(t, changed, "different commit SHAs with the same root tree are unchanged")
+}
+
+// The schema freshness gate follows the symlinks schema discovery reads
+// through: a namespace symlink directly inside an environment's schema
+// directory, and an environment path that is itself a symlink to the schema
+// directory. Those links are taken from the base tip and from the head, since
+// discovery reads the head, and the base branch changing what one of them
+// names after the PR diverged makes the PR stale even when the schema
+// directory's own tree object is the same at both commits. Symlinks inside a
+// namespace directory are skipped by discovery, so they are not read and
+// cannot fail the check. Every case compares merge-base-sha with base-tip-sha
+// and reads the head at head-sha; a tree or blob a case does not list is not
+// found, so a read the comparison should not make fails the case.
+func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T) {
+	tooManyLinks := make([]*gh.TreeEntry, maxSchemaSymlinkReads+1)
+	tooManyLinkTargets := make(map[string]string, len(tooManyLinks))
+	for i := range tooManyLinks {
+		sha := "namespace-link-" + strconv.Itoa(i)
+		tooManyLinks[i] = linkTreeEntry("app_db_"+strconv.Itoa(i), sha)
+		tooManyLinkTargets[sha] = "../tables"
+	}
+
+	tests := []struct {
+		name        string
+		schemaPaths []string
+		trees       map[string][]*gh.TreeEntry
+		links       map[string]string
+		wantChanged []string
+		// wantLinkTargets is the changed target reported for each path that is
+		// changed only because a symlink's target changed.
+		wantLinkTargets map[string]string
+		wantErr         string
+	}{
+		{
+			name:            "base edited a table behind the namespace symlink",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {dirTreeEntry("staging", "staging-tree"), dirTreeEntry("tables", "tables-old")},
+				"db-new":         {dirTreeEntry("staging", "staging-tree"), dirTreeEntry("tables", "tables-new")},
+				"staging-tree":   {linkTreeEntry("app_db", "namespace-link")},
+			},
+			links:       map[string]string{"namespace-link": "../tables"},
+			wantChanged: []string{"db/staging"},
+		},
+		{
+			name: "table directory unchanged on base",
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {dirTreeEntry("staging", "staging-tree"), dirTreeEntry("tables", "tables-old")},
+				"db-new":         {dirTreeEntry("staging", "staging-tree"), dirTreeEntry("tables", "tables-old"), dirTreeEntry("docs", "docs-new")},
+				"staging-tree":   {linkTreeEntry("app_db", "namespace-link")},
+			},
+			links: map[string]string{"namespace-link": "../tables"},
+		},
+		{
+			name:            "namespace symlink only the head adds, to a table directory the base edited",
+			wantLinkTargets: map[string]string{"db/production": "tables"},
+			schemaPaths:     []string{"db/production"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha":  {dirTreeEntry("db", "db-old"), dirTreeEntry("tables", "tables-old")},
+				"base-tip-sha":    {dirTreeEntry("db", "db-old"), dirTreeEntry("tables", "tables-new")},
+				"head-sha":        {dirTreeEntry("db", "db-head"), dirTreeEntry("tables", "tables-old")},
+				"db-old":          {fileTreeEntry("README.md", "readme")},
+				"db-head":         {fileTreeEntry("README.md", "readme"), dirTreeEntry("production", "production-head")},
+				"production-head": {linkTreeEntry("app_db", "head-link")},
+			},
+			links:       map[string]string{"head-link": "../../tables"},
+			wantChanged: []string{"db/production"},
+		},
+		{
+			name:        "namespace symlink only the head adds, to a table directory the base left alone",
+			schemaPaths: []string{"db/production"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha":  {dirTreeEntry("db", "db-old"), dirTreeEntry("tables", "tables-old")},
+				"base-tip-sha":    {dirTreeEntry("db", "db-new"), dirTreeEntry("tables", "tables-old")},
+				"head-sha":        {dirTreeEntry("db", "db-head"), dirTreeEntry("tables", "tables-old")},
+				"db-old":          {fileTreeEntry("README.md", "readme")},
+				"db-new":          {fileTreeEntry("README.md", "readme-new")},
+				"db-head":         {fileTreeEntry("README.md", "readme"), dirTreeEntry("production", "production-head")},
+				"production-head": {linkTreeEntry("app_db", "head-link")},
+			},
+			links: map[string]string{"head-link": "../../tables"},
+		},
+		{
+			name:            "namespace symlink the head repoints at a table directory the base edited",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables_b"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
+				"head-sha":       {dirTreeEntry("db", "db-head")},
+				"db-old":         {dirTreeEntry("staging", "staging-base"), dirTreeEntry("tables_a", "a-old"), dirTreeEntry("tables_b", "b-old")},
+				"db-new":         {dirTreeEntry("staging", "staging-base"), dirTreeEntry("tables_a", "a-old"), dirTreeEntry("tables_b", "b-new")},
+				"db-head":        {dirTreeEntry("staging", "staging-head"), dirTreeEntry("tables_a", "a-old"), dirTreeEntry("tables_b", "b-old")},
+				"staging-base":   {linkTreeEntry("app_db", "link-a")},
+				"staging-head":   {linkTreeEntry("app_db", "link-b")},
+			},
+			links:       map[string]string{"link-a": "../tables_a", "link-b": "../tables_b"},
+			wantChanged: []string{"db/staging"},
+		},
+		{
+			name:            "every schema path whose namespace symlink names the changed directory is reported",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables", "db/production": "db/tables"},
+			schemaPaths:     []string{"db/staging", "db/production"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {dirTreeEntry("staging", "env-tree"), dirTreeEntry("production", "env-tree"), dirTreeEntry("tables", "tables-old")},
+				"db-new":         {dirTreeEntry("staging", "env-tree"), dirTreeEntry("production", "env-tree"), dirTreeEntry("tables", "tables-new")},
+				"env-tree":       {linkTreeEntry("app_db", "namespace-link")},
+			},
+			links:       map[string]string{"namespace-link": "../tables"},
+			wantChanged: []string{"db/staging", "db/production"},
+		},
+		{
+			name: "symlinks inside namespace directories are not read",
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-old")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {dirTreeEntry("staging", "staging-tree"), dirTreeEntry("tables", "tables-old")},
+				"staging-tree":   {dirTreeEntry("app_db", "app-db-tree"), linkTreeEntry("shared", "namespace-link")},
+				"app-db-tree":    {fileTreeEntry("users.sql", "users-v1"), linkTreeEntry("cache", "absolute-link")},
+				"tables-old":     {fileTreeEntry("orders.sql", "orders-v1"), linkTreeEntry("cache", "escaping-link")},
+			},
+			links: map[string]string{"namespace-link": "../tables", "absolute-link": "/tmp/cache", "escaping-link": "../../../outside"},
+		},
+		{
+			name:            "environment symlink whose schema directory the base edited",
+			wantLinkTargets: map[string]string{"db/staging": "db/shared"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {linkTreeEntry("staging", "environment-link"), dirTreeEntry("shared", "shared-old")},
+				"db-new":         {linkTreeEntry("staging", "environment-link"), dirTreeEntry("shared", "shared-new")},
+				"shared-old":     {fileTreeEntry("users.sql", "users-v1")},
+				"shared-new":     {fileTreeEntry("users.sql", "users-v2")},
+			},
+			links:       map[string]string{"environment-link": "shared"},
+			wantChanged: []string{"db/staging"},
+		},
+		{
+			name:            "namespace symlink inside the directory an environment symlink names",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {linkTreeEntry("staging", "environment-link"), dirTreeEntry("shared", "shared-tree"), dirTreeEntry("tables", "tables-old")},
+				"db-new":         {linkTreeEntry("staging", "environment-link"), dirTreeEntry("shared", "shared-tree"), dirTreeEntry("tables", "tables-new")},
+				"shared-tree":    {linkTreeEntry("app_db", "namespace-link")},
+			},
+			links:       map[string]string{"environment-link": "shared", "namespace-link": "../tables"},
+			wantChanged: []string{"db/staging"},
+		},
+		{
+			name:            "namespace symlink target the base added",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {dirTreeEntry("staging", "staging-tree")},
+				"db-new":         {dirTreeEntry("staging", "staging-tree"), dirTreeEntry("tables", "tables-new")},
+				"staging-tree":   {linkTreeEntry("app_db", "namespace-link")},
+			},
+			links:       map[string]string{"namespace-link": "../tables"},
+			wantChanged: []string{"db/staging"},
+		},
+		{
+			name:            "namespace symlink target the base removed",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {dirTreeEntry("staging", "staging-tree"), dirTreeEntry("tables", "tables-old")},
+				"db-new":         {dirTreeEntry("staging", "staging-tree")},
+				"staging-tree":   {linkTreeEntry("app_db", "namespace-link")},
+			},
+			links:       map[string]string{"namespace-link": "../tables"},
+			wantChanged: []string{"db/staging"},
+		},
+		{
+			name: "namespace symlink target that runs through another symlink cannot be verified",
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-old")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {dirTreeEntry("staging", "staging-tree"), linkTreeEntry("tables", "tables-link")},
+				"staging-tree":   {linkTreeEntry("app_db", "namespace-link")},
+			},
+			links:   map[string]string{"namespace-link": "../tables/app"},
+			wantErr: "path passes through a non-directory entry",
+		},
+		{
+			name: "more distinct namespace symlinks than a comparison reads cannot be verified",
+			trees: map[string][]*gh.TreeEntry{
+				"merge-base-sha": {dirTreeEntry("db", "db-old")},
+				"base-tip-sha":   {dirTreeEntry("db", "db-old")},
+				"head-sha":       {dirTreeEntry("db", "db-old")},
+				"db-old":         {dirTreeEntry("staging", "staging-tree"), dirTreeEntry("tables", "tables-old")},
+				"staging-tree":   tooManyLinks,
+			},
+			links:   tooManyLinkTargets,
+			wantErr: "more than the " + strconv.Itoa(maxSchemaSymlinkReads) + " distinct symlinks",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, mux := setupRateLimitedTestGitHubServer(t)
+			registerFreshnessCommits(t, mux)
+			for sha, entries := range tt.trees {
+				registerTreeEntries(t, mux, sha, entries...)
+			}
+			for sha, target := range tt.links {
+				mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/"+sha, func(w http.ResponseWriter, _ *http.Request) {
+					require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: new(target), Encoding: new("utf-8")}))
+				})
+			}
+			schemaPaths := tt.schemaPaths
+			if schemaPaths == nil {
+				schemaPaths = []string{"db/staging"}
+			}
+
+			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			changed, linkTargets, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", schemaPaths)
+
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.Empty(t, changed)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantChanged, changed)
+			assert.Equal(t, tt.wantLinkTargets, linkTargets)
+		})
+	}
+}
+
+// registerFreshnessCommits serves the base tip (base-tip-sha) and the merge
+// base (merge-base-sha) a freshness comparison against head-sha resolves.
+func registerFreshnessCommits(t *testing.T, mux *http.ServeMux) {
+	t.Helper()
+	registerBaseTipRef(t, mux, "base-tip-sha")
+	mux.HandleFunc("GET /repos/octocat/hello-world/compare/base-tip-sha...head-sha", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(gh.CommitsComparison{
+			MergeBaseCommit: &gh.RepositoryCommit{SHA: new("merge-base-sha")},
+		}))
+	})
+}
+
+// registerTreeEntries serves one shallow tree level, sha, holding entries.
+func registerTreeEntries(t *testing.T, mux *http.ServeMux, sha string, entries ...*gh.TreeEntry) {
+	t.Helper()
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/"+sha, func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{SHA: new(sha), Entries: entries}))
+	})
+}
+
+func dirTreeEntry(name, sha string) *gh.TreeEntry {
+	return &gh.TreeEntry{Path: new(name), Type: new("tree"), Mode: new(gitTreeMode), SHA: new(sha)}
+}
+
+func fileTreeEntry(name, sha string) *gh.TreeEntry {
+	return &gh.TreeEntry{Path: new(name), Type: new("blob"), Mode: new("100644"), SHA: new(sha)}
+}
+
+func linkTreeEntry(name, sha string) *gh.TreeEntry {
+	return &gh.TreeEntry{Path: new(name), Type: new("blob"), Mode: new(gitSymlinkMode), SHA: new(sha)}
+}
+
+func registerEmptyTree(t *testing.T, mux *http.ServeMux, sha string) {
+	t.Helper()
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/"+sha, func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{SHA: new(sha)}))
+	})
 }
 
 func setupRateLimitedTestGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux) {
@@ -1085,6 +1383,55 @@ func TestOpenPullRequestHeadedAtMatchesOnlyAnOpenPRsHead(t *testing.T) {
 	pr, err = ic.OpenPullRequestHeadedAt(t.Context(), "octocat/hello-world", "group-418")
 	require.NoError(t, err)
 	assert.Zero(t, pr)
+}
+
+// GitHub lists a pull request's commits oldest first, a hundred to a page. The
+// newest commits come from the last page, topped up from the page before it
+// when the last page holds fewer than asked for, and pages in between are
+// never read.
+func TestRecentPullRequestCommitsReadsNewestFromTheLastPages(t *testing.T) {
+	t.Parallel()
+
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	pageOf := func(first, count int) []*gh.RepositoryCommit {
+		commits := make([]*gh.RepositoryCommit, count)
+		for i := range commits {
+			commits[i] = &gh.RepositoryCommit{SHA: new("c" + strconv.Itoa(first+i))}
+		}
+		return commits
+	}
+	var pagesRead []string
+	var mu sync.Mutex
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/commits", func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		mu.Lock()
+		pagesRead = append(pagesRead, page)
+		mu.Unlock()
+		w.Header().Set("Link", `<https://api.github.com/repos/octocat/hello-world/pulls/1/commits?page=4>; rel="last"`)
+		switch page {
+		case "1":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(1, 100)))
+		case "3":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(201, 100)))
+		case "4":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(301, 2)))
+		default:
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+		}
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/2/commits", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(pageOf(1, 3)))
+	})
+
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	shas, err := ic.RecentPullRequestCommits(t.Context(), "octocat/hello-world", 1, 4)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c302", "c301", "c300", "c299"}, shas)
+	assert.Equal(t, []string{"1", "4", "3"}, pagesRead)
+
+	shas, err = ic.RecentPullRequestCommits(t.Context(), "octocat/hello-world", 2, 4)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c3", "c2", "c1"}, shas, "a short pull request returns every commit, newest first")
 }
 
 // A merge group branch whose name does not follow the pr-<n>-<sha> shape

@@ -25,7 +25,7 @@ func TestRefuseActiveSchemaChange_ContinuesAndLogsWhenTheCheckFails(t *testing.T
 
 	var err error
 	out := captureStdout(func() {
-		err = refuseActiveSchemaChange("shop", "production", false, func() (*client.ActiveSchemaChange, error) {
+		err = refuseActiveSchemaChange("shop", "production", OutputFormatInteractive, func() (*client.ActiveSchemaChange, error) {
 			return nil, errors.New("status unavailable")
 		})
 	})
@@ -48,7 +48,7 @@ func TestRefuseActiveSchemaChange_ContinuesWhenNothingHoldsTheTarget(t *testing.
 		t.Run(name, func(t *testing.T) {
 			var err error
 			out := captureStdout(func() {
-				err = refuseActiveSchemaChange("shop", "production", false, func() (*client.ActiveSchemaChange, error) {
+				err = refuseActiveSchemaChange("shop", "production", OutputFormatInteractive, func() (*client.ActiveSchemaChange, error) {
 					return active, nil
 				})
 			})
@@ -82,7 +82,7 @@ func TestRefuseActiveSchemaChange_RefusesEveryHoldingState(t *testing.T) {
 		t.Run(activeState, func(t *testing.T) {
 			var err error
 			out := captureStdout(func() {
-				err = refuseActiveSchemaChange("shop", "production", false, func() (*client.ActiveSchemaChange, error) {
+				err = refuseActiveSchemaChange("shop", "production", OutputFormatInteractive, func() (*client.ActiveSchemaChange, error) {
 					return &client.ActiveSchemaChange{ApplyID: "apply-busy", State: activeState}, nil
 				})
 			})

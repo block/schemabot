@@ -28,7 +28,7 @@ import (
 const taskColumns = `id, task_identifier, apply_id, apply_operation_id, plan_id, database_name, database_type,
 	namespace, table_name, shard, ddl, ddl_action,
 	engine, repository, pull_request, environment, state, error_message, options, attempt,
-	rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts,
+	rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts, constraints_removed, moved_copies,
 	is_instant, engine_migration_id, plan_change_ordinal,
 	started_at, completed_at, created_at, updated_at`
 
@@ -79,22 +79,26 @@ func insertTask(ctx context.Context, exec queryExecer, identity identityInserter
 	if len(options) == 0 {
 		options = []byte("{}")
 	}
+	movedCopies, err := encodeMovedCopies(task.MovedCopies)
+	if err != nil {
+		return 0, fmt.Errorf("encode the moved copies of task %s: %w", task.TaskIdentifier, err)
+	}
 
 	id, err := identity.InsertID(ctx, exec, `
 		INSERT INTO tasks (
 			task_identifier, apply_id, apply_operation_id, plan_id, database_name, database_type,
 			namespace, table_name, shard, ddl, ddl_action,
 			engine, repository, pull_request, environment, state, error_message, options, attempt,
-			rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts,
+			rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts, moved_copies,
 			is_instant, engine_migration_id, plan_change_ordinal,
 			started_at, completed_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		task.TaskIdentifier, task.ApplyID, nullInt64Ptr(task.ApplyOperationID), task.PlanID, task.Database, task.DatabaseType,
 		task.Namespace, nullString(task.TableName), task.Shard, nullString(task.DDL), nullString(task.DDLAction),
 		task.Engine, task.Repository, task.PullRequest, task.Environment,
 		task.State, nullString(storedMessage(ctx, "tasks.error_message", task.ErrorMessage, task.LogAttrs)), string(options), task.Attempt,
-		task.RowsCopied, task.RowsTotal, nullInt64Ptr(task.EstimatedBytes), nullInt64Ptr(task.EstimatedRows), task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts,
+		task.RowsCopied, task.RowsTotal, nullInt64Ptr(task.EstimatedBytes), nullInt64Ptr(task.EstimatedRows), task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts, movedCopies,
 		task.IsInstant, nullString(task.EngineMigrationID), task.PlanChangeOrdinal,
 		task.StartedAt, task.CompletedAt, task.CreatedAt, task.UpdatedAt,
 	)
@@ -173,6 +177,9 @@ var taskUpdateAssignments = []JoinedUpdateAssignment{
 	{Column: "execution_mode", Expr: "?"},
 	{Column: "mode_reason", Expr: "?"},
 	{Column: "cutover_attempts", Expr: "?"},
+	{Column: "constraints_removed", Expr: "?"},
+	// A write that carries no copies keeps the ones already recorded.
+	{Column: "moved_copies", Expr: "COALESCE(?, moved_copies)"},
 	{Column: "is_instant", Expr: "?"},
 	{Column: "engine_migration_id", Expr: "?"},
 	{Column: "ddl", Expr: "?"},
@@ -257,23 +264,30 @@ func taskUpdateStatement(d Dialect, guard taskLeaseGuard) string {
 // the steal off until the task write commits.
 func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 	boundEngineReportedFields(task)
+	movedCopies, err := encodeMovedCopies(task.MovedCopies)
+	if err != nil {
+		return fmt.Errorf("encode the moved copies of task %s: %w", task.TaskIdentifier, err)
+	}
 	args := []any{
 		task.State, nullString(storedMessage(ctx, "tasks.error_message", task.ErrorMessage, task.LogAttrs)), nullJSON(task.Options), task.Attempt,
-		task.RowsCopied, task.RowsTotal, task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts,
+		task.RowsCopied, task.RowsTotal, task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts, task.ConstraintsRemoved, movedCopies,
 		task.IsInstant, nullString(task.EngineMigrationID), task.DDL,
 		task.StartedAt, task.CompletedAt,
 		task.ID,
 	}
 
 	guard := taskGuardNone
-	var verifyLeaseStillOwned func() error
+	// verifyLeaseStillOwned reads through the querier the write used, so a
+	// write inside a transaction proves its lease on the transaction's own
+	// connection rather than waiting on the pool for a second one.
+	var verifyLeaseStillOwned func(queryRower) error
 	if absence, ok := storage.OperationLeaseAbsenceFromContext(ctx); ok {
 		if absence.ApplyID != task.ApplyID || task.ApplyOperationID == nil || *task.ApplyOperationID != absence.OperationID {
 			return fmt.Errorf("invalid operation lease absence guard for task %d: %w", task.ID, storage.ErrOperationLeaseActive)
 		}
 		guard = taskGuardOperationAbsent
 		args = append(args, absence.ApplyID, absence.OperationID)
-		verifyLeaseStillOwned = func() error { return storage.ErrOperationLeaseActive }
+		verifyLeaseStillOwned = func(queryRower) error { return storage.ErrOperationLeaseActive }
 	} else if opLease, ok := storage.OperationLeaseFromContext(ctx); ok {
 		if !opLease.Valid() {
 			return fmt.Errorf("invalid operation lease for task %d: %w", task.ID, storage.ErrApplyLeaseLost)
@@ -288,16 +302,47 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 		}
 		guard = taskGuardOperation
 		args = append(args, opLease.OperationID, opLease.Token)
-		verifyLeaseStillOwned = func() error { return ensureOperationLeaseStillOwned(ctx, s.db, opLease) }
+		verifyLeaseStillOwned = func(q queryRower) error { return ensureOperationLeaseStillOwned(ctx, q, opLease) }
 	} else if lease, hasLease, err := applyLeaseFromContext(ctx, task.ApplyID); err != nil {
 		return err
 	} else if hasLease {
 		guard = taskGuardApply
 		args = append(args, lease.Token)
-		verifyLeaseStillOwned = func() error { return ensureApplyLeaseStillOwned(ctx, s.db, lease) }
+		verifyLeaseStillOwned = func(q queryRower) error { return ensureApplyLeaseStillOwned(ctx, q, lease) }
 	}
 
-	result, err := s.db.ExecContext(ctx, taskUpdateStatement(s.dialect, guard), args...)
+	statement := taskUpdateStatement(s.dialect, guard)
+	if !recordsPendingDropCopies(task) {
+		result, err := s.db.ExecContext(ctx, statement, args...)
+		return s.checkTaskUpdate(s.db, task, result, err, verifyLeaseStillOwned)
+	}
+
+	// The write that records a DROP TABLE task's end also records the copies
+	// it moved, in one transaction, so the task never reads as finished
+	// without the pending drop rows for what it moved.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update of task %d (%s) with its moved copies: %w", task.ID, task.TaskIdentifier, err)
+	}
+	defer rollbackTx(ctx, tx, "update task with its moved copies")
+	result, err := tx.ExecContext(ctx, statement, args...)
+	if err := s.checkTaskUpdate(tx, task, result, err, verifyLeaseStillOwned); err != nil {
+		return err
+	}
+	if err := recordPendingDropCopies(ctx, tx, s.dialect, s.identity, task); err != nil {
+		return fmt.Errorf("update task %d (%s): %w", task.ID, task.TaskIdentifier, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit update of task %d (%s) with its moved copies: %w", task.ID, task.TaskIdentifier, err)
+	}
+	return nil
+}
+
+// checkTaskUpdate turns the result of Update's statement into its error. A
+// guarded write that matched no row proves its lease again, so a write the
+// lease check refused reads as a lost lease rather than as a write that
+// landed.
+func (s *taskStore) checkTaskUpdate(q queryRower, task *storage.Task, result sql.Result, err error, verifyLeaseStillOwned func(queryRower) error) error {
 	if err != nil {
 		if s.classifier != nil && s.classifier.IsValueRejected(err) {
 			return fmt.Errorf("update task %d (%s): %w: %w", task.ID, task.TaskIdentifier, storage.ErrValueRejected, err)
@@ -312,7 +357,7 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 		return fmt.Errorf("read task update rows affected for task %d: %w", task.ID, err)
 	}
 	if rows == 0 {
-		return verifyLeaseStillOwned()
+		return verifyLeaseStillOwned(q)
 	}
 	return nil
 }
@@ -875,11 +920,12 @@ func (s *taskStore) directTableOwners(ctx context.Context, ref storage.TableRef)
 }
 
 // newObjectSetCandidateFilter selects the tasks that may hold a set of new
-// objects creating the table in a ref. The leading columns are the prefix of
-// the tasks index. A set is stored under a table, creates a table and either
-// a type or a second table, and mentions the table's name, so a task that
-// lacks any of these, such as a standalone CREATE TYPE or one table with its
-// indexes, is left out before its DDL is read. The text matches
+// objects creating or adding columns to the table in a ref. The leading
+// columns are the prefix of the tasks index. A set is stored under a table,
+// either creates a type and then creates or alters a table, or creates two
+// tables, and mentions the table's name, so a task that lacks any of these,
+// such as a standalone CREATE TYPE or one table with its indexes, is left out
+// before its DDL is read. The text matches
 // are on the lowercased DDL, and the name's pattern spans a doubled quote, so
 // a name that has to be quoted in the DDL ("Refund""Items") still matches. A
 // match is only a candidate; parsing decides.
@@ -887,21 +933,21 @@ const newObjectSetCandidateFilter = `
 		database_name = ? AND database_type = ? AND environment = ?
 		  AND table_name != '' AND table_name != ?
 		  AND repository != '' AND pull_request > 0
-		  AND LOWER(ddl) LIKE ? ESCAPE '!'
-		  AND (LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!')
+		  AND (LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!')
 		  AND LOWER(ddl) LIKE ? ESCAPE '!'`
 
 func newObjectSetCandidateArgs(ref storage.TableRef) []any {
 	return []any{ref.Database, ref.DatabaseType, ref.Environment, ref.TableName,
-		"%create table%", "%create type%", "%create table%create table%", newObjectSetNamePattern(ref.TableName)}
+		"%create type%create table%", "%create type%alter table%", "%create table%create table%", newObjectSetNamePattern(ref.TableName)}
 }
 
 // newObjectSetOwners returns the pull requests whose stored set of new
-// objects creates the table in ref under another table's task.
+// objects creates the table in ref, or adds columns to it, under another
+// table's task.
 //
 // It reads the candidate tasks of the pull requests that stored one most
 // recently, within storage.NewObjectSetCandidateLimit, and parses each to
-// confirm it creates the table. A candidate that cannot be read as a set
+// confirm it creates or alters the table. A candidate that cannot be read as a set
 // counts as an owner, the direction that names a pull request rather than
 // missing the one that created the table.
 func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
@@ -948,7 +994,7 @@ func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef
 			owners = append(owners, owner)
 			continue
 		}
-		if slices.Contains(set.Tables, ref.TableName) {
+		if slices.Contains(set.Tables, ref.TableName) || slices.Contains(set.Alters, ref.TableName) {
 			owners = append(owners, owner)
 		}
 	}
@@ -1188,6 +1234,11 @@ func (s *taskStore) reapStrandedRetryable(ctx context.Context, limit int) ([]*st
 			continue
 		}
 		settled, err := s.reapStrandedRetryableTask(ctx, task)
+		if errors.Is(err, errTaskCopiesNotRecorded) {
+			slog.WarnContext(ctx, "stranded task left unchanged: the copies it moved could not be recorded; the sweep moves on and retries it on the next pass",
+				append(task.LogAttrs(), "error", err)...)
+			continue
+		}
 		if err != nil {
 			return reaped, err
 		}
@@ -1219,7 +1270,7 @@ func (s *taskStore) reapStrandedRetryableTask(ctx context.Context, task *storage
 	args := []any{state.Task.Failed, task.ID, state.Task.FailedRetryable}
 	args = append(args, parentGateArgs...)
 
-	result, err := s.db.ExecContext(ctx, `
+	settled, err := s.settleTask(ctx, task, `
 		UPDATE tasks
 		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
 		WHERE id = ? AND state = ?
@@ -1230,12 +1281,7 @@ func (s *taskStore) reapStrandedRetryableTask(ctx context.Context, task *storage
 		return false, fmt.Errorf("reap stranded retryable task %s (table %q): %w",
 			task.TaskIdentifier, task.TableName, err)
 	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("read reaped rows for stranded retryable task %s (table %q): %w",
-			task.TaskIdentifier, task.TableName, err)
-	}
-	if changed == 0 {
+	if !settled {
 		return false, nil
 	}
 
@@ -1248,6 +1294,59 @@ func (s *taskStore) reapStrandedRetryableTask(ctx context.Context, task *storage
 		task.CompletedAt = &now
 	}
 	return true, nil
+}
+
+// settleTask runs a reaper's guarded write that ends one task and reports
+// whether it landed. A DROP TABLE task's end records the copies it moved in
+// the same transaction, as Update records them, so a reaped task never reads
+// as finished without its copies (OW-12).
+func (s *taskStore) settleTask(ctx context.Context, task *storage.Task, statement string, args ...any) (bool, error) {
+	if !isDropTableTask(task) {
+		result, err := s.db.ExecContext(ctx, statement, args...)
+		if err != nil {
+			return false, err
+		}
+		return taskWriteLanded(result)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin the write that ends the task with its moved copies: %w", err)
+	}
+	defer rollbackTx(ctx, tx, "end task with its moved copies")
+	result, err := tx.ExecContext(ctx, statement, args...)
+	if err != nil {
+		return false, err
+	}
+	landed, err := taskWriteLanded(result)
+	if err != nil {
+		return false, err
+	}
+	if !landed {
+		// The caller logs a guarded write that matched no row.
+		return false, nil
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, s.dialect, s.identity, []int64{task.ID}); err != nil {
+		return false, fmt.Errorf("%w: %w", errTaskCopiesNotRecorded, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit the write that ends the task with its moved copies: %w", err)
+	}
+	return true, nil
+}
+
+// errTaskCopiesNotRecorded marks a reaper write that rolled back because the
+// copies its DROP TABLE task moved could not be recorded. The task stays as
+// it was, and the sweep moves on to the next one, since each task it settles
+// is independent of the others.
+var errTaskCopiesNotRecorded = errors.New("the copies the task moved could not be recorded")
+
+// taskWriteLanded reports whether a guarded task write changed its row.
+func taskWriteLanded(result sql.Result) (bool, error) {
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read the rows the write changed: %w", err)
+	}
+	return changed > 0, nil
 }
 
 // strandedActiveTaskReaperLockName is the advisory lock that elects one
@@ -1421,6 +1520,11 @@ func (s *taskStore) reapStrandedActive(ctx context.Context, limit int) ([]*stora
 			continue
 		}
 		settled, err := s.reapStrandedActiveTask(ctx, task, parent)
+		if errors.Is(err, errTaskCopiesNotRecorded) {
+			slog.WarnContext(ctx, "stranded task left unchanged: the copies it moved could not be recorded; the sweep moves on and retries it on the next pass",
+				append(task.LogAttrs(), "error", err)...)
+			continue
+		}
 		if err != nil {
 			return reaped, err
 		}
@@ -1464,7 +1568,7 @@ func (s *taskStore) reapStrandedActiveTask(ctx context.Context, task *storage.Ta
 	args = append(args, task.ID, task.State)
 	args = append(args, parentGateArgs...)
 
-	result, err := s.db.ExecContext(ctx, `
+	settled, err := s.settleTask(ctx, task, `
 		UPDATE tasks
 		SET `+setClause+`, updated_at = NOW()
 		WHERE id = ? AND state = ?
@@ -1476,12 +1580,7 @@ func (s *taskStore) reapStrandedActiveTask(ctx context.Context, task *storage.Ta
 		return false, fmt.Errorf("reap stranded active task %s (table %q) from %s parent apply: %w",
 			task.TaskIdentifier, task.TableName, parent.State, err)
 	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("read reaped rows for stranded active task %s (table %q): %w",
-			task.TaskIdentifier, task.TableName, err)
-	}
-	if changed == 0 {
+	if !settled {
 		return false, nil
 	}
 
@@ -1525,7 +1624,7 @@ func scanTasks(rows *sql.Rows) ([]*storage.Task, error) {
 func scanTaskInto(s scanner) (*storage.Task, error) {
 	var task storage.Task
 	var tableName, ddl, ddlAction, errorMsg, engineMigrationID, modeReason sql.NullString
-	var options []byte
+	var options, movedCopies []byte
 	var applyOperationID, etaSeconds sql.NullInt64
 	var startedAt, completedAt sql.NullTime
 	var estimatedBytes, estimatedRows sql.NullInt64
@@ -1564,6 +1663,8 @@ func scanTaskInto(s scanner) (*storage.Task, error) {
 		&task.ExecutionMode,
 		&modeReason,
 		&task.CutoverAttempts,
+		&task.ConstraintsRemoved,
+		&movedCopies,
 		&task.IsInstant,
 		&engineMigrationID,
 		&task.PlanChangeOrdinal,
@@ -1585,6 +1686,9 @@ func scanTaskInto(s scanner) (*storage.Task, error) {
 	task.EngineMigrationID = engineMigrationID.String
 	task.ModeReason = modeReason.String
 	task.State = state.NormalizeTaskStatus(task.State)
+	if task.MovedCopies, err = decodeMovedCopies(movedCopies); err != nil {
+		return nil, fmt.Errorf("decode the moved copies of task %s: %w", task.TaskIdentifier, err)
+	}
 	if applyOperationID.Valid {
 		v := applyOperationID.Int64
 		task.ApplyOperationID = &v

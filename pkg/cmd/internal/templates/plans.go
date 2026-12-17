@@ -57,14 +57,14 @@ func WritePlansList(data PlansListData) {
 			window = fmt.Sprintf(" in the last %s", data.Last)
 		}
 		if data.After != "" {
-			fmt.Printf("%sNo plans older than %s%s%s\n", ANSIDim, data.After, window, ANSIReset)
+			fmt.Printf("%sNo plans older than %s%s%s\n", ANSIDim(), data.After, window, ANSIReset())
 			return
 		}
-		fmt.Printf("%sNo plans found%s%s\n", ANSIDim, window, ANSIReset)
+		fmt.Printf("%sNo plans found%s%s\n", ANSIDim(), window, ANSIReset())
 		return
 	}
 
-	fmt.Printf("%sRecent plans%s%s\n\n", ANSIBold, ANSIReset, plansWindowSuffix(data))
+	fmt.Printf("%sRecent plans%s%s\n\n", ANSIBold(), ANSIReset(), plansWindowSuffix(data))
 
 	maxID := len("PLAN ID")
 	maxDB := len("DATABASE")
@@ -80,14 +80,14 @@ func WritePlansList(data PlansListData) {
 	}
 
 	fmt.Printf("  %s%-*s  %-*s  %-*s  %-*s  %-*s  %s%s\n",
-		ANSIDim,
+		ANSIDim(),
 		maxID, "PLAN ID",
 		maxDB, "DATABASE",
 		maxEnv, "ENV",
 		maxChanges, "CHANGES",
 		maxCreated, "CREATED",
 		"SOURCE",
-		ANSIReset)
+		ANSIReset())
 	for _, p := range data.Plans {
 		// The change summary can carry emoji markers whose byte, rune, and
 		// terminal-cell counts all differ, so it is padded by visible width
@@ -102,7 +102,7 @@ func WritePlansList(data PlansListData) {
 			p.Source)
 	}
 	if legend := changesLegend(data.Plans); legend != "" {
-		fmt.Printf("\n  %s%s%s\n", ANSIDim, legend, ANSIReset)
+		fmt.Printf("\n  %s%s%s\n", ANSIDim(), legend, ANSIReset())
 	}
 	if data.HasMore {
 		writePlansListTruncation(data)
@@ -121,13 +121,13 @@ func writePlansListTruncation(data PlansListData) {
 	}
 	switch {
 	case data.After != "" && last != "":
-		fmt.Printf("\n  %sShowing %d more plans. Add --after %s for the next %d.%s\n", ANSIDim, len(data.Plans), last, data.Limit, ANSIReset)
+		fmt.Printf("\n  %sShowing %d more plans. Add --after %s for the next %d.%s\n", ANSIDim(), len(data.Plans), last, data.Limit, ANSIReset())
 	case atCap && last != "":
-		fmt.Printf("\n  %sShowing the %d most recent plans. Add --after %s for the next %d.%s\n", ANSIDim, data.Limit, last, data.Limit, ANSIReset)
+		fmt.Printf("\n  %sShowing the %d most recent plans. Add --after %s for the next %d.%s\n", ANSIDim(), data.Limit, last, data.Limit, ANSIReset())
 	case atCap:
-		fmt.Printf("\n  %sShowing the %d most recent plans. This server caps the plan list at %d.%s\n", ANSIDim, data.Limit, data.MaxLimit, ANSIReset)
+		fmt.Printf("\n  %sShowing the %d most recent plans. This server caps the plan list at %d.%s\n", ANSIDim(), data.Limit, data.MaxLimit, ANSIReset())
 	default:
-		fmt.Printf("\n  %sShowing the %d most recent plans. Use --limit N to show more.%s\n", ANSIDim, data.Limit, ANSIReset)
+		fmt.Printf("\n  %sShowing the %d most recent plans. Use --limit N to show more.%s\n", ANSIDim(), data.Limit, ANSIReset())
 	}
 }
 
@@ -161,5 +161,5 @@ func plansWindowSuffix(data PlansListData) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(" %s(%s)%s", ANSIDim, strings.Join(parts, ", "), ANSIReset)
+	return fmt.Sprintf(" %s(%s)%s", ANSIDim(), strings.Join(parts, ", "), ANSIReset())
 }

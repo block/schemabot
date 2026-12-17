@@ -21,11 +21,11 @@ const freezeStopSweepListFailed = "SchemaBot could not list the schema changes i
 // freezeStopSweepOperationsUnreadable is what the sweep reports for an apply
 // whose operations it could not read, so it could not tell whether the
 // freeze covers it.
-const freezeStopSweepOperationsUnreadable = "SchemaBot could not read where this schema change runs, so it did not stop it; see server logs"
+const freezeStopSweepOperationsUnreadable = "SchemaBot could not read where this schema change runs, so it did not stop it. See server logs"
 
 // freezeStopSweepStopFailed is what the sweep reports for an apply whose
 // stop could not be recorded for a reason the server log holds.
-const freezeStopSweepStopFailed = "SchemaBot could not record the stop; see server logs"
+const freezeStopSweepStopFailed = "SchemaBot could not record the stop. See server logs"
 
 // freezeStopSweepWriteBudget is how long a create request that sweeps may
 // take to answer. The CLI sends it with its long-running operator client.
@@ -141,7 +141,7 @@ func (s *Service) stopApplyForFreeze(ctx context.Context, freeze *storage.Enviro
 	client, current, ternApplyID, err := s.controlTarget(ctx, "stop", apply.ApplyIdentifier, apply.Environment)
 	if err == nil {
 		var resp *apitypes.StopResponse
-		resp, _, err = s.stopApply(ctx, client, current, ternApplyID, caller)
+		resp, _, err = s.stopApply(ctx, client, current, ternApplyID, caller, time.Time{})
 		if err == nil && !resp.Accepted {
 			s.logger.Warn("freeze's stop was not accepted; the apply keeps running", append(attrs, "error_message", resp.ErrorMessage)...)
 			return resp.ErrorMessage, freezeStopNotRecorded

@@ -24,14 +24,36 @@ func (c *LocalClient) logApplyFailure(ctx context.Context, apply *storage.Apply,
 
 // logApplyPausedForRetry records a retryable pause with the budget it has left,
 // so the apply log shows recovery counting down its attempts rather than only
-// the silence between them. The remaining count is derived from the apply's own
+// the silence between them. Recovery resumes the apply on its own, so the line
+// says it will retry rather than asking anything of the operator. The remaining count is derived from the apply's own
 // attempt counter, which a recovery claim advances — counting drives instead
 // would run past the budget it is measured against.
 func (c *LocalClient) logApplyPausedForRetry(ctx context.Context, apply *storage.Apply, previousState, errMsg string) {
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventError, storage.LogSourceSchemaBot,
-		fmt.Sprintf("Apply paused for operator retry (%d of %d recovery attempts remaining): %s",
-			storage.MaxRecoveryAttempts-apply.Attempt, storage.MaxRecoveryAttempts, errMsg),
+		retryPauseMessage(storage.MaxRecoveryAttempts-apply.Attempt, errMsg),
 		previousState, state.Apply.FailedRetryable)
+}
+
+// retryPauseMessage is the apply log line for a retryable pause with left
+// recovery attempts remaining. Once none remain, recovery fails the apply
+// instead of retrying it, so the line says that rather than promising a
+// retry.
+func retryPauseMessage(left int, errMsg string) string {
+	if left <= 0 {
+		return fmt.Sprintf("Apply has used all %d recovery attempts and will fail: %s", storage.MaxRecoveryAttempts, errMsg)
+	}
+	return fmt.Sprintf("Apply will retry (%d of %d recovery attempts left): %s", left, storage.MaxRecoveryAttempts, errMsg)
+}
+
+// retryPauseLogLine is the server log message for a retryable pause with left
+// recovery attempts remaining. It follows the same budget as retryPauseMessage,
+// so an operator reading the server log is not told recovery will retry an
+// apply that has used every attempt.
+func retryPauseLogLine(left int) string {
+	if left <= 0 {
+		return "apply paused with no recovery attempts left; recovery will fail it"
+	}
+	return "apply paused; recovery retries it automatically"
 }
 
 // postTerminalReconcileError is a failure in the work an apply owes after its
@@ -119,6 +141,8 @@ func (c *LocalClient) refusedTaskVerdict(ctx context.Context, apply *storage.App
 	switch {
 	case errors.Is(err, storage.ErrApplyLeaseLost):
 		c.logger.Warn("task verdict was refused because the drive's lease was lost; this driver exits and leaves the apply to the lease holder", attrs...)
+	case errors.Is(err, errDropSettleUnread):
+		c.logger.Warn("task verdict was not recorded because the target could not be read to settle what the DROP moved; this driver exits with the apply still active, for the next claim to settle", attrs...)
 	case errors.Is(err, storage.ErrValueRejected):
 		// The same write is refused every time, so the apply stays active
 		// through every claim that retries it rather than settling.
@@ -165,7 +189,7 @@ func (c *LocalClient) failApplyWithTasks(ctx context.Context, apply *storage.App
 		if state.IsTerminalTaskState(task.State) {
 			continue
 		}
-		if err := c.markTaskFailed(ctx, task, taskVerdictMessage(task, errMsg)); err != nil {
+		if err := c.markTaskFailed(ctx, apply, task, taskVerdictMessage(task, errMsg)); err != nil {
 			return c.refusedTaskVerdict(ctx, apply, task, "failed", errMsg, err)
 		}
 	}
@@ -369,7 +393,7 @@ func (c *LocalClient) failApplyAndNotify(ctx context.Context, apply *storage.App
 		c.failPendingStartForFailedApply(ctx, logger, apply, errMsg)
 	}
 	c.settleRequestsForStoredOutcome(ctx, logger, apply)
-	c.notifyTerminalObserver(apply, tasks)
+	c.notifyTerminalObserver(ctx, apply, tasks)
 	return nil
 }
 

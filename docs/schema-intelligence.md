@@ -113,12 +113,11 @@ concrete, unreserved name, or that repeats, answers `400` and says what to
 change. When the deployment that serves the database cannot be reached, pull
 answers `503` with `error_code` `engine_unavailable`; retry after a short wait.
 
-Every `400` from `POST /api/pull` carries `error_code` `invalid_request`,
-whatever the request got wrong: a missing or conflicting `database`, `app`, or
-`environment`, a route the server does not configure, a namespace no target
-selects, or a lint request the server cannot audit. Match the code rather than
-the message, and correct the request before sending it again. A request with no
-`environment` answers:
+A `400` from `POST /api/pull` carries `error_code` `invalid_request` when the
+request itself is wrong: a missing or conflicting `database`, `app`, or
+`environment`, a namespace no target selects, or a lint request the server
+cannot audit. Match the code rather than the message, and correct the request
+before sending it again. A request with no `environment` answers:
 
 ```json
 {
@@ -127,25 +126,102 @@ the message, and correct the request before sending it again. A request with no
 }
 ```
 
-A PostgreSQL target that SchemaBot cannot run against also answers `400` with
-`invalid_request`, because every retry meets the same target. Here the fix is
-on the target, not in the request: the message says what to change. The usual
-case is a DSN that points at a PgBouncer with its default
-`ignore_startup_parameters`, which refuses SchemaBot's login in every pool
-mode:
+A database or environment the server does not configure answers `400` with
+`error_code` `route_not_configured`. `POST /api/plan` answers the same way. The
+message lists the database's environments, or, for an unknown database, points
+at the databases command:
 
 ```json
 {
-  "error": "pull schema failed: the connection pooler in front of the target refused a setting SchemaBot sends when it connects. On a session-mode pooler, add lock_timeout, statement_timeout and extra_float_digits to its ignore_startup_parameters (and IntervalStyle too on PgBouncer older than 1.20). A transaction-mode or statement-mode pooler is not supported either way: point the target's DSN at the direct endpoint or a session-mode endpoint. Then try again",
+  "error": "database \"shop\" has no environment \"nosuchenv\" on this server. Use one of its environments: staging, production.",
+  "error_code": "route_not_configured"
+}
+```
+
+A PostgreSQL target that SchemaBot cannot run against also answers `400` with
+`invalid_request`, because every retry meets the same target. Here the fix is
+on the target, not in the request: the message says what to change. The usual
+case is a DSN that points at a transaction-mode pooler, which cannot keep the
+session SchemaBot sets its timeouts on:
+
+```json
+{
+  "error": "pull schema failed: the connection to the target does not keep one PostgreSQL session, which is how a transaction-mode or statement-mode connection pooler behaves (PgBouncer in transaction mode, or a hosted platform's pooled endpoint). SchemaBot keeps its lock and statement timeouts on that session, so it does not run through one. Point the target's DSN at the direct endpoint or a session-mode endpoint (on hosted PostgreSQL usually the same host on a different port), then try again",
   "error_code": "invalid_request"
 }
 ```
 
-A transaction-mode pooler that accepts the login gets a refusal that names the
-direct or session-mode endpoint instead. `POST /api/plan` refuses the same
+`POST /api/plan` refuses the same
 target with the same text, answered as `422` with `error_code`
 `schema_refused`; see
 [Refused at plan time](apply-lifecycle.md#refused-at-plan-time).
+
+A PostgreSQL pull that every retry would meet the same way answers `400` with
+`invalid_request` too, and the message says what to change:
+
+- `catalog_detail: detailed`. PostgreSQL pulls support only `basic`, the
+  default.
+- A namespace holding a table schema files cannot describe, without
+  `skip_unrepresentable_tables`. The message names each table with its reason
+  and the flag that returns every other table; see
+  [Skip tables schema files cannot describe](#skip-tables-schema-files-cannot-describe).
+
+```json
+{
+  "error": "pull schema failed: 1 table cannot be described by a schema file, so the pull returns nothing rather than part of the database: public.audit_log (unlogged tables cannot be rendered as a desired schema). Pull again with skip_unrepresentable_tables to get every other table, with these listed in skipped_tables",
+  "error_code": "invalid_request"
+}
+```
+
+`schemabot pull` with `--json` or `-o json` writes such a refusal to stdout as
+one JSON error carrying the code, and exits non-zero:
+
+```console
+$ schemabot pull -d shop -e staging --catalog-detail detailed --json
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "pull schema for database shop environment staging: pull schema failed: PostgreSQL pulls support only basic catalog detail. Pull again with basic catalog detail, which is the default"
+  }
+}
+$ echo $?
+1
+```
+
+A MySQL or PostgreSQL namespace the target does not have answers `404` with
+`error_code` `not_found`. Retrying cannot change the answer, so the message names
+the namespaces the target does have, in name order, and counts the rest after
+ten:
+
+```json
+{
+  "error": "Namespace `nosuch` doesn't exist in `shop`. Namespaces: `billing`, `public`.",
+  "error_code": "not_found"
+}
+```
+
+```console
+$ schemabot pull -d shop -e staging --namespace nosuch
+Pull failed
+  Database: shop
+  Environment: staging
+  API status: HTTP 404
+  Error code: not_found
+  Error: Namespace `nosuch` doesn't exist in `shop`. Namespaces: `billing`, `public`.
+```
+
+The `404` is only for a namespace the caller named. A pull without a namespace
+reads the namespaces the server config selects for each target, and when one of
+those is missing, asking for another namespace changes nothing. That answer is
+`400` with `error_code` `invalid_request`, and it sends the operator to the
+server config:
+
+```json
+{
+  "error": "pull schema failed: namespace `billing` is selected for `shop` in the server config but doesn't exist on the target. Create it on the target, or remove it from the target's namespaces in the server config. The server log names the target",
+  "error_code": "invalid_request"
+}
+```
 
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
@@ -169,7 +245,8 @@ CREATE TABLE `orders` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
-To focus on a table, add `--table orders`; it filters names by substring.
+To focus on a table, add `--table orders`; it filters names by substring, so it
+matches `orders` and `orders_archive`, but not `order_items`.
 
 <details>
 <summary>API equivalent</summary>
@@ -233,6 +310,8 @@ pull puts each table's SQL in `namespaces.<name>.tables`. On MySQL,
 with types and nullability, indexes with their parts and uniqueness, foreign
 keys, and estimated row counts and sizes. It also adds a `namespace_catalog`
 summary. Your tool reads JSON fields instead of interpreting `CREATE TABLE`.
+PostgreSQL pulls support only `basic` catalog detail, so `detailed` answers
+`400` there.
 
 Request it from the CLI:
 
@@ -329,6 +408,10 @@ Lint output excerpt:
 --   [warning] order_events: No primary key defined
 --     Every table should have an explicit primary key
 ```
+
+A lint pull leaves out a namespace that holds no tables, since there is nothing
+to audit in it. In the API response, such a namespace still carries an empty
+`lint` list.
 
 <details>
 <summary>API equivalent</summary>
@@ -430,8 +513,8 @@ Content-Type: application/json
 
 A caller that writes the files must add every skipped table to
 `ignore_tables`. A table with no schema file and no entry plans as
-`DROP TABLE`. Without the flag, the pull refuses as before, and so does a data
-plane too old to know the flag.
+`DROP TABLE`. Without the flag, the pull answers `400` naming each such table
+and the flag. A data plane too old to know the flag refuses even with it.
 
 On a database with several targets, a table that any target the pull reads
 skips is skipped for all of them, because every target is planned from the
@@ -809,7 +892,7 @@ Retry-After: 3
 
 ```json
 {
-  "error": "too many pull requests for this database and environment; retry in 3s",
+  "error": "too many pull requests for this database and environment. Retry in 3s",
   "error_code": "rate_limited",
   "retry_after_seconds": 3
 }
@@ -920,7 +1003,8 @@ Output excerpt:
 
 ```text
 ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-  ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32);
+  ALTER TABLE `orders`
+      ADD COLUMN `discount_code` varchar(32);
 ```
 
 <details>
@@ -950,6 +1034,55 @@ GET /api/progress/apply/apply-example-42
 
 The completed task supplies the DDL evidence; the PR URL supplies the review
 context.
+
+A completed step is not always still on the table. When an apply fails or is
+cancelled, SchemaBot removes the constraints its completed steps added that
+would otherwise go on checking the application's writes. Such a step keeps
+`"status": "completed"`, since its statement ran, and adds
+`"constraints_removed": true`; read it as undone, not as part of the schema:
+
+```sh
+schemabot status apply-example-57
+```
+
+Output excerpt:
+
+```text
+~ users: ❌ Failed
+  ALTER TABLE public.users
+      VALIDATE CONSTRAINT users_name_not_null_check;
+
+~ users: ↩ Constraint added, then removed
+  ALTER TABLE public.users
+      ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID;
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+GET /api/progress/apply/apply-example-57
+```
+
+```json
+{
+  "apply_id": "apply-example-57",
+  "state": "failed",
+  "database": "accounts",
+  "tables": [{
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+    "status": "completed",
+    "constraints_removed": true
+  }, {
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users VALIDATE CONSTRAINT users_name_not_null_check",
+    "status": "failed"
+  }]
+}
+```
+
+</details>
 
 `options` lists the options the apply was submitted with, each set to
 `"true"`: `defer_cutover`, `defer_deploy`, `skip_revert`, `allow_unsafe`, and
@@ -1015,7 +1148,8 @@ live view:
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1029,7 +1163,12 @@ without choosing another dialect.
 
 While an apply runs, `GET /api/progress/apply/{apply_id}` is the live view.
 `schemabot progress <apply_id> --json` prints one snapshot of the same
-document and never opens the interactive watcher.
+document and never opens the interactive watcher. On PostgreSQL, a step that
+creates an enum type with the tables that use it runs as one transaction, and
+the API reports it as one entry on the step's table. The CLI's JSON splits it
+into one entry per statement, as the terminal view does: the type, each
+table, and each index. Every entry carries the step's `task_id`, `status` and
+times, and only the entry on the step's own table carries its progress.
 Table entries identify the DDL and task state. Available metrics depend on the
 engine and execution phase: copying can report rows and percent complete;
 `eta_seconds` is an estimate and may be omitted. Do not interpret an absent ETA
@@ -1070,7 +1209,9 @@ several operations when a rollout goes table by table.
 A sharded apply lists one operation per shard and table it changes, plus each
 keyspace's finalizer, and the response sets `sharded: true`. An apply that
 runs more than one operation, sharded or across several targets, also carries
-`max_operations_at_once`: how many of its operations the server runs at once.
+`max_operations_at_once`: how many of its operations run at once. That is the
+server's `max_drivers_per_apply`, lowered where a deployment's data plane runs
+fewer of one apply's operations at once.
 While the apply runs, the CLI and the PR comment state it beside the counts
 while more operations are running or queued for a slot than that, as "3
 queued (1 at a time)", so the queued operations read as waiting their turn.
@@ -1093,7 +1234,16 @@ CLI and the PR comment name the coverage, as in the example below. A shard
 that failed or stopped before it reported adds nothing. A shard sets `copies_no_rows: true` when every
 change it runs on the table copies no rows (a `CREATE TABLE`, a `DROP TABLE`,
 or an instant `ALTER`), so a running shard reads as applying rather than as a
-table copy. `estimated_bytes` is the table's planned size
+table copy. A shard the engine's throttler is holding back sets
+`throttled: true` and its own `throttle_reason`. The table's `throttled` and
+`throttle_reason` name only its first throttled shard, so the shards say which
+ones are held back. The CLI and the PR comment count them on the shards line
+(`· 31 throttled`), end each listed shard's line with `throttled`, and add one
+note per signal under the table with the reading of its slowest shard
+(`Throttled on 28 shards: commit-latency 112.4ms >= 100ms`). When the
+held-back shards name different signals, each shard's line names its own
+(`throttled: commit-latency`).
+`estimated_bytes` is the table's planned size
 across all its shards, and `planned_shards` the number of shards the plan
 recorded it spanning. A shard whose wave has not started reports its
 operation's state and no rows. A table on its keyspace's only shard keeps its
@@ -1150,6 +1300,22 @@ once the holder releases its lock or the wait ends:
 }
 ```
 
+While a PostgreSQL step runs that a cancel cannot interrupt, `metadata` carries
+`cancel_decline`: the reason the engine gives when it declines a cancel of that
+step. A statement other than an index build commits or fails on its own, and a
+constraint validation ends within its bound. The key is absent while an index
+build runs, and while a single-transaction step waits on a lock holder, since a
+cancel ends either one. It describes the running table only: with another
+table still pending, a cancel waits for the running table and ends the change
+before the next table starts. The CLI refuses a cancel before asking for
+confirmation only when the key is set and no table is pending:
+
+```json
+"metadata": {
+  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"
+}
+```
+
 `engine` names the engine running the apply, in one of two forms depending on
 where the response comes from. While the data plane reports the apply's
 progress, it is the engine's display name: `Spirit`, `PlanetScale`, `Strata`, or
@@ -1186,19 +1352,21 @@ ever sent, and when the requests cannot be read.
     "operation": "cancel",
     "status": "failed",
     "revision": 0,
-    "error_message": "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
+    "error_message": "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own",
     "requested_by": "cli:alice",
     "settled_at": "2026-03-04T17:22:41Z"
   }
 ]
 ```
 
-`left_constraints` names the constraints a cancelled schema change added and
-could not remove, which still check writes on the target. On PostgreSQL that is
-the helper `CHECK` a cancelled `SET NOT NULL` adds, when a transaction holding
-the table kept the cancel from dropping it. Each entry carries the `deployment`
-whose target holds it, the `table`, the constraint's `name`, its `effect` on
-writes, and the `removal` statement that drops it. `retrying` is `true` while
+`left_constraints` names the constraints a cancelled or failed schema change
+added and could not remove, which still check writes on the target. On
+PostgreSQL that is the helper `CHECK` a `SET NOT NULL` adds, or a constraint
+added `NOT VALID` whose validation failed, when a transaction holding the table
+kept SchemaBot from dropping it. Each entry carries the `deployment` whose
+target holds it, the `table`, the constraint's `name`, its `effect` on writes,
+the `removal` statement that drops it, and the `outcome` of the schema change
+that added it: `cancelled` or `failed`. `retrying` is `true` while
 SchemaBot retries the drop on that deployment, and `next_attempt_at` says when
 the next retry runs. It is `false` once SchemaBot stopped retrying, and
 `stopped_because` says why, such as another apply created on the same
@@ -1220,6 +1388,7 @@ cannot be read; the apply log names the same constraints either way.
     "name": "users_name_not_null_check",
     "effect": "rejects writes that break CHECK (name IS NOT NULL)",
     "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "outcome": "cancelled",
     "retrying": true,
     "next_attempt_at": "2026-03-04T17:31:00Z"
   }
@@ -1244,6 +1413,7 @@ Once a later apply on the deployment stops the retries, the entry names it:
     "name": "users_name_not_null_check",
     "effect": "rejects writes that break CHECK (name IS NOT NULL)",
     "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "outcome": "cancelled",
     "retrying": false,
     "stopped_because": "apply-7f3c9e2a was created on the same target, and it was planned against the table with the constraint on it",
     "later_apply": "apply-7f3c9e2a"
@@ -1529,7 +1699,8 @@ change shows its diff:
   ── shop_001 ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (1 of 4 shards)
-       ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_created_at`(`created_at`);
        • Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.00% · 620 / 1,000 rows · ETA: 3m 15s
@@ -1557,7 +1728,8 @@ started shard's own figure.
 GET /api/progress/apply/apply-example-74
 ```
 
-Response excerpt (illustrative values):
+Response excerpt while the apply runs (illustrative values); once it settles,
+`engine` reads `postgres`, as described under `engine` above:
 
 ```json
 {
@@ -1630,13 +1802,13 @@ schemabot status -e production
 ```
 
 ```text
-2 active schema changes
+2 active applies
 
   APPLY ID          DATABASE  ENV         STATE                STARTED         SOURCE
   apply-example-73  shop      production  Running              20 minutes ago  example/store#42
   apply-example-72  billing   production  Waiting for cutover  2 hours ago     example/billing#73
 
-Recent schema changes
+Recent applies
 1 total: 1 Completed
 
   APPLY ID          DATABASE  ENV         STATE      STARTED     SOURCE
@@ -1655,7 +1827,8 @@ Output excerpt:
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1690,7 +1863,7 @@ request set it; a server that predates `active=false` omits the echo.
 
 Without `--state` or `--failed`, `schemabot status` makes one request for each
 half. It lists every active apply first, newest first, then the finished ones a
-page at a time under **Recent schema changes**. `--limit` and `--after` page
+page at a time under **Recent applies**. `--limit` and `--after` page
 the finished applies; a page reached with `--after` lists only finished
 applies.
 
@@ -1721,12 +1894,12 @@ schemabot status -e staging -n 1000
 Output excerpt (illustrative values):
 
 ```text
-1 active schema change
+1 active apply
 
   APPLY ID            DATABASE  ENV      STATE    STARTED         SOURCE
   apply-example-1171  shop      staging  Running  20 minutes ago  example/store#42
 
-Recent schema changes
+Recent applies
 1170 total: 1150 Completed · 20 Failed
 
   APPLY ID            DATABASE  ENV      STATE      STARTED         SOURCE
@@ -1734,7 +1907,7 @@ Recent schema changes
   ...
   apply-example-172   billing   staging  Completed  9 days ago      example/billing#75
 
-Showing the 1000 most recent schema changes. Add --after apply-example-172 for the next 1000.
+Showing the 1000 most recent applies. Add --after apply-example-172 for the next 1000.
 Use 'schemabot status <apply_id>' to view details
 ```
 
@@ -1745,7 +1918,7 @@ schemabot status -e staging -n 1000 --after apply-example-172
 Output excerpt (illustrative values):
 
 ```text
-Recent schema changes
+Recent applies
 1170 total: 1150 Completed · 20 Failed
 
   APPLY ID           DATABASE  ENV      STATE      STARTED      SOURCE
@@ -1969,8 +2142,57 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 ```json
 {
-  "error": "starting_after apply apply-example-76 is in environment staging, not production; repeat the previous page's filters"
+  "error": "starting_after apply apply-example-76 is in environment staging, not production. Repeat the previous page's filters"
 }
+```
+
+</details>
+
+### Plan while a change is running
+
+A plan made while an apply holds the database says so, so nobody applies a change that is already in flight. The plan names the running apply and the pull request it came from, and says to plan again once it finishes.
+
+```sh
+schemabot plan -e staging
+```
+
+Output excerpt:
+
+```text
+📋 Plan: 1 table to alter
+
+🚧 Waiting on apply-example-73 from block/example#482, which is still running on this database. Once it finishes, plan again. Watch it: schemabot progress apply-example-73 -e staging
+```
+
+The PR plan comment ends in the same notice, in place of its apply instruction, with the pull request as a link, or "from this PR" when the apply came from the pull request the comment is on, and the command to plan again once it finishes. An apply started from the CLI has no pull request, so the notice leaves out the "from" part. In a comment for several environments, the environment whose database the apply holds gets the notice, naming the environment, and each environment after it says it applies only after that one. The CLI names the environment the same way when it shows several. A comment that waits on a running apply shows no freeze notice or line about who can run `schemabot apply`, since it offers no apply command, and keeps the steps that make a destructive drop safe beside the unsafe warning. While a running apply holds the database, the plan carries no invalid-index rebuild note, since the apply may be the one building the index; plan again once it ends to see the notes.
+
+<details>
+<summary>API equivalent</summary>
+
+`POST /api/plan` carries the holder in `running_apply`, omitted when no apply holds the database. A plan for the whole database asks about every deployment of the environment; a plan narrowed to one rollout member asks about that member's deployment. An apply that has ended no longer holds the database, so it is never named. `state` is the running apply's own state, such as `running` or `waiting_for_cutover`. `repository` and `pull_request` are the pull request the apply came from, each omitted for an apply started from the CLI.
+
+```json
+{
+  "plan_id": "plan-example-80",
+  "database": "shop",
+  "environment": "staging",
+  "running_apply": {
+    "apply_id": "apply-example-73",
+    "state": "running",
+    "repository": "block/example",
+    "pull_request": 482
+  }
+}
+```
+
+`apply` run while a change is running is refused before it plans. With `-o json` the refusal is one JSON error on stdout, and the command exits non-zero:
+
+```sh
+schemabot apply -e staging -o json
+```
+
+```json
+{"error":{"code":"active_apply_exists","message":"schema change already in progress: apply-example-73 (running) holds shop in staging; apply is refused until it finishes. Watch it: schemabot progress apply-example-73 -e staging"}}
 ```
 
 </details>
@@ -2019,7 +2241,8 @@ plan-example-42
        DROP TABLE `old_order_events`;
 
      ~ orders
-       ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32);
+       ALTER TABLE `orders`
+           ADD COLUMN `discount_code` varchar(32);
 
 ⚠️ Unsafe Changes Detected:
   1. old_orders: Dropping a table permanently deletes its data
@@ -2065,26 +2288,26 @@ schemabot apply -s ./schema -e staging --allow-unsafe --yield
 
 Staging
      ~ users
-       ALTER TABLE `users` DROP PRIMARY KEY;
+       ALTER TABLE `users`
+           DROP PRIMARY KEY;
 
 📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
-  - users: dropping primary key is not supported; direct execution is enabled but SchemaBot lacks a grant it needs to end sessions blocking the statement: grant its database user SELECT on performance_schema, PROCESS, and CONNECTION_ADMIN (or SUPER), then plan again
+  - users: dropping primary key is not supported. Direct execution is on, but SchemaBot cannot end sessions that block the statement. Grant its database user `SELECT` on `performance_schema`, `PROCESS`, and either `CONNECTION_ADMIN` (or `SUPER`) or, on RDS, `EXECUTE` on `mysql.rds_kill`. Then plan again.
 
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
-
-Error: apply refused: 1 change the engine refuses to execute (listed above)
+Error: nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.
 ```
 
 A reason with several independent causes lists each on its own line, and a
 cause whose fix takes several steps numbers them beneath it. With
 `-o json` the plan is not rendered, so the error lists every refused table
-with its reason, one per line, under the same count.
+with its reason, one per line, between the count and the fix, and carries
+`"code": "plan_blocked"`, the API's code for the same refusal.
 This also applies to a whole rollout, where it is reported before any member
 the rollout refuses, to an apply narrowed with `--target`, and to `rollback`,
-whose refusal starts `rollback refused:`. No apply is submitted and no lock is
-acquired or released.
+whose refusal starts `nothing was rolled back` and ends `then run the rollback
+again.` No apply is submitted and no lock is acquired or released.
 
 A table change carries `"catalog_only": true` when the engine proved it
 touches only the catalog, so its cost does not grow with the table, such as a
@@ -2097,8 +2320,9 @@ carries it gets no size line. A change the engine refuses carries
 
 ```text
      ~ orders
-       ALTER TABLE public.orders ADD COLUMN note text;
-       ℹ️ Changes the catalog only; no table rewrite.
+       ALTER TABLE public.orders
+           ADD COLUMN note text;
+       ℹ️ Changes the catalog only. The table is not rewritten.
 ```
 
 A table change can also carry `notes`: facts about running it that its DDL
@@ -2120,7 +2344,7 @@ build fails while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "Builds the index while reads and writes continue; the table is not rewritten.",
+    "Builds the index while reads and writes continue. The table is not rewritten.",
     "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
@@ -2129,7 +2353,7 @@ build fails while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
-       ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+       ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
        ℹ️ Rebuilds invalid index `public.events_name_key`:
           - Once no build is running on it, the apply drops the invalid copy and builds it again.
           - The build fails while rows repeat its key (`name`).
@@ -2148,7 +2372,10 @@ part of that work, so it is not counted, and a namespace whose VSchema change
 the engine generates entirely from the plan's DDL has nothing to review, so it
 is counted by its DDL alone. A plan with no changes omits every count; a plan
 whose only work is a finalize carries `finalize_count` alone, and
-`list-plans` renders it as `1 finalize` rather than `no changes`. The
+`list-plans` renders it as `1 finalize` rather than `no changes`. A rollback
+plan also carries `restore_count`, the number of tables it restores from
+quarantine, so a rollback that only restores tables renders as `2 restore`
+rather than `no changes`. The
 repository, PR, and
 head SHA it was planned from appear when the plan came from a PR (an ad-hoc
 CLI plan has none, and older plans may lack the SHA); `deployment` names the
@@ -2162,7 +2389,9 @@ together: one deployment can address several targets, so read the pair. A plan
 made for one member with a target selector (`schemabot plan --target`) carries
 that member's `deployment/target` as `narrowed_to`; it says nothing about the
 environment's other members and is applied to that member alone. A plan of the
-whole rollout omits the field. Because a plan is
+whole rollout omits the field. Likewise, a plan of a sharded target made for
+some of its shards first carries those shards, sorted, as `narrowed_to_shards`;
+it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. A rollback plan that brings dropped tables back from quarantine lists them as `rollback_restores`, each with its `namespace`, `table`, `drop_id`, and, when known, `estimated_rows`, `estimated_bytes`, and `expires_at`; the apply restores them, rows included, before it runs anything else. Because a plan is
 stamped with the commit it was computed from, a caller can join it back to the
 repository to inspect the proposed change at that commit. To establish what
 actually ran, inspect the apply's task DDL and outcome through progress.
@@ -2387,8 +2616,17 @@ resume re-plan withholds by the same rules the reviewed plan did. Tables a
 planner skips by their names are reported with the naming convention as the
 `reason`: `archive naming` on MySQL and PostgreSQL targets, and
 `leading underscore` on MySQL targets. PlanetScale targets skip tables whose
-names start with `_` without reporting them. The PR comment and CLI name the
+names start with `_` without reporting them. A PostgreSQL plan also reports the
+tables of a namespace SchemaBot managed before and the schema files no longer
+include, with `reason` `unmanaged namespace`: the plan drops nothing for it, and
+the PR comment and CLI say how to keep managing the tables or plan their drop
+(see [Removing a namespace](namespaces.md#removing-a-namespace)). The PR comment and CLI name the
 first 50 tables of a group and count the rest; the response lists them all.
+
+When the namespace name contains the plan's environment name, the way
+forward names the namespace's own directory ("Restore the schema directory that
+declared `nsx_development`") because a templated directory is not named after
+the namespace.
 
 A table the repository lists under `drop_tables` (see
 [Dropping Tables](namespaces.md#dropping-tables)) is not in those groups when
@@ -2405,14 +2643,39 @@ first 20 and count the rest in one more line. On a plan with a `rollout`, the
 field describes the primary target only, and `rollout.unmatched_drop_tables`
 lists the entries that name no table on any target. The PR comment and CLI
 print that list instead, so an entry another target still drops a table for
-is not reported. It is empty when a target could not be planned. Like
+is not reported, and their line says `names no table on any target` in place
+of `names no table on the target`. `rollout.unmatched_drop_tables` is empty
+when a target could not be planned. Like
 `exempt_tables`, the field is carried on the response to the plan request only
 and is omitted when every entry matched.
 
+`ignored_managed_namespaces` lists the namespaces that `ignore_namespaces` kept
+out of the plan, in name order. Each is a namespace SchemaBot managed on the
+target that still holds a table the plan would disclose, so without the entry
+the plan would disclose it as no longer managed. A namespace holding only
+archive tables, or only tables `ignore_tables` withholds, would draw no
+disclosure, so it is not listed. The PR comment and CLI list each such
+namespace among the namespaces `ignore_namespaces` excluded, and do not report
+its entry as matching nothing, even when no schema directory matches it. On a
+plan with a `rollout`, the field describes the primary target only, and
+`rollout.ignored_managed_namespaces` lists the namespaces kept out on any
+target, so a namespace retired on another target is listed too. The field is
+carried on the response to the plan request only, and is omitted when nothing
+was kept out. A deployment whose data plane predates the field leaves it out.
+
+```json
+{
+  "plan_id": "plan_01j9x4k8m3",
+  "engine": "postgres",
+  "changes": [],
+  "ignored_managed_namespaces": ["billing_legacy"]
+}
+```
+
 An apply can be rolled back only if the plan saved the namespace's current
 schema as schema files. When a live table carries something a schema file
-cannot declare, such as a PostgreSQL table with both row-level security and a
-foreign key, the plan still applies but cannot save that schema. The change
+cannot declare, such as a PostgreSQL unlogged table, the plan still applies
+but cannot save that schema. The change
 lists each such table in `rollback_blockers` with the reason:
 
 ```json
@@ -2420,7 +2683,7 @@ lists each such table in `rollback_blockers` with the reason:
   "namespace": "public",
   "table_changes": [{"table_name": "users", "ddl": "ALTER TABLE users ADD COLUMN email text", "change_type": "alter"}],
   "rollback_blockers": [
-    {"table": "documents", "reason": "foreign keys are not supported in desired row security"}
+    {"table": "events", "reason": "unlogged tables cannot be rendered as a desired schema"}
   ]
 }
 ```
@@ -2696,10 +2959,12 @@ logged. Its state and history are unchanged. See
 
 The database-independent route, `GET /api/logs?apply_id=apply-example-73`,
 returns the same shape. The default window is the latest 50 entries, returned
-oldest first. Set `limit` to request a larger window. When `truncated` is true,
-older entries exist; increasing the limit reads further back. There is no
-pagination cursor. Remote deployment logs cap the window at 999 entries per
-source, so increasing the limit cannot always recover the whole lifecycle.
+oldest first. Set `limit` to request a larger window, up to 999 entries. A
+larger `limit` is served as 999, for SchemaBot's own log and for each remote
+deployment source alike. When `truncated` is true, older entries exist.
+Increasing the limit reads further back, up to 999 entries. There is no
+pagination cursor, so the whole lifecycle of an apply with more entries than
+that cannot be read through this endpoint.
 
 An `apply_id` the server never stored answers `404` with `error_code`
 `not_found` and a message that names the ID. `schemabot logs <apply_id>`
@@ -2758,7 +3023,7 @@ target that logged nothing:
 
 ```json
 {
-  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\"; its targets are shop-001, shop-002",
+  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\". Its targets are shop-001, shop-002",
   "error_code": ""
 }
 ```
@@ -2788,7 +3053,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&target=shop-002
     "operations": [{"operation_key": "shop-002", "target": "shop-002", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one target's logs; upgrade it or omit --target."
+    "message": "The selected data plane does not support reading one target's logs. Upgrade it or omit --target."
   }]
 }
 ```
@@ -2828,7 +3093,7 @@ unsharded target's, returns `400` too, rather than its whole log:
 
 ```json
 {
-  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\"; its shards are -80, 80-",
+  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\". Its shards are -80, 80-",
   "error_code": ""
 }
 ```
@@ -2858,7 +3123,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&shard=-80
     "operations": [{"operation_key": "main/-80/orders", "target": "shop-production", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard."
+    "message": "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard."
   }]
 }
 ```
@@ -2968,7 +3233,7 @@ The successful source below has no log entries yet:
     "operations": [{"target": "archive-production", "operation_kind": "work"}],
     "code": "RemoteLogReadFailed",
     "reason": "remote_log_read_failed",
-    "message": "Data-plane logs could not be read; check server logs and retry."
+    "message": "Data-plane logs could not be read. Check server logs and retry."
   }]
 }
 ```

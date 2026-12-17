@@ -133,7 +133,7 @@ func TestLaterStepsKeepTheirOwnLine(t *testing.T) {
 			require.NotContains(t, err.Error(), "connection check")
 		})
 	}
-	require.Equal(t, "could not create the schemabot database: timed out", integratedStorageCreationError(context.DeadlineExceeded).Error())
+	require.Equal(t, "could not create the schemabot database: timed out", integratedStorageCreationError(context.DeadlineExceeded, func() string { return "" }).Error())
 }
 
 // connectErrorFor returns the connect error pgx gives for a connection with

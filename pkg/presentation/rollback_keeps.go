@@ -55,16 +55,15 @@ func RollbackKeptLabel(label, typeName string) string {
 }
 
 // RollbackKeepsTypeNote is the note beneath a plan step that creates a type,
-// saying a rollback of the apply keeps it.
-func RollbackKeepsTypeNote(typeName string) string {
-	return "Rollback keeps " + RollbackKeptType(typeName) + ": a rollback reverses only table changes."
-}
+// saying a rollback of the apply keeps it. It names no type: the statement
+// above it does, and one wording for every type lets a plan that creates many
+// say it once (SectionCallouts).
+const RollbackKeepsTypeNote = "Rollback keeps the types an apply creates: a rollback reverses only table changes."
 
 // RollbackKeepsLabelNote is the note beneath a plan step that adds an enum
-// label, saying a rollback of the apply keeps it.
-func RollbackKeepsLabelNote(label, typeName string) string {
-	return "Rollback keeps " + RollbackKeptLabel(label, typeName) + ": PostgreSQL can't remove an enum label."
-}
+// label, saying a rollback of the apply keeps it. Like RollbackKeepsTypeNote,
+// it leaves the label to the statement above it.
+const RollbackKeepsLabelNote = "Rollback keeps the enum labels an apply adds: PostgreSQL can't remove an enum label."
 
 // RollbackNothingElse is the line beneath the kept changes when the rollback
 // has nothing else to undo.

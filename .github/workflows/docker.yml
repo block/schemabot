@@ -92,6 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Install Helm
@@ -142,6 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Create config files from examples

@@ -122,16 +122,16 @@ func listSettings(endpoint string, outputJSON bool) error {
 		return writeJSON(doc)
 	}
 
-	fmt.Printf("%sSettings%s\n\n", templates.ANSIBold, templates.ANSIReset)
+	fmt.Printf("%sSettings%s\n\n", templates.ANSIBold(), templates.ANSIReset())
 
 	// Show all known settings with their current values
 	for key, info := range knownSettings {
 		value := currentValues[key]
 		if value == "" {
-			value = fmt.Sprintf("%s%s (default)%s", templates.ANSIDim, info.Default, templates.ANSIReset)
+			value = fmt.Sprintf("%s%s (default)%s", templates.ANSIDim(), info.Default, templates.ANSIReset())
 		}
 		fmt.Printf("  %s = %s\n", key, value)
-		fmt.Printf("    %s%s%s\n\n", templates.ANSIDim, info.Description, templates.ANSIReset)
+		fmt.Printf("    %s%s%s\n\n", templates.ANSIDim(), info.Description, templates.ANSIReset())
 	}
 
 	return nil
@@ -175,6 +175,6 @@ func setSetting(endpoint, key, value string, outputJSON bool) error {
 		return writeJSON(newSettingJSON(key, value))
 	}
 
-	fmt.Printf("%s%s set to %s%s\n", templates.ANSIGreen, key, value, templates.ANSIReset)
+	fmt.Printf("%s%s set to %s%s\n", templates.ANSIGreen(), key, value, templates.ANSIReset())
 	return nil
 }

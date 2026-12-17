@@ -39,13 +39,35 @@ func (s *Service) handleLivez(w http.ResponseWriter, _ *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "alive"})
 }
 
+// ternHealthClientUnavailableMessage is what a Tern health probe answers when
+// the deployment is configured but SchemaBot could not build its client. The
+// route needs no authentication, and the failure's text can name secret paths,
+// secret names, cloud account identifiers, and database hosts, so the answer is
+// this fixed line and the cause goes to the server log.
+const ternHealthClientUnavailableMessage = "SchemaBot could not build a client for this deployment's schema change engine. " +
+	"Whoever runs SchemaBot can find the cause in the server log."
+
+// handleTernHealth reports whether the schema change engine behind one
+// deployment and environment answers. It backs unauthenticated health probes,
+// so no error text reaches the response: a deployment missing from the server
+// configuration is a 404 naming only what the caller asked for, and any other
+// failure to build the client is a 503 with a fixed message.
 func (s *Service) handleTernHealth(w http.ResponseWriter, r *http.Request) {
 	deployment := storage.CanonicalKey(r.PathValue("deployment"))
 	environment := storage.CanonicalKey(r.PathValue("environment"))
 
 	client, err := s.TernClient(deployment, environment)
+	if errors.Is(err, errTernDeploymentNotConfigured) {
+		s.logger.Debug("tern health probe for a deployment the server does not configure",
+			"deployment", deployment, "environment", environment, "error", err)
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeDeploymentNotFound,
+			fmt.Sprintf("The server configuration has no deployment %q in environment %q.", deployment, environment))
+		return
+	}
 	if err != nil {
-		s.writeError(w, http.StatusNotFound, err.Error())
+		s.logger.Error("tern health probe could not build the deployment's client",
+			"deployment", deployment, "environment", environment, "error", err)
+		s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, ternHealthClientUnavailableMessage)
 		return
 	}
 
@@ -85,13 +107,20 @@ func (s *Service) writeError(w http.ResponseWriter, status int, message string) 
 // nothing: the work runs to completion server-side while the connection is
 // closed under it at the server-wide deadline, so the operator sees a truncated
 // response or a hang and has no way to tell whether anything happened.
+//
+// The write deadline outlasts the work's budget by operatorResponseMargin, so
+// work stopped at its budget can still deliver the answer that says so.
 func (s *Service) extendOperatorWriteDeadline(w http.ResponseWriter, r *http.Request, budget time.Duration) (context.Context, context.CancelFunc) {
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(budget)); err != nil {
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(budget + operatorResponseMargin)); err != nil {
 		s.logger.Warn("failed to extend the operator write deadline; the server-wide write timeout still applies",
 			"path", r.URL.Path, "budget", budget, "error", err)
 	}
 	return context.WithTimeout(r.Context(), budget)
 }
+
+// operatorResponseMargin is how long an operator request may keep writing its
+// answer after its work's budget ends.
+const operatorResponseMargin = 30 * time.Second
 
 // writeErrorCode writes a JSON error response with an error code.
 // Clients should match on error_code rather than parsing the error message.

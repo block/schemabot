@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // RenderRollbackPlanComment renders the rollback plan comment markdown.
@@ -207,19 +208,45 @@ func RenderRollbackRejected(data RollbackRejectedData) string {
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString("SchemaBot did not generate a rollback plan because it cannot safely prove this apply is the exact completed schema change that rollback would target.\n\n")
-	if reason := sanitizedRollbackRejectionReason(data.Reason); reason != "" {
-		fmt.Fprintf(&sb, "**Reason**: `%s`\n\n", reason)
+	// The reason names why this apply was refused and its one remedy, so it
+	// stands alone. The general rule is the fallback for a refusal that
+	// carries no reason.
+	if reason := presentation.InlineError(data.Reason); reason != "" {
+		// A reason that opens with the apply's identifier keeps it as
+		// written: capitalized, it would name a different apply.
+		if !opensWithApplyID(reason, data.ApplyID) {
+			reason = capitalizeFirst(reason)
+		}
+		sb.WriteString(errorDetailMarkdown(reason))
+		return sb.String()
 	}
-	sb.WriteString("Rollback is currently allowed only for the latest completed apply for this database and environment, and only when that apply has stored original schema. An operator should reconcile the target schema manually or retry with the latest eligible apply.")
+	sb.WriteString("Rollback is allowed only for the latest completed apply for this database and environment, and only when that apply stored the schema it started from. To undo this change, revert its schema files in a new pull request.")
 	return sb.String()
 }
 
-// sanitizedRollbackRejectionReason makes an untrusted rejection reason safe
-// inside the `**Reason**: `...“ code span: full inline sanitization plus
-// neutralizing backticks so the reason cannot close the span.
-func sanitizedRollbackRejectionReason(reason string) string {
-	return strings.ReplaceAll(presentation.InlineError(reason), "`", "'")
+// opensWithApplyID reports whether reason opens with the apply identifier
+// applyID.
+func opensWithApplyID(reason, applyID string) bool {
+	return applyID != "" && strings.HasPrefix(reason, applyID)
+}
+
+// RollbackUndoRemedy is the way to undo apply applyID without a rollback, for
+// the state its pull request is in. It returns "" when the state is unknown,
+// so the caller keeps the server's wording, which names the way for every
+// state. Each wording fits in presentation.RollbackUndoReserve, the room the
+// server keeps for it beside the refusal's details.
+func RollbackUndoRemedy(applyID string, pr PRState) string {
+	const nonce = "a `# nonce` line in `schemabot.yaml`"
+	switch pr {
+	case PRStateOpen:
+		return fmt.Sprintf("To undo %s, revert the change in the schema files of this PR, add or toggle %s so the directory is still planned, and apply again.", applyID, nonce)
+	case PRStateMerged:
+		return fmt.Sprintf("To undo %s, open a PR that reverts the change in the schema files, and apply it there.", applyID)
+	case PRStateClosed:
+		return fmt.Sprintf("To undo %s, open a PR that only adds or toggles %s, and apply it there to bring the database back to the schema on the default branch.", applyID, nonce)
+	default:
+		return ""
+	}
 }
 
 // RenderRollbackBlockedByLock renders the message posted when a rollback cannot
@@ -240,9 +267,9 @@ func RenderRollbackBlockedByLock(database, environment, lockOwner, lockRepo stri
 	}
 	return offerSupportChannel(fmt.Sprintf("## Rollback Blocked\n\n"+
 		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"A lock is currently held by `%s`.\n\n"+
+		"A lock is currently held by %s.\n\n"+
 		"Wait for that operation to complete, or ask the lock owner to release it.",
-		database, environment, caller.Short(lockOwner)))
+		database, environment, CallerMarkdown(lockOwner)))
 }
 
 // PRState is what a lookup found about the pull request a command came from.
@@ -450,7 +477,7 @@ func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*api
 	}
 	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackLeavesAlone("`"+applyID+"`"))
 	for _, table := range tables[:min(len(tables), maxRollbackKeptListed)] {
-		sb.WriteString("- " + inlineCode(table.Namespace+"."+table.Name) + "\n")
+		sb.WriteString("- " + ui.CodeSpan(table.Namespace+"."+table.Name) + "\n")
 	}
 	if rest := len(tables) - maxRollbackKeptListed; rest > 0 {
 		fmt.Fprintf(sb, "- and %d more\n", rest)
@@ -460,11 +487,11 @@ func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*api
 
 // rollbackKeptChange names one kept change in the PR comment.
 func rollbackKeptChange(change *apitypes.RollbackKeptChange) string {
-	typeName := inlineCode(change.Namespace + "." + change.Name)
+	typeName := ui.CodeSpan(change.Namespace + "." + change.Name)
 	if change.Label == "" {
 		return presentation.RollbackKeptTypeItem(typeName)
 	}
-	return presentation.RollbackKeptLabelItem(inlineCode(change.Label), typeName)
+	return presentation.RollbackKeptLabelItem(ui.CodeSpan(change.Label), typeName)
 }
 
 // writeRejectedRollbackLabels names the enum labels the apply of a rejected
@@ -484,12 +511,12 @@ func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackK
 	}
 	if len(labels) == 1 {
 		fmt.Fprintf(sb, "\n%s %s\n", glyph.Attention,
-			presentation.RejectedRollbackKeptLabel(inlineCode(labels[0].Label), inlineCode(labels[0].Namespace+"."+labels[0].Name)))
+			presentation.RejectedRollbackKeptLabel(ui.CodeSpan(labels[0].Label), ui.CodeSpan(labels[0].Namespace+"."+labels[0].Name)))
 		return
 	}
 	fmt.Fprintf(sb, "\n%s %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabels)
 	for _, change := range labels[:min(len(labels), maxRollbackKeptListed)] {
-		sb.WriteString("- " + presentation.RollbackKeptLabel(inlineCode(change.Label), inlineCode(change.Namespace+"."+change.Name)) + "\n")
+		sb.WriteString("- " + presentation.RollbackKeptLabel(ui.CodeSpan(change.Label), ui.CodeSpan(change.Namespace+"."+change.Name)) + "\n")
 	}
 	if rest := len(labels) - maxRollbackKeptListed; rest > 0 {
 		fmt.Fprintf(sb, "- and %d more\n", rest)
@@ -501,8 +528,8 @@ func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackK
 func RenderRollbackLockNotOwned(database, environment, lockOwner string) string {
 	return fmt.Sprintf("## Lock Not Owned\n\n"+
 		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"The lock is held by `%s`, not this PR. Cannot confirm rollback.",
-		database, environment, caller.Short(lockOwner))
+		"The lock is held by %s, not this PR. Cannot confirm rollback.",
+		database, environment, CallerMarkdown(lockOwner))
 }
 
 // RenderRollbackAlreadyRolledBack renders the message posted when rollback-confirm
@@ -589,13 +616,13 @@ func RenderRollbackAlreadyConfirmed(d RollbackAlreadyConfirmedData) string {
 func RenderRollbackAlreadyRolledBackLockHeld(database, environment, lockOwner, tenant string) string {
 	return fmt.Sprintf("## Already Rolled Back\n\n"+
 		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"The database schema already matches the original state, but SchemaBot failed to release the lock held by `%s`. "+
+		"The database schema already matches the original state, but SchemaBot failed to release the lock held by %s. "+
 		"Applies on this database will be blocked until the lock is released.\n\n"+
 		"Release it by commenting:\n"+
 		"```\n%s\n```\n"+
 		"If the lock persists, force-release it:\n"+
 		"```\n%s\n```",
-		database, environment, caller.Short(lockOwner),
+		database, environment, CallerMarkdown(lockOwner),
 		AppendTenantFlag("schemabot unlock", tenant),
 		AppendTenantFlag(fmt.Sprintf("schemabot unlock -d %s --force", database), tenant))
 }

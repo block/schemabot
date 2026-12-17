@@ -143,8 +143,10 @@ func readSchemaFiles(dir string) (map[string]string, error) {
 		return nil, err
 	}
 
+	// Each file's content is the grouped one, which drops a leading byte
+	// order mark, so the fixer reads what plan reads.
 	files := make(map[string]string, len(all))
-	for relPath, content := range all {
+	for relPath := range all {
 		if !strings.HasSuffix(relPath, ".sql") {
 			continue
 		}
@@ -153,7 +155,8 @@ func readSchemaFiles(dir string) (map[string]string, error) {
 		if !ok {
 			continue
 		}
-		if _, ok := ns.Files[path.Base(relPath)]; !ok {
+		content, ok := ns.Files[path.Base(relPath)]
+		if !ok {
 			continue
 		}
 		files[relPath] = content

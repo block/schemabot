@@ -7,7 +7,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -50,8 +49,10 @@ const lintFitPasses = 3
 // yield first, for up to lintFitPasses passes. When that still leaves the
 // comment over, the DDL budget is cut by the overshoot and by the marker of
 // every block the earlier pass left uncut, or, when even no DDL would fit, the
-// members listings shrink to counts first, and the last pass is only a bound.
-const commentFitPasses = 4 + lintFitPasses
+// members listings shrink to counts first, then the target plans shrink to a
+// row per target, whose blocks may again take a pass split equally and one
+// split by need, and the last pass is only a bound.
+const commentFitPasses = 6 + lintFitPasses
 
 // ddlTruncatedMarker follows a DDL block that was cut to fit the budget, so an
 // operator knows the statement shown is incomplete and where to look instead.
@@ -82,15 +83,7 @@ func sameEnvironmentDDLNote(environments []string) string {
 	for _, env := range environments {
 		matching = append(matching, flattenIdentifier(env))
 	}
-	return joinWithAnd(matching) + " " + runVerb(len(matching)) + " the same DDL"
-}
-
-// joinWithAnd joins items as prose: "a", "a and b", "a, b and c".
-func joinWithAnd(items []string) string {
-	if len(items) <= 1 {
-		return strings.Join(items, "")
-	}
-	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+	return ui.JoinWithAnd(matching) + " " + runVerb(len(matching)) + " the same DDL"
 }
 
 // storedPlanRef names a stored plan the way the CLI reaches it: the tool name
@@ -106,7 +99,7 @@ type storedPlanRef struct {
 // to the plan's environment so a wrapper that routes by environment reaches
 // the server that stored it.
 func (p storedPlanRef) listCommand() string {
-	return inlineCode(cliCommand(p.cliName, "list-plans "+environmentFlag(p.environment)+" "+p.id))
+	return ui.CodeSpan(cliCommand(p.cliName, "list-plans "+environmentFlag(p.environment)+" "+p.id))
 }
 
 // runVerb agrees "run" with the number of environments it follows.
@@ -183,6 +176,16 @@ type ddlBlockBudget struct {
 	// the per-member lines are the part of it that grows with the apply.
 	countsMembersOnly bool
 
+	// listsTargetsOnly makes a rollout's target plans render as one table
+	// row per target, naming its schemas, what its plan changes, and the
+	// stored plan that holds its DDL, in place of a section per target
+	// group. It is set on a pass after the comment ran past the limit with
+	// no DDL and members counted: the sections the target groups write
+	// around their DDL are then the part of the comment that grows with the
+	// rollout, and a target whose schemas no other target shares is a group
+	// of its own.
+	listsTargetsOnly bool
+
 	// lintCapped limits the comment's lint sections to lintRoom bytes between
 	// them. It is set on a pass after a comment rendered with every finding
 	// ran past the limit: findings are advice, and they yield their room to
@@ -244,6 +247,12 @@ func (b *ddlBlockBudget) spendLint(size int) {
 		b.lintRoom = max(b.lintRoom-size, 0)
 		b.lintSectionsLeft = max(b.lintSectionsLeft-1, 0)
 	}
+}
+
+// listsTargetPlans reports whether a rollout's target plans render a
+// section per target group, or only a row per target.
+func (b *ddlBlockBudget) listsTargetPlans() bool {
+	return b == nil || !b.listsTargetsOnly
 }
 
 // listsMembers reports whether a table's member listing names its members
@@ -349,7 +358,7 @@ func targetGroupPlanScope(members []string) (scope, note string) {
 	if len(members) <= 1 {
 		return " for this target", ""
 	}
-	return " for " + inlineCode(members[0]), "every target in this group runs the same DDL"
+	return " for " + ui.CodeSpan(members[0]), "every target in this group runs the same DDL"
 }
 
 // soleTargetGroupPlanScope is how a pointer marker qualifies the plan it names
@@ -361,7 +370,7 @@ func soleTargetGroupPlanScope(members []string, unreported int) (scope, note str
 	if len(members) == 0 {
 		return "", ""
 	}
-	scope = " for " + inlineCode(members[0])
+	scope = " for " + ui.CodeSpan(members[0])
 	switch {
 	case len(members) == 1:
 		return scope, ""
@@ -427,14 +436,17 @@ func newUnboundedDDLBudget(blocks int) *ddlBlockBudget {
 // writes, so the next pass fits. When even an empty DDL budget would leave the
 // body over the limit, the next pass instead lists each table's members by
 // their counts alone and offers the DDL the whole limit again, and the pass
-// after it cuts the DDL to whatever room that leaves. The render callback must
-// produce the same text outside the DDL and lint sections and take the same
-// blocks in the same sections on every pass: only the budget it is handed
-// changes.
+// after it cuts the DDL to whatever room that leaves. When that still leaves
+// the body over, the next pass lists a rollout's targets one row each in
+// place of their plans, again offering the DDL the whole limit and, since the
+// rows take different blocks, forgetting what the earlier passes recorded
+// each block needs. The render callback must produce the same text outside
+// the DDL and lint sections and take the same blocks in the same sections on
+// every pass with the same listing: only the budget it is handed changes.
 func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) string) string {
 	limit := commentBodyLimit - reserve
 	ddlLimit := limit
-	countsMembersOnly := false
+	countsMembersOnly, listsTargetsOnly := false, false
 	lintCapped, lintRoom, lintSections, lintPasses := false, 0, 0, 0
 	var demands []int
 	var body string
@@ -442,6 +454,7 @@ func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) 
 		budget := newDDLBlockBudget(blocks, ddlLimit)
 		budget.knownDemands = demands
 		budget.countsMembersOnly = countsMembersOnly
+		budget.listsTargetsOnly = listsTargetsOnly
 		budget.lintCapped, budget.lintRoom, budget.lintRoomGiven = lintCapped, lintRoom, lintRoom
 		budget.lintSectionsLeft = lintSections
 		body = render(budget)
@@ -463,6 +476,13 @@ func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) 
 		next := spent - over - budget.uncutMarkerBytes
 		if next < 0 && !countsMembersOnly {
 			countsMembersOnly, ddlLimit = true, limit
+			continue
+		}
+		if next < 0 && !listsTargetsOnly {
+			// The rows take none of the target plans' DDL blocks, so the
+			// demands the section passes recorded belong to other blocks.
+			// The rows pass splits the room equally again and records its own.
+			listsTargetsOnly, ddlLimit, demands = true, limit, nil
 			continue
 		}
 		ddlLimit = max(next, 0)
@@ -673,41 +693,18 @@ func maxBacktickRun(content string) int {
 	return longest
 }
 
-// inlineCode renders an identifier the PR author chose — a table, namespace,
-// keyspace, or check name — as a markdown code span the identifier cannot
-// break out of. Control and format characters are removed and whitespace runs
-// collapse to one space, so the name stays on one line and cannot start a
-// fence or a heading of its own; the delimiter is a backtick run longer than
-// any run inside the name, padded with a space on each side when the name
-// contains a backtick so it never touches the delimiter. An empty name renders
-// as a span holding one space rather than an unbalanced pair of backticks.
-func inlineCode(name string) string {
-	flat := flattenIdentifier(name)
-	if flat == "" {
-		// An empty span has no delimiters to balance, so a lone pair of
-		// backticks would read as an unmatched run; a single space keeps the
-		// span visible and closed.
-		flat = " "
-	}
-	delimiter := strings.Repeat("`", maxBacktickRun(flat)+1)
-	if strings.ContainsRune(flat, '`') {
-		flat = " " + flat + " "
-	}
-	return delimiter + flat + delimiter
-}
-
 // flattenIdentifier keeps an identifier the PR author chose on one line:
 // control and format characters are removed and whitespace runs, line breaks
 // included, collapse to one space.
 func flattenIdentifier(name string) string {
-	return strings.Join(strings.Fields(presentation.StripControlText(name)), " ")
+	return strings.Join(strings.Fields(ui.StripControlText(name)), " ")
 }
 
-// inlineCodeCell is inlineCode for a table cell: the cell separator is
+// inlineCodeCell is ui.CodeSpan for a table cell: the cell separator is
 // escaped, which GFM honours inside a code span, so the name cannot split the
 // row and still reads as written.
 func inlineCodeCell(name string) string {
-	return strings.ReplaceAll(inlineCode(name), "|", `\|`)
+	return strings.ReplaceAll(ui.CodeSpan(name), "|", `\|`)
 }
 
 // mentionPattern matches the body of what GitHub notifies as a user or team
@@ -745,7 +742,7 @@ func isWordByte(c byte) bool {
 // the PR author's schema that the quoting does not recognise. Text already in a
 // code span is left as written, which a Markdown renderer shows literally.
 func markdownReason(reason string) string {
-	return mapOutsideCodeSpans(ui.CodeQuoteIdentifiers(flattenIdentifier(reason)), false, escapeProse)
+	return mapOutsideCodeSpans(ui.CodeQuoteIdentifiers(flattenIdentifier(reason)), escapeProse)
 }
 
 // escapeProse is escapeInlineMarkdown for text that may also name a mention: a
@@ -856,20 +853,23 @@ func startsHTML(r rune) bool {
 // span begins and ends a maximal backtick run, so the prose beside it never
 // does; when rewrite writes a code span of its own at that edge, a space keeps
 // its delimiter apart from the kept span's, since joined they would be one
-// longer run that closes neither.
+// longer run that closes neither. A backslash does not escape a backtick
+// here, which suits a rewrite that doubles a backslash in prose: after the
+// rewrite that backtick is no longer escaped, so the span the scanner finds is
+// the one rendered.
+func mapOutsideCodeSpans(text string, rewrite func(string) string) string {
+	return mapCodeSpans(text, false, rewrite, func(span string) string { return span })
+}
+
+// mapCodeSpans is mapOutsideCodeSpans with a second rewrite for each code
+// span, delimiters included, which is handed the span exactly as the text
+// holds it.
 //
 // With escapedBackticks, a backslash escapes the first backtick of a run, as
 // it does when the text is rendered as written, so that backtick is prose and
 // the rest of the run, if any, is what opens a span. A caller whose rewrite
 // doubles a backslash in prose leaves it off: after the rewrite that backtick
 // is no longer escaped, so the span the scanner finds is the one rendered.
-func mapOutsideCodeSpans(text string, escapedBackticks bool, rewrite func(string) string) string {
-	return mapCodeSpans(text, escapedBackticks, rewrite, func(span string) string { return span })
-}
-
-// mapCodeSpans is mapOutsideCodeSpans with a second rewrite for each code
-// span, delimiters included, which is handed the span exactly as the text
-// holds it.
 func mapCodeSpans(text string, escapedBackticks bool, rewrite, rewriteSpan func(string) string) string {
 	var b strings.Builder
 	proseStart := 0

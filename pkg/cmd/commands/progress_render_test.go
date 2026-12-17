@@ -140,7 +140,7 @@ func TestProgressThrottleReferenceOncePerView(t *testing.T) {
 				}
 				data := templates.ProgressData{State: state.Apply.Running, Tables: tables, Operations: operations}
 				model := WatchModel{initialized: true, state: state.Apply.Running, tables: tables, operations: operations}
-				outputs := []string{captureOutput(t, func() { templates.WriteProgress(data) }), model.View()}
+				outputs := []string{captureOutput(t, func() { templates.WriteProgress(data) }), model.View().Content}
 				for _, output := range outputs {
 					assert.Equal(t, 1, strings.Count(output, ui.MySQLThrottleDocURL), output)
 					assert.Equal(t, 8, strings.Count(output, "Throttled: commit-latency"), output)

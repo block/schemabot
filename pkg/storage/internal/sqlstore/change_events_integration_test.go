@@ -3,6 +3,7 @@
 package sqlstore
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"log/slog"
@@ -18,7 +19,6 @@ import (
 	"github.com/block/schemabot/pkg/changeevents"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 const changeEventTestDeadline = 5 * time.Second
@@ -36,7 +36,7 @@ func TestChangeEventLifecycle(t *testing.T) {
 		testChangeEventLifecycle(t, db, NewMySQL)
 	})
 	t.Run("PostgreSQL", func(t *testing.T) {
-		_, db := testutil.StartSharedPostgres(t, "change_events")
+		db, _, _ := startStoragePostgres(t, "change_events")
 		applyPostgresTestSchema(t, db)
 		testChangeEventLifecycle(t, db, NewPostgres)
 	})
@@ -92,9 +92,7 @@ func testChangeEventLifecycle(t *testing.T, db *sql.DB, newStore func(*sql.DB, .
 	require.Empty(t, audit, "dispatch and operation.started require no audit records")
 
 	restartedStore := newStore(db, option)
-	_, err = store.db.ExecContext(ctx, `UPDATE apply_operations SET updated_at = ? WHERE id = ?`,
-		time.Now().Add(-2*storage.ApplyLeaseStaleAfter), opID)
-	require.NoError(t, err)
+	backdateOperationLease(t, ctx, store, opID, 2*storage.ApplyLeaseStaleAfter)
 	recovered, err := restartedStore.ApplyOperations().FindNextApplyOperation(ctx, "recovered")
 	require.NoError(t, err)
 	require.NotNil(t, recovered)
@@ -209,9 +207,7 @@ func testChangeEventLifecycle(t *testing.T, db *sql.DB, newStore func(*sql.DB, .
 	require.NoError(t, err)
 	require.NotNil(t, remoteClaim)
 	require.Equal(t, remoteOpID, remoteClaim.ID)
-	_, err = store.db.ExecContext(ctx, `UPDATE apply_operations SET updated_at = ? WHERE id = ?`,
-		time.Now().Add(-2*storage.ApplyLeaseStaleAfter), remoteOpID)
-	require.NoError(t, err)
+	backdateOperationLease(t, ctx, store, remoteOpID, 2*storage.ApplyLeaseStaleAfter)
 	remoteRecovered, err := restartedStore.ApplyOperations().FindNextApplyOperation(ctx, "remote-recovered")
 	require.NoError(t, err)
 	require.NotNil(t, remoteRecovered)
@@ -236,6 +232,7 @@ func testChangeEventLifecycle(t *testing.T, db *sql.DB, newStore func(*sql.DB, .
 	require.Empty(t, audit)
 
 	testRetryAndRolloutFinishEvents(t, store, delivered)
+	testSingleOperationDriveFinishEvents(t, store, delivered)
 }
 
 // A parent-lease retry can record the same failed_retryable state even after
@@ -285,12 +282,11 @@ func testRetryAndRolloutFinishEvents(t *testing.T, store *Storage, delivered <-c
 	}
 	require.NoError(t, store.ApplyOperations().MarkFailedRetryable(drive, opID, "repeat after outcome"))
 
-	_, err = store.db.ExecContext(ctx, `UPDATE apply_operations SET updated_at = ? WHERE id = ?`,
-		now.Add(-2*storage.ApplyLeaseStaleAfter), opID)
-	require.NoError(t, err)
-	_, err = store.db.ExecContext(ctx, `UPDATE applies SET updated_at = ? WHERE id = ?`,
-		now.Add(-2*storage.ApplyLeaseStaleAfter), apply.ID)
-	require.NoError(t, err)
+	// Age both heartbeats against the database's own clock, which is what the
+	// claim compares them with; a time from the test process's clock is read
+	// in the process's time zone and can land in the future.
+	backdateOperationLease(t, ctx, store, opID, 2*storage.ApplyLeaseStaleAfter)
+	backdateApplyHeartbeat(t, ctx, store, apply.ID, 2*storage.ApplyLeaseStaleAfter)
 	recovered, err := store.ApplyOperations().FindNextApplyOperation(ctx, "recover-same-state")
 	require.NoError(t, err)
 	require.NotNil(t, recovered)
@@ -346,4 +342,106 @@ func testRetryAndRolloutFinishEvents(t *testing.T, store *Storage, delivered <-c
 			t.Fatalf("did not receive %s", want)
 		}
 	}
+}
+
+// A single-operation drive that completes its apply settles its operation in
+// the same write. The operation reports one finish, for the attempt that write
+// closed, however many times the drive records the outcome afterwards. That
+// holds for a first attempt finished directly and for a retry finished through
+// the projection. A drive that lost the operation lease reports no finish from
+// its apply write; the operation's holder reports it.
+func testSingleOperationDriveFinishEvents(t *testing.T, store *Storage, delivered <-chan renderedChangeEvent) {
+	t.Helper()
+	ctx := t.Context()
+	now := time.Now()
+
+	// drive claims the apply's one operation and the apply itself, the way a
+	// single-operation drive does, and observes the engine handoff.
+	drive := func(apply *storage.Apply) (*storage.Apply, *storage.ApplyOperation, context.Context) {
+		claim, err := store.ApplyOperations().FindNextApplyOperation(ctx, "single-op-driver")
+		require.NoError(t, err)
+		require.NotNil(t, claim)
+		parent, err := store.Applies().ClaimApplyByID(ctx, apply.ID, "single-op-driver")
+		require.NoError(t, err)
+		require.NotNil(t, parent)
+		stored, err := store.Applies().Get(ctx, apply.ID)
+		require.NoError(t, err)
+		parent.State = stored.State
+		driveCtx := storage.WithOperationChangeAttempt(storage.WithOperationLease(storage.WithApplyLease(ctx, parent.Lease()), claim.Lease()), claim)
+		store.ObserveOperationDispatch(driveCtx, parent)
+		return parent, claim, driveCtx
+	}
+	createSingleOperationApply := func(identifier string, planID int64, applyState string, op *storage.ApplyOperation) (*storage.Apply, int64) {
+		lock := createTestLock(t, store, identifier, "mysql")
+		apply := createTestApplyWithStateAndEnv(t, store, lock, identifier, planID, applyState, "staging")
+		op.ApplyID = apply.ID
+		op.Deployment = "local"
+		opID, err := store.ApplyOperations().Insert(ctx, op)
+		require.NoError(t, err)
+		return apply, opID
+	}
+
+	lostApply, lostOpID := createSingleOperationApply("apply_single_lost", 20, state.Apply.Pending, &storage.ApplyOperation{})
+	lost, lostClaim, lostCtx := drive(lostApply)
+	staleCtx := storage.WithOperationLease(lostCtx, storage.OperationLease{ApplyID: lost.ID, OperationID: lostOpID, Owner: lostClaim.LeaseOwner, Token: "stale-token"})
+	lost.State = state.Apply.Completed
+	lost.CompletedAt = &now
+	require.NoError(t, store.Applies().Update(staleCtx, lost))
+	require.NoError(t, store.ApplyOperations().MarkCompleted(lostCtx, lostOpID))
+
+	directApply, directOpID := createSingleOperationApply("apply_single_direct", 21, state.Apply.Pending, &storage.ApplyOperation{})
+	direct, _, directCtx := drive(directApply)
+	direct.State = state.Apply.Completed
+	direct.CompletedAt = &now
+	require.NoError(t, store.Applies().Update(directCtx, direct))
+	require.NoError(t, store.ApplyOperations().MarkCompleted(directCtx, directOpID))
+	require.NoError(t, store.ApplyOperations().MarkCompleted(directCtx, directOpID))
+
+	retryApply, retryOpID := createSingleOperationApply("apply_single_retry", 22, state.Apply.FailedRetryable, &storage.ApplyOperation{
+		State: state.ApplyOperation.FailedRetryable, StartedAt: &now, ErrorMessage: "retryable engine error",
+	})
+	retry, retryClaim, retryCtx := drive(retryApply)
+	require.Equal(t, 1, retryClaim.Attempt, "the claim opens the second attempt")
+	swapped, err := store.Applies().UpdateDerivedState(retryCtx, retry.ID, retry.State, state.Apply.Completed, "", retry.StartedAt, &now)
+	require.NoError(t, err)
+	require.True(t, swapped)
+	require.NoError(t, store.ApplyOperations().MarkCompleted(retryCtx, retryOpID))
+
+	// A later event closes the sequence, so a duplicate finish from any write
+	// above would arrive before it.
+	sentinelLock := createTestLock(t, store, "apply_single_sentinel", "mysql")
+	sentinel := createTestApplyWithStateAndEnv(t, store, sentinelLock, "apply_single_sentinel", 23, state.Apply.Pending, "staging")
+	sentinel.State = state.Apply.Cancelled
+	sentinel.CompletedAt = &now
+	require.NoError(t, store.Applies().Update(ctx, sentinel))
+
+	identity := func(apply string, opID int64, attempt int) string {
+		return " apply=" + apply + " operation=" + strconv.FormatInt(opID, 10) + " deployment=local attempt=" + strconv.Itoa(attempt)
+	}
+	deadline := time.NewTimer(changeEventTestDeadline)
+	defer deadline.Stop()
+	var got []string
+	for range 10 {
+		select {
+		case received := <-delivered:
+			var summary struct{ Description string }
+			require.NoError(t, json.Unmarshal(received.Summary, &summary))
+			got = append(got, summary.Description)
+		case <-deadline.C:
+			t.Fatalf("received only %d events: %q", len(got), got)
+		}
+	}
+	const pr = " https://github.com/org/repo/pull/123"
+	require.Equal(t, []string{
+		"operation.started" + identity("apply_single_lost", lostOpID, 1) + pr,
+		"apply.finished apply=apply_single_lost outcome=completed deployments=local(completed:1)" + pr,
+		"operation.finished" + identity("apply_single_lost", lostOpID, 1) + " outcome=completed" + pr,
+		"operation.started" + identity("apply_single_direct", directOpID, 1) + pr,
+		"operation.finished" + identity("apply_single_direct", directOpID, 1) + " outcome=completed" + pr,
+		"apply.finished apply=apply_single_direct outcome=completed deployments=local(completed:1)" + pr,
+		"operation.started" + identity("apply_single_retry", retryOpID, 2) + pr,
+		"operation.finished" + identity("apply_single_retry", retryOpID, 2) + " outcome=completed" + pr,
+		"apply.finished apply=apply_single_retry outcome=completed deployments=local(completed:1)" + pr,
+		"apply.finished apply=apply_single_sentinel outcome=cancelled" + pr,
+	}, got)
 }

@@ -254,23 +254,23 @@ func TestHandleApply_DirectApplyRefusedWhenLockReleasedBeforeCreate(t *testing.T
 		{
 			name:      "released",
 			reacquire: false,
-			wantError: `apply rejected: the lock on database "testapp" was released while this apply was being queued, so nothing was queued; take the lock again, then apply again`,
+			wantError: `the lock on database "testapp" was released while this apply was being queued, so nothing was queued. Take the lock again, then apply again.`,
 		},
 		{
 			name:      "released and acquired again",
 			reacquire: true,
-			wantError: "apply rejected: the lock on database \"testapp\" was released and taken again while this apply was being queued, so nothing was queued; check who holds it with `schemabot locks`, then apply again",
+			wantError: "the lock on database \"testapp\" was released and taken again while this apply was being queued, so nothing was queued. Check who holds it with `schemabot locks`, then apply again.",
 		},
 		{
 			name:      "named lock released",
 			namesLock: true,
-			wantError: `apply rejected: this apply names lock row %d, but no lock is held on database "testapp" now, so nothing was queued; run the command again`,
+			wantError: `this apply names lock row %d, but no lock is held on database "testapp" now, so nothing was queued. Run the command again.`,
 		},
 		{
 			name:      "named lock released and acquired again",
 			reacquire: true,
 			namesLock: true,
-			wantError: `apply rejected: this apply names lock row %d, but another lock is held on database "testapp" now, so nothing was queued; run the command again to see who holds it`,
+			wantError: `this apply names lock row %d, but another lock is held on database "testapp" now, so nothing was queued. Run the command again to see who holds it.`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -324,12 +324,12 @@ func TestHandleApply_DirectApplyRefusedWhenNamedLockReleasedBeforeRead(t *testin
 		{
 			name:      "released",
 			reacquire: false,
-			wantError: `apply rejected: this apply names lock row %d, but no lock is held on database "testapp" now, so nothing was queued; run the command again`,
+			wantError: `this apply names lock row %d, but no lock is held on database "testapp" now, so nothing was queued. Run the command again.`,
 		},
 		{
 			name:      "released and acquired again",
 			reacquire: true,
-			wantError: `apply rejected: this apply names lock row %d, but another lock is held on database "testapp" now, so nothing was queued; run the command again to see who holds it`,
+			wantError: `this apply names lock row %d, but another lock is held on database "testapp" now, so nothing was queued. Run the command again to see who holds it.`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

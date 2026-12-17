@@ -162,6 +162,30 @@ func Short(caller string) string {
 	return caller
 }
 
+// PersonOf reads the person out of a caller attribution for display on a
+// surface other than the operator's own: the name, and whether the person
+// drove the operation from the CLI. The full caller stays on the apply record
+// and in logs, where an operator triaging wants the machine; this is the form
+// for everywhere else.
+//
+// "cli:<user>@<host>" is a CLI person, "github:<user>@<repo>#<pr>" and
+// "github:<user>" name a GitHub login, and anything else is a person named by
+// the whole caller. In every form the name stops at the first "@", so a
+// hostname, a repository, or an email domain can never be part of the result.
+func PersonOf(caller string) (name string, cli bool) {
+	caller = strings.TrimSpace(caller)
+	if rest, found := strings.CutPrefix(caller, CLIPrefix); found {
+		return beforeAt(rest), true
+	}
+	return beforeAt(strings.TrimPrefix(caller, GitHubPrefix)), false
+}
+
+// beforeAt returns the text before the first "@".
+func beforeAt(s string) string {
+	name, _, _ := strings.Cut(s, "@")
+	return strings.TrimSpace(name)
+}
+
 // PullRequestURL renders the canonical github.com URL for a pull request.
 // Every surface that links a repo/PR pair — API responses, PR comment
 // markdown, CLI tables — builds the address here so the rendering never

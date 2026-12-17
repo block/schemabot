@@ -228,9 +228,9 @@ func TestForceLockRelease_ByIDKeepsALockTakenSinceItWasShown(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeLockReplaced, resp.ErrorCode)
 	assert.Equal(t,
-		`lock on database "testapp" is no longer the lock this release named: lock `+strconv.FormatInt(taken.ID, 10)+
+		`lock on database "testapp" is no longer the lock this release named, because lock `+strconv.FormatInt(taken.ID, 10)+
 			` holds it now, not lock `+strconv.FormatInt(shown.Lock.ID, 10)+
-			`; nothing was released, so look at the lock held now before releasing it`,
+			`. Nothing was released, so look at the lock held now before releasing it`,
 		resp.Error)
 	held, err := st.Locks().Get(ctx, "testapp", storage.DatabaseTypeMySQL)
 	require.NoError(t, err)

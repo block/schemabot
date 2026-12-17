@@ -7,6 +7,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -18,11 +20,15 @@ import (
 	"github.com/block/schemabot/pkg/tern"
 )
 
-// planDeploymentDiffConcurrency bounds how many deployments are diffed at once.
-// Each deployment diff runs one live-schema read against a (often remote)
-// deployment; a small cap rides out multi-deployment fan-out without opening an
-// unbounded number of concurrent connections across regions.
-const planDeploymentDiffConcurrency = 4
+// planDeploymentDiffConcurrency bounds how many rollout members are diffed at
+// once. Each diff runs one live-schema read against an often remote target, so
+// a cap keeps a wide environment's plan from opening an unbounded number of
+// concurrent connections across regions. Members are separate databases, so
+// the cap protects the data planes serving the reads rather than any one
+// target; a sharded environment of dozens of members has to be diffed inside
+// the caller's plan budget. It matches the cap a pull reads members under
+// (pullMemberConcurrency), since both read every member's live schema.
+const planDeploymentDiffConcurrency = 16
 
 // DeploymentPlanDiff is one deployment's desired-vs-live diff computed at review
 // time, or the error that prevented computing it. It is the per-deployment
@@ -56,6 +62,12 @@ type DeploymentPlanDiff struct {
 	// UnmatchedDropTables are the request's drop_tables entries that name no
 	// live table on this member. The primary's entry carries its plan's list.
 	UnmatchedDropTables []string
+
+	// IgnoredManagedNamespaces are the namespaces the request's
+	// ignore_namespaces kept out of this member's diff that SchemaBot managed
+	// on it and that still hold a table. The primary's entry carries its
+	// plan's list.
+	IgnoredManagedNamespaces []string
 
 	// DirectExecution is the policy this member's diff was judged under. The
 	// member's stored plan records it, so the apply that dispatches this
@@ -123,6 +135,15 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 	ignored, ignoredErr := engine.NewIgnoredTables(req.IgnoreTables)
 
 	results := make([]DeploymentPlanDiff, len(targets))
+	// diffed counts the members whose diff was sent to their data plane. The
+	// reused primary plan and members refused before their diff are left out.
+	var diffed atomic.Int64
+	start := time.Now()
+	// finished counts the members whose plan is complete, whether it
+	// succeeded or failed: the reused primary plan, every member that failed
+	// before its diff could run, and every diff that came back before the
+	// plan stopped.
+	var finished atomic.Int64
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(planDeploymentDiffConcurrency)
 
@@ -143,12 +164,14 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 			results[i].Shards = primaryPlan.Shards
 			results[i].LintViolations = primaryPlan.LintViolations
 			results[i].UnmatchedDropTables = primaryPlan.UnmatchedDropTables
+			results[i].IgnoredManagedNamespaces = primaryPlan.IgnoredManagedNamespaces
 			// The primary plan that reported planning errors is not a trustworthy
 			// baseline; record the error so the rollup fails closed rather than
 			// comparing deployments against a broken primary.
 			if len(primaryPlan.Errors) > 0 {
 				results[i].Err = fmt.Errorf("primary target's plan reported errors: %v", primaryPlan.Errors)
 			}
+			finished.Add(1)
 			continue
 		}
 
@@ -162,11 +185,25 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 				"error", err)
 			metrics.RecordDeploymentDiff(ctx, req.Database, target.Deployment, req.Environment, "errored")
 			results[i].Err = err
+			finished.Add(1)
 			continue
 		}
 		results[i].SchemaFiles = schemaFiles
 
 		g.Go(func() error {
+			// A member queued behind the cap does not start once the plan has
+			// stopped. The stop is reported once, by the caller, rather than
+			// as a failure of every member it left unplanned.
+			if err := gctx.Err(); err != nil {
+				s.logger.Debug("plan deployment diff not started because the plan already stopped",
+					"database", req.Database,
+					"environment", req.Environment,
+					"deployment", target.Deployment,
+					"target", target.Target,
+					"context_error", err)
+				results[i].Err = fmt.Errorf("plan diff of rollout member %s not started: %w", target.MemberID(), err)
+				return nil
+			}
 			directExecution, err := s.config.DirectExecutionPolicyFor(req.Database, req.Environment, target.DatabaseType)
 			if err != nil {
 				policyErr := fmt.Errorf("resolve direct_execution policy for database %q environment %q: %w", req.Database, req.Environment, err)
@@ -178,13 +215,44 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 					"error", policyErr)
 				metrics.RecordDeploymentDiff(gctx, req.Database, target.Deployment, req.Environment, "errored")
 				results[i].Err = policyErr
+				finished.Add(1)
 				return nil
 			}
 			results[i].DirectExecution = directExecution
 
+			diffStart := time.Now()
+			diffed.Add(1)
 			resp, err := s.planDeploymentDiff(gctx, req, target, schemaFiles, directExecution)
+			// The round trip includes the hop to the member's data plane. Set
+			// against the data plane's own plan timings, it tells a slow
+			// network from a slow target.
+			s.logger.Info("rollout member diffed",
+				"database", req.Database,
+				"environment", req.Environment,
+				"deployment", target.Deployment,
+				"target", target.Target,
+				"rpc_succeeded", err == nil,
+				"duration_ms", time.Since(diffStart).Milliseconds())
+			if diffReturnedBeforeStop(gctx, err) {
+				finished.Add(1)
+			}
 			if _, refused := errors.AsType[*PRSchemaAdmissionError](err); refused {
 				return err
+			}
+			// Only a cancellation is a stop. A member still running when the
+			// plan's budget ran out hung on its data plane, so it is logged
+			// and counted as an errored diff below, which is how an operator
+			// finds the deployment that held the plan up.
+			if planStopped(gctx, err) {
+				s.logger.Debug("plan deployment diff ended because the plan stopped",
+					"database", req.Database,
+					"environment", req.Environment,
+					"deployment", target.Deployment,
+					"target", target.Target,
+					"context_error", gctx.Err(),
+					"error", err)
+				results[i].Err = err
+				return nil
 			}
 			if err != nil {
 				PlanFailureLog(s.logger, err)("plan deployment diff failed; deployment will block the review rollup",
@@ -233,6 +301,20 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 				results[i].Err = err
 				return nil
 			}
+			// And so must a member whose apply request its data plane would
+			// refuse as over the size limit, so review refuses it rather than
+			// the approved apply failing at dispatch.
+			if err := s.refuseMemberOversizedApplyRequest(req, target, schemaFiles, resp, directExecution); err != nil {
+				s.logger.Warn("plan deployment diff would produce an apply request over the size limit; deployment will block the review rollup",
+					"database", req.Database,
+					"environment", req.Environment,
+					"deployment", target.Deployment,
+					"target", target.Target,
+					"error", err)
+				metrics.RecordDeploymentDiff(gctx, req.Database, target.Deployment, req.Environment, "errored")
+				results[i].Err = err
+				return nil
+			}
 			results[i].Engine = resp.Engine
 			results[i].Changes = resp.Changes
 			results[i].Shards = resp.Shards
@@ -240,6 +322,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 			results[i].ExistingCopies = resp.ExistingCopies
 			results[i].ExistingCopiesReported = resp.ExistingCopiesReported
 			results[i].UnmatchedDropTables = resp.UnmatchedDropTables
+			results[i].IgnoredManagedNamespaces = resp.IgnoredManagedNamespaces
 			// A diff that succeeded at the RPC layer but reported planning errors
 			// is not a trustworthy comparison input; block on it so the rollup
 			// never mistakes an incomplete diff for agreement.
@@ -261,11 +344,33 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 	}
 
 	// Deployment failures are captured per result, so Wait only returns non-nil
-	// if the parent context was cancelled.
+	// for a member the PR schema admission refused.
 	if err := g.Wait(); err != nil {
 		return nil, fmt.Errorf("plan deployment diffs for %s/%s: %w", req.Database, req.Environment, err)
 	}
+	// A plan that stopped part-way, because its caller left or its budget ran
+	// out, has no rollup to report: the members it did not finish would read
+	// as failures of their own. It fails as a whole, once.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("plan deployment diffs for %s/%s stopped with %d of %d rollout members finished: %w",
+			req.Database, req.Environment, finished.Load(), len(targets), err)
+	}
+	s.logger.Info("rollout members diffed",
+		"database", req.Database,
+		"environment", req.Environment,
+		"rollout_members", len(targets),
+		"members_diffed", diffed.Load(),
+		"concurrency", planDeploymentDiffConcurrency,
+		"duration_ms", time.Since(start).Milliseconds())
 	return results, nil
+}
+
+// diffReturnedBeforeStop reports whether a member's diff came back on its own
+// rather than because the plan stopped: it returned a result, or it failed
+// while the plan was still running. A plan that stops part-way counts these
+// to say how far it got.
+func diffReturnedBeforeStop(ctx context.Context, err error) bool {
+	return err == nil || ctx.Err() == nil
 }
 
 // planDeploymentDiff runs the non-persisting PlanDiff RPC against a single
@@ -294,9 +399,12 @@ func (s *Service) planDeploymentDiff(ctx context.Context, req PlanRequest, targe
 		// the data plane reads the omission as intent to remove and plans DROPs
 		// for namespaces the configuration excluded on purpose.
 		IgnoredNamespaces: req.IgnoredNamespaces,
+		IgnoreNamespaces:  req.IgnoreNamespaces,
 		// A namespace the member's entry does not select is withheld the same
 		// way: it is on another target, not removed from this one.
-		UnselectedNamespaces: unselectedNamespaces(req.SchemaFiles, target),
+		UnselectedNamespaces:      unselectedNamespaces(req.SchemaFiles, target),
+		SelectedNamespaces:        target.Namespaces,
+		ReportUnmanagedNamespaces: true,
 		// The exclusions travel with every member's diff. An ignored namespace
 		// is already absent from SchemaFiles, but an ignored table lives on the
 		// target, so a member asked without the list would diff tables the
@@ -330,6 +438,49 @@ func (s *Service) planDeploymentDiff(ctx context.Context, req PlanRequest, targe
 		return nil, fmt.Errorf("plan diff on deployment %q target %q: %w", target.Deployment, target.Target, err)
 	}
 	return resp, nil
+}
+
+// refuseMemberOversizedApplyRequest holds a rollout member's diff to the size
+// refusal the primary's plan gets. The member's diff becomes the plan its
+// operation is dispatched with, to its own deployment, so a member whose apply
+// request is over that data plane's limit would pass review and fail only when
+// the approved apply reached it. Only a remote data plane is held to the limit,
+// as for the primary. The member's plan identifier is minted only when it is
+// stored, so it is measured under a freshly minted one of the same length.
+//
+// A member whose plan has no work is not measured, because no apply request
+// is ever built from that plan. Planned on its own, the member is settled at
+// apply creation without one. Otherwise it runs the primary's plan, which the
+// primary's own check measured.
+func (s *Service) refuseMemberOversizedApplyRequest(req PlanRequest, target routing.ExecutionTarget, schemaFiles map[string]*ternv1.SchemaFiles, resp *ternv1.PlanDiffResponse, directExecution *storage.DirectExecutionPolicy) error {
+	client, err := s.TernClient(target.Deployment, req.Environment)
+	if err != nil {
+		return fmt.Errorf("tern client for deployment %q environment %q: %w", target.Deployment, req.Environment, err)
+	}
+	if !client.IsRemote() {
+		return nil
+	}
+	memberReq := req
+	memberReq.SchemaFiles = schemaFiles
+	route := storedPlanRoute{
+		DatabaseType:    target.DatabaseType,
+		Deployment:      target.Deployment,
+		Target:          target.Target,
+		DirectExecution: resolvedDirectExecution(directExecution),
+	}
+	plan, err := measuredPlanRow(memberReq, engine.NewPlanID(), resp.Changes, resp.Shards, route)
+	if err != nil {
+		return err
+	}
+	if !plan.HasWork() {
+		s.logger.Debug("rollout member's plan has no work, so its apply request size is not checked",
+			"database", req.Database,
+			"environment", req.Environment,
+			"deployment", target.Deployment,
+			"target", target.Target)
+		return nil
+	}
+	return s.refuseOversizedPlan(memberReq, plan, route)
 }
 
 // refuseMemberWithheldDrops holds a rollout member's diff to the refusal the

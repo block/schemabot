@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -116,11 +117,14 @@ func (p *progressPoller) next(onRetry func(progressRetry)) (*apitypes.ProgressRe
 		if p.ctx.Err() != nil {
 			return nil, p.watchStopped()
 		}
+		if serverHasNoSuchApply(err) {
+			return nil, applyNotFound(p.applyID)
+		}
 		if !isRetryableFetchError(err) {
 			return nil, fmt.Errorf("fetch progress for apply %s: %w", ui.TerminalSafeLine(p.applyID), err)
 		}
 		if failures >= maxConsecutiveProgressFailures {
-			return nil, fmt.Errorf("%s: %w", progressGiveUpMessage(p.applyID, p.environment, failures), err)
+			return nil, authored(progressGiveUpMessage(p.applyID, p.environment, failures), err)
 		}
 		wait := progressRetryWait(err, failures)
 		onRetry(progressRetry{err: err, attempt: failures, wait: wait, cappedFrom: cappedRetryDelay(err, wait)})
@@ -135,7 +139,7 @@ func (p *progressPoller) next(onRetry func(progressRetry)) (*apitypes.ProgressRe
 // apply at that point, so the message claims nothing about its state and
 // points at the commands that will show it.
 func progressGiveUpMessage(applyID, environment string, failures int) string {
-	return fmt.Sprintf("fetch progress for apply %s: %d consecutive attempts failed; this watch does not affect the apply; %s",
+	return fmt.Sprintf("could not fetch progress for apply %s after %d consecutive attempts; this watch does not affect the apply; %s",
 		ui.TerminalSafeLine(applyID), failures, resumeWatchHint(applyID, environment))
 }
 
@@ -296,10 +300,20 @@ func terminalWatchExit(result *apitypes.ProgressResponse) error {
 // startCommand is the command that resumes a stopped apply. start requires an
 // environment, so a placeholder stands in when the response did not name one.
 func startCommand(applyID, environment string) string {
-	if environment == "" {
-		environment = "<environment>"
-	}
-	return templates.ControlCommand("start", applyID, environment)
+	return controlCommandIn("start", applyID, environment)
+}
+
+// controlCommandFor is a control command for the apply a watch follows, in the
+// environment the watch's command named or, failing that, the one the progress
+// response names.
+func controlCommandFor(verb string, poller *progressPoller, result *apitypes.ProgressResponse) string {
+	return controlCommandIn(verb, poller.applyID, cmp.Or(poller.environment, result.Environment))
+}
+
+// controlCommandIn is a control command that names its environment, with a
+// placeholder where none is known, since these commands require one.
+func controlCommandIn(verb, applyID, environment string) string {
+	return templates.ControlCommand(verb, applyID, cmp.Or(environment, "<environment>"))
 }
 
 // noActiveChangeError ends a watch whose apply the server reports no active

@@ -55,7 +55,7 @@ and underlined in the recording so their labels remain recognizable as links.
 
 Review a plan frame, the fleet table, the throttle reason and ETA, the waiting
 state, and the completed state after rendering. Check the GIFs at README
-width as well as their native size (1100 × 670, 1100 × 740 for the shard, rollback, and single-target views, 1100 × 820 for the multi-target views, or 1100 × 960 for the fleet view). Keep the rendering method and timing choices documented here.
+width as well as their native size (1100 × 670, 1100 × 740 for the plan, shard, rollback, and single-target views, 1100 × 820 for the multi-target and freeze views, or 1100 × 960 for the fleet view). Keep the rendering method and timing choices documented here.
 
 Pass a scenario name, such as `cli-vitess`, as the renderer’s first argument
 to refresh only that GIF. The PlanetScale fixture checks Enter against start
@@ -72,7 +72,7 @@ All animations render at 12 frames per second. Chrome can antialias an edge, suc
 
 The rollback illustration restores a removed index, which can require a row copy; the index drop in the text-only declined example can finish through native MySQL DDL. The rollback scenario runs `RollbackCmd` with both no and yes against a loopback fixture. It checks the source apply, target environment, request order, lock target, reviewed plan ID, and that the safe rollback carries no unsafe consent. Declining must issue no lock or apply request. The accepted command runs with `Watch: true`, opens its watcher automatically, and polls the new apply ID through 25%, 100%, and completion. Production watcher views provide the selected animation frames. No database is contacted. The preview and submitted output are separate selected terminal views, with input echo added for the animation.
 
-The rollback command runs in a child process with terminal input supplied by `scripts/cli-demo-tty.py` (Python 3 standard library). This exercises the actual automatic Bubble Tea startup after confirmation, including its completion exit. The fixture rejects a wrong apply ID, unexpected requests, or polling after completion. The helper has a bounded runtime and never opens the user's terminal.
+The rollback command runs in a child process whose input and output are a terminal supplied by `scripts/cli-demo-tty.py` (Python 3 standard library), since the watcher follows progress as log lines unless both are a terminal. This exercises the actual automatic Bubble Tea startup after confirmation, including its completion exit. The fixture rejects a wrong apply ID, unexpected requests, or polling after completion. The helper has a bounded runtime and never opens the user's terminal.
 
 Rollback previews use the production boxed context and dialect-aware SQL formatting. A canonical comparison preserves identifiers and literal values when a display transformation would change them. All remaining scenarios use production SQL highlighting; the operations pull view retains the multiline schema supplied by the engine.
 

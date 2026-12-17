@@ -36,7 +36,7 @@ func TestWritePlanBody_TwelveTargetRolloutShowsTableSizes(t *testing.T) {
 	refunds := int64(2_500_000_000)
 	sizes = append(sizes, &apitypes.PlanMemberTableSizeResponse{Member: "orders-003", Namespace: "ns_0", Table: "refunds", EstimatedBytes: &refunds})
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(sizedRolloutPlan(members, sizes), false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(sizedRolloutPlan(members, sizes), "", false) }))
 
 	assert.Contains(t, out, "\n📊 Table sizes:\n"+
 		"  • orders: ~1.4 TB across 12 targets · largest ~310 GB on orders-007 · smallest ~41.0 GB\n"+
@@ -77,13 +77,13 @@ func TestWritePlanBody_RolloutTableSizesNameMissingEstimates(t *testing.T) {
 		{Member: "orders-003", Namespace: "ns_0", Table: "orders"},
 	})
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "  • orders: ~351 GB across 2 of 3 targets · largest ~310 GB on orders-002 · smallest ~41.0 GB · size estimate unavailable on orders-003\n")
 
 	for _, s := range plan.Rollout.TableSizes {
 		s.EstimatedBytes = nil
 	}
-	out = stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out = stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.NotContains(t, out, "Table sizes")
 }
 
@@ -96,7 +96,7 @@ func TestWritePlanBody_RolloutTableSizesQualifyAcrossNamespaces(t *testing.T) {
 		{Member: "orders-001", Namespace: "ns_1", Table: "orders", EstimatedBytes: &b},
 	})
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "📊 Table sizes:\n"+
 		"  • ns_0.orders: ~2.5 GB on orders-001\n"+
 		"  • ns_1.orders: ~41.0 GB on orders-001\n")
@@ -116,14 +116,14 @@ func TestWritePlanBody_RolloutTableSizesListLargestFirstPastFive(t *testing.T) {
 		return sizes
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(sizedRolloutPlan([]string{"orders-001"}, sizesFor(5)), false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(sizedRolloutPlan([]string{"orders-001"}, sizesFor(5)), "", false) }))
 	assert.Contains(t, out, "📊 Table sizes:\n  • t01: ~1.0 GB on orders-001\n", "five tables keep rollout order")
 
-	out = stripAnsi(captureStdout(func() { writePlanBody(sizedRolloutPlan([]string{"orders-001"}, sizesFor(6)), false) }))
+	out = stripAnsi(captureStdout(func() { writePlanBody(sizedRolloutPlan([]string{"orders-001"}, sizesFor(6)), "", false) }))
 	assert.Contains(t, out, "📊 Table sizes:\n  • t06: ~6.0 GB on orders-001\n  • t05: ~5.0 GB on orders-001\n", "six tables list the largest first")
 
 	out = stripAnsi(captureStdout(func() {
-		writePlanBody(sizedRolloutPlan([]string{"orders-001"}, sizesFor(presentation.TableSizesShown+2)), false)
+		writePlanBody(sizedRolloutPlan([]string{"orders-001"}, sizesFor(presentation.TableSizesShown+2)), "", false)
 	}))
 	assert.Equal(t, presentation.TableSizesShown, strings.Count(out, "  • t"), "the section lists only the cap")
 	assert.Contains(t, out, "  • t03: ~3.0 GB on orders-001\n  …and 2 more tables\n\n📋 Plan: ")
@@ -141,7 +141,7 @@ func TestWritePlanBody_RolloutTableSizesCountTablesWithoutEstimatePastCap(t *tes
 		sizes = append(sizes, &apitypes.PlanMemberTableSizeResponse{Member: "orders-001", Namespace: "ns_0", Table: fmt.Sprintf("t%02d", i+1), EstimatedBytes: &bytes})
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(sizedRolloutPlan([]string{"orders-001"}, sizes), false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(sizedRolloutPlan([]string{"orders-001"}, sizes), "", false) }))
 	assert.Contains(t, out, "  • t02: ~2.0 GB on orders-001\n  …and 2 more tables (1 without a size estimate)\n\n📋 Plan: ")
 	assert.NotContains(t, out, "  • ledger:")
 }

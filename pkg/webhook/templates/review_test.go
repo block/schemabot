@@ -417,7 +417,7 @@ func TestRenderReviewRequired_ChangedStatements(t *testing.T) {
 	})
 
 	assert.Contains(t, result, "\n<details>\n<summary>How <code>schema/payments/refunds.sql</code> changed since the approval</summary>\n\n"+
-		"Approved at `1111111`:\n\n```sql\nALTER TABLE `refunds` ADD COLUMN `memo` text;\n```\n\n"+
+		"Approved at `1111111`:\n\n```sql\nALTER TABLE `refunds`\n    ADD COLUMN `memo` text;\n```\n\n"+
 		"Latest commit `2222222` runs no DDL for this file.\n\n</details>\n")
 	assertBefore(t, result, "That approval no longer counts, so the latest commit needs a new approval.", "<details>",
 		"the explanation precedes the collapsed DDL")
@@ -444,7 +444,7 @@ func TestRenderReviewRequired_ChangedStatementsHostileText(t *testing.T) {
 	})
 
 	assert.Contains(t, result, "<summary>How <code>schema/&lt;/summary&gt;&lt;b&gt;x&lt;/b&gt;.sql</code> changed since the approval</summary>")
-	assert.Contains(t, result, "````sql\nALTER TABLE `t` ADD COLUMN `c` int COMMENT '```';\n````\n")
+	assert.Contains(t, result, "````sql\nALTER TABLE `t`\n    ADD COLUMN `c` int COMMENT '```';\n````\n")
 }
 
 // The review gate error comment folds the DDL the same way, for an approval
@@ -465,8 +465,8 @@ func TestRenderReviewGateError_ChangedStatements(t *testing.T) {
 		}},
 	})
 
-	assert.Contains(t, result, "Approved at `1111111`:\n\n```sql\nALTER TABLE `refunds` ADD COLUMN `memo` text;\n```\n")
-	assert.Contains(t, result, "Latest commit `2222222`:\n\n```sql\nALTER TABLE `refunds` ADD COLUMN `note` text;\n```\n")
+	assert.Contains(t, result, "Approved at `1111111`:\n\n```sql\nALTER TABLE `refunds`\n    ADD COLUMN `memo` text;\n```\n")
+	assert.Contains(t, result, "Latest commit `2222222`:\n\n```sql\nALTER TABLE `refunds`\n    ADD COLUMN `note` text;\n```\n")
 }
 
 // assertBefore asserts that s contains both first and second, with first

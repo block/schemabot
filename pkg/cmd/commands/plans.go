@@ -88,12 +88,14 @@ func (cmd *PlansCmd) Run(g *Globals) error {
 		return writeJSON(result)
 	}
 
+	// The plan ID, database and environment are the server's, so their
+	// control runes are removed before the columns are sized around them.
 	rows := make([]templates.PlanSummaryData, 0, len(result.Plans))
 	for _, p := range result.Plans {
 		rows = append(rows, templates.PlanSummaryData{
-			PlanID:       p.PlanID,
-			Database:     p.Database,
-			Environment:  p.Environment,
+			PlanID:       ui.TerminalSafeLine(p.PlanID),
+			Database:     ui.TerminalSafeLine(p.Database),
+			Environment:  ui.TerminalSafeLine(p.Environment),
 			Source:       planSource(p),
 			CreatedAt:    p.CreatedAt,
 			Changes:      planChangeSummary(p),
@@ -168,7 +170,12 @@ func showStoredPlan(endpoint, planID, environment string, outputJSON bool) error
 	}
 
 	writeStoredPlanHeader(result)
-	writePlanBody(result.Plan, false)
+	// A rollback plan whose only work is restoring tables has no DDL, so its
+	// body would read as having no changes; its restores are its work.
+	if !templates.RestoresOnly(result.Plan) {
+		writePlanBody(result.Plan, environment, false)
+	}
+	templates.WriteStoredRollbackRestores(result.Plan)
 	return nil
 }
 
@@ -223,10 +230,6 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	for _, count := range p.ChangeCounts {
 		total += count
 	}
-	if total == 0 && p.VSchemaChangeCount == 0 && p.FinalizeCount == 0 {
-		return "no changes"
-	}
-
 	// The per-operation breakdown carries the total implicitly, so no "N
 	// changes" head repeats it — the summary competes for row width with
 	// every other column.
@@ -234,7 +237,7 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	if total > 0 {
 		var ops []string
 		for _, op := range orderedChangeOperations(p.ChangeCounts) {
-			ops = append(ops, fmt.Sprintf("%d %s", p.ChangeCounts[op], op))
+			ops = append(ops, fmt.Sprintf("%d %s", p.ChangeCounts[op], ui.TerminalSafeLine(op)))
 		}
 		parts = append(parts, strings.Join(ops, ", "))
 	}
@@ -243,6 +246,12 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	}
 	if p.FinalizeCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d finalize", p.FinalizeCount))
+	}
+	if p.RestoreCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d restore", p.RestoreCount))
+	}
+	if len(parts) == 0 {
+		return "no changes"
 	}
 	if p.UnsafeCount > 0 {
 		parts = append(parts, markerWithCount(glyph.Attention, p.UnsafeCount))

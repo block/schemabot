@@ -256,6 +256,12 @@ func (s *unsettledApplyStore) GetUnsettled(context.Context) ([]*storage.Apply, e
 	return s.unsettled, s.err
 }
 
+// GetRecent reports no apply running on the database, so a plan through this
+// store names none.
+func (s *unsettledApplyStore) GetRecent(context.Context, storage.RecentAppliesFilter) ([]*storage.Apply, error) {
+	return nil, nil
+}
+
 // A data plane built before pattern entries reads "/^relay_\d+_feed$/" as the
 // name of a table, withholds nothing, and plans every live member of the
 // family as a drop. The server matches those drops against the config with the
@@ -454,22 +460,29 @@ func newRollbackExemptService(plans storage.PlanStore, resp *ternv1.PlanResponse
 // whose re-plan is answered by something other than a plan, such as an engine
 // refusal.
 func newRollbackExemptServiceWithClient(plans storage.PlanStore, client tern.Client) (*Service, *storage.Apply) {
+	return newRollbackServiceWithStorage(&mockStorageWithPlanLookup{plans: plans}, client, storage.DatabaseTypeMySQL)
+}
+
+// newRollbackServiceWithStorage is newRollbackExemptServiceWithClient over a
+// storage the test builds, such as one that records pending drops, for a
+// payments database of dbType.
+func newRollbackServiceWithStorage(store storage.Storage, client tern.Client, dbType string) (*Service, *storage.Apply) {
 	apply := &storage.Apply{
 		ID: 1, ApplyIdentifier: "apply_rollback", PlanID: 10,
-		Database: "payments", DatabaseType: storage.DatabaseTypeMySQL,
+		Database: "payments", DatabaseType: dbType,
 		Repository: "org/repo", PullRequest: 7, Environment: "staging",
 		Deployment: DefaultDeployment, State: state.Apply.Completed,
 	}
 	cfg := &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"payments": {
-				Type:         storage.DatabaseTypeMySQL,
+				Type:         dbType,
 				Environments: map[string]EnvironmentConfig{"staging": {Target: "payments-staging-target", Deployment: DefaultDeployment}},
 			},
 		},
 		TernDeployments: TernConfig{DefaultDeployment: {"staging": "localhost:9090"}},
 	}
-	svc := New(&mockStorageWithPlanLookup{plans: plans}, cfg, map[string]tern.Client{
+	svc := New(store, cfg, map[string]tern.Client{
 		DefaultDeployment + "/staging": client,
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return svc, apply
@@ -615,18 +628,19 @@ func TestSplitEntriesSkippedByNaming(t *testing.T) {
 	groups := []*ternv1.ExemptTables{
 		{Namespace: "app", Tables: []string{"flyway_schema_history"}, Reason: engine.ExemptReasonIgnoreTables},
 		{Namespace: "app", Tables: []string{"_orders_old"}, Reason: engine.ExemptReasonLeadingUnderscore},
+		{Namespace: "ns85", Tables: []string{"t85"}, Reason: engine.ExemptReasonUnmanagedNamespace},
 	}
-	unmatched, redundant := splitEntriesSkippedByNaming([]string{"_orders_old", "flyway_schema_histroy"}, groups)
-	assert.Equal(t, []string{"flyway_schema_histroy"}, unmatched)
+	unmatched, redundant := splitEntriesSkippedByNaming([]string{"_orders_old", "flyway_schema_histroy", "t85"}, groups)
+	assert.Equal(t, []string{"flyway_schema_histroy", "t85"}, unmatched, "a table in an unmanaged namespace is not skipped by its name")
 	assert.Equal(t, []string{"_orders_old"}, redundant)
 }
 
 // A data plane that read drop_tables drops a "_" table the list names instead
 // of skipping it by its name. One that still discloses such an entry as skipped,
 // and plans no drop of it, did not apply the list, and only those entries are
-// reported: an entry the plan drops, or one the plan neither drops nor skips
-// because the table is not there, is what a data plane that read the list
-// answers.
+// reported: an entry the plan drops, one the plan neither drops nor skips
+// because the table is not there, or one in a namespace SchemaBot never
+// managed, is what a data plane that read the list answers.
 func TestDropTablesEntriesStillSkipped(t *testing.T) {
 	changes := []*ternv1.SchemaChange{{
 		Namespace: "app",
@@ -638,13 +652,14 @@ func TestDropTablesEntriesStillSkipped(t *testing.T) {
 	groups := []*ternv1.ExemptTables{
 		{Namespace: "app", Tables: []string{"_orders_old", "_invoices_old"}, Reason: engine.ExemptReasonLeadingUnderscore},
 		{Namespace: "app", Tables: []string{"_refunds_old"}, Reason: engine.ExemptReasonIgnoreTables},
+		{Namespace: "ns85", Tables: []string{"t85"}, Reason: engine.ExemptReasonUnmanagedNamespace},
 	}
 
 	got := dropTablesEntriesStillSkipped(
-		[]string{"_orders_old", "_users_old", "_refunds_old", "never_existed", "_orders_old"},
+		[]string{"_orders_old", "_users_old", "_refunds_old", "never_existed", "_orders_old", "t85"},
 		changes, nil, groups)
 
-	assert.Equal(t, []string{"_orders_old"}, got)
+	assert.Equal(t, []string{"_orders_old"}, got, "a table in an unmanaged namespace is not one the data plane skipped by its name")
 	assert.Nil(t, dropTablesEntriesStillSkipped(nil, changes, nil, groups), "a plan with no drop_tables has nothing to report")
 }
 

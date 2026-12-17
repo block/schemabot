@@ -2,22 +2,27 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/spirit/pkg/utils"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/schema"
 )
 
@@ -86,7 +91,7 @@ func planTableDrops(namespace string, models map[string]schemadiff.Model, refuse
 	for name, reasons := range blocked {
 		causes := slices.Clone(reasons)
 		if !hierarchy[name] {
-			causes[0] = undeclaredTablePreamble(namespace, name) + "; " + causes[0]
+			causes[0] = undeclaredTablePreamble(namespace, name) + nextSentence(causes[0])
 		}
 		plan.blocked[name] = causes
 	}
@@ -426,19 +431,20 @@ func tableDropForApply(database, namespace string, tc engine.TableChange, statem
 	if parser.Canonicalize(statements[0]) != want {
 		slog.Warn("PostgreSQL apply admission refused a DROP TABLE that is not the plan's drop of its table",
 			"database", database, "namespace", namespace, "table", tc.Table)
-		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: the planned DROP TABLE does not drop exactly this table in schema %q; re-plan and apply again", tc.Table, namespace)
+		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: the planned DROP TABLE does not drop exactly this table in schema %q. Re-plan and apply again", tc.Table, namespace)
 	}
 	definition := tc.Metadata[reviewedTableDropMetadataKey]
 	if definition == "" {
 		slog.Warn("PostgreSQL apply admission refused a table drop the plan did not record",
 			"database", database, "namespace", namespace, "table", tc.Table)
-		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: the plan does not record the table this statement drops, so the apply cannot check it is still the table that was reviewed; re-plan and apply again", tc.Table)
+		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: the plan does not record the table this statement drops, so the apply cannot check it is still the table that was reviewed. Re-plan and apply again", tc.Table)
 	}
 	return nativeApply{database: database, namespace: namespace, table: tc.Table, sql: tc.DDL, steps: 1, droppedTable: definition}, true, nil
 }
 
 // executeTableDrop drops one reviewed table through pg-sprite, under the same
-// lock and statement limits as every other optimistic statement. A table that
+// lock and statement limits as every other optimistic statement, or, with
+// pending drops on, quarantines it instead (quarantineTable). A table that
 // is already gone has reached the state the plan asked for, so it is skipped
 // with a warning, as the MySQL engine skips one: a resumed apply meets the
 // tables its earlier attempt dropped, and anything else that removed the
@@ -462,17 +468,186 @@ func executeTableDrop(ctx context.Context, pool *pgxpool.Pool, change nativeAppl
 		return refused
 	}
 	change.markSingleTransactionStep()
-	err := executor.ExecuteDropTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable, executor.Budget{
-		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
-	}, executor.DefaultRetryPolicy(), tracker)
+	var err error
+	if change.quarantineDrop {
+		err = quarantineTable(ctx, pool, change, tracker, logger, time.Now())
+	} else {
+		err = executor.ExecuteDropTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable, tableDropBudget, executor.DefaultRetryPolicy(), tracker)
+	}
 	if errors.Is(err, executor.ErrTableNotFound) {
 		logger.Warn("DROP TABLE target is already absent; nothing to drop",
 			"database", change.database, "namespace", change.namespace, "table", change.table)
 		metrics.RecordDropTableAlreadyAbsent(ctx, change.database)
+		if change.quarantineDrop {
+			return reportEarlierMove(ctx, pool, change, logger)
+		}
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("drop PostgreSQL table %q.%q: %w", change.namespace, change.table, err)
 	}
+	return nil
+}
+
+// tableDropBudget is the lock and statement limit of a table drop or
+// quarantine, the same as every other optimistic statement's.
+var tableDropBudget = executor.Budget{LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit}
+
+// quarantineNameAttempts bounds the quarantine schema names one table drop
+// tries. A name is taken only by a table of the same name quarantined in the
+// same millisecond, or by a record an earlier attempt left for a move that
+// never landed, so a free name is found within a few attempts.
+const quarantineNameAttempts = 8
+
+// openLockDB opens connections to pool's target for the cleanup lock, prepared
+// the way pool prepares its own: the same hook before each connect, which may
+// supply credentials, and the same hook after it, which bounds lock and
+// statement waits and sets the search_path. A pooler that ignores startup
+// parameters would otherwise leave the lock's session, which upgrades the
+// quarantine log, with no bound on how long a statement waits.
+func openLockDB(pool *pgxpool.Pool) *sql.DB {
+	cfg := pool.Config()
+	var opts []stdlib.OptionOpenDB
+	if cfg.BeforeConnect != nil {
+		opts = append(opts, stdlib.OptionBeforeConnect(cfg.BeforeConnect))
+	}
+	if cfg.AfterConnect != nil {
+		opts = append(opts, stdlib.OptionAfterConnect(cfg.AfterConnect))
+	}
+	return stdlib.OpenDB(*cfg.ConnConfig.Copy(), opts...)
+}
+
+// quarantineTable moves the reviewed table into a quarantine schema of its
+// own instead of dropping it, through pg-sprite, which makes every check the
+// drop makes and refuses in exactly the cases the drop would be refused.
+//
+// The move runs under the database's cleanup lock, with its intent recorded
+// in the target's quarantine log first (pendingdrops.QuarantinePostgres), so
+// a move whose outcome the apply never learns is still tied to the apply that
+// made it, and a settle never reads a move in flight. A name the log already
+// gives another table, or a schema that already exists, moves nothing, and
+// the next name is tried.
+func quarantineTable(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, logger *slog.Logger, now time.Time) error {
+	// The lock is a session advisory lock, held while pg-sprite moves the
+	// table on the apply's pool. It gets connections of its own to the same
+	// target, so it never holds a slot the move waits for, and closing one
+	// really ends its session, which frees a lock a failed release left held.
+	lockDB := openLockDB(pool)
+	defer utils.CloseAndLog(lockDB)
+	for attempt := range quarantineNameAttempts {
+		quarantine := pendingdrops.QuarantinedTable{
+			SchemaName:       change.namespace,
+			TableName:        change.table,
+			QuarantineSchema: pendingdrops.QuarantineSchemaName(change.namespace, change.table, now, attempt),
+			QuarantineTable:  change.table,
+		}
+		if change.applyIdentifier == "" {
+			logger.Debug("schema change names no apply; the quarantine is not recorded in the quarantine log",
+				"database", change.database, "namespace", change.namespace, "table", change.table,
+				"quarantine_schema", quarantine.QuarantineSchema)
+		} else {
+			quarantine.DropID = change.dropID()
+		}
+		moveRan := false
+		err := pendingdrops.QuarantinePostgres(ctx, lockDB, logger, change.applyIdentifier, quarantine, now, func(ctx context.Context) error {
+			moveRan = true
+			return executor.ExecuteQuarantineTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable,
+				quarantine.QuarantineSchema, tableDropBudget, executor.DefaultRetryPolicy(), tracker)
+		})
+		if errors.Is(err, pendingdrops.ErrQuarantineNameTaken) {
+			logger.Info("quarantine schema name is already recorded for another table; trying the next name",
+				"database", change.database, "namespace", change.namespace, "table", change.table,
+				"quarantine_schema", quarantine.QuarantineSchema, "error", err)
+			continue
+		}
+		if errors.Is(err, executor.ErrQuarantineSchemaExists) {
+			logger.Info("quarantine schema already exists; trying the next name",
+				"database", change.database, "namespace", change.namespace, "table", change.table,
+				"quarantine_schema", quarantine.QuarantineSchema)
+			continue
+		}
+		if err != nil && !moveRan {
+			// pg-sprite starts and finishes the tracker once the move runs,
+			// so a refusal before it records the step it would have run.
+			tracker.Start(1, progress.OperationOptimistic)
+			tracker.Finish(err)
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		logger.Info("DROP TABLE intercepted: table quarantined in pending drops and recoverable until the retention period expires",
+			"database", change.database, "namespace", change.namespace, "table", change.table,
+			"quarantine_schema", quarantine.QuarantineSchema, "drop_id", quarantine.DropID)
+		metrics.RecordPendingDropMoved(ctx, change.database)
+		change.movedCopy(movedCopyOf(change, quarantine.QuarantineSchema, quarantine.DropID))
+		return nil
+	}
+	return fmt.Errorf("quarantine PostgreSQL table %q.%q: no free quarantine schema name after %d attempts", change.namespace, change.table, quarantineNameAttempts)
+}
+
+// dropID returns the drop ID of the table this change drops: the ID the
+// admitting control plane recorded its pending drop under, the same on every
+// target of the apply.
+func (change nativeApply) dropID() string {
+	return engine.DropIdentity{
+		ApplyIdentifier:       change.applyIdentifier,
+		OriginApplyIdentifier: change.originApplyIdentifier,
+		CanonicalSchemas:      change.canonicalSchemas,
+	}.DropID(change.namespace, change.table)
+}
+
+// movedCopyOf is the copy a quarantine of change's table made in
+// quarantineSchema, as the drive reports it to the control plane.
+func movedCopyOf(change nativeApply, quarantineSchema, dropID string) engine.MovedCopy {
+	moved := engine.MovedCopy{
+		SourceNamespace:     change.namespace,
+		SourceTable:         change.table,
+		QuarantineNamespace: quarantineSchema,
+		QuarantineTable:     change.table,
+		DropID:              dropID,
+	}
+	if quarantinedAt, ok := pendingdrops.ParseQuarantineSchemaTimestamp(quarantineSchema); ok {
+		moved.QuarantinedAt = quarantinedAt
+	}
+	return moved
+}
+
+// reportEarlierMove reports the copy an earlier attempt of this apply moved
+// from a table the drop now finds absent. The earlier attempt may have moved
+// the table and stopped before any poll reported the copy, and the table is
+// gone, so no later poll would name the copy that holds its data. The read
+// waits out a move still in flight and writes no copy, fence, or recorded
+// mark on the target. A drop
+// with no apply to tie a move to has no earlier move to find.
+func reportEarlierMove(ctx context.Context, pool *pgxpool.Pool, change nativeApply, logger *slog.Logger) error {
+	if change.applyIdentifier == "" {
+		logger.Debug("absent table's drop names no apply; there is no earlier move of it to report",
+			"database", change.database, "namespace", change.namespace, "table", change.table)
+		return nil
+	}
+	lockDB := openLockDB(pool)
+	defer utils.CloseAndLog(lockDB)
+	dropID := change.dropID()
+	settled, err := pendingdrops.SettlePostgres(ctx, lockDB, logger, pendingdrops.SettleRequest{
+		Database:     change.database,
+		SourceSchema: change.namespace,
+		SourceTable:  change.table,
+		DropID:       dropID,
+		Mode:         pendingdrops.SettleResume,
+	})
+	if err != nil {
+		return fmt.Errorf("read whether an earlier attempt moved PostgreSQL table %q.%q into pending drops: %w", change.namespace, change.table, err)
+	}
+	if settled.Outcome != pendingdrops.SettleMoved {
+		logger.Info("absent table was not moved into pending drops by this apply; there is no copy to report",
+			"database", change.database, "namespace", change.namespace, "table", change.table,
+			"drop_id", dropID, "outcome", settled.Outcome.String())
+		return nil
+	}
+	logger.Info("absent table was moved into pending drops by an earlier attempt of this apply; reporting its copy",
+		"database", change.database, "namespace", change.namespace, "table", change.table,
+		"quarantine_schema", settled.Copy.Schema, "drop_id", dropID)
+	change.movedCopy(movedCopyOf(change, settled.Copy.Schema, dropID))
 	return nil
 }

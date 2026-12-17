@@ -3,6 +3,7 @@ package commands
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -54,7 +55,21 @@ func (cmd *ConfigureSetupCmd) Run(g *Globals) error {
 		defaultEndpoint = "http://localhost:13370"
 	}
 	fmt.Printf("SchemaBot endpoint [%s]: ", defaultEndpoint)
-	endpoint, _ := reader.ReadString('\n')
+	endpoint, err := reader.ReadString('\n')
+	// EOF after an answer is still an answer (printf https://... | schemabot configure).
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("read the endpoint for profile %q: %w", profileName, err)
+	}
+	if errors.Is(err, io.EOF) && endpoint == "" {
+		// Input closed before any answer, as from the null device: nobody
+		// chose the default, so save nothing.
+		fmt.Println()
+		command := cliname.Name() + " configure"
+		if g.Profile != "" {
+			command += " --profile " + shellQuoteArg(g.Profile)
+		}
+		return fmt.Errorf("profile %q was not saved because the input closed before an endpoint was given. Run `%s` and type the endpoint at the prompt, or pipe it in with `echo %s | %s`", profileName, command, shellQuoteArg(defaultEndpoint), command)
+	}
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
 		endpoint = defaultEndpoint

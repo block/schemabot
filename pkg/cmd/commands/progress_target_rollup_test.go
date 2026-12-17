@@ -80,9 +80,10 @@ func TestProgressCmd_MultiTargetDeploymentsRenderAsRollups(t *testing.T) {
 
 	assert.Contains(t, out, "│  Targets:      4 completed  │", "the header counts targets, not deployments:\n%s", out)
 	assert.NotContains(t, out, "Deployments:")
+	euChange := "ALTER TABLE `orders`\n           ADD COLUMN `email` varchar(255) DEFAULT NULL;"
 	assertContainsInOrder(t, out,
 		"✅ eu — 2 completed (2 targets)",
-		"ALTER TABLE `orders` ADD COLUMN `email` varchar(255) DEFAULT NULL;",
+		euChange,
 		"✅ us — 2 completed (2 targets)",
 		"ADD COLUMN `name` varchar(255) NOT NULL,",
 	)
@@ -90,5 +91,5 @@ func TestProgressCmd_MultiTargetDeploymentsRenderAsRollups(t *testing.T) {
 		assert.NotContainsf(t, out, target, "%s is counted in its deployment's rollup, not listed or given a section of its own:\n%s", target, out)
 	}
 	assert.NotContains(t, out, "• Targets:", "a finished table lists no targets:\n%s", out)
-	assert.Equal(t, 1, strings.Count(out, "ALTER TABLE `orders` ADD COLUMN `email` varchar(255) DEFAULT NULL;"), "eu's change is shown once for both targets:\n%s", out)
+	assert.Equal(t, 1, strings.Count(out, euChange), "eu's change is shown once for both targets:\n%s", out)
 }

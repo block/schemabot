@@ -78,11 +78,11 @@ func (cmd *ChecksShowCmd) target() (string, int, error) {
 	}
 	switch {
 	case pr == 0 && cmd.Number <= 0:
-		return "", 0, fmt.Errorf("%s names a repository but no pull request; add the number, or pass the pull request URL", repo)
+		return "", 0, fmt.Errorf("%s names a repository but no pull request. Add the number, or pass the pull request URL", repo)
 	case pr == 0:
 		return repo, cmd.Number, nil
 	case cmd.Number > 0 && cmd.Number != pr:
-		return "", 0, fmt.Errorf("%q names pull request %d but the next argument is %d; pass one of the two", cmd.PullRequest, pr, cmd.Number)
+		return "", 0, fmt.Errorf("%q names pull request %d but the next argument is %d. Pass one of the two", cmd.PullRequest, pr, cmd.Number)
 	default:
 		return repo, pr, nil
 	}
@@ -203,7 +203,7 @@ func writeUntrustedConflictLine(w io.Writer, response *apitypes.ChecksInspectRes
 		}
 	}
 	if len(present) > 0 {
-		if _, err := fmt.Fprintf(w, "Answered by another app too on %s: %s. SchemaBot's own run is already there, so a backfill has nothing to recreate; remove or rename the other app's run, or add its app to the trusted apps, before expecting the gate to move.\n",
+		if _, err := fmt.Fprintf(w, "Answered by another app too on %s: %s. SchemaBot's own run is already there, so a backfill has nothing to recreate. Remove or rename the other app's run, or add its app to the trusted apps, before expecting the gate to move.\n",
 			shortSHA(response.HeadSHA), safeNames(present)); err != nil {
 			return err
 		}
@@ -281,11 +281,11 @@ func writeUnreadableCheckRunLine(w io.Writer, response *apitypes.ChecksInspectRe
 		return nil
 	}
 	if len(response.CheckRunsOnHead) == 0 && len(response.MissingCheckRunNames) == 0 {
-		_, err := fmt.Fprintf(w, "No Check Run on %s could be read; see server logs. Whether one is missing is not known, so the backfill is not the next step yet.\n",
+		_, err := fmt.Fprintf(w, "No Check Run on %s could be read. See server logs. Whether one is missing is not known, so the backfill is not the next step yet.\n",
 			shortSHA(response.HeadSHA))
 		return err
 	}
-	_, err := fmt.Fprintf(w, "Could not read %s on %s; see server logs. Whether %s on the head is not known.\n",
+	_, err := fmt.Fprintf(w, "Could not read %s on %s. See server logs. Whether %s on the head is not known.\n",
 		safeNames(response.UnreadableCheckRunNames), shortSHA(response.HeadSHA), presencePronoun(response.UnreadableCheckRunNames))
 	return err
 }
@@ -372,7 +372,7 @@ func writeChecksNothingBlockingLine(w io.Writer, response *apitypes.ChecksInspec
 		return err
 	}
 	if len(response.UnreadableCheckRunNames) > 0 {
-		_, err := fmt.Fprintf(w, "\nNo stored row is holding the merge gate open, but %s could not be read on GitHub, so whether the gate is clear is not known; see server logs.\n",
+		_, err := fmt.Fprintf(w, "\nNo stored row is holding the merge gate open, but %s could not be read on GitHub, so whether the gate is clear is not known. See server logs.\n",
 			safeNames(response.UnreadableCheckRunNames))
 		return err
 	}

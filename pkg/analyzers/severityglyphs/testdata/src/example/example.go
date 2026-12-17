@@ -3,7 +3,7 @@ package example
 import "fmt"
 
 // The fixtures are exercised by the analyzer, not by callers.
-var _ = []any{bad, badEscape, badBare, badRaw, badInfo, badSynonym, badDocs, badTip, badFrozen, goodConcat, goodStateGlyphs}
+var _ = []any{bad, badEscape, badBare, badRaw, badInfo, badSynonym, badDocs, badTip, badFrozen, badWaiting, goodConcat, goodStateGlyphs}
 
 // Bad: literal severity glyph inline.
 func bad() string {
@@ -51,6 +51,11 @@ func badTip() string {
 // Bad: the freeze glyph is a vocabulary member too.
 func badFrozen() string {
 	return "❄️ production is frozen." // want `freeze glyph ❄ in string literal — use glyph.Frozen from pkg/glyph`
+}
+
+// Bad: the waiting glyph is a vocabulary member too.
+func badWaiting() string {
+	return "🚧 Waiting on another apply." // want `waiting glyph 🚧 in string literal — use glyph.Waiting from pkg/glyph`
 }
 
 // Good: the vocabulary constant (glyph.Refused at real call sites)

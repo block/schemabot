@@ -107,6 +107,102 @@ service Tern {
     };
   }
 
+  // ListPendingDrops lists the tables held in the pending drops quarantine of
+  // the server a database's target runs on, with the source table and apply
+  // the quarantine log records for each copy.
+  //
+  // It is read-only. A target whose engine has no pending drops quarantine
+  // returns FAILED_PRECONDITION, and a data plane that predates this RPC
+  // returns UNIMPLEMENTED.
+  rpc ListPendingDrops(ListPendingDropsRequest) returns (ListPendingDropsResponse) {
+    option (google.api.http) = {
+      get: "/v1/pending-drops"
+    };
+  }
+
+  // RestorePendingDrop renames the copies of a drop in the pending drops
+  // quarantine of the target's server back to the tables their quarantine log
+  // records name, and deletes the records. It covers only the copies from
+  // schemas the target serves. With check_only it checks every copy and
+  // renames none; a restore then names the copies the check returned, and is
+  // refused unless they are still exactly the drop's copies.
+  //
+  // The caller makes sure no apply can run on the database while it restores.
+  // A refusal changes nothing and is reported in the response, not as an
+  // error. A target whose engine has no pending drops quarantine returns
+  // FAILED_PRECONDITION, and a data plane that predates this RPC returns
+  // UNIMPLEMENTED.
+  rpc RestorePendingDrop(RestorePendingDropRequest) returns (RestorePendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/restore"
+      body: "*"
+    };
+  }
+
+  // DropPendingDrop drops one expired copy from the pending drops quarantine
+  // of the target's server, under the lock every restore and cleaner on the
+  // server takes. The data plane checks the copy against its own pending
+  // drops policy: its retention, by the target's clock, and its cleanup.
+  //
+  // The data plane cannot see a control plane's leases, so the caller must
+  // hold the drop's lease for the whole call, and should pin the server it
+  // expects with expected_server_identity.
+  //
+  // A refusal changes nothing and is reported in the response, not as an
+  // error. A request that names no copy returns INVALID_ARGUMENT, a target
+  // whose engine has no pending drops quarantine returns
+  // FAILED_PRECONDITION, and a data plane that predates this RPC returns
+  // UNIMPLEMENTED.
+  rpc DropPendingDrop(DropPendingDropRequest) returns (DropPendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/drop"
+      body: "*"
+    };
+  }
+
+  // SettlePendingDrop reads what became of one table's move into the pending
+  // drops quarantine, under the lock every restore, drop and cleaner on the
+  // server takes: the move landed, never ran, or lost its copy and source
+  // table outside SchemaBot. A landed move's copy is marked recorded, so
+  // every cleaner leaves it to the caller. In final mode a move that has not
+  // run is fenced, so it can never land afterwards; resume mode writes no
+  // fence.
+  //
+  // The caller should pin the server it expects with
+  // expected_server_identity.
+  //
+  // A refusal changes nothing and is reported in the response, not as an
+  // error. A request that does not name one move, or names no mode, returns
+  // INVALID_ARGUMENT, a target whose engine has no pending drops quarantine
+  // returns FAILED_PRECONDITION, and a data plane that predates this RPC
+  // returns UNIMPLEMENTED.
+  rpc SettlePendingDrop(SettlePendingDropRequest) returns (SettlePendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/settle"
+      body: "*"
+    };
+  }
+
+  // PrunePendingDropRecords deletes the quarantine log records of copies the
+  // caller has finished with, under the lock every restore and cleaner on the
+  // server takes. A record is deleted only when it names the caller's drop,
+  // a control plane recorded it, and its copy is gone. A fence is never
+  // deleted. The data plane checks the request against its own pending drops
+  // expiry, so a deployment that keeps its copies keeps their records.
+  //
+  // A refusal changes nothing and is reported in the response, not as an
+  // error, as is each record the prune keeps. A target whose engine has no
+  // pending drops quarantine returns FAILED_PRECONDITION, a request that
+  // names no record, too many, or a record without its table or drop
+  // returns INVALID_ARGUMENT, and a data plane that predates this RPC
+  // returns UNIMPLEMENTED.
+  rpc PrunePendingDropRecords(PrunePendingDropRecordsRequest) returns (PrunePendingDropRecordsResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/prune"
+      body: "*"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -455,6 +551,409 @@ message ResolveNamespacesResponse {
   string scope = 2;
 }
 
+// ListPendingDropsRequest selects the target whose server's pending drops
+// quarantine to list.
+message ListPendingDropsRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to read.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+}
+
+// ListPendingDropsResponse is the tables in a server's pending drops
+// quarantine and the policy that governs them.
+message ListPendingDropsResponse {
+  // copies lists the quarantined tables, newest first.
+  repeated PendingDropCopy copies = 1;
+  // quarantine_enabled reports whether the deployment that executes against
+  // this target quarantines DROP TABLE. When it is false, a DROP TABLE runs as
+  // written and the copies listed predate the change.
+  bool quarantine_enabled = 2;
+  // retention_seconds is how long the deployment keeps a copy before its
+  // cleaner drops it. It is zero when the deployment does not report it.
+  int64 retention_seconds = 3;
+  // cleanup says what the deployment's cleaner does with a copy once its
+  // retention expires. Cleaners skip recorded copies.
+  PendingDropsCleanup cleanup = 4;
+  // expiry says what the deployment does with a recorded copy once its
+  // retention expires: a control plane recorded it and expires it itself,
+  // whatever the cleaner's mode for this target.
+  PendingDropsCleanup expiry = 5;
+}
+
+// PendingDropsCleanup is what a deployment's cleaner does with an expired copy.
+enum PendingDropsCleanup {
+  // The deployment does not report its cleanup.
+  PENDING_DROPS_CLEANUP_UNSPECIFIED = 0;
+  // The cleaner drops expired copies.
+  PENDING_DROPS_CLEANUP_DROPS = 1;
+  // The cleaner runs in dry-run mode: it logs expired copies and keeps them.
+  PENDING_DROPS_CLEANUP_DRY_RUN = 2;
+  // This deployment does not reap the target. The quarantine belongs to the
+  // server, so another deployment's cleaner, or this one's for another target
+  // on the server, can still drop its copies.
+  PENDING_DROPS_CLEANUP_OFF = 3;
+}
+
+// PendingDropCopy is one table in a server's pending drops quarantine.
+message PendingDropCopy {
+  // table is the copy's name in its quarantine namespace. A copy is named by
+  // quarantine_namespace and table together: copies in different quarantine
+  // namespaces can share a table name.
+  string table = 1;
+  // quarantined_at is when the copy was made, read from its name, in RFC 3339
+  // UTC. It is empty for a name without a timestamp, which the cleaner never
+  // drops.
+  string quarantined_at = 2;
+  // source_namespace and source_table name the table the copy was made from, and
+  // apply_identifier the apply that made it, as the quarantine log records
+  // them. They are empty when the log has no record of the copy.
+  string source_namespace = 3;
+  string source_table = 4;
+  string apply_identifier = 5;
+  // rows is the server's estimate of the copy's row count.
+  int64 rows = 6;
+  // bytes is the space the copy's data and indexes take on disk.
+  int64 bytes = 7;
+  // drop_id is the copy's drop identifier, as the quarantine log records it.
+  // It is empty when the log has no record of the copy, or recorded it before
+  // drop identifiers existed.
+  string drop_id = 8;
+  // recorded is true when a control plane recorded the copy as one it
+  // expires itself, so the deployment's expiry, not its cleaner, drops it.
+  bool recorded = 9;
+  // quarantine_namespace is the namespace that holds the copy. Where every
+  // copy keeps its source table's name in a namespace of its own, the
+  // namespace is what tells two copies of one table apart. Empty from a data
+  // plane that predates the field.
+  string quarantine_namespace = 10;
+  // namespace_objects are the other objects in the copy's quarantine
+  // namespace, and dependents the objects that depend on the copy, each as
+  // the engine describes it. Either keeps a drop of the copy from going
+  // ahead. Both are empty on an engine whose drop refuses on neither.
+  repeated string namespace_objects = 11;
+  repeated string dependents = 12;
+  // Whether the engine read namespace_objects and dependents, so empty lists
+  // mean nothing keeps the copy. False from a data plane that predates the
+  // field, whose empty lists say nothing.
+  bool blockers_reported = 13;
+}
+
+// RestorePendingDropRequest names the copy to restore and the quarantine log
+// record the caller expects it to have.
+message RestorePendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to restore on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // drop_id names the drop, as the quarantine log records it.
+  string drop_id = 5;
+  // check_only checks every copy the restore would rename, and renames none.
+  bool check_only = 6;
+  // tables are the copies a check returned, which the restore renames. The
+  // restore is refused unless they are exactly the drop's copies on the
+  // target. Ignored with check_only.
+  repeated string tables = 7;
+  // quarantine_namespaces are the quarantine namespaces of the copies a check
+  // returned, in the order of tables, so a copy is named by its namespace and
+  // table together. Empty from a caller that predates the field. Ignored with
+  // check_only.
+  repeated string quarantine_namespaces = 8;
+}
+enum RestorePendingDropRefusal {
+  // The restore was not refused.
+  RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // The target holds no copy of the drop.
+  RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND = 1;
+  // The drop's copies are not the ones the check returned.
+  RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED = 2;
+  // One schema holds two copies of the drop.
+  RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES = 3;
+  // The schema a copy came from no longer exists.
+  RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING = 4;
+  // A table already holds a copy's source name.
+  RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS = 5;
+  // A cleanup pass held the cleanup lock for the whole wait.
+  RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 6;
+}
+message RestorePendingDropResponse {
+  // refusal is set when nothing changed.
+  RestorePendingDropRefusal refusal = 1;
+  // refused_copy is the copy the refusal is about, when it is about one.
+  PendingDropCopy refused_copy = 2;
+  // copies are the drop's copies on the target as they were before any
+  // rename: the ones a check would rename, or the ones a restore renamed.
+  repeated PendingDropCopy copies = 3;
+  // incomplete is true when a rename failed after the checks passed. The
+  // copies listed stay restored, and failed_table and the copies after it
+  // stay quarantined for a retry.
+  bool incomplete = 4;
+  string failed_table = 5;
+  // log_records_kept names the restored copies whose quarantine log records
+  // could not be marked restored. A later restore reads them as restored,
+  // and the cleaner deletes them after retention.
+  repeated string log_records_kept = 6;
+  // server_identity names the server the target runs on, the same through
+  // every target that reaches it, so a caller restoring on several targets
+  // can tell when two of them share a server.
+  string server_identity = 7;
+  // already_restored are the drop's copies an earlier restore already renamed
+  // back, so a retry after a lost response or a crash reports them instead
+  // of finding no copy.
+  repeated PendingDropCopy already_restored = 8;
+}
+
+// DropPendingDropRequest names one quarantined copy to drop and the record
+// the caller expects it to have.
+message DropPendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to drop on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // source_namespace is the namespace the copy came from, as the move
+  // reported it.
+  string source_namespace = 5;
+  // table is the copy's name in quarantine_namespace. The two together name
+  // the copy: copies in different quarantine namespaces can share a table
+  // name.
+  string table = 6;
+  // drop_id names the drop the caller expects the copy to belong to.
+  string drop_id = 7;
+  // expected_server_identity, when set, is the server_identity the caller
+  // expects the copy's server to have. The drop is refused with
+  // SERVER_CHANGED, changing nothing, when the target reaches another server.
+  string expected_server_identity = 8;
+  // quarantine_namespace is the namespace that holds the copy, as the move
+  // reported it. Empty from a caller that predates the field.
+  string quarantine_namespace = 9;
+}
+enum DropPendingDropRefusal {
+  // The drop was not refused.
+  DROP_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // The quarantine holds no such copy.
+  DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND = 1;
+  // The quarantine log does not record the copy as the request's recorded
+  // copy of the drop.
+  DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED = 2;
+  // The copy's name carries no quarantine time, so it is never dropped
+  // automatically.
+  DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN = 3;
+  // The copy has not passed the deployment's retention, by the target's
+  // clock.
+  DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED = 4;
+  // The deployment's cleanup is off, or it does not report one.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF = 5;
+  // The deployment's cleanup is a dry run.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN = 6;
+  // A cleanup pass, restore, or other drop held the server's lock for the
+  // whole wait.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 7;
+  // The target reached a server other than expected_server_identity.
+  DROP_PENDING_DROP_REFUSAL_SERVER_CHANGED = 8;
+  // The quarantine holds no such copy because a restore renamed it back to
+  // its source, as the quarantine log records.
+  DROP_PENDING_DROP_REFUSAL_RESTORED = 9;
+  // The deployment drops expired copies but reports no retention, so it has
+  // no age to tell the copy's expiry against.
+  DROP_PENDING_DROP_REFUSAL_NO_RETENTION = 10;
+  // The copy's quarantine namespace holds objects the quarantine did not
+  // put there, so the copy is left as it is.
+  DROP_PENDING_DROP_REFUSAL_NAMESPACE_HOLDS_OTHER_OBJECTS = 11;
+  // Another object, such as a view, depends on the copy, so dropping it
+  // would remove or break that object.
+  DROP_PENDING_DROP_REFUSAL_COPY_HAS_DEPENDENTS = 12;
+}
+message DropPendingDropResponse {
+  // refusal is set when nothing changed.
+  DropPendingDropRefusal refusal = 1;
+  // copy is the copy, as the quarantine log records it. It is set when the
+  // copy was dropped, already dropped, or refused for a reason about it.
+  PendingDropCopy copy = 2;
+  // already_dropped is true when an earlier drop removed the copy, as a
+  // retry after a lost response or a crash finds.
+  bool already_dropped = 3;
+  // log_record_kept is true when the copy was dropped and its quarantine log
+  // record could not be marked dropped.
+  bool log_record_kept = 4;
+  // server_identity names the server the target runs on.
+  string server_identity = 5;
+  // retention_seconds is the retention of the deployment that answered, the
+  // age past which it drops a copy, so the caller can tell when the copy is
+  // due. It is 0 from a deployment that reports no retention.
+  int64 retention_seconds = 6;
+}
+
+// SettlePendingDropRequest names one table's move by the drop that made it.
+message SettlePendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to settle on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // source_namespace and source_table name the table the move took, as the move
+  // reported it. With no quarantine log record, the target cannot recover
+  // them from the drop ID, and the fence it writes needs them.
+  string source_namespace = 5;
+  string source_table = 6;
+  // operation_key names the operation that ran the move, which routes the
+  // settle on an engine that runs one target's operations on several
+  // servers.
+  string operation_key = 7;
+  // drop_id names the drop the move belonged to.
+  string drop_id = 8;
+  // mode says what the settle may conclude about a move that has not run.
+  SettlePendingDropMode mode = 9;
+  // expected_server_identity, when set, is the server_identity the caller
+  // expects the move's server to have. The settle is refused with
+  // SERVER_CHANGED, changing nothing, when the target reaches another server.
+  string expected_server_identity = 10;
+  // record marks the log record of a move that landed recorded, so every
+  // cleaner leaves its copy to the caller. Only a caller whose plane expires
+  // recorded copies sets it: a copy marked for a plane that never expires it
+  // stays in the quarantine forever.
+  bool record = 11;
+}
+enum SettlePendingDropMode {
+  // No mode; the settle is rejected.
+  SETTLE_PENDING_DROP_MODE_UNSPECIFIED = 0;
+  // The read of a driver that takes over a live apply. It writes no fence,
+  // because the apply's replay still owns the move.
+  SETTLE_PENDING_DROP_MODE_RESUME = 1;
+  // The read made before an apply settles, or after it did. It fences a
+  // move that has not run.
+  SETTLE_PENDING_DROP_MODE_FINAL = 2;
+}
+enum SettlePendingDropOutcome {
+  // The settle was refused and concluded nothing.
+  SETTLE_PENDING_DROP_OUTCOME_UNSPECIFIED = 0;
+  // The move landed. Its copy is now recorded.
+  SETTLE_PENDING_DROP_OUTCOME_MOVED = 1;
+  // The move's rename never ran.
+  SETTLE_PENDING_DROP_OUTCOME_NEVER_MOVED = 2;
+  // The move's copy and source table are both gone, removed outside
+  // SchemaBot.
+  SETTLE_PENDING_DROP_OUTCOME_MISSING = 3;
+}
+enum SettlePendingDropRefusal {
+  // The settle was not refused.
+  SETTLE_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // There is no move left to settle: a restore or drop has acted on a copy
+  // of the drop, or the quarantine holds two copies of it.
+  SETTLE_PENDING_DROP_REFUSAL_RECORD_CHANGED = 1;
+  // A cleanup pass, restore, or drop held the server's lock for the whole
+  // wait.
+  SETTLE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 2;
+  // The target reached a server other than expected_server_identity.
+  SETTLE_PENDING_DROP_REFUSAL_SERVER_CHANGED = 3;
+}
+message SettlePendingDropResponse {
+  // refusal is set when nothing changed.
+  SettlePendingDropRefusal refusal = 1;
+  // refused_copy is the copy the refusal is about, when it is about one.
+  PendingDropCopy refused_copy = 2;
+  // outcome is what the settle concluded. It is unset when refused.
+  SettlePendingDropOutcome outcome = 3;
+  // copy is the copy a landed move made, as the quarantine log records it.
+  // It is set only for SETTLE_PENDING_DROP_OUTCOME_MOVED.
+  PendingDropCopy copy = 4;
+  // fenced is true when this settle wrote or marked the fence that keeps the
+  // move from running later.
+  bool fenced = 5;
+  // server_identity names the server the target runs on.
+  string server_identity = 6;
+}
+
+// PendingDropRecord names one quarantine log record by its copy and the drop
+// the caller expects it to belong to.
+message PendingDropRecord {
+  // table is the copy's name in quarantine_namespace. The two together name
+  // the copy.
+  string table = 1;
+  // drop_id names the drop the caller expects the record to belong to.
+  string drop_id = 2;
+  // quarantine_namespace is the namespace that holds the copy. Empty from a
+  // caller that predates the field.
+  string quarantine_namespace = 3;
+}
+// PrunePendingDropRecordsRequest names the records of copies the caller has
+// finished with.
+message PrunePendingDropRecordsRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to prune on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // records are the records to delete, at most 500.
+  repeated PendingDropRecord records = 5;
+}
+enum PrunePendingDropRecordsRefusal {
+  // The prune was not refused.
+  PRUNE_PENDING_DROP_RECORDS_REFUSAL_UNSPECIFIED = 0;
+  // The deployment's cleanup is off, or it does not report one.
+  PRUNE_PENDING_DROP_RECORDS_REFUSAL_CLEANUP_OFF = 1;
+  // The deployment's cleanup is a dry run.
+  PRUNE_PENDING_DROP_RECORDS_REFUSAL_CLEANUP_DRY_RUN = 2;
+  // A cleanup pass, restore, drop, or settle held the server's lock for the
+  // whole wait.
+  PRUNE_PENDING_DROP_RECORDS_REFUSAL_CLEANUP_RUNNING = 3;
+}
+enum PendingDropPruneOutcome {
+  // Never set on a record the response reports.
+  PENDING_DROP_PRUNE_OUTCOME_UNSPECIFIED = 0;
+  // The prune deleted the record.
+  PENDING_DROP_PRUNE_OUTCOME_DELETED = 1;
+  // The log no longer holds the record, as a retry after a lost response
+  // finds.
+  PENDING_DROP_PRUNE_OUTCOME_ALREADY_GONE = 2;
+  // The prune left the record, for the reason kept_reason gives.
+  PENDING_DROP_PRUNE_OUTCOME_KEPT = 3;
+}
+enum PendingDropPruneKeptReason {
+  // The record was not kept.
+  PENDING_DROP_PRUNE_KEPT_REASON_UNSPECIFIED = 0;
+  // The record names another drop, no control plane recorded it, or it is
+  // a fence or a restore's mark, so it is never pruned.
+  PENDING_DROP_PRUNE_KEPT_REASON_RECORD_CHANGED = 1;
+  // The record's copy is still in the quarantine, so a restore or drop
+  // still needs the record.
+  PENDING_DROP_PRUNE_KEPT_REASON_COPY_PRESENT = 2;
+}
+// PrunedPendingDropRecord is what the prune did with one record.
+message PrunedPendingDropRecord {
+  // record is the record as the request named it.
+  PendingDropRecord record = 1;
+  // outcome is what the prune did with the record.
+  PendingDropPruneOutcome outcome = 2;
+  // kept_reason says why a kept record was kept.
+  PendingDropPruneKeptReason kept_reason = 3;
+}
+message PrunePendingDropRecordsResponse {
+  // refusal is set when nothing changed, and then records is empty.
+  PrunePendingDropRecordsRefusal refusal = 1;
+  // records reports each record in the order the request named it.
+  repeated PrunedPendingDropRecord records = 2;
+  // server_identity names the server the target runs on.
+  string server_identity = 3;
+}
+
 // PullSchemaRequest requests a live schema export for a database route.
 message PullSchemaRequest {
   // Database name from server-side config.
@@ -484,6 +983,13 @@ message PullSchemaRequest {
   // those files applies. Empty means this call's namespaces are the whole
   // import.
   repeated string import_namespaces = 8;
+  // max_connections bounds how many connections this call holds to the target
+  // database at once. A caller that pulls several namespaces of one target
+  // concurrently splits its per-target budget across them, so the target sees
+  // no more than the budget however the namespaces overlap. A limit below the
+  // fewest connections an engine's read can run on is raised to that minimum.
+  // Zero leaves the bound to the server.
+  uint32 max_connections = 9;
 }
 
 enum PullCatalogDetail {
@@ -706,6 +1212,29 @@ message PlanRequest {
   // carries it, and the engine refuses an entry that ignore_tables also
   // withholds or that a schema file declares.
   repeated string drop_tables = 16;
+  // The config's ignore_namespaces entries, resolved for the environment,
+  // whether or not a schema directory matched one. ignored_namespaces lists
+  // only the entries that removed a directory, so an entry whose directory is
+  // gone appears here alone. A plan reads this list to stay silent about a
+  // namespace the config says to leave alone.
+  repeated string ignore_namespaces = 17;
+  // The namespaces the target's entry in its database's targets list selects,
+  // or empty when it selects none and so holds every declared namespace.
+  // unselected_namespaces lists only the left-out namespaces whose directory
+  // still exists, so a namespace whose directory is gone is left out of this
+  // target only by being absent from this list.
+  repeated string selected_namespaces = 18;
+  // Set on a plan a person reviews, so the plan reports namespaces the files
+  // leave out that SchemaBot never managed. An internal re-plan (a rollback,
+  // a dispatch or a resume) leaves it off: it plans only the namespaces its
+  // source changed, so every other namespace would read as unmanaged.
+  bool report_unmanaged_namespaces = 19;
+  // The shards the caller asks this plan to be applied to ahead of the rest,
+  // as a canary rollout's first step. A shard named here is that shard of
+  // every namespace the plan changes it in. Empty plans every shard together.
+  // The data plane records the narrowing on the plan it stores, and refuses
+  // it when its engine cannot apply a plan to some shards first.
+  repeated string narrow_to_shards = 20;
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses
@@ -911,6 +1440,11 @@ message ShardPlan {
   string shard = 1;
   string namespace = 2;
   repeated TableChange changes = 3;
+  // placement names where this shard's copy runs, in the engine's own terms.
+  // Operations of one apply that share a placement copy one at a time. Empty
+  // places no limit. It is a scheduling hint read at plan time, never part of
+  // what the plan changes.
+  string placement = 4;
 }
 
 // PlanResponse contains the generated schema change plan.
@@ -933,6 +1467,18 @@ message PlanResponse {
   // order the config lists them. Such an entry plans no drop, so the plan
   // names it rather than reading as if the table were seen and kept.
   repeated string unmatched_drop_tables = 9;
+  // The namespaces SchemaBot managed on the target, still holding a table the
+  // unmanaged namespace disclosure would name, that the request's
+  // ignore_namespaces kept out of the plan, in name order. Each would
+  // otherwise be disclosed as no longer managed, so the entry that names it
+  // excludes something even when no schema directory matches it. A data
+  // plane that predates the field leaves it empty.
+  repeated string ignored_managed_namespaces = 10;
+  // Whether the engine that produced this plan can apply it to some of a
+  // namespace's shards before the rest, as a canary rollout does. A data plane
+  // that predates the field leaves it false, so a request to narrow the plan
+  // to some of its shards is refused rather than run on every shard.
+  bool applies_shard_subsets = 11;
 }
 
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
@@ -962,6 +1508,17 @@ message PlanDiffResponse {
   // PlanResponse carries, so a caller that stores the diff as its plan shows
   // them as Plan would. A data plane that predates the field leaves it empty.
   repeated ExemptTables exempt_tables = 9;
+  // The namespaces ignore_namespaces kept out of this target's diff that
+  // SchemaBot managed on it and that still hold a table, the same list
+  // PlanResponse carries, so an entry for a namespace retired on a member
+  // other than the primary is not reported as excluding nothing. A data
+  // plane that predates the field leaves it empty.
+  repeated string ignored_managed_namespaces = 10;
+  // Whether the engine that produced this diff can apply it to some of a
+  // namespace's shards before the rest, the same capability PlanResponse
+  // reports, so a plan built from the diff states it as Plan would. A data
+  // plane that predates the field leaves it false.
+  bool applies_shard_subsets = 11;
 }
 
 // ApplyRequest requests execution of a previously generated plan.
@@ -1235,6 +1792,34 @@ message TableProgress {
   // started copying can show how much it will copy. rows_total replaces it
   // once the engine reports. Unset under the same rules as estimated_bytes.
   optional int64 estimated_rows = 20;
+  // Set on a completed task whose constraints a release removed after the
+  // apply failed or was cancelled: the statement ran, but what it added to the
+  // table is gone.
+  bool constraints_removed = 21;
+  // The tables this task's statement moved into the pending drops quarantine
+  // instead of dropping them. Empty for a statement that moved nothing.
+  repeated MovedCopy moved_copies = 22;
+}
+
+// A table a DROP moved into the pending drops quarantine.
+message MovedCopy {
+  // The namespace and name the table had before the move.
+  string source_namespace = 1;
+  string source_table = 2;
+  // The namespace and name the table has in the quarantine.
+  string quarantine_namespace = 3;
+  string quarantine_table = 4;
+  // The drop the copy belongs to. Empty when the schema change names no apply
+  // to derive one from.
+  string drop_id = 5;
+  // When the copy was made, read from the timestamp its name carries, in RFC
+  // 3339 with milliseconds. Empty when the engine cannot tell, and from a data
+  // plane that predates the field.
+  string quarantined_at = 6;
+  // When the deployment that holds the copy may drop it, in the same form as
+  // quarantined_at. Empty when the deployment reports no retention or the copy
+  // has no quarantine time, and from a data plane that predates the field.
+  string expires_at = 7;
 }
 
 // SettledControlRequest reports the fate of a durable control request the
@@ -1284,6 +1869,28 @@ message ProgressResponse {
   // run: no driver has claimed it and its apply has settled, so nothing will
   // claim it again. The caller settles the operation rather than wait on it.
   bool operation_never_starts = 14;
+  // Set by a data plane that reports moved_copies on its tables. A caller
+  // reads an empty moved_copies as "moved nothing" only when this is set: a
+  // data plane that predates the field leaves both unset.
+  bool reports_moved_copies = 15;
+  // Set only on positive evidence that every driver holding the apply or one
+  // of its drop tasks moves into the pending drops quarantine honoring the
+  // fence SettlePendingDrop writes: a move that finds its drop fenced renames
+  // nothing and fails its task. The evidence is that each lease holder's
+  // operator process has a live row saying it honors the fence, and no live
+  // operator says otherwise. It is unset for an apply with no drop task, an
+  // engine with no quarantine, an apply no driver holds, a lease holder whose
+  // process has no live row, an operator from a release that writes no row,
+  // and a data plane that predates the fence. While it is unset the caller
+  // fences nothing and waits for the data plane to report the task terminal
+  // instead.
+  //
+  // It is a snapshot of this poll. An operator that deregistered while a
+  // drive it abandoned still runs, or whose first heartbeat failed, has no
+  // row, so its leases leave the flag unset only while it holds them. A
+  // rollback to a release that ignores the fence after this poll is not seen
+  // until the next one, so a caller fences only on the poll it acts on.
+  bool moves_honor_pending_drop_fence = 16;
 }
 
 // CutoverRequest triggers the cutover phase.
@@ -1408,9 +2015,10 @@ message StopResponse {
   string error_message = 2;
   // For MySQL: time remaining before binlog expires and resume becomes impossible.
   string resume_deadline = 3;
-  // Number of tasks that were stopped.
+  // Number of tables that were stopped. A table is one table on one rollout
+  // member, however many tasks it carries.
   int64 stopped_count = 4;
-  // Number of tasks skipped (already in terminal state).
+  // Number of tables skipped because every task of the table had finished.
   int64 skipped_count = 5;
 }
 
@@ -1436,9 +2044,10 @@ message CancelResponse {
   // "Schema change already <state>". Branch on accepted, not on whether
   // error_message is empty.
   string error_message = 2;
-  // Number of tasks that were cancelled.
+  // Number of tables that were cancelled. A table is one table on one rollout
+  // member, however many tasks it carries.
   int64 cancelled_count = 3;
-  // Number of tasks skipped (already in terminal state).
+  // Number of tables skipped because every task of the table had finished.
   int64 skipped_count = 4;
 }
 
@@ -1459,9 +2068,10 @@ message StartRequest {
 message StartResponse {
   bool accepted = 1;
   string error_message = 2;
-  // Number of tasks that were started.
+  // Number of tables that were started. A table is one table on one rollout
+  // member, however many tasks it carries.
   int64 started_count = 3;
-  // Number of tasks skipped (not in stopped state).
+  // Number of tables skipped because every task of the table had finished.
   int64 skipped_count = 4;
 }
 

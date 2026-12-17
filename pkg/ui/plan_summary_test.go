@@ -133,3 +133,20 @@ func TestPlanCountsCountsACreatedType(t *testing.T) {
 	assert.Zero(t, counts.Other)
 	assert.Equal(t, []string{"1 type to create", "1 type to alter"}, PlanSummaryParts(counts, 3, false))
 }
+
+// A refused change with no statement, such as a refused schema file, counts
+// in the refused clause beside the refused statements, as Cannot apply counts
+// it. A plan with no statement at all has no summary, since Cannot apply
+// already counts what it refuses.
+func TestPlanSummaryPartsCountsARefusalWithoutAStatement(t *testing.T) {
+	counts := PlanCounts{RefusedWithoutStatement: 1}
+	counts.AddTable("public", "alter", "posts")
+	counts.AddRefused()
+	assert.Equal(t, []string{"1 table to alter", "2 changes refused"}, PlanSummaryParts(counts, 2, false))
+
+	assert.Empty(t, PlanSummaryParts(PlanCounts{RefusedWithoutStatement: 2}, 0, false))
+
+	onlyRefused := PlanCounts{RefusedWithoutStatement: 1}
+	onlyRefused.AddRefused()
+	assert.Equal(t, []string{"2 changes refused"}, PlanSummaryParts(onlyRefused, 1, false))
+}

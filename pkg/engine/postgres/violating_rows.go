@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,6 +25,16 @@ type failedStep struct {
 	partitioned bool
 	sql         string
 	validates   *schemadiff.ConstraintValidation
+}
+
+// relation names the step's table for a failure reason, by its schema so that
+// same-named tables in two schemas read differently. A step with no schema
+// names the table alone.
+func (s failedStep) relation() string {
+	if s.schema == "" {
+		return quoteName(s.table)
+	}
+	return quoteName(s.schema, s.table)
 }
 
 // rowFault is how existing rows broke the constraint or index a step adds or
@@ -63,6 +74,21 @@ type violatingRows struct {
 	// parent is the quoted table a foreign key references.
 	parent string
 	query  string
+}
+
+// namesViolatingRows reports whether the failure is existing rows breaking
+// the constraint or index the step adds or validates. pg-sprite reports such
+// a failure as a data fault, which the refusal taxonomy words generically;
+// the apply's failure path names the rows' fault and a query that lists
+// them instead, so the owner can find the rows to fix. An index build that
+// rows broke keeps its refusal, which names the index, what became of its
+// leftover, and the query that lists the duplicates.
+func namesViolatingRows(err error, step failedStep) bool {
+	if _, ok := errors.AsType[*executor.InvalidIndexError](err); ok {
+		return false
+	}
+	_, ok := findViolatingRows(err, step)
+	return ok
 }
 
 // findViolatingRows reports how the table's rows broke the step, from the
@@ -119,16 +145,21 @@ func findViolatingRows(err error, step failedStep) (violatingRows, bool) {
 
 // stepRowCheck reads the rule the step checks existing rows against. A
 // VALIDATE CONSTRAINT carries no definition of its own, so the plan's record
-// of the constraint stands in for it; a record of another constraint gives
-// no rule, since its parent and finder belong to a different constraint. A step that
-// is not one statement checks no rule: a duplicate or a missing parent is
-// still named, without a query that lists the rows.
+// of the constraint stands in for it, along with the schema the record says a
+// foreign key's parent lives in, since the recorded definition names a parent
+// unqualified whenever the plan's search_path resolves it. A record of
+// another constraint gives no rule, since its parent and finder belong to a
+// different constraint. A step that is not one statement checks no rule: a
+// duplicate or a missing parent is still named, without a query that lists
+// the rows.
 func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
+	table := statement.RowTable{Schema: step.schema, Table: step.table, Partitioned: step.partitioned}
 	validatedDef := ""
 	if step.validates != nil {
 		validatedDef = step.validates.Def
+		table.ParentSchema = step.validates.ParentSchema
 	}
-	check, ok, err := statement.StepRowCheck(statement.RowTable{Schema: step.schema, Table: step.table, Partitioned: step.partitioned}, step.sql, validatedDef, violatingRowsLimit)
+	check, ok, err := statement.StepRowCheck(table, step.sql, validatedDef, violatingRowsLimit)
 	if err != nil {
 		slog.Warn("failed step is not one statement; its row fault is named without a finder query",
 			"schema", step.schema, "table", step.table, "error", err)
@@ -142,7 +173,7 @@ func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 	return check, ok
 }
 
-// detailWithFinder joins a row fault's cause, the clause handing the owner
+// detailWithFinder joins a row fault's cause, the sentence handing the owner
 // the finder query, and the fix into the failure's detail. Every surface
 // sanitizes and clamps the detail, so the clause stays only when the query
 // comes through as the query it is, with the fix after it: one that the
@@ -156,11 +187,11 @@ func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 // owner still learns how to find the rows; an empty fallback leaves the cause
 // and fix to name them.
 func detailWithFinder(cause, finder, fallback, fix string, budget int) string {
+	clause := ". List them with `" + finder + "`"
 	plain := sanitizeReasonText(cause + fallback + fix)
 	if finder == "" || strings.Contains(finder, "`") {
 		return plain
 	}
-	clause := "; list them with `" + finder + "`"
 	full := sanitizeReasonText(cause + clause + fix)
 	if len([]rune(full)) > budget || !strings.Contains(presentation.RedactError(full, budget), clause) {
 		slog.Debug("finder query left out of the row fault detail: it does not reach the surfaces intact", "finder", finder)

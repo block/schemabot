@@ -12,7 +12,7 @@ import (
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
-const rowSecurityForeignKeyReason = "foreign keys are not supported in desired row security"
+const unloggedTableReason = "unlogged tables cannot be rendered as a desired schema"
 
 // rollbackBlockersSurfaces renders the same plan, with one changed namespace
 // whose current schema could not be saved, through the CLI and the PR plan
@@ -42,18 +42,18 @@ func rollbackBlockersSurfaces(t *testing.T, blockers []apitypes.SkippedTable, bl
 // apply cannot be rolled back, with the same glyph, and name the same table
 // with the same reason (UX-5). Only the quoting differs.
 func TestRollbackBlockersSurfacesSaySameSentence(t *testing.T) {
-	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: rowSecurityForeignKeyReason}}, false)
+	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: unloggedTableReason}}, false)
 
 	sentence := "No rollback for namespace public: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request."
-	assert.Contains(t, cli, "⚠️  "+sentence+"\n     - orders: "+rowSecurityForeignKeyReason+"\n")
-	assert.Contains(t, strings.ReplaceAll(comment, "`", ""), "⚠️ "+sentence+"\n\n- orders: "+rowSecurityForeignKeyReason+"\n")
+	assert.Contains(t, cli, "⚠️  "+sentence+"\n     - orders: "+unloggedTableReason+"\n")
+	assert.Contains(t, strings.ReplaceAll(comment, "`", ""), "⚠️ "+sentence+"\n\n- orders: "+unloggedTableReason+"\n")
 }
 
 // A plan with a change the engine refuses cannot apply, so the line about the
 // missing rollback says nothing about the apply running or how to undo it,
 // on either surface, and the plan's verdict is the only word on the apply.
 func TestRollbackBlockersOnABlockedPlanLeaveTheApplyToTheVerdict(t *testing.T) {
-	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: rowSecurityForeignKeyReason}}, true)
+	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: unloggedTableReason}}, true)
 
 	sentence := "No rollback for namespace public: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below.\n"
 	assert.Contains(t, cli, "⚠️  "+sentence)
@@ -68,7 +68,7 @@ func TestRollbackBlockersOnABlockedPlanLeaveTheApplyToTheVerdict(t *testing.T) {
 func TestManyRollbackBlockersSurfacesCountTheSameRest(t *testing.T) {
 	var blockers []apitypes.SkippedTable
 	for i := range presentation.RollbackBlockersListLimit + 2 {
-		blockers = append(blockers, apitypes.SkippedTable{Table: fmt.Sprintf("events_%02d", i), Reason: rowSecurityForeignKeyReason})
+		blockers = append(blockers, apitypes.SkippedTable{Table: fmt.Sprintf("events_%02d", i), Reason: unloggedTableReason})
 	}
 
 	cli, comment := rollbackBlockersSurfaces(t, blockers, false)

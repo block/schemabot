@@ -53,3 +53,23 @@ func TestPlanRollbackKeptChangesFindsTypesCreatedWithTables(t *testing.T) {
 		{Namespace: "public", Table: "order_status", Operation: "create_type", DDL: "CREATE TYPE public.order_status AS ENUM ('new')"},
 	}, kept)
 }
+
+// A set that creates an enum type and only adds a column of it to an existing
+// table creates no table, so it is stored as an alter of that table. A
+// rollback restores the table and keeps the type, so the type is still
+// returned as a kept change. A plain alter keeps nothing.
+func TestPlanRollbackKeptChangesFindsTypesCreatedWithAlteredTables(t *testing.T) {
+	plan := &Plan{DatabaseType: DatabaseTypePostgres, Namespaces: map[string]*NamespacePlanData{
+		"public": {Tables: []TableChange{
+			{Table: "orders", Operation: "alter", DDL: "CREATE TYPE public.order_status AS ENUM ('new');\n" +
+				"ALTER TABLE public.orders ADD COLUMN status public.order_status"},
+			{Table: "notes", Operation: "alter", DDL: "ALTER TABLE public.notes ADD COLUMN body text"},
+		}},
+	}}
+
+	kept, err := plan.RollbackKeptChanges()
+	require.NoError(t, err)
+	assert.Equal(t, []TableChange{
+		{Namespace: "public", Table: "order_status", Operation: "create_type", DDL: "CREATE TYPE public.order_status AS ENUM ('new')"},
+	}, kept)
+}

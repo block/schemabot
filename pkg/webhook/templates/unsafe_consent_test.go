@@ -97,7 +97,7 @@ func TestRenderPlanComment_AttributionRidesOnTheUnsafeFinding(t *testing.T) {
 	out := RenderPlanComment(*data)
 
 	assert.Contains(t, out, "1. `transfer_events`: DROP COLUMN discards the column's data (changed by open PR [#4790](https://github.com/acme/payments/pull/4790))\n2. `refund_backfill`: DROP TABLE removes all data\n")
-	assert.Contains(t, out, "a change another PR applied before merging shows up here as one to undo")
+	assert.Contains(t, out, "wait for the named PR to merge, then merge the base branch into this branch")
 	assert.NotContains(t, out, "Check before applying", "the attribution is not repeated in a section of its own")
 	_, footer, found := strings.Cut(out, "▶️ **To apply**")
 	require.True(t, found, "the comment offers an apply")
@@ -129,7 +129,7 @@ func TestRenderPlanComment_AttributionKeepsItsSectionWhenNotAnUnsafeFinding(t *t
 	assert.NotContains(t, out, "(changed by open PR")
 }
 
-// A paused comment's apply-confirm carries --allow-unsafe forward, so the
+// A paused comment's apply-confirm can carry --allow-unsafe forward, so the
 // comment lists the unsafe changes it consents to: the plan can have changed
 // since the operator first opted in, and confirming must not run an unsafe
 // change no comment showed. An attribution rides on its finding there as on
@@ -142,6 +142,7 @@ func TestRenderPlanComment_PausedCommentListsTheUnsafeChangesItConsentsTo(t *tes
 	data.IsLocked = true
 	data.AllowUnsafe = true
 	data.PendingManualConfirmation = true
+	data.UnsafeConsentComparedWith = UnsafeConsentGivenOnPRPlan
 	out := RenderPlanComment(*data)
 	assert.Contains(t, out, "⚠️ **Issues**: 2 unsafe changes detected\n1. `transfer_events`: DROP COLUMN discards the column's data (changed by open PR [acme/payments#4790](https://github.com/acme/payments/pull/4790))\n2. `refund_backfill`: DROP TABLE removes all data\n")
 	assert.NotContains(t, out, "Check before applying", "the attribution folds into its finding")
@@ -167,13 +168,15 @@ func TestRenderPlanComment_NoUnsafeConsentWithoutUnsafeChanges(t *testing.T) {
 	assert.Contains(t, out, "▶️ **To apply**, comment:\n```\nschemabot apply -e staging\n```")
 }
 
-// The locked apply comment already carries the operator's consent in its
+// A locked apply comment whose unsafe changes were all on the plan the
+// operator's consent was given against carries that consent in its
 // apply-confirm command, so it gets no consent instruction.
 func TestRenderPlanComment_NoUnsafeConsentOnLockedApply(t *testing.T) {
 	data := unsafeConsentPlan("staging")
 	data.IsLocked = true
 	data.AllowUnsafe = true
 	data.PendingManualConfirmation = true
+	data.UnsafeConsentComparedWith = UnsafeConsentGivenOnPRPlan
 	out := RenderPlanComment(*data)
 	assert.NotContains(t, out, "to confirm 2 unsafe changes")
 	assert.Contains(t, fencedCommands(t, out), "schemabot apply-confirm -e staging --allow-unsafe")

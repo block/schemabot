@@ -5,7 +5,8 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-	"unicode"
+
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // The route is the set of global flags that selected the control plane this
@@ -42,6 +43,20 @@ func Route() []Flag {
 		return append([]Flag(nil), (*p)...)
 	}
 	return nil
+}
+
+// RouteValue returns the value of the recorded routing flag name, under any
+// spelling the CLI accepts for it, and whether one was recorded. A wrapper
+// that routes on -e records the environment this way, so a message can name
+// the environment the run reached.
+func RouteValue(name string) (string, bool) {
+	accepted := spellings(name)
+	for _, flag := range Route() {
+		if slices.Contains(accepted, flag.Name) {
+			return flag.Value, true
+		}
+	}
+	return "", false
 }
 
 // Command renders a pasteable command that reaches the server this run used:
@@ -104,10 +119,12 @@ func passesFlag(args []string, name string) bool {
 
 // renderFlag renders a routing flag for a shell. A value that starts with a
 // hyphen, or is empty, is joined with "=", since the CLI's parser reads a
-// separate hyphen-leading word as another flag. A value holding a control
-// character has no portable shell spelling, so it is reported as unrenderable.
+// separate hyphen-leading word as another flag. A value that would not print
+// as sent, because it holds a control or bidi rune, has no portable shell
+// spelling and would show the reader a different value, so it is reported as
+// unrenderable.
 func renderFlag(flag Flag) (string, bool) {
-	if strings.ContainsFunc(flag.Value, unicode.IsControl) {
+	if !ui.PrintsAsSent(flag.Value) {
 		return "", false
 	}
 	value := shellEscape(flag.Value)

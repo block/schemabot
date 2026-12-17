@@ -992,7 +992,7 @@ func TestRenderPostgresTablesEndsOnIntrospectionFailureAndCancelsTheRest(t *test
 
 	rendered, renderErrors, err := renderPostgresTables(deadline, pool, "appdb", "app", rollbackBaseline(nil, nil, engine.IgnoredTables{}, nil))
 	assert.False(t, dropped.timedOut.Load(),
-		"the sibling introspections must be cancelled by the failure; a render that lets them run holds them to the deadline")
+		"the sibling introspections must be cancelled by the failure. A render that lets them run holds them to the deadline")
 	require.ErrorIs(t, err, schemadiff.ErrTableNotFound)
 	assert.ErrorContains(t, err, `introspect schema "app" table "a_dropped"`)
 	assert.Nil(t, rendered)
@@ -1001,7 +1001,7 @@ func TestRenderPostgresTablesEndsOnIntrospectionFailureAndCancelsTheRest(t *test
 	assert.Greater(t, begins, 1,
 		"a sibling introspection must be in flight when the dropped table's read fails, or the cancellation goes unexercised")
 	assert.LessOrEqual(t, begins, baselineIntrospectionConcurrency,
-		"a sibling's hard failure must cancel the introspections still in flight and start no more; only the first wave may have begun")
+		"a sibling's hard failure must cancel the introspections still in flight and start no more. Only the first wave may have begun")
 }
 
 // A baseline render introspects tables concurrently, and the baseline it
@@ -1038,7 +1038,7 @@ func TestRenderPostgresTablesIntrospectsConcurrentlyInListingOrder(t *testing.T)
 
 	rendered, renderErrors, err := renderPostgresTables(deadline, pool, "appdb", "app", pulledBaseline)
 	assert.False(t, rendezvous.timedOut.Load(),
-		"two introspections must be in flight at once; a render that takes tables one at a time never reaches the second BEGIN")
+		"two introspections must be in flight at once. A render that takes tables one at a time never reaches the second BEGIN")
 	require.NoError(t, err)
 
 	assert.ElementsMatch(t, []string{"a_accounts", "b_commented", "c_customers", "d_triggered", "e_events"}, slices.Collect(maps.Keys(rendered)))
@@ -1101,14 +1101,14 @@ func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Contains(t, change.ModeReason, "in-place changes that need ownership",
 		"the reason must name the tier whose access is missing")
-	assert.Contains(t, change.ModeReason, `provision with: GRANT "app_owner" TO "plan_limited"`,
+	assert.Contains(t, change.ModeReason, `Provision with: GRANT "app_owner" TO "plan_limited"`,
 		"the reason must carry the exact provisioning statement, granting the owner's access to the engine role")
 	causes := engine.BlockedCauses(change.ModeReason)
 	require.Len(t, causes, 2, "the privilege gap and the size ceiling are independent causes")
 	assert.Contains(t, causes[0], "in-place changes that need ownership", "the privilege cause comes first")
 	assert.True(t, strings.HasPrefix(causes[1], `statement for table "users": the table is `),
 		"the size cause follows the privilege cause: %q", causes[1])
-	assert.Contains(t, causes[1], "raise postgres.native_safe_table_size_limit_bytes", "the size cause names the option that sets the limit")
+	assert.Contains(t, causes[1], "Raise postgres.native_safe_table_size_limit_bytes", "the size cause names the option that sets the limit")
 }
 
 // TestEnginePlanPrivilegeRefusalPerTier proves a privilege gap blocks only
@@ -1149,14 +1149,14 @@ func TestEnginePlanPrivilegeRefusalPerTier(t *testing.T) {
 	alter := result.Changes[0].TableChanges[0]
 	assert.Contains(t, alter.DDL, "ADD COLUMN")
 	assert.NotEqual(t, engine.ExecutionModeBlocked, alter.ExecutionMode,
-		"owner membership satisfies the in-place ALTER tier; that step must stay executable")
+		"owner membership satisfies the in-place ALTER tier. That step must stay executable")
 
 	index := result.Changes[0].TableChanges[1]
 	assert.Contains(t, index.DDL, "CREATE INDEX")
 	assert.Equal(t, engine.ExecutionModeBlocked, index.ExecutionMode)
 	assert.Contains(t, index.ModeReason, "index builds",
 		"the reason must name the tier whose access is missing")
-	assert.Contains(t, index.ModeReason, "provision with: GRANT",
+	assert.Contains(t, index.ModeReason, "Provision with: GRANT",
 		"the reason must carry the exact provisioning statement")
 }
 
@@ -1445,7 +1445,7 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 	assert.Equal(t, "archive naming", result.ExemptTables[0].Reason)
 
 	const hierarchy = "SchemaBot does not drop table"
-	const cycle = "its foreign keys form a cycle with other tables the plan drops"
+	const cycle = "Its foreign keys form a cycle with other tables the plan drops"
 	wants := []struct{ table, blockedBecause string }{
 		{"_settings", ""},
 		{"categories", ""},
@@ -1458,12 +1458,12 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 		{"events", hierarchy},
 		{"ping", cycle},
 		{"pong", cycle},
-		{"tags", `foreign key "events.events_tag_id_fkey" of a table that stays references it`},
+		{"tags", `Foreign key "events.events_tag_id_fkey" of a table that stays references it`},
 		{"users_history", hierarchy},
 	}
 	changes := result.Changes[0].TableChanges
 	require.Len(t, changes, len(wants),
-		"every undeclared table with a definition of its own is reported; the declared table, its partition, the extension-owned table and the archive table are not")
+		"every undeclared table with a definition of its own is reported. The declared table, its partition, the extension-owned table and the archive table are not")
 	for i, want := range wants {
 		change := changes[i]
 		assert.Equal(t, want.table, change.Table)
@@ -1817,7 +1817,7 @@ func TestEngineApplyCreateSetDuplicateNameRefusal(t *testing.T) {
 	progress := awaitPostgresProgress(t, eng, "widgets")
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
-	assert.Equal(t, `the create set for "widgets" claims the same relation name twice; rename the index or constraint that repeats it in the schema file, then re-plan against the current schema`, progress.ErrorMessage)
+	assert.Equal(t, `the create set for "widgets" claims the same relation name twice. Rename the index or constraint that repeats it in the schema file, then re-plan against the current schema`, progress.ErrorMessage)
 }
 
 // TestEngineApplyCreateCollisionRefusal proves a CREATE TABLE whose name is
@@ -1837,8 +1837,8 @@ func TestEngineApplyCreateCollisionRefusal(t *testing.T) {
 	progress := awaitPostgresProgress(t, eng, "widgets")
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
-	assert.False(t, progress.Retryable, "a collision refusal is permanent until the name conflict is resolved; the drive must not offer a retry")
-	assert.Equal(t, `a name the create set for "widgets" needs is already occupied (table, view, index, or sequence); re-plan, and if it recurs drop or rename the occupant or give the constraint, index, or sequence another name`, progress.ErrorMessage)
+	assert.False(t, progress.Retryable, "a collision refusal is permanent until the name conflict is resolved. The drive must not offer a retry")
+	assert.Equal(t, `a name the create set for "widgets" needs is already occupied (table, view, index, or sequence). Re-plan, and if it recurs drop or rename the occupant or give the constraint, index, or sequence another name`, progress.ErrorMessage)
 }
 
 // TestEngineApplyCreateSetCommittedPrefixNotRetryable proves a create set
@@ -1858,8 +1858,8 @@ func TestEngineApplyCreateSetCommittedPrefixNotRetryable(t *testing.T) {
 	progress := awaitPostgresProgress(t, eng, "widgets")
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "failed", progress.Metadata["phase"])
-	assert.False(t, progress.Retryable, "the CREATE TABLE committed; a retry cannot succeed, so the drive must not offer one")
-	assert.Equal(t, `step 2 of 2 failed after the CREATE TABLE for "widgets" committed; re-plan against the current schema`, progress.ErrorMessage)
+	assert.False(t, progress.Retryable, "the CREATE TABLE committed. A retry cannot succeed, so the drive must not offer one")
+	assert.Equal(t, `step 2 of 2 failed after the CREATE TABLE for "widgets" committed. Re-plan against the current schema`, progress.ErrorMessage)
 	assert.Equal(t, "2", progress.Metadata["step"], "the position names the step that failed")
 	assert.Equal(t, "2", progress.Metadata["steps_total"])
 	assert.Contains(t, progress.Metadata["statement"], "CREATE INDEX widgets_name_idx")
@@ -1912,8 +1912,8 @@ func TestEngineApplyPrivilegeRefusal(t *testing.T) {
 	progress := awaitPostgresProgress(t, eng, "users")
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
-	assert.False(t, progress.Retryable, "a refusal is permanent; the drive must not offer a retry")
-	assert.Contains(t, progress.ErrorMessage, `provision with: GRANT "app_owner" TO "limited"`)
+	assert.False(t, progress.Retryable, "a refusal is permanent. The drive must not offer a retry")
+	assert.Contains(t, progress.ErrorMessage, `Provision with: GRANT "app_owner" TO "limited"`)
 }
 
 // TestEngineApplyTableNotFoundRefusal proves a change targeting a table that
@@ -1927,7 +1927,7 @@ func TestEngineApplyTableNotFoundRefusal(t *testing.T) {
 	progress := awaitPostgresProgress(t, eng, "missing_users")
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
-	assert.False(t, progress.Retryable, "a refusal is permanent; the drive must not offer a retry")
+	assert.False(t, progress.Retryable, "a refusal is permanent. The drive must not offer a retry")
 	assert.Contains(t, progress.ErrorMessage, "missing_users")
 }
 
@@ -2034,7 +2034,7 @@ func TestEngineApplyOversizedTableFailsWhenTheLiveProofFails(t *testing.T) {
 	progress := awaitPostgresProgress(t, eng, "users")
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "failed", progress.Metadata["phase"])
-	assert.True(t, progress.Retryable, "a failed proof is not a size verdict; a retry may prove the statement")
+	assert.True(t, progress.Retryable, "a failed proof is not a size verdict. A retry may prove the statement")
 	assert.NotContains(t, progress.ErrorMessage, "over the 1 B limit")
 	assertColumnAbsent(t, db, "users", "plan")
 
@@ -2077,7 +2077,7 @@ func TestEngineApplyOversizedTableNamesTheMissingTemporaryGrant(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "the grant must be provisioned before a retry can succeed")
-	assert.Contains(t, progress.ErrorMessage, "grant TEMPORARY on the database to the engine role")
+	assert.Contains(t, progress.ErrorMessage, "Grant TEMPORARY on the database to the engine role")
 	assert.NotContains(t, progress.ErrorMessage, "over the 1 B limit")
 	assertColumnAbsent(t, db, "users", "email")
 }
@@ -2419,8 +2419,8 @@ func TestEngineCancelConcurrentIndexBuildWithoutABackendSignal(t *testing.T) {
 	require.NoError(t, err, "the cancelled build's original index must remain on orders")
 	assert.False(t, valid, "the cancelled build must not leave a valid index")
 	expectedDetails := map[string]string{
-		"orders_ref_idx": `index "public"."orders_ref_idx" may be invalid but its catalog state could not be verified; inspect pg_index.indisvalid on the target before any recovery, then retry`,
-		fmt.Sprintf("pgsprite_abandoned_%d", indexOID): `Concurrent index build cancelled; the invalid index remains under "public"."orders_ref_idx" or an identity-derived pgsprite_abandoned_<oid> name; query pg_index joined to pg_class for invalid indexes on the table, then follow the PostgreSQL invalid-index recovery guidance`,
+		"orders_ref_idx": `index "public"."orders_ref_idx" may be invalid but its catalog state could not be verified. Inspect pg_index.indisvalid on the target before any recovery, then retry`,
+		fmt.Sprintf("pgsprite_abandoned_%d", indexOID): `Concurrent index build cancelled. The invalid index remains under "public"."orders_ref_idx" or an identity-derived pgsprite_abandoned_<oid> name. Query pg_index joined to pg_class for invalid indexes on the table, then follow the PostgreSQL invalid-index recovery guidance`,
 	}
 	require.Contains(t, expectedDetails, indexName, "only the original or its OID-derived quarantine name is allowed")
 	assert.Equal(t, expectedDetails[indexName], got.ErrorMessage)
@@ -2458,7 +2458,7 @@ func TestEngineApplyConcurrentIndexBoundEndsTheBuild(t *testing.T) {
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a retry would run past the same bound")
 	assert.Contains(t, progress.ErrorMessage, "postgres.concurrent_index_max_duration (1ms)")
-	assert.Contains(t, progress.ErrorMessage, "raise postgres.concurrent_index_max_duration")
+	assert.Contains(t, progress.ErrorMessage, "Raise postgres.concurrent_index_max_duration")
 
 	var indexes int
 	err = db.QueryRowContext(t.Context(),
@@ -2512,8 +2512,8 @@ func TestEngineApplyRefusedByAnEventTriggerFailsAtOnce(t *testing.T) {
 	failed := awaitPostgresProgress(t, eng, "accounts")
 	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
 	assert.False(t, failed.Retryable, "the trigger refuses the statement the same way on every retry")
-	assert.Equal(t, `a trigger or function in the database refused the statement on "accounts" (SQLSTATE P0001); `+
-		`its message is in the server log; change or disable it, then apply again`, failed.ErrorMessage)
+	assert.Equal(t, `a trigger or function in the database refused the statement on "public"."accounts" (SQLSTATE P0001). `+
+		`Its message is in the server log. Change or disable it, then apply again`, failed.ErrorMessage)
 	assert.NotContains(t, failed.ErrorMessage, "DBA policy")
 }
 
@@ -2542,8 +2542,8 @@ func TestEngineApplyColumnAddOnATableAtTheColumnLimitFailsAtOnce(t *testing.T) {
 	failed := awaitPostgresProgress(t, eng, "events")
 	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
 	assert.False(t, failed.Retryable, "the table stays at the limit until someone rebuilds it")
-	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
-		`copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failed.ErrorMessage)
+	assert.Equal(t, `"public"."events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011). `+
+		`Copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failed.ErrorMessage)
 }
 
 // A concurrent index build over a function that raises on one of the table's
@@ -2703,7 +2703,7 @@ func TestEngineApplyConcurrentIndexOutlivesFixedApplyCeiling(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, failed.State)
 	assert.Equal(t, "failed", failed.Metadata["phase"])
 	assert.True(t, failed.Retryable)
-	assert.Equal(t, "PostgreSQL schema change failed; see server logs", failed.ErrorMessage)
+	assert.Equal(t, "PostgreSQL schema change failed. See the server logs", failed.ErrorMessage)
 	require.NoError(t, ordinaryWriterTx.Rollback())
 }
 
@@ -2742,7 +2742,7 @@ func TestEngineApplyConcurrentIndexRedriveAfterKilledBuild(t *testing.T) {
 	progress := awaitPostgresProgress(t, eng, "orders")
 	require.Equal(t, engine.StateFailed, progress.State, "progress: %+v", progress)
 	assert.Equal(t, "failed", progress.Metadata["phase"])
-	assert.True(t, progress.Retryable, "a killed build's leftover is operational; the drive must offer the retry")
+	assert.True(t, progress.Retryable, "a killed build's leftover is operational. The drive must offer the retry")
 	assert.Contains(t, progress.ErrorMessage, "orders_ref_idx")
 	assert.Contains(t, progress.ErrorMessage, "invalid index")
 
@@ -2781,9 +2781,9 @@ func TestEngineHaltForShutdownEndsAParkedConcurrentBuild(t *testing.T) {
 
 	progress, err := eng.Progress(t.Context(), progressRequestFor("orders"))
 	require.NoError(t, err)
-	require.Equal(t, engine.StateFailed, progress.State, "a halt is not an operator cancel; progress: %+v", progress)
+	require.Equal(t, engine.StateFailed, progress.State, "a halt is not an operator cancel. Progress: %+v", progress)
 	assert.Equal(t, "failed", progress.Metadata["phase"])
-	assert.True(t, progress.Retryable, "the halted build's leftover is operational; the next driver recovers it")
+	assert.True(t, progress.Retryable, "the halted build's leftover is operational. The next driver recovers it")
 	assert.Contains(t, progress.ErrorMessage, "orders_ref_idx")
 	assert.Contains(t, progress.ErrorMessage, "invalid index")
 	assertBackendGone(t, db, builderPID)
@@ -2825,9 +2825,9 @@ func TestEngineApplyConcurrentIndexRecoveryFailureIsNotCompletion(t *testing.T) 
 	require.Equal(t, engine.StateFailed, progress.State, "progress: %+v", progress)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a build the table's rows violate fails the same way on every rerun")
-	assert.Equal(t, `index "public"."orders_ref_key" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; `+
-		`list them with `+
-		"`"+`SELECT ref, count(*) FROM ONLY public.orders WHERE ref IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20`+"`; correct the rows, then re-run", progress.ErrorMessage)
+	assert.Equal(t, `index "public"."orders_ref_key" was not built: rows duplicate its key (23505), and its invalid leftover was dropped. `+
+		`List them with `+
+		"`"+`SELECT ref, count(*) FROM ONLY public.orders WHERE ref IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20`+"`. Correct the rows, then re-run", progress.ErrorMessage)
 	assert.NotContains(t, progress.ErrorMessage, "ref-collision", "the server's unique-violation text never reaches the operator surface")
 	assertNoInvalidIndexOn(t, db, "orders")
 }
@@ -2851,9 +2851,9 @@ func TestEngineApplyConcurrentUniqueIndexOnDuplicateRowsDropsItsLeftover(t *test
 	require.Equal(t, engine.StateFailed, progress.State, "progress: %+v", progress)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable)
-	assert.Equal(t, `index "public"."products_sku_key" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; `+
-		`list them with `+
-		"`"+`SELECT lower(sku), count(*) FROM ONLY public.products WHERE lower(sku) IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20`+"`; correct the rows, then re-run", progress.ErrorMessage)
+	assert.Equal(t, `index "public"."products_sku_key" was not built: rows duplicate its key (23505), and its invalid leftover was dropped. `+
+		`List them with `+
+		"`"+`SELECT lower(sku), count(*) FROM ONLY public.products WHERE lower(sku) IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20`+"`. Correct the rows, then re-run", progress.ErrorMessage)
 	assertNoInvalidIndexOn(t, db, "products")
 
 	_, err = db.ExecContext(t.Context(), "INSERT INTO public.products (id, sku) VALUES (3, 'Sku-1')")
@@ -2973,7 +2973,7 @@ func TestEngineApplyConcurrentIndexBackingConstraintRefused(t *testing.T) {
 	assert.False(t, progress.Retryable, "a constraint's invalid index is permanent until an operator resolves it or the plan changes")
 	assert.Contains(t, progress.ErrorMessage, "orders_ref_idx")
 	assert.Contains(t, progress.ErrorMessage, "constraint's index")
-	assert.Contains(t, progress.ErrorMessage, "an operator must resolve it")
+	assert.Contains(t, progress.ErrorMessage, "An operator must resolve it")
 	assert.NotContains(t, progress.ErrorMessage, "retry removes it")
 	assert.NotContains(t, progress.ErrorMessage, "drop")
 }
@@ -3101,7 +3101,7 @@ func awaitPostgresProgress(t *testing.T, eng *Engine, table string) *engine.Prog
 		require.NoError(t, err)
 		return result.State.IsTerminal()
 	}, postgresApplyDeadline, 10*time.Millisecond)
-	require.True(t, finished, "PostgreSQL apply did not finish; last progress: %+v", result)
+	require.True(t, finished, "PostgreSQL apply did not finish. Last progress: %+v", result)
 	return result
 }
 
@@ -3216,8 +3216,8 @@ func TestEnginePlanRollbackCarriesRowSecurity(t *testing.T) {
 
 // A schema file that adds a column to a table with row security plans the
 // column as in-place DDL and leaves the policy alone. A file that also
-// changes the policy is still refused at plan time, because the two cannot
-// run as one reviewed operation (RV-4).
+// changes the policy blocks its table at plan time, because the two cannot
+// run as one reviewed operation (RV-4), and a file beside it still plans.
 func TestEnginePlanTableChangeBesideDeclaredRowSecurity(t *testing.T) {
 	const database = "rls_table_change"
 	dsn, db := testutil.StartSharedPostgres(t, database)
@@ -3249,29 +3249,28 @@ func TestEnginePlanTableChangeBesideDeclaredRowSecurity(t *testing.T) {
 	assert.False(t, change.IsUnsafe)
 	assert.Empty(t, change.ExecutionMode, change.ModeReason)
 
-	_, err = planFile("CREATE POLICY readers ON documents FOR SELECT USING (id = 2);\n")
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	const mixed = `table "documents" changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change; change the row security in one pull request and the table in another`
-	assert.True(t, strings.HasSuffix(err.Error(), mixed), "the refusal ends on the remedy: %s", err)
-	assert.ErrorIs(t, err, schemadiff.ErrUnsupportedChange)
-	assert.NotContains(t, err.Error(), "migrate.", "the refusal names what the author does, not a library function")
+	const mixed = `public/documents.sql: table "documents" changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change. Change the row security in one pull request and the table in another.`
+	result, err = planFile("CREATE POLICY readers ON documents FOR SELECT USING (id = 2);\n")
+	require.NoError(t, err, "a file that changes row security and its table blocks its table, not the plan")
+	assert.Equal(t, map[string]string{"documents": mixed}, blockedReasons(t, result))
 
-	_, err = New().Plan(ctx, &engine.PlanRequest{
+	result, err = New().Plan(ctx, &engine.PlanRequest{
 		Database: database, Credentials: &engine.Credentials{DSN: dsn},
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"documents.sql": "CREATE UNLOGGED TABLE documents (id bigint PRIMARY KEY);\n" +
 				"ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON documents FOR SELECT USING (id = 2);\n",
+			"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY);\n",
 		}}},
 	})
-	require.ErrorAs(t, err, &refused)
-	assert.True(t, strings.HasSuffix(err.Error(), mixed), "a table change the planner refuses still reads as a mixed file: %s", err)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"documents": mixed}, blockedReasons(t, result), "a table change the planner refuses still reads as a mixed file")
+	assert.Equal(t, []string{"CREATE TABLE public.notes (id bigint PRIMARY KEY)"}, plannedStatements(result), "the other file still plans")
 }
 
 // Turning on row security for a table a foreign key references is a shape
-// the row security path cannot manage yet. The plan is refused with the
-// table and the foreign key named, so the author knows what to change and
+// the row security path cannot manage yet. The plan blocks the table, naming
+// its file and the foreign key, so the author knows what to change and
 // planning again does not loop on an internal error.
 func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
 	const database = "rls_foreign_key"
@@ -3284,7 +3283,7 @@ func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
  `)
 	require.NoError(t, err)
 
-	_, err = New().Plan(ctx, &engine.PlanRequest{
+	result, err := New().Plan(ctx, &engine.PlanRequest{
 		Database: database, Credentials: &engine.Credentials{DSN: dsn},
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
@@ -3293,17 +3292,19 @@ func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
 			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
 		}}},
 	})
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again`, refused.Error())
+	require.NoError(t, err, "a row security shape the path cannot manage blocks its table, not the plan")
+	assert.Equal(t, map[string]string{
+		"kinds": `public/kinds.sql: SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"). Remove the row security statements from its schema file, then plan again.`,
+	}, blockedReasons(t, result))
+	assert.Empty(t, plannedStatements(result), "the refused table is not dropped, and cards is unchanged")
 }
 
 // Two files that turn on row security for tables the row security path
-// cannot manage, one in a foreign key relationship and one unlogged, are
-// refused together with a partitioned table the target lacks: the refusal
-// names every table, so the author fixes every file before planning again,
-// and the new table's refusal is a plan refusal rather than an error the
-// plan retries.
+// cannot manage, one a foreign key references and one unlogged, are
+// refused together with a partitioned table the target lacks: the plan
+// blocks every table under its own file, so the author fixes every file
+// before planning again, and a fourth file still plans. The new table's
+// refusal is a blocked change rather than an error the plan retries.
 func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 	const database = "rls_every_refusal"
 	dsn, db := testutil.StartSharedPostgres(t, database)
@@ -3316,13 +3317,13 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
  `)
 	require.NoError(t, err)
 
-	_, err = New().Plan(ctx, &engine.PlanRequest{
+	result, err := New().Plan(ctx, &engine.PlanRequest{
 		Database: database, Credentials: &engine.Credentials{DSN: dsn},
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
 				"ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON kinds FOR SELECT USING (true);\n",
-			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
+			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id), title text);\n",
 			"words.sql": "CREATE UNLOGGED TABLE words (id bigint PRIMARY KEY);\n" +
 				"ALTER TABLE words ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON words FOR SELECT USING (true);\n",
@@ -3331,16 +3332,18 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 				"CREATE POLICY readers ON labels FOR SELECT USING (true);\n",
 		}}},
 	})
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again
-SchemaBot does not manage row security on table "labels" yet, because it is a partitioned table; remove the row security statements from its schema file, then plan again
-SchemaBot does not manage row security on table "words" yet, because it is unlogged; remove the row security statements from its schema file, then plan again`, refused.Error())
+	require.NoError(t, err, "row security shapes the path cannot manage block their tables, not the plan")
+	assert.Equal(t, map[string]string{
+		"kinds":  `public/kinds.sql: SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"). Remove the row security statements from its schema file, then plan again.`,
+		"labels": `public/labels.sql: SchemaBot does not manage row security on table "labels" yet, because it is a partitioned table. Remove the row security statements from its schema file, then plan again.`,
+		"words":  `public/words.sql: SchemaBot does not manage row security on table "words" yet, because it is unlogged. Remove the row security statements from its schema file, then plan again.`,
+	}, blockedReasons(t, result))
+	assert.Equal(t, []string{"ALTER TABLE public.cards ADD COLUMN title text"}, plannedStatements(result), "a file beside the refused ones still plans, and no refused table is dropped")
 }
 
 // A table that already has row security and gains a foreign key later
 // keeps that row security whatever its file says. A policy change on it is
-// refused with the foreign key named, and the refusal asks for statements
+// blocked with the foreign key named, and the refusal asks for statements
 // that match the table's current settings and policies rather than their
 // removal, which would be refused in turn.
 func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T) {
@@ -3356,7 +3359,7 @@ func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T)
  `)
 	require.NoError(t, err)
 
-	_, err = New().Plan(ctx, &engine.PlanRequest{
+	result, err := New().Plan(ctx, &engine.PlanRequest{
 		Database: database, Credentials: &engine.Credentials{DSN: dsn},
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
@@ -3365,9 +3368,10 @@ func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T)
 			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
 		}}},
 	})
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); make the row security statements in its schema file match the table's current settings and policies, then plan again`, refused.Error())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"kinds": `public/kinds.sql: SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"). Make the row security statements in its schema file match the table's current settings and policies, then plan again.`,
+	}, blockedReasons(t, result))
 }
 
 // A file that turns on row security with no policy, or drops a table's only

@@ -76,15 +76,15 @@ func previewLogSmall() {
 	// Complete (fast — no heartbeats)
 	ts1.startedAt = logPreviewTime.Add(-1 * time.Second)
 	ts2.startedAt = logPreviewTime.Add(-2 * time.Second)
-	e.emitTableStateChange(tbl1, state.Apply.Completed, ts1)
-	e.emitTableStateChange(tbl2, state.Apply.Completed, ts2)
+	e.emitTableStateChange(tbl1, state.Apply.Completed, ts1, time.Time{})
+	e.emitTableStateChange(tbl2, state.Apply.Completed, ts2, time.Time{})
 
 	// Summary
 	tableStates := map[string]*tableLogState{
 		"config": {status: state.Apply.Completed},
 		"users":  {status: state.Apply.Completed},
 	}
-	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-2*time.Second), "")
+	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-2*time.Second), time.Time{}, time.Time{}, "")
 }
 
 // previewLogLarge shows log output for a large table with periodic heartbeats.
@@ -122,12 +122,12 @@ func previewLogLarge() {
 	}
 
 	// Complete
-	e.emitTableStateChange(tbl, state.Apply.Completed, ts)
+	e.emitTableStateChange(tbl, state.Apply.Completed, ts, time.Time{})
 
 	tableStates := map[string]*tableLogState{
 		"orders": {status: state.Apply.Completed},
 	}
-	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-4*time.Minute), "")
+	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-4*time.Minute), time.Time{}, time.Time{}, "")
 }
 
 // previewLogFailed shows log output when a table fails.
@@ -145,16 +145,16 @@ func previewLogFailed() {
 	e.emit(append(tableKVs("Table started", tbl2, ts2), "ddl", "ALTER TABLE `orders` ADD INDEX idx_created (created_at)")...)
 
 	// Users completes
-	e.emitTableStateChange(tbl1, state.Apply.Completed, ts1)
+	e.emitTableStateChange(tbl1, state.Apply.Completed, ts1, time.Time{})
 
 	// Orders fails
-	e.emitTableStateChange(tbl2, state.Apply.Failed, ts2)
+	e.emitTableStateChange(tbl2, state.Apply.Failed, ts2, time.Time{})
 
 	tableStates := map[string]*tableLogState{
 		"users":  {status: state.Apply.Completed},
 		"orders": {status: state.Apply.Failed},
 	}
-	e.emitApplySummary("failed", tableStates, logPreviewTime.Add(-30*time.Second),
+	e.emitApplySummary("failed", tableStates, logPreviewTime.Add(-30*time.Second), time.Time{}, time.Time{},
 		"schema change failed for orders: duplicate key in index idx_created")
 }
 
@@ -176,14 +176,14 @@ func previewLogStopped() {
 	e.emit(append(tableKVs("Table started", tbl2, ts2), "ddl", "ALTER TABLE `orders` ADD INDEX idx_total (total_cents)")...)
 
 	// Users completes, orders gets stopped mid-copy
-	e.emitTableStateChange(tbl1, state.Apply.Completed, ts1)
-	e.emitTableStateChange(tbl2, state.Apply.Stopped, ts2)
+	e.emitTableStateChange(tbl1, state.Apply.Completed, ts1, time.Time{})
+	e.emitTableStateChange(tbl2, state.Apply.Stopped, ts2, time.Time{})
 
 	tableStates := map[string]*tableLogState{
 		"users":  {status: state.Apply.Completed},
 		"orders": {status: state.Apply.Stopped},
 	}
-	e.emitApplySummary("stopped", tableStates, logPreviewTime.Add(-2*time.Minute), "")
+	e.emitApplySummary("stopped", tableStates, logPreviewTime.Add(-2*time.Minute), time.Time{}, time.Time{}, "")
 }
 
 // previewLogMulti shows a mixed scenario with small instant tables and one large table.
@@ -205,9 +205,9 @@ func previewLogMulti() {
 
 	// Small tables finish instantly
 	tsConfig.startedAt = logPreviewTime.Add(-1 * time.Second)
-	e.emitTableStateChange(tblConfig, state.Apply.Completed, tsConfig)
+	e.emitTableStateChange(tblConfig, state.Apply.Completed, tsConfig, time.Time{})
 	tsUsers.startedAt = logPreviewTime.Add(-2 * time.Second)
-	e.emitTableStateChange(tblUsers, state.Apply.Completed, tsUsers)
+	e.emitTableStateChange(tblUsers, state.Apply.Completed, tsUsers, time.Time{})
 
 	// Large table has heartbeats
 	tblOrders.PercentComplete = 30
@@ -222,14 +222,14 @@ func previewLogMulti() {
 	tblOrders.ETASeconds = 65
 	e.emitProgressHeartbeat(tblOrders, tsOrders)
 
-	e.emitTableStateChange(tblOrders, state.Apply.Completed, tsOrders)
+	e.emitTableStateChange(tblOrders, state.Apply.Completed, tsOrders, time.Time{})
 
 	tableStates := map[string]*tableLogState{
 		"config": {status: state.Apply.Completed},
 		"users":  {status: state.Apply.Completed},
 		"orders": {status: state.Apply.Completed},
 	}
-	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-3*time.Minute), "")
+	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-3*time.Minute), time.Time{}, time.Time{}, "")
 }
 
 // previewLogCutover shows log output for the cutover flow.
@@ -249,19 +249,19 @@ func previewLogCutover() {
 	e.emitProgressHeartbeat(tbl, ts)
 
 	// Waiting for cutover
-	e.emitTableStateChange(tbl, state.Apply.WaitingForCutover, ts)
+	e.emitTableStateChange(tbl, state.Apply.WaitingForCutover, ts, time.Time{})
 	e.emit("msg", "Waiting for cutover")
 
 	// Cutting over
-	e.emitTableStateChange(tbl, state.Apply.CuttingOver, ts)
+	e.emitTableStateChange(tbl, state.Apply.CuttingOver, ts, time.Time{})
 	e.emit("msg", "Cutting over")
 
 	// Complete
-	e.emitTableStateChange(tbl, state.Apply.Completed, ts)
+	e.emitTableStateChange(tbl, state.Apply.Completed, ts, time.Time{})
 	tableStates := map[string]*tableLogState{
 		"orders": {status: state.Apply.Completed},
 	}
-	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-5*time.Minute), "")
+	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-5*time.Minute), time.Time{}, time.Time{}, "")
 }
 
 // previewLogDetailed shows all available fields for debugging.
@@ -281,10 +281,10 @@ func previewLogDetailed() {
 	e.emit(append(tableKVs("Table started", tbl, ts),
 		"ddl", "ALTER TABLE `orders` ADD INDEX idx_status (status)")...)
 	e.emitProgressHeartbeat(tbl, ts)
-	e.emitTableStateChange(tbl, state.Apply.Completed, ts)
+	e.emitTableStateChange(tbl, state.Apply.Completed, ts, time.Time{})
 
 	tableStates := map[string]*tableLogState{
 		"orders": {status: state.Apply.Completed},
 	}
-	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-90*time.Second), "")
+	e.emitApplySummary("completed", tableStates, logPreviewTime.Add(-90*time.Second), time.Time{}, time.Time{}, "")
 }

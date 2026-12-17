@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,7 +86,7 @@ func TestMarkApplyRetryableWithTasksRecordsTheRemainingBudget(t *testing.T) {
 	entry := logs.entries[0]
 	assert.Equal(t, storage.LogLevelWarn, entry.Level, "a paused attempt is not yet a permanent failure")
 	assert.Contains(t, entry.Message,
-		fmt.Sprintf("%d of %d recovery attempts remaining", storage.MaxRecoveryAttempts-3, storage.MaxRecoveryAttempts))
+		fmt.Sprintf("Apply will retry (%d of %d recovery attempts left)", storage.MaxRecoveryAttempts-3, storage.MaxRecoveryAttempts))
 	assert.Contains(t, entry.Message, "target refused the connection")
 	assert.Equal(t, state.Apply.Running, entry.OldState)
 	assert.Equal(t, state.Apply.FailedRetryable, entry.NewState)
@@ -102,7 +103,28 @@ func TestMarkApplyRetryableWithTasksReportsAnExhaustedBudget(t *testing.T) {
 
 	require.Len(t, logs.entries, 1)
 	assert.Contains(t, logs.entries[0].Message,
-		fmt.Sprintf("0 of %d recovery attempts remaining", storage.MaxRecoveryAttempts))
+		fmt.Sprintf("Apply has used all %d recovery attempts and will fail", storage.MaxRecoveryAttempts))
+	assert.NotContains(t, logs.entries[0].Message, "will retry", "an exhausted budget is never announced as a retry")
+}
+
+// The server log warning for a retryable pause follows the same budget as the
+// apply log line, so neither tells an operator that recovery will retry an
+// apply that has used every attempt.
+func TestRetryPauseLogLineFollowsTheBudget(t *testing.T) {
+	for _, tt := range []struct {
+		left int
+		want string
+	}{
+		{left: 3, want: "apply paused; recovery retries it automatically"},
+		{left: 1, want: "apply paused; recovery retries it automatically"},
+		{left: 0, want: "apply paused with no recovery attempts left; recovery will fail it"},
+	} {
+		t.Run(fmt.Sprintf("%d left", tt.left), func(t *testing.T) {
+			assert.Equal(t, tt.want, retryPauseLogLine(tt.left))
+			assert.Equal(t, tt.left > 0, strings.Contains(retryPauseMessage(tt.left, "x"), "will retry"),
+				"the apply log line and the server log warning agree on whether recovery retries")
+		})
+	}
 }
 
 // An apply that another driver already settled is not this drive's to fail: the
@@ -156,7 +178,7 @@ func TestFinalizeSequentialApplyRecordsARetryablePause(t *testing.T) {
 	entry := logs.entries[0]
 	assert.Equal(t, storage.LogLevelWarn, entry.Level)
 	assert.Contains(t, entry.Message,
-		fmt.Sprintf("%d of %d recovery attempts remaining", storage.MaxRecoveryAttempts-3, storage.MaxRecoveryAttempts))
+		fmt.Sprintf("Apply will retry (%d of %d recovery attempts left)", storage.MaxRecoveryAttempts-3, storage.MaxRecoveryAttempts))
 	assert.Contains(t, entry.Message, "target refused the connection")
 	assert.Equal(t, state.Apply.FailedRetryable, entry.NewState)
 }

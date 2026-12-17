@@ -13,6 +13,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/localruntime"
+	"github.com/block/schemabot/pkg/localsetup"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -337,4 +338,38 @@ func TestWithOtherBuildRemedyNamesTheStopCommand(t *testing.T) {
 
 	other := errors.New("runtime is stopping; existing work was left running")
 	assert.Same(t, other, withOtherBuildRemedy(other))
+}
+
+// A runtime keeps one state database, so registering a database whose state
+// would live elsewhere is refused. The refusal says where the runtime keeps
+// its state and names the flags for each way forward: add the database to the
+// runtime, or give it a runtime and profile of its own.
+func TestWithStorageRemedyNamesTheWayForward(t *testing.T) {
+	cmd := &InitCmd{Database: "drizzle_app", Runtime: "local"}
+	for _, tt := range []struct {
+		name    string
+		differs *localsetup.StorageDiffersError
+		want    string
+	}{
+		{"integrated storage on another server", &localsetup.StorageDiffersError{Integrated: true, RuntimeIntegrated: true, Reference: "env:PRISMA_DSN"},
+			`runtime "local" keeps its state in a schemabot database on another server, and a runtime keeps one state database. ` +
+				`If drizzle_app is on that server, connect with the host and port env:PRISMA_DSN uses, and it joins the runtime. ` +
+				`Otherwise give it a runtime of its own: add --runtime drizzle_app --profile drizzle_app`},
+		{"a separate state database for an integrated runtime", &localsetup.StorageDiffersError{RuntimeIntegrated: true, Reference: "env:PRISMA_DSN"},
+			`runtime "local" keeps its state in the schemabot database on the server env:PRISMA_DSN reaches, and a runtime keeps one state database. ` +
+				`To add drizzle_app to it, pass --integrated with a --dsn on that server. To keep its state elsewhere, add --runtime drizzle_app --profile drizzle_app`},
+		{"another separate state database", &localsetup.StorageDiffersError{Reference: "env:STATE_DSN"},
+			`runtime "local" keeps its state in the database env:STATE_DSN reaches, and a runtime keeps one state database. ` +
+				`To add drizzle_app to it, pass --storage-dsn env:STATE_DSN. To keep its state elsewhere, add --runtime drizzle_app --profile drizzle_app`},
+		{"a storage connection held in the configuration", &localsetup.StorageDiffersError{},
+			`runtime "local" keeps its state in another database, and a runtime keeps one state database. ` +
+				`To keep drizzle_app's state elsewhere, add --runtime drizzle_app --profile drizzle_app`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.EqualError(t, cmd.withStorageRemedy(fmt.Errorf("register: %w", tt.differs)), tt.want)
+		})
+	}
+
+	other := errors.New("runtime is stopping; existing work was left running")
+	assert.Same(t, other, cmd.withStorageRemedy(other))
 }

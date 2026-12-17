@@ -437,7 +437,7 @@ func (s *Service) stopApplyHeldByEndedOperation(ctx context.Context, held *stora
 		"ended_operation_id", ended.ID,
 		"ended_operation", endedName,
 		"ended_operation_state", ended.State)
-	resp, responseStatus, err := s.queueStopForApplyOwner(ctx, apply, storage.EndedOperationStopCaller)
+	resp, responseStatus, err := s.queueStopForApplyOwner(ctx, apply, storage.EndedOperationStopCaller, time.Time{})
 	if err != nil {
 		s.logger.Error("operator: failed to stop an apply whose deferred cutover can no longer run; the next pass retries",
 			append(attrs, "error", err)...)

@@ -68,7 +68,7 @@ func TestTableChangesRecordsTheReviewedDrop(t *testing.T) {
 			Disposition: router.DispositionExecute,
 			ExecSQL:     []string{"ALTER TABLE public.users ADD COLUMN email text"},
 		}}
-		changes, _, _, err := tableChanges(report, parser)
+		changes, _, _, err := tableChanges(report, parser, nil)
 		require.NoError(t, err)
 		require.Len(t, changes, 2)
 		return changes
@@ -125,7 +125,7 @@ func TestTableChangesRecordsTheNotNullHelperDrop(t *testing.T) {
 			},
 			DropsHelper: dropsHelper,
 		}}
-		changes, _, _, err := tableChanges(report, parser)
+		changes, _, _, err := tableChanges(report, parser, nil)
 		require.NoError(t, err)
 		require.Len(t, changes, len(steps))
 		return changes
@@ -167,11 +167,11 @@ func TestValidateOptimisticApplyRequiresTheReviewedDrop(t *testing.T) {
 	_, err := validateOptimisticApply(request(nil))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `apply PostgreSQL table "users": the plan does not record the object this statement drops`)
-	assert.Contains(t, err.Error(), "re-plan and apply again")
+	assert.Contains(t, err.Error(), "Re-plan and apply again")
 
 	_, err = validateOptimisticApply(request(map[string]string{reviewedDropMetadataKey: "{"}))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "the plan's record of the object this statement drops is unreadable; re-plan and apply again")
+	assert.Contains(t, err.Error(), "the plan's record of the object this statement drops is unreadable. Re-plan and apply again")
 
 	metadata, err := reviewedDropMetadata(reviewedLegacyColumn())
 	require.NoError(t, err)

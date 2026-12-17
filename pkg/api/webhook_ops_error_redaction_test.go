@@ -36,7 +36,7 @@ func TestWebhookOpsRouteAnswersFixedMessageWhenStorageFails(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 	resp := decodeErrorResponse(t, rec)
 	assert.Equal(t, `checks inspect failed for repository "acme/store": SchemaBot hit an internal error. Retry in a moment. `+
-		`If it keeps failing, a SchemaBot operator can find the cause in the server log.`, resp.Error)
+		`If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`, resp.Error)
 	assert.NotContains(t, rec.Body.String(), "3306")
 
 	line := requireLogLine(t, decodeLogLines(t, logs.Bytes()), "webhook operator request failed")
@@ -58,7 +58,7 @@ func TestWebhookOpsFailureMessageNamesUnconfiguredRepository(t *testing.T) {
 		`Name a repository this server serves, or add it to the repos config.`,
 		webhookOpsFailureMessage("checks_scan", "acme/store", err))
 	assert.Equal(t, "checks repos failed: SchemaBot hit an internal error. Retry in a moment. "+
-		"If it keeps failing, a SchemaBot operator can find the cause in the server log.",
+		"If it keeps failing, whoever runs SchemaBot can find the cause in the server log.",
 		webhookOpsFailureMessage("checks_repos", "", errors.New("dial tcp 10.0.0.5:3306: i/o timeout")))
 }
 

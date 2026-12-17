@@ -25,11 +25,11 @@ func ShardFailureCallout(applyState string, ops []ProgressOperation, tables []Ta
 		if r := summary.Reasons[0]; r.Reason != "" || r.Detail != "" {
 			subject += ": " + r.Shown()
 		}
-		fmt.Fprintf(&b, "  %s %s%s%s\n", summary.Glyph(), ANSIRed, subject, ANSIReset)
+		fmt.Fprintf(&b, "  %s %s%s%s\n", summary.Glyph(), ANSIRed(), subject, ANSIReset())
 		return b.String()
 	}
 	// Each reason's line names its shards, so the headline only counts them.
-	fmt.Fprintf(&b, "  %s %s%s %s:%s\n", summary.Glyph(), ANSIRed, summary.Verb(), presentation.CoveragePhrase(presentation.ShardNoun, len(summary.Names), totalShards), ANSIReset)
+	fmt.Fprintf(&b, "  %s %s%s %s:%s\n", summary.Glyph(), ANSIRed(), summary.Verb(), presentation.CoveragePhrase(presentation.ShardNoun, len(summary.Names), totalShards), ANSIReset())
 	for _, r := range summary.Reasons {
 		fmt.Fprintf(&b, "    - %s: %s\n", shardNameList(r.Names, totalShards), r.Shown())
 	}

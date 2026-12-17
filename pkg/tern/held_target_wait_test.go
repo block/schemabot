@@ -3,6 +3,7 @@ package tern
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -185,4 +186,23 @@ func TestRunEngineTask_HeldShardTaskStartsAgainWhenTheUnitIsSilent(t *testing.T)
 	assert.Equal(t, 2, eng.applies, "the task starts again with its reviewed statement")
 	assert.Equal(t, state.Task.Completed, task.State)
 	assertTimelineMentions(t, logs, unattributableStartLog)
+}
+
+// A PostgreSQL apply can change a table named orders in two schemas, so the
+// failure of a held task whose re-plan dropped its statement names the table
+// with its schema.
+func TestRunEngineTask_HeldPostgresTaskFailureNamesTheTablesSchema(t *testing.T) {
+	replan := heldTaskReplan("ALTER TABLE orders ADD COLUMN memo text")
+	replan.Changes[0].Namespace = "bulk"
+	eng := &heldTargetEngine{heldAttempts: 1, plan: replan}
+	client, apply, task, _ := lostWorkPollFixture(eng, lostWorkTrustBudgetAmple)
+	task.Shard = ""
+	task.DDL = heldTaskDDL
+	task.DatabaseType = storage.DatabaseTypePostgres
+	task.Namespace = "bulk"
+
+	action := client.runEngineTask(t.Context(), apply, task, &storage.Plan{ID: 7}, []*storage.Task{task}, nil, nil)
+
+	assert.Equal(t, taskFailed, action)
+	assert.True(t, strings.HasPrefix(task.ErrorMessage, "Table bulk.orders was released by another run of a schema change"), task.ErrorMessage)
 }

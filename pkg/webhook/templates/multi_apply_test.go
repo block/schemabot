@@ -663,6 +663,9 @@ func targetDetail(database, taskStatus, ddl string, copied int64) *ApplyStatusCo
 
 const addNote = "ALTER TABLE `orders` ADD COLUMN `note` text"
 
+// addNoteShown is addNote as the comment lays it out.
+const addNoteShown = "ALTER TABLE `orders`\n    ADD COLUMN `note` text"
+
 // A deployment that addresses several targets renders as one section, the way
 // the sharded comment renders a keyspace: the <summary> line counts its targets
 // by status, each table is one line aggregated across the targets, and the DDL
@@ -685,7 +688,7 @@ func TestRenderMultiDeploymentApplyComment_RollsUpADeploymentsTargets(t *testing
 	assert.Contains(t, out, "**Targets**: 1 completed, 3 running\n")
 	assert.Contains(t, out, "- 🔄 `primary` — 1 completed, 2 running (3 targets)\n- 🔄 `eu-west` — running table copy\n")
 	assert.Contains(t, out, "<details open>\n<summary>🔄 primary — 1 completed, 2 running (3 targets)</summary>\n<dl><dd>\n\n")
-	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(53)+" 53.33%\n\n```sql\nALTER TABLE `orders` ADD COLUMN `note` text;\n```\n"+
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(53)+" 53.33%\n\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n"+
 		"- Rows: 1,600 / 3,000 · ETA: "+ui.FormatETA(420)+"\n"+
 		"- Targets: 3 (2 copying, 1 complete)\n  - ✓ `testapp-001`: 1,000 rows\n  - ◉ `testapp-002`: 42.00% · 420 / 1,000 rows\n  - ◉ `testapp-003`: 18.00% · 180 / 1,000 rows\n")
 
@@ -714,8 +717,8 @@ func TestRenderMultiDeploymentApplyComment_RolledUpTargetsDivergeByChange(t *tes
 		nil,
 	)
 
-	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**targets `testapp-001`, `testapp-003`**\n```sql\nALTER TABLE `orders` ADD COLUMN `note` text;\n```\n")
-	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**target `testapp-002`**\n```sql\nALTER TABLE `orders` ADD INDEX `idx_note`(`note`);\n```\n")
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**targets `testapp-001`, `testapp-003`**\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n")
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**target `testapp-002`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note`(`note`);\n```\n")
 	assert.NotContains(t, out, "####", "lines replace the per-group headings")
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `note`"))
 	assert.Equal(t, 1, strings.Count(out, "ADD INDEX `idx_note`"))
@@ -743,8 +746,8 @@ func TestRenderMultiDeploymentApplyComment_WideTargetSubsetKeepsItsNames(t *test
 	}
 	out := renderTargets(presentation.Derive(ops), details...)
 
-	assert.Contains(t, out, "<details>\n<summary><b>9 of 10 targets</b></summary>\n\n"+strings.Join(names, ", ")+"\n\n</details>\n\n```sql\nALTER TABLE `orders` ADD COLUMN `note` text;\n```\n")
-	assert.Contains(t, out, "**target `testapp-010`**\n```sql\nALTER TABLE `orders` ADD INDEX `idx_note`(`note`);\n```\n")
+	assert.Contains(t, out, "<details>\n<summary><b>9 of 10 targets</b></summary>\n\n"+strings.Join(names, ", ")+"\n\n</details>\n\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n")
+	assert.Contains(t, out, "**target `testapp-010`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note`(`note`);\n```\n")
 }
 
 // Rolled-up targets that run different DDL each point a cut block at the
@@ -1758,7 +1761,7 @@ func TestRenderMultiDeploymentApplySummaryComment_SoleMultiTargetUnfinishedStays
 
 			out := RenderMultiDeploymentApplySummaryComment(data)
 			assert.Contains(t, out, "**`orders`**:")
-			assert.Contains(t, out, addNote)
+			assert.Contains(t, out, addNoteShown)
 			assert.NotContains(t, out, "Apply details", "a %s rollout does not fold its table lines:\n%s", tc.ended, out)
 		})
 	}
@@ -1788,6 +1791,110 @@ func TestRenderMultiDeploymentApplySummaryComment_SoleMultiTargetCountsTableChan
 	assert.NotContains(t, out, "✅ 2 tables done on 3 targets\n", "the label carries the outcome, so no status line repeats it:\n%s", out)
 	assert.Contains(t, out, "**`orders`**: ✅ Complete (3 targets)")
 	assert.Contains(t, out, "**`users`**: ✅ Complete (3 targets)")
+}
+
+// A rollout runs `orders` then `refunds` table by table. testapp-001 changes
+// both; testapp-002 reaches `orders` with a different DDL, and testapp-003
+// reaches `refunds` with one. The body gives each DDL its own line, since
+// they are different operations, but the summary's "Apply details" label
+// counts tables, as the status comment's headline does, so the two comments
+// for one apply agree. A rollback says "rolled back" in both.
+func TestRenderMultiDeploymentApplySummaryComment_TableStepsCountTablesWhenTargetsDiverge(t *testing.T) {
+	const (
+		addIndex      = "ALTER TABLE `orders` ADD INDEX `idx_note`(`note`)"
+		addRefundNote = "ALTER TABLE `refunds` ADD COLUMN `note` text"
+	)
+	done := func(name, ddl string) TableProgressData {
+		return TableProgressData{TableName: name, DDL: ddl, Status: state.Task.Completed, RowsCopied: 1000, RowsTotal: 1000}
+	}
+	detail := func(database string, tables ...TableProgressData) *ApplyStatusCommentData {
+		return &ApplyStatusCommentData{Database: database, State: state.Apply.Completed, ApplyID: "apply-123", Environment: "production", Engine: storage.EngineSpirit, Tables: tables}
+	}
+	for _, tc := range []struct {
+		name     string
+		rollback bool
+		outcome  string
+	}{
+		{name: "forward", outcome: "2 tables done on 3 targets"},
+		{name: "rollback", rollback: true, outcome: "2 tables rolled back on 3 targets"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := MultiDeploymentApplyData{
+				Model: presentation.Derive([]presentation.Operation{
+					steppedTarget("testapp-001", so.Completed, 1),
+					steppedTarget("testapp-002", so.Completed, 1),
+					steppedTarget("testapp-001", so.Completed, 2),
+					steppedTarget("testapp-003", so.Completed, 2),
+				}),
+				ApplyID: "apply-123", Environment: "production", Rollback: tc.rollback,
+				Details: []*ApplyStatusCommentData{
+					detail("testapp_001", done("orders", addNote), done("refunds", addRefundNote)),
+					detail("testapp_002", done("orders", addIndex)),
+					detail("testapp_003", done("refunds", addRefundNote+", ADD INDEX `idx_note`(`note`)")),
+				},
+			}
+
+			status := RenderMultiDeploymentApplyComment(data)
+			assert.Contains(t, status, " "+tc.outcome+"\n", "%s", status)
+
+			summary := RenderMultiDeploymentApplySummaryComment(data)
+			assert.Contains(t, summary, "<details><summary>Apply details ("+tc.outcome+")</summary>\n\n", "%s", summary)
+			assert.Equal(t, 2, strings.Count(summary, "**`orders`**: ✅ Complete (1 target)"), "each DDL on `orders` keeps its own line:\n%s", summary)
+			assert.Equal(t, 2, strings.Count(summary, "**`refunds`**: ✅ Complete (1 target)"), "each DDL on `refunds` keeps its own line:\n%s", summary)
+		})
+	}
+}
+
+// A database sharded one schema per target keeps `orders` in `testapp_0`,
+// `testapp_1` and `testapp_2`, one on each target, and the rollout adds the
+// same column on every one. That is one table change: the summary counts one
+// table on three targets, and its details show one line and one DDL block for
+// all three rather than a line per schema.
+func TestRenderMultiDeploymentApplySummaryComment_SchemaPerTargetIsOneTable(t *testing.T) {
+	data := MultiDeploymentApplyData{
+		Model: presentation.Derive([]presentation.Operation{
+			parallelTarget("primary", "testapp-001", so.Completed),
+			parallelTarget("primary", "testapp-002", so.Completed),
+			parallelTarget("primary", "testapp-003", so.Completed),
+		}),
+		ApplyID: "apply-123", Environment: "production",
+	}
+	for i := range 3 {
+		detail := targetDetail(fmt.Sprintf("testapp_%03d", i+1), state.Task.Completed, addNote, 1000)
+		detail.State = state.Apply.Completed
+		detail.Tables[0].Namespace = fmt.Sprintf("testapp_%d", i)
+		data.Details = append(data.Details, detail)
+	}
+
+	summary := RenderMultiDeploymentApplySummaryComment(data)
+	assert.Contains(t, summary, "<details><summary>Apply details (1 table done on 3 targets)</summary>\n\n", "%s", summary)
+	assert.Equal(t, 1, strings.Count(summary, "**`orders`**: ✅ Complete (3 targets)"), "%s", summary)
+	assert.Equal(t, 1, strings.Count(summary, addNoteShown), "the DDL is shown once:\n%s", summary)
+}
+
+// A target that keeps `orders` in two schemas changes two tables there, so
+// the same DDL keeps a line per schema, and nothing in the schema names says
+// which schema on one target matches which on another.
+func TestRenderMultiDeploymentApplySummaryComment_TwoSchemasOnATargetAreTwoTables(t *testing.T) {
+	data := MultiDeploymentApplyData{
+		Model: presentation.Derive([]presentation.Operation{
+			parallelTarget("primary", "testapp-001", so.Completed),
+			parallelTarget("primary", "testapp-002", so.Completed),
+		}),
+		ApplyID: "apply-123", Environment: "production",
+	}
+	for i := range 2 {
+		detail := targetDetail(fmt.Sprintf("testapp_%03d", i+1), state.Task.Completed, addNote, 1000)
+		detail.State = state.Apply.Completed
+		second := detail.Tables[0]
+		detail.Tables[0].Namespace = fmt.Sprintf("testapp_%d_a", i)
+		second.Namespace = fmt.Sprintf("testapp_%d_b", i)
+		detail.Tables = append(detail.Tables, second)
+		data.Details = append(data.Details, detail)
+	}
+
+	summary := RenderMultiDeploymentApplySummaryComment(data)
+	assert.Equal(t, 4, strings.Count(summary, "**`orders`**: ✅ Complete (1 target)"), "%s", summary)
 }
 
 // A deployment whose every target already had the change ran nothing, so the
@@ -2297,7 +2404,7 @@ func TestRenderMultiDeploymentApplyComment_StoppedRolloutTableNotBegunReadsStopp
 	}
 	out := renderTargets(model, detail("testapp_001", 300), detail("testapp_002", 400))
 
-	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped (not started)\n\n```sql\nALTER TABLE `refunds` ADD COLUMN `note` text;\n```\n\n", "%s", out)
+	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped (not started)\n\n```sql\nALTER TABLE `refunds`\n    ADD COLUMN `note` text;\n```\n\n", "%s", out)
 	assert.Contains(t, out, "- Targets: 2 (2 stopped)\n  - ○ `testapp-001`: stopped at 30.00% · 300 / 1,000 rows\n", "%s", out)
 	assert.NotContains(t, out, "Queued", "%s", out)
 	assert.NotContains(t, out, "queued", "%s", out)
@@ -2325,7 +2432,7 @@ func TestRenderMultiDeploymentApplyComment_StoppedRolloutTableWithACancelledTarg
 	}
 	out := renderTargets(model, detail("testapp_001", state.Task.Pending), detail("testapp_002", state.Task.Cancelled))
 
-	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped\n", "%s", out)
+	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped (not started)\n", "%s", out)
 	assert.Contains(t, out, "- Targets: 2 (1 stopped, 1 cancelled)\n  - ○ `testapp-001`: stopped\n  - ○ `testapp-002`: cancelled\n", "%s", out)
 }
 
@@ -2515,7 +2622,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_003", queued),
 			trips("testapp_004", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 2 of 4 targets · 2 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 2 of 4 targets · 2 not started\n", "%s", out)
 		assert.NotContains(t, out, "(not started)", "%s", out)
 	})
 	t.Run("a target that began without reporting rows", func(t *testing.T) {
@@ -2523,7 +2630,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_001", TableProgressData{Status: state.Task.Cancelled, Started: true}),
 			trips("testapp_002", TableProgressData{Status: state.Task.Cancelled}),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 1 of 2 targets · 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 1 of 2 targets · 1 not started\n", "%s", out)
 	})
 	t.Run("some targets completed first", func(t *testing.T) {
 		out := renderTargets(cancelledTargets(3),
@@ -2531,14 +2638,14 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_002", midCopy),
 			trips("testapp_003", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 1 of 3 targets · 1 complete, 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 1 of 3 targets · 1 complete, 1 not started\n", "%s", out)
 	})
 	t.Run("no target began it", func(t *testing.T) {
 		out := renderTargets(cancelledTargets(2),
 			trips("testapp_001", TableProgressData{Status: state.Task.Cancelled}),
 			trips("testapp_002", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled (not started)\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled (not started)\n", "%s", out)
 	})
 	// A failure cancels only the tasks queued behind it on its own target, so
 	// while the rollout runs on, a target that was not cancelled is still
@@ -2555,7 +2662,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_002", TableProgressData{Status: state.Task.Cancelled}),
 			trips("testapp_003", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled · 1 complete, 1 queued, 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled · 1 complete, 1 queued, 1 not started\n", "%s", out)
 	})
 }
 

@@ -304,6 +304,123 @@ func TestShardedInFlightTableReadsTheSameOnEverySurface(t *testing.T) {
 	}
 }
 
+// A cancelled sharded table reads the same in the terminal, on the sharded PR
+// comment, and on the apply status comment, whether no shard had started, the
+// cancel stopped a copy part-way, or some shards had already landed (UX-5). A
+// table the apply's failure stopped before it began reads as not run, since no
+// one cancelled it. The sharded PR comment adds how many shards the change
+// landed on; the terminal's line carries no coverage.
+func TestShardedCancelledTableReadsTheSameOnEverySurface(t *testing.T) {
+	type shard struct {
+		status     string
+		rowsCopied int64
+		rowsTotal  int64
+	}
+	cancelled := shard{status: state.Task.Cancelled}
+	landed := shard{status: state.Task.Completed}
+	midCopy := shard{status: state.Task.Cancelled, rowsCopied: 100, rowsTotal: 250}
+	for _, tc := range []struct {
+		name string
+		// shards is each shard's state when the cancel landed.
+		shards []shard
+		// applyState is the apply's state: cancelled by an operator, or
+		// failed, which cancels the tables it had not begun.
+		applyState string
+		// started is whether the engine had started the table's change.
+		started bool
+		// headline is what the terminal shows beside the table name.
+		headline string
+		// coverage is what the sharded PR comment adds after the shared phrase.
+		coverage string
+		// statusToo compares the apply status comment as well; it renders
+		// tables only while the apply has not failed.
+		statusToo bool
+	}{
+		{
+			name:       "no shard had started",
+			shards:     []shard{cancelled, cancelled, cancelled, cancelled},
+			applyState: state.Apply.Cancelled,
+			headline:   "🚫 Cancelled (not started)",
+			statusToo:  true,
+		},
+		{
+			name:       "the cancel stopped every shard's copy at 40%",
+			shards:     []shard{midCopy, midCopy, midCopy, midCopy},
+			applyState: state.Apply.Cancelled,
+			started:    true,
+			headline:   "🚫 Cancelled at 40.00%",
+			statusToo:  true,
+		},
+		{
+			name:       "the change had landed on two of four shards",
+			shards:     []shard{landed, landed, cancelled, cancelled},
+			applyState: state.Apply.Cancelled,
+			started:    true,
+			headline:   "🚫 Cancelled",
+			coverage:   " — applied on 2 of 4 shards",
+		},
+		{
+			name:       "another table's failure stopped the apply before this one began",
+			shards:     []shard{cancelled, cancelled, cancelled, cancelled},
+			applyState: state.Apply.Failed,
+			headline:   "⏭️ Not run",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cliShards := make([]ShardProgress, len(tc.shards))
+			prShards := make([]webhooktemplates.ShardProgressData, len(tc.shards))
+			apiShards := make([]*apitypes.ShardProgressResponse, len(tc.shards))
+			var rowsCopied, rowsTotal int64
+			reporting := 0
+			for i, sh := range tc.shards {
+				name := fmt.Sprintf("shard-%d", i)
+				cliShards[i] = ShardProgress{Shard: name, Status: sh.status, RowsCopied: sh.rowsCopied, RowsTotal: sh.rowsTotal}
+				prShards[i] = webhooktemplates.ShardProgressData{Shard: name, Status: sh.status, RowsCopied: sh.rowsCopied, RowsTotal: sh.rowsTotal}
+				apiShards[i] = &apitypes.ShardProgressResponse{Shard: name, Status: sh.status, RowsCopied: sh.rowsCopied, RowsTotal: sh.rowsTotal}
+				rowsCopied += sh.rowsCopied
+				rowsTotal += sh.rowsTotal
+				if sh.rowsTotal > 0 {
+					reporting++
+				}
+			}
+			percent := 0
+			if rowsTotal > 0 {
+				percent = int(rowsCopied * 100 / rowsTotal)
+			}
+			cli := FormatTableProgress(TableProgress{
+				TableName: "orders", Status: state.Task.Cancelled, ChangeType: "alter", Started: tc.started,
+				ApplyFailed: state.IsState(tc.applyState, state.Apply.Failed),
+				RowsCopied:  rowsCopied, RowsTotal: rowsTotal, PercentComplete: percent,
+				PlannedShards: len(tc.shards), Shards: cliShards,
+			})
+			pr := webhooktemplates.RenderShardedApplyComment(webhooktemplates.ShardedApplyData{
+				State: tc.applyState, Environment: "staging", Database: "shop", ApplyID: "apply-5e6f7a8b",
+				Keyspaces: []webhooktemplates.ShardedKeyspace{{Keyspace: "shop_sharded", Tables: []webhooktemplates.ShardedTableStatus{{
+					Table: "orders", Status: state.Task.Cancelled, RowsCopied: rowsCopied, RowsTotal: rowsTotal,
+					ShardsReporting: reporting, PlannedShards: len(tc.shards), Shards: prShards,
+				}}}},
+			})
+
+			cliHeadline, _ := cliInFlightReading(t, cli)
+			prHeadline, _ := shardedPRInFlightReading(t, pr)
+			assert.Equal(t, tc.headline, withoutBar(cliHeadline), "CLI headline")
+			assert.Equal(t, withoutBar(cliHeadline)+tc.coverage, withoutBar(prHeadline), "the sharded PR comment's headline reads as the CLI's")
+			if !tc.statusToo {
+				return
+			}
+			status := webhooktemplates.RenderApplyStatusComment(webhooktemplates.ApplyStatusFromProgress(&apitypes.ProgressResponse{
+				ApplyID: "apply-5e6f7a8b", Database: "shop", Environment: "staging", State: tc.applyState,
+				Tables: []*apitypes.TableProgressResponse{{
+					TableName: "orders", DDL: "ALTER TABLE orders ADD COLUMN note text", Status: state.Task.Cancelled, ChangeType: "alter",
+					RowsCopied: rowsCopied, RowsTotal: rowsTotal, PercentComplete: int32(percent), PlannedShards: int32(len(tc.shards)), Shards: apiShards,
+				}},
+			}, "octocat"))
+			statusHeadline, _ := shardedPRInFlightReading(t, status)
+			assert.Equal(t, withoutBar(cliHeadline), withoutBar(statusHeadline), "the apply status comment's headline reads as the CLI's")
+		})
+	}
+}
+
 // A sharded table whose first shard has copied its 1,000 rows and moved on
 // to verifying, beside a queued shard the plan estimates at 9,000 rows, reads
 // 10% on every surface, the same fraction its rows line shows: the bar that
@@ -395,7 +512,7 @@ func withoutShardList(details []string) []string {
 }
 
 var (
-	barGlyphs   = regexp.MustCompile(`^[🟦🟩🟨⬜⬛▓░█▒ ]+`)
+	barGlyphs   = regexp.MustCompile(`^[🟦🟩🟨🟧⬜⬛▓░█▒ ]+`)
 	prDocsLink  = regexp.MustCompile(` \(\[docs\]\([^)]*\)\)`)
 	cliTableRow = regexp.MustCompile(`^\s+\S*\s*orders: (.*)$`)
 )
@@ -456,4 +573,38 @@ func prInFlightReading(t *testing.T, comment string) (string, []string) {
 		details = append(details, detail)
 	}
 	return headline, details
+}
+
+// A PostgreSQL step creates the order_kind type and the orders table in one
+// transaction, stored as one task under orders. Both surfaces list a row for
+// each object, in the same order, and neither shows the step as one orders
+// row.
+func TestStepOfNewObjectsListsEachObjectOnEverySurface(t *testing.T) {
+	resp := &apitypes.ProgressResponse{
+		ApplyID: "apply-9a8b7c6d", Database: "shop", Environment: "staging", DatabaseType: storage.DatabaseTypePostgres,
+		State: state.Apply.Running, Engine: "postgres",
+		Tables: []*apitypes.TableProgressResponse{{
+			TableName: "orders", Keyspace: "app", ChangeType: "create", Status: state.Task.Running, StartedAt: "2026-12-04T13:00:00Z",
+			DDL: "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL);",
+		}},
+	}
+	data := ParseProgressResponse(resp)
+	cliRows := make([]string, 0, len(data.Tables))
+	for _, tbl := range data.Tables {
+		cliRows = append(cliRows, tbl.TableName)
+	}
+	comment := webhooktemplates.ApplyStatusFromProgress(resp, "octocat")
+	prRows := make([]string, 0, len(comment.Tables))
+	for _, tbl := range comment.Tables {
+		prRows = append(prRows, tbl.TableName)
+	}
+	assert.Equal(t, []string{"order_kind", "orders"}, cliRows, "CLI rows")
+	assert.Equal(t, cliRows, prRows, "the PR comment lists the same rows as the CLI")
+
+	pr := webhooktemplates.RenderApplyStatusComment(comment)
+	cli := ansiEscape.ReplaceAllString(FormatTableProgress(data.Tables[0])+FormatTableProgress(data.Tables[1]), "")
+	for surface, out := range map[string]string{"CLI": cli, "PR comment": pr} {
+		assert.Contains(t, out, "order_kind", "%s names the type", surface)
+		assert.Contains(t, out, "CREATE TABLE app.orders", "%s shows the table's statement", surface)
+	}
 }

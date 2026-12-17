@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -325,16 +327,26 @@ func TestRenderRollbackRejected(t *testing.T) {
 	assert.Contains(t, rendered, "`apply-abc123`")
 	assert.Contains(t, rendered, "`testapp`")
 	assert.Contains(t, rendered, "`staging`")
-	assert.Contains(t, rendered, "not the latest completed schema change")
-	assert.Contains(t, rendered, "stored original schema")
+	assert.True(t, strings.HasSuffix(rendered, "\n\nApply apply-abc123 is not the latest completed schema change"),
+		"the reason stands alone as the comment's last paragraph:\n%s", rendered)
+	assert.NotContains(t, rendered, "Rollback is allowed only", "a refusal with a reason does not add the general rule")
 }
 
+// A refusal that carries no reason states the general rule and its remedy.
+func TestRenderRollbackRejectedWithoutReason(t *testing.T) {
+	rendered := RenderRollbackRejected(RollbackRejectedData{ApplyID: "apply-abc123", Database: "testapp", Environment: "staging"})
+	assert.True(t, strings.HasSuffix(rendered, "\n\nRollback is allowed only for the latest completed apply for this database and environment, and only when that apply stored the schema it started from. To undo this change, revert its schema files in a new pull request."),
+		"rendered:\n%s", rendered)
+}
+
+// The reason renders as prose on one line, keeping the code spans SchemaBot
+// wrote into it, and HTML in it is escaped.
 func TestRenderRollbackRejectedSanitizesReason(t *testing.T) {
 	rendered := RenderRollbackRejected(RollbackRejectedData{
 		ApplyID: "apply-abc123",
-		Reason:  "first line\nsecond `line`",
+		Reason:  "first line\nsecond `line` <details>",
 	})
-	assert.Contains(t, rendered, "**Reason**: `first line second 'line'`")
+	assert.Contains(t, rendered, "First line second `line` &lt;details&gt;")
 	assert.NotContains(t, rendered, "first line\nsecond")
 }
 
@@ -368,7 +380,7 @@ func TestRenderRollbackBlockedByLock(t *testing.T) {
 		rendered := RenderRollbackBlockedByLock("testapp", "staging", "cli:alice@laptop", "", 0, "", LockedDatabaseApply{})
 
 		assert.Contains(t, rendered, "## Rollback Blocked")
-		assert.Contains(t, rendered, "`cli:alice`")
+		assert.Contains(t, rendered, "held by `alice` from the CLI")
 		assert.NotContains(t, rendered, "laptop",
 			"the lock owner's machine is internal detail and stays out of PR markdown")
 		assert.Contains(t, rendered, "ask the lock owner to release it")
@@ -546,15 +558,15 @@ func TestRenderRollbackNotAcceptedEmptyAndHTMLError(t *testing.T) {
 	assert.Contains(t, rendered, "The rollback was not accepted: boom &lt;details&gt; &amp; more")
 }
 
-// The rollback-not-allowed reason renders inside a code span; endpoints in the
-// reason are redacted like every other rendered error.
+// Endpoints in the rollback-not-allowed reason are redacted like every other
+// rendered error.
 func TestRenderRollbackRejectedRedactsEndpoints(t *testing.T) {
 	rendered := RenderRollbackRejected(RollbackRejectedData{
 		ApplyID: "apply-abc123",
 		Reason:  "dial tcp db-primary.internal:3306: connection refused",
 	})
 	assert.NotContains(t, rendered, "db-primary.internal", "internal endpoints are redacted")
-	assert.Contains(t, rendered, "**Reason**: `dial tcp [endpoint redacted]: connection refused`")
+	assert.Contains(t, rendered, "Dial tcp [endpoint redacted]: connection refused")
 }
 
 // A rollback of a schema change across multiple targets is refused, and the
@@ -663,7 +675,7 @@ func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 		PlanID:  "plan_source",
 	}
 	rendered := RenderRollbackPlanComment(data)
-	keeps := "⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**\n\n" +
+	keeps := "⚠️ **Rolling back `apply-8c2f4e1a` does not undo:**\n\n" +
 		"- the type `app.mood`: rollback reverses only table changes\n"
 	require.Contains(t, rendered, keeps)
 	assert.NotContains(t, rendered, "CREATE TYPE", "a kept change is named, not shown as SQL")
@@ -781,4 +793,36 @@ func TestRenderRollbackBlockedMergedPR(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each way to undo an apply fits in the room a rollback refusal keeps for it
+// beside its details, so a long list of tables never cuts the next step off.
+// An unknown PR state names none, so the server's wording stands.
+func TestRollbackUndoRemedyFitsTheRoomTheRefusalKeeps(t *testing.T) {
+	const applyID = "apply-8f3c2a1b9d7e4f60a1b2"
+	for _, pr := range []PRState{PRStateOpen, PRStateMerged, PRStateClosed} {
+		remedy := RollbackUndoRemedy(applyID, pr)
+		require.NotEmpty(t, remedy)
+		assert.Contains(t, remedy, "To undo "+applyID+",")
+		assert.LessOrEqual(t, utf8.RuneCountInString(". "+remedy), presentation.RollbackUndoReserve, remedy)
+	}
+	assert.Empty(t, RollbackUndoRemedy(applyID, PRStateUnknown))
+}
+
+// A rollback refusal that opens with the apply's identifier keeps it as
+// written, since a capitalized identifier would name a different apply. A
+// reason that opens with a word still starts with a capital.
+func TestRenderRollbackRejectedKeepsAnOpeningApplyIdentifier(t *testing.T) {
+	idFirst := RenderRollbackRejected(RollbackRejectedData{
+		ApplyID: "apply-8c2f4e1a",
+		Reason:  "apply-8c2f4e1a can't be rolled back: its plan didn't save the schema it started from",
+	})
+	assert.Contains(t, idFirst, "apply-8c2f4e1a can&#39;t be rolled back")
+	assert.NotContains(t, idFirst, "Apply-8c2f4e1a")
+
+	wordFirst := RenderRollbackRejected(RollbackRejectedData{
+		ApplyID: "apply-8c2f4e1a",
+		Reason:  "only the latest schema change can be rolled back",
+	})
+	assert.Contains(t, wordFirst, "Only the latest schema change can be rolled back")
 }

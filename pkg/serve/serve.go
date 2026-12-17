@@ -49,7 +49,6 @@ import (
 	"github.com/block/schemabot/pkg/storage/postgresstore"
 	"github.com/block/schemabot/pkg/targetprobe"
 	"github.com/block/schemabot/pkg/tern"
-	"github.com/block/schemabot/pkg/tunnel"
 	"github.com/block/schemabot/pkg/webhook"
 )
 
@@ -68,18 +67,18 @@ type options struct {
 	// this server, and the local one carries boundaries the normal one does
 	// not (AZ-6).
 	localHosted bool
-	// tunnel, when set, gives the webhook endpoint a public address and
-	// points the GitHub App at it.
-	tunnel *tunnel.Provider
+	// pollDeliveries reads GitHub's events from the App's delivery log
+	// instead of waiting for webhooks.
+	pollDeliveries bool
 }
 
-// WithWebhookTunnel serves the webhook endpoint through a tunnel from p, on a
-// listener of its own that serves nothing else, and points the GitHub App at
-// the tunnel's address while the server runs. It is for a server with no
-// public address, such as one on a laptop, and refuses an App whose webhook
-// points at a deployment.
-func WithWebhookTunnel(p tunnel.Provider) Option {
-	return func(o *options) { o.tunnel = &p }
+// WithDeliveryPolling makes the server read its GitHub App's events from the
+// App's webhook delivery log instead of waiting for GitHub to send them. It is
+// for a server GitHub cannot reach, such as one on a laptop: the server only
+// makes outbound requests to GitHub, with nothing in between. It refuses an
+// App whose webhook points at a server, which already acts on those events.
+func WithDeliveryPolling() Option {
+	return func(o *options) { o.pollDeliveries = true }
 }
 
 // withLocalHosting marks the server as hosted by the local runtime. It is
@@ -189,9 +188,13 @@ func versionFromBuildInfo(info *debug.BuildInfo) string {
 
 type webhookRuntime struct {
 	handler http.Handler
-	// appWebhook reads and sets the GitHub App's webhook URL. It is set only
-	// when the server runs as exactly one App.
-	appWebhook                     appWebhook
+	// appName and appID name the App when the server runs as exactly one;
+	// appName is empty for a server configured with a single unnamed App.
+	appName string
+	appID   int64
+	// newDeliveryPoller builds a reader of an App's delivery log that hands
+	// each event to the webhook handler. It is nil when GitHub is off.
+	newDeliveryPoller              func(appName string, appID int64) (*webhook.DeliveryPoller, error)
 	startDurableWebhookDispatch    func(context.Context)
 	stopDurableWebhookDispatch     func()
 	drainInProcessWebhookWork      func(context.Context)
@@ -270,6 +273,12 @@ func (p *reconcilePass) stop(logger *slog.Logger) {
 	}
 }
 
+// StartTerminalOutcomeReconciliation runs the startup repair of terminal
+// outcomes once, in the background. The repair is the one wired as
+// reconcileTerminalApplyOutcomes, which skips the republish of unpublished
+// outcomes: every replica of a rolling deploy runs this pass within seconds of
+// the others, and each republish is an aggregate fold against GitHub, so the
+// webhook reconcile pass takes those rows within one interval instead.
 func (r webhookRuntime) StartTerminalOutcomeReconciliation(ctx context.Context, logger *slog.Logger) *reconcilePass {
 	if r.reconcileTerminalApplyOutcomes == nil {
 		logger.Debug("terminal outcome reconciliation disabled")
@@ -403,7 +412,7 @@ func logShutdownCause(ctx context.Context, logger *slog.Logger, signalled <-chan
 }
 
 // Run starts the SchemaBot server with the given configuration and blocks until
-// it receives SIGINT/SIGTERM or either HTTP server fails, then shuts down
+// it receives SIGINT/SIGTERM or any of its listeners fails, then shuts down
 // gracefully. The storage DSN is resolved from cfg (falling back to the
 // STORAGE_DSN env var, then MYSQL_DSN);
 // PORT and GRPC_PORT are read from the environment. Prometheus metrics are
@@ -460,15 +469,15 @@ func listenOnLoopback(ctx context.Context, name, port string) (net.Listener, err
 	return listener, nil
 }
 
-// listener returns how Run binds its ports. A server whose webhook goes
-// through a tunnel runs on a machine with no public address of its own, such
-// as a laptop, so its API and metrics listen on loopback only: the tunnel
-// carries the webhook, and nothing else is meant to leave the machine.
+// listener returns how Run binds its ports. A server that reads its GitHub
+// events from the App's delivery log runs where GitHub cannot reach it, such
+// as on a laptop, so its API and metrics listen on loopback only: nothing is
+// meant to reach it from outside the machine.
 func (s *Server) listener() func(ctx context.Context, name, port string) (net.Listener, error) {
 	switch {
 	case s.listen != nil:
 		return s.listen
-	case s.tunnel != nil:
+	case s.pollDeliveries:
 		return listenOnLoopback
 	default:
 		return listenForServe
@@ -545,18 +554,11 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		return err
 	}
 	errCh := make(chan error, 4)
-	// The webhook tunnel opens here too, before anything starts: an App that
-	// cannot be read or must not be taken over, or a tunnel that cannot open,
-	// ends startup before the server has claimed any work. Its listener
-	// serves from now on, so the tunnel can reach it while it opens, but
-	// takes no delivery until the server has started.
-	var tun *webhookTunnel
-	if srv.tunnel != nil {
-		listener, err := listenOnLoopback(runCtx, "webhook tunnel", "0")
-		if err != nil {
-			return releaseBound(err)
-		}
-		tun, err = srv.openWebhookTunnel(runCtx, listener, errCh)
+	// The delivery log is checked here, before anything starts: an App that
+	// another server already acts on ends startup before any work is claimed.
+	var poller *webhook.DeliveryPoller
+	if srv.pollDeliveries {
+		poller, err = srv.openDeliveryPoller(runCtx)
 		if err != nil {
 			return releaseBound(err)
 		}
@@ -566,16 +568,19 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		go func() {
 			srv.logger.Info("starting gRPC server", "port", grpcPort)
 			// Serve returns ErrServerStopped on GracefulStop during normal
-			// shutdown; that is expected, not an error worth alerting on.
+			// shutdown, which is expected. Any other return means the gRPC
+			// port has stopped accepting RPCs, so the run shuts down as it
+			// does when the HTTP or metrics listener fails, rather than
+			// staying up with a port that answers nothing.
 			if err := grpcServer.Serve(grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-				srv.logger.Error("gRPC server error", "port", grpcPort, "error", err)
+				errCh <- fmt.Errorf("grpc server on port %s: %w", grpcPort, err)
 			}
 		}()
 		defer stopGRPCServer(grpcServer, srv.logger, grpcDrainTimeout)
 	}
 
-	// Start background loops (operator, health monitor, pending-drops cleaner,
-	// terminal outcome reconciliation). Server.Close stops them.
+	// Start background loops (operator, health monitor, terminal outcome
+	// reconciliation). Server.Close stops them.
 	srv.Start(backgroundCtx)
 
 	server := &http.Server{
@@ -607,46 +612,42 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		}
 	}()
 
+	if poller != nil {
+		poller.Start(backgroundCtx)
+	}
+
 	// Wait for the run context to end — a shutdown signal or the caller
-	// cancelling — for a fatal server error, or for the webhook tunnel to
-	// stop. Every one of them shuts the server down the same way below, so
-	// a listener that fails or a tunnel that drops still drains the work in
+	// cancelling — or for a fatal server error. Both shut the server down the
+	// same way below, so a listener that fails still drains the work in
 	// flight, and the run returns the error that ended it.
 	var runErr error
-	var tunnelDone <-chan error
-	if tun != nil {
-		tunnelDone = tun.done()
-		runErr = tun.takeDeliveries(runCtx)
-	}
-	if runErr == nil {
-		select {
-		case <-runCtx.Done():
-			logShutdownCause(runCtx, srv.logger, signalled)
-		case err := <-errCh:
-			runErr = err
-			srv.logger.Error("server listener failed; shutting the server down", "error", err)
-		case err := <-tunnelDone:
-			runErr = tunnelStopped(tun.webhookURL, err)
-			srv.logger.Error("webhook tunnel stopped; shutting the server down, since GitHub can no longer deliver to it",
-				"webhook_url", tun.webhookURL, "error", err)
-		}
+	select {
+	case <-runCtx.Done():
+		logShutdownCause(runCtx, srv.logger, signalled)
+	case err := <-errCh:
+		runErr = err
+		srv.logger.Error("server listener failed; shutting the server down", "error", err)
 	}
 
 	// The drives keep running until Close, but new claims stop here: an idle
-	// driver that claimed during the listener drains below would start an
-	// engine only for Close to halt it and hand the apply to a peer.
+	// driver that claimed during the drains below would start an engine only
+	// for Close to halt it and hand the apply to a peer.
 	srv.svc.StopClaiming()
 
-	// Graceful shutdown of both HTTP servers; Server.Close (deferred) releases
-	// the rest.
+	// Graceful shutdown of the delivery poller and both HTTP servers, within
+	// one budget; Server.Close (deferred) releases the rest.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// No delivery is read from the log once shutdown begins; one in hand
+	// finishes first, as a webhook request in flight does.
+	if poller != nil {
+		deadline, _ := shutdownCtx.Deadline()
+		poller.Stop(time.Until(deadline))
+	}
+
 	srv.logger.Info("shutting down server")
 	shutdownErr := errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
-	if tun != nil {
-		shutdownErr = errors.Join(shutdownErr, tun.shutdown(shutdownCtx))
-	}
 	return errors.Join(runErr, shutdownErr)
 }
 
@@ -698,8 +699,8 @@ type Server struct {
 	// localHosted marks a server the local runtime hosts, which carries
 	// boundaries a normally hosted one does not (AZ-6).
 	localHosted bool
-	// tunnel is WithWebhookTunnel's opener, or nil.
-	tunnel *tunnel.Provider
+	// pollDeliveries is WithDeliveryPolling.
+	pollDeliveries bool
 	// version is the build's SchemaBot version as the logs carry it, which
 	// means it may be the unidentifiable-build sentinel. Storage schema
 	// reports attribute this binary's embedded files to it, and take it
@@ -951,7 +952,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		storageDSN:      storageDSN,
 		version:         version,
 		localHosted:     o.localHosted,
-		tunnel:          o.tunnel,
+		pollDeliveries:  o.pollDeliveries,
 	}
 
 	if err := srv.registerStorageSchema(svc); err != nil {
@@ -1319,7 +1320,7 @@ func (s *Server) MetricsHandler() http.Handler {
 // remote-deployment health monitor, the webhook inbox monitor (emits
 // durable-inbox depth/backlog metrics), the startup target probe, the GitHub
 // quota probe (keeps each App installation's budget observed while no
-// deliveries arrive), and the pending-drops cleaner — all of which run until
+// deliveries arrive) — all of which run until
 // ctx is canceled or Close is called. It also kicks off a one-shot terminal
 // outcome reconciliation that, once started, runs independently of ctx (it
 // repairs interrupted terminal comments and checks and must not be cut short
@@ -1349,7 +1350,7 @@ func (s *Server) Start(ctx context.Context) {
 	s.svc.StartWebhookInboxMonitor(ctx)
 	s.svc.StartFreezeMonitor(ctx)
 	s.svc.StartOperatorStuckPendingMonitor(ctx)
-	s.svc.StartPendingDropsCleaner(ctx)
+	s.svc.StartPendingDropsDriver(ctx)
 }
 
 // startTargetProbe launches the startup target probe on its own goroutine
@@ -1396,8 +1397,8 @@ func (s *Server) stopTargetProbe() {
 }
 
 // Close releases the resources the Server owns and returns all cleanup errors
-// encountered, joined together. It stops the startup target probe, the
-// pending-drops cleaner, and the merge gate processor, stops the
+// encountered, joined together. It stops the startup target probe and the
+// merge gate processor, stops the
 // operator (before closing the gRPC client it built, see below), shuts down
 // telemetry (best-effort: flush failures are logged, not returned), closes
 // that gRPC fallback client, and closes the service. svc.Close
@@ -1417,7 +1418,7 @@ func (s *Server) stopTargetProbe() {
 func (s *Server) Close() error {
 	s.stopTargetProbe()
 	s.webhook.stopQuotaProbes()
-	s.svc.StopPendingDropsCleaner()
+	s.svc.StopPendingDropsDriver()
 	if s.webhook.stopMergeGateProcessor != nil {
 		s.webhook.stopMergeGateProcessor()
 	}
@@ -1536,7 +1537,7 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	if err != nil {
 		return nil, fmt.Errorf("resolve direct_execution metadata for %s/%s: %w", dbName, env, err)
 	}
-	client, err := grpcLocalClientFactory(config, wake, engineFactories)(tern.LocalConfig{
+	client, err := localClientFactory(config, wake, engineFactories)(tern.LocalConfig{
 		Database:   dbName,
 		Type:       dbConfig.Type,
 		TargetDSN:  targetDSN,
@@ -1555,7 +1556,15 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 // factories to every LocalClient the data plane builds, so the router and
 // single-database paths share identical execution semantics and can resolve
 // custom database types.
+//
+// The targets a router builds clients for come from the target resolver.
 func grpcLocalClientFactory(config *api.ServerConfig, wakeOperator func(applyIdentifier, database, environment string), engineFactories map[string]tern.EngineFactory) tern.LocalClientFactory {
+	return localClientFactory(config, wakeOperator, engineFactories)
+}
+
+// localClientFactory builds the LocalClient for one target, for both the
+// router and the single-database data plane.
+func localClientFactory(config *api.ServerConfig, wakeOperator func(applyIdentifier, database, environment string), engineFactories map[string]tern.EngineFactory) tern.LocalClientFactory {
 	return func(cfg tern.LocalConfig, st storage.Storage, logger *slog.Logger) (tern.Client, error) {
 		metadata, err := serverEngineMetadata(config, cfg.Metadata, cfg.Type)
 		if err != nil {
@@ -1604,6 +1613,20 @@ func serverEngineMetadata(config *api.ServerConfig, resolved map[string]string, 
 	// leaving it out during a rolling deploy would quarantine on a deployment
 	// that has turned the quarantine off.
 	metadata["pending_drops"] = strconv.FormatBool(config.PendingDropsEnabled())
+	// The retention lets the data plane report when each copy it lists
+	// expires. An invalid retention is left out, and Validate() rejects it
+	// before startup.
+	if retention, err := config.PendingDropsRetention(); err != nil {
+		slog.Warn("pending drops retention is invalid; quarantined tables are listed without an expiry", "error", err)
+	} else {
+		metadata[tern.PendingDropsRetentionMetadataKey] = retention.String()
+	}
+	// No background cleaner runs: the control plane's drivers expire every
+	// copy it records. The key still says so, for a client that reads it.
+	metadata[tern.PendingDropsCleanupMetadataKey] = tern.PendingDropsCleanupOff
+	// What this deployment does with an expired copy a control plane
+	// recorded, which every target it executes against shares.
+	metadata[tern.PendingDropsExpiryMetadataKey] = config.PendingDropsExpiry()
 	// Server-level spirit overrides are defaults; a database's own metadata
 	// entry for the same key wins.
 	for key, value := range spiritMetadata {
@@ -1713,8 +1736,9 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 		stopDurableWebhookDispatch:     handler.StopDurableWebhookDispatch,
 		drainInProcessWebhookWork:      handler.DrainInProcessWebhookWork,
 		handler:                        handler,
-		appWebhook:                     ghClient,
-		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
+		appID:                          creds.AppID,
+		newDeliveryPoller:              handler.NewDeliveryPoller,
+		reconcileTerminalApplyOutcomes: handler.ReconcileInterruptedTerminalApplyOutcomes,
 		quotaProbes:                    []*ghclient.QuotaProbe{newQuotaProbe(serverConfig, ghClient, "default", logger)},
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
 		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
@@ -1777,7 +1801,8 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		cfg  api.GitHubAppConfig
 	}
 	entries := make([]appEntry, 0, len(appsByID))
-	var soleApp appWebhook
+	var soleAppName string
+	var soleAppID int64
 	for id, app := range appsByID {
 		entries = append(entries, appEntry{id: id, name: app.Name, cfg: app.Config})
 	}
@@ -1816,9 +1841,10 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 			ghclient.WithQuotaReserve(e.cfg.QuotaReserve))
 		clients[e.name] = appClient
 		if len(entries) == 1 {
-			// serve --tunnel points the App's webhook, which is
+			// serve --poll reads one App's delivery log, which is
 			// unambiguous only when the config names one App.
-			soleApp = appClient
+			soleAppName = e.name
+			soleAppID = e.id
 		}
 		quotaProbes = append(quotaProbes, newQuotaProbe(serverConfig, appClient, e.name, logger))
 		secretsByApp[e.name] = []byte(secret)
@@ -1859,9 +1885,11 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		stopDurableWebhookDispatch:     handler.StopDurableWebhookDispatch,
 		drainInProcessWebhookWork:      handler.DrainInProcessWebhookWork,
 		handler:                        handler,
-		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
+		reconcileTerminalApplyOutcomes: handler.ReconcileInterruptedTerminalApplyOutcomes,
 		quotaProbes:                    quotaProbes,
-		appWebhook:                     soleApp,
+		appName:                        soleAppName,
+		appID:                          soleAppID,
+		newDeliveryPoller:              handler.NewDeliveryPoller,
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
 		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil

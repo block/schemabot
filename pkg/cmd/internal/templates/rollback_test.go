@@ -3,12 +3,14 @@ package templates
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Preview and progress retain the same SQL while leaving the supplied plan intact.
@@ -23,9 +25,18 @@ func TestRollbackAndProgressPreservePlanSQL(t *testing.T) {
 			plan := &apitypes.PlanResponse{Database: "shop", DatabaseType: databaseType, Environment: "staging", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{table}}}}
 			preview := captureStdout(t, func() { WriteRollbackPlan(plan, "apply-example-85") })
 			assert.Equal(t, raw, table.DDL)
-			assert.Contains(t, ansi.Strip(preview), raw)
 			progress := FormatTableProgress(TableProgress{TableName: "INT", ChangeType: "alter", DDL: raw, Dialect: schema.DialectForDatabaseType(databaseType), Status: state.Apply.Running})
-			assert.Contains(t, ansi.Strip(progress), raw)
+			if databaseType == "custom" {
+				assert.Contains(t, ansi.Strip(preview), raw)
+				assert.Contains(t, ansi.Strip(progress), raw)
+			} else {
+				// A known dialect lays the clause out beneath the table name,
+				// each surface at its own indent.
+				name, clause, found := strings.Cut(raw, " ADD COLUMN ")
+				require.True(t, found)
+				assert.Contains(t, ansi.Strip(preview), name+"\n        ADD COLUMN "+clause)
+				assert.Contains(t, ansi.Strip(progress), name+"\n           ADD COLUMN "+clause)
+			}
 			assert.Equal(t, raw, table.DDL)
 		})
 	}
@@ -146,4 +157,49 @@ func TestWriteRejectedRollbackLabels(t *testing.T) {
 	assert.Empty(t, captureStdout(t, func() {
 		WriteRejectedRollbackLabels(&apitypes.PlanResponse{RollbackKeeps: []*apitypes.RollbackKeptChange{{Namespace: "app", Name: "status"}}})
 	}))
+}
+
+// The CLI names the tables a rollback restores from quarantine, with the
+// size each had and how long its copy is kept, before the operator confirms.
+// After the restore it names them again, and a rollback that only restored
+// tables says it is complete. Each prints nothing when nothing is restored.
+func TestWriteRollbackRestores(t *testing.T) {
+	rows, bytes := int64(1200), int64(16384)
+	expires := time.Date(2026, 12, 11, 14, 30, 22, 0, time.UTC)
+	restores := []*apitypes.RollbackRestore{
+		{Namespace: "shop", Table: "refunds", DropID: "drop_refunds", EstimatedRows: &rows, EstimatedBytes: &bytes, ExpiresAt: &expires},
+		{Namespace: "shop", Table: "notes", DropID: "drop_notes"},
+	}
+	items := "  - shop.refunds (drop_refunds) · ~1.2k rows · ~16.4 KB · kept until 2026-12-11 14:30 UTC\n" +
+		"  - shop.notes (drop_notes)\n"
+
+	output := ansi.Strip(captureStdout(t, func() {
+		WriteRollbackRestores(&apitypes.PlanResponse{RollbackRestores: restores}, "apply-xyz")
+	}))
+	assert.Equal(t, "\nRolling back apply-xyz restores these tables from quarantine with their rows, before it runs anything else:\n\n"+items, output)
+
+	output = ansi.Strip(captureStdout(t, func() { WriteRollbackRestored(restores) }))
+	assert.Equal(t, "\nRestored from quarantine with their rows:\n\n"+items, output)
+
+	output = ansi.Strip(captureStdout(t, func() { WriteRollbackRestoredOnly(restores) }))
+	assert.Equal(t, "\nRestored from quarantine with their rows:\n\n"+items+
+		"\nRollback complete: restoring these tables was all it had to do.\n", output)
+
+	output = ansi.Strip(captureStdout(t, func() {
+		WriteStoredRollbackRestores(&apitypes.PlanResponse{RollbackRestores: restores})
+	}))
+	assert.Equal(t, "\nThis rollback plan restores these tables from quarantine with their rows, before it runs anything else:\n\n"+items, output)
+
+	assert.Empty(t, captureStdout(t, func() { WriteRollbackRestores(&apitypes.PlanResponse{}, "apply-xyz") }))
+	assert.Empty(t, captureStdout(t, func() { WriteStoredRollbackRestores(&apitypes.PlanResponse{}) }))
+	assert.Empty(t, captureStdout(t, func() { WriteRollbackRestored(nil) }))
+}
+
+func TestRestoresOnly(t *testing.T) {
+	restores := []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: "drop_refunds"}}
+	alter := []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "users", ChangeType: "alter"}}}}
+
+	assert.True(t, RestoresOnly(&apitypes.PlanResponse{RollbackRestores: restores}))
+	assert.False(t, RestoresOnly(&apitypes.PlanResponse{RollbackRestores: restores, Changes: alter}), "a plan that also reverts DDL has more work")
+	assert.False(t, RestoresOnly(&apitypes.PlanResponse{}), "a plan with no restores")
 }

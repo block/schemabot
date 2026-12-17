@@ -38,7 +38,7 @@ func TestFormatProgressState_PlanetScalePhases(t *testing.T) {
 	assert.Contains(t, FormatProgressState(state.Apply.ValidatingBranch), "Validating branch")
 	assert.Contains(t, FormatProgressState(state.Apply.CreatingDeployRequest), "Creating deploy request")
 	assert.Contains(t, FormatProgressState(state.Apply.ValidatingDeployRequest), "Validating deploy request")
-	assert.Contains(t, FormatProgressState(state.Apply.Cancelled), "Cancelled")
+	assert.Contains(t, FormatProgressState(state.Apply.Cancelled), "🚫 Cancelled")
 	assert.Contains(t, FormatProgressState(state.Apply.FailedRetryable), "Retrying")
 	assert.Contains(t, FormatProgressState(state.Apply.Recovering), "Recovering")
 	assert.Contains(t, FormatProgressState(state.Apply.RunningDegraded), "Running (degraded)")
@@ -65,11 +65,11 @@ func TestWriteStatusListHasMoreFooter(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "Recent schema changes")
+	assert.Contains(t, output, "Recent applies")
 	assert.Contains(t, output, "apply-example")
 	assert.Contains(t, output, "STARTED")
 	assert.NotContains(t, output, "DURATION")
-	assert.Contains(t, output, "Showing the 20 most recent schema changes. Use --limit N to show more.")
+	assert.Contains(t, output, "Showing the 20 most recent applies. Use --limit N to show more.")
 	assert.Contains(t, output, "Use 'schemabot status <apply_id>' to view details")
 }
 
@@ -88,17 +88,17 @@ func TestWriteStatusListHasMoreFooterAtMaxLimit(t *testing.T) {
 		}},
 	}
 	first := captureStdout(t, func() { WriteStatusList(page) })
-	assert.Contains(t, first, "Showing the 1000 most recent schema changes. Add --after apply-example for the next 1000.")
+	assert.Contains(t, first, "Showing the 1000 most recent applies. Add --after apply-example for the next 1000.")
 	assert.NotContains(t, first, "Use --limit N to show more.")
 
 	page.After = "apply-previous"
 	continued := captureStdout(t, func() { WriteStatusList(page) })
-	assert.Contains(t, continued, "Showing 1 more schema changes. Add --after apply-example for the next 1000.")
+	assert.Contains(t, continued, "Showing 1 more apply. Add --after apply-example for the next 1000.")
 
 	page.FailuresOnly = true
 	page.Applies[0].State = state.Apply.Failed
 	failed := captureStdout(t, func() { WriteStatusList(page) })
-	assert.Contains(t, failed, "Showing 1 more failed schema changes. Add --after apply-example for the next 1000.")
+	assert.Contains(t, failed, "Showing 1 more failed apply. Add --after apply-example for the next 1000.")
 }
 
 // An empty page reached with --after means nothing is older than the apply it
@@ -107,13 +107,13 @@ func TestWriteStatusListEmptyContinuedPage(t *testing.T) {
 	output := captureStdout(t, func() {
 		WriteStatusList(StatusListData{Sectioned: true, Limit: 20, Last: "24h", After: "apply-oldest"})
 	})
-	assert.Contains(t, output, "No schema changes older than apply-oldest updated in the last 24h")
-	assert.NotContains(t, output, "No recent schema changes")
+	assert.Contains(t, output, "No applies older than apply-oldest updated in the last 24h")
+	assert.NotContains(t, output, "No recent applies")
 
 	failed := captureStdout(t, func() {
 		WriteStatusList(StatusListData{FailuresOnly: true, Limit: 20, After: "apply-oldest"})
 	})
-	assert.Contains(t, failed, "No failed schema changes older than apply-oldest")
+	assert.Contains(t, failed, "No failed applies older than apply-oldest")
 }
 
 func TestWriteStatusListStateSummary(t *testing.T) {
@@ -173,7 +173,7 @@ func TestWriteStatusListEmptyWithStateFilter(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "No recent schema changes in state Running")
+	assert.Contains(t, output, "No recent applies in state Running")
 }
 
 func TestWriteStatusListNoStateSummaryWhenEmpty(t *testing.T) {
@@ -428,7 +428,7 @@ func TestWriteStatusListFailedOnly(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "Recent failed schema changes")
+	assert.Contains(t, output, "Recent failed applies")
 	assert.Contains(t, output, "payments staging: Failed (github:alice; external_id=external-failed) [2026-05-28 11:00:03 UTC]")
 	assert.Contains(t, output, "billing production: Failed (https://github.com/acme/pay/pull/77; external_id=external-failed-pr) [2026-05-28 12:00:03 UTC]")
 	assert.Contains(t, output, "failed to apply schema change because duplicate column name 'status'")
@@ -471,16 +471,16 @@ func TestWriteDatabaseHistoryTable(t *testing.T) {
 	})
 
 	expected := strings.Join([]string{
-		ANSIBold + "Schema change history for orders-db" + ANSIReset,
+		ANSIBold() + "Schema change history for orders-db" + ANSIReset(),
 		"",
-		"  " + ANSIDim + "APPLY ID         ENV         STATE           STARTED         DURATION  SOURCE" + ANSIReset,
-		"  apply_abc123     staging     " + ANSIGreen + "Completed     " + ANSIReset + "  1 hour ago      15m       cli:jdoe",
-		"  apply_def456789  production  " + ANSIRed + "Failed        " + ANSIReset + "  6 hours ago     30m       github:acme/shop#42",
-		"  apply_ghi        staging     " + ANSICyan + "Running       " + ANSIReset + "  30 minutes ago  30m       cli:ops",
+		"  " + ANSIDim() + "APPLY ID         ENV         STATE           STARTED         DURATION  SOURCE" + ANSIReset(),
+		"  apply_abc123     staging     " + ANSIGreen() + "Completed     " + ANSIReset() + "  1 hour ago      15m       cli:jdoe",
+		"  apply_def456789  production  " + ANSIRed() + "Failed        " + ANSIReset() + "  6 hours ago     30m       github:acme/shop#42",
+		"  apply_ghi        staging     " + ANSICyan() + "Running       " + ANSIReset() + "  30 minutes ago  30m       cli:ops",
 		"  apply_unknown    staging     SOME_NEW_STATE  -               -         cli:ops",
 		"  apply_bare       staging     -               -               -         -",
 		"",
-		ANSIDim + "Use 'schemabot status <apply_id>' to view details" + ANSIReset,
+		ANSIDim() + "Use 'schemabot status <apply_id>' to view details" + ANSIReset(),
 		"",
 	}, "\n")
 	assert.Equal(t, expected, output)
@@ -492,7 +492,7 @@ func TestWriteDatabaseHistoryEmpty(t *testing.T) {
 	output := captureStdout(t, func() {
 		WriteDatabaseHistory(DatabaseHistoryData{Database: "new-db"})
 	})
-	assert.Equal(t, ANSIDim+"No applies recorded for database 'new-db'"+ANSIReset+"\n", output)
+	assert.Equal(t, ANSIDim()+"No applies recorded for database 'new-db'"+ANSIReset()+"\n", output)
 }
 
 // TestWriteDatabaseHistoryEmptyNamesTheEnvironment pins that a history filtered
@@ -501,7 +501,7 @@ func TestWriteDatabaseHistoryEmptyNamesTheEnvironment(t *testing.T) {
 	output := captureStdout(t, func() {
 		WriteDatabaseHistory(DatabaseHistoryData{Database: "orders", Environment: "staging"})
 	})
-	assert.Equal(t, ANSIDim+"No applies recorded for database 'orders' in staging"+ANSIReset+"\n", output)
+	assert.Equal(t, ANSIDim()+"No applies recorded for database 'orders' in staging"+ANSIReset()+"\n", output)
 }
 
 // TestWriteStatusListColoredStateCellBytes pins the colored STATE cell's
@@ -521,9 +521,9 @@ func TestWriteStatusListColoredStateCellBytes(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, ANSICyan+"Running  "+ANSIReset+"  ",
+	assert.Contains(t, output, ANSICyan()+"Running  "+ANSIReset()+"  ",
 		"a state narrower than its column is padded inside the escape, with the separator outside")
-	assert.Contains(t, output, ANSIGreen+"Completed"+ANSIReset+"  ",
+	assert.Contains(t, output, ANSIGreen()+"Completed"+ANSIReset()+"  ",
 		"the column-width state closes its escape before the separator")
 }
 
@@ -542,9 +542,9 @@ func TestWriteDatabaseHistoryAlignsMultiByteCells(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "  apply_wide   生産環境    "+ANSIGreen+"Completed"+ANSIReset+"  ",
+	assert.Contains(t, output, "  apply_wide   生産環境    "+ANSIGreen()+"Completed"+ANSIReset()+"  ",
 		"an eight-cell CJK name in a ten-cell column gets two cells of padding")
-	assert.Contains(t, output, "  apply_ascii  production  "+ANSIRed+"Failed   "+ANSIReset+"  ",
+	assert.Contains(t, output, "  apply_ascii  production  "+ANSIRed()+"Failed   "+ANSIReset()+"  ",
 		"the ASCII row pads to the same visible width, not to the CJK value's byte length")
 }
 
@@ -552,18 +552,18 @@ func TestWriteDatabaseHistoryAlignsMultiByteCells(t *testing.T) {
 // tables it resumed and how many had already finished, each under its own
 // label, and leaves out a count that is zero.
 func TestWriteStartSuccess(t *testing.T) {
-	header := ANSIBold + ANSIGreen + "▶️  Schema change resumed" + ANSIReset + "\n\n" +
+	header := ANSIBold() + ANSIGreen() + "▶️  Schema change resumed" + ANSIReset() + "\n\n" +
 		"Database:    orders\n" +
 		"Environment: staging\n"
-	footer := "\n" + ANSIDim + "Resuming from checkpoint..." + ANSIReset + "\n"
+	footer := "\n" + ANSIDim() + "Resuming from checkpoint..." + ANSIReset() + "\n"
 
 	t.Run("resumed and skipped tables", func(t *testing.T) {
 		output := captureStdout(t, func() {
 			WriteStartSuccess(StartData{Database: "orders", Environment: "staging", ApplyID: "apply-example", StartedCount: 2, SkippedCount: 1})
 		})
 		assert.Equal(t, header+
-			"Resumed:     2 table(s)\n"+
-			"Skipped:     1 table(s) (already complete)\n"+
+			"Resumed:     2 tables\n"+
+			"Skipped:     1 table (already complete)\n"+
 			footer, output)
 	})
 
@@ -571,7 +571,7 @@ func TestWriteStartSuccess(t *testing.T) {
 		output := captureStdout(t, func() {
 			WriteStartSuccess(StartData{Database: "orders", Environment: "staging", ApplyID: "apply-example", StartedCount: 3})
 		})
-		assert.Equal(t, header+"Resumed:     3 table(s)\n"+footer, output)
+		assert.Equal(t, header+"Resumed:     3 tables\n"+footer, output)
 	})
 }
 
@@ -598,6 +598,7 @@ func captureStdout(t *testing.T, fn func()) string {
 
 func TestProgressSymbol(t *testing.T) {
 	assert.Equal(t, "+ ", progressSymbol("create"))
+	assert.Equal(t, "+ ", progressSymbol("create_type"), "a created type reads as an addition")
 	assert.Equal(t, "- ", progressSymbol("drop"))
 	assert.Equal(t, "~ ", progressSymbol("alter"))
 	assert.Equal(t, "~ ", progressSymbol(""))
@@ -875,14 +876,15 @@ func TestThrottledHeaderEveryPhase(t *testing.T) {
 // comment's docs line does: the docs glyph, a readable label, and the page's
 // short path as the hyperlink text.
 func TestFormatTableProgress_ThrottleHyperlink(t *testing.T) {
+	setColors(t, true)
 	enableHyperlinks(t)
 	output := FormatThrottleReference([]TableProgress{{
 		TableName: "orders", ChangeType: "alter", Status: state.Apply.Running,
 		RowsCopied: 45000, RowsTotal: 100000, PercentComplete: 45,
 		Throttled: true, ThrottleReason: "commit-latency 120ms >= 100ms",
 	}})
-	assert.Contains(t, output, glyph.Docs+" Docs: "+ANSIBlue+ui.Link("docs/mysql.md", ui.MySQLThrottleDocURL)+ANSIReset)
-	assert.NotContains(t, output, ANSIDim, "the docs line is not dimmed")
+	assert.Contains(t, output, glyph.Docs+" Docs: "+ANSIBlue()+ui.Link("docs/mysql.md", ui.MySQLThrottleDocURL)+ANSIReset())
+	assert.NotContains(t, output, ANSIDim(), "the docs line is not dimmed")
 }
 
 func TestFormatTableProgress_InstantDDL(t *testing.T) {
@@ -1133,7 +1135,7 @@ func TestFormatTableProgress_EstimateExceededEndsLikeEveryBlock(t *testing.T) {
 
 	output := FormatTableProgress(finalizing) + FormatTableProgress(queued)
 
-	tooltip := ui.EstimateExceededTooltip + ANSIReset + "\n"
+	tooltip := ui.EstimateExceededTooltip + ANSIReset() + "\n"
 	require.Contains(t, output, tooltip)
 	assert.Contains(t, output, tooltip+"\n"+indentTable+progressSymbol("alter")+"deposits: ⏳ Queued",
 		"a blank line separates the finalizing table from the next one")
@@ -1215,28 +1217,29 @@ func everyApplyState(t *testing.T) []string {
 // terminal states (stopped, cancelled, reverted) are deliberate outcomes and
 // render orange instead, so a routine revert never reads as a failure.
 func TestStateColorsReserveRedForFailure(t *testing.T) {
+	setColors(t, true)
 	allStates := everyApplyState(t)
 	for _, s := range allStates {
 		if fn := stateColorFunc(s); fn != nil {
 			colored := fn(state.Label(s))
 			if s == state.Apply.Failed {
-				assert.Contains(t, colored, ANSIRed, "Failed must render red")
+				assert.Contains(t, colored, ANSIRed(), "Failed must render red")
 			} else {
-				assert.NotContains(t, colored, ANSIRed, "state %q must not render red — red is reserved for Failed", s)
+				assert.NotContains(t, colored, ANSIRed(), "state %q must not render red — red is reserved for Failed", s)
 			}
 		}
 		formatted := FormatProgressState(s)
 		if s == state.Apply.Failed {
-			assert.Contains(t, formatted, ANSIRed, "FormatProgressState(Failed) must render red")
+			assert.Contains(t, formatted, ANSIRed(), "FormatProgressState(Failed) must render red")
 		} else {
-			assert.NotContains(t, formatted, ANSIRed, "FormatProgressState(%q) must not render red", s)
+			assert.NotContains(t, formatted, ANSIRed(), "FormatProgressState(%q) must not render red", s)
 		}
 	}
 
 	for _, s := range []string{state.Apply.Stopped, state.Apply.Cancelled, state.Apply.Reverted} {
 		fn := stateColorFunc(s)
 		require.NotNil(t, fn, "expected color function for state %q", s)
-		assert.Contains(t, fn(state.Label(s)), ANSIOrange, "operator-halted state %q must render orange", s)
+		assert.Contains(t, fn(state.Label(s)), ANSIOrange(), "operator-halted state %q must render orange", s)
 	}
 }
 
@@ -1370,4 +1373,20 @@ func TestFormatTableProgressFailedBarOnlyAfterRowCopy(t *testing.T) {
 
 	during := FormatTableProgress(TableProgress{TableName: "orders", Status: state.Apply.Failed, PercentComplete: 40, RowsCopied: 4000})
 	assert.Contains(t, during, ui.ProgressBarFailed(40)+" "+glyph.Failed+" Failed")
+}
+
+// A completed step whose constraint SchemaBot removed after the apply failed
+// reads as added then removed, without the full bar that would read as a
+// change still on the table.
+func TestFormatTableProgress_RemovedConstraintStep(t *testing.T) {
+	output := FormatTableProgress(TableProgress{
+		TableName:          "users",
+		ChangeType:         "alter",
+		DDL:                "ALTER TABLE users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+		Status:             state.Apply.Completed,
+		ConstraintsRemoved: true,
+	})
+	assert.Contains(t, output, "↩ Constraint added, then removed")
+	assert.NotContains(t, output, "✓ Complete")
+	assert.NotContains(t, output, ui.ProgressBarComplete())
 }

@@ -58,7 +58,7 @@ func lockReleaseByIDCases(acquirer *storage.LockAcquirer) []lockReleaseByIDCase 
 			body:        releaseLockRow7,
 			wantStatus:  http.StatusConflict,
 			wantCode:    apitypes.ErrCodeLockInUse,
-			wantMessage: `lock on database "payments" was kept: apply apply-b2c3d4e5 (running) runs under it; nothing was released`,
+			wantMessage: `lock on database "payments" was kept because apply apply-b2c3d4e5 (running) runs under it, so nothing was released`,
 			wantHeld:    paymentsLock(7, owner, acquirer),
 			wantHolder:  &apitypes.LockHolder{ApplyID: "apply-b2c3d4e5", State: "running", Environment: "staging"},
 		},
@@ -70,7 +70,7 @@ func lockReleaseByIDCases(acquirer *storage.LockAcquirer) []lockReleaseByIDCase 
 			body:        releaseLockRow7,
 			wantStatus:  http.StatusConflict,
 			wantCode:    apitypes.ErrCodeLockReplaced,
-			wantMessage: `lock on database "payments" is no longer the lock this release named: it was released and taken again since; nothing was released`,
+			wantMessage: `lock on database "payments" is no longer the lock this release named because it was released and taken again since, so nothing was released`,
 			wantHeld:    paymentsLock(9, owner, acquirer),
 		},
 		{
@@ -154,7 +154,7 @@ func TestLockReleaseByIDKeepsAnotherOwnersRowAndAPinnedPlan(t *testing.T) {
 			body:        releaseLockRow7,
 			wantStatus:  http.StatusConflict,
 			wantCode:    apitypes.ErrCodeLockReplaced,
-			wantMessage: `lock on database "payments" is no longer the lock this release named: a plan was pinned to it since; nothing was released`,
+			wantMessage: `lock on database "payments" is no longer the lock this release named because a plan was pinned to it since, so nothing was released`,
 			wantHeld:    wantHeld,
 		})
 	})
@@ -171,7 +171,7 @@ func TestScopedLockReleaseByIDReportsAReplacedRowBeforeOwnership(t *testing.T) {
 		body:        releaseLockRow7,
 		wantStatus:  http.StatusConflict,
 		wantCode:    apitypes.ErrCodeLockReplaced,
-		wantMessage: `lock on database "payments" is no longer the lock this release named: it was released and taken again since; nothing was released`,
+		wantMessage: `lock on database "payments" is no longer the lock this release named because it was released and taken again since, so nothing was released`,
 		wantHeld:    paymentsLock(9, "cli:dave@laptop", teamAcquirer),
 	})
 }
@@ -211,7 +211,7 @@ func TestForceLockReleaseByIDReleasesOnlyTheRowItNames(t *testing.T) {
 			body:        forceRow7,
 			wantStatus:  http.StatusConflict,
 			wantCode:    apitypes.ErrCodeLockReplaced,
-			wantMessage: `lock on database "payments" is no longer the lock this release named: lock 9 holds it now, not lock 7; nothing was released, so look at the lock held now before releasing it`,
+			wantMessage: `lock on database "payments" is no longer the lock this release named, because lock 9 holds it now, not lock 7. Nothing was released, so look at the lock held now before releasing it`,
 			wantHeld:    paymentsLock(9, "cli:carol@desktop", nil),
 		},
 		{

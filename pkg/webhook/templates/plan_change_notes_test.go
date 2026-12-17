@@ -30,7 +30,7 @@ func TestRenderPlanComment_NotesBeneathTheirStatement(t *testing.T) {
 	})
 
 	assert.Contains(t, out, "```sql\n"+
-		"CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);\n```\n\n"+
+		"CREATE UNIQUE INDEX CONCURRENTLY events_name_key\n    ON public.events USING btree (name);\n```\n\n"+
 		glyph.Info+" Rebuilds invalid index `public.events_name_key`:\n"+
 		"- Once no build is running on it, the apply drops the invalid copy and builds it again.\n"+
 		"- The build fails while rows repeat its key (`name`).\n")

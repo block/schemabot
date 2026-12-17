@@ -170,7 +170,7 @@ func TestRenderPlanComment_UnresolvedDropOwnershipReadsAsUnresolved(t *testing.T
 
 	rendered := templates.RenderPlanComment(data)
 
-	assert.Contains(t, rendered, "ownership could not be established; see server logs")
+	assert.Contains(t, rendered, "ownership could not be established. See server logs")
 	assert.Contains(t, rendered, "▶️ **To apply**")
 }
 
@@ -469,6 +469,33 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NUL
 	statements, err = taskStatementsOnTable(task, ref)
 	require.NoError(t, err)
 	assert.Empty(t, statements, "a set stored in another environment")
+}
+
+// A set that adds a column of its new type to an existing table is stored
+// under its first new table, or, when it creates none, under its first
+// altered table. Each altered table is attributed only the statements that add
+// its columns, so another pull request that later drops one of those columns
+// is matched against the set that added it.
+func TestTaskStatementsOnTable_ReadsTheTablesASetAlters(t *testing.T) {
+	const set = `CREATE TYPE app.order_status AS ENUM ('new', 'paid');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+ALTER TABLE app.customers ADD COLUMN last_status app.order_status;`
+	task := &storage.Task{
+		TaskIdentifier: "task_set", Database: "shop", DatabaseType: storage.DatabaseTypePostgres,
+		Environment: "staging", TableName: "orders", DDL: set,
+	}
+	ref := storage.TableRef{Database: "shop", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging"}
+
+	ref.TableName = "customers"
+	statements, err := taskStatementsOnTable(task, ref)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE app.customers ADD COLUMN last_status app.order_status"}, statements)
+
+	ref.TableName = "orders"
+	statements, err = taskStatementsOnTable(task, ref)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL)"}, statements,
+		"the new table is not attributed the existing table's column")
 }
 
 // Outside a set, a task is attributed to its own table only, with its whole

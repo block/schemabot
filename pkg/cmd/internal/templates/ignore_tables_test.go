@@ -2,6 +2,7 @@ package templates
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -18,7 +19,7 @@ func TestWriteExemptTablesNamesTheConfigKey(t *testing.T) {
 			Namespace: "app",
 			Tables:    []string{"flyway_schema_history", "legacy_audit_log"},
 			Reason:    apitypes.ExemptReasonIgnoreTables,
-		}})
+		}}, "staging")
 	})
 	assert.Contains(t, output, "Tables in app excluded by ignore_tables: flyway_schema_history, legacy_audit_log")
 }
@@ -31,10 +32,43 @@ func TestWriteExemptTablesCountsTablesPastTheListLimit(t *testing.T) {
 		names[i] = fmt.Sprintf("orders_archive_2025_%02d", i)
 	}
 	output := captureStdout(t, func() {
-		WriteExemptTables([]*apitypes.ExemptTablesResponse{{Namespace: "app", Tables: names, Reason: "archive naming"}})
+		WriteExemptTables([]*apitypes.ExemptTablesResponse{{Namespace: "app", Tables: names, Reason: "archive naming"}}, "staging")
 	})
 	assert.Contains(t, output, "orders_archive_2025_49, and 10 more\n")
 	assert.NotContains(t, output, "orders_archive_2025_50")
+}
+
+// Shard schemas that ignore the same table share one line in the CLI, worded
+// as the PR comment words it, so the two surfaces list the same namespaces.
+func TestWriteExemptTablesSharesOneLineAcrossIdenticalNamespaces(t *testing.T) {
+	var cliGroups []*apitypes.ExemptTablesResponse
+	var prGroups []webhooktemplates.ExemptTablesData
+	for i := 1; i <= 4; i++ {
+		ns := fmt.Sprintf("app_%d", i)
+		cliGroups = append(cliGroups, &apitypes.ExemptTablesResponse{Namespace: ns, Tables: []string{"schema_versions"}, Reason: apitypes.ExemptReasonIgnoreTables})
+		prGroups = append(prGroups, webhooktemplates.ExemptTablesData{Namespace: ns, Tables: []string{"schema_versions"}, Reason: apitypes.ExemptReasonIgnoreTables})
+	}
+	cli := captureStdout(t, func() { WriteExemptTables(cliGroups, "staging") })
+	pr := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Database: "testapp", Environment: "staging", IsMySQL: true, ExemptTables: prGroups,
+	})
+	assert.Equal(t, 1, strings.Count(cli, "Tables in "))
+	assert.Contains(t, cli, "Tables in 4 namespaces (app_1, app_2, app_3, and 1 more) excluded by ignore_tables: schema_versions\n")
+	assert.Contains(t, pr, "Tables in 4 namespaces (`app_1`, `app_2`, `app_3`, and 1 more) excluded by `ignore_tables`: `schema_versions`\n")
+	assert.Contains(t, cli, "\n   Namespaces: app_1, app_2, app_3, app_4\n", "the namespaces the line counts are listed beneath it")
+}
+
+// Namespaces SchemaBot no longer manages keep a line each in the CLI, as on the
+// PR comment, since each line ends with the way forward for its own namespace.
+func TestWriteExemptTablesKeepsUnmanagedNamespacesApart(t *testing.T) {
+	groups := []*apitypes.ExemptTablesResponse{
+		{Namespace: "ns1", Tables: []string{"orders"}, Reason: "unmanaged namespace"},
+		{Namespace: "ns2", Tables: []string{"orders"}, Reason: "unmanaged namespace"},
+	}
+	cli := captureStdout(t, func() { WriteExemptTables(groups, "staging") })
+	assert.Contains(t, cli, `Restore "ns1/"`)
+	assert.Contains(t, cli, `Restore "ns2/"`)
+	assert.NotContains(t, cli, "2 namespaces")
 }
 
 // The CLI and the PR comment give an exemption's reason in the same words,
@@ -47,7 +81,7 @@ func TestExemptTablesReasonReadsTheSameOnBothSurfaces(t *testing.T) {
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			cli := captureStdout(t, func() {
-				WriteExemptTables([]*apitypes.ExemptTablesResponse{{Namespace: "app", Tables: []string{"t1"}, Reason: tc.reason}})
+				WriteExemptTables([]*apitypes.ExemptTablesResponse{{Namespace: "app", Tables: []string{"t1"}, Reason: tc.reason}}, "staging")
 			})
 			pr := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
 				Database: "testapp", Environment: "staging", IsMySQL: true,

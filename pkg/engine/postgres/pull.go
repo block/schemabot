@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/spirit/pkg/utils"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 
@@ -54,12 +55,14 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		return nil, fmt.Errorf("pull PostgreSQL schema: request is required")
 	}
 	if req.GetCatalogDetail() != ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_BASIC {
-		return nil, fmt.Errorf("pull PostgreSQL database %q: catalog detail %q is unsupported; use basic", e.pullDatabase, req.GetCatalogDetail())
+		return nil, &engine.PlanRefusedError{Err: engine.OperatorErrorf(
+			fmt.Errorf("pull PostgreSQL database %q: catalog detail %q is unsupported", e.pullDatabase, req.GetCatalogDetail()),
+			"PostgreSQL pulls support only basic catalog detail. Pull again with basic catalog detail, which is the default")}
 	}
 	if e.pullCredentials == nil || e.pullCredentials.DSN == "" {
 		return nil, fmt.Errorf("pull PostgreSQL database %q: DSN credentials are required", e.pullDatabase)
 	}
-	pool, closePool, err := openTargetPool(ctx, e.pullCredentials)
+	pool, closePool, err := openTargetPoolWithLimit(ctx, e.pullCredentials, pullMaxConns(req))
 	if err != nil {
 		return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 	}
@@ -146,9 +149,28 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		response.TableCount += int32(len(pulled.Tables))
 	}
 	if err := errors.Join(renderErrors...); err != nil {
-		return nil, fmt.Errorf("pull PostgreSQL database %q refused incomplete baseline: %w", e.pullDatabase, err)
+		return nil, incompleteBaselineError(fmt.Errorf("pull PostgreSQL database %q refused incomplete baseline: %w", e.pullDatabase, err), renderErrors)
 	}
 	return response, nil
+}
+
+// incompleteBaselineError answers a pull that would leave tables out of the
+// baseline it returns. When every left-out table has a shape a schema file
+// cannot describe, every retry meets the same tables, so it is a refusal: it
+// names each table with its reason and the request field that returns the
+// rest. A renderer or parser failure, or any other error, is the engine's own
+// failure and stays one.
+func incompleteBaselineError(err error, refusals []error) error {
+	tables := make([]engine.UnrepresentableTable, 0, len(refusals))
+	for _, refused := range refusals {
+		var refusal *tableRefusal
+		if !errors.As(refused, &refusal) || !refusal.describesShape() {
+			return err
+		}
+		tables = append(tables, engine.UnrepresentableTable{Namespace: refusal.namespace, Table: refusal.table, Reason: refusal.reason})
+	}
+	unrepresentable := &engine.UnrepresentableTablesError{Tables: tables, Err: err}
+	return unrepresentable.Refusal(func(namespace string) string { return namespace })
 }
 
 // baselinePolicy says which live tables a rendered baseline must carry and
@@ -200,7 +222,7 @@ var pulledBaseline = baselinePolicy{
 	refuseInheritance:  true,
 	includeRowSecurity: true,
 	includeForeignKeys: true,
-	unwrittenKeyRemedy: "on a table the pull cannot write, such as one an extension owns; remove the key",
+	unwrittenKeyRemedy: "on a table the pull cannot write, such as one an extension owns. Remove the key",
 }
 
 // rollbackBaseline is read only by a rollback re-plan, which manages the
@@ -229,7 +251,7 @@ func rollbackBaseline(declared, rowSecurityDeclared map[string]bool, ignored eng
 		skipUndeclaredArchiveTables: true,
 		declaredTables:              declared,
 		ignoredTables:               ignored,
-		unwrittenKeyRemedy:          "on a table without a schema file, such as one an extension owns or one the repository ignores; declare that table in a schema file or remove the key",
+		unwrittenKeyRemedy:          "on a table without a schema file, such as one an extension owns or one the repository ignores. Declare that table in a schema file or remove the key",
 	}
 }
 
@@ -240,10 +262,26 @@ func (p baselinePolicy) exclusionReason(table string) string {
 	if p.ignoredTables.Withholds(table) {
 		return engine.ExemptReasonIgnoreTables
 	}
-	if p.skipUndeclaredArchiveTables && !p.declaredTables[table] && engine.IsArchiveTable(table) {
+	if p.skipUndeclaredArchiveTables && !p.declaredTables[table] && utils.IsArchiveTable(table) {
 		return engine.ExemptReasonArchiveNaming
 	}
 	return ""
+}
+
+// minPullConns is the fewest connections a pull can run on: pg-sprite proves
+// session affinity on a second connection while it opens the pool.
+const minPullConns = 2
+
+// pullMaxConns is the pool size a pull's caller asked for, raised to the
+// fewest the pull can run on, or zero when the caller set no limit. The
+// introspection concurrency follows the pool's size, so the pull never holds
+// more connections than this.
+func pullMaxConns(req *ternv1.PullSchemaRequest) int32 {
+	limit := req.GetMaxConnections()
+	if limit == 0 {
+		return 0
+	}
+	return int32(max(limit, minPullConns))
 }
 
 // baselineIntrospectionConcurrency caps how many tables a baseline render
@@ -282,6 +320,22 @@ func (r *tableRefusal) Error() string {
 }
 
 func (r *tableRefusal) Unwrap() error { return r.cause }
+
+// errInheritedTable is the cause of a refusal of a table that inherits from a
+// parent, which the pull refuses on its own before rendering.
+var errInheritedTable = errors.New("table inheritance")
+
+// describesShape reports whether the refusal is one of the table shapes a
+// schema file cannot describe, which every retry meets the same way. Any other
+// refusal wraps a renderer or parser failure, which is the engine's own fault
+// and is not answered as a refusal.
+func (r *tableRefusal) describesShape() bool {
+	if errors.Is(r.cause, errInheritedTable) || errors.Is(r.cause, errUnwrittenReferencingTable) {
+		return true
+	}
+	_, verdict := schemadiff.RenderRefusal(r.cause)
+	return verdict
+}
 
 // skippedTables turns a namespace's refusals into the tables a skipping pull
 // reports, in name order. Every refusal a render records is a tableRefusal,
@@ -428,7 +482,7 @@ func unwrittenIncomingForeignKeys(ctx context.Context, pool *pgxpool.Pool, names
 		name := foreignKeyName(namespace, fk)
 		switch {
 		case fk.Schema != namespace:
-			unwritten = append(unwritten, name+" (in another schema; a schema file cannot reference it)")
+			unwritten = append(unwritten, name+" (in another schema, which a schema file cannot reference)")
 		case written[fk.Table]:
 			// The key is declared in its referencing table's file, which this pull writes.
 		default:
@@ -437,7 +491,7 @@ func unwrittenIncomingForeignKeys(ctx context.Context, pool *pgxpool.Pool, names
 				return nil, err
 			}
 			if partition {
-				unwritten = append(unwritten, name+" (on a partition; declare the key on the partitioned parent)")
+				unwritten = append(unwritten, name+" (on a partition, so declare the key on the partitioned parent)")
 			} else {
 				unwritten = append(unwritten, name+" ("+remedy+")")
 			}
@@ -506,14 +560,16 @@ func renderPostgresTable(ctx context.Context, pool *pgxpool.Pool, namespace, tab
 func pullNamespaces(ctx context.Context, pool *pgxpool.Pool, requested string) ([]string, error) {
 	if requested != "" {
 		if schema.IsReservedPullNamespaceForDialect(schema.DialectPostgres, requested) {
-			return nil, fmt.Errorf("schema %q is reserved and cannot be pulled", requested)
+			cause := fmt.Errorf("schema %q is reserved and cannot be pulled", requested)
+			return nil, &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+				"%s. Pull a schema of your own, or pull without a namespace to get every schema", cause)}
 		}
 		var exists bool
 		if err := pool.QueryRow(ctx, postgresSchemaExists, requested).Scan(&exists); err != nil {
 			return nil, fmt.Errorf("check PostgreSQL schema %q exists: %w", requested, err)
 		}
 		if !exists {
-			return nil, fmt.Errorf("schema %q does not exist", requested)
+			return nil, missingNamespaceRefusal(ctx, pool, requested)
 		}
 		return []string{requested}, nil
 	}
@@ -538,6 +594,34 @@ func pullNamespaces(ctx context.Context, pool *pgxpool.Pool, requested string) (
 	return namespaces, nil
 }
 
+// missingNamespaceRefusal refuses a requested namespace that does not exist
+// and names the schemas the pull can read, so the caller picks one rather than
+// retrying a name that is refused every time. The refusal carries a
+// MissingNamespaceError, so a caller that maps namespaces can reword it.
+func missingNamespaceRefusal(ctx context.Context, pool *pgxpool.Pool, requested string) error {
+	missing := &engine.MissingNamespaceError{Namespace: requested}
+	available, err := pullNamespaces(ctx, pool, "")
+	if err != nil {
+		slog.Warn("PostgreSQL pull could not list the schemas it can pull; the refusal of the requested namespace will not name them",
+			"namespace", requested, "error", err)
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(missing,
+			"schema %q does not exist. Pull again without a namespace to get every schema", requested)}
+	}
+	missing.Available = available
+	if len(available) == 0 {
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(missing,
+			"schema %q does not exist, and the database has no schema SchemaBot can pull", requested)}
+	}
+	listed := available
+	more := ""
+	if len(available) > engine.MissingNamespaceListed {
+		listed = available[:engine.MissingNamespaceListed]
+		more = fmt.Sprintf(", and %d more", len(available)-engine.MissingNamespaceListed)
+	}
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(missing,
+		"schema %q does not exist. Pull one of %s%s, or pull without a namespace to get every schema", requested, strings.Join(listed, ", "), more)}
+}
+
 // inheritsFromAParent reports whether the table is a child of classic table
 // inheritance. A partition also has a pg_inherits row, and it is not one.
 func inheritsFromAParent(ctx context.Context, pool *pgxpool.Pool, namespace, table string) (bool, error) {
@@ -556,6 +640,7 @@ func inheritanceRefusal(namespace, table string) *tableRefusal {
 		namespace: namespace, table: table,
 		detail: "carries objects the declarative format does not represent: table inheritance",
 		reason: "schema files cannot describe its table inheritance",
+		cause:  errInheritedTable,
 	}
 }
 

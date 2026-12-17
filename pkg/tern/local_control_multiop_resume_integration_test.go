@@ -552,7 +552,7 @@ func TestLocalClient_OperationStopAgainstEveryCompletedTargetSettlesTasksNotPare
 		"a stop that finds every target completed must settle, not error, under the operation lease")
 	require.NotNil(t, resp)
 	assert.True(t, resp.Accepted, "the settle resolves the stop as accepted")
-	assert.Equal(t, int64(2), resp.SkippedCount)
+	assert.Equal(t, int64(1), resp.SkippedCount, "both steps alter users on one member: one finished table")
 
 	for _, task := range f.tasks {
 		assert.Equal(t, state.Task.Completed, f.taskState(t, task),

@@ -29,6 +29,24 @@ func TestEveryCheckBlockReasonIsClassified(t *testing.T) {
 	}
 }
 
+// A failing aggregate Check Run is titled "Plan failed" unless its block names
+// another title, and only the quota wait does: nothing failed there, so the
+// title says what the check waits for. A block that set its own title would
+// change the headline of every check it posts, so it fails here first.
+func TestOnlyTheQuotaWaitNamesItsOwnCheckTitle(t *testing.T) {
+	t.Parallel()
+
+	require.NotEmpty(t, allCheckBlockReasons)
+	for _, block := range allCheckBlockReasons {
+		if block.blockingReason == checkstate.BlockGitHubQuotaReserved {
+			assert.Equal(t, "Waiting for the GitHub quota to reset", block.checkTitle())
+			continue
+		}
+		assert.Empty(t, block.title, "block %q must keep the default title", block.blockingReason)
+		assert.Equal(t, "Plan failed", block.checkTitle(), "block %q", block.blockingReason)
+	}
+}
+
 // The registry above is only complete if it lists every block the package
 // declares, so the declarations themselves are the source of truth for the
 // test rather than a list someone has to remember to extend.

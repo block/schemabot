@@ -90,6 +90,9 @@ func TestCommand(t *testing.T) {
 	SetRoute(Flag{"--profile", "bad\nname"}, Flag{"--context", "west"})
 	assert.Equal(t, "acme schemabot progress apply-1 --context west", Command("progress", "apply-1"),
 		"a value with a control character has no shell spelling and is left out")
+	SetRoute(Flag{"--profile", "a\u202eb"}, Flag{"--context", "west"})
+	assert.Equal(t, "acme schemabot progress apply-1 --context west", Command("progress", "apply-1"),
+		"a value with a bidi control would print reordered, so it is left out")
 
 	SetRoute()
 	assert.Equal(t, "acme schemabot progress apply-1", Command("progress", "apply-1"), "an empty route clears it")
@@ -131,4 +134,31 @@ func TestRenderFlag_ShellRoundTrip(t *testing.T) {
 			assert.Equal(t, want, words)
 		})
 	}
+}
+
+// A message that names the environment a run was routed to reads it from the
+// recorded route, under whichever spelling the route recorded.
+func TestRouteValue(t *testing.T) {
+	t.Cleanup(func() { route.Store(nil) })
+
+	route.Store(nil)
+	_, ok := RouteValue("-e")
+	assert.False(t, ok, "no route records nothing")
+
+	SetRoute(Flag{"--profile", "prod"})
+	_, ok = RouteValue("-e")
+	assert.False(t, ok, "a route without the flag records nothing")
+
+	SetRoute(Flag{"--profile", "prod"}, Flag{"-e", "development"})
+	value, ok := RouteValue("-e")
+	assert.True(t, ok)
+	assert.Equal(t, "development", value)
+	value, ok = RouteValue("--environment")
+	assert.True(t, ok, "either spelling asks for the same flag")
+	assert.Equal(t, "development", value)
+
+	SetRoute(Flag{"--environment", "staging"})
+	value, ok = RouteValue("-e")
+	assert.True(t, ok, "a recorded long spelling answers the short one")
+	assert.Equal(t, "staging", value)
 }

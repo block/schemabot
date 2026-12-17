@@ -61,7 +61,7 @@ func TestRenderApplyStatusComment_PostgresDialect(t *testing.T) {
 				}},
 			})
 
-			assert.Contains(t, out, "ALTER TABLE users ADD COLUMN payload jsonb;")
+			assert.Contains(t, out, "ALTER TABLE users\n    ADD COLUMN payload jsonb;")
 			assert.NotContains(t, out, "ALTER TABLE `users`", "identifiers must not gain MySQL backtick quoting")
 		})
 	}
@@ -83,6 +83,6 @@ func TestRenderApplySummaryComment_PostgresDialect(t *testing.T) {
 		}},
 	})
 
-	assert.Contains(t, out, "ALTER TABLE users ADD COLUMN payload jsonb;")
+	assert.Contains(t, out, "ALTER TABLE users\n    ADD COLUMN payload jsonb;")
 	assert.NotContains(t, out, "ALTER TABLE `users`", "identifiers must not gain MySQL backtick quoting")
 }

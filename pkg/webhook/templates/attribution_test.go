@@ -238,6 +238,41 @@ func TestUndoesAttributedWork(t *testing.T) {
 			want:    false,
 		},
 		{
+			name: "postgres: dropping an index added by hand beside the owner's NOT NULL",
+			// SET NOT NULL runs through a CHECK helper, whose expression
+			// reads its column without naming it.
+			parser: postgres,
+			owner: []string{
+				"ALTER TABLE events ADD CONSTRAINT events_note_not_null CHECK (note IS NOT NULL) NOT VALID",
+				"ALTER TABLE events VALIDATE CONSTRAINT events_note_not_null",
+				"ALTER TABLE events ALTER COLUMN note SET NOT NULL",
+				"ALTER TABLE events DROP CONSTRAINT events_note_not_null",
+			},
+			planned: "DROP INDEX CONCURRENTLY events_note_idx",
+			want:    false,
+		},
+		{
+			name:    "postgres: dropping the constraint the owner only validated",
+			parser:  postgres,
+			owner:   []string{"ALTER TABLE orders VALIDATE CONSTRAINT orders_customer_fk"},
+			planned: "ALTER TABLE orders DROP CONSTRAINT orders_customer_fk",
+			want:    true,
+		},
+		{
+			name:    "postgres: dropping a constraint added by hand beside the owner's check",
+			parser:  postgres,
+			owner:   []string{"ALTER TABLE events ADD CONSTRAINT events_id_positive CHECK (id > 0)"},
+			planned: "ALTER TABLE events DROP CONSTRAINT events_note_short",
+			want:    false,
+		},
+		{
+			name:    "postgres: retyping a column beside the owner's check",
+			parser:  postgres,
+			owner:   []string{"ALTER TABLE events ADD CONSTRAINT events_id_positive CHECK (id > 0)"},
+			planned: "ALTER TABLE events ALTER COLUMN id TYPE numeric",
+			want:    true,
+		},
+		{
 			name:    "postgres: dropping the column the owner added",
 			parser:  postgres,
 			owner:   []string{"ALTER TABLE events ADD COLUMN payload jsonb"},
@@ -270,6 +305,72 @@ func TestUndoesAttributedWork(t *testing.T) {
 	})
 }
 
+// The note under an attributed finding ends in the remedy that fits whose
+// work it is. A PR in this repository reaches this branch once it merges, so
+// the note says to wait for it and merge the base branch in. A PR in another
+// repository never does, so the note says to bring its change into this
+// PR's schema files. A lookup that failed names no PR, so the note says to
+// plan again rather than wait for one.
+func TestRenderPlanComment_AttributionDisclosureFitsEachKindOfNote(t *testing.T) {
+	const (
+		sameRepository  = "wait for the named PR to merge, then merge the base branch into this branch"
+		otherRepository = "Merging the base branch does not bring that change in, so if this PR does not mean to change that work, add it to this PR's schema files and plan again"
+		unresolved      = "Where ownership could not be established, SchemaBot could not check whether another open PR applied that change. Plan again to retry the lookup"
+	)
+	for _, tt := range []struct {
+		name  string
+		owner AttributedChangeData
+		want  string
+	}{
+		{"a PR in this repository", AttributedChangeData{Table: "events", Repository: "acme/orders", PullRequest: 190}, sameRepository},
+		{"a PR in another repository", AttributedChangeData{Table: "events", Repository: "acme/billing", PullRequest: 7}, otherRepository},
+		{"an owner the lookup could not establish", AttributedChangeData{Table: "events", Unresolved: true}, unresolved},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := unsafeConsentPlan("staging")
+			data.Repository = "acme/orders"
+			data.Changes = []KeyspaceChangeData{{Keyspace: "orders", Statements: []string{"ALTER TABLE `events` DROP COLUMN `payload`"}}}
+			data.UnsafeChanges = []UnsafeChangeData{{Table: "events", Reason: "DROP COLUMN discards the column's data", DDL: "ALTER TABLE `events` DROP COLUMN `payload`"}}
+			data.AttributedChanges = []AttributedChangeData{tt.owner}
+			out := RenderPlanComment(*data)
+
+			for _, remedy := range []string{sameRepository, otherRepository, unresolved} {
+				if remedy == tt.want {
+					assert.Equal(t, 1, strings.Count(out, remedy), "the note's own remedy renders once")
+					continue
+				}
+				assert.NotContains(t, out, remedy, "a remedy for another kind of note stays out")
+			}
+		})
+	}
+}
+
+// A plan whose findings name a PR in this repository and a PR in another one
+// renders both remedies, each scoped to its own PRs: merging the base branch
+// is offered only for the PR in this repository.
+func TestRenderPlanComment_AttributionDisclosureScopesEachRemedyInAMixedPlan(t *testing.T) {
+	data := unsafeConsentPlan("staging")
+	data.Repository = "acme/orders"
+	data.Changes = []KeyspaceChangeData{{Keyspace: "orders", Statements: []string{
+		"ALTER TABLE `events` DROP COLUMN `payload`",
+		"ALTER TABLE `ledger` DROP COLUMN `memo`",
+	}}}
+	data.UnsafeChanges = []UnsafeChangeData{
+		{Table: "events", Reason: "DROP COLUMN discards the column's data", DDL: "ALTER TABLE `events` DROP COLUMN `payload`"},
+		{Table: "ledger", Reason: "DROP COLUMN discards the column's data", DDL: "ALTER TABLE `ledger` DROP COLUMN `memo`"},
+	}
+	data.AttributedChanges = []AttributedChangeData{
+		{Table: "events", Repository: "acme/orders", PullRequest: 190},
+		{Table: "ledger", Repository: "acme/billing", PullRequest: 7},
+	}
+	out := RenderPlanComment(*data)
+
+	assert.Equal(t, 1, strings.Count(out, "Each open PR from this repository named above applied its change"),
+		"the base-branch remedy names only this repository's PRs")
+	assert.Equal(t, 1, strings.Count(out, "A PR named above from another repository applied its change"))
+	assert.NotContains(t, out, "Each open PR named above", "no remedy claims every named PR")
+}
+
 // Two pull requests change the same table: an open one adds an index, and
 // this one renames a column and drops that index. Only the finding that undoes
 // the other pull request's index carries its attribution; the rename is this
@@ -300,7 +401,7 @@ func TestRenderPlanComment_AttributionRidesOnlyOnFindingsThatUndoTheOwnersWork(t
 	assert.Contains(t, out, "`events`: DROP INDEX removes the index (changed by open PR [#190](https://github.com/acme/orders/pull/190))\n")
 	assert.Contains(t, out, "`events`: DROP COLUMN discards the column's data\n", "the rename is this PR's own change")
 	assert.Equal(t, 1, strings.Count(out, "(changed by open PR"))
-	assert.Contains(t, out, "a change another PR applied before merging shows up here as one to undo")
+	assert.Contains(t, out, "If this PR does not mean to change that work, wait for the named PR to merge")
 	assert.NotContains(t, out, "Check before applying", "the attribution rides on the finding that undoes the other PR's index")
 }
 
@@ -323,7 +424,7 @@ func TestRenderPlanComment_AttributionWithNoMatchingFindingKeepsItsSection(t *te
 	out := RenderPlanComment(*data)
 
 	assert.NotContains(t, out, "(changed by open PR")
-	assert.NotContains(t, out, "shows up here as one to undo", "no finding carries a note to explain")
+	assert.NotContains(t, out, "wait for the named PR to merge", "no finding carries a note to explain")
 	assert.Contains(t, out, "**Check before applying**: 1 destructive change SchemaBot cannot attribute to this PR")
 }
 

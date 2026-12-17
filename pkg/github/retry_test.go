@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -49,6 +50,8 @@ func TestIsGitHubUnavailableClassification(t *testing.T) {
 		{name: "secondary rate limit clears within seconds", err: &gh.AbuseRateLimitError{RetryAfter: &retryAfter}, want: true},
 		{name: "wrapped 502", err: fmt.Errorf("fetch file: %w", ghErrorResponse(http.StatusBadGateway, "")), want: true},
 		{name: "context deadline exceeded", err: context.DeadlineExceeded, want: true},
+		{name: "connection dropped before the answer", err: &url.Error{Op: "Get", URL: "https://api.github.com/repos/o/r/pulls/1", Err: io.EOF}, want: true},
+		{name: "answer cut off partway", err: fmt.Errorf("decode response: %w", io.ErrUnexpectedEOF), want: true},
 		{name: "plain error", err: errors.New("something else"), want: false},
 	}
 

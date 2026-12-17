@@ -1667,9 +1667,9 @@ func TestE2EPRFileCapPublishesFailingAggregatesNamingTheCap(t *testing.T) {
 					assert.Equal(t, checkStatusCompleted, cr.Status)
 					assert.Equal(t, checkConclusionFailure, cr.Conclusion)
 					assert.Equal(t, "abc123", cr.HeadSHA)
-					assert.Contains(t, cr.Output.Summary, "more files than GitHub will report for a single pull request",
+					assert.Contains(t, cr.Output.Summary, prFileCapExceededSentence,
 						"the check must name the cap that stopped the plan")
-					assert.Contains(t, cr.Output.Summary, "smaller PR",
+					assert.Contains(t, cr.Output.Summary, prFileCapSplitAdvice,
 						"the check must tell the author how to get a plan")
 				case <-time.After(webhookIntegrationCheckRunDeadline):
 					require.FailNow(t, fmt.Sprintf("timed out waiting for failing aggregate check run %d/2, seen: %v", i+1, seen))

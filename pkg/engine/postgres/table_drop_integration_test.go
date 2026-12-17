@@ -3,12 +3,15 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
 	"testing"
 
 	"github.com/block/spirit/pkg/utils"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -117,7 +120,7 @@ func TestEngineApplyRefusesATableDropWhoseTableChangedAfterReview(t *testing.T) 
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.False(t, outcomes[0].Retryable, "a retry would meet the same changed table")
-	assert.Contains(t, outcomes[0].ErrorMessage, `the object the planned drop on "legacy_users" removes changed after planning; re-plan against the current schema`)
+	assert.Contains(t, outcomes[0].ErrorMessage, `the object the planned drop on "legacy_users" removes changed after planning. Re-plan against the current schema`)
 	assert.True(t, testutil.PostgresTableExists(t, db, "public", "legacy_users"), "the changed table must be left in place")
 }
 
@@ -196,7 +199,7 @@ func TestEnginePlanBlocksATableDropTheRoleCannotRun(t *testing.T) {
 	changes := planUndeclared(t, limitedRoleDSN(t, dsn, "table_drop_privilege_plan")).Changes[0].TableChanges
 	require.Len(t, changes, 1)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-	assert.Contains(t, changes[0].ModeReason, "the engine role cannot drop it, because only the table's owner can drop a table")
+	assert.Contains(t, changes[0].ModeReason, "The engine role cannot drop it, because only the table's owner can drop a table")
 	assert.Contains(t, changes[0].ModeReason, `provision with: GRANT "app_owner" TO "drop_limited"`, "the provisioning statement grants the owner's access to the engine role")
 }
 
@@ -216,7 +219,7 @@ func TestEngineApplyRefusesATableDropTheRoleCannotRun(t *testing.T) {
 	outcomes := applyPlannedSteps(t, New(), limitedRoleDSN(t, dsn, "table_drop_privilege"), result)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
-	assert.Contains(t, outcomes[0].ErrorMessage, `provision with: GRANT "app_owner" TO "drop_limited"`)
+	assert.Contains(t, outcomes[0].ErrorMessage, `Provision with: GRANT "app_owner" TO "drop_limited"`)
 	assert.Equal(t, "1", outcomes[0].Metadata["steps_total"], "the refused drop reports the one step it would have run")
 	assert.True(t, testutil.PostgresTableExists(t, db, "public", "legacy_users"))
 }
@@ -306,9 +309,10 @@ func TestEngineApplyDropsATableWhoseLastReferenceThePlanDrops(t *testing.T) {
 
 // An operator deletes the schema file of a table while a kept table's file
 // still declares a foreign key that references it: the key unchanged,
-// replaced under its name, or new. The kept table references the table once
-// the plan's other steps run, so PostgreSQL would refuse its drop, and the
-// plan blocks the drop and names the file to change instead.
+// replaced under its name, or new, in a file with or without row security.
+// The kept table references the table once the plan's other steps run, so
+// PostgreSQL would refuse its drop, and the plan blocks the drop and names
+// the file to change instead.
 func TestEnginePlanBlocksATableDropADeclaredForeignKeyReferences(t *testing.T) {
 	for _, tt := range []struct{ name, live, orders string }{
 		{
@@ -325,6 +329,21 @@ func TestEnginePlanBlocksATableDropADeclaredForeignKeyReferences(t *testing.T) {
 			name:   "the key is new",
 			live:   "CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint)",
 			orders: "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint REFERENCES users (id))",
+		},
+		{
+			name: "a row security file creates the table with the key",
+			orders: `CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint REFERENCES users (id));
+				ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON orders FOR SELECT USING (true);`,
+		},
+		{
+			name: "a row security file adds the key to a live table with the same row security",
+			live: `CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint);
+				ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON public.orders FOR SELECT USING (true)`,
+			orders: `CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint REFERENCES users (id));
+				ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON orders FOR SELECT USING (true);`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -347,7 +366,36 @@ func TestEnginePlanBlocksATableDropADeclaredForeignKeyReferences(t *testing.T) {
 			}
 			require.NotNil(t, usersDrop, "the undeclared table is planned as a drop")
 			assert.Equal(t, engine.ExecutionModeBlocked, usersDrop.ExecutionMode)
-			assert.Contains(t, usersDrop.ModeReason, `the schema file of table "orders" declares a foreign key that references it, so PostgreSQL refuses to drop it`)
+			assert.Contains(t, usersDrop.ModeReason, `The schema file of table "orders" declares a foreign key that references it, so PostgreSQL refuses to drop it`)
 		})
 	}
+}
+
+// The cleanup lock's connections are prepared the way the apply's pool
+// prepares its own: the pool's hook before each connect and its hook after
+// it both run, so the lock's session carries the same lock and statement
+// bounds and the same startup settings as the pool the move runs on.
+func TestLockDBPreparesConnectionsAsTheApplyPoolDoes(t *testing.T) {
+	dsn, _ := testutil.StartSharedPostgres(t, "table_drop_lock_db")
+	cfg, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	cfg.BeforeConnect = func(_ context.Context, cc *pgx.ConnConfig) error {
+		cc.RuntimeParams["application_name"] = "pending-drops-lock"
+		return nil
+	}
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET lock_timeout = '1234ms'")
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	lockDB := openLockDB(pool)
+	defer utils.CloseAndLog(lockDB)
+	var applicationName, lockTimeout string
+	require.NoError(t, lockDB.QueryRowContext(t.Context(),
+		"SELECT current_setting('application_name'), current_setting('lock_timeout')").Scan(&applicationName, &lockTimeout))
+	assert.Equal(t, "pending-drops-lock", applicationName)
+	assert.Equal(t, "1234ms", lockTimeout)
 }

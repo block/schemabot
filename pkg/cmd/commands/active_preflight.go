@@ -3,6 +3,7 @@ package commands
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
@@ -16,14 +17,16 @@ import (
 // change already in progress, when check reports one. Every active state is
 // refused, as the server refuses a new apply while any non-terminal apply holds
 // the target, so the operator learns it before the plan, prompt and lock rather
-// than after. showLoading controls the spinner, which JSON output suppresses.
+// than after. The spinner and the guidance are written for a person, so JSON
+// output writes neither: the refusal is an ActiveSchemaChangeError that names
+// the holder, which the command's JSON error report prints in their place.
 //
 // A preflight that fails is not a refusal: the server guards the same conflict
 // when the apply is created, so the command goes on, and the failure is logged
 // so the operator can see the check did not run.
-func refuseActiveSchemaChange(database, environment string, showLoading bool, check func() (*client.ActiveSchemaChange, error)) error {
+func refuseActiveSchemaChange(database, environment string, output OutputFormat, check func() (*client.ActiveSchemaChange, error)) error {
 	var active *client.ActiveSchemaChange
-	err := withLoading("Checking active schema changes...", showLoading, func() error {
+	err := withLoading("Checking active schema changes...", output != OutputFormatJSON, func() error {
 		var checkErr error
 		active, checkErr = check()
 		return checkErr
@@ -51,6 +54,14 @@ func refuseActiveSchemaChange(database, environment string, showLoading bool, ch
 	default:
 		stateMsg = heldByStateMessage(active.State)
 	}
+	applyID := ui.TerminalSafeLine(active.ApplyID)
+	if output == OutputFormatJSON {
+		return &ActiveSchemaChangeError{
+			Summary: fmt.Sprintf("schema change already in progress: %s (%s) holds %s in %s; apply is refused until it finishes. Watch it: %s",
+				applyID, strings.ToLower(state.Label(state.NormalizeState(ui.TerminalSafeLine(active.State)))), database, environment,
+				templates.ControlCommand("progress", applyID, environment)),
+		}
+	}
 	fmt.Println()
 	fmt.Println("⏳ Schema Change In Progress")
 	fmt.Println()
@@ -59,7 +70,6 @@ func refuseActiveSchemaChange(database, environment string, showLoading bool, ch
 	fmt.Println()
 	fmt.Println(stateMsg)
 	fmt.Println()
-	applyID := ui.TerminalSafeLine(active.ApplyID)
 	if state.IsState(active.State, state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover) {
 		fmt.Printf("To trigger cutover:  %s\n", templates.ControlCommand("cutover", applyID, environment))
 	}

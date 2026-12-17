@@ -43,20 +43,9 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	if err != nil {
 		return err
 	}
-	// --json leaves no room for a prompt, and a cancel cannot be resumed, so
-	// the operator's approval has to arrive as a flag.
-	if cmd.JSON && !cmd.AutoApprove {
-		return fmt.Errorf("cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply %s permanently", cmd.ApplyID)
-	}
-
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
 	if err != nil {
-		return fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
+		return err
 	}
 	populateControlDisplayFields(&cmd.Database, result)
 
@@ -78,8 +67,30 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 
 	// Cancellation is permanent and non-resumable; require explicit confirmation
 	// unless auto-approved. The server is the source of truth for which remaining
-	// (non-terminal, or stopped) states are cancellable.
+	// (non-terminal, or stopped) states are cancellable. A step the engine
+	// reports it cannot interrupt is refused before the question, since a
+	// "yes" would only get the same decline; an auto-approved cancel is still
+	// sent and gets the engine's answer when it arrives.
 	if !cmd.AutoApprove {
+		if reason := cancelDeclinedNow(result); reason != "" {
+			if cmd.JSON {
+				return cmd.writeDeclinedNowAck(curState, reason)
+			}
+			templates.WriteCancelNotSent(templates.CancelNotSentData{
+				Database:    cmd.Database,
+				Environment: cmd.Environment,
+				ApplyID:     cmd.ApplyID,
+				Reason:      reason,
+			})
+			return cancelNotCarriedOut()
+		}
+		// --json leaves no room for a prompt, and a cancel cannot be resumed,
+		// so the operator's approval has to arrive as a flag. This comes after
+		// the decline check, so the flag is never asked for a cancel the step
+		// would decline.
+		if cmd.JSON {
+			return fmt.Errorf("cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply %s permanently", cmd.ApplyID)
+		}
 		fmt.Printf("About to permanently cancel the schema change for %s (state: %s).\n",
 			formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment), ui.TerminalSafeLine(curState))
 		confirmed, err := confirmAction(
@@ -202,6 +213,25 @@ func (cmd *CancelCmd) writeSettledAck(before string, settled cancelSettlement, l
 	return nil
 }
 
+// writeDeclinedNowAck prints, for --json, a cancel that was not sent because
+// the step running now declines a cancel. It reads the same as a cancel the
+// step declined after it was sent: the schema change keeps running, and
+// nothing is left pending.
+func (cmd *CancelCmd) writeDeclinedNowAck(applyState, reason string) error {
+	if err := writeJSON(controlAck{
+		Operation:   cancelOperation,
+		ApplyID:     cmd.ApplyID,
+		Database:    cmd.Database,
+		Environment: cmd.Environment,
+		Outcome:     controlOutcomeDeclined,
+		State:       applyState,
+		Reason:      reason,
+	}); err != nil {
+		return err
+	}
+	return cancelNotCarriedOut()
+}
+
 // cancelNotCarriedOut is the status of a cancel that leaves the schema change
 // running: the operator did not confirm it, or the engine declined it. The
 // command has already said which, so the status is all that is left to
@@ -209,6 +239,48 @@ func (cmd *CancelCmd) writeSettledAck(before string, settled cancelSettlement, l
 // cancelled one.
 func cancelNotCarriedOut() error {
 	return &ExitCodeError{Code: 1, Err: ErrSilent}
+}
+
+// cancelDeclinedNow returns the reason the engine gives for declining a
+// cancel of the step running now, or "" when a cancel could act. It answers
+// only for an apply with at most one operation still running: the progress
+// response merges its operations' metadata, so with several running, one
+// operation's decline says nothing about whether the cancel can end another.
+// It also answers "" while any step has not started, or reports a status the
+// CLI does not recognize: a declined cancel then stays pending and ends the
+// schema change before the next step starts, so the cancel still acts.
+func cancelDeclinedNow(progress *apitypes.ProgressResponse) string {
+	reason := progress.Metadata[apitypes.CancelDeclineMetadataKey]
+	if reason == "" {
+		return ""
+	}
+	running := 0
+	for _, op := range progress.Operations {
+		if !state.IsTerminalApplyState(op.State) {
+			running++
+		}
+	}
+	if running > 1 {
+		return ""
+	}
+	if stepMayStillStart(progress.Tables) {
+		return ""
+	}
+	return reason
+}
+
+// stepMayStillStart reports whether any step has not started yet, or reports
+// a status the CLI cannot place, in which case it may not have.
+func stepMayStillStart(tables []*apitypes.TableProgressResponse) bool {
+	for _, table := range tables {
+		if !state.RecognizedTaskStatus(table.Status) {
+			return true
+		}
+		if state.NormalizeTaskStatus(table.Status) == state.Task.Pending {
+			return true
+		}
+	}
+	return false
 }
 
 // cancelOperation is the control operation name the progress API reports a
@@ -313,7 +385,7 @@ func (cmd *CancelCmd) awaitEnd(ep string, matcher cancelRequestMatcher) (cancelS
 			if ctx.Err() != nil {
 				return last, nil
 			}
-			return last, fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
+			return last, applyNotFoundOr(cmd.ApplyID, err)
 		}
 		last = cancelSettlement{request: matcher.match(progress.ControlRequest(cancelOperation))}
 		if applyHasEnded(progress.State) {

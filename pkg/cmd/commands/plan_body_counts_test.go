@@ -28,7 +28,7 @@ func TestWritePlanBody_CountsATableOncePerNamespace(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "📋 Plan: 2 tables to alter", "%s", out)
 }
 
@@ -51,7 +51,7 @@ func TestWritePlanBody_CountsWhatADivergentShardAdds(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "📋 Plan: 1 table to create, 1 table to alter", "%s", out)
 	assert.Contains(t, out, "ADD COLUMN email", "the divergent shard's statement is shown, so it is counted")
 }
@@ -68,7 +68,7 @@ func TestWritePlanBody_FinalizeOnlyPlanIsNotClean(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.NotContains(t, out, "No schema changes detected", "%s", out)
 	assert.Contains(t, out, "payments", "%s", out)
 	assert.Contains(t, out, "~ Finalized by the engine once every shard's DDL has landed", "%s", out)
@@ -93,7 +93,7 @@ func TestWritePlanBody_VSchemaChangingKeyspaceWithDDLShowsTheVSchemaChange(t *te
 		}},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "── payments ──\n\n     ~ VSchema:", "%s", out)
 	assert.Contains(t, out, `"refunds": {"column_vindexes"`, "%s", out)
 	assert.Contains(t, out, "     + refunds", "%s", out)
@@ -115,7 +115,7 @@ func TestWritePlanBody_DatabaseLevelFinalizeBesideDDLShowsOnlyTheDDL(t *testing.
 		}},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "+ refunds", "%s", out)
 	assert.NotContains(t, out, "Finalized by the engine", "%s", out)
 	assert.Contains(t, out, "📋 Plan: 1 table to create\n", "%s", out)
@@ -139,7 +139,7 @@ func TestWritePlanBody_GeneratedVSchemaChangeShowsOnlyTheDDL(t *testing.T) {
 		}},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "── payments ──\n\n     + refunds", "%s", out)
 	assert.NotContains(t, out, "Finalized by the engine", "%s", out)
 	assert.Contains(t, out, "📋 Plan: 1 table to create\n", "%s", out)

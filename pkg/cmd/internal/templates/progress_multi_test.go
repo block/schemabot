@@ -42,7 +42,7 @@ func TestWriteProgressMultiDeploymentRendersAggregateAndSections(t *testing.T) {
 	assert.Contains(t, output, "Deployments:")
 	assert.Contains(t, output, "1 completed · 1 halted · 1 failed")
 	assert.Contains(t, output, "First failure: region-b — duplicate column name 'region'")
-	assert.True(t, strings.HasSuffix(output, presentation.RetryLabel+":\n  "+ANSICyan+"schemabot apply -s <schema_dir> -e staging"+ANSIReset+"\n"),
+	assert.True(t, strings.HasSuffix(output, presentation.RetryLabel+":\n  "+ANSICyan()+"schemabot apply -s <schema_dir> -e staging"+ANSIReset()+"\n"),
 		"the one next command closes the output:\n%s", output)
 	assert.NotContains(t, output, "schemabot stop", "a failed apply refuses stop, so none is offered")
 	assertLess(t, output, "✅ region-a — completed", "❌ region-b — failed")
@@ -103,9 +103,9 @@ func TestWriteProgressMultiDeploymentResumingOffersNoStart(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "State:        "+ANSICyan+"resuming")
+	assert.Contains(t, output, "State:        "+ANSICyan()+"resuming")
 	assert.Contains(t, output, "Targets:      2 resuming")
-	assert.Contains(t, output, "~ users: "+ANSICyan+"🔄 Resuming..."+ANSIReset+"\n")
+	assert.Contains(t, output, "~ users: "+ANSICyan()+"🔄 Resuming..."+ANSIReset()+"\n")
 	assert.Contains(t, output, "COLUMN `region`", "the table keeps its DDL")
 	assert.Contains(t, output, "~ accounts: ⏳ Queued\n", "a table that never started is not resumed, so it stays queued")
 	assert.NotContains(t, output, "stopped")
@@ -132,7 +132,7 @@ func TestWriteProgressMultiDeploymentResumingSingleTargetSections(t *testing.T) 
 		})
 	})
 
-	assert.Equal(t, 2, strings.Count(output, "~ users: "+ANSICyan+"🔄 Resuming..."+ANSIReset+"\n"), output)
+	assert.Equal(t, 2, strings.Count(output, "~ users: "+ANSICyan()+"🔄 Resuming..."+ANSIReset()+"\n"), output)
 	assert.NotContains(t, output, "Stopped at")
 	assert.NotContains(t, output, "57 / 100")
 	assert.NotContains(t, output, "schemabot start")
@@ -157,7 +157,7 @@ func TestWriteProgressMultiDeploymentResumingKeepsFinishedTargets(t *testing.T) 
 		})
 	})
 
-	assert.Contains(t, output, "~ users: "+ANSICyan+"🔄 Resuming..."+ANSIReset+" · 1 complete\n")
+	assert.Contains(t, output, "~ users: "+ANSICyan()+"🔄 Resuming..."+ANSIReset()+" · 1 complete\n")
 	assert.NotContains(t, output, "40 / 100")
 }
 
@@ -382,9 +382,9 @@ func TestWriteProgressMultiTargetRollupIsMemberScoped(t *testing.T) {
 	})
 
 	// The copying table leads the one already complete.
-	assertLess(t, output, "users_002", ANSIBold+"target testapp-002"+ANSIReset+"\n")
-	assertLess(t, output, ANSIBold+"target testapp-002"+ANSIReset+"\n", "users_001")
-	assertLess(t, output, "users_001", ANSIBold+"target testapp-001"+ANSIReset+"\n")
+	assertLess(t, output, "users_002", ANSIBold()+"target testapp-002"+ANSIReset()+"\n")
+	assertLess(t, output, ANSIBold()+"target testapp-002"+ANSIReset()+"\n", "users_001")
+	assertLess(t, output, "users_001", ANSIBold()+"target testapp-001"+ANSIReset()+"\n")
 	assert.Equal(t, 1, strings.Count(output, "users_001:"))
 	assert.Equal(t, 1, strings.Count(output, "users_002:"))
 	assert.NotContains(t, output, "remote-apply-001", "a healthy target's apply ID is not lifted into the rollup")

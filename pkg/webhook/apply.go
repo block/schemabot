@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -392,22 +393,26 @@ func planetScaleDisplay(ctx context.Context, stor storage.Storage, apply *storag
 // databaseFallback is used as a task's namespace when the task has none, so the
 // single-deployment and per-deployment builders render table identities the same
 // way. shardsByTable (keyed by shardCommentTableKey on the raw namespace) supplies
-// each table's per-shard breakdown when present.
+// each table's per-shard breakdown when present. A task that runs several
+// statements as one step, such as tables created together in one transaction,
+// renders one row per statement, each named for the object its statement
+// changes, so the comment names and counts every table the step created.
 func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shardsByTable map[string][]*storage.Task) []templates.TableProgressData {
 	if len(tasks) == 0 {
 		return nil
 	}
+	shownStatuses := presentation.ShardedTableStatuses(commentShardedRows(tasks, shardsByTable))
 	out := make([]templates.TableProgressData, 0, len(tasks))
-	for _, t := range tasks {
+	for i, t := range tasks {
 		ns := t.Namespace
 		if ns == "" {
 			ns = databaseFallback
 		}
-		out = append(out, templates.TableProgressData{
+		row := templates.TableProgressData{
 			Namespace:           ns,
 			TableName:           t.TableName,
 			DDL:                 t.DDL,
-			Status:              string(t.State),
+			Status:              shownStatuses[i],
 			RowsCopied:          t.RowsCopied,
 			RowsTotal:           t.RowsTotal,
 			EstimatedBytes:      t.EstimatedBytes,
@@ -419,13 +424,32 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Throttled:           t.Throttled,
 			ThrottleReason:      t.ThrottleReason,
 			IsInstant:           t.IsInstant,
+			ConstraintsRemoved:  t.ConstraintsRemoved,
 			ChangeType:          t.DDLAction,
 			Started:             t.StartedAt != nil,
 			ErrorMessage:        t.ErrorMessage,
 			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
-		})
+			Quarantine:          quarantinedCopyOf(t, shardsByTable[shardCommentTableKey(t.ApplyOperationID, t.Namespace, t.TableName)]),
+		}
+		out = append(out, rowsPerStatement(t, row)...)
 	}
 	return out
+}
+
+// rowsPerStatement is a task's rows in the comment: one per statement for a
+// set of new objects, as templates.RowsPerStatement splits it, and the task's
+// single row otherwise.
+func rowsPerStatement(t *storage.Task, row templates.TableProgressData) []templates.TableProgressData {
+	if t.Shard != "" {
+		return []templates.TableProgressData{row}
+	}
+	rows, err := templates.RowsPerStatement(t.DatabaseType, t.TableName, row)
+	if err != nil {
+		slog.Warn("comment renders a task as one row: its DDL could not be read as one row per statement",
+			append(t.LogAttrs(), "error", err)...)
+		return []templates.TableProgressData{row}
+	}
+	return rows
 }
 
 // shardProgressForTable returns the per-shard summary rows for a table, sorted by
@@ -449,10 +473,36 @@ func shardProgressForTable(shardsByTable map[string][]*storage.Task, applyOperat
 
 			ChecksumRowsChecked: r.ChecksumRowsChecked,
 			ChecksumRowsTotal:   r.ChecksumRowsTotal,
+			Throttled:           r.Throttled,
+			ThrottleReason:      r.ThrottleReason,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Shard < out[j].Shard })
 	return out
+}
+
+// commentShardedRows is each task as presentation.ShardedTableStatuses reads
+// it, with its persisted shard rows, scoped by its apply operation and
+// namespace like shardCommentTableKey so two deployments that share a
+// keyspace name keep their shards apart. The comment's rows carry no plan
+// shard count, so the keyspace's listed shards decide whether every shard is
+// known to have reported.
+func commentShardedRows(tasks []*storage.Task, shardsByTable map[string][]*storage.Task) []presentation.ShardedTableRow {
+	rows := make([]presentation.ShardedTableRow, len(tasks))
+	for i, t := range tasks {
+		shards := shardsByTable[shardCommentTableKey(t.ApplyOperationID, t.Namespace, t.TableName)]
+		row := presentation.ShardedTableRow{
+			Scope:         shardCommentTableKey(t.ApplyOperationID, t.Namespace, ""),
+			Status:        string(t.State),
+			ShardNames:    make([]string, len(shards)),
+			ShardStatuses: make([]string, len(shards)),
+		}
+		for j, sh := range shards {
+			row.ShardNames[j], row.ShardStatuses[j] = sh.Shard, string(sh.State)
+		}
+		rows[i] = row
+	}
+	return rows
 }
 
 // shardCommentTableKey keys the per-table shard map for the PR comment. It scopes

@@ -2,6 +2,7 @@ package tern
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 
@@ -22,6 +23,7 @@ type namespaceCaptureEngine struct {
 	planResult     *engine.PlanResult
 	progressResult *engine.ProgressResult
 	pullRequest    *ternv1.PullSchemaRequest
+	pullErr        error
 }
 
 func (e *namespaceCaptureEngine) Name() string { return "postgres" }
@@ -45,6 +47,9 @@ func (e *namespaceCaptureEngine) Progress(context.Context, *engine.ProgressReque
 
 func (e *namespaceCaptureEngine) PullSchema(_ context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
 	e.pullRequest = req
+	if e.pullErr != nil {
+		return nil, e.pullErr
+	}
 	return &ternv1.PullSchemaResponse{
 		Namespaces: map[string]*ternv1.PulledNamespace{req.GetNamespace(): {Tables: map[string]string{"users.sql": "CREATE TABLE users (id bigint);"}}},
 	}, nil
@@ -113,6 +118,35 @@ func TestPostgresPullRemapsRequestedAndDiscoveredNamespace(t *testing.T) {
 
 // The namespaces of the whole import reach the engine by their physical
 // names too, so the engine's managed set holds the schemas it reads.
+// A pull whose namespace maps through a schema override to a schema that does
+// not exist on the target is refused with the fix that applies to the
+// override: create the mapped schema or correct the override. The engine's own
+// suggestions name physical schemas and a namespace-less pull, and neither
+// resolves a request this target can only route through its overrides.
+func TestPostgresPullRefusesAMissingMappedSchemaWithTheOverrideFix(t *testing.T) {
+	for _, namespace := range []string{"svc", ""} {
+		t.Run("namespace="+namespace, func(t *testing.T) {
+			fake := &namespaceCaptureEngine{pullErr: &engine.PlanRefusedError{Err: engine.OperatorErrorf(
+				&engine.MissingNamespaceError{Namespace: "svc-database-qa", Available: []string{"public"}},
+				`schema "svc-database-qa" does not exist. Pull one of public, or pull without a namespace to get every schema`)}}
+			client := postgresOverrideClient(fake)
+
+			response, err := client.pullSchemaFromEngine(t.Context(), &ternv1.PullSchemaRequest{Namespace: namespace})
+			assert.Nil(t, response)
+			refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+			require.True(t, ok, "the pull is refused, not failed: %v", err)
+			text, _ := refusal.AuthoredText()
+			assert.Equal(t, `namespace "svc" maps through the target's schema overrides to a schema that does not exist on the target. `+
+				`Create the mapped schema on the target, or correct the schema override for "svc" in the server config; the server log names the schema`, text)
+			assert.NotContains(t, text, "svc-database-qa", "the physical schema stays server configuration")
+			_, namesPhysical := engine.CallerMissingNamespace(err)
+			assert.False(t, namesPhysical, "no answer is built from the engine's physical schema names")
+			_, kept := errors.AsType[*engine.MissingNamespaceError](err)
+			assert.True(t, kept, "the engine's error stays in the chain")
+		})
+	}
+}
+
 func TestPostgresPullRemapsImportNamespaces(t *testing.T) {
 	fake := &namespaceCaptureEngine{}
 	client := postgresOverrideClient(fake)
@@ -122,7 +156,52 @@ func TestPostgresPullRemapsImportNamespaces(t *testing.T) {
 	assert.Equal(t, []string{"svc-database-qa"}, fake.pullRequest.ImportNamespaces)
 
 	_, err = client.pullSchemaFromEngine(t.Context(), &ternv1.PullSchemaRequest{Namespace: "svc", ImportNamespaces: []string{"svc", "other"}})
-	require.ErrorContains(t, err, `target does not authorize namespace "other"`)
+	assert.Equal(t, `namespace "other" is not one this target serves. Pull "svc" instead`, pullRefusalText(t, err))
+}
+
+// A pull of a namespace the target's schema override does not map, such as a
+// typo, is refused naming the namespace the target serves, since every retry
+// meets the same override.
+func TestPostgresPullRefusesANamespaceTheOverrideDoesNotMap(t *testing.T) {
+	fake := &namespaceCaptureEngine{}
+	client := postgresOverrideClient(fake)
+
+	response, err := client.pullSchemaFromEngine(t.Context(), &ternv1.PullSchemaRequest{Namespace: "svcc"})
+	assert.Nil(t, response)
+	assert.Equal(t, `namespace "svcc" is not one this target serves. Pull "svc" instead`, pullRefusalText(t, err))
+	assert.Nil(t, fake.pullRequest, "nothing is read from the target")
+	missing, ok := errors.AsType[*engine.MissingNamespaceError](err)
+	require.True(t, ok, "the refusal names the namespace as one the target does not have: %v", err)
+	assert.Equal(t, &engine.MissingNamespaceError{Namespace: "svcc", Available: []string{"svc"}}, missing)
+}
+
+// A pull refused for tables a schema file cannot describe names each table
+// in the namespace the caller asked for, not the physical schema the engine
+// read through the override.
+func TestPostgresPullNamesUnrepresentableTablesInTheCanonicalNamespace(t *testing.T) {
+	unrepresentable := &engine.UnrepresentableTablesError{
+		Tables: []engine.UnrepresentableTable{{Namespace: "svc-database-qa", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"}},
+		Err:    errors.New(`pull PostgreSQL database "app" refused incomplete baseline`),
+	}
+	fake := &namespaceCaptureEngine{pullErr: unrepresentable.Refusal(func(namespace string) string { return namespace })}
+	client := postgresOverrideClient(fake)
+
+	_, err := client.pullSchemaFromEngine(t.Context(), &ternv1.PullSchemaRequest{Namespace: "svc"})
+	text := pullRefusalText(t, err)
+	assert.Equal(t, "1 table cannot be described by a schema file, so the pull returns nothing rather than part of the database: "+
+		"svc.audit_log (unlogged tables cannot be rendered as a desired schema). "+
+		"Pull again with skip_unrepresentable_tables to get every other table, with these listed in skipped_tables", text)
+	assert.NotContains(t, text, "svc-database-qa")
+}
+
+// pullRefusalText returns the text a pull refusal answers its caller with,
+// failing the test when err is not a refusal.
+func pullRefusalText(t *testing.T, err error) string {
+	t.Helper()
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	require.True(t, ok, "the pull is refused, not failed: %v", err)
+	text, _ := refusal.AuthoredText()
+	return text
 }
 
 func TestPostgresSchemaOverrideRejectsUnmappedCanonicalNamespace(t *testing.T) {

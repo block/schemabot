@@ -179,14 +179,24 @@ func TestAggregateApplicableEnvironmentScope(t *testing.T) {
 // way the reserve does, except reads made for a check publication.
 type refuseSchemaReadsOutsidePublication struct {
 	refused atomic.Int64
+	// resetAt is the reset every refusal names. Zero names an hour from the
+	// refusal.
+	resetAt time.Time
+	// lifted makes the transport send every read, as the reserve does once
+	// the quota has reset.
+	lifted atomic.Bool
 }
 
 func (rt *refuseSchemaReadsOutsidePublication) RoundTrip(req *http.Request) (*http.Response, error) {
 	schemaRead := req.Method == http.MethodGet &&
 		(strings.Contains(req.URL.Path, "/contents/") || strings.Contains(req.URL.Path, "/git/trees/") || strings.Contains(req.URL.Path, "/git/blobs/"))
-	if schemaRead && !ghclient.CheckPublicationReads(req.Context()) {
+	if schemaRead && !ghclient.CheckPublicationReads(req.Context()) && !rt.lifted.Load() {
 		rt.refused.Add(1)
-		return nil, &ghclient.QuotaReservedError{Operation: req.URL.Path, Remaining: 50, Reserve: 100, ResetAt: time.Now().Add(time.Hour)}
+		resetAt := rt.resetAt
+		if resetAt.IsZero() {
+			resetAt = time.Now().Add(time.Hour)
+		}
+		return nil, &ghclient.QuotaReservedError{Operation: req.URL.Path, Remaining: 50, Reserve: 100, ResetAt: resetAt}
 	}
 	return http.DefaultTransport.RoundTrip(req)
 }

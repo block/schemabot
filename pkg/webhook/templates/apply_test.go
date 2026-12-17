@@ -8,14 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
-	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func withTemplateTimestamp(t *testing.T, timestamp string) {
@@ -80,7 +80,7 @@ func TestRenderApplyBlockedByCLILockUsesValidUnlockCommand(t *testing.T) {
 		assert.Contains(t, rendered, "Ask the lock holder to run `schemabot unlock -d example-db` from their CLI",
 			"the holder's own CLI unlock addresses its server directly and takes no tenant")
 	})
-	assert.Contains(t, rendered, "**Locked by**: `cli:testuser`")
+	assert.Contains(t, rendered, "**Locked by**: `testuser` from the CLI")
 	assert.NotContains(t, rendered, "example.local",
 		"the lock owner's machine is internal detail and stays out of PR markdown")
 }
@@ -453,8 +453,8 @@ func TestRenderApplyStatusComment_Throttled(t *testing.T) {
 
 	data.Tables[0].ThrottleReason = "commit-latency 112.4ms >= `100ms` [gradual]"
 	escapedWithTip := RenderApplyStatusComment(data)
-	assert.Contains(t, escapedWithTip, "- ℹ️ _Throttled: commit-latency 112.4ms >= \\`100ms\\` \\[gradual\\] · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_",
-		"a recognized reason is escaped before its tip is appended")
+	assert.Contains(t, escapedWithTip, "- ℹ️ _Throttled: commit-latency 112.4ms >= `100ms` \\[gradual\\] · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_",
+		"a recognized reason keeps its code span and escapes the prose around it before its tip is appended")
 
 	data.Tables[0].ThrottleReason = ""
 	noReason := RenderApplyStatusComment(data)
@@ -469,8 +469,13 @@ func TestRenderApplyStatusComment_Throttled(t *testing.T) {
 	data.Tables[0].Throttled = true
 	data.Tables[0].ThrottleReason = "signal_a 1_000ms >= `500ms` [gradual]"
 	escaped := RenderApplyStatusComment(data)
-	assert.Contains(t, escaped, "- ℹ️ _Throttled: signal_a 1_000ms >= \\`500ms\\` \\[gradual\\]_",
-		"markdown delimiters in an unrecognized reason are escaped and render with no tip; an underscore inside a word cannot end the italic span, so it is left as written")
+	assert.Contains(t, escaped, "- ℹ️ _Throttled: signal_a 1_000ms >= `500ms` \\[gradual\\]_",
+		"markdown delimiters outside the code span in an unrecognized reason are escaped and render with no tip; an underscore inside a word cannot end the italic span, so it is left as written")
+
+	data.Tables[0].ThrottleReason = "lag on `users`\n# heading `x"
+	folded := RenderApplyStatusComment(data)
+	assert.Contains(t, folded, "- ℹ️ _Throttled: lag on `users` # heading \\`x_",
+		"a reason is folded onto one line, so its # is mid-line text that opens no heading, and a backtick that closes no span is escaped as prose")
 
 	data.Tables[0].ThrottleReason = "lag_ held by @octocat and &#64;hubot"
 	mention := RenderApplyStatusComment(data)
@@ -916,11 +921,11 @@ func TestRenderApplyStatusComment_ShardSummary(t *testing.T) {
 		Tables: []TableProgressData{{TableName: "orders", Status: "running", PercentComplete: 70, Shards: many}},
 	})
 	// Past the inline limit only failures, the slowest copiers and the shards
-	// working past the copy are named; the heading counts the rest.
+	// working past the copy are named; the heading counts the rest, the shard
+	// waiting for the cutover among them.
 	assert.Contains(t, collapsed, "- Shards: 13 (2 copying, 1 waiting for cutover, 1 queued, 9 complete)\n"+
 		"  - ◉ `slow1`: 12%\n"+
-		"  - ◉ `fast1`: 80%\n"+
-		"  - ● `ready1`: waiting for cutover\n\n")
+		"  - ◉ `fast1`: 80%\n\n")
 
 	// A table waiting on its deploy request, or reverting, is still in flight,
 	// so it lists its shards too.
@@ -2030,6 +2035,22 @@ func TestApplyStatusFromProgress(t *testing.T) {
 	assert.Equal(t, state.Task.WaitingForCutover, data.Tables[1].Status)
 }
 
+// A table whose constraints SchemaBot removed keeps that mark when the
+// progress response becomes the PR comment's data.
+func TestApplyStatusFromProgress_CarriesConstraintsRemoved(t *testing.T) {
+	data := ApplyStatusFromProgress(&apitypes.ProgressResponse{
+		State: state.Apply.Failed,
+		Tables: []*apitypes.TableProgressResponse{
+			{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true},
+			{TableName: "sessions", Status: state.Task.Completed},
+		},
+	}, "")
+
+	require.Len(t, data.Tables, 2)
+	assert.True(t, data.Tables[0].ConstraintsRemoved)
+	assert.False(t, data.Tables[1].ConstraintsRemoved)
+}
+
 func TestPreviewCommentApplyProgress(t *testing.T) {
 	result := PreviewCommentApplyProgress()
 
@@ -2170,13 +2191,12 @@ func TestSummaryEntryReadsAFinishedCopyAsDone(t *testing.T) {
 		{status: state.Task.Cancelled, want: "**`users`** — Cancelled at 100.00%"},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
-			var sb strings.Builder
-			writeSummaryTableEntry(&sb, schema.DialectMySQL, TableProgressData{
+			heading := summaryTableHeading(TableProgressData{
 				TableName: "users", Status: tc.status,
 				RowsCopied: 3_261_100_506, RowsTotal: 3_291_032_158, PercentComplete: 100,
-			}, true, false, nil)
-			assert.Contains(t, sb.String(), tc.want)
-			assert.NotContains(t, sb.String(), "99.09%")
+			}, true, false)
+			assert.Contains(t, heading, tc.want)
+			assert.NotContains(t, heading, "99.09%")
 		})
 	}
 }
@@ -2272,7 +2292,7 @@ func TestRenderApplySummaryComment_Cancelled(t *testing.T) {
 		RequestedBy:  "aparajon",
 		State:        state.Apply.Cancelled,
 		Engine:       "PlanetScale",
-		ErrorMessage: "Concurrent index build cancelled; invalid index \"public\".\"orders_ref_idx\" was removed",
+		ErrorMessage: "Concurrent index build cancelled. Invalid index \"public\".\"orders_ref_idx\" was removed",
 		Tables: []TableProgressData{
 			{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_user_id` (`user_id`)", Status: "cancelled"},
 		},
@@ -2283,7 +2303,7 @@ func TestRenderApplySummaryComment_Cancelled(t *testing.T) {
 	assert.Contains(t, result, "## 🚫 Schema Change Cancelled")
 	assert.Contains(t, result, "cannot be resumed")
 	assert.Contains(t, result, "Open a new schema change")
-	assert.Contains(t, result, "Concurrent index build cancelled; invalid index &#34;public&#34;.&#34;orders_ref_idx&#34; was removed")
+	assert.Contains(t, result, "Concurrent index build cancelled. Invalid index `public`.`orders_ref_idx` was removed")
 	assert.NotContains(t, result, "schemabot start", "a cancelled change is permanent — no resume affordance")
 }
 
@@ -2500,7 +2520,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.NotContains(t, result, "500 Internal Server Error",
 			"raw error text must never render in PR markdown")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
@@ -2549,7 +2569,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
 			"retry command must be inside a fenced code block immediately after the retry copy")
 	})
@@ -2601,6 +2621,62 @@ func TestRenderApplyBlockedByStalePriorEnvCheck(t *testing.T) {
 	assert.Contains(t, result, "apply `staging`")
 	assert.NotContains(t, result, "could not find a completed")
 	assert.NotContains(t, result, "Retry the apply command")
+}
+
+func TestRenderApplyBlockedByPriorEnvNotOnHead(t *testing.T) {
+	result := RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
+		"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12",
+		ApplyRetry("production", "", ApplyCommandOptions{}))
+
+	assert.Contains(t, result, "⏳ Apply Blocked")
+	assert.Contains(t, result, "`orders`")
+	assert.Contains(t, result, "The `SchemaBot (staging)` check last ran on commit `0123456`. It has not run on the latest commit `abcdef1` yet.")
+	assert.Contains(t, result, "Wait for the `SchemaBot (staging)` check on `abcdef1` to finish. Then retry:")
+	assert.Contains(t, result, "schemabot apply -e production")
+	assert.NotContains(t, result, "schemabot plan",
+		"the check on the latest commit is already on its way, so a manual plan is not the next step")
+	assert.NotContains(t, result, "could not find a completed")
+}
+
+// A prior-environment block asks the operator to send their command again once
+// the prior environment is ready. On a PR that changes several databases an
+// unscoped retry is refused as ambiguous, and one without the operator's
+// options would run with defaults they did not choose, so every such block
+// retries the command scoped and optioned as it was sent. --allow-unsafe is
+// not copied: the consent clause asks the operator to type it again.
+func TestPriorEnvBlocksRetryTheCommandAsSent(t *testing.T) {
+	opts := ApplyCommandOptions{Target: "us-east-1", AllowUnsafe: true, DeferCutover: true}
+	renderers := map[string]func(RetryCommand) string{
+		"prior environment in progress": func(r RetryCommand) string {
+			return RenderApplyBlockedByPriorEnvInProgress("orders", "production", "staging", r)
+		},
+		"prior environment stopped": func(r RetryCommand) string {
+			return RenderApplyBlockedByStoppedPriorEnvApply("orders", "production", "staging", r)
+		},
+		"prior environment check not on the latest commit": func(r RetryCommand) string {
+			return RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
+				"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12", r)
+		},
+	}
+	for name, render := range renderers {
+		t.Run(name+": apply", func(t *testing.T) {
+			result := render(ApplyRetry("production", "orders", opts))
+			assert.Contains(t, result, "retry with `--allow-unsafe` to confirm unsafe changes:\n")
+			assert.Contains(t, result, "```\nschemabot apply -e production -d orders --target us-east-1 --defer-cutover\n```")
+			assert.NotContains(t, result, "schemabot apply -e production --allow-unsafe")
+		})
+		t.Run(name+": apply-confirm", func(t *testing.T) {
+			result := render(ApplyConfirmRetry("production", "orders", ApplyCommandOptions{Target: "us-east-1", Shards: []string{"-80"}, SkipRevert: true}))
+			assert.Contains(t, result, "retry:\n```\nschemabot apply-confirm -e production -d orders --skip-revert\n```")
+			assert.NotContains(t, result, "--allow-unsafe")
+			assert.NotContains(t, result, "--target", "apply-confirm refuses --target")
+			assert.NotContains(t, result, "--shard", "apply-confirm refuses --shard")
+		})
+		t.Run(name+": apply with a freeze override", func(t *testing.T) {
+			result := render(ApplyRetry("production", "orders", ApplyCommandOptions{Override: true}))
+			assert.Contains(t, result, "```\nschemabot apply -e production -d orders --override \"<why it can't wait>\"\n```")
+		})
+	}
 }
 
 func TestRenderApplyBlockedByUntrustedPriorEnvCheck(t *testing.T) {
@@ -2971,7 +3047,7 @@ func TestRenderApplySummaryComment_Rollback(t *testing.T) {
 	assert.NotContains(t, completed, "Schema Change Applied")
 	assert.Contains(t, completed, "<details><summary>Apply details (1 table)</summary>")
 	assert.Contains(t, completed, "_Apply ID: `apply-123`_")
-	assert.Contains(t, completed, "ALTER TABLE `users` DROP INDEX `idx_email`")
+	assert.Contains(t, completed, "ALTER TABLE `users`\n    DROP INDEX `idx_email`")
 
 	plural := data
 	plural.Tables = append(plural.Tables,
@@ -3047,5 +3123,30 @@ func TestPriorCheckCommentsQuoteRequestedDatabase(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			assert.Contains(t, comment, "**Production database requested**: `` orders` old heading ``\n\n")
 		})
+	}
+}
+
+// A table that runs several statements in one apply, such as the steps that
+// add a NOT NULL online, keeps its rows together in the applied summary, and
+// its heading is written once above them rather than over each statement.
+func TestApplySummaryWritesATablesHeadingOnceOverItsStatements(t *testing.T) {
+	steps := []string{
+		"ALTER TABLE accounts ADD CONSTRAINT accounts_email_nn CHECK (email IS NOT NULL) NOT VALID",
+		"ALTER TABLE accounts VALIDATE CONSTRAINT accounts_email_nn",
+		"ALTER TABLE accounts ALTER COLUMN email SET NOT NULL",
+		"ALTER TABLE accounts DROP CONSTRAINT accounts_email_nn",
+	}
+	data := ApplyStatusCommentData{Database: "testapp", Environment: "staging", State: state.Apply.Completed, Engine: "PostgreSQL"}
+	for _, stmt := range steps {
+		data.Tables = append(data.Tables, TableProgressData{TableName: "accounts", Status: state.Task.Completed, DDL: stmt})
+	}
+	data.Tables = append(data.Tables, TableProgressData{TableName: "orders", Status: state.Task.Completed, DDL: "ALTER TABLE orders ADD COLUMN note text"})
+
+	out := RenderApplySummaryComment(data)
+
+	assert.Equal(t, 1, strings.Count(out, "**`accounts`**"), "one heading over the table's statements")
+	assert.Equal(t, 1, strings.Count(out, "**`orders`**"))
+	for _, stmt := range []string{"VALIDATE CONSTRAINT accounts_email_nn", "SET NOT NULL", "DROP CONSTRAINT accounts_email_nn"} {
+		assert.Contains(t, out, stmt, "every statement keeps its block")
 	}
 }

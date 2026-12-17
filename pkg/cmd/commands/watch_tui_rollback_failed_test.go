@@ -28,7 +28,7 @@ func TestWatchModel_FailedRollbackFinishesTheUndo(t *testing.T) {
 			},
 		}
 		updated, _ := NewWatchModel("http://localhost:8080", "orders", "staging", false).Update(parseProgressResult(&progress))
-		return updated.(WatchModel).View()
+		return updated.(WatchModel).View().Content
 	}
 
 	rollback := render(map[string]string{"rollback": "true"})

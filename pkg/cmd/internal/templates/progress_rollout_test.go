@@ -24,9 +24,11 @@ const addRegion = "ALTER TABLE `orders` ADD COLUMN `region` varchar(32)"
 // rolloutTarget is one fixture target of the prod deployment: its operation
 // state, and the orders table's progress on it (no table when status is "").
 type rolloutTarget struct {
-	opState    string
-	status     string
-	ddl        string
+	opState string
+	status  string
+	ddl     string
+	// namespace is the schema the target keeps orders in, orders when unset.
+	namespace  string
 	rowsCopied int64
 	rowsTotal  int64
 	// estimatedRows is the plan's row estimate for the target's table.
@@ -34,13 +36,18 @@ type rolloutTarget struct {
 	// estimatedBytes is the plan's size estimate for the target's table.
 	estimatedBytes *int64
 	eta            int64
-	// throttled marks a target the engine's throttler is holding back.
-	throttled  bool
-	err        string
-	externalID string
+	// throttled marks a target the engine's throttler is holding back, and
+	// throttleReason names the signal it reports.
+	throttled      bool
+	throttleReason string
+	err            string
+	externalID     string
 	// externalOperationID is the target's own data-plane operation.
 	externalOperationID string
 	isInstant           bool
+	// constraintsRemoved marks a completed target whose constraints SchemaBot
+	// removed after the apply stopped.
+	constraintsRemoved bool
 	// startedAt is when a driver started the target.
 	startedAt string
 	// alreadyConverged marks a target that already held the change when the
@@ -82,16 +89,21 @@ func targetRolloutData(targets []rolloutTarget) ProgressData {
 		if ddl == "" {
 			ddl = addRegion
 		}
+		namespace := target.namespace
+		if namespace == "" {
+			namespace = "orders"
+		}
 		percent := 0
 		if target.rowsTotal > 0 {
 			percent = int(target.rowsCopied * 100 / target.rowsTotal)
 		}
 		data.Tables = append(data.Tables, TableProgress{
-			Deployment: "prod", Target: name, Namespace: "orders", TableName: "orders",
+			Deployment: "prod", Target: name, Namespace: namespace, TableName: "orders",
 			ChangeType: "alter", DDL: ddl, Status: target.status,
 			RowsCopied: target.rowsCopied, RowsTotal: target.rowsTotal, ETASeconds: target.eta, PercentComplete: percent,
-			IsInstant: target.isInstant, EstimatedRows: target.estimatedRows, EstimatedBytes: target.estimatedBytes,
+			IsInstant: target.isInstant, ConstraintsRemoved: target.constraintsRemoved, EstimatedRows: target.estimatedRows, EstimatedBytes: target.estimatedBytes,
 			Throttled:           target.throttled,
+			ThrottleReason:      target.throttleReason,
 			ChecksumRowsChecked: target.checksumChecked, ChecksumRowsTotal: target.checksumTotal,
 		})
 	}
@@ -564,6 +576,33 @@ func TestWriteProgress_TargetRollupGroupsTablesByNamespace(t *testing.T) {
 	assertLess(t, out, "── billing ──", "ADD COLUMN `billing_region`")
 	assert.Equal(t, 1, strings.Count(out, "── orders ──"), "%s", out)
 	assert.Equal(t, 1, strings.Count(out, "── billing ──"), "%s", out)
+}
+
+// Each target keeps `orders` in a schema of its own name, and keeps `users`
+// in both `billing` and `shipping`. The `orders` change spans the targets'
+// schemas, so no table sits under a schema heading, and each `users` change
+// names its schema in front of the table, so they still read as two tables.
+func TestWriteProgress_TargetRollupNamesTheSchemaBesideATableAcrossSchemas(t *testing.T) {
+	data := targetRolloutData([]rolloutTarget{copyingTarget(400), copyingTarget(600)})
+	var tables []TableProgress
+	for i, table := range data.Tables {
+		orders := table
+		orders.Namespace = fmt.Sprintf("orders_%d", i)
+		tables = append(tables, orders)
+		for _, ns := range []string{"billing", "shipping"} {
+			users := table
+			users.Namespace, users.TableName = ns, "users"
+			users.DDL = "ALTER TABLE `users` ADD COLUMN `region` varchar(32)"
+			tables = append(tables, users)
+		}
+	}
+	data.Tables = tables
+
+	out := renderRollout(t, data)
+	assert.NotContains(t, out, "── ", "%s", out)
+	assert.Equal(t, 1, strings.Count(out, "~ orders:"), "%s", out)
+	assertLess(t, out, "~ orders:", "~ billing.users:")
+	assertLess(t, out, "~ billing.users:", "~ shipping.users:")
 }
 
 // payments-001 and payments-002 alter `customers` while payments-003 and
@@ -1217,4 +1256,28 @@ func TestFormatTargetRollup_UnreportedTargetCountsAtItsOperationState(t *testing
 		assert.Contains(t, out, "~ orders: "+ui.ProgressBarRowCopy(25)+" 25%\n", "%s", out)
 		assert.Contains(t, out, "• Rows: 500 / 1,000 across 1 of 2 targets")
 	})
+}
+
+// A step that completed on every target, where SchemaBot then removed the
+// constraint it added on some or all of them, never reads as complete on a
+// target that no longer has the constraint.
+func TestWriteProgress_TargetRollupRemovedConstraint(t *testing.T) {
+	for name, tc := range map[string]struct {
+		removed []bool
+		want    string
+	}{
+		"every target": {[]bool{true, true}, "orders: ↩ Constraint added, then removed\n"},
+		"some targets": {[]bool{true, false}, "✓ Complete on 1 of 2 targets · ↩ Constraint added, then removed on 1 of 2 targets"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := targetRolloutData([]rolloutTarget{completedTarget(), completedTarget()})
+			data.State = state.Apply.Failed
+			for i := range data.Tables {
+				data.Tables[i].ConstraintsRemoved = tc.removed[i]
+			}
+			out := renderRollout(t, data)
+
+			assert.Contains(t, out, tc.want, "%s", out)
+		})
+	}
 }

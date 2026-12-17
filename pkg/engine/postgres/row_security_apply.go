@@ -64,10 +64,7 @@ func planRowSecurityOperation(ctx context.Context, pool *pgxpool.Pool, namespace
 	if len(preview.Statements) == 0 {
 		return nil, advisories, nil
 	}
-	reason := "Row security changes alter who can access rows, so review the complete policy and settings replacement"
-	if denied := newlyDeniedCommands(live.RowSecurity, wanted.RowSecurity); len(denied) > 0 {
-		reason += "; " + denyReason(denied)
-	}
+	reason := rowSecurityUnsafeReason(live.RowSecurity, wanted.RowSecurity)
 	return []engine.TableChange{{
 		Table: desired.Table(), Operation: ddl.StatementAlterTable,
 		DDL:      strings.Join(preview.Statements, ";\n"),
@@ -137,6 +134,18 @@ func grantsCommand(policies []schemadiff.Policy, command schemadiff.PolicyComman
 	return false
 }
 
+// rowSecurityUnsafeReason is the unsafe reason a row security change carries:
+// review each policy and setting it changes, plus, when it takes access away,
+// what it takes. Each is its own finding, so they are joined with "; ", the
+// separator that gives each finding its own line in the plan.
+func rowSecurityUnsafeReason(live, wanted schemadiff.RowSecurity) string {
+	reason := "Row security changes alter who can access rows, so review each policy and setting the plan changes"
+	if denied := newlyDeniedCommands(live, wanted); len(denied) > 0 {
+		reason += "; " + denyReason(denied)
+	}
+	return reason
+}
+
 // denyReason names what row security that denies the given commands does to
 // the application, so the plan says it rather than leaving the reviewer to
 // work it out from the policies. It is one finding, so it carries no "; ",
@@ -169,13 +178,14 @@ func joinSeries(items []string, conjunction string) string {
 }
 
 // unsupportedRowSecurityShape turns the executor's refusal of a table shape
-// the row security path cannot manage, such as a table in a foreign key
-// relationship, into a plan refusal that names the table and the shape. The
+// the row security path cannot manage, such as a table another table's
+// foreign key references, into a plan refusal that names the table and the
+// shape. The
 // refusal stays until the file or the table changes, so planning again
 // cannot clear it. Any other error, privileges included, is not one.
 //
-// A table the target lacks has an empty live model: its keys are the file's
-// own, so the refusal names the shape without listing them.
+// A table the target lacks has an empty live model: no live key references
+// it, so the refusal names the shape without listing keys.
 //
 // A table that has no row security yet gets its other changes planned once
 // the file declares none. A table that already has some keeps it whatever
@@ -191,8 +201,8 @@ func unsupportedRowSecurityShape(namespace string, live schemadiff.Model, err er
 		return nil, false
 	}
 	why := rowSecurityShapePhrase(shape)
-	if keys := foreignKeyRelationships(namespace, live); errors.Is(shape, schemadiff.ErrUnrenderableForeignKey) && len(keys) > 0 {
-		why = "it is in a foreign key relationship (" + strings.Join(quoteAll(keys), ", ") + ")"
+	if keys := blockingForeignKeys(namespace, live); errors.Is(shape, schemadiff.ErrUnrenderableForeignKey) && len(keys) > 0 {
+		why = "a foreign key references it (" + strings.Join(quoteAll(keys), ", ") + ")"
 	}
 	next := "remove the row security statements from its schema file, then plan again"
 	if hasRowSecurity(live.RowSecurity) {
@@ -210,7 +220,7 @@ type rowSecurityShapeError struct {
 }
 
 func (e *rowSecurityShapeError) Error() string {
-	return fmt.Sprintf("SchemaBot does not manage row security on table %s yet, because %s; %s", quoteName(e.table), e.why, e.next)
+	return fmt.Sprintf("SchemaBot does not manage row security on table %s yet, because %s%s", quoteName(e.table), e.why, nextSentence(e.next))
 }
 
 // rowSecurityShapePhrases says, in the operator's terms, what about a table
@@ -223,7 +233,7 @@ var rowSecurityShapePhrases = []struct {
 	{schemadiff.ErrMultipleOwnedSequences, "it has a column whose default uses more than one sequence the column owns"},
 	{schemadiff.ErrUnrenderablePartition, "it is a partition of a partitioned table"},
 	{schemadiff.ErrUnrenderableInheritance, "it uses table inheritance"},
-	{schemadiff.ErrUnrenderableForeignKey, "it is in a foreign key relationship"},
+	{schemadiff.ErrUnrenderableForeignKey, "a foreign key references it"},
 	{schemadiff.ErrUnrenderableUnlogged, "it is unlogged"},
 	{schemadiff.ErrUnrenderableVirtual, "it has a virtual generated column"},
 	{schemadiff.ErrUnrenderableToastOptions, "it sets TOAST storage parameters"},
@@ -248,12 +258,16 @@ func rowSecurityShapePhrase(shape error) string {
 	return "of a part of its definition SchemaBot cannot compare yet"
 }
 
-// foreignKeyRelationships names a table's own foreign keys and the foreign
-// keys of other tables that reference it, as "table.constraint".
-func foreignKeyRelationships(namespace string, m schemadiff.Model) []string {
+// blockingForeignKeys names the foreign keys that keep row security off a
+// table, as "table.constraint": every key of another table that references
+// it, and a key of its own that references its own columns through a
+// standalone unique index. The table's other keys are declared in its file
+// with its row security, so they are not named: an author who removed them
+// would get the same refusal.
+func blockingForeignKeys(namespace string, m schemadiff.Model) []string {
 	var keys []string
 	for _, con := range m.Constraints {
-		if con.ForeignKey {
+		if con.ForeignKey && con.SelfReferencesStandaloneIndex {
 			keys = append(keys, m.Table+"."+con.Name)
 		}
 	}
@@ -277,7 +291,7 @@ func planCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, namespac
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 	})
 	if errors.Is(err, preflight.ErrRelationExists) {
-		return nil, fmt.Errorf("table %q.%q was created while it was planned; plan again: %w", namespace, desired.Table(), err)
+		return nil, fmt.Errorf("table %q.%q was created while it was planned, so plan again: %w", namespace, desired.Table(), err)
 	}
 	if r := classifyRefusal(err, desired.Table()); r != nil && r.provisionable {
 		// The target lacks something the create needs, such as the schema
@@ -459,7 +473,7 @@ type mixedRowSecurityChangeError struct {
 }
 
 func (e *mixedRowSecurityChangeError) Error() string {
-	return fmt.Sprintf("table %s changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change; change the row security in one pull request and the table in another", quoteName(e.table))
+	return fmt.Sprintf("table %s changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change. Change the row security in one pull request and the table in another", quoteName(e.table))
 }
 
 func (e *mixedRowSecurityChangeError) Is(target error) bool {

@@ -13,7 +13,7 @@ import (
 )
 
 func writeMultiDeploymentProgress(data ProgressData) {
-	model := presentation.Derive(presentation.ResumeClaimed(data.State, ProgressOperationsForPresentation(data.Operations, data.Tables, data.Released)))
+	model := DeriveRollout(data.State, data.Operations, data.Tables, data.Released)
 	model.OperationsAtOnce = data.MaxOperationsAtOnce
 	groups := model.Groups()
 	view := RolloutView{
@@ -50,6 +50,12 @@ func writeMultiDeploymentProgress(data ProgressData) {
 	fmt.Print(FormatThrottleReference(data.Tables))
 	fmt.Print(FormatRolloutFooter(view))
 	writeLeftConstraints(data, true)
+}
+
+// DeriveRollout projects the parsed operations of an apply in applyState into
+// its rollout, the one reading every CLI surface renders a rollout from.
+func DeriveRollout(applyState string, ops []ProgressOperation, tables []TableProgress, released bool) presentation.Apply {
+	return presentation.Derive(presentation.ResumeClaimed(applyState, ProgressOperationsForPresentation(ops, tables, released)))
 }
 
 // ProgressOperationsForPresentation maps the parsed progress operations to the
@@ -137,10 +143,10 @@ func writeMultiDeploymentFirstFailure(failure *presentation.Deployment) {
 		return
 	}
 	if failure.Error == "" {
-		fmt.Printf("\n  %s"+glyph.Failed+" First failure: %s%s\n", ANSIRed, failure.Name, ANSIReset)
+		fmt.Printf("\n  %s"+glyph.Failed+" First failure: %s%s\n", ANSIRed(), failure.Name, ANSIReset())
 		return
 	}
-	fmt.Printf("\n  %s"+glyph.Failed+" First failure: %s — %s%s\n", ANSIRed, failure.Name, failure.Error, ANSIReset)
+	fmt.Printf("\n  %s"+glyph.Failed+" First failure: %s — %s%s\n", ANSIRed(), failure.Name, failure.Error, ANSIReset())
 }
 
 func writeDeploymentProgressSection(deployment presentation.Deployment, op ProgressOperation, data ProgressData) {
@@ -158,14 +164,14 @@ func writeDeploymentProgressSection(deployment presentation.Deployment, op Progr
 	// The external operation ID identifies this operation's own data-plane row,
 	// so it never falls back to a sibling's value.
 	if op.ExternalOperationID != "" {
-		fmt.Printf("  %sExternal operation ID: %s%s\n", ANSIDim, op.ExternalOperationID, ANSIReset)
+		fmt.Printf("  %sExternal operation ID: %s%s\n", ANSIDim(), op.ExternalOperationID, ANSIReset())
 	}
 	if externalID := SectionExternalID(op, data.Operations); externalID != "" {
-		fmt.Printf("  %sExternal apply ID: %s%s\n", ANSIDim, externalID, ANSIReset)
+		fmt.Printf("  %sExternal apply ID: %s%s\n", ANSIDim(), externalID, ANSIReset())
 	}
 
 	if deployment.Error != "" {
-		fmt.Printf("  %s%s%s\n", ANSIRed, deployment.Error, ANSIReset)
+		fmt.Printf("  %s%s%s\n", ANSIRed(), deployment.Error, ANSIReset())
 	}
 
 	// The selector takes the member's recorded target, not the resolved one the

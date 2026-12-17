@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/schema"
 )
 
 // desiredFileHolds is what a PostgreSQL schema file may declare, the fact
@@ -104,7 +105,7 @@ func desiredFileProblems(file, content string, err error) []engine.PlanProblem {
 		return []engine.PlanProblem{{
 			File:      file,
 			Line:      syntaxErr.Line,
-			Message:   fmt.Sprintf("The statement has a syntax error at column %d: %s. Correct it in this file.", syntaxErr.Column, syntaxErr.Message),
+			Message:   fmt.Sprintf("The parser stopped at column %d: %s. Correct it in this file.", syntaxErr.Column, syntaxErr.Message),
 			Statement: syntaxErr.SourceLine,
 		}}
 	}
@@ -151,20 +152,12 @@ func refusedStatementMessage(err error) string {
 		return "An index goes in the file of the table it indexes. Move this CREATE INDEX to that file."
 	case errors.Is(err, statement.ErrEnumTypeAlone):
 		return "An enum type's file holds its CREATE TYPE and nothing else. Move this statement to the file it belongs in."
-	case errors.Is(err, statement.ErrRowSecurityForeignKey):
-		return rowSecurityForeignKeyMessage
 	default:
 		// pg-sprite's sentinels name the rule the statement breaks, such as
 		// a policy that reads the table it is defined on.
 		return sentence(err.Error()) + " Change the statement, then plan again."
 	}
 }
-
-// rowSecurityForeignKeyMessage refuses a file that declares row security and
-// a foreign key. The row security path builds the file's table with no
-// stand-in for a referenced table, so it manages no table that declares a
-// foreign key, as it manages no live table in one.
-const rowSecurityForeignKeyMessage = "SchemaBot doesn't manage row security on a table that declares a foreign key yet. Remove either the foreign key or the row security statements from the file."
 
 // disallowedStatementMessage says where a statement a schema file may not
 // hold belongs instead, by the object it declares. Objects SchemaBot does not
@@ -217,11 +210,9 @@ func undeclaredStatementMessage(kind statement.Kind) string {
 func refusedFileMessage(err error) string {
 	switch {
 	case errors.Is(err, statement.ErrEmptyDesired):
-		return "The file holds no statements. Declare a table or an enum type in it, or delete the file."
+		return "The file holds no statements. Declare a table or an enum type in it, or delete the file. To keep the namespace with no tables, make the file hold only the line `" + strings.TrimSpace(schema.EmptyNamespaceDeclaration) + "`"
 	case errors.Is(err, statement.ErrNoCreateTable):
 		return "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to."
-	case errors.Is(err, statement.ErrRowSecurityForeignKey):
-		return rowSecurityForeignKeyMessage
 	default:
 		return sentence(err.Error()) + " Correct the file, then plan again."
 	}
@@ -245,39 +236,44 @@ func sentence(text string) string {
 // problem of the file that asks for it. pg-sprite's refusal names the
 // difference and what to run or declare instead. It follows the file's name
 // mid-sentence, so it keeps pg-sprite's lower case and only gains a period.
+// A serial key the file widens gets SchemaBot's own wording, since the path
+// runs through a change SchemaBot refuses too (serialWideningMessage).
 func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedChangeError) engine.PlanProblem {
 	message := strings.TrimSpace(unsupported.Error())
+	if widening, ok := serialWideningMessage(unsupported.SerialSequence); ok {
+		message = widening
+	}
 	if !strings.HasSuffix(message, ".") {
 		message += "."
 	}
 	return engine.PlanProblem{File: file, Message: message}
 }
 
-// fileProblems collects the table files of one namespace that a planner
-// refused as written, so a plan lists every such file of the namespace rather
-// than stopping at the first. Each is fixed in its own file or on the target,
-// and none changes how another file plans.
+// fileProblems collects the table and enum type files of one namespace that a
+// planner refused as written, so a plan lists every such file of the namespace
+// rather than stopping at the first. Each is fixed in its own file or on the
+// target, and none changes how another file plans.
 //
-// A namespace whose only refusals are file problems plans its other files as
-// usual, and each problem is a blocked change on the table its file declares,
-// so the plan shows the other tables' statements and lists the problem under
-// Cannot apply with the other refusals (RV-4). When the namespace also has a
-// refusal of another kind, the problems are the plan's refusal instead, so
-// the files are listed first. A failure that is not a file problem, such as a
-// lost connection, is returned at once in place of what was collected.
+// The namespace plans its other files as usual, and each problem is a
+// blocked change on the table or type its file declares, so the plan shows
+// the other tables' statements and lists the problem under Cannot apply with
+// the other refusals (RV-4). A table SchemaBot refuses for how it joins the
+// rest of the change, such as one that uses an enum type the same plan
+// creates, is collected the same way (see splitRefusal). A failure that is
+// not a file problem, such as a lost connection, is returned at once in place
+// of what was collected.
 type fileProblems struct {
 	problems []engine.PlanProblem
 	tables   []string
-	causes   []error
 }
 
-// add reports whether refusal, from plannerRefusal, refuses table's file as
-// written, and collects it when it does. Any other refusal or failure is the
+// add reports whether refusal, from plannerRefusal, refuses the file that
+// declares object, a table or an enum type, as written, and collects it when it does. Any other refusal or failure is the
 // caller's to return. A rejection that code in the database raised is not a
 // problem of the file: its message is the target owners' text, which a
 // blocked change would carry onto the pull request, so it fails the plan and
 // databaseCodeRefusal answers it with SchemaBot's own text.
-func (f *fileProblems) add(table string, refusal error) bool {
+func (f *fileProblems) add(object string, refusal error) bool {
 	if _, raised := raisedWhilePlanning(refusal); raised {
 		return false
 	}
@@ -288,19 +284,37 @@ func (f *fileProblems) add(table string, refusal error) bool {
 	}
 	f.problems = append(f.problems, refused.Problems...)
 	for range refused.Problems {
-		f.tables = append(f.tables, table)
+		f.tables = append(f.tables, object)
 	}
-	f.causes = append(f.causes, refused.Err)
 	return true
 }
 
-// refusal is the plan's refusal naming every collected file, or nil when no
-// file was refused.
-func (f *fileProblems) refusal() error {
-	if len(f.problems) == 0 {
-		return nil
+// splitRefusal is a refusal SchemaBot words itself for tables the
+// namespace's files declare, such as a table that uses an enum type the same
+// plan creates or new tables whose foreign keys form a cycle. Each is fixed by
+// splitting the change, as its text says, and none changes how another file
+// plans.
+type splitRefusal interface {
+	error
+	// refusedTables are the tables the refusal names, each declared by one
+	// of the namespace's files.
+	refusedTables() []string
+}
+
+// addTableRefusal collects refusal as a problem of the file that declares
+// each table it names, so each table is blocked under Cannot apply with its
+// file, and the other files plan (RV-4). files names the file that declares
+// each table.
+func (f *fileProblems) addTableRefusal(namespace string, files map[string]string, refusal splitRefusal) error {
+	for _, table := range refusal.refusedTables() {
+		filename, ok := files[table]
+		if !ok {
+			return fmt.Errorf("list refused table %q in namespace %q: no schema file declares it", table, namespace)
+		}
+		f.problems = append(f.problems, engine.PlanProblem{File: namespace + "/" + filename, Message: refusal.Error()})
+		f.tables = append(f.tables, table)
 	}
-	return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: f.problems, Causes: f.causes}, Problems: f.problems}
+	return nil
 }
 
 // blockedChanges is each collected problem as a blocked change on the table
@@ -352,4 +366,28 @@ func rejectedStatementProblem(file string, rejected *schemadiff.DesiredStatement
 		Message:   message + " Correct it in this file, then plan again.",
 		Statement: rejected.Statement,
 	}
+}
+
+// serialWideningMessage words the refusal of a file that widens a serial key,
+// such as serial to bigserial, from the sequence and types pg-sprite names.
+// The column's own type change rewrites the table, which SchemaBot's
+// PostgreSQL support does not run, and it never retypes the column's
+// sequence, so both changes are made outside SchemaBot together. pg-sprite's
+// own wording runs the sequence change first and leaves the column's change
+// to the next plan, which would then refuse it. Any other sequence type
+// difference keeps pg-sprite's wording.
+func serialWideningMessage(serial *schemadiff.SerialSequenceType) (string, bool) {
+	if serial == nil || !serial.ColumnRetyped || !serial.Widens {
+		return "", false
+	}
+	// A file can declare the sequence with a type of its own, which no
+	// serial shorthand names, so the wording then states both types.
+	declared := serial.DesiredSerial
+	if declared == "" {
+		declared = fmt.Sprintf("%s with a sequence of type %s", serial.DesiredColumn, serial.Desired)
+	}
+	// The detail names the live sequence's type, not the live column's, which
+	// can differ from it, so the wording states only the sequence's type.
+	return fmt.Sprintf("%s: column %s owns a sequence of type %s, and the file declares it %s. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to %s, and run ALTER SEQUENCE %s AS %s. Then plan again",
+		schemadiff.ErrUnsupportedChange, quoteName(serial.Column), serial.Live, declared, serial.DesiredColumn, serial.Sequence, serial.Desired), true
 }

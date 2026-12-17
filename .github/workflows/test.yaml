@@ -11,6 +11,11 @@ on:
   # planned PR-smoke / queue-full e2e split. Inert until a repo admin enables
   # the merge queue in branch protection.
   merge_group:
+# The tests only read the repository. Without this block every job without its
+# own permissions block would get the repository's default token, which can
+# write.
+permissions:
+  contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -100,6 +105,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -164,6 +171,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -237,7 +246,14 @@ jobs:
           # daemon, so it keeps an uncontended runner; fold it back into
           # per-package once its wall clock has settled well below the other
           # shards' for a stretch of main runs.
+          #
+          # Its storage bootstrap tests (EnsureSchema, ApplyStorageSchema,
+          # DiffStorageSchema) each converge a fresh storage database, one at
+          # a time, and take most of the binary's wall clock. They
+          # run on a runner of their own, so neither half nears go test's
+          # per-binary timeout.
           - shard: pkg/api
+          - shard: pkg/api storage schema
           # The engine packages and their subpackages. PostgreSQL (with the
           # Supabase image only it needs), Spirit and PlanetScale are the
           # heaviest binaries after the shards above, so they get their own
@@ -251,6 +267,8 @@ jobs:
           - shard: per-package
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -315,8 +333,21 @@ jobs:
             ["./integration"]='^github\.com/block/schemabot/integration(/|$)'
             ["tern-webhook"]='^github\.com/block/schemabot/pkg/(tern|webhook)$'
             ["pkg/api"]='^github\.com/block/schemabot/pkg/api$'
+            ["pkg/api storage schema"]='^github\.com/block/schemabot/pkg/api$'
             ["pkg/engine"]='^github\.com/block/schemabot/pkg/engine(/|$)'
           )
+          # Shards that split one package between them, by test name. A shard
+          # pair uses one pattern, once with -run and once with -skip, so each
+          # of the package's tests runs in exactly one of the two.
+          storage_schema_tests='^Test(EnsureSchema|ApplyStorageSchema|DiffStorageSchema)'
+          declare -A test_filters=(
+            ["pkg/api"]="-skip=$storage_schema_tests"
+            ["pkg/api storage schema"]="-run=$storage_schema_tests"
+          )
+          filter=()
+          if [ -n "${test_filters[$SHARD]:-}" ]; then
+            filter=("${test_filters[$SHARD]}")
+          fi
           if [ "$SHARD" = "per-package" ]; then
             match="-vE"
             selector="($(IFS='|'; echo "${selectors[*]}"))"
@@ -346,13 +377,26 @@ jobs:
             echo "::error::shard '$SHARD' selected no packages"
             exit 1
           fi
+          # A shard that selects tests by name would pass on "no tests to run"
+          # once its tests were renamed, and the split would quietly undo
+          # itself, so it fails when its pattern lists no test.
+          if [ -n "${test_filters[$SHARD]:-}" ] && [ "${filter[0]#-run=}" != "${filter[0]}" ]; then
+            list=$(go test -tags=integration -list "${filter[0]#-run=}" $pkgs)
+            listed=$(printf '%s\n' "$list" | grep -c '^Test' || true)
+            if [ "$listed" -eq 0 ]; then
+              echo "::error::shard '$SHARD' pattern ${filter[0]#-run=} lists no tests; update it to the tests' current names"
+              exit 1
+            fi
+            echo "shard '$SHARD' selects $listed tests by name"
+          fi
           # Print the selection so a reader can confirm which shard owns a given
           # test from the log itself, rather than inferring it from the shard
           # name and this file's grep expressions.
           echo "::group::shard '$SHARD' runs $(echo "$pkgs" | wc -l | tr -d ' ') packages"
           echo "$pkgs" | sed 's|^github.com/block/schemabot|.|'
+          echo "${filter[@]}"
           echo "::endgroup::"
-          go test -tags=integration -timeout=8m -count=1 -p=2 $pkgs
+          go test -tags=integration -timeout=8m -count=1 -p=2 "${filter[@]}" $pkgs
 
   localscale-matrix:
     name: "LocalScale Matrix"
@@ -375,6 +419,7 @@ jobs:
       # a sparse checkout, so the clone stays blobless across action bumps.
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
+          persist-credentials: false
           sparse-checkout: pkg/localscale
           filter: blob:none
       - name: "Generate shard matrix"
@@ -450,6 +495,8 @@ jobs:
         include: ${{ fromJson(needs.localscale-matrix.outputs.shards) }}
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -501,6 +548,8 @@ jobs:
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -558,6 +607,8 @@ jobs:
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -631,6 +682,8 @@ jobs:
             run: TestGRPCMultiDeploy_(TargetsRolloutThroughCLI)$$
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -697,6 +750,7 @@ jobs:
       # the sparse path must cover what the discovery step below greps.
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
+          persist-credentials: false
           sparse-checkout: e2e/local
           filter: blob:none
       - name: "Generate shard matrix"
@@ -766,6 +820,8 @@ jobs:
         include: ${{ fromJson(needs.e2e-vitess-matrix.outputs.shards) }}
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -826,6 +882,8 @@ jobs:
     timeout-minutes: 17
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -921,6 +979,8 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -1008,6 +1068,7 @@ jobs:
       # the sparse path must cover what the discovery step below greps.
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
+          persist-credentials: false
           sparse-checkout: e2e/k8s
           filter: blob:none
       - name: "Generate shard matrix"
@@ -1067,6 +1128,8 @@ jobs:
         include: ${{ fromJson(needs.e2e-k8s-multi-target-matrix.outputs.shards) }}
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -1158,6 +1221,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:

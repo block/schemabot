@@ -45,3 +45,12 @@ func RollbackBlockersMore(more int) string {
 	}
 	return fmt.Sprintf("%d more tables", more)
 }
+
+// RollbackBlockersCount counts a namespace's blockers when none of them fits
+// in the space a message has for naming them.
+func RollbackBlockersCount(total int) string {
+	if total == 1 {
+		return "1 table"
+	}
+	return fmt.Sprintf("%d tables", total)
+}

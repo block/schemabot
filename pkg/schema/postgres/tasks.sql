@@ -32,6 +32,8 @@ CREATE TABLE tasks (
   execution_mode varchar(50) NOT NULL DEFAULT '',
   mode_reason text,
   cutover_attempts integer NOT NULL DEFAULT 0,
+  constraints_removed boolean NOT NULL DEFAULT FALSE,
+  moved_copies jsonb DEFAULT NULL,
   is_instant boolean DEFAULT FALSE,
   engine_migration_id varchar(255) DEFAULT NULL,
   plan_change_ordinal integer NOT NULL DEFAULT 0,

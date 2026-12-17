@@ -1,6 +1,10 @@
 package templates
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/block/schemabot/pkg/ui"
+)
 
 // SchemaPullFailure describes a schema read that the server refused or that
 // never reached it, as the CLI reports it to the operator.
@@ -28,13 +32,13 @@ type SchemaPullFailure struct {
 // and error code are shown separately from the message so a machine-readable
 // code an operator can look up is not buried in prose.
 func WriteSchemaPullFailure(failure SchemaPullFailure) {
-	fmt.Printf("%s%s failed%s\n", ANSIRed, failure.Operation, ANSIReset)
+	fmt.Printf("%s%s failed%s\n", ANSIRed(), failure.Operation, ANSIReset())
 	fmt.Printf("  Database: %s\n", failure.Database)
 	fmt.Printf("  Environment: %s\n", failure.Environment)
 	if failure.Status != 0 {
 		fmt.Printf("  API status: HTTP %d\n", failure.Status)
 		if failure.ErrorCode != "" {
-			fmt.Printf("  Error code: %s\n", failure.ErrorCode)
+			fmt.Printf("  Error code: %s\n", ui.TerminalSafeLine(failure.ErrorCode))
 		}
 	}
 	fmt.Printf("  Error: %s\n", failure.Message)

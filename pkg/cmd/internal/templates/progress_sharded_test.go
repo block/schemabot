@@ -74,7 +74,7 @@ func TestWriteProgressShardedApplyRollsShardsUpUnderTheTable(t *testing.T) {
 	assert.Contains(t, output, "Shards:       1 running table copy, 3 queued")
 	assert.Contains(t, output, "Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ ")
 	assert.Contains(t, output, "Shards: 4 (1 copying, 3 queued)")
-	assert.Contains(t, output, "◉ -40"+ANSIReset+": 62.00% · 620 / 1,000 rows")
+	assert.Contains(t, output, "◉ -40"+ANSIReset()+": 62.00% · 620 / 1,000 rows")
 	assert.Contains(t, output, "○ 40-80: queued")
 	assert.Contains(t, output, "~ VSchema (shop_001): Pending")
 	assert.Contains(t, output, `"orders": {}`)

@@ -148,10 +148,12 @@
 // PlanetScale auto-detects instant DDL eligibility. When eligible, instant DDL
 // is used automatically — unless the cutover was deferred (instant DDL swaps
 // the schema the moment the deploy runs, so there is no gate to hold) or the
-// change is unsafe in Spirit's vocabulary (DROP TABLE, DROP COLUMN, and other
-// data-destroying operations — instant DDL has no revert window, so an unsafe
-// change must take the row-copy path to stay revertible). Instant DDL
-// completes immediately without a row copy phase.
+// change destroys data in a way that must stay revertible (DROP TABLE, DROP
+// PARTITION, DROP PRIMARY KEY, and the rest of Spirit's unsafe set apart from
+// DROP COLUMN — instant DDL has no revert window, so such a change takes the
+// row-copy path). A column drop runs as instant DDL when eligible, as it does
+// on every other engine; the operator defers the cutover to keep a window for
+// it. Instant DDL completes immediately without a row copy phase.
 //
 // # VSchema
 //
@@ -725,13 +727,34 @@ func (e *Engine) getVtgateDB(ctx context.Context, dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-func (e *Engine) getVtgateKeyspaceDB(ctx context.Context, dsn, keyspace string) (*sql.DB, error) {
+// openVtgateKeyspaceSchemaDB opens a pool for one schema load of one keyspace,
+// capped at connections and closed by the caller when the load ends. It is
+// deliberately not the cached pool getVtgateDB returns: loads run concurrently
+// with different budgets, and the cached pool for a DSN whose default database
+// is the keyspace also serves progress reads, so resizing it would move other
+// readers' limits with this load's.
+func openVtgateKeyspaceSchemaDB(ctx context.Context, dsn, keyspace string, connections int) (*sql.DB, error) {
 	mysqlCfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse vtgate DSN for keyspace %s: %w", keyspace, err)
 	}
 	mysqlCfg.DBName = keyspace
-	return e.getVtgateDB(ctx, mysqlCfg.FormatDSN())
+	if mtlsRegistered.Load() {
+		mysqlCfg.TLSConfig = mtlsConfigName
+	}
+	db, err := sql.Open("block-mysql", mysqlCfg.FormatDSN())
+	if err != nil {
+		return nil, fmt.Errorf("open vtgate for keyspace %s: %w", keyspace, err)
+	}
+	// The pool lives for this one load, so its connections stay open between
+	// table reads rather than being redialled.
+	db.SetMaxOpenConns(connections)
+	db.SetMaxIdleConns(connections)
+	if err := db.PingContext(ctx); err != nil {
+		utils.CloseAndLog(db)
+		return nil, fmt.Errorf("vtgate connection for keyspace %s failed (check DSN and network access): %w", keyspace, err)
+	}
+	return db, nil
 }
 
 // mainBranch returns the main branch name from credentials, defaulting to "main".
@@ -893,7 +916,7 @@ type approvalRequiredError struct {
 }
 
 func (e *approvalRequiredError) Error() string {
-	return fmt.Sprintf("deploy request #%d could not be deployed: PlanetScale deploy request approvals are not supported. Turn off 'Require administrator approval for deploy requests' in the PlanetScale database settings, then re-plan and apply", e.number)
+	return fmt.Sprintf("Deploy request #%d couldn't deploy, because SchemaBot doesn't support deploy request approvals. Turn off \"Require administrator approval for deploy requests\" in the PlanetScale database settings, then plan and apply again", e.number)
 }
 
 func (e *approvalRequiredError) Unwrap() error { return e.cause }

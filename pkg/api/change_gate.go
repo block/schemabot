@@ -734,7 +734,7 @@ func (s *Service) writeChangeGateError(w http.ResponseWriter, opName string, err
 	if !ok {
 		return false
 	}
-	response := apitypes.ErrorResponse{Error: opName + " rejected: " + err.Error(), ErrorCode: code}
+	response := apitypes.ErrorResponse{Error: rejectionMessage(opName, code, err), ErrorCode: code}
 	if refused, isRefusal := errors.AsType[*ChangeGateRefusedError](err); isRefusal {
 		response.Blockers = refused.Blockers
 		response.OverrideOnReason = refused.OverrideOnReason

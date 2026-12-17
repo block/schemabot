@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 )
 
 // reportChangeGate renders the server's change gate answers to an apply, start
@@ -41,7 +42,7 @@ func reportChangeGate(err error, environment, operation string, overrideAsked, q
 		templates.WriteChangeGateRefused(data)
 		return fmt.Errorf("%w: %w", ErrSilent, err)
 	case apiErr.ErrorCode == apitypes.ErrCodeChangeGateUnavailable:
-		return fmt.Errorf("SchemaBot could not check the freezes, so nothing started; try again in a moment: %w", err)
+		return authored("SchemaBot could not check the freezes, so nothing started; try again in a moment", err)
 	}
 	return err
 }
@@ -58,3 +59,27 @@ type refusalError struct {
 
 func (e *refusalError) Error() string { return e.text }
 func (e *refusalError) Unwrap() error { return e.cause }
+
+// UserMessage is the CLI's wording of the refusal.
+func (e *refusalError) UserMessage() string { return usermsg.EndSentence(e.text) }
+
+// authoredError is a failure that opens with a sentence SchemaBot wrote and
+// keeps what went wrong underneath. The sentence is the operator's whole
+// message, and the cause stays reachable through Unwrap and Error for logs
+// and for callers that match it.
+type authoredError struct {
+	text  string
+	cause error
+}
+
+// authored wraps cause under text, a sentence that ends in the operator's
+// next action.
+func authored(text string, cause error) error {
+	return &authoredError{text: text, cause: cause}
+}
+
+func (e *authoredError) Error() string { return e.text + ": " + e.cause.Error() }
+func (e *authoredError) Unwrap() error { return e.cause }
+
+// UserMessage is the sentence the CLI wrote, without the cause beneath it.
+func (e *authoredError) UserMessage() string { return usermsg.EndSentence(e.text) }

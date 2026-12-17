@@ -53,6 +53,24 @@ func TestFixLint_FlatLayout(t *testing.T) {
 	assert.NotContains(t, fixed, "`id` int ")
 }
 
+// A schema file an editor saved with a UTF-8 byte order mark is read without
+// it, so the fixer sees the CREATE TABLE as plan does and fixes it.
+func TestFixLint_FileWithAByteOrderMark(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "app")
+	usersPath := filepath.Join(dir, "users.sql")
+	writeSchemaFile(t, usersPath, "\ufeff"+fixableTable)
+
+	files, err := readSchemaFiles(dir)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"users.sql": fixableTable}, files)
+
+	require.NoError(t, (&FixLintCmd{SchemaDir: dir}).Run(&Globals{}))
+
+	fixed := strings.ToLower(readFile(t, usersPath))
+	assert.Contains(t, fixed, "bigint")
+	assert.NotContains(t, fixed, "`id` int ")
+}
+
 // A namespaced schema directory (one subdirectory per namespace) has the .sql
 // files in every namespace fixed and written back to their own paths, while
 // non-SQL schema files such as vschema.json are left untouched.

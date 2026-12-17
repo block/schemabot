@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"testing"
@@ -722,4 +723,30 @@ func TestCountBlockedChanges_ReadsTheVerdictInAnyCase(t *testing.T) {
 	}}}
 
 	assert.Equal(t, 2, countBlockedChanges(cs))
+}
+
+// A plan whose caller has left stores no member plans: every store would fail
+// on the same ended context and log an error per member. It fails once, and
+// the caller reports the stop.
+func TestPersistMemberPlans_StoppedPlanStoresNothing(t *testing.T) {
+	alter := "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	diffs := []DeploymentPlanDiff{
+		rollupDeployment("eu", rollupAlterUsers(alter)),
+		rollupDeployment("au", rollupAlterUsers(alter)),
+	}
+	rollup, err := RollupDeploymentDiffs(diffs, rollupMembers(diffs), PlanIndependent)
+	require.NoError(t, err)
+	require.Len(t, rollup.Entries, 2)
+	require.Equal(t, DeploymentPlanned, rollup.Entries[1].Class)
+
+	ctx, leave := context.WithCancel(t.Context())
+	leave()
+	logs := &levelRecorder{}
+	s := &Service{logger: slog.New(logs)}
+	err = s.persistMemberPlans(ctx,
+		PlanRequest{Database: "testdb", Environment: "production"}, PlanIndependent, "plan-primary", diffs, &rollup)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, "persist member plans for testdb/production stopped before rollout member au")
+	assert.Empty(t, rollup.Entries[1].PlanIdentifier, "no member plan is stored once the plan has stopped")
+	assert.Empty(t, logs.atOrAbove(slog.LevelWarn))
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,7 +80,7 @@ func TestPlanListsSyntaxErrorsAndFileRefusalsTogether(t *testing.T) {
 
 	assert.Equal(t, "public/broken.sql", refused.Problems[0].File)
 	assert.Equal(t, 1, refused.Problems[0].Line)
-	assert.Contains(t, refused.Problems[0].Message, "The statement has a syntax error at column")
+	assert.Contains(t, refused.Problems[0].Message, "The parser stopped at column")
 
 	assert.Equal(t, engine.PlanProblem{
 		File:    "public/indexes.sql",
@@ -116,22 +117,6 @@ func TestDesiredFileProblemsListAMissingTableBesideARefusedStatement(t *testing.
 			Statement: "CREATE INDEX CONCURRENTLY orders_note ON orders (note)",
 		},
 	}, desiredFileProblems("public/orders.sql", content, err))
-}
-
-// A file that turns on row security for a table it declares a foreign key
-// on is refused with the file named and both ways forward, rather than the
-// parser's own text, so the author knows which file to change and how.
-func TestDesiredFileRefusalNamesARowSecurityForeignKey(t *testing.T) {
-	refused := refusedSchemaFiles(t, schema.SchemaFiles{
-		"public": {Files: map[string]string{
-			"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, owner_id bigint CONSTRAINT notes_owner_fk REFERENCES owners (id));\n" +
-				"ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n" +
-				"CREATE POLICY readers ON notes FOR SELECT USING (true);\n",
-		}},
-	})
-	require.Len(t, refused.Problems, 1)
-	assert.Equal(t, "public/notes.sql", refused.Problems[0].File)
-	assert.Equal(t, rowSecurityForeignKeyMessage, refused.Problems[0].Message)
 }
 
 // Every object a schema file can declare but may not hold gets wording of
@@ -184,4 +169,55 @@ func TestPlanSaysWhereAnAlterTableBelongs(t *testing.T) {
 	require.Len(t, refused.Problems, 1)
 	assert.Equal(t, 2, refused.Problems[0].Line)
 	assert.Equal(t, "A schema file declares each table as it should end up, not the steps that change it. Declare this column or constraint in the table's CREATE TABLE, in that table's file, and remove the ALTER TABLE.", refused.Problems[0].Message)
+}
+
+// A file that holds only comments is refused with the way to keep the
+// namespace with no tables, so emptying a namespace does not end in deleting
+// its last file.
+func TestRefusedFileMessageForACommentOnlyFileNamesTheEmptyNamespaceMarker(t *testing.T) {
+	message := refusedFileMessage(pgstatement.ErrEmptyDesired)
+
+	assert.Contains(t, message, "The file holds no statements. Declare a table or an enum type in it, or delete the file.")
+	assert.Contains(t, message, "To keep the namespace with no tables, make the file hold only the line `-- This namespace is empty. Add CREATE TABLE declarations here.`")
+}
+
+// A file that widens a serial key gets the whole path at once: the column's
+// retype rewrites the table, which SchemaBot does not run, and never retypes
+// the sequence, so both changes are made outside SchemaBot. A sequence that
+// alone differs from the file, or one the file narrows, keeps pg-sprite's
+// wording, which already names the one change that converges it. The live
+// column's type can differ from its sequence's, so the wording names only the
+// sequence's: a bigint column holding a smallint sequence, declared serial,
+// reads as a smallint sequence, never as a smallserial column. A file that
+// declares the sequence with a type of its own names both types, since no
+// serial shorthand does.
+func TestSerialWideningMessage(t *testing.T) {
+	widened := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "integer", Desired: "bigint", DesiredColumn: "bigint", DesiredSerial: "bigserial", Widens: true, ColumnRetyped: true}
+	message, ok := serialWideningMessage(widened)
+	require.True(t, ok)
+	assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again`, message)
+
+	mismatched := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "smallint", Desired: "integer", DesiredColumn: "integer", DesiredSerial: "serial", Widens: true, ColumnRetyped: true}
+	message, ok = serialWideningMessage(mismatched)
+	require.True(t, ok)
+	assert.Contains(t, message, `column "id" owns a sequence of type smallint, and the file declares it serial.`)
+	assert.Contains(t, message, "change the column to integer, and run ALTER SEQUENCE public.accounts_id_seq AS integer")
+	assert.NotContains(t, message, "smallserial")
+
+	ownSequenceType := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "smallint", Desired: "bigint", DesiredColumn: "integer", Widens: true, ColumnRetyped: true}
+	message, ok = serialWideningMessage(ownSequenceType)
+	require.True(t, ok)
+	assert.Contains(t, message, `column "id" owns a sequence of type smallint, and the file declares it integer with a sequence of type bigint.`)
+	assert.Contains(t, message, "change the column to integer, and run ALTER SEQUENCE public.accounts_id_seq AS bigint")
+
+	for name, serial := range map[string]*schemadiff.SerialSequenceType{
+		"no serial detail":               nil,
+		"a column widened outside first": {Column: "id", Sequence: "public.accounts_id_seq", Live: "integer", Desired: "bigint", DesiredColumn: "bigint", DesiredSerial: "bigserial", Widens: true},
+		"a narrowed serial":              {Column: "id", Sequence: "public.accounts_id_seq", Live: "bigint", Desired: "integer", DesiredColumn: "integer", DesiredSerial: "serial", ColumnRetyped: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, ok := serialWideningMessage(serial)
+			assert.False(t, ok)
+		})
+	}
 }

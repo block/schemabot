@@ -1,6 +1,7 @@
 package ddl
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -318,4 +319,30 @@ func TestPostgresObjectChanges(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "expected one statement")
 	})
+}
+
+// Built covers every role a statement can give an object other than removing
+// it, so attribution, which asks whether a plan reverses another pull
+// request's statement, matches against every role without listing them. A new
+// []SchemaObject field on ObjectChanges fails this test until Built includes
+// it or it is named here as a removal.
+func TestObjectChangesBuiltCoversEveryRoleButRemoval(t *testing.T) {
+	removals := map[string]bool{"Dropped": true}
+	typ := reflect.TypeFor[ObjectChanges]()
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		if field.Type != reflect.TypeFor[[]SchemaObject]() {
+			continue
+		}
+		t.Run(field.Name, func(t *testing.T) {
+			var c ObjectChanges
+			object := SchemaObject{Kind: ObjectColumn, Name: "marker"}
+			reflect.ValueOf(&c).Elem().Field(i).Set(reflect.ValueOf([]SchemaObject{object}))
+			if removals[field.Name] {
+				assert.NotContains(t, c.Built(), object)
+				return
+			}
+			assert.Contains(t, c.Built(), object)
+		})
+	}
 }

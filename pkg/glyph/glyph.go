@@ -5,10 +5,10 @@
 // emphasis) is markup around the glyph and stays with the surface.
 //
 // Most of the vocabulary is severity: how urgently an operator should react
-// to the line beside the glyph. Docs, Tip and Frozen are the members that are
-// not — a pointer to documentation, advice nothing blocks on, and a freeze —
-// and they live here so both surfaces render the same glyph and the rules
-// below cover them.
+// to the line beside the glyph. Docs, Tip, Frozen and Waiting are the members
+// that are not — a pointer to documentation, advice nothing blocks on, a
+// freeze, and another apply holding the database — and they live here so both
+// surfaces render the same glyph and the rules below cover them.
 //
 // Three rules keep the vocabulary unambiguous at the sites that could blur it:
 //
@@ -76,4 +76,9 @@ const (
 	// freeze itself. The change waits until the freeze ends or is lifted, or
 	// until a freeze approver approves an override.
 	Frozen = "❄️"
+
+	// Waiting marks a plan that cannot be applied yet because another apply
+	// holds its database. It ends on its own when that apply does, and the
+	// operator plans again then.
+	Waiting = "🚧"
 )

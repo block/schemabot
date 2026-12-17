@@ -199,18 +199,40 @@ func indexShape(table string, unique bool, columns []string) string {
 	return fmt.Sprintf("%s %s (%s)", kind, table, strings.Join(columns, ", "))
 }
 
+// postgresIndexesSpellingOutTheMySQLPrimaryKey names the postgres indexes that
+// end with the row id where their MySQL counterpart does not. InnoDB stores
+// the primary key at the end of every secondary index, so a MySQL index on
+// (a, b) already holds the id after a and b and can test it without reading
+// the row. PostgreSQL needs the id spelled out to do the same. Each one is
+// compared without that trailing id.
+var postgresIndexesSpellingOutTheMySQLPrimaryKey = map[string]bool{
+	"idx_webhook_events_provider_repo_pr_id": true,
+}
+
 // TestPostgresIndexesMirrorMySQLIndexes verifies every MySQL index has a
 // postgres counterpart on the same table with the same ordered column list
 // and the same uniqueness, and that postgres defines no extra indexes. The
 // PostgreSQL store's ON CONFLICT upserts and duplicate-rejection guarantees
 // depend on the unique indexes existing with exactly the MySQL semantics, so
 // a dropped or de-uniquified index must fail here rather than surface as a
-// runtime error or silent duplicate acceptance.
+// runtime error or silent duplicate acceptance. The only difference allowed is
+// the trailing id of an index named in
+// postgresIndexesSpellingOutTheMySQLPrimaryKey.
 func TestPostgresIndexesMirrorMySQLIndexes(t *testing.T) {
 	pgShapes := make([]string, 0)
+	spelledOut := 0
 	for _, idx := range readPostgresIndexes(t) {
-		pgShapes = append(pgShapes, indexShape(idx.table, idx.unique, idx.columns))
+		columns := idx.columns
+		if postgresIndexesSpellingOutTheMySQLPrimaryKey[idx.name] {
+			require.False(t, idx.unique, "%s: a unique index enforces uniqueness on its own columns, so the trailing id changes what it allows", idx.name)
+			require.Equal(t, "id", columns[len(columns)-1], "%s must end with the row id", idx.name)
+			columns = columns[:len(columns)-1]
+			spelledOut++
+		}
+		pgShapes = append(pgShapes, indexShape(idx.table, idx.unique, columns))
 	}
+	assert.Equal(t, len(postgresIndexesSpellingOutTheMySQLPrimaryKey), spelledOut,
+		"every index named in postgresIndexesSpellingOutTheMySQLPrimaryKey must exist in the postgres schema")
 
 	mysqlShapes := make([]string, 0, len(pgShapes))
 	for name, content := range readSchemaDir(t, "mysql") {

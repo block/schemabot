@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/glyph"
@@ -17,7 +17,7 @@ import (
 // and each deployment's section) and its footer (the rollout's next command
 // and the keys the operator can press).
 func (m WatchModel) multiDeploymentProgressSections() (string, string) {
-	model := presentation.Derive(presentation.ResumeClaimed(m.state, templates.ProgressOperationsForPresentation(m.operations, m.tables, m.released)))
+	model := templates.DeriveRollout(m.state, m.operations, m.tables, m.released)
 	model.OperationsAtOnce = m.maxOperationsAtOnce
 	groups := model.Groups()
 	view := templates.RolloutView{
@@ -289,4 +289,5 @@ func (m WatchModel) writeMultiDeploymentFooter(b *strings.Builder, model present
 		b.WriteString(dimStyle.Render("ESC to detach"))
 		b.WriteString("\n")
 	}
+	b.WriteString(m.cancelConfirmationFooter())
 }

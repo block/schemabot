@@ -16,6 +16,7 @@ const refusedAccountsReason = "public/accounts.sql: unsupported schema change: r
 // nothing, yet its file and fix are named under its own heading.
 func TestRenderPlanComment_TargetThatOnlyRefusesAFileIsShown(t *testing.T) {
 	const alter = "ALTER TABLE public.posts ADD COLUMN title text"
+	const shown = "ALTER TABLE public.posts\n    ADD COLUMN title text"
 	out := RenderPlanComment(PlanCommentData{
 		Database: "orders", Environment: "staging", DatabaseType: "postgres",
 		Changes: []KeyspaceChangeData{{Keyspace: "public", Statements: []string{alter}}},
@@ -31,7 +32,7 @@ func TestRenderPlanComment_TargetThatOnlyRefusesAFileIsShown(t *testing.T) {
 
 	assert.Contains(t, out, "orders-002", out)
 	assert.Contains(t, out, "⛔ **Cannot apply**: 1 change the engine refuses to execute\n- `accounts`: "+refusedAccountsReason+"\n", out)
-	assert.Contains(t, out, alter, out)
+	assert.Contains(t, out, shown, out)
 }
 
 // Two environments whose plans only refuse schema files each name their
@@ -50,13 +51,14 @@ func TestRenderMultiEnvPlanComment_RefusedOnlyEnvironmentsAreShown(t *testing.T)
 	assert.Equal(t, 2, strings.Count(both, "- `accounts`: "+refusedAccountsReason+"\n"), both)
 
 	const alter = "ALTER TABLE public.posts ADD COLUMN title text"
+	const shown = "ALTER TABLE public.posts\n    ADD COLUMN title text"
 	staging := &PlanCommentData{Environment: "staging", DatabaseType: "postgres", Changes: []KeyspaceChangeData{{Keyspace: "public", Statements: []string{alter}}}}
 	mixed := RenderMultiEnvPlanComment(MultiEnvPlanCommentData{
 		Database: "orders", DatabaseType: "postgres",
 		Environments: []string{"staging", "production"},
 		Plans:        map[string]*PlanCommentData{"staging": staging, "production": refused("production")},
 	})
-	assert.Contains(t, mixed, alter, mixed)
+	assert.Contains(t, mixed, shown, mixed)
 	assert.Contains(t, mixed, "⛔ **Cannot apply**: 1 change the engine refuses to execute\n- `accounts`: "+refusedAccountsReason+"\n", mixed)
 	assert.NotContains(t, mixed, "No schema changes detected", mixed)
 }
@@ -65,6 +67,7 @@ func TestRenderMultiEnvPlanComment_RefusedOnlyEnvironmentsAreShown(t *testing.T)
 // the rest, so the comment keeps its SQL and stays inside GitHub's limit.
 func TestRenderPlanComment_ManyRefusalsAreBounded(t *testing.T) {
 	const alter = "ALTER TABLE public.posts ADD COLUMN title text"
+	const shown = "ALTER TABLE public.posts\n    ADD COLUMN title text"
 	var blocked []BlockedChangeData
 	for i := range 300 {
 		table := fmt.Sprintf("t%03d", i)
@@ -79,6 +82,6 @@ func TestRenderPlanComment_ManyRefusalsAreBounded(t *testing.T) {
 	assert.Contains(t, out, "⛔ **Cannot apply**: 300 changes the engine refuses to execute\n", out)
 	assert.Equal(t, maxRenderedBlockedChanges, strings.Count(out, ": unsupported schema change: run ALTER SEQUENCE"))
 	assert.Contains(t, out, "- …and 275 more refusals, listed by `plan` on the command line\n")
-	assert.Contains(t, out, alter)
+	assert.Contains(t, out, shown)
 	require.Less(t, len(out), maxBlockedChangesBytes*2)
 }

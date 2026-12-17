@@ -350,6 +350,23 @@ func failedAggregateTitle(checks []*storage.Check) string {
 	return "Apply failed"
 }
 
+// replanNeededCheckText is the aggregate title when what holds the check is a
+// plan computed against a live schema that has since changed, which the merge
+// gate blocks until the PR is re-planned. The row beside it says how.
+const replanNeededCheckText = "Re-plan needed: the live schema changed"
+
+// needsReplanForChangedSchema reports whether c is a check the merge gate
+// blocked because the live schema changed after its plan: the fan-out either
+// could not re-plan the PR or did not, past its re-plan cap. Its remedy is a
+// re-plan, so it is not a pending apply.
+func needsReplanForChangedSchema(c *storage.Check) bool {
+	switch c.BlockingReason {
+	case schemaChangedReplanFailedBlock.blockingReason, schemaChangedReplanDeferredBlock.blockingReason:
+		return true
+	}
+	return false
+}
+
 // cancelledAfterPartRanCheckText is the aggregate title when an apply was
 // cancelled after part of its schema change had already run. The check still
 // fails, since the PR and the live schema disagree until someone reconciles
@@ -541,6 +558,7 @@ func aggregateSummary(checks []*storage.Check, conclusion string, stopped stoppe
 		unresolved := 0
 		tenantApplies := 0
 		stoppedApplies := 0
+		replans := 0
 		var pendingCheck *storage.Check
 		for _, c := range checks {
 			if c.Status == checkStatusInProgress && stopped.holds(c) {
@@ -548,6 +566,10 @@ func aggregateSummary(checks []*storage.Check, conclusion string, stopped stoppe
 				continue
 			}
 			if c.Conclusion != checkConclusionActionRequired {
+				continue
+			}
+			if needsReplanForChangedSchema(c) {
+				replans++
 				continue
 			}
 			pending++
@@ -560,6 +582,10 @@ func aggregateSummary(checks []*storage.Check, conclusion string, stopped stoppe
 			}
 		}
 		switch {
+		case pending == 0 && stoppedApplies == 0 && replans > 0:
+			// Every blocking row is a plan the live schema has outgrown. The
+			// PR waits on a re-plan, not on an apply.
+			title = replanNeededCheckText
 		case pending == 0 && stoppedApplies > 0:
 			// Every row holding the aggregate is a stopped apply, so the PR
 			// is waiting on an operator to start or cancel, not on work.
@@ -605,6 +631,9 @@ func aggregateSummary(checks []*storage.Check, conclusion string, stopped stoppe
 		}
 		if pending > 0 && stoppedApplies > 0 {
 			title = fmt.Sprintf("%s (%d stopped)", title, stoppedApplies)
+		}
+		if replans > 0 && (pending > 0 || stoppedApplies > 0) {
+			title += ", re-plan needed"
 		}
 		summary = buildAggregateTable(checks, stopped, progress)
 	default:
@@ -872,6 +901,9 @@ func checkStatusLabel(c *storage.Check, stopped stoppedApplyIDs, progress rollou
 	}
 	if blockedPlan(c) {
 		return "Blocked"
+	}
+	if needsReplanForChangedSchema(c) {
+		return "Re-plan needed"
 	}
 	if cancelledAfterPartRan(c) {
 		return "Cancelled after part ran"

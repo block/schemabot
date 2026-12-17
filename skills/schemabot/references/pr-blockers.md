@@ -16,8 +16,8 @@ A plan is a diff against the live schema, so a second change running at the same
 When two PRs change the same database around the same time:
 
 1. **Wait for the other PR to merge or close.** The lock is released then, not when its apply finishes, so a change that has applied but not merged still holds it.
-2. **Then look at your plan for changes you didn't make.** Your branch's files predate the other change, so your plan now includes DDL that undoes it, such as dropping the column they just added. That is the sign your branch is stale.
-3. **Rebase onto the base branch** or merge it in, and let SchemaBot plan again. The plan shrinks back to your change. Never apply a plan that undoes someone else's work. SchemaBot also refuses the apply while the base branch has newer schema changes than your branch.
+2. **If the other PR merged, rebase onto the base branch** or merge it in before you post or hand over the apply again. Don't just repeat the apply the lock refused. The plan on your PR was made before the other change landed, so it looks clean. An apply from the stale branch is refused, or, where the refusal cannot see the change, it plans DDL that undoes it, such as dropping the column the other PR just added. If the other PR closed without merging, nothing landed, so there is nothing to rebase onto.
+3. **Let SchemaBot plan again and read the new plan.** It should shrink back to your change, with no DDL on tables your PR didn't edit. Never apply a plan that undoes someone else's work. SchemaBot also refuses the apply while the base branch has newer schema changes than your branch, but rebase first rather than relying on that refusal.
 
 **Stacked PRs plan the whole stack.** A PR stacked on an unmerged PR plans both PRs' changes, including warnings and unsafe flags that belong to the base PR. Don't read those as a problem with your change, and never reach for `--allow-unsafe` to get past them. Merge the base PR first, rebase, and plan again.
 

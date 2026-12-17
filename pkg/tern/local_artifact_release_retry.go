@@ -1,10 +1,11 @@
 // local_artifact_release_retry.go retries an artifact release that left a
 // constraint it added on a live table.
 //
-// A cancel drops the helper constraints its apply added, but the drop needs a
-// brief exclusive lock, and a transaction holding the table keeps it from
-// getting one. The cancel cannot wait for that transaction: it would hold the
-// operator's command, and the apply's target, for as long as the holder runs.
+// A cancel, or an apply that fails for good, drops the helper constraints its
+// apply added, but the drop needs a brief exclusive lock, and a transaction
+// holding the table keeps it from getting one. The release cannot wait for
+// that transaction: it would hold the operator's command, or the failed
+// apply's drive, and the apply's target, for as long as the holder runs.
 // So the release records what it left, and the operator retries it until the
 // constraint is gone. Until then the constraint goes on rejecting the
 // application's writes that break it, which the apply log says.
@@ -50,6 +51,7 @@ func artifactReleaseRetryDelay(attempts int) time.Duration {
 // outcome a pending release records.
 var retryableReleases = map[string]artifactRelease{
 	cancelledRelease.outcome: cancelledRelease,
+	failedRelease.outcome:    failedRelease,
 }
 
 // ArtifactReleaseRetrier is the client capability that re-runs an artifact

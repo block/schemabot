@@ -3,6 +3,7 @@ package tern
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"testing"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -26,6 +27,9 @@ type exemptTablesEngine struct {
 	unmatched map[string][]string
 	// lint is the lint findings each namespace's plan raises.
 	lint map[string][]engine.LintViolation
+	// ignoredManaged is the namespaces the plan reports ignore_namespaces
+	// kept out while SchemaBot managed them.
+	ignoredManaged []string
 }
 
 func (e exemptTablesEngine) Name() string { return "postgres" }
@@ -38,6 +42,9 @@ func (e exemptTablesEngine) Plan(_ context.Context, req *engine.PlanRequest) (*e
 		ExemptTables:        e.exempt[req.Database],
 		UnmatchedDropTables: e.unmatched[req.Database],
 		LintViolations:      e.lint[req.Database],
+		// The plan's own slice is canonicalized in place, so each plan gets
+		// a copy.
+		IgnoredManagedNamespaces: slices.Clone(e.ignoredManaged),
 	}, nil
 }
 
@@ -255,6 +262,20 @@ func TestPlanDiffCarriesUnmatchedDropTables(t *testing.T) {
 	resp, err := client.PlanDiff(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles(), DropTables: []string{"_users_old", "_orders_olds"}})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"_orders_olds"}, resp.GetUnmatchedDropTables())
+}
+
+// A rollout member's diff reports the namespaces ignore_namespaces kept out of
+// it that SchemaBot managed on that member, so an entry for a namespace
+// retired on a member other than the primary is not reported as excluding
+// nothing.
+func TestPlanDiffCarriesIgnoredManagedNamespaces(t *testing.T) {
+	client := exemptTablesClient(&fakePlanStore{createErr: assert.AnError}, exemptTablesEngine{
+		ignoredManaged: []string{"ns85"},
+	})
+
+	resp, err := client.PlanDiff(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles(), IgnoreNamespaces: []string{"ns85"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ns85"}, resp.GetIgnoredManagedNamespaces())
 }
 
 // Every MySQL namespace is planned with the whole drop_tables list, so an

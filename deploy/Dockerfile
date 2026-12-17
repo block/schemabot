@@ -12,7 +12,7 @@
 # Build stage. It runs on the build machine's own platform and Go cross-compiles
 # for the target, so a multi-arch build does not compile Go under QEMU emulation,
 # which is many times slower.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS builder
 
 # The Alpine CDN intermittently answers "temporary error (try again later)" and a
 # single failed fetch fails the whole build, so every apk add in this repo's
@@ -52,8 +52,9 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -ldflags="-s -w" \
     -o /schemabot-e2e ./cmd/schemabot-e2e
 
-# Runtime stage
-FROM alpine:3.19
+# Runtime stage. The tag is left unpinned by digest on purpose: each release
+# build picks up the latest 3.25.x security patches without waiting on a commit.
+FROM alpine:3.25
 
 # Retried for the reason given on the builder stage's apk add above.
 RUN for attempt in 1 2 3 4 5; do \

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,7 +22,7 @@ func TestExecuteStopForApply_RefusesTheCallerSchemaBotReserves(t *testing.T) {
 	svc := &Service{logger: slog.New(slog.DiscardHandler)}
 	apply := &storage.Apply{ApplyIdentifier: "apply-x", Database: "orders", Environment: "staging", Engine: storage.EngineSpirit, State: state.Apply.Running}
 
-	resp, _, err := svc.executeStopForApply(t.Context(), nil, apply, apply.ApplyIdentifier, storage.EndedOperationStopCaller)
+	resp, _, err := svc.executeStopForApply(t.Context(), nil, apply, apply.ApplyIdentifier, storage.EndedOperationStopCaller, time.Time{})
 
 	require.Error(t, err)
 	assert.Nil(t, resp)
@@ -37,7 +38,7 @@ func TestExecuteStopForApply_RefusesAFreezeCaller(t *testing.T) {
 	svc := &Service{logger: slog.New(slog.DiscardHandler)}
 	apply := &storage.Apply{ApplyIdentifier: "apply-x", Database: "orders", Environment: "staging", Engine: storage.EngineSpirit, State: state.Apply.Running}
 
-	resp, _, err := svc.executeStopForApply(t.Context(), nil, apply, apply.ApplyIdentifier, storage.FreezeStopCaller("freeze-abc"))
+	resp, _, err := svc.executeStopForApply(t.Context(), nil, apply, apply.ApplyIdentifier, storage.FreezeStopCaller("freeze-abc"), time.Time{})
 
 	require.Error(t, err)
 	assert.Nil(t, resp)

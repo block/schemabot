@@ -14,6 +14,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/mysql"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
@@ -41,7 +43,7 @@ func (e *Engine) Stop(ctx context.Context, req *engine.ControlRequest) (*engine.
 			// completion.
 			database := d.database
 			e.mu.Unlock()
-			return nil, engine.NewAlreadyCompletedError("stop rejected: the schema change on database %s completed before the stop arrived", database)
+			return nil, engine.NewAlreadyCompletedError("Stop rejected: the schema change on database %s had already completed.", ui.CodeSpan(database))
 		}
 		// Spirit tracks the change in-process, so with nothing tracked there is
 		// no change this instance could ever stop — retrying cannot make one
@@ -265,7 +267,7 @@ func settledStopOutcome(logger *slog.Logger, state engine.State, database string
 			"database", database,
 			"tables", tables,
 		)
-		return nil, engine.NewAlreadyCompletedError("stop rejected: the schema change on database %s completed before the stop arrived", database)
+		return nil, engine.NewAlreadyCompletedError("Stop rejected: the schema change on database %s had already completed.", ui.CodeSpan(database))
 	case engine.StateFailed:
 		// Start resumes a stopped change from its checkpoint, so recording a
 		// failure as stopped would offer the operator a resume of a change that
@@ -275,14 +277,14 @@ func settledStopOutcome(logger *slog.Logger, state engine.State, database string
 			"database", database,
 			"tables", tables,
 		)
-		return nil, engine.NewSettledOutcomeError("stop rejected: the schema change on database %s failed before the stop arrived; the failure stands, plan and apply again to retry", database)
+		return nil, engine.NewSettledOutcomeError("Stop rejected: the schema change on database %s had already failed. Plan and apply again to retry.", ui.CodeSpan(database))
 	default:
 		logger.Warn("stop rejected: the schema change already settled before the stop arrived; its state stays in place",
 			"database", database,
 			"tables", tables,
 			"state", state,
 		)
-		return nil, engine.NewSettledOutcomeError("stop rejected: the schema change on database %s was already %s before the stop arrived; that outcome stands, plan and apply again to retry", database, state)
+		return nil, engine.NewSettledOutcomeError("Stop rejected: the schema change on database %s was already %s. Plan and apply again to retry.", ui.CodeSpan(database), state)
 	}
 }
 
@@ -300,7 +302,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 			// completion.
 			database := d.database
 			e.mu.Unlock()
-			return nil, engine.NewAlreadyCompletedError("cancel rejected: the schema change on database %s completed before the cancel arrived", database)
+			return nil, engine.NewAlreadyCompletedError("Cancel rejected: the schema change on database %s had already completed.", ui.CodeSpan(database))
 		}
 		// Spirit tracks the change in-process, so with nothing tracked there is
 		// no change this instance could ever cancel — retrying cannot make one
@@ -314,7 +316,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 		// rejection has the caller reconcile to the completed outcome instead.
 		database := rm.database
 		e.mu.Unlock()
-		return nil, engine.NewAlreadyCompletedError("cancel rejected: the schema change on database %s completed before the cancel arrived", database)
+		return nil, engine.NewAlreadyCompletedError("Cancel rejected: the schema change on database %s had already completed.", ui.CodeSpan(database))
 	}
 	if rm.state == engine.StateFailed {
 		// The change failed before the cancel arrived. Recording it as cancelled
@@ -328,7 +330,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 			"database", database,
 			"tables", tables,
 		)
-		return nil, engine.NewSettledOutcomeError("cancel rejected: the schema change on database %s failed before the cancel arrived; the failure stands, plan and apply again to retry", database)
+		return nil, engine.NewSettledOutcomeError("Cancel rejected: the schema change on database %s had already failed. Plan and apply again to retry.", ui.CodeSpan(database))
 	}
 	if len(rm.runners) > 0 && rm.runners[0] != nil {
 		if runnerState := rm.runners[0].Progress().CurrentState; cutoverHasBegun(runnerState) {
@@ -344,7 +346,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 				"tables", tables,
 				"spirit_state", runnerState.String(),
 			)
-			return nil, engine.NewSettledOutcomeError("cancel rejected: the cutover of the schema change on database %s has begun; it finishes on its own", database)
+			return nil, engine.NewSettledOutcomeError("Cancel rejected: the cutover of the schema change on database %s has begun. It finishes on its own.", ui.CodeSpan(database))
 		}
 	}
 	database := rm.database
@@ -388,15 +390,27 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 	}, nil
 }
 
+// cancelledArtifactReleaseCeiling bounds the drops a cancel that reached a
+// running schema change makes. Each DROP can wait on a metadata lock that
+// unrelated traffic holds on the shadow table, and the cancel runs detached
+// from its caller's context, so without a deadline that wait would leave the
+// cancel unresolved for as long as the lock is held. It matches the budget a
+// cancel with no runner alive gets for the same drops.
+const cancelledArtifactReleaseCeiling = 10 * time.Minute
+
 // dropCancelledArtifacts releases the artifacts of a schema change cancelled
 // while this instance was still running it, using the connection details the
 // runner holds. It disposes of them through the same policy as a cancel that
 // arrives with no runner alive, so how a copy is disposed of never depends on
-// whether the instance that made it happened to survive.
+// whether the instance that made it happened to survive. The release is bounded
+// by the engine's cancelled artifact release timeout; a drop still waiting when
+// it ends is killed on the server, and the error says what was dropped first.
 func (e *Engine) dropCancelledArtifacts(ctx context.Context, rm *runningSchemaChange) error {
 	if rm == nil || rm.host == "" {
 		return fmt.Errorf("cancelled schema change cleanup missing connection details")
 	}
+	ctx, cancel := context.WithTimeout(ctx, e.cancelledArtifactReleaseTimeout)
+	defer cancel()
 	cfg := mysql.NewConfig()
 	cfg.User = rm.username
 	cfg.Passwd = rm.password
@@ -415,14 +429,17 @@ func (e *Engine) dropCancelledArtifacts(ctx context.Context, rm *runningSchemaCh
 	result, err := e.releaseArtifacts(ctx, db, rm.database, rm.tables)
 	if err != nil {
 		// The error alone reads as nothing reclaimed, but the copy may already
-		// be in quarantine, so say where it went before failing the cancel.
+		// be dropped, so say what went before failing the cancel.
 		e.schemaChangeLogger(rm).Warn("cancelled schema change artifact release failed part-way",
 			"database", rm.database,
 			"tables", rm.tables,
-			"preserved", result.Preserved,
 			"discarded", result.Discarded,
 			"retained", result.Retained,
+			"timeout", e.cancelledArtifactReleaseTimeout,
 			"error", err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("release the cancelled schema change's artifacts in database %s within %s: %w", rm.database, e.cancelledArtifactReleaseTimeout, err)
+		}
 		return err
 	}
 	return nil

@@ -9,13 +9,13 @@ import (
 )
 
 // With PR command authorization on, the plan comment names who can run its
-// apply under its heading, before the DDL, so a PR author who is not listed
-// asks an operator to review and apply in one pass instead of finding out at
-// the end of the comment or from a refused apply. It says so once: the footer
-// keeps only the apply command. A reader the apply gate's check denied is
-// named as unable to run it; when the check could not run, the comment says
-// only who can, which is still true. A reader the gate admits sees nothing.
-func TestPlanCommentWhoCanApplyLeadsThePlan(t *testing.T) {
+// apply directly under the apply command, so a PR author who is not listed
+// reads that they cannot run it, and whom to ask, where they would otherwise
+// copy the command. It says so once, and the plan above it is unchanged. A
+// reader the apply gate's check denied is named as unable to run it; when the
+// check could not run, the comment says only who can, which is still true. A
+// reader the gate admits sees nothing.
+func TestPlanCommentWhoCanApplyFollowsTheApplyCommand(t *testing.T) {
 	plan := PlanCommentData{
 		Database: "orders", Environment: "staging", DatabaseType: "mysql", IsMySQL: true,
 		Changes: []KeyspaceChangeData{{Keyspace: "orders", Statements: []string{"ALTER TABLE `orders` ADD COLUMN `note` varchar(255);"}}},
@@ -44,17 +44,14 @@ func TestPlanCommentWhoCanApplyLeadsThePlan(t *testing.T) {
 			data := plan
 			data.ApplyAuthorization = tt.auth
 			out := RenderPlanComment(data)
-			_, footer, _ := strings.Cut(out, "\n---\n")
-			assert.Equal(t, "\n▶️ **To apply**, comment:\n```\nschemabot apply -e staging\n```\n", footer, "the footer keeps only the apply command")
+			plan, footer, _ := strings.Cut(out, "\n---\n")
+			assert.NotContains(t, plan, "🔐", "the plan above the footer is unchanged")
+			applyCommand := "\n▶️ **To apply**, comment:\n```\nschemabot apply -e staging\n```\n"
 			if tt.want == "" {
-				assert.NotContains(t, out, "🔐", out)
+				assert.Equal(t, applyCommand, footer)
 				return
 			}
-			assert.Equal(t, 1, strings.Count(out, "🔐"), out)
-			beforeNotice, afterNotice, found := strings.Cut(out, tt.want)
-			assert.True(t, found, out)
-			assert.Regexp(t, `\A## Schema Change Plan — Staging\n\n\*\*Database\*\*: [^\n]*\n\n\*Started at [^\n]*\*\n\n\z`, beforeNotice, "the notice follows the header directly")
-			assert.Contains(t, afterNotice, "ALTER TABLE `orders`", "the DDL follows the notice")
+			assert.Equal(t, applyCommand+"\n"+tt.want, footer, "the notice follows the apply command and ends the comment")
 		})
 	}
 }
@@ -92,7 +89,8 @@ func TestPlanCommentListsWhoCanApply(t *testing.T) {
 		})
 		assert.Equal(t, 1, strings.Count(out, "🔐"), out)
 		assert.Contains(t, out, whoCanApply, out)
-		assert.Less(t, strings.Index(out, whoCanApply), strings.Index(out, "### Staging"), "the list leads every environment's section: %s", out)
+		_, footer, _ := strings.Cut(out, "\n---\n")
+		assert.Contains(t, footer, "```\nschemabot apply -e production\n```\n\n"+whoCanApply, "the list follows the last apply command: %s", out)
 	})
 
 	// Auto-plan on a deployment with one environment builds the comment as a
@@ -108,7 +106,7 @@ func TestPlanCommentListsWhoCanApply(t *testing.T) {
 			ApplyAuthorization: auth,
 		})
 		assert.Contains(t, out, whoCanApply, out)
-		assert.Less(t, strings.Index(out, whoCanApply), strings.Index(out, "ALTER TABLE"), out)
+		assert.Less(t, strings.Index(out, "ALTER TABLE"), strings.Index(out, whoCanApply), out)
 	})
 
 	// A multi-environment comment whose footer offers no apply, here because

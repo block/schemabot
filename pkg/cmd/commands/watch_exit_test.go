@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -29,7 +29,7 @@ func watchAt(t *testing.T, applyState string) WatchModel {
 	return updated.(WatchModel)
 }
 
-func press(t *testing.T, m WatchModel, key tea.KeyMsg) WatchModel {
+func press(t *testing.T, m WatchModel, key tea.KeyPressMsg) WatchModel {
 	t.Helper()
 	updated, _ := m.Update(key)
 	return updated.(WatchModel)
@@ -89,7 +89,7 @@ func TestWatchExit_LeavingTheWatchExitsAsInterrupted(t *testing.T) {
 	logWatchCtrlC := ExitCodeFor(interrupted(cancelled))
 	require.Equal(t, ExitInterrupted, logWatchCtrlC)
 
-	esc := tea.KeyMsg{Type: tea.KeyEsc}
+	esc := keyEsc
 	failedPoll := progressMsg{failed: true, retryable: true, errorMsg: "connection refused"}
 
 	for _, tc := range []struct {
@@ -97,9 +97,9 @@ func TestWatchExit_LeavingTheWatchExitsAsInterrupted(t *testing.T) {
 		leave func(t *testing.T, running WatchModel) WatchModel
 	}{
 		{"Esc", func(t *testing.T, m WatchModel) WatchModel { return press(t, m, esc) }},
-		{"Ctrl-C", func(t *testing.T, m WatchModel) WatchModel { return press(t, m, tea.KeyMsg{Type: tea.KeyCtrlC}) }},
+		{"Ctrl-C", func(t *testing.T, m WatchModel) WatchModel { return press(t, m, keyCtrlC) }},
 		{"q", func(t *testing.T, m WatchModel) WatchModel {
-			return press(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+			return press(t, m, typed("q"))
 		}},
 		{"SIGTERM, which quits the program without a key", func(t *testing.T, m WatchModel) WatchModel { return m }},
 		{"Esc after a failed poll", func(t *testing.T, m WatchModel) WatchModel {
@@ -137,7 +137,7 @@ func TestWatchExit_LeavingBeforeTheFirstPollExitsAsInterrupted(t *testing.T) {
 	}
 
 	t.Run("before the first poll answers", func(t *testing.T) {
-		left := press(t, fresh(), tea.KeyMsg{Type: tea.KeyEsc})
+		left := press(t, fresh(), keyEsc)
 
 		err := left.exitError()
 		require.ErrorIs(t, err, ErrSilent)
@@ -147,7 +147,7 @@ func TestWatchExit_LeavingBeforeTheFirstPollExitsAsInterrupted(t *testing.T) {
 	t.Run("while the first polls fail and are retried", func(t *testing.T) {
 		updated, quit := fresh().Update(progressMsg{failed: true, retryable: true, errorMsg: "connection refused"})
 		require.Nil(t, quit, "a failed first poll is retried, not fatal")
-		left := press(t, updated.(WatchModel), tea.KeyMsg{Type: tea.KeyEsc})
+		left := press(t, updated.(WatchModel), keyEsc)
 
 		err := left.exitError()
 		require.ErrorIs(t, err, ErrSilent)

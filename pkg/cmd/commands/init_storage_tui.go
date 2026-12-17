@@ -2,18 +2,14 @@ package commands
 
 import (
 	"strings"
-
-	"github.com/charmbracelet/lipgloss"
 )
 
 func (m *initWizard) storageChoiceView() string {
-	bold := m.renderer.NewStyle().Bold(true)
-	muted := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#59636E", Dark: "#9DA7B3"})
-	blue := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#0969DA", Dark: "#79C0FF"})
+	s := m.styles
+	bold, muted, blue := s.Bold, s.Muted, s.Accent.Bold(true)
 	var b strings.Builder
 	if m.applicationConnected {
-		green := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#3FB950"})
-		b.WriteString(green.Render("✓ Database connected") + "\n\n")
+		b.WriteString(s.Success.Render("✓ Database connected") + "\n\n")
 	}
 	b.WriteString(bold.Render("Where should SchemaBot store its own data?") + "\n\n")
 	for _, choice := range []struct {
@@ -39,6 +35,6 @@ func (m *initWizard) storageChoiceView() string {
 		b.WriteString("Your application’s server\n└── Your application database\n    └── Your application’s tables\n\nSeparate server\n└── SchemaBot’s database\n    └── SchemaBot’s own tables\n\n")
 		b.WriteString("Next, connect an existing database for SchemaBot’s own data.\n\n")
 	}
-	b.WriteString(muted.Render("↑/↓ choose · enter continue · shift+tab back · esc cancel"))
+	b.WriteString(s.Hints("↑/↓ choose", "enter continue", "shift+tab back", "esc cancel"))
 	return b.String()
 }

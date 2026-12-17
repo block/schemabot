@@ -365,9 +365,11 @@ new schema. Removing a column, table, or index needs a different sequence:
   operator passes `--allow-unsafe`, and the acknowledgment is recorded on the
   PR.
 
-On MySQL, an applied `DROP TABLE` can be quarantined rather than executed: the
-table is renamed into a holding database and stays restorable with one
-`RENAME TABLE` until a retention period expires. It is off by default; see
+On MySQL and PostgreSQL, an applied `DROP TABLE` can be quarantined rather than
+executed. On MySQL the table is renamed into a holding database and stays
+restorable with one `RENAME TABLE`. On PostgreSQL it is moved into a schema of
+its own and stays restorable with one `ALTER TABLE ... SET SCHEMA`. Either way
+it is kept until a retention period expires. It is off by default; see
 [pending-drops.md](pending-drops.md).
 
 ### Renaming a column or table
@@ -468,7 +470,8 @@ One frame from the live output (illustrative values):
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 

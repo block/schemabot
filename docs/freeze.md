@@ -404,7 +404,7 @@ each freeze in the way. `ends_at` is missing when a freeze holds until lifted:
 
 ```json
 {
-  "error": "apply rejected: production is frozen by freeze freeze-3f9a1c2e7b4d8a06 until lifted. Reason: Holiday code freeze. Retry after it ends or is lifted.",
+  "error": "production is frozen by freeze freeze-3f9a1c2e7b4d8a06 until lifted. Reason: Holiday code freeze. Retry after it ends or is lifted.",
   "error_code": "change_gate_refused",
   "blockers": [
     {
@@ -442,7 +442,7 @@ The change is still refused, and the refusal now carries the recorded
 
 ```json
 {
-  "error": "apply rejected: production is frozen by freeze freeze-3f9a1c2e7b4d8a06 until lifted. Reason: Holiday code freeze. Retry after it ends or is lifted. Override request ovr-8c41d2e9a7f03b56 needs a freeze approver other than you.",
+  "error": "production is frozen by freeze freeze-3f9a1c2e7b4d8a06 until lifted. Reason: Holiday code freeze. Retry after it ends or is lifted. Override request ovr-8c41d2e9a7f03b56 needs a freeze approver other than you.",
   "error_code": "change_gate_refused",
   "blockers": [
     {

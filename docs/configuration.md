@@ -673,6 +673,8 @@ must be lowercase. The server refuses to start otherwise.
 
 In gRPC mode, `target` is an opaque identifier understood by the remote Tern service. SchemaBot stores the resolved `target` and `deployment` on each plan, then reuses that stored route during apply. Callers do not send target or deployment in plan/apply requests.
 
+An apply request carries the schema files of every namespace the plan covers and the plan's changes, and the Tern gRPC server accepts at most 16 MiB per request. A plan whose apply request would not fit is refused while it is under review, with its size and the limit, so nobody approves an apply that cannot start. This release has no setting for the limit: raising it is a change to SchemaBot itself.
+
 The example above is a single SchemaBot deployment that owns both environments. In environment-isolated deployments, each SchemaBot config should contain only the targets for the environments that instance owns. Use `allowed_environments` to scope each instance.
 
 ## Multi-Deployment Environments
@@ -739,7 +741,7 @@ Every member's plan is reviewed, regardless of which member is primary.
 Every deployment name in `deployment_order` must be lowercase; the server
 refuses to start otherwise.
 
-Under `cutover_policy: barrier` or `parallel`, copies start in this order and cutovers follow it: a deployment's cutover runs only once every earlier deployment has completed, revert window included. An earlier deployment that failed stops holding the rollout under `on_failure: continue`, or under `pause` once the rollout is released; under `halt`, and under `pause` until a release, it holds every later cutover. An apply started with `--defer-cutover` follows the same order. Each `schemabot cutover` runs the cutover of the deployment whose turn it is, and only that deployment: a second deployment waits for a second command. A cutover requested while every ready deployment is still waiting on an earlier one is refused, and the refusal names the deployment holding the turn. Within a deployment, copies never wait on each other to start, and each shard's cutover runs as soon as it is parked, at most the server's `max_drivers_per_apply` operations of one apply at once. A `schemabot cutover` addresses the deployment's data-plane apply as a whole, so SchemaBot does not order that deployment's shards and tables among themselves. The targets of a `targets` list do not wait for each other this way; [Multi-Target Environment](#multi-target-environment) describes how their cutovers run. An apply that spans several deployments while one of them has a `targets` list is refused, so one apply never mixes the two.
+Under `cutover_policy: barrier` or `parallel`, copies start in this order and cutovers follow it: a deployment's cutover runs only once every earlier deployment has completed, revert window included. An earlier deployment that failed stops holding the rollout under `on_failure: continue`, or under `pause` once the rollout is released; under `halt`, and under `pause` until a release, it holds every later cutover. An apply started with `--defer-cutover` follows the same order. Each `schemabot cutover` runs the cutover of the deployment whose turn it is, and only that deployment: a second deployment waits for a second command. A cutover requested while every ready deployment is still waiting on an earlier one is refused, and the refusal names the deployment holding the turn. Within a deployment, copies never wait on each other to start, and each shard's cutover runs as soon as it is parked, at most `max_drivers_per_apply` operations of one apply at once, or fewer on a deployment whose remote data plane reports a lower cap. A `schemabot cutover` addresses the deployment's data-plane apply as a whole, so SchemaBot does not order that deployment's shards and tables among themselves. The targets of a `targets` list do not wait for each other this way; [Multi-Target Environment](#multi-target-environment) describes how their cutovers run. An apply that spans several deployments while one of them has a `targets` list is refused, so one apply never mixes the two.
 
 ## Multi-Target Environment
 
@@ -850,7 +852,7 @@ The targets of one environment are each planned against their own live schema, s
 
 ## Environment Order
 
-Environment availability and promotion order are server-owned. Repository `schemabot.yaml` files identify the database and type; they do not list or opt into environments. SchemaBot resolves the environments for a database from server config:
+Environment availability and promotion order are server-owned. Repository `schemabot.yaml` files identify the database and type; they do not add environments or opt into them. The only environment names they carry are in `agents.apply.environments`, which tells a coding agent where it may apply and changes nothing on the server. SchemaBot resolves the environments for a database from server config:
 
 ```yaml
 environment_order:
@@ -1048,7 +1050,7 @@ A deferred apply of a single operation is never refused, since one cutover comma
 
 **Deployments on a remote data plane.** When a deployment runs its operations on a remote data plane, each operation holds a driver there too. So for a deferred apply of two or more operations, SchemaBot also asks each such deployment how many drivers its servers run, how many of those can wait, and what its own `max_drivers_per_apply` is. It refuses the apply the same way if the operations it would send to that deployment are more than either, and the refusal names the deployment. The data plane gives drivers to deferred applies in the order they started, the same way. SchemaBot asks once per check, with the same time limit as a health check but separately from it, so a deployment that doesn't answer only refuses deferred applies and keeps running every other apply. A deployment on an older SchemaBot doesn't answer, so deferred applies to it are refused until it is upgraded.
 
-Upgrade the data planes before the control plane. A control plane only defers the cutover of operations it sends to a deployment that answers, because answering also tells it that the deployment runs the cutover of every operation a cutover command names and records each command only once.
+Either plane can be upgraded first. Until a deployment's data plane is upgraded, deferred applies to it are refused, and every other apply runs as before. A control plane only defers the cutover of operations it sends to a deployment that answers, because answering also tells it that the deployment runs the cutover of every operation a cutover command names and records each command only once.
 
 **If a server goes away later.** SchemaBot counts the drivers when the apply starts. If a server stops after that, the apply has fewer drivers than it counted on, and its waiting operations move to the other servers' drivers. If those aren't enough, no cutover runs: the apply waits until someone cancels it or the waiting-for-cutover timeout ends it.
 
@@ -1063,6 +1065,10 @@ max_drivers_per_apply: 2
 `max_drivers_per_apply` caps how many operations one apply may have in flight at once, across every replica. Size it against `drivers × replicas`: set too high it bounds nothing, set too low a sharded fan-out drives only a few operations at a time. For a [multi-target environment](#multi-target-environment), each target's copy of a table is one operation, so the cap is how many targets copy at once; the animation there shows four targets copying together under a cap of at least four.
 
 The cap applies only to *starting* new operations — a first start, a resume after a stop, and a deferred deploy are all capped. Recovering an operation whose driver crashed, and consuming a stop or cancel request, are never capped: an apply already at its cap must still be able to recover and to be controlled, or the cap becomes the thing that wedges the apply it is bounding.
+
+**A deployment on a remote data plane is also held to its own cap.** That data plane runs at most its own `max_drivers_per_apply` operations of one apply at once, so an operation sent past that number only waits there while it holds a driver here. SchemaBot reads each remote deployment's `max_drivers_per_apply` when the operator starts and every minute after, and starts at most the lower of the two caps' worth of one apply's operations on that deployment, for its copies and its cutovers alike. The server's own cap still bounds the whole apply across every deployment. A deployment that can't be read keeps the cap it last reported, and one that has never reported, such as a deployment on an older SchemaBot, is bounded by the server's cap alone. To run more of one apply at once on a deployment, raise `max_drivers_per_apply` on both planes. The plan and progress comments and the CLI's progress state the lower cap, so "16 at a time" names the limit the queued operations actually wait behind.
+
+**An engine can also hold an apply to one table copy per host.** An engine that knows which host serves each shard reports it in the shard's plan, and an apply then starts one table copy per host at a time, so tables whose shards share a host take turns instead of contending for its buffer pool and disk. Under the cap, every host with tables to change runs a copy. Each target of a [multi-target environment](#multi-target-environment) is scheduled against its own hosts. A table waiting for its cutover has finished copying and frees its host. A table whose driver crashed holds its host until it is recovered, because its copy may still be running. The host is read at plan time, so a shard that moves before its copy starts is scheduled by where it was planned. Like the cap, this is a steady-state bound: drivers that claim in the same instant can each start a copy on one host, and both run to completion. An engine that reports no host is bounded by the cap alone, and none of the engines that ship with SchemaBot reports one yet.
 
 **The cap is a steady-state bound, not a hard admission limit.** Each claim evaluates the count independently, so drivers polling in the same instant can all read the same pre-claim value and admit together — a pod restart or rolling deploy, where every driver's first poll lands at once, is the shape that produces it. The transient ceiling is the number of drivers claiming in that window; once those leases commit, the next claim counts them and the cap binds again. Size against the steady-state number, and do not treat the cap as a guarantee that an apply can never briefly exceed it.
 
@@ -1223,7 +1229,7 @@ Content-Type: application/json
 Retry-After: 1
 
 {
-  "error": "too many pull requests for this database and environment; retry in 1s",
+  "error": "too many pull requests for this database and environment. Retry in 1s",
   "error_code": "rate_limited",
   "retry_after_seconds": 1
 }
@@ -1327,8 +1333,12 @@ second and spend the new quota down to the reserve. For three hours after the
 event arrived that wait does not use up its retry attempts. After those three
 hours each refusal uses one of the event's five attempts, so an event the quota
 keeps refusing at every hourly reset stops being retried about eight hours
-after it arrived, and its check stays failing until the next push or check
-re-run. A read refused while one database is being planned still fails that
+after it arrived. When finding a pull request's configs is refused anywhere
+that retry does not cover, such as that last attempt, a command checked against
+the PR database limit, or a checks backfill run with planning, SchemaBot plans
+the pull request again after the reset instead, so its check does not wait for
+a push or a check re-run. A checks backfill run without planning leaves the plan
+to the operator, so its check asks for a re-run after the reset. A read refused while one database is being planned still fails that
 plan until the next push or check re-run.
 
 GitHub's own primary rate limit is handled the same way, whether or not
@@ -1369,11 +1379,12 @@ installation, App, remaining quota, reserve, and reset time.
 
 ## Pending Drops
 
-For MySQL databases executed by the Spirit engine, `DROP TABLE` statements can
-be quarantined instead of executed: the table is renamed into a
-`_pending_drops` database on the target server with a timestamp prefix, and the
-data stays recoverable until a background cleaner permanently drops it after
-the retention period. See [Pending Drops](pending-drops.md) for the full
+For MySQL and PostgreSQL databases, `DROP TABLE` statements can be quarantined
+instead of executed. On MySQL the table is renamed into a `_pending_drops`
+database on the target server with a timestamp prefix; on PostgreSQL it is
+moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. The
+copy stays recoverable until the control plane permanently drops it after the
+retention period. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
 
 The quarantine is **off by default**. With no `pending_drops` block, `DROP
@@ -1381,28 +1392,30 @@ TABLE` executes as written.
 
 ```yaml
 pending_drops:
-  enabled: true          # default: false (the quarantine is opt-in)
-  cleanup_enabled: true  # default: true when enabled is true
-  retention: 168h        # default: 168h (7 days)
-  dry_run: false         # default: false — set true to log instead of dropping
+  enabled: true    # default: false (the quarantine is opt-in)
+  retention: 168h  # default: 168h (7 days); minimum: 1m
+  dry_run: false   # default: false — set true to log instead of dropping
 ```
 
-Set `enabled: true` only on a deployment whose cleaner can reach its own
-targets: the quarantine leaves tables on the target server that only the
-cleaner removes, so enabling one without the other grows the target's disk with
-nothing scheduled to reclaim it. Set `cleanup_enabled: false` to keep
-quarantining drops while this server process does not run the background
-cleaner; use that for frequently redeployed executors when a stable operator
-deployment owns cleanup for the same targets.
-`dry_run: true` keeps the quarantine active but makes the cleaner log the tables
-it would drop without dropping them, which is useful when previewing a retention
+`retention` must be at least `1m`, the interval at which control planes look
+for expired copies; a shorter value fails config validation at startup. Use a
+retention that short to watch a copy expire in a test. See
+[Pending Drops](pending-drops.md#configuration) for how soon each kind of copy
+is dropped.
+
+Set `enabled: true` on the control plane and on every data plane behind it,
+with the same retention. The data plane quarantines each dropped table, and the
+control plane records a MySQL copy and drops it once its retention ends. A copy no
+control plane recorded is never dropped by SchemaBot; see
+[Copies SchemaBot does not expire](pending-drops.md#copies-schemabot-does-not-expire).
+`dry_run: true` keeps the quarantine active but makes expiry log the copies it
+would drop without dropping them, which is useful when previewing a retention
 change.
 
-The cleaner only runs against local-mode MySQL databases (environments with a
-`dsn`). For databases routed to a remote deployment over gRPC, the control-plane
-process has no target DSN and cannot clean that target. Cleanup runs only if the
-remote deployment is also a SchemaBot server with the target configured as
-local-mode MySQL and `cleanup_enabled: true`.
+`cleanup_enabled` is retired. Set to `true`, it is ignored, and the server logs
+a warning at startup. Set to `false` on a deployment that drops expired copies,
+it fails startup, because it once kept every copy. Set `dry_run: true` to keep
+them, or `enabled: false` to turn the quarantine off, then delete the key.
 
 ## Direct Execution
 
@@ -1786,6 +1799,13 @@ storage:
   schema_dsn: "env:SCHEMABOT_SCHEMA_DSN" # DDL on the storage database
 ```
 
+On PostgreSQL, the schema user also needs `CREATE` on the storage database
+whenever the live storage differs from the storage schema files: after an
+upgrade that changes them, and also after an index was dropped by hand or left
+invalid by a failed build. SchemaBot plans the convergence in a scratch schema
+that it creates and drops. Grant it permanently rather than only for upgrades,
+or a plain restart can fail.
+
 `schema_dsn` is used only to read and converge the storage schema: at startup,
 through the storage schema API, and by the `schemabot storage` commands. The
 pool never dials it. It accepts the same `env:` and `file:` references as
@@ -1835,10 +1855,17 @@ pass that fails logs at error level and the next interval tries again. The two
 tables are purged independently, so a failure on one does not stop the other.
 
 Read a dry run's log line before turning deletion on: set `enabled: true`, let a
-pass run, and check `rows_would_delete` for each table, `webhook_events` and,
-when you set `apply_logs`, `apply_logs`. Each count has one minute to finish; a
-table whose count runs out of time logs a warning that the pass has no figure
-for it, rather than a count of zero, and the other table is still counted.
+pass run, and check `rows_would_delete` on the
+`storage retention dry run complete` line for each table, `webhook_events` and,
+when you set `apply_logs`, `apply_logs`. The figure is an estimate as of that
+pass: rows keep aging into the window, so a later pass can delete more or
+fewer. Each count has one minute to finish. A table whose count runs out of
+time logs a warning that its count is unavailable for that pass, with no
+`rows_would_delete` at all rather than a count of zero, and the other table is
+still counted. Once `dry_run: false` is set, each table's pass logs
+`storage retention pass complete` with `rows_deleted` instead, or
+`storage retention pass stopped at its batch cap` when a backlog is left for
+the next pass.
 
 ### Apply log window
 
@@ -1872,9 +1899,21 @@ The inbox is also how SchemaBot tells whether it has already planned a pull
 request's latest commit. For each pull request the pass keeps the newest
 finished delivery that planned a commit, however old. Retention never makes a
 commit that was not planned read as planned. At worst the webhook reconciler
-plans a pull request once more, for example when the pull request goes back to
-an older commit whose delivery has aged out. The table therefore keeps about
-one row per pull request, plus every delivery newer than the window.
+plans a pull request's latest commit once more, which happens in two cases:
+
+- **The pull request was retargeted and then went quiet.** Changing a pull
+  request's base branch plans it again, but the reconciler checks the
+  retarget's delivery, not the opened or push delivery the pass keeps. Once
+  the retarget's delivery ages out, the next time the pull request shows
+  activity, such as a review comment, the reconciler plans it again.
+- **The pull request went back to an older commit**, for example after a force
+  push back, and the delivery that planned that commit has aged out.
+
+Either way the pull request is planned once more, and the delivery that runs
+that plan becomes the one the pass keeps, so the next scan finds it planned.
+If the delivery that aged out had failed for good, that failure runs once more
+and is then recorded again. The table therefore keeps about one row per pull
+request, plus every delivery newer than the window.
 
 Finished deliveries include failed ones. A delivery that failed for good is
 kept for the window like any other, then deleted, and it stops counting in the
@@ -2104,6 +2143,17 @@ driver resolves for the final DSN, so a mode weakened by the embedding
 program's connection options is reported the same way as one carried by the
 DSN, and a registered config is judged by what it verifies rather than by its
 name.
+
+A MySQL DSN can also require a post-quantum TLS key exchange with
+`requirePQTLS=true`, either in the DSN itself or as `requirePQTLS: "true"` in a
+`dsn_from` target's `params`. It needs verified TLS: an RDS endpoint gets it by
+default, and any other host needs `tls=true` or a registered config that
+verifies the server. With it set, `tls=false`, `tls=skip-verify`,
+`tls=preferred`, and `allowFallbackToPlaintext=true` are refused when the DSN
+is parsed rather than honored. A
+server that cannot complete a post-quantum exchange over TLS 1.3 refuses the
+connection with an error that wraps `mysql.ErrNoPQTLS`. Without the parameter,
+connections behave as described above.
 
 A PostgreSQL RDS DSN without an explicit `sslmode` gets `sslmode=require`
 injected, which encrypts the connection but does not by itself authenticate
@@ -3140,9 +3190,12 @@ replacement; the current commit's own plan answers instead.
 By default, a superseded plan comment no apply ever acted on is deleted from
 the PR timeline outright — its DDL never ran and is reproducible from the
 commit it was rendered at, so on a busy PR the comment is pure noise. A
-superseded comment whose commit produced an apply is minimized (collapsed as
+superseded comment an apply acted on is minimized (collapsed as
 **Outdated**) rather than deleted, keeping the record of what ran expandable
-on the PR.
+on the PR. An apply acts on a comment when it runs from the comment's commit,
+or when it runs at a later commit while that comment was still the plan the
+PR showed for the apply's environment, as happens after a push that changes
+no schema file.
 
 A server can opt out to a minimize-based policy instead, which applies to
 every repository it manages:
@@ -3152,12 +3205,12 @@ delete_unactioned_plan_comments: false
 ```
 
 Under this policy, a superseded comment is minimized and stays expandable on
-GitHub — with one safety hold: a plan comment whose commit produced an apply is
-never minimized, even after new pushes. That comment is the record of what
+GitHub — with one safety hold: a plan comment an apply acted on is never
+minimized, even after new pushes. That comment is the record of what
 actually ran against the database, and it stays visible until an operator
 reconciles the apply.
 
-Unactioned means exactly that: no apply ran from the comment's commit. It says
+Unactioned means exactly that: no apply acted on the comment. It says
 nothing about human engagement — a comment people reacted to or linked
 elsewhere is still deleted if its plan never became an apply. And unlike
 minimizing, deletion is irreversible: the comment's reactions are lost, any

@@ -1,13 +1,20 @@
 package webhook
 
 import (
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 func TestFormatProgressComment(t *testing.T) {
@@ -290,4 +297,211 @@ func TestTableProgressFromTasks_CarriesWhetherTheTaskStarted(t *testing.T) {
 	assert.True(t, rows[0].Started, "a task with a start time began its table")
 	assert.Equal(t, "users", rows[1].TableName)
 	assert.False(t, rows[1].Started, "a task with no start time never began its table")
+}
+
+// A PostgreSQL apply creates two tables that reference each other in one
+// transaction, which runs as one step, and adds a column to a third table.
+// The applied summary heads each created table with its own name and counts
+// three tables. A second apply creates an enum type, adds a value to another,
+// and adds a column: the summary counts three statements, not three tables.
+func TestFormatSummaryCommentNamesAndCountsEveryObjectAStepChanged(t *testing.T) {
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-example-1",
+		Database:        "app",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Engine:          "postgres",
+		Environment:     "staging",
+		State:           state.Apply.Completed,
+	}
+	task := func(table, action, ddl string) *storage.Task {
+		return &storage.Task{DatabaseType: storage.DatabaseTypePostgres, Namespace: "app", TableName: table, DDLAction: action, DDL: ddl, State: state.Task.Completed}
+	}
+
+	t.Run("tables created in one step", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("owners", "create", "CREATE TABLE app.owners (id bigint PRIMARY KEY); CREATE TABLE app.items (id bigint PRIMARY KEY, owner_id bigint NOT NULL REFERENCES app.owners (id));"),
+			task("orders", "alter", "ALTER TABLE app.orders ADD COLUMN note text;"),
+		}, nil, "")
+
+		assert.Contains(t, body, "Apply details (3 tables)")
+		assert.Contains(t, body, "**`owners`**\n```sql\nCREATE TABLE app.owners")
+		assert.Contains(t, body, "**`items`**\n```sql\nCREATE TABLE app.items")
+		assert.Contains(t, body, "**`orders`**\n```sql\nALTER TABLE app.orders")
+	})
+
+	t.Run("an index beside a new type and table", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("orders", "create", "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);"),
+		}, nil, "")
+
+		assert.Contains(t, body, "**`order_kind`**\n```sql\nCREATE TYPE app.order_kind")
+		assert.Contains(t, body, "**`orders`**\n```sql\nCREATE TABLE app.orders")
+		assert.Contains(t, body, "**`orders_kind_idx`**\n```sql\nCREATE INDEX orders_kind_idx")
+		assert.Equal(t, 1, strings.Count(body, "**`orders`**"), "the index row is named after the index, not its table")
+	})
+
+	t.Run("a table created with its indexes", func(t *testing.T) {
+		// The table and each index commit on their own, so one state for
+		// every statement would misreport a failed index; the step keeps
+		// one row.
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("orders", "create", "CREATE TABLE app.orders (id bigint PRIMARY KEY, note text); CREATE INDEX orders_note_idx ON app.orders (note);"),
+		}, nil, "")
+
+		assert.Contains(t, body, "**`orders`**\n```sql\nCREATE TABLE app.orders")
+		assert.NotContains(t, body, "**`orders_note_idx`**")
+	})
+
+	t.Run("types beside a table", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("order_kind", "create_type", "CREATE TYPE app.order_kind AS ENUM ('x', 'y');"),
+			task("order_status", "alter_type", "ALTER TYPE app.order_status ADD VALUE 'held';"),
+			task("orders", "alter", "ALTER TABLE app.orders ADD COLUMN note text;"),
+		}, nil, "")
+
+		assert.Contains(t, body, "Apply details (3 statements)")
+		assert.NotContains(t, body, "tables)")
+	})
+}
+
+// A step creates the order_kind type and the orders table in one transaction,
+// and the transaction fails. The apply's error names the step's table, so the
+// error stays on the orders row: it reads once, and the type's row shows only
+// the step's failed state.
+func TestFormatSummaryCommentKeepsAFailedSetsErrorOnItsTable(t *testing.T) {
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-example-2",
+		Database:        "app",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Engine:          "postgres",
+		Environment:     "staging",
+		State:           state.Apply.Failed,
+		ErrorMessage:    presentation.TableFailedReason("orders", "column kind is of a type that is not allowed here"),
+	}
+	body := formatSummaryComment(apply, []*storage.Task{{
+		DatabaseType: storage.DatabaseTypePostgres, Namespace: "app", TableName: "orders", DDLAction: "create", State: state.Task.Failed,
+		DDL:          "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL);",
+		ErrorMessage: "column kind is of a type that is not allowed here",
+	}}, nil, "")
+
+	assert.Contains(t, body, "**`order_kind`**")
+	assert.Contains(t, body, "**`orders`**")
+	assert.Equal(t, 1, strings.Count(body, "column kind is of a type that is not allowed here"), "the step's error reads once:\n%s", body)
+	assert.Contains(t, body, "table orders failed: column kind")
+}
+
+// One deploy holds several tables for one cutover. A table whose every shard
+// waits for that cutover reads as waiting for cutover on the PR comment, as
+// the CLI shows it, while a table still copying keeps its running status.
+func TestTableProgressFromTasks_ReadsATableWhoseShardsAllWaitAsWaitingForCutover(t *testing.T) {
+	shardRows := func(table string, shardState string) []*storage.Task {
+		return []*storage.Task{
+			{Namespace: "commerce_sharded", TableName: table, Shard: "-80", State: shardState},
+			{Namespace: "commerce_sharded", TableName: table, Shard: "80-", State: shardState},
+		}
+	}
+	rows := tableProgressFromTasks("commerce", []*storage.Task{
+		{Namespace: "commerce_sharded", TableName: "orders", State: state.Task.Running, DDLAction: "create"},
+		{Namespace: "commerce_sharded", TableName: "customers", State: state.Task.Running, DDLAction: "alter"},
+	}, map[string][]*storage.Task{
+		shardCommentTableKey(nil, "commerce_sharded", "orders"):    shardRows("orders", state.Task.WaitingForCutover),
+		shardCommentTableKey(nil, "commerce_sharded", "customers"): shardRows("customers", state.Task.Running),
+	})
+
+	require.Len(t, rows, 2)
+	assert.Equal(t, "orders", rows[0].TableName)
+	assert.Equal(t, state.Task.WaitingForCutover, rows[0].Status)
+	assert.Equal(t, "customers", rows[1].TableName)
+	assert.Equal(t, state.Task.Running, rows[1].Status)
+}
+
+// A table whose shard rows are only partly persisted keeps its running status
+// on the PR comment: its keyspace has reported a shard the table has not, and
+// that shard may still be copying.
+func TestTableProgressFromTasks_KeepsATableRunningWhileAShardOfItsKeyspaceHasNotReported(t *testing.T) {
+	rows := tableProgressFromTasks("commerce", []*storage.Task{
+		{Namespace: "commerce_sharded", TableName: "orders", State: state.Task.Running, DDLAction: "create"},
+		{Namespace: "commerce_sharded", TableName: "customers", State: state.Task.Running, DDLAction: "alter"},
+	}, map[string][]*storage.Task{
+		shardCommentTableKey(nil, "commerce_sharded", "orders"): {
+			{Namespace: "commerce_sharded", TableName: "orders", Shard: "-80", State: state.Task.WaitingForCutover},
+		},
+		shardCommentTableKey(nil, "commerce_sharded", "customers"): {
+			{Namespace: "commerce_sharded", TableName: "customers", Shard: "-80", State: state.Task.Running},
+			{Namespace: "commerce_sharded", TableName: "customers", Shard: "80-", State: state.Task.Running},
+		},
+	})
+
+	require.Len(t, rows, 2)
+	assert.Equal(t, "orders", rows[0].TableName)
+	assert.Equal(t, state.Task.Running, rows[0].Status, "shard 80- of the keyspace has not reported for orders")
+}
+
+// The PR comment reads a table waiting for the shared cutover the same way
+// whether it is built from the apply's stored tasks or from a progress
+// response (UX-8): both scope a keyspace's shards alike, so a table reads as
+// waiting only when every shard of its keyspace is known and waits.
+func TestSharedCutoverTableReadsTheSameFromStoredTasksAndFromProgress(t *testing.T) {
+	waiting, copying := state.Task.WaitingForCutover, state.Task.Running
+	type table struct {
+		keyspace, name string
+		shards         map[string]string
+	}
+	for _, tc := range []struct {
+		name   string
+		tables []table
+		want   []string
+	}{
+		{
+			name:   "every shard waits",
+			tables: []table{{"commerce_sharded", "orders", map[string]string{"-80": waiting, "80-": waiting}}},
+			want:   []string{waiting},
+		},
+		{
+			name:   "a shard no table has reported",
+			tables: []table{{"commerce_sharded", "orders", map[string]string{"-80": waiting}}},
+			want:   []string{copying},
+		},
+		{
+			name: "a shard only a sibling has reported",
+			tables: []table{
+				{"commerce_sharded", "orders", map[string]string{"-80": waiting}},
+				{"commerce_sharded", "customers", map[string]string{"-80": copying, "80-": copying}},
+			},
+			want: []string{copying, copying},
+		},
+		{
+			name: "two keyspaces kept apart",
+			tables: []table{
+				{"commerce", "orders_seq", map[string]string{"-": waiting}},
+				{"commerce_sharded", "orders", map[string]string{"-80": waiting, "80-": waiting}},
+			},
+			want: []string{waiting, waiting},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tasks []*storage.Task
+			shardsByTable := map[string][]*storage.Task{}
+			resp := &apitypes.ProgressResponse{Database: "commerce", Environment: "staging", Engine: "planetscale", State: state.Apply.Running}
+			for _, tbl := range tc.tables {
+				tasks = append(tasks, &storage.Task{Namespace: tbl.keyspace, TableName: tbl.name, State: copying, DDLAction: "alter"})
+				row := &apitypes.TableProgressResponse{Keyspace: tbl.keyspace, TableName: tbl.name, ChangeType: "alter", Status: copying}
+				for _, shard := range slices.Sorted(maps.Keys(tbl.shards)) {
+					key := shardCommentTableKey(nil, tbl.keyspace, tbl.name)
+					shardsByTable[key] = append(shardsByTable[key], &storage.Task{Namespace: tbl.keyspace, TableName: tbl.name, Shard: shard, State: tbl.shards[shard]})
+					row.Shards = append(row.Shards, &apitypes.ShardProgressResponse{Shard: shard, Status: tbl.shards[shard]})
+				}
+				resp.Tables = append(resp.Tables, row)
+			}
+
+			fromTasks := tableProgressFromTasks("commerce", tasks, shardsByTable)
+			fromProgress := templates.ApplyStatusFromProgress(resp, "octocat").Tables
+			require.Len(t, fromTasks, len(tc.want))
+			require.Len(t, fromProgress, len(tc.want))
+			for i, want := range tc.want {
+				assert.Equal(t, want, fromTasks[i].Status, "%s from stored tasks", fromTasks[i].TableName)
+				assert.Equal(t, want, fromProgress[i].Status, "%s from the progress response", fromProgress[i].TableName)
+			}
+		})
+	}
 }

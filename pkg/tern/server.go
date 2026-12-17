@@ -232,6 +232,18 @@ func (s *Server) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 				"namespace", req.GetNamespace(), "context_error", ctxErr, "error", err)
 			return nil, status.FromContextError(ctxErr).Err()
 		}
+		if missing, ok := engine.CallerMissingNamespace(err); ok {
+			// The requested namespace does not exist, so every retry is refused
+			// the same way. The status names the namespaces the target has; its
+			// message is the refusal's own text when the engine worded one.
+			s.logger.WarnContext(ctx, "pull schema refused: the requested namespace does not exist on the target",
+				"database", req.GetDatabase(), "environment", req.GetEnvironment(), "namespace", missing.Namespace, "error", err)
+			text := missing.Error()
+			if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
+				text, _ = refusal.AuthoredText()
+			}
+			return nil, missingNamespaceStatusError(missing, text)
+		}
 		if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
 			// The target refused what the pull needs, and every retry meets the
 			// same target. The caller reads the refusal's own text; the wraps
@@ -418,9 +430,28 @@ func (s *Server) Cutover(ctx context.Context, req *ternv1.CutoverRequest) (*tern
 	}
 	resp, err := s.client.Cutover(ctx, req)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(cutoverErrorCode(err), err.Error())
 	}
 	return resp, nil
+}
+
+// applyOutOfScopeError is a control refused because its apply belongs to
+// another database than the client's.
+type applyOutOfScopeError struct{ error }
+
+func (e applyOutOfScopeError) Unwrap() error { return e.error }
+
+// cutoverErrorCode tells a remote caller apart a cutover the data plane
+// refused from one it may have recorded. A missing apply and an apply of
+// another database are refusals, so they get their own codes. Anything else
+// stays Internal, which the caller reads as an unknown outcome, because a
+// storage failure can come after the request was recorded.
+func cutoverErrorCode(err error) codes.Code {
+	var outOfScope applyOutOfScopeError
+	if errors.As(err, &outOfScope) {
+		return codes.FailedPrecondition
+	}
+	return applyLookupErrorCode(err)
 }
 
 func (s *Server) Stop(ctx context.Context, req *ternv1.StopRequest) (*ternv1.StopResponse, error) {

@@ -4,22 +4,26 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// startNoticeMetadataKey names the PR notice state the webhook keeps in an
-// apply's start request metadata, beside the fields the API stores there. A
-// later start re-arms the request with fresh metadata, which clears it.
-const startNoticeMetadataKey = "pr_notice"
+// prNoticeMetadataKey names the PR notice state the webhook keeps in a control
+// request's metadata, beside the fields the API stores there. A later request
+// that re-arms a settled one carries fresh metadata, which clears it.
+const prNoticeMetadataKey = "pr_notice"
 
-// startNotice orders the two PR comments one start can get: its
-// acknowledgement, posted by the start command, and the withdrawal notice,
-// posted when a stop from outside the PR withdraws the start. The two are
-// posted by different handlers, possibly on different pods, so the state
-// lives on the start request and every change to it is made under the
-// request's row lock.
-type startNotice struct {
+// prNotice records which PR comments a control request has had. Its comments
+// are posted by different handlers and different deliveries, possibly on
+// different pods, so the state lives on the request and every change to it is
+// made under the request's row lock.
+//
+// Every PR control command records its acknowledgement here once it lands, so
+// a re-drive of the same command finds the PR already answered. A start also
+// orders its acknowledgement against the withdrawal notice, posted when a stop
+// from outside the PR withdraws the start.
+type prNotice struct {
 	// Withdrawn records that a stop withdrew this start before any driver acted
 	// on it. Only the withdrawal itself sets it, so a start a driver ran is
 	// never reported as withdrawn.
@@ -29,47 +33,72 @@ type startNotice struct {
 	Acknowledged bool `json:"acknowledged,omitempty"`
 	// Notified records that the withdrawal notice was claimed for posting.
 	Notified bool `json:"notified,omitempty"`
+	// AcknowledgedCommands lists the PR commands (prControlCommandID) whose
+	// answer landed on the PR while the request was armed.
+	AcknowledgedCommands []string `json:"acknowledged_commands,omitempty"`
 }
 
 // noticeDue reports whether the withdrawal notice should be posted now: the
 // start was withdrawn, the PR already has whatever acknowledgement it was owed,
 // so the notice lands after it, and no one has claimed the notice yet.
-func (n startNotice) noticeDue() bool {
+func (n prNotice) noticeDue() bool {
 	return n.Withdrawn && n.Acknowledged && !n.Notified
 }
 
-// startNoticeUpdate is what one change to a start's notice state found.
-type startNoticeUpdate struct {
-	// found is false when the apply has no start request.
+// acknowledgeCommand records that commandID's answer is on the PR. It reports
+// false when there is nothing to record: no command, or one already recorded.
+func (n *prNotice) acknowledgeCommand(commandID string) bool {
+	if commandID == "" || slices.Contains(n.AcknowledgedCommands, commandID) {
+		return false
+	}
+	n.AcknowledgedCommands = append(n.AcknowledgedCommands, commandID)
+	return true
+}
+
+// decodePRNotice reads the PR notice state from a control request's metadata.
+// A request without one has the zero state.
+func decodePRNotice(req *storage.ApplyControlRequest) (prNotice, map[string]json.RawMessage, error) {
+	var notice prNotice
+	fields := map[string]json.RawMessage{}
+	if len(req.Metadata) > 0 {
+		if err := json.Unmarshal(req.Metadata, &fields); err != nil {
+			return prNotice{}, nil, fmt.Errorf("decode %s control request metadata: %w", req.Operation, err)
+		}
+	}
+	if raw, ok := fields[prNoticeMetadataKey]; ok {
+		if err := json.Unmarshal(raw, &notice); err != nil {
+			return prNotice{}, nil, fmt.Errorf("decode %s control request %s: %w", req.Operation, prNoticeMetadataKey, err)
+		}
+	}
+	return notice, fields, nil
+}
+
+// prNoticeUpdate is what one change to a request's notice state found.
+type prNoticeUpdate struct {
+	// found is false when the apply has no request for the operation.
 	found bool
 	// applied is false when mark declined to change the request.
 	applied bool
-	// claimed is true when this change made the notice due and claimed it, so
-	// the caller posts it.
+	// claimed is true when this change made the withdrawal notice due and
+	// claimed it, so the caller posts it.
 	claimed bool
 	// notice is the state the change left.
-	notice startNotice
+	notice prNotice
 }
 
-// updateStartNotice applies mark to the start request's notice state under the
-// request's row lock and claims the withdrawal notice if the change made it due.
-// mark returns false to leave the request unchanged. mark runs again if a lock
-// conflict retries the write, so it decides from its arguments alone.
-func updateStartNotice(ctx context.Context, controls storage.ControlRequestStore, applyID int64, mark func(*storage.ApplyControlRequest, *startNotice) bool) (startNoticeUpdate, error) {
-	var update startNoticeUpdate
-	found, err := controls.UpdateMetadata(ctx, applyID, storage.ControlOperationStart, func(req *storage.ApplyControlRequest) ([]byte, error) {
-		update = startNoticeUpdate{found: true}
-		fields := map[string]json.RawMessage{}
-		if len(req.Metadata) > 0 {
-			if err := json.Unmarshal(req.Metadata, &fields); err != nil {
-				return nil, fmt.Errorf("decode start request metadata: %w", err)
-			}
+// updatePRNotice applies mark to the notice state of the apply's request for
+// operation under the request's row lock, and claims the withdrawal notice if
+// the change made it due. mark returns false to leave the request unchanged.
+// mark runs again if a lock conflict retries the write, so it decides from its
+// arguments alone.
+func updatePRNotice(ctx context.Context, controls storage.ControlRequestStore, applyID int64, operation storage.ControlOperation, mark func(*storage.ApplyControlRequest, *prNotice) bool) (prNoticeUpdate, error) {
+	var update prNoticeUpdate
+	found, err := controls.UpdateMetadata(ctx, applyID, operation, func(req *storage.ApplyControlRequest) ([]byte, error) {
+		notice, fields, err := decodePRNotice(req)
+		if err != nil {
+			return nil, err
 		}
-		if raw, ok := fields[startNoticeMetadataKey]; ok {
-			if err := json.Unmarshal(raw, &update.notice); err != nil {
-				return nil, fmt.Errorf("decode start request %s: %w", startNoticeMetadataKey, err)
-			}
-		}
+		update = prNoticeUpdate{found: true, notice: notice}
 		if !mark(req, &update.notice) {
 			return nil, nil
 		}
@@ -80,20 +109,20 @@ func updateStartNotice(ctx context.Context, controls storage.ControlRequestStore
 		}
 		raw, err := json.Marshal(update.notice)
 		if err != nil {
-			return nil, fmt.Errorf("encode start request %s: %w", startNoticeMetadataKey, err)
+			return nil, fmt.Errorf("encode %s control request %s: %w", operation, prNoticeMetadataKey, err)
 		}
-		fields[startNoticeMetadataKey] = raw
+		fields[prNoticeMetadataKey] = raw
 		metadata, err := json.Marshal(fields)
 		if err != nil {
-			return nil, fmt.Errorf("encode start request metadata: %w", err)
+			return nil, fmt.Errorf("encode %s control request metadata: %w", operation, err)
 		}
 		return metadata, nil
 	})
 	if err != nil {
-		return startNoticeUpdate{}, fmt.Errorf("update PR notice state of the start request for apply %d: %w", applyID, err)
+		return prNoticeUpdate{}, fmt.Errorf("update PR notice state of the %s request for apply %d: %w", operation, applyID, err)
 	}
 	if !found {
-		return startNoticeUpdate{}, nil
+		return prNoticeUpdate{}, nil
 	}
 	return update, nil
 }

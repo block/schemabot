@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	spirittable "github.com/block/spirit/pkg/table"
+
 	ps "github.com/planetscale/planetscale-go/planetscale"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,6 +31,15 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
+
+// A namespace read uses the connection limit its caller sends, and with none
+// sent gets one connection per table read it overlaps.
+func TestPullConnectionLimit(t *testing.T) {
+	assert.Equal(t, spirittable.SchemaLoadConcurrency, pullConnectionLimit(&ternv1.PullSchemaRequest{}))
+	assert.Equal(t, spirittable.SchemaLoadConcurrency, pullConnectionLimit(nil))
+	assert.Equal(t, 2, pullConnectionLimit(&ternv1.PullSchemaRequest{MaxConnections: 2}))
+	assert.Equal(t, 1, pullConnectionLimit(&ternv1.PullSchemaRequest{MaxConnections: 1}))
+}
 
 func TestPulledSchemaFileContentValidatesDDL(t *testing.T) {
 	content, err := pulledSchemaFileContent("orders", "users", "CREATE TABLE `users` (`id` bigint NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
@@ -605,6 +616,10 @@ type snapshotApplyStore struct {
 	storage.ApplyStore
 	stored storage.Apply
 	err    error
+	// failRevertSkippedWrites is how many of the next SetRevertSkipped calls
+	// fail before the write lands, and revertSkippedWrites counts every call.
+	failRevertSkippedWrites int
+	revertSkippedWrites     int
 }
 
 func (s *snapshotApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
@@ -638,6 +653,11 @@ func (s *snapshotApplyStore) Update(_ context.Context, apply *storage.Apply) err
 }
 
 func (s *snapshotApplyStore) SetRevertSkipped(_ context.Context, _ int64, at time.Time) error {
+	s.revertSkippedWrites++
+	if s.failRevertSkippedWrites > 0 {
+		s.failRevertSkippedWrites--
+		return errors.New("storage unavailable")
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -859,6 +879,7 @@ type exactProgressStorage struct {
 	controlRequests storage.ControlRequestStore
 	applyOperations storage.ApplyOperationStore
 	plans           storage.PlanStore
+	driverPools     storage.DriverPoolStore
 }
 
 // Applies serves the fixture's apply store; a fixture with none has no apply
@@ -886,6 +907,100 @@ func (s *exactProgressStorage) ControlRequests() storage.ControlRequestStore {
 func (s *exactProgressStorage) ApplyOperations() storage.ApplyOperationStore {
 	return s.applyOperations
 }
+
+// DriverPools serves the fixture's live operators; a fixture with none has no
+// live operator.
+func (s *exactProgressStorage) DriverPools() storage.DriverPoolStore {
+	if s.driverPools != nil {
+		return s.driverPools
+	}
+	return &liveOperators{}
+}
+
+// liveOperators is a driver pool store whose live operators are fixed.
+type liveOperators struct {
+	storage.DriverPoolStore
+	live []*storage.DriverPool
+	err  error
+}
+
+func (l *liveOperators) ListLive(context.Context) ([]*storage.DriverPool, error) {
+	return l.live, l.err
+}
+
+// A data plane reports that its moves honor the pending drops fence only on
+// positive evidence: the apply drops a table on an engine with a quarantine,
+// every driver holding the apply or a drop task's operation runs in an
+// operator process whose live row says it honors the fence, and no live
+// operator says otherwise. A lease holder from a release that writes no
+// operator row, an apply no driver holds, an apply with no drop, an engine
+// with no quarantine, and a failed read all answer false, which makes a
+// settle wait for the task to end instead of fencing it.
+func TestProgressReportsTheFenceOnlyOnPositiveEvidence(t *testing.T) {
+	current := &storage.DriverPool{ServerID: "host-a/1/operator-new", Drivers: 4, MovesHonorPendingDropFence: true}
+	other := &storage.DriverPool{ServerID: "host-c/1/operator-new", Drivers: 4, MovesHonorPendingDropFence: true}
+	older := &storage.DriverPool{ServerID: "host-b/1/operator-old", Drivers: 4}
+	honoring := &liveOperators{live: []*storage.DriverPool{current, other}}
+	const opID = int64(7)
+	for _, tc := range []struct {
+		name       string
+		applyOwner string
+		opOwner    string
+		action     string
+		noEngine   bool
+		pools      *liveOperators
+		want       bool
+	}{
+		{name: "the apply's driver runs in an operator that honors the fence", applyOwner: "host-a/1/driver-2", action: "drop", pools: honoring, want: true},
+		{name: "the drop's operation is held by an operator that honors the fence", opOwner: "host-c/1/driver-1", action: "drop", pools: honoring, want: true},
+		{name: "an older operator is still live", applyOwner: "host-a/1/driver-2", action: "drop", pools: &liveOperators{live: []*storage.DriverPool{current, older}}},
+		{name: "the apply's driver runs in a process with no operator row", applyOwner: "host-z/9/driver-1", action: "drop", pools: honoring},
+		{name: "the drop's operation is held by a process with no operator row", applyOwner: "host-a/1/driver-2", opOwner: "host-z/9/driver-1", action: "drop", pools: honoring},
+		{name: "no driver holds the apply or its drop", action: "drop", pools: honoring},
+		{name: "the apply drops nothing", applyOwner: "host-a/1/driver-2", action: "alter", pools: honoring},
+		{name: "the engine has no quarantine", applyOwner: "host-a/1/driver-2", action: "drop", noEngine: true, pools: honoring},
+		{name: "no live operator", applyOwner: "host-a/1/driver-2", action: "drop", pools: &liveOperators{}},
+		{name: "the live operators cannot be read", applyOwner: "host-a/1/driver-2", action: "drop", pools: &liveOperators{err: errors.New("storage unavailable")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := &storage.Apply{ID: 46, ApplyIdentifier: "apply-fence", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+				State: state.Apply.Running, LeaseOwner: tc.applyOwner}
+			task := &storage.Task{
+				ID: 14, ApplyID: apply.ID, TaskIdentifier: "task-fence", Database: "testdb",
+				DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+				Namespace: "testdb", TableName: "orders", DDLAction: tc.action, State: state.Task.Running,
+			}
+			ops := &exactProgressApplyOperationStore{}
+			if tc.opOwner != "" {
+				id := opID
+				task.ApplyOperationID = &id
+				ops.ops = []*storage.ApplyOperation{{ID: opID, ApplyID: apply.ID, State: state.ApplyOperation.Running, LeaseOwner: tc.opOwner}}
+			}
+			dataPlane := &LocalClient{
+				config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+				storage: &exactProgressStorage{
+					applies:         &exactProgressApplyStore{apply: apply},
+					tasks:           &exactProgressTaskStore{tasks: []*storage.Task{task}},
+					applyOperations: ops,
+					driverPools:     tc.pools,
+				},
+				logger: slog.Default(),
+			}
+			if !tc.noEngine {
+				dataPlane.spiritEngine = namedQuarantineEngine{&quarantineEngine{}}
+			}
+			served, err := dataPlane.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: apply.ApplyIdentifier, Environment: "staging"})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, served.MovesHonorPendingDropFence)
+		})
+	}
+}
+
+// namedQuarantineEngine is a quarantine engine that names itself, as the
+// progress answer reads its engine's name.
+type namedQuarantineEngine struct{ *quarantineEngine }
+
+func (namedQuarantineEngine) Name() string { return storage.EngineSpirit }
 
 type exactProgressApplyOperationStore struct {
 	storage.ApplyOperationStore
@@ -2188,7 +2303,7 @@ func TestLocalClient_ProcessPendingStopControlRequest(t *testing.T) {
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Stop requested: 1 tasks stopped, 0 skipped (caller: cli:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Stop requested: 1 table stopped, 0 skipped (caller: cli:alice)"))
 }
 
 // TestLocalClient_StopSupersedesPendingCutover covers a deferred-cutover apply
@@ -2394,7 +2509,7 @@ func TestLocalClient_ProcessPendingCancelControlRequest(t *testing.T) {
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel requested: 1 tasks cancelled, 0 skipped (caller: cli:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel requested: 1 table cancelled, 0 skipped (caller: cli:alice)"))
 }
 
 // unsettledControlEngine reports a stop or cancel as not settled for its
@@ -2585,7 +2700,7 @@ func TestLocalClient_ProcessPendingCancelSettlesCompletedEngineChange(t *testing
 		RequestedBy: "github:alice",
 	}}}
 	fakeEngine := &fakeControlEngine{
-		cancelErr: engine.NewAlreadyCompletedError("cancel deploy request #121 rejected: the deploy request completed before the cancel arrived"),
+		cancelErr: engine.NewAlreadyCompletedError("Cancel rejected: deploy request #121 on database `mydb` had already completed."),
 	}
 	logs := &mockApplyLogStore{}
 	client := &LocalClient{
@@ -2656,7 +2771,7 @@ func TestLocalClient_ProcessPendingStopSettlesCompletedEngineChange(t *testing.T
 		RequestedBy: "github:alice",
 	}}}
 	fakeEngine := &fakeControlEngine{
-		stopErr: engine.NewAlreadyCompletedError("cancel deploy request #121 rejected: the deploy request completed before the cancel arrived"),
+		stopErr: engine.NewAlreadyCompletedError("Cancel rejected: deploy request #121 on database `mydb` had already completed."),
 	}
 	logs := &mockApplyLogStore{}
 	client := &LocalClient{
@@ -2722,7 +2837,7 @@ func TestLocalClient_ProcessPendingCancelFailsClosedWhenSettleWriteRefused(t *te
 		RequestedBy: "github:alice",
 	}}}
 	fakeEngine := &fakeControlEngine{
-		cancelErr: engine.NewAlreadyCompletedError("cancel deploy request #121 rejected: the deploy request completed before the cancel arrived"),
+		cancelErr: engine.NewAlreadyCompletedError("Cancel rejected: deploy request #121 on database `mydb` had already completed."),
 	}
 	logs := &mockApplyLogStore{}
 	client := &LocalClient{
@@ -4011,10 +4126,10 @@ func TestLocalClient_CutOverBoundOperationDoesNotInheritASiblingsUnknownOutcome(
 	assert.False(t, stampedSince.IsZero(), "the stamped member keeps its own stamp")
 }
 
-// stampCutoverOutcomeUnknown writes only to the row it was sent from: a row
+// stampOutcomeUnknown writes only to the row it was sent from: a row
 // that has since been re-armed for a new command, settled, or replaced is
 // left alone, and an existing stamp for the operation is kept.
-func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
+func TestStampOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 	sent := &storage.ApplyControlRequest{
 		ID:        1,
 		ApplyID:   132,
@@ -4038,7 +4153,7 @@ func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 			tt.stored(&stored)
 			store := &exactProgressStorage{controlRequests: &testControlRequestStore{requests: []*storage.ApplyControlRequest{&stored}}}
 
-			require.NoError(t, stampCutoverOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
+			require.NoError(t, stampOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
 			assert.JSONEq(t, string(storage.CutoverRequestMetadata(77)), string(stored.Metadata), "a row the send did not come from is never stamped")
 		})
 	}
@@ -4051,7 +4166,7 @@ func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 		stored.Metadata = metadata
 		store := &exactProgressStorage{controlRequests: &testControlRequestStore{requests: []*storage.ApplyControlRequest{&stored}}}
 
-		require.NoError(t, stampCutoverOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
+		require.NoError(t, stampOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
 		since, err := stored.CutoverOutcomeUnknownSince(0)
 		require.NoError(t, err)
 		assert.True(t, first.Equal(since), "the window is measured from the first lost answer")
@@ -5373,6 +5488,111 @@ func TestHandleAtomicProgressTickRetriesRejectedAutoSkipRevert(t *testing.T) {
 	}
 }
 
+// The engine accepts a skip-revert, and the write that records it on the apply
+// fails. The engine has still closed the window, so the drive does not send the
+// skip again and the apply shows skipping_revert. The write is retried at the
+// next progress tick with the time the engine accepted the skip, so a driver
+// that claims the apply later reads the skip from storage instead of asking
+// the engine for it again. The skip is announced on the timeline once.
+func TestHandleAtomicProgressTickRetriesFailedRevertSkippedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options storage.ApplyOptions
+		queued  bool
+	}{
+		{
+			name: "revert window expired",
+		},
+		{
+			name:    "skip-revert option",
+			options: storage.ApplyOptions{SkipRevert: true},
+		},
+		{
+			name:   "queued operator skip-revert",
+			queued: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRevertWindowTickFixture(tc.options)
+			if tc.queued {
+				f.ps.stateEnteredAt = time.Now() // the window is still open, so only the queued request skips
+				f.recordControlRequest(storage.ControlOperationSkipRevert, storage.ControlRequestPending)
+			}
+			f.applies.failRevertSkippedWrites = 1
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount)
+			assert.True(t, f.ps.revertSkipped, "the engine accepted the skip, so the drive treats it as done")
+			assert.Equal(t, state.Apply.SkippingRevert, f.apply.State)
+			assert.Nil(t, f.applies.stored.RevertSkippedAt, "the failed write left nothing stored")
+			acceptedAt := f.ps.unstoredRevertSkipAt
+			require.False(t, acceptedAt.IsZero(), "the drive remembers that the accepted skip is not stored")
+			if tc.queued {
+				assert.Equal(t, storage.ControlRequestCompleted, f.controlRequestStatus(t, storage.ControlOperationSkipRevert),
+					"the engine accepted the skip, so the request completes")
+			}
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount, "the drive does not send the accepted skip again")
+			assert.Equal(t, 2, f.applies.revertSkippedWrites, "the next tick retries the write")
+			require.NotNil(t, f.applies.stored.RevertSkippedAt, "the retried write lands")
+			assert.True(t, acceptedAt.Equal(*f.applies.stored.RevertSkippedAt), "the stored time is when the engine accepted the skip")
+			assert.True(t, f.ps.unstoredRevertSkipAt.IsZero(), "a stored skip is not retried")
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount)
+			assert.Equal(t, 2, f.applies.revertSkippedWrites, "a stored skip is not written again")
+			assert.Equal(t, 1, f.eventTypeCount(storage.LogEventSkipRevertTriggered), "the accepted skip is announced once")
+		})
+	}
+}
+
+// A write of the accepted skip that keeps failing is retried at every tick, and
+// the drive still never sends the skip to the engine again.
+func TestHandleAtomicProgressTickKeepsRetryingFailedRevertSkippedWrite(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 3
+
+	for range 3 {
+		assert.False(t, f.tick(t))
+		assert.Nil(t, f.applies.stored.RevertSkippedAt)
+	}
+	assert.Equal(t, 3, f.applies.revertSkippedWrites, "one write at the skip and one retry per later tick")
+	assert.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 4, f.applies.revertSkippedWrites)
+	assert.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
+}
+
+// A revert_skipped_at write that keeps failing stays at Warn while the failure
+// is recent. Once it has outlived the escalation window the apply timeline
+// records it once, the retries keep going, and a write that lands still
+// records the skip with the time the engine accepted it.
+func TestHandleAtomicProgressTickEscalatesPersistentRevertSkippedWriteFailure(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 4
+
+	assert.False(t, f.tick(t))
+	require.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.False(t, f.tick(t))
+	assert.Zero(t, f.eventTypeCount(storage.LogEventError), "a recent write failure is not escalated")
+
+	acceptedAt := time.Now().Add(-autoSkipRevertEscalationAfter)
+	f.ps.unstoredRevertSkipAt = acceptedAt
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the persisting write failure lands on the timeline")
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the timeline records the escalation once")
+
+	assert.False(t, f.tick(t))
+	require.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.True(t, f.applies.stored.RevertSkippedAt.Equal(acceptedAt), "the landed write keeps the time the engine accepted the skip")
+	assert.True(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
+}
+
 // While the engine keeps rejecting the automatic skip of an expired revert
 // window, the window is still open, so an operator's revert queued in the
 // meantime is carried out on the next tick instead of being stranded behind a
@@ -6458,6 +6678,34 @@ func TestNewLocalClientConfiguresPostgresTableSizeLimit(t *testing.T) {
 	assert.Equal(t, int64(4<<30), eng.TableSizeLimit())
 }
 
+// A PostgreSQL drop is quarantined only when the server states the opt-in in
+// the pending_drops metadata key, as a MySQL drop is: the key absent or false
+// drops the table, so an embedder that never opted in never leaves quarantine
+// schemas on its targets.
+func TestNewLocalClientQuarantinesPostgresDropsOnlyWhenPendingDropsIsOn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		metadata map[string]string
+		want     bool
+	}{
+		"key absent":  {metadata: nil, want: false},
+		"turned off":  {metadata: map[string]string{"pending_drops": "false"}, want: false},
+		"turned on":   {metadata: map[string]string{"pending_drops": "true"}, want: true},
+		"other value": {metadata: map[string]string{"pending_drops": "yes"}, want: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := NewLocalClient(LocalConfig{
+				Database: "orders",
+				Type:     storage.DatabaseTypePostgres,
+				Metadata: tc.metadata,
+			}, nil, slog.Default())
+			require.NoError(t, err)
+			eng, ok := c.getEngine().(*postgresengine.Engine)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, eng.PendingDrops())
+		})
+	}
+}
+
 // The configured concurrent index bound reaches the PostgreSQL engine the
 // local client builds, so a configured value governs every concurrent build
 // instead of silently reverting to the default.
@@ -6915,4 +7163,126 @@ func TestLocalClient_ProgressCarriesPerTableErrorMessage(t *testing.T) {
 // paths default in different packages, so the defaults are held equal here.
 func TestPlanetScaleDefaultAPIURLsAgree(t *testing.T) {
 	assert.Equal(t, inventory.DefaultPlanetScaleAPIURL, psclient.DefaultBaseURL)
+}
+
+// finishingTaskStore serves the tasks as they were before the drive finished
+// them on the first read, and as the drive left them on every read after,
+// standing in for a DROP that records its copy and finishes between a
+// progress read of the tasks and its read of the verdict.
+type finishingTaskStore struct {
+	storage.TaskStore
+	before []*storage.Task
+	after  []*storage.Task
+	reads  int
+}
+
+func (s *finishingTaskStore) GetByApplyID(context.Context, int64) ([]*storage.Task, error) {
+	s.reads++
+	if s.reads == 1 {
+		return s.before, nil
+	}
+	return s.after, nil
+}
+
+// A DROP can record the copy it moved and finish after Progress reads the
+// tasks but before it reads the verdict. The answer overlays a terminal
+// verdict, and a caller stops polling on it, so it must carry each task as
+// the drive left it, copy included, not as the first read found it. The same
+// holds for an answer scoped to one operation, in Progress and BatchProgress.
+func TestLocalClient_ProgressServesFinalTasksUnderATerminalVerdict(t *testing.T) {
+	ordersCopy := engine.MovedCopy{
+		SourceNamespace: "testdb", SourceTable: "orders",
+		QuarantineNamespace: "_pending_drops", QuarantineTable: "_orders_20261212", DropID: "drop-orders",
+	}
+	operationID := int64(3)
+	newTask := func(taskState string, copies []engine.MovedCopy) *storage.Task {
+		return &storage.Task{
+			ID: 15, ApplyID: 47, ApplyOperationID: &operationID, TaskIdentifier: "task-drop-orders",
+			Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+			Namespace: "testdb", TableName: "orders", DDLAction: "drop", State: taskState,
+			MovedCopies: copies,
+		}
+	}
+	operation := &storage.ApplyOperation{ID: 3, ApplyID: 47, State: state.Apply.Completed}
+	newClient := func() (*LocalClient, *finishingTaskStore) {
+		apply := &storage.Apply{
+			ID: 47, ApplyIdentifier: "apply-drop-finishes", DatabaseType: storage.DatabaseTypeMySQL,
+			Engine: storage.EngineSpirit, State: state.Apply.Completed,
+		}
+		tasks := &finishingTaskStore{
+			before: []*storage.Task{newTask(state.Task.Running, nil)},
+			after:  []*storage.Task{newTask(state.Task.Completed, []engine.MovedCopy{ordersCopy})},
+		}
+		return &LocalClient{
+			config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+			storage: &exactProgressStorage{
+				applies:         &exactProgressApplyStore{apply: apply},
+				tasks:           tasks,
+				applyOperations: &exactProgressApplyOperationStore{ops: []*storage.ApplyOperation{operation}},
+			},
+			logger: slog.Default(),
+		}, tasks
+	}
+	requireFinalTask := func(t *testing.T, progress *ternv1.ProgressResponse) {
+		t.Helper()
+		require.Len(t, progress.Tables, 1)
+		assert.Equal(t, ternv1.State_STATE_COMPLETED, progress.State)
+		assert.Equal(t, state.Task.Completed, progress.Tables[0].Status, "the task reads as the drive left it")
+		require.Len(t, progress.Tables[0].MovedCopies, 1, "the copy the DROP recorded before the verdict travels with it")
+		served := progress.Tables[0].MovedCopies[0]
+		assert.Equal(t, ordersCopy.QuarantineTable, served.GetQuarantineTable())
+		assert.Equal(t, ordersCopy.DropID, served.GetDropId())
+	}
+
+	t.Run("whole apply", func(t *testing.T) {
+		client, tasks := newClient()
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+		assert.Equal(t, 2, tasks.reads, "the tasks are read again once, after the verdict")
+	})
+	t.Run("one operation", func(t *testing.T) {
+		client, _ := newClient()
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationId: "3"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+	})
+	t.Run("batch", func(t *testing.T) {
+		client, _ := newClient()
+		batch, err := client.BatchProgress(t.Context(), &ternv1.BatchProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationIds: []string{"3"}})
+		require.NoError(t, err)
+		require.Len(t, batch.Operations, 1)
+		requireFinalTask(t, batch.Operations[0].Progress)
+	})
+	t.Run("batch with a running operation first", func(t *testing.T) {
+		client, tasks := newClient()
+		runningOp := int64(4)
+		running := newTask(state.Task.Running, nil)
+		running.ID, running.ApplyOperationID, running.TaskIdentifier, running.TableName = 16, &runningOp, "task-alter-users", "users"
+		running.DDLAction = "alter"
+		tasks.before = append(tasks.before, running)
+		tasks.after = append(tasks.after, running)
+		client.storage.(*exactProgressStorage).applyOperations = &exactProgressApplyOperationStore{ops: []*storage.ApplyOperation{
+			operation, {ID: runningOp, ApplyID: 47, State: state.Apply.Running},
+		}}
+
+		batch, err := client.BatchProgress(t.Context(), &ternv1.BatchProgressRequest{ApplyId: "apply-drop-finishes", ApplyOperationIds: []string{"4", "3"}})
+
+		require.NoError(t, err)
+		require.Len(t, batch.Operations, 2)
+		first := batch.Operations[0].Progress
+		require.Len(t, first.Tables, 1)
+		assert.Equal(t, "users", first.Tables[0].TableName, "the running operation serves only its own task")
+		assert.Equal(t, state.Task.Running, first.Tables[0].Status)
+		requireFinalTask(t, batch.Operations[1].Progress)
+		assert.Equal(t, 2, tasks.reads, "the completed operation's entry reads the tasks again, once")
+	})
+	t.Run("every task already terminal", func(t *testing.T) {
+		client, tasks := newClient()
+		tasks.before = tasks.after
+		progress, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "apply-drop-finishes"})
+		require.NoError(t, err)
+		requireFinalTask(t, progress)
+		assert.Equal(t, 1, tasks.reads, "a terminal row is already final, so the tasks are read once")
+	})
 }

@@ -33,7 +33,7 @@ func narrowedPlanWithRollout() *apitypes.PlanResponse {
 				{Members: paymentsTargets(2, 2), Changes: addColumnTo("tier")},
 			},
 			Attention: []*apitypes.PlanMemberAttentionResponse{
-				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned; see server logs for the cause, then plan again"},
+				{Member: "prod/payments-003", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned. See server logs for the cause, then plan again"},
 			},
 		},
 	}
@@ -53,7 +53,7 @@ func TestPlanResponse_NarrowedPlanIsNotTheRollout(t *testing.T) {
 // and no group naming the other targets, so it never reads as what applies
 // across the rollout.
 func TestWritePlanBody_NarrowedPlanIsNotPresentedAsTheRollout(t *testing.T) {
-	out := stripAnsi(captureStdout(func() { writePlanBody(narrowedPlanWithRollout(), false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(narrowedPlanWithRollout(), "", false) }))
 
 	assert.Contains(t, out, "ADD COLUMN `region`", "%s", out)
 	assert.NotContains(t, out, "ADD COLUMN `tier`", "another member's plan is not shown:\n%s", out)

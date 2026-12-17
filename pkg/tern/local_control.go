@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/presentation"
@@ -172,7 +174,7 @@ func (c *LocalClient) resolveControlApply(ctx context.Context, applyID, operatio
 		if err := c.guardDriveScope(apply); err != nil {
 			c.logger.Warn(operation+" rejected because the apply belongs to another database",
 				append(apply.LogAttrs(), "client_database", c.config.Database)...)
-			return nil, fmt.Errorf("%s refused: %w", operation, err)
+			return nil, fmt.Errorf("%s refused: %w", operation, applyOutOfScopeError{err})
 		}
 		return apply, nil
 	}
@@ -282,7 +284,7 @@ func (c *LocalClient) sendCutover(ctx context.Context, req *ternv1.CutoverReques
 			"apply_state", apply.State)
 		return &ternv1.CutoverResponse{
 			Accepted:     false,
-			ErrorMessage: "Schema change is recovering after restart; cutover will be available once recovery completes.",
+			ErrorMessage: "Schema change is recovering after restart. Cutover will be available once recovery completes.",
 		}, nil
 	}
 	if controlReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
@@ -727,7 +729,7 @@ func (c *LocalClient) requestStop(ctx context.Context, req *ternv1.StopRequest, 
 	c.logger.Info("Stop requested", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
 	if c.config.Type == storage.DatabaseTypeVitess {
 		c.logger.Warn("stop rejected because this engine supports cancel instead", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
-		return nil, fmt.Errorf("stop not supported for this schema change; use cancel to permanently cancel it")
+		return nil, fmt.Errorf("stop not supported for this schema change. Use cancel to permanently cancel it")
 	}
 	apply, err := c.resolveControlApply(ctx, req.ApplyId, "stop")
 	if err != nil {
@@ -800,7 +802,7 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	c.logger.Info("Stop requested", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
 	if c.config.Type == storage.DatabaseTypeVitess {
 		c.logger.Warn("stop rejected because this engine supports cancel instead", "database", c.config.Database, "type", c.config.Type, "apply_id", req.ApplyId)
-		return nil, fmt.Errorf("stop not supported for this schema change; use cancel to permanently cancel it")
+		return nil, fmt.Errorf("stop not supported for this schema change. Use cancel to permanently cancel it")
 	}
 	tasks, err := c.storage.Tasks().GetByDatabase(ctx, c.config.Database)
 	if err != nil {
@@ -879,14 +881,20 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	// this is permanent (not resumable). Use "cancelled" instead of "stopped".
 	terminalState := state.Task.Stopped
 	var engineTableProgress StatementIndex[engine.TableProgress]
+	var movedCopies []engine.MovedCopy
 	if StopTerminatesChange(c.config.Type) {
 		terminalState = state.Task.Cancelled
 	} else {
-		// Snapshot progress AFTER Spirit has fully stopped to preserve row copy progress.
-		engineTableProgress = c.snapshotEngineProgress(ctx, eng, stopCreds)
+		// Snapshot progress AFTER Spirit has fully stopped to preserve row copy
+		// progress, and the copies its DROPs moved before the stop.
+		engineTableProgress, movedCopies = c.snapshotEngineProgress(ctx, eng, stopCreds)
 	}
 
-	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, terminalState)
+	// The log and the response count tables, as the PR comment and the CLI
+	// do, read before the tasks move: a table can carry several tasks, such as
+	// the steps of a staged change or one task per shard.
+	stoppedTables, skippedTables := c.controlTableCounts(ctx, tasksOfApply(tasks, targetApplyID), "stop")
+	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, movedCopies, terminalState)
 	if err != nil {
 		// Fail the stop rather than settling the apply on top of task rows that
 		// never moved. An operator re-issuing a stop is a recoverable outcome;
@@ -896,10 +904,10 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	}
 
 	if applyID > 0 && stoppedCount > 0 {
-		eventMsg := fmt.Sprintf("Stop requested: %d tasks stopped, %d skipped", stoppedCount, skippedCount)
+		eventMsg := fmt.Sprintf("Stop requested: %s stopped, %d skipped", pluralizeTables(int(stoppedTables)), skippedTables)
 		eventType := storage.LogEventStopRequested
 		if terminalState == state.Task.Cancelled {
-			eventMsg = fmt.Sprintf("Cancel requested: %d tasks cancelled, %d skipped (deploy request cancelled)", stoppedCount, skippedCount)
+			eventMsg = fmt.Sprintf("Cancel requested: %s cancelled, %d skipped (deploy request cancelled)", pluralizeTables(int(stoppedTables)), skippedTables)
 			eventType = storage.LogEventCancelRequested
 		}
 		switch opLease, operationScoped := operationLeaseOnlyDrive(ctx); {
@@ -955,20 +963,20 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 			c.logger.Info("all tasks are terminal and apply is already terminal; preserving apply state during stop",
 				"apply_id", targetApply.ApplyIdentifier,
 				"state", targetApply.State,
-				"skipped_count", skippedCount)
+				"finished_tables", skippedTables)
 			return &ternv1.StopResponse{
 				Accepted:     true,
 				StoppedCount: 0,
-				SkippedCount: skippedCount,
+				SkippedCount: skippedTables,
 			}, nil
 		}
-		return c.handleStopAllTasksTerminal(ctx, applyID, skippedCount, caller)
+		return c.handleStopAllTasksTerminal(ctx, applyID, skippedTables, caller)
 	}
 
 	return &ternv1.StopResponse{
 		Accepted:     stoppedCount > 0,
-		StoppedCount: stoppedCount,
-		SkippedCount: skippedCount,
+		StoppedCount: stoppedTables,
+		SkippedCount: skippedTables,
 	}, nil
 }
 
@@ -1056,7 +1064,8 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 			"database", c.config.Database, "type", c.config.Type)
 	}
 
-	cancelledCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled)
+	cancelledTables, skippedTables := c.controlTableCounts(ctx, tasksOfApply(tasks, targetApplyID), "cancel")
+	cancelledCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, StatementIndex[engine.TableProgress]{}, nil, state.Task.Cancelled)
 	if err != nil {
 		// Same reasoning as the stop: an apply recorded as cancelled over task
 		// rows that never moved detaches the apply from its own tasks.
@@ -1069,7 +1078,7 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 		} else if err := c.markApplyCancelled(ctx, applyID); err != nil {
 			return nil, err
 		}
-		eventMsg := fmt.Sprintf("Cancel requested: %d tasks cancelled, %d skipped", cancelledCount, skippedCount)
+		eventMsg := fmt.Sprintf("Cancel requested: %s cancelled, %d skipped", pluralizeTables(int(cancelledTables)), skippedTables)
 		if caller != "" {
 			eventMsg += callerApplyLogSuffix(caller)
 		}
@@ -1101,12 +1110,12 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 		return c.settleCancelForTasklessApply(ctx, targetApply, caller)
 	}
 	if cancelledCount == 0 && skippedCount > 0 && applyID > 0 {
-		return c.settleCancelAllTasksTerminal(ctx, applyID, skippedCount, caller)
+		return c.settleCancelAllTasksTerminal(ctx, applyID, skippedTables, caller)
 	}
 	return &ternv1.CancelResponse{
 		Accepted:       true,
-		CancelledCount: cancelledCount,
-		SkippedCount:   skippedCount,
+		CancelledCount: cancelledTables,
+		SkippedCount:   skippedTables,
 	}, nil
 }
 
@@ -1190,7 +1199,7 @@ func (c *LocalClient) settleCancelForTasklessApply(ctx context.Context, targetAp
 		c.logger.Error("cancel settled the apply but left operation rows unsettled; they stay pending under a cancelled apply until an operator settles them",
 			append(apply.LogAttrs(), "target_operation_state", state.ApplyOperation.Cancelled, "error", err)...)
 	}
-	c.notifyTerminalObserver(apply, nil)
+	c.notifyTerminalObserver(ctx, apply, nil)
 	return &ternv1.CancelResponse{Accepted: true}, nil
 }
 
@@ -1461,7 +1470,7 @@ func (c *LocalClient) settleStopForTasklessApply(ctx context.Context, targetAppl
 		c.logger.Error("stop settled the apply but left operation rows unsettled; the next operation claim mirrors the stopped parent onto them",
 			append(apply.LogAttrs(), "target_operation_state", state.ApplyOperation.Stopped, "error", err)...)
 	}
-	c.notifyTerminalObserver(apply, nil)
+	c.notifyTerminalObserver(ctx, apply, nil)
 	return &ternv1.StopResponse{Accepted: true}, nil
 }
 
@@ -2117,6 +2126,7 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 		return nil, fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	eachTarget := engineRunsEachTargetSeparately(eng)
+	completedCopies := c.quarantineCopiesFor(nil)
 	var stopped []*storage.Task
 	endSweep := func(task *storage.Task, sweepErr error) (*engine.Credentials, error) {
 		return nil, c.settleTargetsBeforeSweepFailure(ctx, stopped, task, targetApplyID, state.Task.Stopped, "stop", sweepErr)
@@ -2144,7 +2154,7 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 		}
 		if _, stopErr := eng.Stop(ctx, req); stopErr != nil {
 			if eachTarget && engine.IsAlreadyCompleted(stopErr) {
-				if err := c.settleTaskCompletedOnEngine(ctx, task, "stop", time.Now()); err != nil {
+				if err := c.settleTaskCompletedOnEngine(ctx, task, "stop", time.Now(), completedCopies); err != nil {
 					return endSweep(task, err)
 				}
 				continue
@@ -2225,7 +2235,7 @@ func (c *LocalClient) settleTargetsBeforeSweepFailure(ctx context.Context, settl
 	}
 	c.logger.Warn("a target ended the sweep with an error after earlier targets took effect on the engine; those targets are recorded first",
 		append(failed.LogAttrs(), "operation", operation, "settled_targets", len(settled), "target_state", newState, "error", sweepErr)...)
-	if _, _, _, err := c.markTasksWithState(ctx, settled, targetApplyID, StatementIndex[engine.TableProgress]{}, newState); err != nil {
+	if _, _, _, err := c.markTasksWithState(ctx, settled, targetApplyID, StatementIndex[engine.TableProgress]{}, nil, newState); err != nil {
 		// The later target's error is carried as text, not wrapped, so its
 		// typed refusal cannot resolve the request over the unrecorded rows.
 		return fmt.Errorf("record the %d targets the %s already reached as %s: %w; the %s then failed on task %s: %s",
@@ -2245,6 +2255,7 @@ func (c *LocalClient) cancelEngineForTasks(ctx context.Context, eng engine.Engin
 		return fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	eachTarget := engineRunsEachTargetSeparately(eng)
+	completedCopies := c.quarantineCopiesFor(nil)
 	var cancelled []*storage.Task
 	endSweep := func(task *storage.Task, sweepErr error) error {
 		return c.settleTargetsBeforeSweepFailure(ctx, cancelled, task, targetApplyID, state.Task.Cancelled, "cancel", sweepErr)
@@ -2275,7 +2286,7 @@ func (c *LocalClient) cancelEngineForTasks(ctx context.Context, eng engine.Engin
 				return c.resolveFailedEngineCancel(ctx, eng, task, creds, req.ResumeState, cancelErr)
 			}
 			if engine.IsAlreadyCompleted(cancelErr) {
-				if err := c.settleTaskCompletedOnEngine(ctx, task, "cancel", time.Now()); err != nil {
+				if err := c.settleTaskCompletedOnEngine(ctx, task, "cancel", time.Now(), completedCopies); err != nil {
 					return endSweep(task, err)
 				}
 				continue
@@ -2363,7 +2374,7 @@ func (c *LocalClient) resolveFailedEngineCancel(ctx context.Context, eng engine.
 		c.logger.Warn("engine cancel failed and the provider reports the schema change already failed with no retry path; the cancel is refused so the failure stands",
 			append(task.LogAttrs(), "engine_state", string(progress.State), "error", cancelErr)...)
 		return fmt.Errorf("cancel engine for task %s: %w", task.TaskIdentifier,
-			engine.NewSettledOutcomeError("cancel rejected: the provider reports the schema change on database %s already failed with no retry path; the failure stands and a cancel cannot replace it", c.config.Database))
+			engine.NewSettledOutcomeError("Cancel rejected: the provider reports that the schema change on database %s had already failed with no retry path. The failure stands.", ui.CodeSpan(c.config.Database)))
 	}
 	if engineProgressShowsLiveWork(eng, progress) {
 		engineState := ""
@@ -2576,16 +2587,18 @@ func providerSettledChangeAsFailed(eng engine.Engine, progress *engine.ProgressR
 	return failureIsSettled(progress.State, progress.Retryable)
 }
 
-// snapshotEngineProgress captures per-table progress from the engine after stopping.
-func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Engine, creds *engine.Credentials) StatementIndex[engine.TableProgress] {
+// snapshotEngineProgress captures per-table progress from the engine after
+// stopping, and the copies the stopped schema change moved into its target's
+// quarantine.
+func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Engine, creds *engine.Credentials) (StatementIndex[engine.TableProgress], []engine.MovedCopy) {
 	var none StatementIndex[engine.TableProgress]
 	if eng == nil {
 		c.logger.Error("snapshotEngineProgress: engine is nil")
-		return none
+		return none, nil
 	}
 	if creds == nil {
 		c.logger.Debug("skipping apply-wide engine progress snapshot: no live engine work was stopped, or each stopped target recorded its own progress", "database", c.config.Database, "type", c.config.Type)
-		return none
+		return none, nil
 	}
 	progress, err := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
 		Database:    c.config.Database,
@@ -2594,30 +2607,81 @@ func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Eng
 	if err != nil {
 		c.logger.Warn("failed to snapshot engine progress after stop",
 			"database", c.config.Database, "type", c.config.Type, "error", err)
-		return none
+		return none, nil
 	}
 	if progress != nil {
-		return indexEngineTableProgress(progress.Tables)
+		return indexEngineTableProgress(progress.Tables), progress.MovedCopies
 	}
-	return none
+	c.logger.Warn("engine returned no progress after stop; the stopped tasks keep their stored progress",
+		"database", c.config.Database, "type", c.config.Type)
+	return none, nil
+}
+
+// tasksOfApply returns the tasks markTasksWithState moves for targetApplyID:
+// only that apply's tasks when the control targets one apply, and every task
+// otherwise. The database's task history holds other applies' tables, which
+// the control neither moves nor counts.
+func tasksOfApply(tasks []*storage.Task, targetApplyID int64) []*storage.Task {
+	if targetApplyID <= 0 {
+		return tasks
+	}
+	var own []*storage.Task
+	for _, task := range tasks {
+		if task.ApplyID == targetApplyID {
+			own = append(own, task)
+		}
+	}
+	return own
+}
+
+// controlTableCounts counts the tables a stop or cancel acts on and the tables
+// already finished, reading the apply operations of every apply the tasks
+// belong to, so the same table on two rollout members counts twice
+// (storage.ControlTableCounts). The counts only describe the control, so
+// operations that cannot be read never refuse it: the tasks are counted
+// without their members, and the warning says the same table on two members
+// counted once.
+func (c *LocalClient) controlTableCounts(ctx context.Context, tasks []*storage.Task, operation string) (int64, int64) {
+	opStore := c.storage.ApplyOperations()
+	if opStore == nil {
+		c.logger.Debug("no apply operation store; control tables are counted without rollout members",
+			"database", c.config.Database, "type", c.config.Type, "operation", operation)
+		return storage.ControlTableCounts(tasks, nil)
+	}
+	var ops []*storage.ApplyOperation
+	listed := make(map[int64]bool)
+	for _, task := range tasks {
+		if task.ApplyOperationID != nil && task.ApplyID > 0 && !listed[task.ApplyID] {
+			listed[task.ApplyID] = true
+			applyOps, err := opStore.ListByApply(ctx, task.ApplyID)
+			if err != nil {
+				c.logger.Warn("apply operations could not be read for the control's table counts; the same table on two rollout members counts once",
+					"database", c.config.Database, "type", c.config.Type, "operation", operation, "error", err)
+				return storage.ControlTableCounts(tasks, nil)
+			}
+			ops = append(ops, applyOps...)
+		}
+	}
+	return storage.ControlTableCounts(tasks, ops)
 }
 
 // markTasksWithState settles all non-terminal targeted tasks into newState,
 // preserving engine progress. Returns the marked count, the skipped count, an
 // apply ID for logging, and an error joining every refused write.
 //
-// The counts are landed writes, not attempts: they become the operator-facing
-// "N tasks stopped" event and response, and they gate the apply-level write
-// that follows. A refused task write is returned as an error rather than
+// The counts are landed task writes, not attempts: they gate the apply-level
+// write that follows. The apply log and the control response count tables
+// instead (controlTableCounts), as the operator reads them. A refused task write is returned as an error rather than
 // counted, because the apply lease and the operation lease are separate — a
 // stop can hold the first while a peer has taken the second, and marking the
 // apply settled on top of task rows that never moved detaches the apply from
 // its own tasks. Every task is still attempted, so an operator retrying the
 // command has only the refused ones left to write.
-func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.Task, targetApplyID int64, engineProgress StatementIndex[engine.TableProgress], newState string) (int64, int64, int64, error) {
+func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.Task, targetApplyID int64, engineProgress StatementIndex[engine.TableProgress], movedCopies []engine.MovedCopy, newState string) (int64, int64, int64, error) {
 	var stoppedCount, skippedCount int64
 	var applyID int64
 	var refused []error
+	copies := c.quarantineCopiesFor(nil)
 
 	for _, task := range tasks {
 		if targetApplyID > 0 && task.ApplyID != targetApplyID {
@@ -2637,6 +2701,17 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 		if et, ok := engineProgress.ForTask(task); ok {
 			applyTableProgress(task, et)
 		}
+		// A stop can cover several tasks, so each takes the copies of its own
+		// table, as a grouped poll's tasks do.
+		c.recordTaskMovedCopies(c.logger, task, movedCopies, true)
+		// A DROP whose copy the snapshot did not name, or that settles with no
+		// snapshot at all, takes it from the quarantine.
+		if err := copies.recordOn(ctx, task, newState); err != nil {
+			c.logger.Error("failed to read the copy a DROP moved; the task keeps its previous state",
+				append(task.LogAttrs(), "target_state", newState, "error", err)...)
+			refused = append(refused, err)
+			continue
+		}
 
 		if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, newState,
 			fmt.Sprintf("Task %s %s", task.TaskIdentifier, newState)); err != nil {
@@ -2644,6 +2719,10 @@ func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.T
 				append(task.LogAttrs(), "target_state", newState, "error", err)...)
 			refused = append(refused, err)
 			continue
+		}
+		if err := copies.afterWrite(ctx, task); err != nil {
+			c.logger.Error("settled a DROP task during a control operation but could not finish its settle on the target",
+				append(task.LogAttrs(), "target_state", newState, "error", err)...)
 		}
 
 		stoppedCount++
@@ -2674,7 +2753,7 @@ func firstFailedTaskError(tasks []*storage.Task) string {
 	for _, failedState := range []string{state.Task.Failed, state.Task.FailedRetryable} {
 		for _, task := range tasks {
 			if state.IsState(task.State, failedState) && task.ErrorMessage != "" {
-				return presentation.TableFailedReason(task.TableName, task.ErrorMessage)
+				return presentation.TaskFailedReason(task)
 			}
 		}
 	}
@@ -2717,7 +2796,7 @@ func ensureApplyFailureMessage(apply *storage.Apply, tasks []*storage.Task) {
 // once the apply's other tasks finish. An apply that another writer finishes
 // between this read and the write keeps the outcome that writer recorded, and
 // the stop is accepted against it.
-func (c *LocalClient) handleStopAllTasksTerminal(ctx context.Context, applyID int64, skippedCount int64, caller string) (*ternv1.StopResponse, error) {
+func (c *LocalClient) handleStopAllTasksTerminal(ctx context.Context, applyID int64, finishedTables int64, caller string) (*ternv1.StopResponse, error) {
 	apply, err := c.storage.Applies().Get(ctx, applyID)
 	if err != nil {
 		return nil, fmt.Errorf("load apply %d after stop found all tasks terminal: %w", applyID, err)
@@ -2733,8 +2812,8 @@ func (c *LocalClient) handleStopAllTasksTerminal(ctx context.Context, applyID in
 	// turn an accepted stop into a drive error the claim loop re-runs forever.
 	if suppressParentApplyWrites(ctx) {
 		c.logger.Info("stop found all tasks terminal; operation drive leaves the apply outcome to the operator's projection",
-			append(apply.LogAttrs(), "skipped_count", skippedCount, "requested_by", caller)...)
-		return &ternv1.StopResponse{Accepted: true, SkippedCount: skippedCount}, nil
+			append(apply.LogAttrs(), "finished_tables", finishedTables, "requested_by", caller)...)
+		return &ternv1.StopResponse{Accepted: true, SkippedCount: finishedTables}, nil
 	}
 
 	if !state.IsTerminalApplyState(apply.State) {
@@ -2744,8 +2823,8 @@ func (c *LocalClient) handleStopAllTasksTerminal(ctx context.Context, applyID in
 		}
 		if len(tasks) == 0 {
 			c.logger.Warn("stop found every targeted task terminal, but storage returned no tasks for the apply; failing closed rather than deriving an outcome from nothing",
-				append(apply.LogAttrs(), "skipped_count", skippedCount, "requested_by", caller, "client_database", c.config.Database)...)
-			return nil, fmt.Errorf("stop cannot settle apply %s: storage returned no tasks for it after the stop found %d finished", apply.ApplyIdentifier, skippedCount)
+				append(apply.LogAttrs(), "finished_tables", finishedTables, "requested_by", caller, "client_database", c.config.Database)...)
+			return nil, fmt.Errorf("stop cannot settle apply %s: storage returned no tasks for it after the stop found %d finished tables", apply.ApplyIdentifier, finishedTables)
 		}
 		// The derived state cannot be the guard: it ranks a stopped, failed,
 		// or cancelled task above a running one, so a sibling still running
@@ -2768,17 +2847,17 @@ func (c *LocalClient) handleStopAllTasksTerminal(ctx context.Context, applyID in
 			if !anotherWriterFinishedTheApply(err) {
 				return nil, fmt.Errorf("update apply %s to derived state %s: %w", apply.ApplyIdentifier, derivedState, err)
 			}
-			return c.acceptStopOverFinishedApply(ctx, apply, skippedCount, caller, err)
+			return c.acceptStopOverFinishedApply(ctx, apply, finishedTables, caller, err)
 		}
 		adjustActiveAppliesForTransition(ctx, apply, oldState)
 
 		c.logger.Info("stop found all tasks terminal; apply state derived from tasks",
-			append(apply.LogAttrs(), "old_state", oldState, "skipped_count", skippedCount, "requested_by", caller)...)
+			append(apply.LogAttrs(), "old_state", oldState, "finished_tables", finishedTables, "requested_by", caller)...)
 		c.logApplyEvent(ctx, applyID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 			fmt.Sprintf("All tasks terminal before stop took effect; apply state derived from tasks: %s", derivedState), oldState, derivedState)
 	}
 
-	return stopAlreadyFinishedResponse(apply.State, skippedCount), nil
+	return stopAlreadyFinishedResponse(apply.State, finishedTables), nil
 }
 
 // firstUnfinishedTask returns the first task that is neither terminal nor
@@ -2842,7 +2921,7 @@ func stopAlreadyFinishedResponse(finishedState string, skippedCount int64) *tern
 // driver's own completed write. An apply that already settled keeps its
 // outcome. Fails closed when the apply still owns unfinished tasks this client
 // could not see, because settling the apply over them would abandon live work.
-func (c *LocalClient) settleCancelAllTasksTerminal(ctx context.Context, applyID int64, skippedCount int64, caller string) (*ternv1.CancelResponse, error) {
+func (c *LocalClient) settleCancelAllTasksTerminal(ctx context.Context, applyID int64, finishedTables int64, caller string) (*ternv1.CancelResponse, error) {
 	apply, err := c.storage.Applies().Get(ctx, applyID)
 	if err != nil {
 		return nil, fmt.Errorf("load apply %d after cancel found all tasks terminal: %w", applyID, err)
@@ -2852,8 +2931,8 @@ func (c *LocalClient) settleCancelAllTasksTerminal(ctx context.Context, applyID 
 	}
 	if state.IsState(apply.State, state.SettledApplyStates...) {
 		c.logger.Info("cancel found all tasks terminal and the apply already settled; keeping its outcome",
-			append(apply.LogAttrs(), "skipped_count", skippedCount, "requested_by", caller)...)
-		return cancelAlreadySettledResponse(apply.State, skippedCount), nil
+			append(apply.LogAttrs(), "finished_tables", finishedTables, "requested_by", caller)...)
+		return cancelAlreadySettledResponse(apply.State, finishedTables), nil
 	}
 
 	// A multi-operation drive owns only its operation. Its tasks already carry
@@ -2865,8 +2944,8 @@ func (c *LocalClient) settleCancelAllTasksTerminal(ctx context.Context, applyID 
 	// stored apply.
 	if suppressParentApplyWrites(ctx) {
 		c.logger.Info("cancel found all tasks terminal; operation drive leaves the apply outcome to the operator's projection",
-			append(apply.LogAttrs(), "skipped_count", skippedCount, "requested_by", caller)...)
-		return &ternv1.CancelResponse{Accepted: true, SkippedCount: skippedCount}, nil
+			append(apply.LogAttrs(), "finished_tables", finishedTables, "requested_by", caller)...)
+		return &ternv1.CancelResponse{Accepted: true, SkippedCount: finishedTables}, nil
 	}
 
 	tasks, err := c.storage.Tasks().GetByApplyID(ctx, applyID)
@@ -2892,15 +2971,15 @@ func (c *LocalClient) settleCancelAllTasksTerminal(ctx context.Context, applyID 
 		if !errors.Is(err, storage.ErrApplyOutcomeSettled) {
 			return nil, fmt.Errorf("update apply %s to derived state %s after cancel: %w", apply.ApplyIdentifier, derivedState, err)
 		}
-		return c.acceptCancelOverSettledApply(ctx, apply, skippedCount, caller, err)
+		return c.acceptCancelOverSettledApply(ctx, apply, finishedTables, caller, err)
 	}
 	adjustActiveAppliesForTransition(ctx, apply, oldState)
 
 	c.logger.Info("cancel found all tasks terminal; apply state derived from tasks",
-		append(apply.LogAttrs(), "old_state", oldState, "skipped_count", skippedCount, "requested_by", caller)...)
+		append(apply.LogAttrs(), "old_state", oldState, "finished_tables", finishedTables, "requested_by", caller)...)
 	c.logApplyEvent(ctx, applyID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 		fmt.Sprintf("All tasks terminal before cancel took effect; apply state derived from tasks: %s", derivedState), oldState, derivedState)
-	return cancelAlreadySettledResponse(derivedState, skippedCount), nil
+	return cancelAlreadySettledResponse(derivedState, finishedTables), nil
 }
 
 // acceptCancelOverSettledApply answers a cancel whose apply write was refused
@@ -3060,7 +3139,8 @@ func (c *LocalClient) markApplyCancelled(ctx context.Context, applyID int64) err
 
 // settleTaskCompletedOnEngine records one task completed after the engine
 // rejected a stop or cancel because the task's schema change had already
-// completed.
+// completed. A DROP's copy is read from the quarantine first (see
+// quarantineCopies), since no poll follows to report it.
 //
 // The completed state must durably land before the settle proceeds: resolving
 // the durable control request and terminalizing the apply over a refused write
@@ -3068,12 +3148,19 @@ func (c *LocalClient) markApplyCancelled(ctx context.Context, applyID int64) err
 // settle as done while the task row durably stays non-terminal. Failing the
 // settle keeps the request pending so a later claim redoes it under a current
 // lease.
-func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *storage.Task, operation string, now time.Time) error {
+func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *storage.Task, operation string, now time.Time, copies *quarantineCopies) error {
+	if err := copies.recordOn(ctx, task, state.Task.Completed); err != nil {
+		return fmt.Errorf("settle task %s completed after the engine rejected the %s as already completed: %w", task.TaskIdentifier, operation, err)
+	}
 	task.ProgressPercent = 100
 	task.CompletedAt = &now
 	if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, state.Task.Completed,
 		fmt.Sprintf("Task %s completed on the engine before the %s took effect", task.TaskIdentifier, operation)); err != nil {
 		return fmt.Errorf("settle task %s completed after the engine rejected the %s as already completed: %w", task.TaskIdentifier, operation, err)
+	}
+	if err := copies.afterWrite(ctx, task); err != nil {
+		c.logger.Error("completed a DROP task the engine reported already completed but could not finish its settle on the target",
+			append(task.LogAttrs(), "operation", operation, "error", err)...)
 	}
 	return nil
 }
@@ -3099,6 +3186,7 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 	if targetApply != nil {
 		applyID = targetApply.ID
 	}
+	copies := c.quarantineCopiesFor(targetApply)
 	for _, task := range tasks {
 		if targetApplyID > 0 && task.ApplyID != targetApplyID {
 			continue
@@ -3114,7 +3202,7 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 			queuedCount++
 			continue
 		}
-		if err := c.settleTaskCompletedOnEngine(ctx, task, operation, now); err != nil {
+		if err := c.settleTaskCompletedOnEngine(ctx, task, operation, now, copies); err != nil {
 			return 0, 0, err
 		}
 		completedCount++
@@ -3190,7 +3278,7 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 	if err := SettlePendingCancelForResolvedApply(ctx, c.storage, c.logger, apply); err != nil {
 		return 0, 0, fmt.Errorf("settle the pending cancel the completed schema change outran for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	c.notifyTerminalObserver(apply, tasks)
+	c.notifyTerminalObserver(ctx, apply, tasks)
 	return skippedCount, 0, nil
 }
 
@@ -3233,7 +3321,7 @@ func (c *LocalClient) notifyTerminalAfterCancel(ctx context.Context, applyID int
 			append(apply.LogAttrs(), "error", err)...)
 		tasks = nil
 	}
-	c.notifyTerminalObserver(apply, tasks)
+	c.notifyTerminalObserver(ctx, apply, tasks)
 }
 
 // cancelTargetLogAttrs returns the triage attributes of the apply a cancel

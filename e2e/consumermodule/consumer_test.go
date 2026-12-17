@@ -1,9 +1,9 @@
 // Package consumermodule verifies schemabot's startup surface from the
 // perspective of a host binary that embeds schemabot as a Go module. This
-// module intentionally pins a newer OpenTelemetry SDK than the parent module:
-// host binaries resolve their own SDK version, so schemabot's telemetry setup
-// must tolerate a default resource whose semconv schema URL differs from the
-// one schemabot compiles against.
+// module pins its OpenTelemetry SDK explicitly: host binaries resolve their
+// own SDK version, so schemabot's telemetry setup must tolerate a default
+// resource whose semconv schema URL differs from the one schemabot compiles
+// against.
 package consumermodule
 
 import (
@@ -20,13 +20,13 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 )
 
-// TestSetupTelemetryWithNewerHostSDK proves that a host binary whose OTel SDK
-// is newer than schemabot's can initialize telemetry during startup. The host
-// SDK's resource.Default() carries its own semconv schema URL; SetupTelemetry
-// must succeed even when that URL differs from schemabot's pinned semconv
-// version, otherwise every embedding service fails to start whenever the two
-// modules upgrade OTel independently.
-func TestSetupTelemetryWithNewerHostSDK(t *testing.T) {
+// TestSetupTelemetryWithHostSDKSchemaSkew proves that a host binary whose OTel
+// SDK carries a newer semconv schema than schemabot's can initialize telemetry
+// during startup. The host SDK's resource.Default() carries its own semconv
+// schema URL; SetupTelemetry must succeed even when that URL differs from
+// schemabot's pinned semconv version, otherwise every embedding service fails
+// to start whenever the two modules upgrade OTel independently.
+func TestSetupTelemetryWithHostSDKSchemaSkew(t *testing.T) {
 	// Pin the exporter selection to the Prometheus-only path regardless of
 	// the developer's environment: SetupTelemetry builds OTLP exporters when
 	// OTEL_EXPORTER_OTLP_ENDPOINT is non-empty, which is a different code

@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/localsetup"
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 type initNamespacesMsg struct {
@@ -81,7 +81,7 @@ func (m *initWizard) filteredNamespaces() []string {
 	}
 	return names
 }
-func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *initWizard) namespaceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.discovering {
 		return m, nil
 	}
@@ -95,7 +95,7 @@ func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.String() == "enter" {
-			return m, tea.Batch(m.discoverNamespaces(), m.spinner.Tick)
+			return m, tea.Batch(m.discoverNamespaces(), m.spin())
 		}
 		return m, nil
 	}
@@ -105,7 +105,7 @@ func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cursor = max(0, m.cursor-1)
 	case "down":
 		m.cursor = min(max(0, len(names)-1), m.cursor+1)
-	case " ":
+	case "space":
 		if m.cursor < len(names) {
 			name := names[m.cursor]
 			m.selected[name] = !m.selected[name]
@@ -129,19 +129,34 @@ func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.fields[5].value = strings.Join(chosen, ", ")
 		return m, m.advance()
 	default:
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(msg)
-		m.cursor = 0
-		return m, cmd
+		return m.filterNamespaces(msg)
 	}
 	return m, nil
 }
+
+// namespacePaste filters the discovered namespaces by pasted text, as typing
+// it would.
+func (m *initWizard) namespacePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+	if m.discovering || len(m.names) == 0 {
+		return m, nil
+	}
+	return m.filterNamespaces(msg)
+}
+
+// filterNamespaces hands msg to the search field and moves the cursor to the
+// first match, since the list it pointed into has changed.
+func (m *initWizard) filterNamespaces(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	m.cursor = 0
+	return m, cmd
+}
 func (m *initWizard) namespaceView() string {
 	if m.discovering {
-		return m.spinner.View() + " Connecting and finding your namespaces…\n\nYou can cancel while we connect.\n"
+		return m.waiting() + " Connecting and finding your namespaces…\n\nYou can cancel while we connect.\n"
 	}
 	if len(m.names) == 0 {
-		return "enter try again · m enter namespaces manually · shift+tab back\n"
+		return m.styles.Keys("enter", "try again", "m", "enter namespaces manually", "shift+tab", "back") + "\n"
 	}
 	var b strings.Builder
 	b.WriteString(m.input.View() + "\n\n")
@@ -158,7 +173,7 @@ func (m *initWizard) namespaceView() string {
 		}
 		check := " "
 		if m.selected[names[i]] {
-			check = "✓"
+			check = m.styles.Success.Render("✓")
 		}
 		line := fmt.Sprintf("%s [%s] %s", cursor, check, initTerminalText(names[i]))
 		if i == m.cursor {
@@ -169,7 +184,7 @@ func (m *initWizard) namespaceView() string {
 	if len(names) > visible {
 		fmt.Fprintf(&b, "\n%d matches · use ↑/↓ to browse\n", len(names))
 	}
-	b.WriteString("\nspace select · enter continue · type to search\n")
+	b.WriteString("\n" + m.styles.Keys("space", "select", "enter", "continue", "type", "to search") + "\n")
 	return b.String()
 }
 func (m *initWizard) advance() tea.Cmd {
@@ -182,7 +197,7 @@ func (m *initWizard) advance() tea.Cmd {
 		m.input.SetValue("")
 		m.input.Placeholder = "Search namespaces"
 		m.names = nil
-		return tea.Batch(m.discoverNamespaces(), m.spinner.Tick)
+		return tea.Batch(m.discoverNamespaces(), m.spin())
 	}
 	return nil
 }

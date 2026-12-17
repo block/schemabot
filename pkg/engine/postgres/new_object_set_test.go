@@ -172,8 +172,9 @@ func TestNewObjectSetsGroupsTablesThroughTheTypesTheyShare(t *testing.T) {
 }
 
 // A table that uses a type whose create the plan blocks, or a type the plan
-// does not create at all, is refused naming that type. The blocked type
-// keeps its own change, and the other tables still form their set.
+// does not create at all, is refused naming that type and never admitted to
+// a set. The blocked type keeps its own change, and the other tables still
+// form their set.
 func TestNewObjectSetsRefusesEveryTableWhoseTypeCreateIsBlocked(t *testing.T) {
 	parser := postgresParser(t)
 	blocked := typeCreate("a")
@@ -186,12 +187,14 @@ func TestNewObjectSetsRefusesEveryTableWhoseTypeCreateIsBlocked(t *testing.T) {
 		setMember(t, "t4", "z"),
 	}
 
-	remaining, sets, refusals, err := newObjectSets("public", parser, enums, members)
-	require.NoError(t, err)
+	admitted, refusals := admitNewObjectSetMembers("public", enums, members)
 	require.Len(t, refusals, 3)
 	assert.Equal(t, &newEnumTypeUseError{table: "t1", types: []string{"a"}}, refusals[0])
 	assert.Equal(t, &newEnumTypeUseError{table: "t2", types: []string{"a"}}, refusals[1])
 	assert.Equal(t, &newEnumTypeUseError{table: "t4", types: []string{"z"}}, refusals[2])
+	remaining, sets, setRefusals, err := newObjectSets("public", parser, enums, admitted)
+	require.NoError(t, err)
+	assert.Empty(t, setRefusals)
 	require.Len(t, remaining, 1)
 	assert.Equal(t, blocked, remaining[0])
 	require.Len(t, sets, 1)

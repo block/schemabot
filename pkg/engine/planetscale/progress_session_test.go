@@ -131,12 +131,10 @@ func (r *valueRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// A vtgate DSN whose default database is itself a keyspace shares one pool
-// between two readers: per-keyspace progress, and the plan fallback that loads
-// that keyspace's live schema through getVtgateKeyspaceDB. Progress reading a
-// different keyspace must not hand a connection back to that pool switched to
-// it, or the next live-schema read would list the wrong keyspace's tables and
-// diff the plan against them.
+// A vtgate DSN whose default database is itself a keyspace has one cached pool
+// that progress reads every keyspace through. Progress reading a different
+// keyspace must not hand a connection back to that pool switched to it, or the
+// next read on the pool would address the wrong keyspace's tables.
 func TestShowVitessMigrationsForKeyspaceLeavesThePooledSessionUnchanged(t *testing.T) {
 	ctx := t.Context()
 
@@ -154,11 +152,9 @@ func TestShowVitessMigrationsForKeyspaceLeavesThePooledSessionUnchanged(t *testi
 	eng := New(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
 	eng.vtgateDBs[dsn] = openSessionVtgate(t, vtgate)
 
-	// The plan fallback for the DSN's own keyspace resolves to the very pool
-	// progress reads from, which is what makes leaked session state reachable.
-	planPool, err := eng.getVtgateKeyspaceDB(ctx, dsn, "commerce")
+	pool, err := eng.getVtgateDB(ctx, dsn)
 	require.NoError(t, err)
-	require.Same(t, eng.vtgateDBs[dsn], planPool, "the plan fallback must share the pool for this test to prove anything")
+	require.Same(t, eng.vtgateDBs[dsn], pool, "the read must use the pool progress reads from for this test to prove anything")
 
 	rows, err := eng.showVitessMigrationsForKeyspace(ctx, dsn, "customers", "")
 	require.NoError(t, err)
@@ -167,9 +163,9 @@ func TestShowVitessMigrationsForKeyspaceLeavesThePooledSessionUnchanged(t *testi
 	assert.Equal(t, "profiles", rows[0].Table)
 
 	var sessionKeyspace string
-	require.NoError(t, planPool.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&sessionKeyspace))
+	require.NoError(t, pool.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&sessionKeyspace))
 	assert.Equal(t, "commerce", sessionKeyspace,
-		"the pooled connection came back switched to another keyspace; a live-schema read on it would list that keyspace's tables")
+		"the pooled connection came back switched to another keyspace; a later read on it would list that keyspace's tables")
 }
 
 // A keyspace reports `orders` on two shards. The first shard's row reads

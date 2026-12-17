@@ -9,7 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// LeftConstraints reads the constraints a cancelled schema change added and
+// LeftConstraints reads the constraints a cancelled or failed schema change added and
 // could not remove from its artifact releases, one per deployment it ran on,
 // for the apply's progress and its PR summary. It returns nil when the apply
 // left nothing, and leaves out a release that was retried until every
@@ -28,7 +28,7 @@ func LeftConstraints(ctx context.Context, stor storage.Storage, logger interface
 	}
 	recorded, err := releases.ListByApply(ctx, apply.ID)
 	if err != nil {
-		logger.Warn("could not read the constraints a cancelled schema change left; progress and the PR summary do not name them, the apply log does",
+		logger.Warn("could not read the constraints a cancelled or failed schema change left; progress and the PR summary do not name them, the apply log does",
 			append(apply.LogAttrs(), "error", err)...)
 		return nil
 	}
@@ -53,7 +53,7 @@ func markLaterApply(ctx context.Context, stor storage.Storage, logger interface 
 }, apply *storage.Apply, deployment string, constraints []apitypes.LeftConstraint) {
 	later, err := stor.Applies().GetNextOnDeployment(ctx, apply, deployment)
 	if err != nil {
-		logger.Warn("could not read whether a later apply exists on the deployment of a constraint a cancelled schema change left; progress and the PR summary ask the operator to check for one before dropping it",
+		logger.Warn("could not read whether a later apply exists on the deployment of a constraint a cancelled or failed schema change left; progress and the PR summary ask the operator to check for one before dropping it",
 			append(apply.LogAttrs(), "operation_deployment", deployment, "error", err)...)
 		for i := range constraints {
 			constraints[i].LaterApplyUnchecked = true
@@ -95,7 +95,7 @@ func releaseLeftConstraints(release *storage.ArtifactRelease, apply *storage.App
 	left := make([]apitypes.LeftConstraint, 0, len(release.Remaining))
 	for _, c := range release.Remaining {
 		left = append(left, apitypes.LeftConstraint{
-			Deployment: release.Deployment, Table: c.Table, Name: c.Name, Effect: c.Effect, Removal: c.Removal,
+			Deployment: release.Deployment, Table: c.Table, Name: c.Name, Effect: c.Effect, Removal: c.Removal, Outcome: release.Outcome,
 			Retrying: retrying, NextAttemptAt: nextAttemptAt, StoppedBecause: stoppedBecause,
 		})
 	}

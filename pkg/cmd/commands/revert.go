@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -22,16 +23,14 @@ func (cmd *RevertCmd) Run(g *Globals) error {
 	}
 	ep, err := cmd.Resolve(g)
 	if err != nil {
-		return fmt.Errorf("resolve endpoint: %w", err)
+		return err
 	}
 
 	// Check current state
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
+	if notFound, ok := errors.AsType[*NotFoundError](err); ok {
+		return notFound
+	}
 	if err == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if !state.IsState(result.State, state.Apply.RevertWindow) {

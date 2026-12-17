@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 )
 
 // unsubmittedLockServer serves one auto-approved apply or rollback of the
@@ -29,7 +30,8 @@ import (
 // The acquire is read and then dropped without an answer when dropAcquire is
 // set. A lock lookup answers lockBefore until the acquire arrives and
 // lockAfter once it has, each a lock body or "" for no lock; lockAfterStatus,
-// when set, answers the lookups after the acquire with that status instead.
+// when set, answers the lookups after the acquire with that status instead,
+// and lockAfterBody, when set, is the body of that answer.
 type unsubmittedLockServer struct {
 	planWithoutID   bool
 	acquireBody     string
@@ -38,6 +40,7 @@ type unsubmittedLockServer struct {
 	lockBefore      string
 	lockAfter       string
 	lockAfterStatus int
+	lockAfterBody   string
 	onAcquire       func()
 	applyStatus     int
 	applyBody       string
@@ -82,6 +85,8 @@ func (s unsubmittedLockServer) start(t *testing.T) (*httptest.Server, *atomic.In
 				}
 			}
 			switch {
+			case status != http.StatusOK && s.lockAfterBody != "":
+				body = []byte(s.lockAfterBody)
 			case status != http.StatusOK:
 				body = []byte(`{"error":"storage unavailable"}`)
 			case lock == "":
@@ -128,6 +133,8 @@ func (s unsubmittedLockServer) start(t *testing.T) (*httptest.Server, *atomic.In
 			switch {
 			case s.releaseBody != "":
 				body = []byte(s.releaseBody)
+			case status != http.StatusOK && s.lockAfterBody != "":
+				body = []byte(s.lockAfterBody)
 			case status != http.StatusOK:
 				body = []byte(`{"error":"storage unavailable"}`)
 			default:
@@ -154,13 +161,13 @@ const (
 	acquireFoundLock   = `{"lock":{"id":7,"database":"testdb","database_type":"mysql"}}`
 	// acquireCreatedLockWithoutID is a server too old to report the lock row.
 	acquireCreatedLockWithoutID = `{"lock":{"database":"testdb","database_type":"mysql"},"created":true}`
-	activeApplyRefusal          = `{"error":"apply blocked: apply apply-other is still running on testdb","error_code":"active_apply_exists"}`
+	activeApplyRefusal          = `{"error":"apply apply-other is still running on testdb","error_code":"active_apply_exists"}`
 	// lockInUseAnswer is the release kept because another command's apply
 	// runs under the lock row.
-	lockInUseAnswer = `{"error":"lock on database \"testdb\" was kept: apply apply-b2c3d4e5 (running) runs under it; nothing was released","error_code":"lock_in_use","lock_holder":{"apply_id":"apply-b2c3d4e5","state":"running","environment":"staging"}}`
+	lockInUseAnswer = `{"error":"lock on database \"testdb\" was kept because apply apply-b2c3d4e5 (running) runs under it, so nothing was released","error_code":"lock_in_use","lock_holder":{"apply_id":"apply-b2c3d4e5","state":"running","environment":"staging"}}`
 	// lockReplacedAnswer is the release refused because a newer lock row
 	// holds the database.
-	lockReplacedAnswer = `{"error":"lock on database \"testdb\" is no longer the lock this release named: it was released and taken again since; nothing was released","error_code":"lock_replaced"}`
+	lockReplacedAnswer = `{"error":"lock on database \"testdb\" is no longer the lock this release named because it was released and taken again since, so nothing was released","error_code":"lock_replaced"}`
 )
 
 // runUnsubmittedApply runs `apply -y` against server under ctx and returns its
@@ -170,6 +177,15 @@ func runUnsubmittedApply(ctx context.Context, schemaDir string, server *httptest
 	var runErr error
 	out := stripAnsi(captureStdout(func() { runErr = cmd.Run(ctx, &Globals{Endpoint: server.URL}) }))
 	return out, runErr
+}
+
+// assertPrintedWhole fails unless err is one the CLI prints as it is, so the
+// text names every failure it joined. An authored refusal joined with the
+// failure of the release after it must not be shown as the refusal alone.
+func assertPrintedWhole(t *testing.T, err error) {
+	t.Helper()
+	message, spoken := usermsg.Of(err)
+	assert.False(t, spoken, "the refusal alone would hide the other failure: %q", message)
 }
 
 // The server refuses the apply because another apply is still running on the
@@ -245,6 +261,7 @@ func TestApplyNamesTheUnlockCommandWhenTheReleaseFails(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "apply apply-other is still running")
 	assert.Contains(t, err.Error(), "release lock for testdb")
+	assertPrintedWhole(t, err)
 	assert.Equal(t, int32(1), releases.Load(), out)
 	assert.Contains(t, out, "🔒 Lock kept for testdb (mysql): the server did not release it (forbidden).\n"+
 		"   Nothing was submitted, so release it now: schemabot unlock -d testdb -t mysql\n")
@@ -276,6 +293,7 @@ func TestApplySaysTheLockMayStillBeHeldWhenTheReleaseAnswersAServerError(t *test
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "apply apply-other is still running")
 			assert.Contains(t, err.Error(), "release lock for testdb")
+			assertPrintedWhole(t, err)
 			assert.Equal(t, int32(1), releases.Load(), out)
 			assert.Contains(t, out, "🔒 Lock for testdb (mysql) may still be held: the release request failed, so its result is unknown.\n"+
 				"   Nothing was submitted. Release it if it is still held: schemabot unlock -d testdb -t mysql\n")

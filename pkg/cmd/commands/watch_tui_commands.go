@@ -5,7 +5,7 @@ import (
 	"sort"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
@@ -57,7 +57,7 @@ func (m WatchModel) fetchProgress() tea.Cmd {
 		result, err := client.GetProgress(m.endpoint, m.applyID)
 		if err != nil {
 			return progressMsg{
-				errorMsg:   err.Error(),
+				errorMsg:   applyNotFoundOr(m.applyID, err).Error(),
 				failed:     true,
 				retryable:  isRetryableFetchError(err),
 				retryAfter: requestedRetryDelay(err),
@@ -194,6 +194,7 @@ func parseProgressResult(result *apitypes.ProgressResponse) progressMsg {
 		metadata:    data.Metadata,
 		buildWork:   data.BuildWork,
 		stepsTotal:  data.StepsTotal,
+		progress:    result,
 	}
 }
 

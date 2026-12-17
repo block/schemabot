@@ -297,7 +297,7 @@ func TestEngineCreateWithRowSecurityInAMissingSchemaIsBlocked(t *testing.T) {
 	assert.Equal(t, "documents", withRowSecurity.Table)
 	assert.Equal(t, ddl.StatementCreateTable, withRowSecurity.Operation)
 	assert.Equal(t, engine.ExecutionModeBlocked, withRowSecurity.ExecutionMode)
-	assert.Equal(t, `the schema that would hold table "documents" does not exist on the target; create the schema first`, withRowSecurity.ModeReason)
+	assert.Equal(t, `the schema that would hold table "documents" does not exist on the target. Create the schema first`, withRowSecurity.ModeReason)
 	assert.Equal(t, without.ModeReason, withRowSecurity.ModeReason, "row security does not change the verdict on a missing schema")
 	assert.Contains(t, withRowSecurity.DDL, "CREATE TABLE documents")
 	assert.Contains(t, withRowSecurity.DDL, "CREATE POLICY readers ON documents")
@@ -368,11 +368,9 @@ func TestEngineCreateWithRowSecurityRefusesAnUnreviewedSequence(t *testing.T) {
 }
 
 // An owner plans a change in a namespace where `documents` has row security
-// and a foreign key to `accounts`. A schema file cannot declare both on one
-// table, so SchemaBot cannot write `documents`' original, and the plan names
-// it as what blocks the rollback rather than capturing a rollback that would
-// leave its policies out (RV-7).
-func TestCaptureOriginalFilesBlocksRowSecurityItCannotRender(t *testing.T) {
+// and a foreign key to `accounts`. The rollback original of `documents`
+// declares both, so rolling back restores its policy and its key (RV-7).
+func TestCaptureOriginalFilesCarriesRowSecurityWithAForeignKey(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "capture_rls_fk")
 	_, err := db.ExecContext(t.Context(), `
   CREATE TABLE public.accounts (id bigint PRIMARY KEY);
@@ -388,9 +386,10 @@ func TestCaptureOriginalFilesBlocksRowSecurityItCannotRender(t *testing.T) {
 	for _, declared := range []map[string]bool{nil, {"documents": true}} {
 		files, blockers, err := captureOriginalFiles(t.Context(), pool, "capture_rls_fk", "public", nil, declared, engine.IgnoredTables{}, newForeignKeyReachReader(pool, []string{"public"}))
 		require.NoError(t, err)
-		assert.Equal(t, []engine.RollbackBlocker{{Table: "documents", Reason: "foreign keys are not supported in desired row security"}}, blockers,
-			"whether or not the forward file declares row security, the table whose original cannot be written blocks the rollback")
-		assert.Nil(t, files, "no partial rollback is captured")
+		assert.Empty(t, blockers)
+		original := files["documents.sql"]
+		assert.Contains(t, original, `FOREIGN KEY (account_id) REFERENCES accounts(id)`)
+		assert.Contains(t, original, `CREATE POLICY "readers"`)
 	}
 }
 

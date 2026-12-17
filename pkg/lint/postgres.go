@@ -218,6 +218,7 @@ func lintPostgresCreateTable(create *pgproto.CreateStmt, allowedPKTypes []string
 		})
 		return results
 	}
+	partitionKey := postgresPartitionKeyColumns(create)
 	for _, column := range pkColumns {
 		columnType, ok := columnTypes[column]
 		if !ok {
@@ -226,6 +227,13 @@ func lintPostgresCreateTable(create *pgproto.CreateStmt, allowedPKTypes []string
 			continue
 		}
 		if columnType.allowed(allowedPKTypes) {
+			continue
+		}
+		if partitionKey[column] {
+			// PostgreSQL requires a partitioned table's primary key to
+			// include every partition key column, so this column's type
+			// follows from how the table is partitioned, not from a choice
+			// of key type the author can change.
 			continue
 		}
 		results = append(results, Result{
@@ -238,6 +246,19 @@ func lintPostgresCreateTable(create *pgproto.CreateStmt, allowedPKTypes []string
 		})
 	}
 	return results
+}
+
+// postgresPartitionKeyColumns returns the plain columns a partitioned table is
+// partitioned by. A partition key expression names no single column, so it
+// adds none.
+func postgresPartitionKeyColumns(create *pgproto.CreateStmt) map[string]bool {
+	columns := make(map[string]bool)
+	for _, param := range create.GetPartspec().GetPartParams() {
+		if name := param.GetPartitionElem().GetName(); name != "" {
+			columns[name] = true
+		}
+	}
+	return columns
 }
 
 // postgresColumnType is a column's declared type as the grammar reports it.

@@ -10,6 +10,7 @@ import (
 
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // refusalCause is one blocker of a refused statement: what blocks it, and
@@ -19,6 +20,12 @@ import (
 type refusalCause struct {
 	blocks string
 	steps  []string
+}
+
+// equal reports whether two causes say the same thing, so a reason refused
+// on several operations is named once.
+func (c refusalCause) equal(other refusalCause) bool {
+	return c.blocks == other.blocks && slices.Equal(c.steps, other.steps)
 }
 
 // commitThenPlan ends a recipe that runs in one transaction outside
@@ -58,10 +65,10 @@ func commitStep(wait string) string {
 // A manual path the planner names that this build has no sentence for is
 // returned as unrecognized planner vocabulary, so the caller renders the
 // generic refusal and reports the value with the plan's identifiers.
-func dependentObjectCauses(decisions []planner.Decision) ([]refusalCause, *unrecognizedPlannerVocabulary) {
+func dependentObjectCauses(decisions []planner.Decision, policies *declaredPolicies) ([]refusalCause, *unrecognizedPlannerVocabulary) {
 	var causes []refusalCause
 	for _, d := range decisions {
-		blockers, unknown := blockingObjectCauses(d)
+		blockers, unknown := blockingObjectCauses(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
@@ -70,7 +77,7 @@ func dependentObjectCauses(decisions []planner.Decision) ([]refusalCause, *unrec
 			causes = append(causes, publicationsCause(d.Kind, d.DependentPublications))
 		}
 		if len(d.PartitionKeyTables) > 0 {
-			causes = append(causes, refusalCause{blocks: fmt.Sprintf("it changes or drops a column in the partition key of %s, which PostgreSQL never allows; create a new partitioned table with the new key and move the rows into it",
+			causes = append(causes, refusalCause{blocks: fmt.Sprintf("it changes or drops a column in the partition key of %s, which PostgreSQL never allows. Create a new partitioned table with the new key and move the rows into it",
 				strings.Join(d.PartitionKeyTables, ", "))})
 		}
 	}
@@ -88,18 +95,18 @@ func dependentObjectCauses(decisions []planner.Decision) ([]refusalCause, *unrec
 // instead, since recreating them around it would block the table for the
 // whole rewrite. Views that read those views are dropped with them, in the
 // order PostgreSQL accepts.
-func viewsCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabulary) {
+func viewsCause(d planner.Decision, policies *declaredPolicies) (refusalCause, *unrecognizedPlannerVocabulary) {
 	switch d.Kind {
 	case pgstatement.OpAlterColumnType:
 		if retypeMovesDependentsToNewColumn(d) {
-			return expandContractWithViewsCause(d), nil
+			return expandContractWithViewsCause(d, policies), nil
 		}
 		wait, unknown := retypeWait(d)
 		if unknown != nil {
 			return refusalCause{}, unknown
 		}
 		return refusalCause{
-			blocks: fmt.Sprintf("it changes the type of a column that %s; outside SchemaBot, in one transaction:", viewReaders(d)),
+			blocks: fmt.Sprintf("it changes the type of a column that %s. Outside SchemaBot, in one transaction:", viewReaders(d)),
 			steps: []string{
 				dropViewsStep(d),
 				"Change the column.",
@@ -110,7 +117,7 @@ func viewsCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabular
 	case pgstatement.OpDropColumn:
 		n := viewsDropped(d)
 		return refusalCause{
-			blocks: fmt.Sprintf("it drops a column that %s; outside SchemaBot, in one transaction:", viewReaders(d)),
+			blocks: fmt.Sprintf("it drops a column that %s. Outside SchemaBot, in one transaction:", viewReaders(d)),
 			steps: []string{
 				dropViewsStep(d),
 				recreateViewsStep(d, plural(n, "it", "them"), " so "+plural(n, "it no longer reads", "they no longer read")+" the column"),
@@ -118,7 +125,7 @@ func viewsCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabular
 			},
 		}, nil
 	}
-	return refusalCause{blocks: fmt.Sprintf("it changes or drops a column that %s; drop or redefine %s outside SchemaBot", viewReaders(d), viewsNoun(d))}, nil
+	return refusalCause{blocks: fmt.Sprintf("it changes or drops a column that %s. Drop or redefine %s outside SchemaBot", viewReaders(d), viewsNoun(d))}, nil
 }
 
 // dropViewsStep drops the views that read the column, in the order
@@ -157,9 +164,9 @@ func recreateViewsStep(d planner.Decision, views, how string) string {
 // any of the others block gets one recipe that moves them all out of the
 // way at once, since PostgreSQL refuses the change while any of them
 // stands and a recipe per kind would each fail while the others stand.
-func blockingObjectCauses(d planner.Decision) ([]refusalCause, *unrecognizedPlannerVocabulary) {
+func blockingObjectCauses(d planner.Decision, policies *declaredPolicies) ([]refusalCause, *unrecognizedPlannerVocabulary) {
 	if retypeBlockedByViewsAndOthers(d) {
-		cause, unknown := retypeBlockedByViewsAndOthersCause(d)
+		cause, unknown := retypeBlockedByViewsAndOthersCause(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
@@ -167,13 +174,13 @@ func blockingObjectCauses(d planner.Decision) ([]refusalCause, *unrecognizedPlan
 	}
 	var causes []refusalCause
 	if len(d.DependentViews) > 0 {
-		cause, unknown := viewsCause(d)
+		cause, unknown := viewsCause(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
 		causes = append(causes, cause)
 	}
-	others, unknown := recreatableAndGeneratedCauses(d)
+	others, unknown := recreatableAndGeneratedCauses(d, policies)
 	if unknown != nil {
 		return nil, unknown
 	}
@@ -195,9 +202,9 @@ func retypeBlockedByViewsAndOthers(d planner.Decision) bool {
 // read a generated column the path drops. A change that rewrites the table
 // and that no generated column blocks moves the dependents to a new column
 // instead.
-func retypeBlockedByViewsAndOthersCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabulary) {
+func retypeBlockedByViewsAndOthersCause(d planner.Decision, policies *declaredPolicies) (refusalCause, *unrecognizedPlannerVocabulary) {
 	if retypeMovesDependentsToNewColumn(d) {
-		return expandContractWithViewsCause(d), nil
+		return expandContractWithViewsCause(d, policies), nil
 	}
 	wait, unknown := retypeWait(d)
 	if unknown != nil {
@@ -219,7 +226,7 @@ func retypeBlockedByViewsAndOthersCause(d planner.Decision) (refusalCause, *unre
 	}
 	steps = append(steps, firingModeSteps(d)...)
 	return refusalCause{
-		blocks: fmt.Sprintf("it changes the type of a column that %s read; outside SchemaBot, in one transaction:", listing(readers)),
+		blocks: fmt.Sprintf("it changes the type of a column that %s read. Outside SchemaBot, in one transaction:", listing(readers)),
 		steps:  append(steps, commitStep(wait)),
 	}, nil
 }
@@ -250,33 +257,19 @@ func expandContractSteps(move ...string) []string {
 // block: a new column of the new type takes the dependents over, each step
 // its own change. The views move to it in one transaction, so no reader
 // finds them missing.
-func expandContractWithViewsCause(d planner.Decision) refusalCause {
+func expandContractWithViewsCause(d planner.Decision, policies *declaredPolicies) refusalCause {
 	readers := append(viewReaderParts(d), recreatableDependentParts(d)...)
 	n := len(d.DependentViews) + len(d.DependentPolicies) + len(d.DependentTriggers) + len(d.DependentRules)
-	var outside []string
-	if k := len(d.DependentTriggers); k > 0 {
-		outside = append(outside, plural(k, "the trigger", "the triggers"))
-	}
-	if k := len(d.DependentRules); k > 0 {
-		outside = append(outside, plural(k, "the rule", "the rules"))
-	}
 	var move []string
-	var others []string
-	if k := len(d.DependentPolicies); k > 0 {
-		others = append(others, plural(k, "the policy in the schema file that declares it", "the policies in the schema files that declare them"))
-	}
-	if len(outside) > 0 {
-		others = append(others, listing(outside)+" outside SchemaBot")
-	}
-	if len(others) > 0 {
-		move = append(move, "Change "+listing(others)+" to read the new column.")
+	if others := recreatableDependentsWhere(d, policies); others != "" {
+		move = append(move, "Change "+others+" to read the new column.")
 	}
 	them := plural(viewsDropped(d), "it", "them")
 	recreate := fmt.Sprintf("Outside SchemaBot, in one transaction, drop %s and recreate %s%s reading the new column, restoring %s.%s",
 		viewsNoun(d), them, viewsRecreateOrder(d), viewsRestore(d), materializedViewsWait(d))
 	move = append(move, recreate+viewsDropOrderTail(d, recreate, them))
 	return refusalCause{
-		blocks: fmt.Sprintf("it changes the type of a column that %s %s and rewrites the table, which SchemaBot cannot run yet; move %s to a new column, one change per step:",
+		blocks: fmt.Sprintf("it changes the type of a column that %s %s and rewrites the table, which SchemaBot cannot run yet. Move %s to a new column, one change per step:",
 			listing(readers), plural(n, "reads", "read"), plural(n, "its reader", "its readers")),
 		steps: expandContractSteps(move...),
 	}
@@ -462,7 +455,7 @@ func viewsRestore(d planner.Decision) string {
 // while any of them stands, so a type change they all block gets one recipe
 // that moves every one of them out of the way at once, rather than a recipe
 // per kind that each fails while the others stand.
-func recreatableAndGeneratedCauses(d planner.Decision) ([]refusalCause, *unrecognizedPlannerVocabulary) {
+func recreatableAndGeneratedCauses(d planner.Decision, policies *declaredPolicies) ([]refusalCause, *unrecognizedPlannerVocabulary) {
 	recreatable := len(d.DependentPolicies)+len(d.DependentTriggers)+len(d.DependentRules) > 0
 	generated := len(d.DependentGeneratedColumns) > 0
 	switch {
@@ -473,13 +466,13 @@ func recreatableAndGeneratedCauses(d planner.Decision) ([]refusalCause, *unrecog
 		}
 		return []refusalCause{cause}, nil
 	case recreatable && generated:
-		cause, unknown := recreatableDependentsCause(d)
+		cause, unknown := recreatableDependentsCause(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
 		return []refusalCause{cause, generatedColumnsCause(d.Kind, d.DependentGeneratedColumns)}, nil
 	case recreatable:
-		cause, unknown := recreatableDependentsCause(d)
+		cause, unknown := recreatableDependentsCause(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
@@ -542,18 +535,23 @@ func recreatableDependentNounParts(d planner.Decision) []string {
 // recreatableDependentsWhere names the recreatable dependents with where
 // each is changed. SchemaBot manages a policy through the schema file that
 // declares its table, which for a policy that reads the column through a
-// subquery is another table's file, and never manages a trigger or a rewrite
-// rule, so those are changed outside SchemaBot.
-func recreatableDependentsWhere(d planner.Decision) string {
-	var parts []string
-	if k := len(d.DependentPolicies); k > 0 {
-		parts = append(parts, plural(k, "the policy in the schema file that declares it", "the policies in the schema files that declare them"))
+// subquery is another table's file. It never manages a policy no schema
+// file declares, a trigger, or a rewrite rule, so those are changed outside
+// SchemaBot.
+func recreatableDependentsWhere(d planner.Decision, policies *declaredPolicies) string {
+	parts, undeclared := policies.where(d.DependentPolicies)
+	var outside []string
+	if undeclared != "" {
+		outside = append(outside, undeclared)
 	}
 	if k := len(d.DependentTriggers); k > 0 {
-		parts = append(parts, plural(k, "the trigger outside SchemaBot", "the triggers outside SchemaBot"))
+		outside = append(outside, plural(k, "the trigger", "the triggers"))
 	}
 	if k := len(d.DependentRules); k > 0 {
-		parts = append(parts, plural(k, "the rule outside SchemaBot", "the rules outside SchemaBot"))
+		outside = append(outside, plural(k, "the rule", "the rules"))
+	}
+	if len(outside) > 0 {
+		parts = append(parts, listing(outside)+" outside SchemaBot")
 	}
 	return listing(parts)
 }
@@ -565,29 +563,94 @@ func recreatableDependentsWhere(d planner.Decision) string {
 // same transaction as the change, or moved to a new column that writes
 // keep in step with the old one, so the dependents never read a stale
 // value.
-func recreatableDependentsCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabulary) {
+func recreatableDependentsCause(d planner.Decision, policies *declaredPolicies) (refusalCause, *unrecognizedPlannerVocabulary) {
 	named, n := recreatableDependents(d)
-	reads, them, noun, where := plural(n, "reads", "read"), plural(n, "it", "them"), recreatableDependentsNoun(d), recreatableDependentsWhere(d)
+	reads, them, noun, where := plural(n, "reads", "read"), plural(n, "it", "them"), recreatableDependentsNoun(d), recreatableDependentsWhere(d, policies)
 	switch d.DependentFix {
 	case planner.DependentFixRewriteDependents:
-		return refusalCause{blocks: fmt.Sprintf("it drops a column that %s %s; first change %s so %s no longer %s the column",
+		if leftOut, dropped := policies.in(d.DependentPolicies, policyLeftOut), policies.in(d.DependentPolicies, policyTableDropped); len(leftOut) > 0 || len(dropped) > 0 {
+			return plannedPolicyDropCause(d, policies, leftOut, dropped), nil
+		}
+		return refusalCause{blocks: fmt.Sprintf("it drops a column that %s %s. First change %s so %s no longer %s the column",
 			named, reads, where, plural(n, "it", "they"), reads)}, nil
 	case planner.DependentFixRecreateAroundChange:
 		steps := []string{"Drop " + noun + ".", "Change the column.", "Recreate " + noun + "."}
 		steps = append(steps, firingModeSteps(d)...)
 		return refusalCause{
-			blocks: fmt.Sprintf("it changes the type of a column that %s %s, which SchemaBot cannot run yet; the change does not rewrite the table, so make it outside SchemaBot, through a separately reviewed process, in one transaction that never leaves the table without %s:",
+			blocks: fmt.Sprintf("it changes the type of a column that %s %s, which SchemaBot cannot run yet. The change does not rewrite the table, so make it outside SchemaBot, through a separately reviewed process, in one transaction that never leaves the table without %s:",
 				named, reads, them),
 			steps: append(steps, commitThenPlan),
 		}, nil
 	case planner.DependentFixExpandContract:
 		return refusalCause{
-			blocks: fmt.Sprintf("it changes the type of a column that %s %s and rewrites the table, which SchemaBot cannot run yet; move %s to a new column, one change per step:",
+			blocks: fmt.Sprintf("it changes the type of a column that %s %s and rewrites the table, which SchemaBot cannot run yet. Move %s to a new column, one change per step:",
 				named, reads, plural(n, "its reader", "its readers")),
 			steps: expandContractSteps("Change " + where + " to read the new column."),
 		}, nil
 	}
 	return refusalCause{}, &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: string(d.DependentFix)}
+}
+
+// plannedPolicyDropCause gives the path past a dropped column that a policy
+// reads when the files already drop that policy: its table's row security
+// file leaves it out, or no schema file declares its table, so the plan drops
+// the table and the policy with it. Changing a file again cannot clear the
+// refusal, since PostgreSQL refuses the column's drop while the policy
+// stands: the policy's drop lands first, in a pull request of its own that
+// keeps the column, and the column's drop follows. Any other dependent is
+// changed where it is declared, as for any dropped column.
+func plannedPolicyDropCause(d planner.Decision, policies *declaredPolicies, leftOut, dropped []string) refusalCause {
+	named, n := recreatableDependents(d)
+	rest := d
+	rest.DependentPolicies = slices.DeleteFunc(slices.Clone(d.DependentPolicies), func(policy string) bool {
+		place := policies.place(policy)
+		return place == policyLeftOut || place == policyTableDropped
+	})
+	_, k := recreatableDependents(rest)
+	// A policy is named whenever another dependent is in the way too, so the
+	// operator can tell which drop clears which policy.
+	both := len(leftOut) > 0 && len(dropped) > 0
+	noun := func(names []string) string {
+		if k > 0 || both {
+			return plural(len(names), "the policy ", "the policies ") + listing(names)
+		}
+		return plural(len(names), "the policy", "the policies")
+	}
+	var drops []string
+	if len(leftOut) > 0 {
+		// The wording follows the file rather than the plan: when the
+		// policy's own file is refused, the plan does not carry the drop,
+		// but the file still asks for it.
+		// Beside other dependents, the file is named by its table, since
+		// "its table" could read as the table being changed.
+		files := plural(len(leftOut), "its table's schema file", "their tables' schema files")
+		if k > 0 || both {
+			tables := tablesOf(leftOut)
+			files = plural(len(tables), "the schema file for ", "the schema files for ") + listing(tables)
+		}
+		drops = append(drops, fmt.Sprintf("%s also %s %s by leaving %s out",
+			files, plural(len(tablesOf(leftOut)), "asks to drop", "ask to drop"), noun(leftOut), plural(len(leftOut), "it", "them")))
+	}
+	if len(dropped) > 0 {
+		tables := tablesOf(dropped)
+		drops = append(drops, fmt.Sprintf("no schema file declares %s, which %s %s, so this change drops %s too",
+			listing(tables), plural(len(tables), "holds", "hold"), noun(dropped), plural(len(tables), "it", "them")))
+	}
+	var drop string
+	switch {
+	case both:
+		drop = drops[0] + ", and " + drops[1] + ". Move both drops to a pull request of its own that keeps the column and apply it first"
+	case len(leftOut) > 0:
+		drop = drops[0] + ", so move that drop to a pull request of its own that keeps the column and apply it first"
+	default:
+		drop = drops[0] + ". Move that drop to a pull request of its own that keeps the column and apply it first"
+	}
+	blocks := fmt.Sprintf("it drops a column that %s %s. ", named, plural(n, "reads", "read"))
+	if k > 0 {
+		blocks += fmt.Sprintf("First change %s so %s no longer %s the column. ",
+			recreatableDependentsWhere(rest, policies), plural(k, "it", "they"), plural(k, "reads", "read"))
+	}
+	return refusalCause{blocks: blocks + ui.CapitalizeFirst(drop)}
 }
 
 // retypeBlockedByRecreatableAndGeneratedCause gives the path past a type
@@ -614,7 +677,7 @@ func retypeBlockedByRecreatableAndGeneratedCause(d planner.Decision) (refusalCau
 	steps := []string{"Drop " + noun + ".", "Change the column.", "Recreate " + noun + "."}
 	steps = append(steps, firingModeSteps(d)...)
 	return refusalCause{
-		blocks: fmt.Sprintf("it changes the type of a column that %s read, which SchemaBot cannot run yet; to keep them, make the change outside SchemaBot, through a separately reviewed process, in one transaction:",
+		blocks: fmt.Sprintf("it changes the type of a column that %s read, which SchemaBot cannot run yet. To keep them, make the change outside SchemaBot, through a separately reviewed process, in one transaction:",
 			named),
 		steps: append(steps, commitStep(wait)),
 	}, nil
@@ -654,16 +717,16 @@ func generatedColumnsCause(kind pgstatement.OpKind, columns []string) refusalCau
 	noun := plural(n, "the generated column", "the generated columns")
 	switch kind {
 	case pgstatement.OpDropColumn:
-		return refusalCause{blocks: fmt.Sprintf("it drops a column that %s %s; if %s should go too, remove %s from the file and apply that first, or to keep %s, make the change outside SchemaBot through a separately reviewed process",
+		return refusalCause{blocks: fmt.Sprintf("it drops a column that %s %s. If %s should go too, remove %s from the file and apply that first, or to keep %s, make the change outside SchemaBot through a separately reviewed process",
 			named, reads, they, it, it)}
 	case pgstatement.OpAlterColumnType:
 		return refusalCause{
-			blocks: fmt.Sprintf("it changes the type of a column that %s %s, which SchemaBot cannot run yet; to keep %s, make the change outside SchemaBot, through a separately reviewed process, in one transaction:",
+			blocks: fmt.Sprintf("it changes the type of a column that %s %s, which SchemaBot cannot run yet. To keep %s, make the change outside SchemaBot, through a separately reviewed process, in one transaction:",
 				named, reads, it),
 			steps: []string{"Drop " + noun + ".", "Change the column.", "Add " + noun + " back.", commitStep("a rewrite of the table when a generated column added back is stored")},
 		}
 	}
-	return refusalCause{blocks: fmt.Sprintf("it changes or drops a column that %s %s, which SchemaBot cannot run yet; make the change outside SchemaBot through a separately reviewed process",
+	return refusalCause{blocks: fmt.Sprintf("it changes or drops a column that %s %s, which SchemaBot cannot run yet. Make the change outside SchemaBot through a separately reviewed process",
 		named, reads)}
 }
 
@@ -686,25 +749,16 @@ func publicationsCause(kind pgstatement.OpKind, publications []string) refusalCa
 	takeOut := fmt.Sprintf("take the column out of %s column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE",
 		plural(n, "the publication's", "each publication's"))
 	if kind == pgstatement.OpDropColumn {
-		return refusalCause{blocks: blocks + "; " + takeOut}
+		return refusalCause{blocks: blocks + nextSentence(takeOut)}
 	}
 	return refusalCause{
 		blocks: blocks + ":",
 		steps: []string{
-			sentenceCase(takeOut) + ".",
+			ui.CapitalizeFirst(takeOut) + ".",
 			"Plan and apply this change.",
 			"Put the column back. Until it is back, subscribers do not receive the column, or receive rows the row filter would have held back.",
 		},
 	}
-}
-
-// sentenceCase capitalizes a clause's first letter, so it can stand as a
-// step of its own.
-func sentenceCase(clause string) string {
-	if clause == "" {
-		return clause
-	}
-	return strings.ToUpper(clause[:1]) + clause[1:]
 }
 
 // count is "a view" for one and "3 views" for more.

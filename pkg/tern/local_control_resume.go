@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/state"
@@ -599,7 +600,7 @@ func (c *LocalClient) resumeApplySequential(ctx context.Context, apply *storage.
 			// DDL.
 			logger.Error("resume aborting task: the re-plan no longer includes the task's reviewed DDL",
 				"task_id", task.TaskIdentifier, "table", task.TableName, "state", task.State, "error", err)
-			if verdictAction := c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, err.Error())); verdictAction != taskFailed {
+			if verdictAction := c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, err.Error())); verdictAction != taskFailed {
 				return nil
 			}
 			failedTask = task
@@ -974,6 +975,7 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 	now := time.Now()
 	var activeTasks []*storage.Task
 	var completedCount int64
+	resumeCopies := c.quarantineCopiesFor(apply)
 	for _, task := range tasks {
 		if state.IsState(task.State, state.Task.Completed) {
 			continue
@@ -1038,6 +1040,11 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 				activeTasks = append(activeTasks, task)
 				continue
 			}
+			// A DROP that settles here is not replayed, so the copy its earlier
+			// attempt moved is read from the quarantine before the task closes.
+			if err := resumeCopies.recordOn(ctx, task, state.Task.Completed); err != nil {
+				return nil, err
+			}
 			// The re-plan diffs the reviewed target (plan.SchemaFiles) against
 			// this shard's live schema. A table dropping out of that diff means
 			// live already matches the reviewed target, so there is no remaining
@@ -1058,6 +1065,10 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 			if err := c.persistTaskStateTransition(ctx, task, apply.ID, state.Task.Completed,
 				fmt.Sprintf("Task %s already completed (live schema matches the reviewed target)", task.TaskIdentifier)); err != nil {
 				return nil, fmt.Errorf("persist completed state for task %s whose table left the resume re-plan diff: %w", task.TaskIdentifier, err)
+			}
+			if err := resumeCopies.afterWrite(ctx, task); err != nil {
+				c.logger.Error("completed a DROP task whose table left the resume re-plan diff but could not finish its settle on the target",
+					append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
 			}
 			completedCount++
 		} else {
@@ -1649,7 +1660,7 @@ func (c *LocalClient) launchAtomicResume(ctx context.Context, apply *storage.App
 		// recorded the apply's outcome, leaving requests the outcome moots
 		// pending. Settle them before the summary posts.
 		c.settleRequestsForStoredOutcome(ctx, c.logger.With(apply.IdentityLogAttrs()...), apply)
-		c.notifyTerminalObserver(apply, allTasks)
+		c.notifyTerminalObserver(ctx, apply, allTasks)
 		return reconcileErr
 	}
 
@@ -1691,17 +1702,18 @@ func (c *LocalClient) launchAtomicResume(ctx context.Context, apply *storage.App
 	// engine keys per-table progress on the same namespace/table pairs the
 	// tasks carry.
 	result, err := c.applyWithEngine(ctx, eng, &engine.ApplyRequest{
-		ApplyIdentifier: apply.ApplyIdentifier,
-		Database:        apply.Database,
-		PlanID:          plan.PlanIdentifier,
-		Changes:         changes,
-		TargetShards:    taskTargetShards(tasks),
-		SchemaFiles:     plan.SchemaFiles,
-		IgnoreTables:    plan.IgnoreTables(),
-		Options:         options,
-		ResumeState:     resumeState,
-		Credentials:     creds,
-		Logger:          c.logger.With(apply.IdentityLogAttrs()...),
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		Database:              apply.Database,
+		PlanID:                plan.PlanIdentifier,
+		Changes:               changes,
+		TargetShards:          taskTargetShards(tasks),
+		SchemaFiles:           plan.SchemaFiles,
+		IgnoreTables:          plan.IgnoreTables(),
+		Options:               options,
+		ResumeState:           resumeState,
+		Credentials:           creds,
+		Logger:                c.logger.With(apply.IdentityLogAttrs()...),
 		OnStateChange: func(rs *engine.ResumeState) error {
 			if rs == nil {
 				c.logger.Debug("OnStateChange: nil resume state", "apply_id", apply.ApplyIdentifier)
@@ -1970,7 +1982,7 @@ func groupedResumeChanges(tasks []*storage.Task, plan *storage.Plan, canon State
 	return changes, nil
 }
 
-func (c *LocalClient) notifyTerminalObserver(apply *storage.Apply, tasks []*storage.Task) {
+func (c *LocalClient) notifyTerminalObserver(ctx context.Context, apply *storage.Apply, tasks []*storage.Task) {
 	// takeObserver (remove-then-notify, atomically) rather than get/notify/clear:
 	// the drive's terminal path can race deliverTerminalIfSettled's re-check, and
 	// OnTerminal must fire exactly once. Removing first also keeps an observer
@@ -1978,8 +1990,66 @@ func (c *LocalClient) notifyTerminalObserver(apply *storage.Apply, tasks []*stor
 	// clear after OnTerminal would delete it, and SetObserver would have kept the
 	// stopped apply's observer in its place.
 	if obs := c.takeObserver(apply.ID); obs != nil {
-		obs.OnTerminal(apply, tasks)
+		obs.OnTerminal(apply, c.terminalSummaryTasks(ctx, apply, tasks))
 	}
+}
+
+// terminalTaskReloadTimeout bounds the stored-task read behind a terminal
+// summary, which runs even when the drive's own context is already done.
+const terminalTaskReloadTimeout = 5 * time.Second
+
+// terminalSummaryTasks returns every task of the drive's operations, so the
+// terminal summary lists every step the apply ran. A drive holds only the
+// tasks it was handed: a resumed drive gets the tasks its replan left to run,
+// so a step an earlier drive completed is missing from its slice. The stored
+// rows supply those steps in plan order, and the drive's own copies stand in
+// for the rows it drove, since they carry its last progress. A drive scoped to
+// some of the apply's operations gets only those operations' rows. A caller
+// that passes no tasks has chosen to notify without task rows, so that choice
+// stands.
+func (c *LocalClient) terminalSummaryTasks(ctx context.Context, apply *storage.Apply, tasks []*storage.Task) []*storage.Task {
+	if len(tasks) == 0 {
+		return tasks
+	}
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalTaskReloadTimeout)
+	defer cancel()
+	stored, err := c.storage.Tasks().GetByApplyID(loadCtx, apply.ID)
+	if err != nil {
+		c.logger.Warn("could not load the apply's tasks for its terminal summary; the summary lists only the tasks this drive held",
+			append(apply.LogAttrs(), "drive_task_count", len(tasks), "error", err)...)
+		return tasks
+	}
+	driven := make(map[int64]*storage.Task, len(tasks))
+	operations := make(map[int64]bool, 1)
+	for _, task := range tasks {
+		driven[task.ID] = task
+		operations[taskOperationID(task)] = true
+	}
+	merged := make([]*storage.Task, 0, len(stored))
+	otherOperations := 0
+	for _, row := range stored {
+		if !operations[taskOperationID(row)] {
+			otherOperations++
+			continue
+		}
+		if task, ok := driven[row.ID]; ok {
+			merged = append(merged, task)
+			delete(driven, row.ID)
+			continue
+		}
+		merged = append(merged, row)
+	}
+	if otherOperations > 0 {
+		c.logger.Debug("terminal summary leaves out the tasks of operations this drive does not own",
+			append(apply.LogAttrs(), "left_out_task_count", otherOperations)...)
+	}
+	// A drive task with no stored row still renders, after the stored ones.
+	for _, task := range tasks {
+		if _, ok := driven[task.ID]; ok {
+			merged = append(merged, task)
+		}
+	}
+	return merged
 }
 
 // guardDriveScope fails closed when a claimed apply does not belong to the
@@ -2272,7 +2342,8 @@ func finalizerNamespaceFromKey(operationKey, target string, targetQualified bool
 // rejected apply, a permanent progress poll failure, or a non-success terminal
 // state fails it for good, and the drive returns that cause. An error retrying
 // can cure, whether a storage read or a retryable engine error, including
-// progress polls that kept failing for a full budget, pauses it as
+// progress polls that kept failing for a full budget once the finalizer's
+// progress outage allowance is spent (driveFinalizerToTerminal), pauses it as
 // failed_retryable with the error recorded: the claim re-drives it under the
 // parent apply's retry budget, and the re-drive is safe because the VSchema
 // apply is idempotent and a stored handoff makes it reattach to work already
@@ -2283,6 +2354,7 @@ func finalizerNamespaceFromKey(operationKey, target string, targetQualified bool
 // drive withdraws the handoff it wrote, so the re-drive starts fresh and honors
 // a cancel or stop the operator issued in between.
 func (c *LocalClient) driveGroupFinalizer(ctx context.Context, apply *storage.Apply, op *storage.ApplyOperation) error {
+	driveStart := time.Now()
 	planID, err := storage.PlanIDForOperation(apply, op)
 	if err != nil {
 		return fmt.Errorf("resolve plan for group_finalizer apply_operation %d (apply %s): %w", op.ID, apply.ApplyIdentifier, err)
@@ -2473,17 +2545,18 @@ func (c *LocalClient) driveGroupFinalizer(ctx context.Context, apply *storage.Ap
 		"database", apply.Database,
 	)
 	result, err := c.applyWithEngine(ctx, eng, &engine.ApplyRequest{
-		ApplyIdentifier: apply.ApplyIdentifier,
-		Database:        apply.Database,
-		PlanID:          plan.PlanIdentifier,
-		Changes:         changes,
-		SchemaFiles:     plan.SchemaFiles,
-		IgnoreTables:    plan.IgnoreTables(),
-		Options:         apply.GetOptions().Map(),
-		ResumeState:     resumeState,
-		Credentials:     creds,
-		Logger:          c.logger.With(apply.IdentityLogAttrs()...),
-		OnStateChange:   saveResume,
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		Database:              apply.Database,
+		PlanID:                plan.PlanIdentifier,
+		Changes:               changes,
+		SchemaFiles:           plan.SchemaFiles,
+		IgnoreTables:          plan.IgnoreTables(),
+		Options:               apply.GetOptions().Map(),
+		ResumeState:           resumeState,
+		Credentials:           creds,
+		Logger:                c.logger.With(apply.IdentityLogAttrs()...),
+		OnStateChange:         saveResume,
 	})
 	if err != nil {
 		return settleApplyError(fmt.Errorf("group_finalizer %s (apply %s): %w", work, apply.ApplyIdentifier, err))
@@ -2505,7 +2578,7 @@ func (c *LocalClient) driveGroupFinalizer(ctx context.Context, apply *storage.Ap
 		// a retryable error pauses the row under the accepted-work policy and a
 		// permanent one fails it for good; a cancelled drive records nothing, as
 		// settleFailure decides.
-		finalState, err := c.driveFinalizerToTerminal(ctx, eng, apply, creds, result.ResumeState, persistResume)
+		finalState, err := c.driveFinalizerToTerminal(ctx, eng, apply, op, creds, result.ResumeState, persistResume, c.finalizerOutageAllowanceEnds(op, driveStart))
 		if err != nil {
 			return settleFailure(fmt.Errorf("await group_finalizer %s (apply %s): %w", work, apply.ApplyIdentifier, err), c.shouldRetryAcceptedWorkError(err), false)
 		}
@@ -2736,8 +2809,25 @@ func finalizerVSchemaApplied(s engine.State) bool {
 // task rows to mirror, so this budget is what bounds the drive. The wait
 // between polls grows while they fail (progressPollWait), so a provider that
 // throttles the drive is not polled through the budget in a few seconds.
-func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.Engine, apply *storage.Apply, creds *engine.Credentials, resumeState *engine.ResumeState, persistResume func(*engine.ResumeState)) (engine.State, error) {
+//
+// A run of failures that are all transport or rate-limit errors
+// (engine.IsTransientTransportError) is an outage of the progress endpoint,
+// not a fault in the deploy, which keeps running without the drive. Until
+// outageAllowanceEnds such a run does not end the drive at the budget: the
+// drive keeps polling at the capped wait, so the outage costs the finalizer no
+// recovery attempt. Once the allowance has run out, or as soon as one failure
+// in the run is of any other kind, the budget ends the drive as before. A zero
+// outageAllowanceEnds grants no allowance. Past the budget the drive logs every
+// maxConsecutiveProgressPollErrors-th failed poll rather than each one, and it
+// logs when the endpoint answers again.
+func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.Engine, apply *storage.Apply, op *storage.ApplyOperation, creds *engine.Credentials, resumeState *engine.ResumeState, persistResume func(*engine.ResumeState), outageAllowanceEnds time.Time) (engine.State, error) {
+	// A sharded apply has one finalizer per namespace, so every line names
+	// the operation as well as the apply.
+	logAttrs := slices.Clip(append(apply.LogAttrs(), "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "operation_key", op.OperationKey))
 	consecutiveErrors := 0
+	// failuresAreOutage reports that every failure in the current run is a
+	// transport or rate-limit error.
+	failuresAreOutage := true
 	var nextPollWait time.Duration
 	for {
 		tickStart := time.Now()
@@ -2752,14 +2842,34 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 				return "", fmt.Errorf("group_finalizer progress poll failed permanently: %w", err)
 			}
 			consecutiveErrors++
+			if !engine.IsTransientTransportError(err) {
+				failuresAreOutage = false
+			}
 			nextPollWait = c.progressPollWait(consecutiveErrors)
-			c.logger.Warn("group_finalizer: transient progress error",
-				append(apply.LogAttrs(), "error", err, "consecutive_errors", consecutiveErrors, "next_poll_in", nextPollWait)...)
+			if consecutiveErrors <= maxConsecutiveProgressPollErrors || consecutiveErrors%maxConsecutiveProgressPollErrors == 0 {
+				c.logger.Warn("group_finalizer: transient progress error",
+					append(logAttrs, "error", err, "consecutive_errors", consecutiveErrors, "next_poll_in", nextPollWait)...)
+			}
 			if consecutiveErrors >= maxConsecutiveProgressPollErrors {
-				return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors: %w", consecutiveErrors, err)
+				if !failuresAreOutage {
+					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, not all of them connection or rate-limit errors: %w", consecutiveErrors, err)
+				}
+				if !time.Now().Before(outageAllowanceEnds) {
+					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, and the progress outage allowance ended at %s: %w",
+						consecutiveErrors, outageAllowanceEnds.UTC().Format(time.RFC3339), err)
+				}
+				if consecutiveErrors == maxConsecutiveProgressPollErrors {
+					c.logger.Warn("group_finalizer: progress endpoint is unreachable. The drive keeps polling without spending a recovery attempt until the outage allowance runs out, and a pending stop or cancel waits for it",
+						append(logAttrs, "error", err, "consecutive_errors", consecutiveErrors, "outage_allowance_ends", outageAllowanceEnds)...)
+				}
 			}
 		} else {
+			if consecutiveErrors >= maxConsecutiveProgressPollErrors {
+				c.logger.Info("group_finalizer: progress endpoint answered again. The drive follows the deploy without having spent a recovery attempt",
+					append(logAttrs, "failed_polls", consecutiveErrors)...)
+			}
 			consecutiveErrors = 0
+			failuresAreOutage = true
 			nextPollWait = c.progressPollWait(0)
 			if res.ResumeState != nil {
 				persistResume(res.ResumeState)
@@ -2775,6 +2885,35 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 		case <-time.After(max(0, nextPollWait-time.Since(tickStart))):
 		}
 	}
+}
+
+// finalizerProgressOutageAllowance is how long after a group_finalizer first
+// starts its drives keep polling a progress endpoint that answers only with
+// transport or rate-limit errors, without pausing and so without spending a
+// recovery attempt. Without it the operation's retry budget bounds the outage:
+// each attempt spends one run of failed polls at the capped backoff plus the
+// wait for the next claim, so the whole budget lasts minutes, and a finalizer
+// whose deploy is still running would fail for good during a short provider
+// outage. The allowance is measured from the operation's first start, which no
+// re-drive resets, so every drive of the finalizer shares one allowance and the
+// longest an outage can keep it active is this allowance plus the retry budget
+// (ST-9).
+const finalizerProgressOutageAllowance = time.Hour
+
+// finalizerOutageAllowanceEnds returns when op's progress outage allowance
+// runs out: finalizerProgressOutageAllowance after the operation first
+// started. A row that carries no start time yet is being started by this
+// drive, so the allowance runs from driveStart.
+func (c *LocalClient) finalizerOutageAllowanceEnds(op *storage.ApplyOperation, driveStart time.Time) time.Time {
+	allowance := finalizerProgressOutageAllowance
+	if c.finalizerOutageAllowanceOverride > 0 {
+		allowance = c.finalizerOutageAllowanceOverride
+	}
+	started := driveStart
+	if op.StartedAt != nil {
+		started = *op.StartedAt
+	}
+	return started.Add(allowance)
 }
 
 // drivePlanID resolves the plan a drive runs. An operation-scoped drive runs the
@@ -2865,7 +3004,7 @@ func failedTaskRefusingStart(tasks []*storage.Task) *storage.Task {
 // on the apply.
 func startRefusedForFailedTaskMessage(task *storage.Task) string {
 	return fmt.Sprintf("start refused: table %s failed before the apply was stopped (%s); plan the schema change again and apply the new plan",
-		task.TableName, settledTaskFailureMessage(task))
+		presentation.TaskReasonName(task), settledTaskFailureMessage(task))
 }
 
 // storedFailureAheadOfWork returns the task a previous drive failed permanently
@@ -3062,7 +3201,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 			// notify this recovery's observer so a registered waiter (e.g. the PR
 			// check/comment) sees the terminal state instead of hanging.
 			*apply = *freshApply
-			c.notifyTerminalObserver(apply, tasks)
+			c.notifyTerminalObserver(ctx, apply, tasks)
 			return nil
 		}
 		// Completing with zero loaded tasks is only legitimate when the apply
@@ -3097,7 +3236,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 		releaseActiveApplyForDriveOutcome(ctx, apply, previousState)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 			"Apply owns no task work; completed without engine work", previousState, state.Apply.Completed)
-		c.notifyTerminalObserver(apply, tasks)
+		c.notifyTerminalObserver(ctx, apply, tasks)
 		return nil
 	}
 	if handled, err := c.processPendingStartControlRequest(ctx, apply, options, releaseAtCutoverBarrier); handled || err != nil {
@@ -3217,7 +3356,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 		// pending. Settle them before the summary posts, since nothing later
 		// re-claims a completed apply to do it.
 		c.settleRequestsForStoredOutcome(ctx, logger, apply)
-		c.notifyTerminalObserver(apply, tasks)
+		c.notifyTerminalObserver(ctx, apply, tasks)
 		if reconcileErr != nil {
 			logger.Warn("resume stored the apply completed but could not reconcile after it; the stored outcome stands, no failure is recorded over it, and the current apply owner will exit with the error",
 				append(apply.MutableLogAttrs(), "error", reconcileErr)...)
@@ -3349,6 +3488,16 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 // re-plan refusals: every retry would refuse it again, so spending the budget
 // on it only delays the failure the operator has to act on.
 //
+// A re-plan that could not read the stored engine resume state is not a
+// re-plan failure at all, so nothing is written for it and the error is
+// returned, as the grouped launches do for the same error. The state it could
+// not read may name a deploy request the engine accepted. Pausing would
+// rewrite the task deploying it as failed_retryable and count the attempt
+// against the retry budget, so repeated read failures would fail the apply
+// while the deploy request keeps running. A stored state that never decodes
+// takes the same exit, as it does in the grouped launches, so that apply stays
+// claimable until an operator stops it rather than settling to failed.
+//
 // Two applies are left as found and the error returned, so the next claim
 // runs the recovery again from the state that selected it:
 //   - An apply in its revert phase: the pause rewrites every non-terminal task
@@ -3361,6 +3510,11 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 func (c *LocalClient) pauseForReplanFailure(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, err error, deferredCutoverSignalAbsent bool) error {
 	if c.driveCancelled(ctx, apply, "while re-planning the apply for recovery") {
 		return nil
+	}
+	if errors.Is(err, errGroupedResumeStateUnavailable) {
+		c.logger.Warn("recovery re-plan could not load persisted engine resume state; leaving the apply as found, and the current apply owner will exit for operator retry",
+			append(apply.LogAttrs(), "error", err)...)
+		return fmt.Errorf("re-plan during recovery for apply %s (database %s): %w", apply.ApplyIdentifier, apply.Database, err)
 	}
 	if revertPhaseInFlight(apply, tasks) {
 		c.logger.Error("re-plan failed during recovery of an apply in its revert phase; leaving it as found so a later recovery reattaches to the revert, and the current apply owner will exit for operator retry",

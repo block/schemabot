@@ -307,8 +307,9 @@ func (l *ownerWorkLookup) ownerChanges(ctx context.Context, ref storage.TableRef
 // taskStatementsOnTable returns the stored statements of task that changed
 // the table in ref, in the same database and environment. A PostgreSQL set of
 // new objects is stored as one task under its first table, so a set
-// contributes the statements that create ref's table whichever table it is
-// stored under, and none of the statements that create its other members.
+// contributes the statements that create ref's table, or that add columns to
+// it when ref's table already existed, whichever table it is stored under, and
+// none of the statements on its other members.
 func taskStatementsOnTable(task *storage.Task, ref storage.TableRef) ([]string, error) {
 	if task.Database != ref.Database || task.DatabaseType != ref.DatabaseType || task.Environment != ref.Environment {
 		return nil, nil
@@ -318,7 +319,7 @@ func taskStatementsOnTable(task *storage.Task, ref storage.TableRef) ([]string, 
 		return nil, fmt.Errorf("read the DDL of task %s as a set of new objects: %w", task.TaskIdentifier, err)
 	}
 	if isSet {
-		return set.TableStatements(ref.TableName), nil
+		return append(set.TableStatements(ref.TableName), set.AlterStatements(ref.TableName)...), nil
 	}
 	if task.TableName != ref.TableName {
 		return nil, nil

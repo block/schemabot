@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -30,12 +31,10 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	// Check current state first
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
+	if notFound, ok := errors.AsType[*NotFoundError](err); ok {
+		return notFound
+	}
 	if err == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if state.IsState(result.State, state.Apply.Completed) {
@@ -92,6 +91,8 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 		return nil
 	}
 
-	// Watch progress until completion - cutover already triggered, so skip waiting instructions
-	return WatchApplyProgressAfterCutover(ctx, ep, cmd.ApplyID, cmd.Environment)
+	// Watch progress until completion - cutover already triggered, so skip
+	// waiting instructions. The progress read before the request tells the
+	// watch whose cutover was requested.
+	return watchAfterCutover(newProgressPoller(ctx, ep, cmd.ApplyID, cmd.Environment), result)
 }

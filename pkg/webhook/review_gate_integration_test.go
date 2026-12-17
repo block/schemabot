@@ -140,6 +140,11 @@ func setupFakeGitHubForReviewGate(
 			Truncated: new(false),
 		})
 	})
+	// The "schema" directory holds no symlinks, so the gate finds no link
+	// target to compare.
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/schema-tree-base", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(gh.Tree{SHA: new("schema-tree-base"), Truncated: new(false)})
+	})
 
 	// Blob content
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/", func(w http.ResponseWriter, r *http.Request) {

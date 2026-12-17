@@ -22,6 +22,7 @@ func vocabulary() map[string]string {
 		"Docs":       glyph.Docs,
 		"Tip":        glyph.Tip,
 		"Frozen":     glyph.Frozen,
+		"Waiting":    glyph.Waiting,
 	}
 }
 

@@ -91,14 +91,14 @@ func RenderChangeGateRefusal(data ChangeGateRefusalData) string {
 		blocked = "Freezes"
 	}
 	fmt.Fprintf(&b, "## %s %s Blocked by %s\n\n", glyph.Frozen, capitalizeFirst(data.CommandName), blocked)
-	fmt.Fprintf(&b, "**Environment**: %s\n\n", inlineCode(data.Environment))
+	fmt.Fprintf(&b, "**Environment**: %s\n\n", ui.CodeSpan(data.Environment))
 	b.WriteString(SchemaErrorData{RequestedBy: data.RequestedBy, Timestamp: data.Timestamp}.Attribution() + "\n\n")
 
 	outcome := "Nothing changed."
 	if data.CommandName == action.ApplyConfirm {
 		outcome = "Nothing was applied, and the pending confirmation was released."
 	}
-	fmt.Fprintf(&b, "%s is frozen, so this command did not run. %s\n\n", inlineCode(data.Environment), outcome)
+	fmt.Fprintf(&b, "%s is frozen, so this command did not run. %s\n\n", ui.CodeSpan(data.Environment), outcome)
 	writeRefusingFreezes(&b, data.Freezes)
 
 	switch request := data.Override; {
@@ -174,7 +174,7 @@ func writeRefusalNextSteps(b *strings.Builder, data ChangeGateRefusalData) {
 	}
 	teams := make([]string, 0, len(data.Approvers))
 	for _, team := range data.Approvers {
-		teams = append(teams, inlineCode(team))
+		teams = append(teams, ui.CodeSpan(team))
 	}
 	fmt.Fprintf(b, "- **Ask for an override** if this change can't wait. %s "+
 		"A freeze approver other than you and the PR author must approve it: a member of %s.\n", ask, joinWithOr(teams))
@@ -206,10 +206,10 @@ func writeOverrideRequested(b *strings.Builder, data ChangeGateRefusalData, requ
 	// steps would send the reader to wait on nobody.
 	if len(data.Approvers) == 0 {
 		fmt.Fprintf(b, "SchemaBot recorded override request %s, but no team can approve an override from a pull request, so nobody can approve it here. "+
-			"Wait for %s to end, then %s.\n", inlineCode(request.ID), theFreezes(len(data.Freezes)), rerun(data.CommandName))
+			"Wait for %s to end, then %s.\n", ui.CodeSpan(request.ID), theFreezes(len(data.Freezes)), rerun(data.CommandName))
 		return
 	}
-	fmt.Fprintf(b, "Override request %s is waiting for a freeze approver.\n\n", inlineCode(request.ID))
+	fmt.Fprintf(b, "Override request %s is waiting for a freeze approver.\n\n", ui.CodeSpan(request.ID))
 	if reason := RedactedReason(request.Reason, maxShownOverrideReason); reason != "" {
 		b.WriteString("**Reason the approver sees:** " + markdownReason(reason))
 		if !endsSentence(reason) {

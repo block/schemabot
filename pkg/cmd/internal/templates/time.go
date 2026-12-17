@@ -28,13 +28,13 @@ func WriteTimeInfo(startedAt, completedAt, s string) {
 			switch s {
 			case state.Apply.Failed:
 				fmt.Printf("  %sFailed after %s%s\n",
-					ANSIDim, ui.FormatHumanDuration(duration), ANSIReset)
+					ANSIDim(), ui.FormatHumanDuration(duration), ANSIReset())
 			case state.Apply.Stopped:
 				fmt.Printf("  %sStopped after %s%s\n",
-					ANSIDim, ui.FormatHumanDuration(duration), ANSIReset)
+					ANSIDim(), ui.FormatHumanDuration(duration), ANSIReset())
 			default:
 				fmt.Printf("  %sCompleted in %s%s\n",
-					ANSIDim, ui.FormatHumanDuration(duration), ANSIReset)
+					ANSIDim(), ui.FormatHumanDuration(duration), ANSIReset())
 			}
 			return
 		}
@@ -45,12 +45,12 @@ func WriteTimeInfo(startedAt, completedAt, s string) {
 	switch s {
 	case state.Apply.Stopped:
 		fmt.Printf("  %sStopped after %s%s\n",
-			ANSIDim, ui.FormatHumanDuration(elapsed), ANSIReset)
+			ANSIDim(), ui.FormatHumanDuration(elapsed), ANSIReset())
 	case state.Apply.Failed:
 		fmt.Printf("  %sFailed after %s%s\n",
-			ANSIDim, ui.FormatHumanDuration(elapsed), ANSIReset)
+			ANSIDim(), ui.FormatHumanDuration(elapsed), ANSIReset())
 	default:
 		fmt.Printf("  %sRunning for %s%s\n",
-			ANSIDim, ui.FormatHumanDuration(elapsed), ANSIReset)
+			ANSIDim(), ui.FormatHumanDuration(elapsed), ANSIReset())
 	}
 }

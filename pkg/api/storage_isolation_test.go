@@ -38,3 +38,18 @@ func TestConnectionRequiresDatabaseName(t *testing.T) {
 	_, err := connectionDatabaseName(schema.DialectMySQL, "root@tcp(localhost:3306)/")
 	require.ErrorContains(t, err, "must name a database")
 }
+
+// A connection read from an unset environment variable is refused naming the
+// variable and, for a target, the database and environment that read it,
+// rather than as a connection that names no database.
+func TestStorageIsolationNamesAnUnsetVariable(t *testing.T) {
+	t.Setenv("ISOLATION_STATE_DSN", "postgres://user@localhost/state")
+	t.Setenv("ISOLATION_APP_DSN", "")
+	cfg := ServerConfig{Storage: StorageConfig{Dialect: "postgres", DSN: "env:ISOLATION_STATE_DSN"}, Databases: map[string]DatabaseConfig{
+		"prisma_app": {Type: "postgres", Environments: map[string]EnvironmentConfig{"development": {DSN: "env:ISOLATION_APP_DSN"}}},
+	}}
+	require.EqualError(t, cfg.ValidateStorageIsolation(), `database "prisma_app" environment "development": environment variable ISOLATION_APP_DSN is not set`)
+
+	t.Setenv("ISOLATION_STATE_DSN", "")
+	require.EqualError(t, cfg.ValidateStorageIsolation(), "storage: environment variable ISOLATION_STATE_DSN is not set")
+}
