@@ -395,6 +395,7 @@ const unmanagedSchemaConfigsNoticeTemplate = "## " + glyph.Attention + ` Schema 
 This PR changes schema under the following path(s), which SchemaBot is not configured to manage in any environment:
 
 {{range .Configs}}- {{.SchemaPath}} — declares database {{.Database}}
+{{end}}{{with .Omitted}}- and {{.}} more
 {{end}}
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
@@ -544,6 +545,21 @@ type UnmanagedSchemaConfigNoticeData struct {
 	SchemaPath string
 }
 
+// maxUnmanagedConfigsInNotes is how many unmanaged schema configs the notice
+// and the plan note name. A PR can declare any number of configs, and a
+// comment over GitHub's size limit is replaced by a generic notice, so a note
+// names a sample and counts the rest.
+const maxUnmanagedConfigsInNotes = 20
+
+// boundUnmanagedConfigs returns the configs a note names and how many it
+// leaves out.
+func boundUnmanagedConfigs(configs []UnmanagedSchemaConfigNoticeData) (listed []UnmanagedSchemaConfigNoticeData, omitted int) {
+	if len(configs) <= maxUnmanagedConfigsInNotes {
+		return configs, 0
+	}
+	return configs[:maxUnmanagedConfigsInNotes], len(configs) - maxUnmanagedConfigsInNotes
+}
+
 // RenderUnmanagedSchemaConfigsNotice renders the notice posted when a PR
 // changes schema under configs this deployment is not authorized to manage
 // and no other deployment is expected to handle them. Only a deployment
@@ -551,8 +567,10 @@ type UnmanagedSchemaConfigNoticeData struct {
 // and environments names them in promotion order; the header is omitted when
 // none are known. The database names and paths come from the PR's own
 // schemabot.yaml files — untrusted input — so each is normalized into a safe
-// inline code span before rendering.
+// inline code span before rendering. A PR can declare any number of configs,
+// so the notice names the first maxUnmanagedConfigsInNotes and counts the rest.
 func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []UnmanagedSchemaConfigNoticeData) string {
+	configs, omitted := boundUnmanagedConfigs(configs)
 	normalized := make([]UnmanagedSchemaConfigNoticeData, len(configs))
 	for i, cfg := range configs {
 		normalized[i] = UnmanagedSchemaConfigNoticeData{
@@ -564,7 +582,8 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 	data := struct {
 		Environments string
 		Configs      []UnmanagedSchemaConfigNoticeData
-	}{Environments: strings.Join(inlineCodeList(environments), ", "), Configs: normalized}
+		Omitted      int
+	}{Environments: strings.Join(inlineCodeList(environments), ", "), Configs: normalized, Omitted: omitted}
 	if err := tmplUnmanagedNotice.Execute(&sb, data); err != nil {
 		return fmt.Sprintf("Error rendering template: %v", err)
 	}
@@ -602,16 +621,23 @@ func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSc
 // names the environments this deployment serves, and the note makes no claim
 // about any other. It renders nothing when configs is empty. The database
 // names and paths come from the PR's own schemabot.yaml files, so each renders
-// as a code span it cannot break out of.
+// as a code span it cannot break out of. The note is sized into the plan
+// comment's reserve, so it names the first maxUnmanagedConfigsInNotes configs
+// and counts the rest, which keeps it from using up the room the plan's DDL
+// needs.
 func RenderUnmanagedSchemaPlanNote(environments []string, configs []UnmanagedSchemaConfigNoticeData) string {
 	if len(configs) == 0 {
 		return ""
 	}
+	listed, omitted := boundUnmanagedConfigs(configs)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s This PR also changes schema under paths SchemaBot does not manage in %s, so this plan does not cover them:\n\n",
 		glyph.Info, ui.JoinWithAnd(inlineCodeList(environments)))
-	for _, cfg := range configs {
+	for _, cfg := range listed {
 		fmt.Fprintf(&sb, "- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&sb, "- and %d more\n", omitted)
 	}
 	return sb.String()
 }
