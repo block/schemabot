@@ -176,7 +176,11 @@ type CLIConfig struct {
 	// DropTables lists live tables no schema file declares that the plan
 	// should drop, each by its exact name.
 	DropTables []string `yaml:"drop_tables"`
-	SchemaDir  string   `yaml:"-"` // Set by LoadCLIConfig, not from YAML
+	// Agents is the database's agent policy. The CLI does not act on it; it
+	// is declared and validated so plan and apply read a file that carries
+	// it, and refuse one an agent could misread, as the server does.
+	Agents    *schema.Agents `yaml:"agents,omitempty"`
+	SchemaDir string         `yaml:"-"` // Set by LoadCLIConfig, not from YAML
 }
 
 // PlanExclusions returns the config's declared exclusions, and its drop_tables,
@@ -222,6 +226,9 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	if _, err := engine.NewDroppedTables(cfg.DropTables); err != nil {
+		return nil, fmt.Errorf("schemabot.yaml: %w", err)
+	}
+	if err := schema.ValidateAgents(cfg.Agents); err != nil {
 		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	// Schema files are in the same directory as schemabot.yaml
@@ -421,6 +428,15 @@ func writeToTerminal(divert bool, fn func() error) error {
 	return fn()
 }
 
+// notifyPromptInterrupt delivers the interrupt signal while a confirmation
+// prompt waits for its answer, and returns the function that stops delivery.
+// Tests replace it to interrupt a prompt without signalling the test process.
+var notifyPromptInterrupt = func() (<-chan os.Signal, func()) {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	return sigCh, func() { signal.Stop(sigCh) }
+}
+
 // confirmActionOn is confirmAction with the prompt written somewhere other than
 // stdout. A command asked for machine-readable output owes stdout to the
 // program reading it, and still has to ask a person before it converges, so the
@@ -438,24 +454,33 @@ func confirmActionOn(out io.Writer, prompt, cancelMsg string) (bool, error) {
 		return nil
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	defer signal.Stop(sigCh)
+	sigCh, stopInterrupts := notifyPromptInterrupt()
+	defer stopInterrupts()
 
 	type readResult struct {
 		response string
 		err      error
 	}
 	resultCh := make(chan readResult, 1)
+	// After an interrupt the read stays blocked past the prompt's return, so
+	// the goroutine takes stdin from here rather than reading os.Stdin later,
+	// when a caller may have set it to something else.
+	stdin := os.Stdin
 	go func() {
-		reader := bufio.NewReader(os.Stdin)
+		reader := bufio.NewReader(stdin)
 		response, err := reader.ReadString('\n')
 		resultCh <- readResult{response, err}
 	}()
 
 	select {
 	case <-sigCh:
-		return false, cancelled()
+		// A Ctrl-C at the prompt ends the command before it sent anything.
+		// It exits as an interrupt rather than as a declined prompt, so a
+		// script or agent waiting on the command never reads it as success.
+		if err := cancelled(); err != nil {
+			return false, err
+		}
+		return false, promptInterrupted()
 	case r := <-resultCh:
 		// EOF with data is valid (e.g., echo -n yes | schemabot apply)
 		if r.err != nil && !errors.Is(r.err, io.EOF) {

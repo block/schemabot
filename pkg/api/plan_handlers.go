@@ -1253,7 +1253,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		return nil, nil, err
 	}
 	if client.IsRemote() {
-		if err := s.refuseOversizedApplyRequest(req, resp, route); err != nil {
+		if err := s.refuseOversizedApplyRequest(req, resp.PlanId, resp.Changes, resp.Shards, route); err != nil {
 			span.RecordError(err)
 			span.SetStatus(otelcodes.Error, "apply request over the size limit")
 			return nil, nil, err
@@ -2180,7 +2180,7 @@ func pullFailureMessage(database, environment string) string {
 // that could not list its namespaces gets the refusal without the list. The
 // requested namespace is caller input and the available ones come from the
 // target, so each is rendered through pullIdentifier before it joins a message
-// the CLI prints to a terminal (AV-8).
+// the CLI prints to a terminal (AV-19).
 func missingPullNamespaceMessage(database string, missing *engine.MissingNamespaceError) string {
 	requested := pullIdentifier(missing.Namespace)
 	available := slices.Sorted(slices.Values(missing.Available))
@@ -2945,6 +2945,12 @@ func (s *Service) createStoredApply(
 	if req.freezeOverride != nil {
 		applyOpts.FreezeOverride = req.freezeOverride.Identifier
 	}
+	// This plane records every copy the apply moves into pending drops, and
+	// its drivers expire those copies when its quarantine is on, so it asks
+	// the target to mark them, which keeps older releases' cleaners off them
+	// and lets the drivers drop them. The value comes
+	// from this server's configuration alone, never from the caller's options.
+	applyOpts.MarkPendingDropCopies = s.config.PendingDropsEnabled()
 
 	// Attribute the apply to the authenticated caller when the request carried a
 	// real identity (API auth enabled); see resolveCaller.
@@ -4067,12 +4073,15 @@ func buildShardedApplyOperationGroups(
 					if len(operationKey) > applyOperationKeyMaxLen {
 						return nil, fmt.Errorf("operation key for namespace %q shard %q table %q exceeds %d characters", namespace, shard.Shard, ddlChange.Table, applyOperationKeyMaxLen)
 					}
+					if len(shard.Placement) > storage.PlacementMaxLen {
+						return nil, fmt.Errorf("placement for namespace %q shard %q exceeds %d characters", namespace, shard.Shard, storage.PlacementMaxLen)
+					}
 					groupKey := member.MemberID() + "\x00" + operationKey
 					group := groupsByMemberAndKey[groupKey]
 					if group == nil {
-						group = &storage.ApplyOperationWithTasks{
-							Operation: newPendingApplyOperation(member, applyPlan, operationKey, cutoverPolicy, onFailure, now),
-						}
+						operation := newPendingApplyOperation(member, applyPlan, operationKey, cutoverPolicy, onFailure, now)
+						operation.Placement = shard.Placement
+						group = &storage.ApplyOperationWithTasks{Operation: operation}
 						groupsByMemberAndKey[groupKey] = group
 						groups = append(groups, group)
 					}

@@ -26,6 +26,9 @@ const (
 	Tern_ResolveNamespaces_FullMethodName       = "/tern.v1.Tern/ResolveNamespaces"
 	Tern_ListPendingDrops_FullMethodName        = "/tern.v1.Tern/ListPendingDrops"
 	Tern_RestorePendingDrop_FullMethodName      = "/tern.v1.Tern/RestorePendingDrop"
+	Tern_DropPendingDrop_FullMethodName         = "/tern.v1.Tern/DropPendingDrop"
+	Tern_SettlePendingDrop_FullMethodName       = "/tern.v1.Tern/SettlePendingDrop"
+	Tern_PrunePendingDropRecords_FullMethodName = "/tern.v1.Tern/PrunePendingDropRecords"
 	Tern_Apply_FullMethodName                   = "/tern.v1.Tern/Apply"
 	Tern_Progress_FullMethodName                = "/tern.v1.Tern/Progress"
 	Tern_BatchProgress_FullMethodName           = "/tern.v1.Tern/BatchProgress"
@@ -139,6 +142,52 @@ type TernClient interface {
 	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
 	// UNIMPLEMENTED.
 	RestorePendingDrop(ctx context.Context, in *RestorePendingDropRequest, opts ...grpc.CallOption) (*RestorePendingDropResponse, error)
+	// DropPendingDrop drops one expired copy from the pending drops quarantine
+	// of the target's server, under the lock every restore and cleaner on the
+	// server takes. The data plane checks the copy against its own pending
+	// drops policy: its retention, by the target's clock, and its cleanup.
+	//
+	// The data plane cannot see a control plane's leases, so the caller must
+	// hold the drop's lease for the whole call, and should pin the server it
+	// expects with expected_server_identity.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error. A request that names no copy returns INVALID_ARGUMENT, a target
+	// whose engine has no pending drops quarantine returns
+	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
+	// UNIMPLEMENTED.
+	DropPendingDrop(ctx context.Context, in *DropPendingDropRequest, opts ...grpc.CallOption) (*DropPendingDropResponse, error)
+	// SettlePendingDrop reads what became of one table's move into the pending
+	// drops quarantine, under the lock every restore, drop and cleaner on the
+	// server takes: the move landed, never ran, or lost its copy and source
+	// table outside SchemaBot. A landed move's copy is marked recorded, so
+	// every cleaner leaves it to the caller. In final mode a move that has not
+	// run is fenced, so it can never land afterwards; resume mode writes no
+	// fence.
+	//
+	// The caller should pin the server it expects with
+	// expected_server_identity.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error. A request that does not name one move, or names no mode, returns
+	// INVALID_ARGUMENT, a target whose engine has no pending drops quarantine
+	// returns FAILED_PRECONDITION, and a data plane that predates this RPC
+	// returns UNIMPLEMENTED.
+	SettlePendingDrop(ctx context.Context, in *SettlePendingDropRequest, opts ...grpc.CallOption) (*SettlePendingDropResponse, error)
+	// PrunePendingDropRecords deletes the quarantine log records of copies the
+	// caller has finished with, under the lock every restore and cleaner on the
+	// server takes. A record is deleted only when it names the caller's drop,
+	// a control plane recorded it, and its copy is gone. A fence is never
+	// deleted. The data plane checks the request against its own pending drops
+	// expiry, so a deployment that keeps its copies keeps their records.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error, as is each record the prune keeps. A target whose engine has no
+	// pending drops quarantine returns FAILED_PRECONDITION, a request that
+	// names no record, too many, or a record without its table or drop
+	// returns INVALID_ARGUMENT, and a data plane that predates this RPC
+	// returns UNIMPLEMENTED.
+	PrunePendingDropRecords(ctx context.Context, in *PrunePendingDropRecordsRequest, opts ...grpc.CallOption) (*PrunePendingDropRecordsResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
 	//
@@ -349,6 +398,36 @@ func (c *ternClient) RestorePendingDrop(ctx context.Context, in *RestorePendingD
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RestorePendingDropResponse)
 	err := c.cc.Invoke(ctx, Tern_RestorePendingDrop_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *ternClient) DropPendingDrop(ctx context.Context, in *DropPendingDropRequest, opts ...grpc.CallOption) (*DropPendingDropResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DropPendingDropResponse)
+	err := c.cc.Invoke(ctx, Tern_DropPendingDrop_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *ternClient) SettlePendingDrop(ctx context.Context, in *SettlePendingDropRequest, opts ...grpc.CallOption) (*SettlePendingDropResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SettlePendingDropResponse)
+	err := c.cc.Invoke(ctx, Tern_SettlePendingDrop_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *ternClient) PrunePendingDropRecords(ctx context.Context, in *PrunePendingDropRecordsRequest, opts ...grpc.CallOption) (*PrunePendingDropRecordsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PrunePendingDropRecordsResponse)
+	err := c.cc.Invoke(ctx, Tern_PrunePendingDropRecords_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -592,6 +671,52 @@ type TernServer interface {
 	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
 	// UNIMPLEMENTED.
 	RestorePendingDrop(context.Context, *RestorePendingDropRequest) (*RestorePendingDropResponse, error)
+	// DropPendingDrop drops one expired copy from the pending drops quarantine
+	// of the target's server, under the lock every restore and cleaner on the
+	// server takes. The data plane checks the copy against its own pending
+	// drops policy: its retention, by the target's clock, and its cleanup.
+	//
+	// The data plane cannot see a control plane's leases, so the caller must
+	// hold the drop's lease for the whole call, and should pin the server it
+	// expects with expected_server_identity.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error. A request that names no copy returns INVALID_ARGUMENT, a target
+	// whose engine has no pending drops quarantine returns
+	// FAILED_PRECONDITION, and a data plane that predates this RPC returns
+	// UNIMPLEMENTED.
+	DropPendingDrop(context.Context, *DropPendingDropRequest) (*DropPendingDropResponse, error)
+	// SettlePendingDrop reads what became of one table's move into the pending
+	// drops quarantine, under the lock every restore, drop and cleaner on the
+	// server takes: the move landed, never ran, or lost its copy and source
+	// table outside SchemaBot. A landed move's copy is marked recorded, so
+	// every cleaner leaves it to the caller. In final mode a move that has not
+	// run is fenced, so it can never land afterwards; resume mode writes no
+	// fence.
+	//
+	// The caller should pin the server it expects with
+	// expected_server_identity.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error. A request that does not name one move, or names no mode, returns
+	// INVALID_ARGUMENT, a target whose engine has no pending drops quarantine
+	// returns FAILED_PRECONDITION, and a data plane that predates this RPC
+	// returns UNIMPLEMENTED.
+	SettlePendingDrop(context.Context, *SettlePendingDropRequest) (*SettlePendingDropResponse, error)
+	// PrunePendingDropRecords deletes the quarantine log records of copies the
+	// caller has finished with, under the lock every restore and cleaner on the
+	// server takes. A record is deleted only when it names the caller's drop,
+	// a control plane recorded it, and its copy is gone. A fence is never
+	// deleted. The data plane checks the request against its own pending drops
+	// expiry, so a deployment that keeps its copies keeps their records.
+	//
+	// A refusal changes nothing and is reported in the response, not as an
+	// error, as is each record the prune keeps. A target whose engine has no
+	// pending drops quarantine returns FAILED_PRECONDITION, a request that
+	// names no record, too many, or a record without its table or drop
+	// returns INVALID_ARGUMENT, and a data plane that predates this RPC
+	// returns UNIMPLEMENTED.
+	PrunePendingDropRecords(context.Context, *PrunePendingDropRecordsRequest) (*PrunePendingDropRecordsResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
 	//
@@ -757,6 +882,15 @@ func (UnimplementedTernServer) ListPendingDrops(context.Context, *ListPendingDro
 }
 func (UnimplementedTernServer) RestorePendingDrop(context.Context, *RestorePendingDropRequest) (*RestorePendingDropResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RestorePendingDrop not implemented")
+}
+func (UnimplementedTernServer) DropPendingDrop(context.Context, *DropPendingDropRequest) (*DropPendingDropResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DropPendingDrop not implemented")
+}
+func (UnimplementedTernServer) SettlePendingDrop(context.Context, *SettlePendingDropRequest) (*SettlePendingDropResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SettlePendingDrop not implemented")
+}
+func (UnimplementedTernServer) PrunePendingDropRecords(context.Context, *PrunePendingDropRecordsRequest) (*PrunePendingDropRecordsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PrunePendingDropRecords not implemented")
 }
 func (UnimplementedTernServer) Apply(context.Context, *ApplyRequest) (*ApplyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Apply not implemented")
@@ -942,6 +1076,60 @@ func _Tern_RestorePendingDrop_Handler(srv interface{}, ctx context.Context, dec 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(TernServer).RestorePendingDrop(ctx, req.(*RestorePendingDropRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Tern_DropPendingDrop_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DropPendingDropRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TernServer).DropPendingDrop(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Tern_DropPendingDrop_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TernServer).DropPendingDrop(ctx, req.(*DropPendingDropRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Tern_SettlePendingDrop_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SettlePendingDropRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TernServer).SettlePendingDrop(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Tern_SettlePendingDrop_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TernServer).SettlePendingDrop(ctx, req.(*SettlePendingDropRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Tern_PrunePendingDropRecords_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PrunePendingDropRecordsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TernServer).PrunePendingDropRecords(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Tern_PrunePendingDropRecords_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TernServer).PrunePendingDropRecords(ctx, req.(*PrunePendingDropRecordsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1232,6 +1420,18 @@ var Tern_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RestorePendingDrop",
 			Handler:    _Tern_RestorePendingDrop_Handler,
+		},
+		{
+			MethodName: "DropPendingDrop",
+			Handler:    _Tern_DropPendingDrop_Handler,
+		},
+		{
+			MethodName: "SettlePendingDrop",
+			Handler:    _Tern_SettlePendingDrop_Handler,
+		},
+		{
+			MethodName: "PrunePendingDropRecords",
+			Handler:    _Tern_PrunePendingDropRecords_Handler,
 		},
 		{
 			MethodName: "Apply",

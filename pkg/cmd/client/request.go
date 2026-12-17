@@ -448,9 +448,10 @@ func (e *UnreadableAnswerError) Unwrap() error {
 // first: a gateway in front of the server can answer 502, 503 or 504 after the
 // server did the work, and the server answers 500 for a storage error that can
 // follow a write that committed. So when the request changes something, such
-// as taking a lock, the message carries the same warning a ResponseReadError
-// does. A 4xx is the server refusing the request before it changed anything,
-// and stays a plain APIError.
+// as taking a lock or a cutover, the message carries the same warning a
+// ResponseReadError does. A 4xx, or a 5xx carrying one of SchemaBot's authored
+// codes, is the server refusing the request before it changed anything, and
+// stays a plain APIError.
 type ServerFailureError struct {
 	Method string
 	Path   string
@@ -499,13 +500,29 @@ func doSendBody(endpoint, method, path string, body any) error {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return parseAPIError(resp, respBody)
+		return failedAnswerError(method, path, resp, respBody)
 	}
 	return nil
 }
 
+// failedAnswerError builds the error for a request the server answered with a
+// failure status. A server error that is not one of SchemaBot's own authored
+// refusals does not say whether the request changed anything before it failed,
+// so it is a ServerFailureError, whose message warns the operator when the
+// request changes something. A 4xx, or a 5xx carrying an authored code such as
+// change_gate_unavailable, is the server refusing the request before it
+// changed anything, and stays a plain APIError.
+func failedAnswerError(method, path string, resp *http.Response, body []byte) error {
+	apiErr := parseAPIError(resp, body)
+	if apiErr.Status < http.StatusInternalServerError || apiErr.Authored {
+		return apiErr
+	}
+	return &ServerFailureError{Method: method, Path: path, Err: apiErr}
+}
+
 // doPostInto sends a JSON POST to endpoint+path and unmarshals the JSON response into result.
-// Returns an *APIError for error responses (use IsNotFound to check for 404).
+// An error response yields an *APIError, wrapped in a ServerFailureError when
+// failedAnswerError says the outcome is unknown (use IsNotFound to check for 404).
 func doPostInto(endpoint, path string, body any, result any) error {
 	return doPostIntoWithClient(context.Background(), httpClient, endpoint, path, body, result)
 }
@@ -549,7 +566,7 @@ func doPostIntoWithClient(ctx context.Context, client *http.Client, endpoint, pa
 	// carries the same JSON shape as a 200 and is equally a success. Creating a
 	// freeze answers 201 Created with the new freeze in the body.
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusCreated {
-		return parseAPIError(resp, respBody)
+		return failedAnswerError(http.MethodPost, path, resp, respBody)
 	}
 
 	if err := json.Unmarshal(respBody, result); err != nil {
@@ -749,10 +766,10 @@ func (e *ConnectionError) effect() requestEffect {
 // changes something and that the server may have received: the connection
 // failed after some of the request could have been sent, the answer was cut
 // off, the server answered with success in a body the client could not decode,
-// or a lock acquire got a server error. These are the failures whose message
-// says the server may already have acted. It is false when the server answered
-// with a refusal or a readable success, when the request never reached it, and
-// when the request only reads.
+// or it answered with a server error that is not an authored refusal. These
+// are the failures whose message says the server may already have acted. It
+// is false when the server answered with a refusal or a readable success, when
+// the request never reached it, and when the request only reads.
 func ServerMayHaveActed(err error) bool {
 	return failureEffect(err).changes
 }

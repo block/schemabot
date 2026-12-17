@@ -28,6 +28,11 @@ type LogEntry struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
+// MaxLogWindow is the most entries one log read returns, from the server's own
+// log and from each data-plane source alike. A larger limit is served as this
+// many entries.
+const MaxLogWindow = 999
+
 type LogsResponse struct {
 	ApplyID string `json:"apply_id,omitempty"`
 	// Target echoes the target the read was narrowed to, empty for a read of
@@ -3002,6 +3007,12 @@ type ShardProgressResponse struct {
 	// copies no rows (a CREATE TABLE, a DROP TABLE, or an instant ALTER), so
 	// a running shard reads as applying rather than running a table copy.
 	CopiesNoRows bool `json:"copies_no_rows,omitempty"`
+	// Throttled reports that the engine's throttler is pausing this shard's
+	// work, and ThrottleReason names the signal. The table's own Throttled
+	// and ThrottleReason name only its first throttled shard, so these say
+	// which shards are held back.
+	Throttled      bool   `json:"throttled,omitempty"`
+	ThrottleReason string `json:"throttle_reason,omitempty"`
 }
 
 // ApplyHistoryResponse represents a single apply in the history.
