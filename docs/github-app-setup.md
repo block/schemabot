@@ -451,8 +451,6 @@ If the new key is wrong, the server logs it and keeps starting, so check the log
 
 To roll back, deploy the old key and restart. It works until you revoke it, which is why step 4 comes last.
 
-The [AWS example](../deploy/aws/) keeps the key in a Secrets Manager secret that also holds the App ID and webhook secret. Run `deploy/aws/scripts/setup-github-app.sh` with the new `.pem` path: it prompts for all three values and writes them back together, so enter the current App ID and webhook secret again. Then redeploy with `--deploy` or `deploy/aws/scripts/deploy.sh`, because the running service holds the key it read at startup.
-
 ## Troubleshooting
 
 **Webhook not receiving events**: Check that the webhook URL is reachable from GitHub. Use the **Recent Deliveries** tab on your GitHub App's settings page to see delivery attempts and response codes.
