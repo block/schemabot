@@ -593,6 +593,40 @@ func TestPlanResponse_RolloutUnsafeChangesKeepTheSameTableInEachNamespace(t *tes
 	}
 }
 
+// One group's members each hold the database under a schema of their own,
+// so its drop names the first member's schema. The unsafe changes name, and
+// count, every member's own schema: consent to the drop covers all three
+// schemas it runs in, not the two the groups list.
+func TestPlanResponse_RolloutUnsafeChangesNameEachMembersOwnSchema(t *testing.T) {
+	dropIn := func(namespace string) []*apitypes.SchemaChangeResponse {
+		return []*apitypes.SchemaChangeResponse{{
+			Namespace: namespace,
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "legacy", Namespace: namespace, DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true, UnsafeReason: "drops a table",
+			}},
+		}}
+	}
+	plan := &apitypes.PlanResponse{
+		DatabaseType: "mysql",
+		Changes:      dropIn("ledger_0"),
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members: 3,
+			Groups: []*apitypes.PlanMemberGroupResponse{
+				{Members: paymentsTargets(1, 2), MemberNamespaces: []string{"ledger_0", "ledger_1"}, Primary: true, Changes: dropIn("ledger_0")},
+				{Members: paymentsTargets(3, 3), Changes: dropIn("ledger_2")},
+			},
+		},
+	}
+
+	unsafe := plan.RolloutUnsafeChanges()
+	var namespaces []string
+	for _, c := range unsafe {
+		namespaces = append(namespaces, c.Namespace)
+		assert.Equal(t, 3, c.PlanNamespaces, "every member's schema counts toward the scope")
+	}
+	assert.Equal(t, []string{"ledger_0", "ledger_1", "ledger_2"}, namespaces)
+}
+
 func assertBefore(t *testing.T, out, first, second string) {
 	t.Helper()
 	i, j := strings.Index(out, first), strings.Index(out, second)

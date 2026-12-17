@@ -68,3 +68,16 @@ func TestCountPlanDDLBlocksCountsFoldedSchemasOnce(t *testing.T) {
 	assert.Equal(t, 2, countPlanDDLBlocks(sixteenSchemas(12)))
 	assert.Equal(t, 1, countPlanDDLBlocks(sixteenSchemas(0)))
 }
+
+// Sixteen keyspaces share one VSchema diff, so the comment renders it once and
+// gives that one diff the whole VSchema budget rather than a sixteenth of it.
+func TestPlanCommentGivesAFoldedVSchemaDiffTheWholeBudget(t *testing.T) {
+	diff := "+" + strings.Repeat("v", maxCommentVSchemaDiffLen/4)
+	var changes []KeyspaceChangeData
+	for i := 1; i <= 16; i++ {
+		changes = append(changes, KeyspaceChangeData{Keyspace: fmt.Sprintf("ledger_%d", i), VSchemaChanged: true, VSchemaDiff: diff})
+	}
+	out := RenderPlanComment(PlanCommentData{Database: "ledger", Environment: "staging", DatabaseType: "vitess", Changes: changes})
+
+	assert.Equal(t, 1, strings.Count(out, diff), "the diff renders once and whole:\n%s", out)
+}

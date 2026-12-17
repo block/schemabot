@@ -1,3 +1,7 @@
+// The plan replay in this file is a test and preview aid: tests render saved
+// plans through it, and no server path calls it. It is exported only so the
+// CLI package's replay test can reach it, and is not a supported API.
+
 package webhook
 
 import (
@@ -35,8 +39,10 @@ type PlanReplayOptions struct {
 	Tenant       string
 	AgentHint    string
 	CLIName      string
-	// IgnoredNamespaces are the namespaces the repository's ignore_namespaces
-	// kept out of the plan, as the schema request would report them.
+	// IgnoredNamespaces are the namespace directories the repository's
+	// ignore_namespaces kept out of the plan, as the schema request would
+	// report them. A plan response does not carry them, so a replay that
+	// leaves this empty shows no ignored-namespaces line for them.
 	IgnoredNamespaces []string
 	// OperationsAtOnce is how many of a planned apply's operations the
 	// server would run at once in each environment, as its config sets it.
@@ -50,8 +56,13 @@ type PlanReplayOptions struct {
 	Environments []string
 	// CommandScopeDatabases is how many databases a bare command on the PR
 	// would reach. Above one, the comment's copy-paste commands name the
-	// database, as an auto-plan's do.
+	// database, as an auto-plan's do. Only the multi-environment replay, which
+	// renders the auto-plan comment, reads it.
 	CommandScopeDatabases int
+	// RequestedDatabase is the -d value of the `plan -e` command whose
+	// comment ReplayPlanComment renders. Its copy-paste commands name exactly
+	// this database, so empty renders a bare `plan -e`.
+	RequestedDatabase string
 }
 
 // ReplayMultiEnvPlanComment renders the plan comment SchemaBot posts for a PR
@@ -63,7 +74,8 @@ type PlanReplayOptions struct {
 //
 // The replay leaves out what the webhook reads from storage or GitHub at post
 // time: the base schema notice, attributed changes, freezes, member apply
-// refusals and who may apply. Each member's table sizes are its estimated
+// refusals and who may apply. The namespaces ignore_namespaces kept out are
+// not in a plan response either, so they come from the options. Each member's table sizes are its estimated
 // bytes; row estimates are kept only for the first member of each group,
 // whose plan the group's changes are. The plan names only the primary
 // member's stored plan, so DDL from another member that the comment has to
@@ -88,7 +100,7 @@ func ReplayMultiEnvPlanComment(plans map[string]*apitypes.PlanResponse, opts Pla
 		if plan == nil {
 			return "", fmt.Errorf("environment %s has no plan", env)
 		}
-		commentData, err := ReplayPlanCommentData(plan, env, opts)
+		commentData, err := replayPlanCommentData(plan, env, opts, true)
 		if err != nil {
 			return "", fmt.Errorf("replay %s plan: %w", env, err)
 		}
@@ -107,7 +119,7 @@ func ReplayMultiEnvPlanComment(plans map[string]*apitypes.PlanResponse, opts Pla
 // posts for one environment's plan. See ReplayMultiEnvPlanComment for what a
 // replay leaves out.
 func ReplayPlanComment(plan *apitypes.PlanResponse, environment string, opts PlanReplayOptions) (string, error) {
-	data, err := ReplayPlanCommentData(plan, environment, opts)
+	data, err := replayPlanCommentData(plan, environment, opts, false)
 	if err != nil {
 		return "", err
 	}
@@ -134,11 +146,13 @@ func replayEnvironmentOrder(plans map[string]*apitypes.PlanResponse) []string {
 	return envs
 }
 
-// ReplayPlanCommentData builds one environment's plan comment data from its
+// replayPlanCommentData builds one environment's plan comment data from its
 // plan response, rolling the rollout block up the way the webhook rolls up
-// the members it planned. See ReplayMultiEnvPlanComment for what a replay
-// leaves out.
-func ReplayPlanCommentData(plan *apitypes.PlanResponse, environment string, opts PlanReplayOptions) (templates.PlanCommentData, error) {
+// the members it planned. autoPlan picks how the copy-paste commands name the
+// database: an auto-plan names it when a bare command would reach several,
+// and a `plan -e` names the database its command did. See
+// ReplayMultiEnvPlanComment for what a replay leaves out.
+func replayPlanCommentData(plan *apitypes.PlanResponse, environment string, opts PlanReplayOptions, autoPlan bool) (templates.PlanCommentData, error) {
 	filled := *plan
 	filled.Database = cmp.Or(plan.Database, opts.Database)
 	filled.DatabaseType = cmp.Or(plan.DatabaseType, opts.DatabaseType)
@@ -165,7 +179,7 @@ func ReplayPlanCommentData(plan *apitypes.PlanResponse, environment string, opts
 	data.OperationsAtOnce = opts.OperationsAtOnce[environment]
 	data.IgnoredNamespaces = excludedNamespaces(schemaResult, plan, preview)
 	data.DeploymentDrift = preview
-	data.ScopedDatabase = planCommentDatabaseFlag("", plan.Database, true, opts.CommandScopeDatabases)
+	data.ScopedDatabase = planCommentDatabaseFlag(opts.RequestedDatabase, plan.Database, autoPlan, opts.CommandScopeDatabases)
 	return data, nil
 }
 
@@ -366,7 +380,11 @@ func replayGroupMemberDiff(plan *apitypes.PlanResponse, group *apitypes.PlanMemb
 	}
 	namespaces := replayDiffNamespaces(diff)
 	diff.LintViolations = replayMemberLint(plan.Rollout, group, name, func(f *apitypes.LintViolationResponse) []string {
-		return replayFindingNamespaces(f, namespaces, rename)
+		raised := replayFindingNamespaces(f, namespaces, rename)
+		if !replayEachRaiserHeldOne(plan.Rollout, f) {
+			return raised
+		}
+		return []string{replayRaiserNamespace(raised, replayRaiserOrdinal(f, name, i))}
 	})
 	return diff
 }
@@ -460,8 +478,10 @@ func replayMemberLint(rollout *apitypes.PlanRolloutResponse, group *apitypes.Pla
 }
 
 // replayFindingNamespaces is the namespaces of a member's under which it
-// raised finding f: those of its namespaces the finding names, or the
-// finding's own namespace in the member's words when it names none of them.
+// may have raised finding f: those of its namespaces the finding names, or,
+// when it names none of them, each namespace the finding names in the
+// member's words. A finding about the live schema holds in namespaces the
+// member's changes need not touch.
 func replayFindingNamespaces(f *apitypes.LintViolationResponse, namespaces []string, rename func(string) string) []string {
 	var raised []string
 	for _, ns := range namespaces {
@@ -469,10 +489,52 @@ func replayFindingNamespaces(f *apitypes.LintViolationResponse, namespaces []str
 			raised = append(raised, ns)
 		}
 	}
-	if len(raised) == 0 {
-		return []string{rename(f.Namespace)}
+	if len(raised) > 0 {
+		return raised
+	}
+	for _, ns := range append([]string{f.Namespace}, f.Namespaces...) {
+		if own := rename(ns); !slices.Contains(raised, own) {
+			raised = append(raised, own)
+		}
 	}
 	return raised
+}
+
+// replayEachRaiserHeldOne reports whether each member that raised finding f
+// raised it in one namespace: the rollout records that no member raised
+// findings in more than one, and the finding has a member for each namespace
+// it holds in. A plan from a server that does not record it leaves it unset,
+// and a finding with fewer members than namespaces shows that one member
+// raised it in several.
+func replayEachRaiserHeldOne(rollout *apitypes.PlanRolloutResponse, f *apitypes.LintViolationResponse) bool {
+	if rollout.LintInSeveralNamespaces {
+		return false
+	}
+	raisers := len(f.Targets)
+	if raisers == 0 {
+		raisers = rollout.Members
+	}
+	return raisers >= len(f.Namespaces)
+}
+
+// replayRaiserNamespace is the one namespace a member raised a finding in when
+// the rollout records that no member raised findings in more than one. The
+// merged finding no longer pairs its members with its namespaces, so the
+// members that raised it take the namespaces it may hold in by turns, and
+// between them they hold it in every namespace it names, as the live plans
+// did. ordinal is the member's place among them.
+func replayRaiserNamespace(raised []string, ordinal int) string {
+	return raised[ordinal%len(raised)]
+}
+
+// replayRaiserOrdinal is a member's place among the members that raised
+// finding f: its place in the finding's targets, or its place in its group
+// when every member raised it.
+func replayRaiserOrdinal(f *apitypes.LintViolationResponse, member string, inGroup int) int {
+	if i := slices.Index(f.Targets, member); i >= 0 {
+		return i
+	}
+	return inGroup
 }
 
 // replayGroupHasWork reports whether a group's plan changes any table.

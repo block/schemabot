@@ -1545,21 +1545,47 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 	// groups' plans, so it is counted against every namespace the rollout
 	// changes a table in, not against one group's.
 	namespaces := make(map[string]bool)
-	for _, plan := range r.MemberPlans() {
-		plan.addNamespacesWithTableChanges(namespaces)
-		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
-			key := strings.Join([]string{namespace, c.Table, c.DDL, c.Reason}, "\x00")
-			if seen[key] {
-				return
+	rollout := r.WholeRollout()
+	for i, plan := range r.MemberPlans() {
+		var group *PlanMemberGroupResponse
+		if rollout != nil && i < len(rollout.Groups) {
+			group = rollout.Groups[i]
+		}
+		groupNamespaces := make(map[string]bool)
+		plan.addNamespacesWithTableChanges(groupNamespaces)
+		for namespace := range groupNamespaces {
+			for _, own := range group.membersOwnNamespaces(namespace) {
+				namespaces[own] = true
 			}
-			seen[key] = true
-			result = append(result, c)
+		}
+		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
+			for _, own := range group.membersOwnNamespaces(namespace) {
+				key := strings.Join([]string{own, c.Table, c.DDL, c.Reason}, "\x00")
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				c.Namespace = own
+				result = append(result, c)
+			}
 		})
 	}
 	for i := range result {
 		result[i].PlanNamespaces = len(namespaces)
 	}
 	return result
+}
+
+// membersOwnNamespaces is the namespaces a group's change in namespace holds
+// in on its members. A group whose members hold its plan under schemas of
+// their own names its changes in its first member's schema, so a change there
+// holds in each member's own schema. Any other namespace, or a group without
+// per-member schemas, is the namespace itself.
+func (g *PlanMemberGroupResponse) membersOwnNamespaces(namespace string) []string {
+	if g == nil || len(g.MemberNamespaces) != len(g.Members) || len(g.MemberNamespaces) == 0 || namespace != g.MemberNamespaces[0] {
+		return []string{namespace}
+	}
+	return slices.Compact(slices.Sorted(slices.Values(g.MemberNamespaces)))
 }
 
 // RollbackKeptChange is one change of a rolled-back apply that the rollback

@@ -76,14 +76,14 @@ func replayRoundTrip(t *testing.T, diffs []api.DeploymentPlanDiff, planning api.
 	want.DeploymentDrift = reviewDriftPreview(rollup)
 	want.IgnoredNamespaces = excludedNamespaces(schema, &served, want.DeploymentDrift)
 
-	got, err := ReplayPlanCommentData(&printed, "production", PlanReplayOptions{
+	got, err := replayPlanCommentData(&printed, "production", PlanReplayOptions{
 		Database:     "ledger",
 		DatabaseType: "mysql",
 		Repository:   "example/app",
 		PullRequest:  7,
 		HeadSHA:      replayTestSHA,
 		RequestedBy:  "octocat",
-	})
+	}, true)
 	require.NoError(t, err)
 	// The two renders can straddle a second, so compare them without the
 	// timestamp each one stamps.
@@ -249,6 +249,40 @@ func TestReplayMatchesWebhook_LintFindingsNameTheirTargets(t *testing.T) {
 	}
 }
 
+// Three targets each hold schemas `a` and `b` and run the same change in both.
+// One finding is raised by `ledger-002` only in `a` and by `ledger-003` only
+// in `b`. The rollout lists it once, naming both targets and both schemas, and
+// the replay hands each target the finding in one schema, so neither looks
+// like it raised findings in two schemas, as in the live plans.
+func TestReplayMatchesWebhook_FindingRaisedInOneSchemaPerTarget(t *testing.T) {
+	ddl := "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)"
+	finding := func(namespace string) *ternv1.LintViolation {
+		return &ternv1.LintViolation{Linter: "has_index", Table: "entries", Message: "Column `memo` has no index", Severity: "warning", Namespace: namespace}
+	}
+	var diffs []api.DeploymentPlanDiff
+	for i := 1; i <= 3; i++ {
+		diffs = append(diffs, replayMember(fmt.Sprintf("ledger-%03d", i), replayAlter("a", "entries", ddl), replayAlter("b", "entries", ddl)))
+	}
+	diffs[1].LintViolations = []*ternv1.LintViolation{finding("a")}
+	diffs[2].LintViolations = []*ternv1.LintViolation{finding("b")}
+
+	webhook, plan, replay := replayRoundTrip(t, diffs, api.PlanIndependent)
+	require.Len(t, plan.Rollout.LintResults, 1)
+	assert.Equal(t, []string{"a", "b"}, plan.Rollout.LintResults[0].Namespaces)
+	assert.False(t, plan.Rollout.LintInSeveralNamespaces)
+	assert.Equal(t, webhook, replay)
+
+	memberDiffs, _, err := ReplayMemberDiffs(plan)
+	require.NoError(t, err)
+	raisedIn := make(map[string][]string)
+	for _, d := range memberDiffs {
+		for _, v := range d.LintViolations {
+			raisedIn[d.Target] = append(raisedIn[d.Target], v.Namespace)
+		}
+	}
+	assert.Equal(t, map[string][]string{"ledger-002": {"a"}, "ledger-003": {"b"}}, raisedIn)
+}
+
 // The comment SchemaBot posts for a PR lists the environments the deployment
 // serves in the order the repository's config names them, and a bare command
 // on a PR that changes several databases has to name the one the comment is
@@ -292,6 +326,55 @@ func TestReplayMultiEnvPlanComment_EnvironmentOrderAndDatabaseScope(t *testing.T
 // server would not post.
 func TestReplayPlanCommentData_RefusesNarrowedPlan(t *testing.T) {
 	plan := &apitypes.PlanResponse{PlanID: "plan-narrow", NarrowedTo: "commerce/ledger-002"}
-	_, err := ReplayPlanCommentData(plan, "production", PlanReplayOptions{Database: "ledger", DatabaseType: "mysql"})
+	_, err := replayPlanCommentData(plan, "production", PlanReplayOptions{Database: "ledger", DatabaseType: "mysql"}, true)
 	assert.ErrorContains(t, err, "narrowed")
+}
+
+// A `plan -e` comment's commands name the database its command named, however
+// many databases the PR touches: a bare `plan -e staging` posts bare
+// commands, and `plan -e staging -d ledger` posts commands with `-d ledger`.
+func TestReplayPlanComment_NamesTheDatabaseTheCommandNamed(t *testing.T) {
+	plan := &apitypes.PlanResponse{
+		PlanID: "plan-scope",
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "ledger",
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName:  "entries",
+				DDL:        "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)",
+				ChangeType: "alter",
+			}},
+		}},
+	}
+	opts := PlanReplayOptions{Database: "ledger", DatabaseType: "mysql", CommandScopeDatabases: 2}
+
+	bare, err := ReplayPlanComment(plan, "staging", opts)
+	require.NoError(t, err)
+	assert.Contains(t, bare, "schemabot apply -e staging")
+	assert.NotContains(t, bare, "-d ledger", "a bare plan -e posts bare commands")
+
+	opts.RequestedDatabase = "ledger"
+	scoped, err := ReplayPlanComment(plan, "staging", opts)
+	require.NoError(t, err)
+	assert.Contains(t, scoped, "-d ledger", "commands repeat the database the command named")
+}
+
+// The namespaces ignore_namespaces kept out come from the options, since a
+// plan response does not carry them, and the comment lists them.
+func TestReplayPlanComment_ListsIgnoredNamespacesFromTheOptions(t *testing.T) {
+	plan := &apitypes.PlanResponse{
+		PlanID: "plan-ignored",
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "ledger",
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName:  "entries",
+				DDL:        "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)",
+				ChangeType: "alter",
+			}},
+		}},
+	}
+	body, err := ReplayPlanComment(plan, "staging", PlanReplayOptions{
+		Database: "ledger", DatabaseType: "mysql", IgnoredNamespaces: []string{"ledger_archive"},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, body, "ledger_archive")
 }

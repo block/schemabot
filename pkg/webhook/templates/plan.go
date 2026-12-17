@@ -2835,19 +2835,19 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 		singleKeyspace = true
 	}
 
+	noun := NamespaceNounFor(data.IsMySQL, data.DatabaseType)
+	folds := foldKeyspaceChanges(data.Changes, !data.IsMySQL)
+
 	// The VSchema diff budget is per comment, not per keyspace: split it
-	// across the keyspaces that will render a diff so a multi-keyspace plan
-	// stays bounded.
+	// across the diffs that will render, one per fold of keyspaces sharing a
+	// diff, so a multi-keyspace plan stays bounded.
 	diffCount := 0
-	for _, ks := range data.Changes {
-		if ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
+	for _, fold := range folds {
+		if ks := fold.Item; ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
 			diffCount++
 		}
 	}
 	diffBudget := vschemaDiffBudget(diffCount)
-
-	noun := NamespaceNounFor(data.IsMySQL, data.DatabaseType)
-	folds := foldKeyspaceChanges(data.Changes, !data.IsMySQL)
 	total := 0
 	for _, fold := range folds {
 		total += len(fold.Namespaces)
@@ -5495,19 +5495,12 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 	if w.Suggestion != "" {
 		fmt.Fprintf(sb, "%s*%s*\n", indent, markdownReason(w.Suggestion))
 	}
-	if lintNamesSomeOfManyNamespaces(w) {
-		writeCollapsedNameGrid(sb, indent, "Schema names", w.Namespaces)
+	if presentation.NamesSomeOfMany(w.Namespaces, w.TotalNamespaces) {
+		writeCollapsedNameGrid(sb, indent, presentation.NamespaceListTitle(w.namespaceNoun), w.Namespaces)
 	}
 	if len(w.Targets) > shardNamesInlineLimit {
 		writeCollapsedNameGrid(sb, indent, "Target names", w.Targets)
 	}
-}
-
-// lintNamesSomeOfManyNamespaces reports whether a finding's line counts its
-// namespaces rather than naming them: it holds in too many to name inline,
-// though not in every one.
-func lintNamesSomeOfManyNamespaces(w LintViolationData) bool {
-	return w.TotalNamespaces > 0 && len(w.Namespaces) > shardNamesInlineLimit && len(w.Namespaces) < w.TotalNamespaces
 }
 
 // lintLabel is the label a lint finding's line leads with: its table, if
@@ -5743,14 +5736,11 @@ func lintNamespaceTotal(changes []KeyspaceChangeData, drift *DeploymentDriftData
 // countKeyspacesWithWork adds to namespaces each keyspace a plan has work in,
 // and reports whether it has work in more than one.
 func countKeyspacesWithWork(plan []KeyspaceChangeData, namespaces map[string]bool) bool {
-	withWork := 0
-	for _, ks := range plan {
-		if keyspaceHasWork(ks, true) {
-			withWork++
-			namespaces[ks.Keyspace] = true
-		}
+	work := make([]presentation.NamespaceWork, len(plan))
+	for i, ks := range plan {
+		work[i] = presentation.NamespaceWork{Namespace: ks.Keyspace, DDL: keyspaceHasDDL(ks), VSchemaChange: ks.VSchemaChanged, Finalize: ks.Finalize}
 	}
-	return withWork > 1
+	return presentation.CountNamespacesWithWork(work, namespaces)
 }
 
 // countDriftNamespaces adds to namespaces every namespace a target group has

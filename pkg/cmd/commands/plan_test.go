@@ -250,6 +250,26 @@ func TestPlanFingerprint_RefusalSetsPlansApart(t *testing.T) {
 	assert.NotEqual(t, refusesKind, refusesNote, "refusing different statements sets the plans apart")
 }
 
+// Staging and production run the same change in schemas `a` and `b`, but
+// only `a`'s is unsafe on staging and only `b`'s on production. The two render
+// apart, so neither environment's warning names the other's schema.
+func TestPlanFingerprint_UnsafeSchemaSetsPlansApart(t *testing.T) {
+	narrow := func(namespace string, unsafe bool) *apitypes.SchemaChangeResponse {
+		return &apitypes.SchemaChangeResponse{
+			Namespace: namespace,
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "legacy", Namespace: namespace, DDL: "ALTER TABLE `legacy` MODIFY COLUMN `note` varchar(32)", ChangeType: "alter",
+				IsUnsafe: unsafe, UnsafeReason: "narrows a column that holds longer values",
+			}},
+		}
+	}
+	plan := func(aUnsafe, bUnsafe bool) *apitypes.PlanResponse {
+		return &apitypes.PlanResponse{Database: "ledger", DatabaseType: "mysql", Changes: []*apitypes.SchemaChangeResponse{narrow("a", aUnsafe), narrow("b", bUnsafe)}}
+	}
+	assert.NotEqual(t, planFingerprint(plan(true, false)), planFingerprint(plan(false, true)))
+	assert.Equal(t, planFingerprint(plan(true, false)), planFingerprint(plan(true, false)))
+}
+
 // A plan that only refuses schema files runs no statement, yet it is not a
 // plan with no changes: environments that refuse different files, or the
 // same file for different reasons, render apart.
