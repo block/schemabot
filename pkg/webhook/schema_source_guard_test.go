@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 func guardTestHandler(t *testing.T, databases map[string]api.DatabaseConfig) *Handler {
@@ -194,11 +196,66 @@ func TestUnmanagedSchemaDirMessageBoundsTheList(t *testing.T) {
 		"- `db/customers/schema/accounts.sql` (database `orders`)\n" +
 		"- `db/inventory/schema/stock.sql` (database `orders`)\n" +
 		"- `` db/orders/schema/we`ird.sql `` (database `orders`)\n" +
-		"- and 1 more\n" +
+		"- and 1 more, in `db/shipping/schema`\n" +
 		"\n" +
 		"Restore the `schemabot.yaml` config for these directories, or ask whoever runs SchemaBot to remove the directory from `allowed_dirs` in the server config to offboard it."
 	assert.Equal(t, want, msg)
 	assert.NotContains(t, msg, "db/shipping/schema/parcels.sql", "the file past the bound is counted, not named")
+}
+
+// A message with no more files than it lists names every one and has no
+// "and N more" line, whether it lists one file or exactly as many as it shows.
+func TestUnmanagedSchemaDirMessageWithinTheBoundCountsNothing(t *testing.T) {
+	const repo = "octocat/hello-world"
+	h := guardTestHandler(t, unmanagedGuardSixDirDatabases(repo))
+	sorted := slices.Sorted(slices.Values(unmanagedGuardSixFiles))
+
+	for _, files := range [][]string{sorted[:1], sorted[:maxUnmanagedSchemaFilesShown]} {
+		msg := h.unmanagedSchemaDirMessage(repo, files)
+
+		for _, f := range files {
+			assert.Contains(t, msg, ui.CodeSpan(f))
+		}
+		assert.NotContains(t, msg, "more")
+	}
+}
+
+// When the files past the list are in directories the list does not show, the
+// "and N more" line names those directories, so the remedy for "these
+// directories" reaches each of them. It names at most five and counts the rest.
+func TestUnmanagedSchemaDirMessageNamesTheDirectoriesOfHiddenFiles(t *testing.T) {
+	const repo = "octocat/hello-world"
+	h := guardTestHandler(t, unmanagedGuardSixDirDatabases(repo))
+	billing := make([]string, 0, 8)
+	for i := range 8 {
+		billing = append(billing, fmt.Sprintf("db/billing/schema/t%d.sql", i))
+	}
+
+	tests := []struct {
+		name     string
+		files    []string
+		wantMore string
+	}{
+		{
+			name:     "a directory past the list",
+			files:    append(slices.Clone(billing), "db/shipping/schema/parcels.sql"),
+			wantMore: "- and 4 more, in `db/billing/schema` and `db/shipping/schema`\n",
+		},
+		{
+			name: "more directories than it names",
+			files: append(slices.Clone(billing[:5]),
+				"db/a/schema/x.sql", "db/b/schema/x.sql", "db/c/schema/x.sql",
+				"db/d/schema/x.sql", "db/e/schema/x.sql", "db/f/schema/x.sql", "db/g/schema/x.sql", "db/h/schema/x.sql"),
+			wantMore: "- and 8 more, in `db/billing/schema`, `db/c/schema`, `db/d/schema`, `db/e/schema`, `db/f/schema` and 2 other directories\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := h.unmanagedSchemaDirMessage(repo, tt.files)
+
+			assert.Contains(t, msg, tt.wantMore)
+		})
+	}
 }
 
 // The block's Check Run summary is the message as built: it keeps its line
@@ -230,7 +287,7 @@ func TestUnmanagedSchemaDirCheckRunKeepsListAndRemedy(t *testing.T) {
 	summary := (<-checkRuns).Output.Summary
 	assert.Equal(t, h.unmanagedSchemaDirMessage(repo, unmanagedGuardSixFiles), summary)
 	assert.Contains(t, summary, "- `db/billing/schema/invoices.sql` (database `orders`)\n- `db/catalog/schema/items.sql`")
-	assert.Contains(t, summary, "- and 1 more\n\nRestore the `schemabot.yaml` config for these directories, or ask whoever runs SchemaBot to remove the directory from `allowed_dirs` in the server config to offboard it.")
+	assert.Contains(t, summary, "- and 1 more, in `db/shipping/schema`\n\nRestore the `schemabot.yaml` config for these directories, or ask whoever runs SchemaBot to remove the directory from `allowed_dirs` in the server config to offboard it.")
 	assert.NotContains(t, summary, "&#96;", "the summary keeps its code spans instead of escaping their backticks")
 }
 

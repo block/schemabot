@@ -54,6 +54,11 @@ type checkBlockReason struct {
 	// failed". Empty keeps the default. It changes only the words: the Check
 	// Run still fails.
 	title string
+	// summaryIsSafeMarkup marks a block whose posted summary SchemaBot built
+	// as markdown, with every name from the PR in a code span. It is posted as
+	// written, keeping its line breaks, instead of going through the
+	// single-line sanitizer that would flatten it and cut it short.
+	summaryIsSafeMarkup bool
 }
 
 // checkTitle is the title a failing aggregate Check Run shows when b is
@@ -238,8 +243,9 @@ var prSchemaCapBlock = checkBlockReason{
 // per-environment message naming the directories and databases is built at the
 // call site and posted as written, so it keeps its list and remedy lines.
 var managedDirMissingConfigBlock = checkBlockReason{
-	blockingReason: checkstate.BlockManagedDirMissingConfig,
-	message:        "A schema change under a SchemaBot-managed directory has no schemabot.yaml config.",
+	blockingReason:      checkstate.BlockManagedDirMissingConfig,
+	message:             "A schema change under a SchemaBot-managed directory has no schemabot.yaml config.",
+	summaryIsSafeMarkup: true,
 }
 
 // reviewTimeDeploymentDriftBlock is used when a review-time drift rollup finds a

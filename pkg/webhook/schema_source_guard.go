@@ -91,6 +91,37 @@ func (h *Handler) failClosedOnUnmanagedSchemaDir(ctx context.Context, client *gh
 // directories still shows the remedy that follows the list.
 const maxUnmanagedSchemaFilesShown = 5
 
+// maxHiddenSchemaDirsShown is how many directories the "and N more" line of the
+// block message names for the files it does not list.
+const maxHiddenSchemaDirsShown = 5
+
+// hiddenSchemaDirsText names the directories of the unmanaged files the block
+// message does not list, so the remedy for "these directories" reaches every
+// directory even when its files fall past the list. It names up to
+// maxHiddenSchemaDirsShown of them in sorted order and counts the rest.
+func hiddenSchemaDirsText(hiddenFiles []string) string {
+	dirs := make([]string, 0, len(hiddenFiles))
+	for _, f := range hiddenFiles {
+		dirs = append(dirs, path.Dir(f))
+	}
+	sort.Strings(dirs)
+	dirs = slices.Compact(dirs)
+
+	named := make([]string, 0, maxHiddenSchemaDirsShown+1)
+	for _, dir := range dirs[:min(len(dirs), maxHiddenSchemaDirsShown)] {
+		named = append(named, ui.CodeSpan(dir))
+	}
+	if others := len(dirs) - len(named); others == 1 {
+		named = append(named, "1 other directory")
+	} else if others > 1 {
+		named = append(named, fmt.Sprintf("%d other directories", others))
+	}
+	if len(named) == 1 {
+		return named[0]
+	}
+	return strings.Join(named[:len(named)-1], ", ") + " and " + named[len(named)-1]
+}
+
 // unmanagedSchemaDirMessage builds the operator-facing block message, naming
 // each unmanaged schema file, up to maxUnmanagedSchemaFilesShown, and the
 // managed database that owns its directory. The check publisher posts it as
@@ -113,7 +144,7 @@ func (h *Handler) unmanagedSchemaDirMessage(repo string, unmanagedFiles []string
 		lines = append(lines, fmt.Sprintf("- %s (%s)", ui.CodeSpan(f), db))
 	}
 	if hidden := len(files) - len(lines); hidden > 0 {
-		lines = append(lines, fmt.Sprintf("- and %d more", hidden))
+		lines = append(lines, fmt.Sprintf("- and %d more, in %s", hidden, hiddenSchemaDirsText(files[len(lines):])))
 	}
 
 	return strings.Join([]string{
