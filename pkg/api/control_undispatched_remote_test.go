@@ -350,3 +350,26 @@ func TestImmediateRevertControlsTolerateMissingResponse(t *testing.T) {
 		assert.NotNil(t, pending, "the durable skip-revert request stays queued for the apply owner")
 	})
 }
+
+// The data plane accepts a skip-revert and the API's revert_skipped_at write
+// fails. The data plane cannot be asked again, so the request completes and the
+// operator is told the skip was accepted. The completed request is what the
+// apply owner's drive reads to record the skip.
+func TestSkipRevertCompletesRequestWhenRecordingTheSkipFails(t *testing.T) {
+	apply := activeTestApply("apply-skip-revert-write-fails")
+	apply.State = state.Apply.RevertWindow
+	apply.Engine = storage.EnginePlanetScale
+	apply.DatabaseType = storage.DatabaseTypeVitess
+	mock := &mockTernClient{skipRevertResp: &ternv1.SkipRevertResponse{Accepted: true}}
+	svc, stores := newControlTestServiceWithStores(mock, apply, nil)
+	stores.applies.revertSkippedErr = errors.New("storage unavailable")
+
+	w := sendControlRequest(t, svc, "/api/skip-revert", `{"environment": "staging", "apply_id": "apply-skip-revert-write-fails"}`)
+
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Empty(t, stores.applies.revertSkipped, "the failed write recorded nothing")
+	stored, err := stores.controls.GetByOperation(t.Context(), apply.ID, storage.ControlOperationSkipRevert)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, storage.ControlRequestCompleted, stored.Status, "the data plane accepted the skip, so the request completes")
+}

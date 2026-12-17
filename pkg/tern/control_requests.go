@@ -74,18 +74,100 @@ func (p pendingControlOperations) has(operations ...storage.ControlOperation) bo
 // out, whether the API's immediate attempt or a drive, so this is the answer a
 // drive that never saw the acceptance itself must read.
 func controlRequestAccepted(ctx context.Context, store storage.Storage, apply *storage.Apply, operation storage.ControlOperation) (bool, error) {
+	controlReq, err := acceptedControlRequest(ctx, store, apply, operation)
+	if err != nil {
+		return false, err
+	}
+	return controlReq != nil, nil
+}
+
+// acceptedControlRequest returns the apply's completed control request of the
+// given operation, or nil when there is none.
+func acceptedControlRequest(ctx context.Context, store storage.Storage, apply *storage.Apply, operation storage.ControlOperation) (*storage.ApplyControlRequest, error) {
 	if store == nil {
-		return false, fmt.Errorf("storage is not available")
+		return nil, fmt.Errorf("storage is not available")
 	}
 	controlStore := store.ControlRequests()
 	if controlStore == nil {
-		return false, fmt.Errorf("control request store is not available")
+		return nil, fmt.Errorf("control request store is not available")
 	}
 	controlReq, err := controlStore.GetByOperation(ctx, apply.ID, operation)
 	if err != nil {
-		return false, fmt.Errorf("load %s control request for apply %s: %w", operation, apply.ApplyIdentifier, err)
+		return nil, fmt.Errorf("load %s control request for apply %s: %w", operation, apply.ApplyIdentifier, err)
 	}
-	return controlReq != nil && controlReq.Status == storage.ControlRequestCompleted, nil
+	if controlReq == nil || controlReq.Status != storage.ControlRequestCompleted {
+		return nil, nil
+	}
+	return controlReq, nil
+}
+
+// mayLackRevertSkipRecord reports whether the apply is one whose accepted
+// skip-revert could be missing from its record: a PlanetScale apply in the
+// revert phase that shows no skip.
+func mayLackRevertSkipRecord(apply *storage.Apply) bool {
+	if apply.Engine != storage.EnginePlanetScale {
+		return false
+	}
+	if apply.RevertSkippedAt != nil {
+		return false
+	}
+	return state.IsState(apply.State, state.Apply.RevertWindow, state.Apply.SkippingRevert)
+}
+
+// reconcileAcceptedRevertSkip records revert_skipped_at for an apply whose
+// skip-revert the engine accepted but whose write did not land. The completed
+// skip-revert request is the durable record that the engine accepted the skip:
+// the API and the remote drive complete it right after the engine says yes,
+// and neither can send the skip again. So a driver that sees the completed
+// request while the apply still shows no skip writes the missing value, with
+// the time the request completed. It reports whether the apply records the
+// accepted skip when it returns, whether it wrote the value or found it already
+// stored, and does nothing outside the revert window, for other engines, or
+// once the drive's copy of the apply already records the skip.
+func reconcileAcceptedRevertSkip(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply) (bool, error) {
+	if !mayLackRevertSkipRecord(apply) {
+		return false, nil
+	}
+	controlReq, err := acceptedControlRequest(ctx, store, apply, storage.ControlOperationSkipRevert)
+	if err != nil {
+		return false, err
+	}
+	if controlReq == nil {
+		return false, nil
+	}
+	stored, err := storedRevertSkippedAt(ctx, store, apply)
+	if err != nil {
+		return false, err
+	}
+	if stored != nil {
+		apply.RevertSkippedAt = stored
+		return true, nil
+	}
+	acceptedAt := time.Now()
+	if controlReq.CompletedAt != nil {
+		acceptedAt = *controlReq.CompletedAt
+	}
+	if err := store.Applies().SetRevertSkipped(ctx, apply.ID, acceptedAt); err != nil {
+		return false, fmt.Errorf("record the accepted skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	apply.RevertSkippedAt = &acceptedAt
+	logger.InfoContext(ctx, "recorded the accepted skip-revert on the apply from its completed control request", apply.MutableLogAttrs()...)
+	return true, nil
+}
+
+// storedRevertSkippedAt reads the apply row back and returns the
+// revert_skipped_at it holds, or nil when it holds none. A drive's copy of the
+// apply does not follow writes made elsewhere, so this is how the API's own
+// successful write is found rather than repeated.
+func storedRevertSkippedAt(ctx context.Context, store storage.Storage, apply *storage.Apply) (*time.Time, error) {
+	fresh, err := store.Applies().Get(ctx, apply.ID)
+	if err != nil {
+		return nil, fmt.Errorf("reload apply %s before recording the accepted skip-revert: %w", apply.ApplyIdentifier, err)
+	}
+	if fresh == nil {
+		return nil, fmt.Errorf("apply %s row is missing, so the accepted skip-revert cannot be recorded", apply.ApplyIdentifier)
+	}
+	return fresh.RevertSkippedAt, nil
 }
 
 // completePendingControlRequests marks the pending control request of the given

@@ -3938,8 +3938,10 @@ type revertWindowControl struct {
 	// when the data plane answered without a response.
 	callEngine func(ctx context.Context, client tern.Client, ternApplyID, environment string) (*revertWindowEngineResult, error)
 	// recordAccepted runs after the data plane accepts the control and before the
-	// durable request is completed. It is nil when there is nothing to record.
-	recordAccepted func(ctx context.Context, s *Service, apply *storage.Apply)
+	// durable request is completed. It is nil when there is nothing to record. A
+	// failure does not stop the request from completing, because the data plane
+	// has accepted the control and cannot be asked again.
+	recordAccepted func(ctx context.Context, s *Service, apply *storage.Apply) error
 }
 
 // revertWindowEngineResult is the part of a data plane response that revert and
@@ -3997,14 +3999,14 @@ var skipRevertControl = revertWindowControl{
 		}
 		return &revertWindowEngineResult{accepted: resp.Accepted, errorMessage: resp.ErrorMessage}, nil
 	},
-	recordAccepted: func(ctx context.Context, s *Service, apply *storage.Apply) {
-		if apply.Engine == storage.EnginePlanetScale {
-			if err := s.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
-				s.logger.Error("failed to record skip-revert on apply",
-					append(apply.LogAttrs(),
-						"error", err)...)
-			}
+	recordAccepted: func(ctx context.Context, s *Service, apply *storage.Apply) error {
+		if apply.Engine != storage.EnginePlanetScale {
+			return nil
 		}
+		if err := s.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
+			return fmt.Errorf("record skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
+		}
+		return nil
 	},
 }
 
@@ -4122,7 +4124,10 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 
 	if result.accepted {
 		if control.recordAccepted != nil {
-			control.recordAccepted(ctx, s, apply)
+			if err := control.recordAccepted(ctx, s, apply); err != nil {
+				s.logger.Error("the data plane accepted "+control.name+" but recording it on the apply failed; the apply owner's drive records it from the completed request",
+					append(apply.LogAttrs(), "error", err)...)
+			}
 		}
 		// The engine accepted the control; the durable request's work is done.
 		if err := controlStore.CompletePending(ctx, apply.ID, control.operation); err != nil {
