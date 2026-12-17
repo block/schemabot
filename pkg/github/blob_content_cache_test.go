@@ -208,7 +208,7 @@ func TestFetchSchemaFilesFromTreeReadsUnchangedBlobsOnce(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/"+gitBlobSHA(usersTable), func(w http.ResponseWriter, _ *http.Request) {
 		reads.Add(1)
 		require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{
-			Content: (base64.StdEncoding.EncodeToString([]byte(usersTable))), Encoding: new("base64"),
+			Content: base64.StdEncoding.EncodeToString([]byte(usersTable)), Encoding: new("base64"),
 		}))
 	})
 	ic := NewInstallationClient(client, discardLogger())
@@ -653,7 +653,7 @@ func newQueuedSchemaFiles(t *testing.T, tree bool) *queuedSchemaFiles {
 		})
 		mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/{sha}", func(w http.ResponseWriter, r *http.Request) {
 			content := q.files[r.PathValue("sha")]
-			hold(w, r, gh.Blob{Content: (base64.StdEncoding.EncodeToString([]byte(content))), Encoding: new("base64")})
+			hold(w, r, gh.Blob{Content: base64.StdEncoding.EncodeToString([]byte(content)), Encoding: new("base64")})
 		})
 		return q
 	}

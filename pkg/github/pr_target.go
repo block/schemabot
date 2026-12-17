@@ -12,17 +12,6 @@ import (
 	gh "github.com/google/go-github/v93/github"
 )
 
-// pullRequestWithStack preserves native stack metadata not yet modeled by go-github.
-// Read it in the same request as the direct base so the two describe one snapshot.
-type pullRequestWithStack struct {
-	gh.PullRequest
-	Stack *struct {
-		Base struct {
-			Ref string `json:"ref"`
-		} `json:"base"`
-	} `json:"stack"`
-}
-
 // EffectiveTarget resolves the ultimate target of a native stack, or the direct
 // base of an ordinary PR. Incomplete metadata is uncertainty, never exclusion.
 func (pri *PullRequestInfo) EffectiveTarget() (string, error) {

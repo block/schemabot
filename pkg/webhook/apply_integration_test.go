@@ -2002,7 +2002,7 @@ func registerStaleSymlinkTargetComparison(t *testing.T, mux *http.ServeMux, resu
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/shared-old", serveLevel(dir("orders", "orders-old")))
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/shared-new", serveLevel(dir("orders", "orders-new")))
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/shared-ns-link", func(w http.ResponseWriter, _ *http.Request) {
-		require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: ("../shared/orders"), Encoding: new("utf-8")}))
+		require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: "../shared/orders", Encoding: new("utf-8")}))
 	})
 }
 

@@ -1029,7 +1029,7 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			}
 			for sha, target := range tt.links {
 				mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/"+sha, func(w http.ResponseWriter, _ *http.Request) {
-					require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: (target), Encoding: new("utf-8")}))
+					require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: target, Encoding: new("utf-8")}))
 				})
 			}
 			schemaPaths := tt.schemaPaths

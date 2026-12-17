@@ -88,16 +88,6 @@ func NewGitHubApp(repo string, appID int64, privateKey []byte) (*GitHubApp, erro
 	return &GitHubApp{appID: appID, owner: owner, repo: name, apps: apps}, nil
 }
 
-// SignIn returns a GitHub client that calls the API with the App's
-// installation token on the repository. schemaBotSlug is the slug of the
-// SchemaBot App under test: SchemaBot never runs its own App's comments as
-// commands, and the runner reads that App's comments as SchemaBot's replies,
-// so a runner App with the same slug is refused.
-//
-// It reads the App and its installation once, so a key GitHub refuses, an App
-// that is not installed on the repository, or SchemaBot's own App fails here,
-// before the run touches anything. Both reads only read, so a server error, a
-// rate limit, or a connection that got no answer wraps ErrInconclusive.
 // newClient builds an API client that sends requests through transport, at
 // the fake API when tests set one.
 func (a *GitHubApp) newClient(transport http.RoundTripper) (*github.Client, error) {
@@ -108,6 +98,16 @@ func (a *GitHubApp) newClient(transport http.RoundTripper) (*github.Client, erro
 	return github.NewClient(opts...)
 }
 
+// SignIn returns a GitHub client that calls the API with the App's
+// installation token on the repository. schemaBotSlug is the slug of the
+// SchemaBot App under test: SchemaBot never runs its own App's comments as
+// commands, and the runner reads that App's comments as SchemaBot's replies,
+// so a runner App with the same slug is refused.
+//
+// It reads the App and its installation once, so a key GitHub refuses, an App
+// that is not installed on the repository, or SchemaBot's own App fails here,
+// before the run touches anything. Both reads only read, so a server error, a
+// rate limit, or a connection that got no answer wraps ErrInconclusive.
 func (a *GitHubApp) SignIn(ctx context.Context, schemaBotSlug string) (GitHub, error) {
 	if a.apiURL != nil {
 		a.apps.BaseURL = strings.TrimSuffix(a.apiURL.String(), "/")

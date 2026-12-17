@@ -951,6 +951,9 @@ func isGitHubUnavailable(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
+	if isTruncatedJSONBody(err) {
+		return true
+	}
 
 	var ghErr *gh.ErrorResponse
 	if errors.As(err, &ghErr) && ghErr.Response != nil {
@@ -964,6 +967,22 @@ func isGitHubUnavailable(err error) bool {
 	var opErr *net.OpError
 	return errors.As(err, &opErr)
 }
+
+// isTruncatedJSONBody reports whether decoding failed because the response body
+// ended partway through its JSON. An answer that declares no length ends
+// cleanly wherever it is cut off: an HTTP/1.1 body framed only by the
+// connection closing, or an HTTP/2 stream that ends early. go-github reads the
+// whole body before it decodes, so the cut surfaces as a decode error rather
+// than an unexpected end of file. A whole answer that is not JSON fails with a
+// different syntax error and stays final.
+func isTruncatedJSONBody(err error) bool {
+	var syntaxErr *json.SyntaxError
+	return errors.As(err, &syntaxErr) && syntaxErr.Error() == truncatedJSONMessage
+}
+
+// truncatedJSONMessage is the message encoding/json gives a body that ends
+// before its JSON does. encoding/json has no typed error for this case.
+const truncatedJSONMessage = "unexpected end of JSON input"
 
 // isGitHubSecondaryRateLimited reports whether the error is a GitHub
 // secondary (abuse) rate limit. Secondary limits clear within seconds, so
@@ -1230,13 +1249,13 @@ func (ic *InstallationClient) ListOpenPullRequestsPage(ctx context.Context, repo
 		},
 	}
 	var resp *gh.Response
-	ghPRs, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationListPullRequests, "list open pull requests", []any{"repo", repo, "page", page}, func(ctx context.Context) ([]*pullRequestWithStack, error) {
+	ghPRs, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationListPullRequests, "list open pull requests", []any{"repo", repo, "page", page}, func(ctx context.Context) ([]*gh.PullRequest, error) {
 		endpoint := fmt.Sprintf("repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d&page=%d", owner, repoName, opts.PerPage, opts.Page)
 		req, reqErr := ic.client.NewRequest(ctx, http.MethodGet, endpoint, nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		var list []*pullRequestWithStack
+		var list []*gh.PullRequest
 		listResp, listErr := ic.client.Do(req, &list)
 		if listErr != nil {
 			return nil, classifyGitHubAPIError(listErr)
@@ -1263,12 +1282,12 @@ func (ic *InstallationClient) ListOpenPullRequestsPage(ctx context.Context, repo
 // when the PR is closed or merged.
 func (ic *InstallationClient) FetchOpenPullRequest(ctx context.Context, repo string, number int) (pr OpenPullRequest, open bool, err error) {
 	owner, repoName := splitRepo(repo)
-	ghPR, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchPullRequest, "get pull request", []any{"repo", repo, "pr", number}, func(ctx context.Context) (*pullRequestWithStack, error) {
+	ghPR, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchPullRequest, "get pull request", []any{"repo", repo, "pr", number}, func(ctx context.Context) (*gh.PullRequest, error) {
 		req, reqErr := ic.client.NewRequest(ctx, http.MethodGet, fmt.Sprintf("repos/%s/%s/pulls/%d", owner, repoName, number), nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		var got pullRequestWithStack
+		var got gh.PullRequest
 		if _, getErr := ic.client.Do(req, &got); getErr != nil {
 			return nil, classifyGitHubAPIError(getErr)
 		}
@@ -1483,7 +1502,7 @@ func mergeQueueHeadFrom(ref, sha string) MergeQueueHead {
 	return head
 }
 
-func openPullRequestFrom(pr *pullRequestWithStack) OpenPullRequest {
+func openPullRequestFrom(pr *gh.PullRequest) OpenPullRequest {
 	info := OpenPullRequest{
 		DefaultBranch: pr.GetBase().GetRepo().GetDefaultBranch(),
 		Number:        pr.GetNumber(),
@@ -1494,9 +1513,9 @@ func openPullRequestFrom(pr *pullRequestWithStack) OpenPullRequest {
 		User:          pr.GetUser().GetLogin(),
 		UpdatedAt:     pr.GetUpdatedAt().Time,
 	}
-	if pr.Stack != nil {
+	if stack := pr.GetStack(); stack != nil {
 		info.NativeStack = true
-		info.StackBaseRef = pr.Stack.Base.Ref
+		info.StackBaseRef = stack.GetBase().GetRef()
 	}
 	return info
 }
@@ -1599,7 +1618,7 @@ func (ic *InstallationClient) fetchPullRequest(ctx context.Context, repo string,
 			req.Header.Set("If-None-Match", cached.etag)
 		}
 
-		ghPR := new(pullRequestWithStack)
+		ghPR := new(gh.PullRequest)
 		resp, err := ic.client.Do(req, ghPR)
 		if conditional && isNotModified(resp) {
 			info := cached.info
@@ -1618,7 +1637,7 @@ func (ic *InstallationClient) fetchPullRequest(ctx context.Context, repo string,
 // pullRequestInfoFromGitHub maps a full pull request read to the fields
 // SchemaBot keeps. The ETag cache stores its result, so every field it sets
 // must come from the pull request response itself, never from another read.
-func pullRequestInfoFromGitHub(ghPR *pullRequestWithStack) PullRequestInfo {
+func pullRequestInfoFromGitHub(ghPR *gh.PullRequest) PullRequestInfo {
 	info := PullRequestInfo{
 		HeadRef:       ghPR.GetHead().GetRef(),
 		HeadSHA:       ghPR.GetHead().GetSHA(),
@@ -1632,9 +1651,9 @@ func pullRequestInfoFromGitHub(ghPR *pullRequestWithStack) PullRequestInfo {
 	for _, label := range ghPR.Labels {
 		info.labels = append(info.labels, label.GetName())
 	}
-	if ghPR.Stack != nil {
+	if stack := ghPR.GetStack(); stack != nil {
 		info.NativeStack = true
-		info.StackBaseRef = ghPR.Stack.Base.Ref
+		info.StackBaseRef = stack.GetBase().GetRef()
 	}
 	return info
 }

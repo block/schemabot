@@ -655,7 +655,7 @@ func TestE2EPassingAggregateOnNonSchemaPR(t *testing.T) {
 				}, Truncated: new(false)})
 			})
 			mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/claude-link-blob", func(w http.ResponseWriter, _ *http.Request) {
-				_ = json.NewEncoder(w).Encode(gh.Blob{Content: ("AGENTS.md"), Encoding: new("utf-8")})
+				_ = json.NewEncoder(w).Encode(gh.Blob{Content: "AGENTS.md", Encoding: new("utf-8")})
 			})
 
 			// Capture check runs
