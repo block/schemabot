@@ -138,8 +138,8 @@ func restoredTableName(resp *apitypes.PendingDropRestoreResponse, copies []apity
 	}
 	var schemas []string
 	for _, copied := range copies {
-		if !slices.Contains(schemas, copied.SourceSchema) {
-			schemas = append(schemas, copied.SourceSchema)
+		if !slices.Contains(schemas, copied.SourceNamespace) {
+			schemas = append(schemas, copied.SourceNamespace)
 		}
 	}
 	if len(schemas) == 1 {

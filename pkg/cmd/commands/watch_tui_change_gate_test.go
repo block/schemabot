@@ -123,9 +123,9 @@ func TestWatchModel_ChangeGateUnavailableCutoverCanBeRetried(t *testing.T) {
 	assert.Contains(t, m.View().Content, "could not check the freezes, so nothing started")
 }
 
-// Any other cutover error may mean the cutover is underway, so the watcher
-// keeps its cutover lock as before.
-func TestWatchModel_OtherCutoverErrorKeepsTheCutoverLock(t *testing.T) {
+// Any other cutover error shows its text and, since the polled state says
+// whether the cutover began, does not hold the watcher in its cutover lock.
+func TestWatchModel_OtherCutoverErrorShowsTheErrorAndReleasesTheCutoverLock(t *testing.T) {
 	original := callCutoverAPI
 	t.Cleanup(func() { callCutoverAPI = original })
 	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
@@ -134,7 +134,7 @@ func TestWatchModel_OtherCutoverErrorKeepsTheCutoverLock(t *testing.T) {
 
 	m := pressEnter(t, waitingWatchModel(state.Apply.WaitingForCutover))
 
-	assert.True(t, m.cutoverTriggered)
+	assert.False(t, m.cutoverTriggered)
 	assert.Empty(t, m.changeGateAnswer)
 	assert.Equal(t, "connection reset", m.errorMsg)
 }

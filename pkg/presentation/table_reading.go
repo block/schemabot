@@ -33,7 +33,11 @@ type TableFacts struct {
 	ChecksumRowsTotal   int64
 	Throttled           bool
 	ThrottleReason      string
-	BuildWork           apitypes.BuildWork
+	// ThrottleGroups groups a sharded table's held-back shards by signal
+	// (GroupThrottledParts), so its notes name each signal once with the
+	// shards it holds back. Empty for a table that is not sharded.
+	ThrottleGroups []ThrottleGroup
+	BuildWork      apitypes.BuildWork
 	// ShardsReporting and ShardsTotal describe a sharded table whose row
 	// figures cover only the shards that have reported a total. Both are zero
 	// when the figures cover the whole table.
@@ -139,9 +143,7 @@ func ReadInFlightTable(f TableFacts) TableReading {
 		r = readRunning(f)
 	}
 	r.Throttled = f.Throttled
-	if note, ok := ThrottleNote(f); ok {
-		r.Details = append(r.Details, note)
-	}
+	r.Details = append(r.Details, ThrottleNotes(f)...)
 	return r
 }
 
@@ -303,19 +305,4 @@ func ShardCoverageSuffix(f TableFacts) string {
 		return ""
 	}
 	return fmt.Sprintf(" (%d of %d shards)", f.ShardsReporting, f.ShardsTotal)
-}
-
-// ThrottleNote explains a throttled label with the engine's reason. The raw
-// reason names the engine signal; the tip says what the pause protects. A
-// reason whose signal has no tip reads alone, so a new engine signal shows as
-// raw text rather than a wrong explanation. A throttle with no reason has no
-// note, and the label's annotation stands alone.
-func ThrottleNote(f TableFacts) (TableDetail, bool) {
-	if !f.Throttled || f.ThrottleReason == "" {
-		return TableDetail{}, false
-	}
-	if tip := ui.ThrottleTip(f.ThrottleReason); tip != "" {
-		return TableDetail{Text: "Throttled: " + f.ThrottleReason + " · " + tip, Note: true, DocsURL: ui.MySQLThrottleDocURL}, true
-	}
-	return TableDetail{Text: "Throttled: " + f.ThrottleReason, Note: true}, true
 }

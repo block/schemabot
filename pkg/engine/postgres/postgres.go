@@ -33,6 +33,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
@@ -41,6 +42,10 @@ import (
 
 // Engine implements engine.Engine for PostgreSQL databases.
 type Engine struct {
+	// ServerQuarantine lists, restores and expires the copies in the
+	// quarantine of the database behind a target.
+	*pendingdrops.ServerQuarantine
+
 	mu              sync.Mutex
 	wg              sync.WaitGroup
 	pullDatabase    string
@@ -219,6 +224,7 @@ func NewWithOptions(tableSizeLimit int64, concurrentIndexMaxDuration time.Durati
 		concurrentIndexMaxDuration = MaxConcurrentIndexMaxDuration
 	}
 	return &Engine{
+		ServerQuarantine:           pendingdrops.NewPostgresServerQuarantine(postgresServer{}, slog.Default()),
 		tableSizeLimit:             tableSizeLimit,
 		optimisticApplyCeiling:     optimisticApplyCeiling,
 		concurrentIndexMaxDuration: concurrentIndexMaxDuration,
@@ -263,11 +269,17 @@ func (e *Engine) WithTableOwner(owner string) *Engine {
 
 // WithPendingDrops makes a planned DROP TABLE move the table into a
 // quarantine schema of its own, recorded in the target's quarantine log,
-// instead of dropping it, so it stays recoverable until the pending drops
-// cleaner removes it. Off, the table is dropped.
+// instead of dropping it, so it stays recoverable until the control plane
+// drops it after the retention period. Off, the table is dropped.
 func (e *Engine) WithPendingDrops(enabled bool) *Engine {
 	e.pendingDrops = enabled
 	return e
+}
+
+// PendingDrops reports whether a planned DROP TABLE quarantines the table
+// rather than dropping it (WithPendingDrops), for wiring verification.
+func (e *Engine) PendingDrops() bool {
+	return e.pendingDrops
 }
 
 // TableSizeLimit exposes the native-safe ceiling for wiring verification and observability.
@@ -313,7 +325,24 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	if err != nil {
 		return nil, databaseCodeRefusal(req.Database, err)
 	}
+	if e.pendingDrops {
+		sayDropsKeepTheirRows(result)
+	}
 	return result, nil
+}
+
+// sayDropsKeepTheirRows rewrites the reason each planned DROP TABLE gives
+// for being unsafe, for an engine whose drops move the table into the
+// quarantine rather than dropping it: its rows are kept, not deleted.
+func sayDropsKeepTheirRows(result *engine.PlanResult) {
+	for i := range result.Changes {
+		for j := range result.Changes[i].TableChanges {
+			change := &result.Changes[i].TableChanges[j]
+			if change.Operation == ddl.StatementDropTable && change.IsUnsafe {
+				change.UnsafeReason = tableDropReason(change.Table, true)
+			}
+		}
+	}
 }
 
 // openTargetPool opens the pg-sprite pool one engine operation runs on.
@@ -1977,8 +2006,17 @@ func undeclaredTableDrop(namespace, table string, parser ddl.StatementParser) (e
 		Operation:    operation,
 		DDL:          sql,
 		IsUnsafe:     true,
-		UnsafeReason: sanitizeReasonText(fmt.Sprintf("statement drops table %s: every row in it is deleted, and reverting the schema file creates the table again empty", quoteName(table))),
+		UnsafeReason: tableDropReason(table, false),
 	}, nil
+}
+
+// tableDropReason says why dropping table is unsafe. A quarantined drop
+// keeps the rows for its retention, and a plain one deletes them.
+func tableDropReason(table string, quarantined bool) string {
+	if quarantined {
+		return sanitizeReasonText(fmt.Sprintf("statement drops table %s: the application loses the table at once, and its rows are kept in quarantine, where they can be restored until its retention ends", quoteName(table)))
+	}
+	return sanitizeReasonText(fmt.Sprintf("statement drops table %s: every row in it is deleted, and reverting the schema file creates the table again empty", quoteName(table)))
 }
 
 func hasExecutableChanges(changes []engine.TableChange) bool {

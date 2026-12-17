@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,12 +20,12 @@ import (
 	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/engine/spirit"
 	"github.com/block/schemabot/pkg/inventory"
-	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // TestServerConfig_OnFailure verifies the rollout-continuation resolver: it
@@ -5548,34 +5546,24 @@ func TestPendingDropsConfig(t *testing.T) {
 	t.Run("disabled by default", func(t *testing.T) {
 		cfg := ServerConfig{}
 		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupOff, cfg.PendingDropsExpiry())
 	})
 
-	t.Run("explicit enable turns on the quarantine and its cleaner together", func(t *testing.T) {
+	t.Run("explicit enable turns on the quarantine and its expiry together", func(t *testing.T) {
 		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true)}}
 		assert.True(t, cfg.PendingDropsEnabled())
-		assert.True(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupDrops, cfg.PendingDropsExpiry())
 	})
 
 	t.Run("explicit disable", func(t *testing.T) {
 		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(false)}}
 		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupOff, cfg.PendingDropsExpiry())
 	})
 
-	t.Run("cleanup can be disabled without disabling quarantine", func(t *testing.T) {
-		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true), CleanupEnabled: boolPtr(false)}}
-		assert.True(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
-	})
-
-	t.Run("cleanup stays off when only the cleaner is enabled", func(t *testing.T) {
-		// Enabling the cleaner without the quarantine would start a reaper for a
-		// deployment that writes no quarantined tables of its own, which is how
-		// one deployment ends up sweeping another's targets.
-		cfg := ServerConfig{PendingDrops: PendingDropsConfig{CleanupEnabled: boolPtr(true)}}
-		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+	t.Run("dry run keeps expired copies", func(t *testing.T) {
+		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true), DryRun: true}}
+		assert.Equal(t, tern.PendingDropsCleanupDryRun, cfg.PendingDropsExpiry())
 	})
 
 	t.Run("default retention", func(t *testing.T) {
@@ -5598,10 +5586,24 @@ func TestPendingDropsConfig(t *testing.T) {
 		assert.ErrorContains(t, err, "pending_drops.retention")
 	})
 
-	t.Run("non-positive retention rejected", func(t *testing.T) {
-		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Retention: "-1h"}}
-		_, err := cfg.PendingDropsRetention()
-		assert.ErrorContains(t, err, "must be positive")
+	t.Run("retention below the minimum rejected", func(t *testing.T) {
+		for _, retention := range []string{"-1h", "0s", "59s"} {
+			cfg := ServerConfig{PendingDrops: PendingDropsConfig{Retention: retention}}
+			_, err := cfg.PendingDropsRetention()
+			assert.ErrorContains(t, err, "pending_drops.retention must be at least 1m0s, got \""+retention+"\"", "retention %s", retention)
+		}
+	})
+
+	t.Run("minimum retention accepted", func(t *testing.T) {
+		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Retention: "1m"}}
+		retention, err := cfg.PendingDropsRetention()
+		require.NoError(t, err)
+		assert.Equal(t, time.Minute, retention)
+	})
+
+	t.Run("minimum retention is one minute and no shorter than the poll", func(t *testing.T) {
+		assert.Equal(t, time.Minute, MinPendingDropsRetention, "raising the minimum rejects retentions deployments already run with, so it needs an upgrade note")
+		assert.LessOrEqual(t, PendingDropsClaimInterval, MinPendingDropsRetention, "a retention shorter than the poll expires no copy sooner")
 	})
 
 	t.Run("validate rejects invalid retention", func(t *testing.T) {
@@ -6065,34 +6067,6 @@ func TestCLINameConfig(t *testing.T) {
 			assert.ErrorContains(t, cfg.Validate(), tc.error)
 		})
 	}
-}
-
-func TestPendingDropsTargetsResolveEachPass(t *testing.T) {
-	dsnPath := filepath.Join(t.TempDir(), "target.dsn")
-	cfg := &ServerConfig{
-		Databases: map[string]DatabaseConfig{
-			"mydb": {
-				Type: storage.DatabaseTypeMySQL,
-				Environments: map[string]EnvironmentConfig{
-					"staging": {DSN: "file:" + dsnPath},
-				},
-			},
-		},
-	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := New(nil, cfg, nil, logger)
-
-	targets, unresolved := svc.pendingDropsTargets(t.Context())
-	assert.Empty(t, targets)
-	assert.Equal(t, 1, unresolved)
-
-	dsn := "root:testpassword@tcp(127.0.0.1:3306)/testdb?timeout=1s"
-	require.NoError(t, os.WriteFile(dsnPath, []byte(dsn), 0o600))
-
-	targets, unresolved = svc.pendingDropsTargets(t.Context())
-	require.Len(t, targets, 1)
-	assert.Equal(t, 0, unresolved)
-	assert.Equal(t, pendingdrops.Target{Database: "mydb", Environment: "staging", DSN: dsn, Locker: namedlock.MySQL{}}, targets[0])
 }
 
 func TestSchemaDirHintsForRepo(t *testing.T) {
@@ -7218,4 +7192,39 @@ func TestResolvePreviousWebhookSecretsRefuseAnEmptyConfiguredValue(t *testing.T)
 	secret, err = set.ResolvePreviousRepoWebhookSecret()
 	require.NoError(t, err)
 	assert.Equal(t, "old-repo", secret)
+}
+
+// The retired pending_drops.cleanup_enabled once kept a deployment from
+// dropping any copy. Set to false where expiry drops, startup refuses the
+// config rather than drop copies the operator chose to keep. Where nothing
+// would be dropped, or where it is true, the key is ignored.
+func TestRetiredCleanupEnabledFailsStartupOnlyWhereItKeptCopies(t *testing.T) {
+	config := func(pendingDrops PendingDropsConfig) ServerConfig {
+		return ServerConfig{
+			Databases: map[string]DatabaseConfig{
+				"orders": {
+					Type:         storage.DatabaseTypeMySQL,
+					Environments: map[string]EnvironmentConfig{"staging": {DSN: "root:pass@tcp(localhost:3306)/orders"}},
+				},
+			},
+			PendingDrops: pendingDrops,
+		}
+	}
+
+	refused := config(PendingDropsConfig{Enabled: new(true), CleanupEnabled: new(false)})
+	err := refused.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pending_drops.cleanup_enabled is false")
+	assert.Contains(t, err.Error(), "set pending_drops.dry_run to true")
+	assert.Contains(t, err.Error(), "set pending_drops.enabled to false")
+
+	for name, pendingDrops := range map[string]PendingDropsConfig{
+		"dry run keeps every copy":  {Enabled: new(true), DryRun: true, CleanupEnabled: new(false)},
+		"the quarantine is off":     {Enabled: new(false), CleanupEnabled: new(false)},
+		"the quarantine is not set": {CleanupEnabled: new(false)},
+		"cleanup was on":            {Enabled: new(true), CleanupEnabled: new(true)},
+	} {
+		cfg := config(pendingDrops)
+		assert.NoError(t, cfg.Validate(), name)
+	}
 }

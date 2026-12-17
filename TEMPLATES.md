@@ -6874,6 +6874,24 @@ schemabot apply -e production
 </details>
 
 <details>
+<summary><a name="apply-blocked-by-prior-env-not-yet-on-latest-commit"></a><strong>Apply Blocked By Prior Env (Not Yet On Latest Commit)</strong></summary>
+
+
+## ⏳ Apply Blocked — Production
+
+**Database**: `testapp`
+
+The `SchemaBot (staging)` check last ran on commit `0123456`. It has not run on the latest commit `abcdef1` yet. SchemaBot runs it again after every push.
+
+Wait for the `SchemaBot (staging)` check on `abcdef1` to finish. Then retry:
+```
+schemabot apply -e production
+```
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
 <summary><a name="apply-blocked-by-prior-env-stopped"></a><strong>Apply Blocked By Prior Env (Stopped)</strong></summary>
 
 
@@ -8031,7 +8049,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 step 2 of 3 · `CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON public.users (last_seen_at)`
 
-📊 1/3 complete · 1 running (10%) · 1 queued
+📊 1/3 complete · 1 running (10.42%) · 1 queued
 
 **Schema `public`**
 
@@ -9778,6 +9796,38 @@ ALTER TABLE `audit_logs`
 ALTER TABLE `notifications`
     ADD INDEX `idx_user_status`(`user_id`, `status`);
 ```
+
+</details>
+
+</details>
+
+<details>
+<summary><a name="summary-completed-dropped-table-kept-in-quarantine"></a><strong>Summary: Completed, Dropped Table Kept In Quarantine</strong></summary>
+
+
+## ✅ Schema Change Applied — Staging
+
+**Database**: `testapp`
+
+
+> Applied successfully — your schema changes are live!
+
+<details><summary>Apply details (2 tables)</summary>
+
+_Apply ID: `apply-a1b2c3d4e5f6`_
+
+
+**`orders`**
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
+```
+
+**`legacy_sessions`**
+```sql
+DROP TABLE `legacy_sessions`;
+```
+_Kept in quarantine until 2026-03-22 14:30 UTC. Restore it with `schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging`._
 
 </details>
 
@@ -12088,13 +12138,13 @@ ESC detach • s stop
 
 ```
 
-2 active schema changes
+2 active applies
 
   APPLY ID      DATABASE   ENV         STATE                STARTED         SOURCE
   apply_abc123  orders-db  staging     Running              15 minutes ago  https://github.com/acme/shop/pull/412
   apply_def456  users-db   production  Waiting for cutover  45 minutes ago  cli:jdoe
 
-Recent schema changes
+Recent applies
 44 total: 41 Completed · 2 Failed · 1 Stopped
 
   APPLY ID      DATABASE    ENV      STATE      STARTED      SOURCE
@@ -12102,14 +12152,14 @@ Recent schema changes
   apply_jkl012  orders-db   staging  Completed  3 hours ago  https://github.com/acme/shop/pull/415
   apply_mno345  billing-db  staging  Failed     5 hours ago  cli:jdoe
 
-Showing the 3 most recent schema changes. Use --limit N to show more.
+Showing the 3 most recent applies. Use --limit N to show more.
 Use 'schemabot status <apply_id>' to view details
 
 Nothing active:
 
-No active schema changes
+No active applies
 
-Recent schema changes
+Recent applies
 2 total: 1 Completed · 1 Failed
 
   APPLY ID      DATABASE    ENV      STATE      STARTED      SOURCE
@@ -12120,36 +12170,36 @@ Use 'schemabot status <apply_id>' to view details
 
 No applies at all:
 
-No recent schema changes
+No recent applies
 
 More finished applies than the server's cap:
 
-2 active schema changes
+2 active applies
 
   APPLY ID      DATABASE   ENV         STATE                STARTED         SOURCE
   apply_abc123  orders-db  staging     Running              15 minutes ago  https://github.com/acme/shop/pull/412
   apply_def456  users-db   production  Waiting for cutover  45 minutes ago  cli:jdoe
 
-Recent schema changes
+Recent applies
 44 total: 41 Completed · 2 Failed · 1 Stopped
 
   APPLY ID      DATABASE    ENV      STATE      STARTED      SOURCE
   apply_jkl012  orders-db   staging  Completed  3 hours ago  https://github.com/acme/shop/pull/415
   apply_mno345  billing-db  staging  Failed     5 hours ago  cli:jdoe
 
-Showing the 2 most recent schema changes. Add --after apply_mno345 for the next 2.
+Showing the 2 most recent applies. Add --after apply_mno345 for the next 2.
 Use 'schemabot status <apply_id>' to view details
 
 The next page, reached with --after apply_mno345, lists only finished applies:
 
-Recent schema changes
+Recent applies
 44 total: 41 Completed · 2 Failed · 1 Stopped
 
   APPLY ID      DATABASE    ENV      STATE      STARTED      SOURCE
   apply_pqr678  orders-db   staging  Completed  7 hours ago  https://github.com/acme/shop/pull/409
   apply_stu901  billing-db  staging  Failed     9 hours ago  cli:jdoe
 
-Showing 2 more schema changes. Add --after apply_stu901 for the next 2.
+Showing 2 more applies. Add --after apply_stu901 for the next 2.
 Use 'schemabot status <apply_id>' to view details
 
 ```
@@ -12160,34 +12210,34 @@ Use 'schemabot status <apply_id>' to view details
 
 ```
 
-1 active schema change
+1 active apply
 
   APPLY ID              EXTERNAL APPLY ID         EXTERNAL OP ID         DATABASE   ENV         STATE                STARTED        SOURCE
   apply-multi-a1b2c3d4  remote-apply-us-east-001  remote-op-us-east-001  orders-db  production  Waiting for cutover  8 minutes ago  https://github.com/acme/shop/pull/412
 
-No recent finished schema changes
+No recent finished applies
 
 Use 'schemabot status <apply_id>' to view details
 
 Multiple matching operations:
 
-1 active schema change
+1 active apply
 
   APPLY ID                EXTERNAL APPLY ID         DATABASE      ENV         STATE    STARTED        SOURCE
   apply-sharded-d5e6f7g8  remote-apply-us-east-002  inventory-db  production  Running  4 minutes ago  https://github.com/acme/shop/pull/412
 
-No recent finished schema changes
+No recent finished applies
 
 Use 'schemabot status <apply_id>' to view details
 
 No data-plane apply id recorded:
 
-1 active schema change
+1 active apply
 
   APPLY ID                DATABASE     ENV         STATE    STARTED       SOURCE
   apply-pending-l3m4n5o6  payments-db  production  Pending  1 minute ago  https://github.com/acme/shop/pull/412
 
-No recent finished schema changes
+No recent finished applies
 
 Use 'schemabot status <apply_id>' to view details
 
@@ -15313,8 +15363,7 @@ Retry-After: 1
 
 ```
 
-Pending drops on the server for orders (staging): 2 quarantined tables
-The quarantine belongs to the server, so it can hold other databases' tables.
+Pending drops on the server that hosts orders (staging): 2 quarantined tables
 
   20260115133000000_refunds
     ID:          drop-3e9b0c7d21a4f586
@@ -15327,7 +15376,7 @@ The quarantine belongs to the server, so it can hold other databases' tables.
   20260108123000000__line_items_new
     Source:      not recorded
     Quarantined: 7 days ago
-    Expires:     due now (2026-01-15 12:30 UTC). The cleaner drops it on its next pass.
+    Expires:     retention ended 2026-01-15 12:30 UTC. This deployment does not drop it, so drop it by hand when you no longer need it.
     Size:        ~0 rows, ~16.4 KB
 
 
@@ -15339,8 +15388,8 @@ The quarantine belongs to the server, so it can hold other databases' tables.
 
 ```
 
-Pending drops on the servers for orders (staging)
-The quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.
+Pending drops on the servers that host orders (staging)
+Targets on the same server list the same tables, so a table listed under two targets is one copy.
 
 Target default/orders-eu: 1 quarantined table
 
@@ -15367,11 +15416,32 @@ Target default/orders-us: 1 quarantined table
 </details>
 
 <details>
+<summary><a name="a-copy-other-objects-keep"></a><strong>A Copy Other Objects Keep</strong></summary>
+
+```
+
+Pending drops on the server that hosts orders (staging): 1 quarantined table
+
+  _pending_drops_20260108123000000_refunds.refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      public.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 7 days ago
+    Expires:     retention ended 2026-01-15 12:30 UTC. The objects below keep it. Remove them, and the next attempt, at 2026-01-15 14:34 UTC, drops it.
+    Kept by:     view public.refund_totals, which depends on it
+                 table _pending_drops_20260108123000000_refunds.scratch, which shares its quarantine namespace
+    Size:        ~48.2k rows, ~9.4 MB
+
+
+```
+</details>
+
+<details>
 <summary><a name="nothing-quarantined-quarantine-off"></a><strong>Nothing Quarantined, Quarantine Off</strong></summary>
 
 ```
 
-No quarantined tables on the server for orders (staging).
+No quarantined tables on the server that hosts orders (staging).
 Pending drops is off, so DROP TABLE runs as written.
 
 ```
