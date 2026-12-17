@@ -227,6 +227,7 @@ func planSummaryFromStorage(plan *storage.Plan) *apitypes.PlanSummaryResponse {
 		PullRequest:  plan.PullRequest,
 		HeadSHA:      plan.HeadSHA,
 		CreatedAt:    plan.CreatedAt,
+		RestoreCount: len(plan.Restores()),
 	}
 	if len(plan.NarrowedToShards) > 0 {
 		countNarrowedPlanChanges(summary, PlanContentFromStorage(plan))
@@ -375,6 +376,9 @@ func PlanContentFromStorage(plan *storage.Plan) *apitypes.PlanResponse {
 		}
 		resp.Shards = append(resp.Shards, apiShard)
 	}
+	// A rollback plan's restores are work its apply runs, so the stored plan
+	// shows them as the fresh rollback plan did.
+	resp.RollbackRestores = rollbackRestores(plan.Restores()).response()
 	resp.KeepNarrowedShards()
 	return resp
 }

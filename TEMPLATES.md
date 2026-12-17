@@ -8049,7 +8049,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 step 2 of 3 · `CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON public.users (last_seen_at)`
 
-📊 1/3 complete · 1 running (10%) · 1 queued
+📊 1/3 complete · 1 running (10.42%) · 1 queued
 
 **Schema `public`**
 

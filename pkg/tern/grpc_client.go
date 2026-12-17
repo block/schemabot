@@ -154,6 +154,10 @@ type GRPCClient struct {
 	storage           storage.Storage // SchemaBot's storage for apply/task management
 	logger            *slog.Logger    // base logger; drives bind apply identity via applyLogger
 
+	// closeOnce makes Close run once; closeErr is what it returned.
+	closeOnce sync.Once
+	closeErr  error
+
 	// Observer support — same pattern as LocalClient.
 	// For GRPCClient, the observer is notified by the local progress poller,
 	// not by the remote engine.
@@ -469,14 +473,20 @@ func (c *GRPCClient) SetObserver(applyID int64, observer ProgressObserver) {
 	}
 }
 
-// Close stops batching progress polls and closes the gRPC connection.
+// Close stops batching progress polls and closes the gRPC connection. It is
+// safe to call more than once, such as by a wrapper that closes the client it
+// wraps and by the owner that closes the client itself. Every call returns the
+// first call's result.
 func (c *GRPCClient) Close() error {
-	c.progressBatches.close()
-	err := c.conn.Close()
-	if c.guardedPlanConn != nil {
-		err = errors.Join(err, c.guardedPlanConn.Close())
-	}
-	return err
+	c.closeOnce.Do(func() {
+		c.progressBatches.close()
+		err := c.conn.Close()
+		if c.guardedPlanConn != nil {
+			err = errors.Join(err, c.guardedPlanConn.Close())
+		}
+		c.closeErr = err
+	})
+	return c.closeErr
 }
 
 func (c *GRPCClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {

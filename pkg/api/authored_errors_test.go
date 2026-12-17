@@ -147,6 +147,7 @@ var unmarkedErrorTypes = map[string]string{
 	"RepoGitHubAppNotConfiguredError": "answers a webhook delivery or a webhook operator request, which names it in a message of its own",
 	"controlOperationHTTPError":       "answers a control request",
 	"pendingDropRestoreRefusal":       "answers a pending drop restore",
+	"rollbackRestoresKeptError":       "answers an apply",
 	"configError":                     "stops server startup on a bad config",
 }
 
