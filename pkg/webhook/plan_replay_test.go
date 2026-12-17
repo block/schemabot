@@ -3,6 +3,7 @@ package webhook
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -377,4 +378,24 @@ func TestReplayPlanComment_ListsIgnoredNamespacesFromTheOptions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, body, "ledger_archive")
+}
+
+// lintResponses is a member's findings as its plan reports them, the inverse
+// of lintViolationsToProto.
+func lintResponses(findings []*ternv1.LintViolation) []*apitypes.LintViolationResponse {
+	out := make([]*apitypes.LintViolationResponse, 0, len(findings))
+	for _, v := range findings {
+		out = append(out, &apitypes.LintViolationResponse{
+			Message:    v.GetMessage(),
+			Table:      v.GetTable(),
+			Column:     v.GetColumn(),
+			Linter:     v.GetLinter(),
+			Severity:   v.GetSeverity(),
+			FixType:    v.GetFixType(),
+			Suggestion: v.GetSuggestion(),
+			Context:    maps.Clone(v.GetContext()),
+			Namespace:  v.GetNamespace(),
+		})
+	}
+	return out
 }
