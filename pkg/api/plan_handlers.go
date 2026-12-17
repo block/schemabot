@@ -2587,6 +2587,10 @@ func (e *applyPlanError) LogAttrs() []any {
 // invariants still apply: the plan must exist, match the requested
 // environment, and carry stored routing metadata, and storage still enforces
 // one active apply per target.
+//
+// Keep in sync with AZ-14 in docs/invariants.md: no HTTP or webhook handler
+// may call this, and TestEnqueueAuthorizedApplyHasNoInRepositoryCaller fails
+// on any caller in this repository that is not listed with its reason.
 func (s *Service) EnqueueAuthorizedApply(ctx context.Context, req ApplyRequest) (*apitypes.ApplyResponse, int64, error) {
 	ctx, span := otel.Tracer("schemabot").Start(ctx, "EnqueueAuthorizedApply",
 		trace.WithAttributes(
