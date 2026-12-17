@@ -16,8 +16,8 @@ import (
 )
 
 // The CLI's progress for an apply served from storage and the PR comment's
-// progress both start from the same stored task, each through its own mapping
-// to its own row type. A progress fact the driver saved has to reach both
+// progress both read a stored task through the row the progress API serves;
+// the comment then converts that row to its own type. A progress fact the driver saved has to reach both
 // surfaces with the same value, or the CLI and the PR comment disagree about
 // one table (UX-7). Both rows are spelled out here, including the facts the two
 // types name differently, and every comment field is either checked or named as
