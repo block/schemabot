@@ -54,7 +54,7 @@ embedding seam is the same server in pieces, so the host owns the listeners and 
 `ServerConfig` carries all the configuration. `api.LoadServerConfig` reads it from
 `SCHEMABOT_CONFIG` or `SCHEMABOT_CONFIG_FILE`, and `api.ParseServerConfig` parses YAML you
 already hold. The keys are the ones in [Configuration](configuration.md). A host that serves the
-data plane needs no `github` block ([AV-1](invariants.md#av-1-schema-changes-run-without-github)).
+data plane needs no `github` block (AV-1 in the [safety invariants](invariants.md)).
 
 ### Options
 
