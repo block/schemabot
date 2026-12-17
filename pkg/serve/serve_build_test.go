@@ -544,6 +544,62 @@ func TestBuildWebhookRuntimeGitHubAppID(t *testing.T) {
 	})
 }
 
+// startupFinderCountingApplies counts the terminal outcome finders a startup
+// pass asks storage for. Every finder comes back empty.
+type startupFinderCountingApplies struct {
+	storage.ApplyStore
+	missingSummary, inProgress, unpublished int
+}
+
+func (s *startupFinderCountingApplies) FindMissingSummaryComment(context.Context, time.Duration, int) ([]*storage.Apply, error) {
+	s.missingSummary++
+	return nil, nil
+}
+
+func (s *startupFinderCountingApplies) FindTerminalWithInProgressCheck(context.Context, int) ([]*storage.Apply, error) {
+	s.inProgress++
+	return nil, nil
+}
+
+func (s *startupFinderCountingApplies) FindTerminalWithUnpublishedCheck(context.Context, time.Duration, int64, int) ([]*storage.Apply, error) {
+	s.unpublished++
+	return nil, nil
+}
+
+type startupFinderCountingStorage struct {
+	storage.Storage
+	applies *startupFinderCountingApplies
+}
+
+func (s *startupFinderCountingStorage) Applies() storage.ApplyStore { return s.applies }
+
+// Every replica of a rolling deploy runs the startup repair within seconds of
+// the others, in single-App and in multi-App mode. The repair it is wired with
+// posts missing summaries and completes in-progress checks, and leaves the
+// republish of unpublished outcomes to the webhook reconcile pass.
+func TestBuildWebhookRuntimeStartupRepairLeavesUnpublishedOutcomesToTheReconcilePass(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	for name, cfg := range map[string]*api.ServerConfig{
+		"single App": {GitHub: api.GitHubConfig{AppID: "123", PrivateKey: "some-key", WebhookSecret: "secret"}},
+		"multi App":  {Apps: map[string]api.GitHubAppConfig{"a": {AppID: "1001", PrivateKey: "k", WebhookSecret: "s"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := mysqlstore.New(nil)
+			applies := &startupFinderCountingApplies{ApplyStore: store.Applies()}
+			svc := api.New(&startupFinderCountingStorage{Storage: store, applies: applies}, cfg, nil, logger)
+			runtime, err := buildWebhookRuntime(cfg, svc, logger)
+			require.NoError(t, err)
+			require.NotNil(t, runtime.reconcileTerminalApplyOutcomes, "the runtime runs a startup repair")
+
+			runtime.reconcileTerminalApplyOutcomes(t.Context())
+
+			assert.Equal(t, 1, applies.missingSummary, "the startup repair posts missing summaries")
+			assert.Equal(t, 1, applies.inProgress, "the startup repair completes in-progress checks")
+			assert.Zero(t, applies.unpublished, "the startup repair leaves unpublished outcomes to the reconcile pass")
+		})
+	}
+}
+
 // A server with GitHub App credentials but an empty webhook secret could never
 // prove a delivery came from GitHub, so it refuses to start in single-App and
 // in multi-App mode rather than serving the webhook endpoint unverified.

@@ -65,11 +65,11 @@ func TestWriteStatusListHasMoreFooter(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "Recent schema changes")
+	assert.Contains(t, output, "Recent applies")
 	assert.Contains(t, output, "apply-example")
 	assert.Contains(t, output, "STARTED")
 	assert.NotContains(t, output, "DURATION")
-	assert.Contains(t, output, "Showing the 20 most recent schema changes. Use --limit N to show more.")
+	assert.Contains(t, output, "Showing the 20 most recent applies. Use --limit N to show more.")
 	assert.Contains(t, output, "Use 'schemabot status <apply_id>' to view details")
 }
 
@@ -88,17 +88,17 @@ func TestWriteStatusListHasMoreFooterAtMaxLimit(t *testing.T) {
 		}},
 	}
 	first := captureStdout(t, func() { WriteStatusList(page) })
-	assert.Contains(t, first, "Showing the 1000 most recent schema changes. Add --after apply-example for the next 1000.")
+	assert.Contains(t, first, "Showing the 1000 most recent applies. Add --after apply-example for the next 1000.")
 	assert.NotContains(t, first, "Use --limit N to show more.")
 
 	page.After = "apply-previous"
 	continued := captureStdout(t, func() { WriteStatusList(page) })
-	assert.Contains(t, continued, "Showing 1 more schema changes. Add --after apply-example for the next 1000.")
+	assert.Contains(t, continued, "Showing 1 more apply. Add --after apply-example for the next 1000.")
 
 	page.FailuresOnly = true
 	page.Applies[0].State = state.Apply.Failed
 	failed := captureStdout(t, func() { WriteStatusList(page) })
-	assert.Contains(t, failed, "Showing 1 more failed schema changes. Add --after apply-example for the next 1000.")
+	assert.Contains(t, failed, "Showing 1 more failed apply. Add --after apply-example for the next 1000.")
 }
 
 // An empty page reached with --after means nothing is older than the apply it
@@ -107,13 +107,13 @@ func TestWriteStatusListEmptyContinuedPage(t *testing.T) {
 	output := captureStdout(t, func() {
 		WriteStatusList(StatusListData{Sectioned: true, Limit: 20, Last: "24h", After: "apply-oldest"})
 	})
-	assert.Contains(t, output, "No schema changes older than apply-oldest updated in the last 24h")
-	assert.NotContains(t, output, "No recent schema changes")
+	assert.Contains(t, output, "No applies older than apply-oldest updated in the last 24h")
+	assert.NotContains(t, output, "No recent applies")
 
 	failed := captureStdout(t, func() {
 		WriteStatusList(StatusListData{FailuresOnly: true, Limit: 20, After: "apply-oldest"})
 	})
-	assert.Contains(t, failed, "No failed schema changes older than apply-oldest")
+	assert.Contains(t, failed, "No failed applies older than apply-oldest")
 }
 
 func TestWriteStatusListStateSummary(t *testing.T) {
@@ -173,7 +173,7 @@ func TestWriteStatusListEmptyWithStateFilter(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "No recent schema changes in state Running")
+	assert.Contains(t, output, "No recent applies in state Running")
 }
 
 func TestWriteStatusListNoStateSummaryWhenEmpty(t *testing.T) {
@@ -428,7 +428,7 @@ func TestWriteStatusListFailedOnly(t *testing.T) {
 		})
 	})
 
-	assert.Contains(t, output, "Recent failed schema changes")
+	assert.Contains(t, output, "Recent failed applies")
 	assert.Contains(t, output, "payments staging: Failed (github:alice; external_id=external-failed) [2026-05-28 11:00:03 UTC]")
 	assert.Contains(t, output, "billing production: Failed (https://github.com/acme/pay/pull/77; external_id=external-failed-pr) [2026-05-28 12:00:03 UTC]")
 	assert.Contains(t, output, "failed to apply schema change because duplicate column name 'status'")

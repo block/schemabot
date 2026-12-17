@@ -13,7 +13,7 @@ import (
 )
 
 func writeMultiDeploymentProgress(data ProgressData) {
-	model := presentation.Derive(presentation.ResumeClaimed(data.State, ProgressOperationsForPresentation(data.Operations, data.Tables, data.Released)))
+	model := DeriveRollout(data.State, data.Operations, data.Tables, data.Released)
 	model.OperationsAtOnce = data.MaxOperationsAtOnce
 	groups := model.Groups()
 	view := RolloutView{
@@ -50,6 +50,12 @@ func writeMultiDeploymentProgress(data ProgressData) {
 	fmt.Print(FormatThrottleReference(data.Tables))
 	fmt.Print(FormatRolloutFooter(view))
 	writeLeftConstraints(data, true)
+}
+
+// DeriveRollout projects the parsed operations of an apply in applyState into
+// its rollout, the one reading every CLI surface renders a rollout from.
+func DeriveRollout(applyState string, ops []ProgressOperation, tables []TableProgress, released bool) presentation.Apply {
+	return presentation.Derive(presentation.ResumeClaimed(applyState, ProgressOperationsForPresentation(ops, tables, released)))
 }
 
 // ProgressOperationsForPresentation maps the parsed progress operations to the

@@ -99,6 +99,7 @@ var unmarkedErrorTypes = map[string]string{
 	"rollbackConfirmLockHeldError":    "a transparent wrapper that renders the wrapped storage error verbatim; the terminal answer renders its fields through the lock-held template and never its text",
 	"unlockRejectionError":            "a transparent wrapper that renders the wrapped error verbatim, so the wrapped error is the one to mark",
 	"closedPRLiveReadError":           "Error embeds GitHub's answer to the live PR read, and the error only reaches the durable driver's logs and inbox row, never a PR surface",
+	"unplannedUnsafeTargetsError":     "the error only reaches the logs; the paused comment renders the targets it names through the unplanned-targets footer and never its text",
 }
 
 // Every type with an Error method either has AuthoredText or is listed in
