@@ -3,6 +3,7 @@ package webhook
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,38 @@ func TestRollbackPlanCommentRelatedGuidance(t *testing.T) {
 			} else {
 				assert.NotContains(t, out, "docs/mysql.md#choosing-a-primary-key")
 				assert.NotContains(t, out, "📖 **Related guidance:**")
+			}
+		})
+	}
+}
+
+// A rollback plan comment that never reached the PR completes the command only
+// when the pin was kept for an apply rollback-confirm already started. Every
+// other outcome stays retryable and carries the comment's failure, joined with
+// a withdrawal that failed so the error never claims a withdrawal that did not
+// happen.
+func TestRollbackPlanNotShownOutcome(t *testing.T) {
+	cause := errors.New("post plan comment: 502")
+	withdrawFailed := errors.New("withdraw pin: storage unavailable")
+	for _, tc := range []struct {
+		name        string
+		withdrawErr error
+		wantRetry   bool
+		wantErrs    []error
+	}{
+		{name: "pin withdrawn", withdrawErr: nil, wantRetry: true, wantErrs: []error{cause}},
+		{name: "withdrawal failed", withdrawErr: withdrawFailed, wantRetry: true, wantErrs: []error{cause, withdrawFailed}},
+		{name: "pin kept for a running rollback", withdrawErr: fmt.Errorf("withdraw pin: %w", storage.ErrRollbackPlanAlreadyApplied), wantRetry: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retry, err := rollbackPlanNotShownOutcome(cause, tc.withdrawErr)
+			assert.Equal(t, tc.wantRetry, retry)
+			if len(tc.wantErrs) == 0 {
+				assert.NoError(t, err)
+				return
+			}
+			for _, want := range tc.wantErrs {
+				assert.ErrorIs(t, err, want)
 			}
 		})
 	}

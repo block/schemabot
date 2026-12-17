@@ -2071,6 +2071,7 @@ var optionalCapabilityVerdicts = map[reflect.Type]bool{
 	reflect.TypeFor[engine.ShardKeyedPlanning]():              false,
 	reflect.TypeFor[engine.ShardSubsetApply]():                false,
 	reflect.TypeFor[engine.TargetDrainer]():                   false,
+	reflect.TypeFor[engine.PendingDropQuarantine]():           true,
 }
 
 // TestOptionalCapabilitySet checks the recorded verdicts against the engine's
