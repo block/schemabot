@@ -90,6 +90,9 @@ func TestCommand(t *testing.T) {
 	SetRoute(Flag{"--profile", "bad\nname"}, Flag{"--context", "west"})
 	assert.Equal(t, "acme schemabot progress apply-1 --context west", Command("progress", "apply-1"),
 		"a value with a control character has no shell spelling and is left out")
+	SetRoute(Flag{"--profile", "a\u202eb"}, Flag{"--context", "west"})
+	assert.Equal(t, "acme schemabot progress apply-1 --context west", Command("progress", "apply-1"),
+		"a value with a bidi control would print reordered, so it is left out")
 
 	SetRoute()
 	assert.Equal(t, "acme schemabot progress apply-1", Command("progress", "apply-1"), "an empty route clears it")

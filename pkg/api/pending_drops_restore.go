@@ -119,7 +119,7 @@ func (s *Service) writeRestoreError(w http.ResponseWriter, req apitypes.PendingD
 	case errors.Is(err, tern.ErrPendingDropsUnsupported):
 		s.logger.Warn("restore pending drop rejected for a database without the quarantine", attrs...)
 		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodePendingDropsUnsupported,
-			fmt.Sprintf("Database %s has no pending drops quarantine. Pending drops applies to MySQL databases only.", database))
+			fmt.Sprintf("Database %s does not quarantine dropped tables, because its engine has no pending drops quarantine. Nothing was restored.", database))
 	case errors.Is(err, tern.ErrPendingDropsUnimplemented), errors.Is(err, tern.ErrPendingDropRestoreUnimplemented):
 		s.logger.Warn("restore pending drop failed because a data plane predates it; nothing was restored", attrs...)
 		s.writeErrorCode(w, http.StatusNotImplemented, apitypes.ErrCodeDataPlaneOutdated,
@@ -135,23 +135,23 @@ func (s *Service) writeRestoreError(w http.ResponseWriter, req apitypes.PendingD
 // whose apply made it.
 //
 // The pending drops database belongs to a server, not to a SchemaBot database,
-// so the drop is looked for in the quarantine of every MySQL database the
+// so the drop is looked for in the quarantine of every database the
 // environment executes against. Routes with the same deployment and target
-// reach the same server, so that server is listed once. The database comes
+// reach the same server, so that server is listed once. A route whose engine
+// has no quarantine cannot hold the drop, so it is left out of the search. The database comes
 // from the apply the copies' records name, never from the caller or from where
 // a copy was listed, so the caller is authorized against the database that
-// owns the table. Any quarantine that cannot be read fails the search: a
-// partial search could find the copies of one database and miss those of the
-// database the drop belongs to.
+// owns the table. A quarantine that cannot be read fails the search when it
+// could hold copies of the drop: always when no copy was found, since the
+// drop may be there, and otherwise when it is a server of the drop's
+// database, since a restore that skipped it would restore only part of the
+// drop. A server only other databases execute against is left out.
 func (s *Service) findPendingDrop(ctx context.Context, environment, dropID string) (*pendingDrop, error) {
 	routes, err := s.pendingDropSearchRoutes(environment, dropID)
 	if err != nil {
 		return nil, err
 	}
-	listed, err := s.searchQuarantines(ctx, routes, environment, dropID)
-	if err != nil {
-		return nil, err
-	}
+	listed, failures := s.searchQuarantines(ctx, routes, environment, dropID)
 	recordedApplies := map[string]bool{}
 	for _, target := range listed {
 		for _, copied := range target.Copies {
@@ -163,6 +163,9 @@ func (s *Service) findPendingDrop(ctx context.Context, environment, dropID strin
 	s.logger.Info("looked up pending drop by ID",
 		"environment", environment, "drop_id", dropID, "servers_searched", len(routes), "recorded_applies", len(recordedApplies))
 	if len(recordedApplies) == 0 {
+		if err := s.failSearch(routes, failures, environment, dropID); err != nil {
+			return nil, err
+		}
 		return nil, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
 			"No quarantined table has ID %s in %s. Run 'schemabot pending-drops -d <database> -e %s' to list a database's pending drops.", dropID, environment, environment)
 	}
@@ -195,8 +198,66 @@ func (s *Service) findPendingDrop(ctx context.Context, environment, dropID strin
 	if storage.CanonicalKey(made.Environment) != environment {
 		drop.refusal = refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 			"%s was quarantined by apply %s in %s, not %s. Restore it with -e %s.", dropID, made.ApplyIdentifier, made.Environment, environment, made.Environment)
+		s.logUnreadQuarantines(routes, failures, environment, dropID)
+		return drop, nil
+	}
+	if err := s.failOnUnreadDropServers(routes, failures, *drop); err != nil {
+		return nil, err
 	}
 	return drop, nil
+}
+
+// failOnUnreadDropServers returns the search failure of a server drop's
+// database executes against, preferring one retrying will not clear, and logs
+// the failures of servers only other databases execute against, which cannot
+// hold the drop's copies.
+func (s *Service) failOnUnreadDropServers(routes []pendingDropSearchRoute, failures []error, drop pendingDrop) error {
+	if firstSearchFailure(failures) < 0 {
+		s.logger.Debug("every quarantine the pending drop search reached was read",
+			"database", drop.Database, "environment", drop.Environment, "drop_id", drop.DropID)
+		return nil
+	}
+	targets, err := s.config.ResolveDatabaseTargets(drop.Database, drop.Environment)
+	if err != nil {
+		return fmt.Errorf("resolve targets for %s/%s to check the unread quarantines of pending drop %s: %w", drop.Database, drop.Environment, drop.DropID, err)
+	}
+	dropServers := map[string]bool{}
+	for _, target := range targets {
+		dropServers[searchServerKey(target)] = true
+	}
+	ofDrop := make([]error, len(failures))
+	others := make([]error, len(failures))
+	for i, err := range failures {
+		if err == nil {
+			continue
+		}
+		if dropServers[searchServerKey(routes[i].target)] {
+			ofDrop[i] = err
+			continue
+		}
+		others[i] = err
+	}
+	s.logUnreadQuarantines(routes, others, drop.Environment, drop.DropID)
+	return s.failSearch(routes, ofDrop, drop.Environment, drop.DropID)
+}
+
+// logUnreadQuarantines logs each quarantine the search could not read that
+// the restore goes on without.
+func (s *Service) logUnreadQuarantines(routes []pendingDropSearchRoute, failures []error, environment, dropID string) {
+	for i, err := range failures {
+		if err == nil {
+			continue
+		}
+		s.logger.Warn("left a server out of the pending drop restore: its quarantine could not be read, and the drop's database does not execute against it",
+			"database", routes[i].database, "environment", environment, "deployment", routes[i].target.Deployment, "target", routes[i].target.Target,
+			"drop_id", dropID, "error", err)
+	}
+}
+
+// searchServerKey names the server a route reaches: routes with the same
+// deployment and target reach the same one.
+func searchServerKey(target routing.ExecutionTarget) string {
+	return target.Deployment + "/" + target.Target
 }
 
 // pendingDropSearchRoute is a server findPendingDrop reads the quarantine of,
@@ -206,8 +267,8 @@ type pendingDropSearchRoute struct {
 	target   routing.ExecutionTarget
 }
 
-// pendingDropSearchRoutes returns one route to each server the MySQL databases
-// of environment execute against. Routes with the same deployment and target
+// pendingDropSearchRoutes returns one route to each server the databases of
+// environment execute against. Routes with the same deployment and target
 // reach the same server, so that server is read once.
 func (s *Service) pendingDropSearchRoutes(environment, dropID string) ([]pendingDropSearchRoute, error) {
 	var routes []pendingDropSearchRoute
@@ -215,9 +276,6 @@ func (s *Service) pendingDropSearchRoutes(environment, dropID string) ([]pending
 	databases := s.config.DatabaseConfigs()
 	for _, database := range slices.Sorted(maps.Keys(databases)) {
 		dbConfig := databases[database]
-		if dbConfig.Type != storage.DatabaseTypeMySQL {
-			continue
-		}
 		if _, ok := dbConfig.Environments[environment]; !ok {
 			continue
 		}
@@ -226,7 +284,7 @@ func (s *Service) pendingDropSearchRoutes(environment, dropID string) ([]pending
 			return nil, fmt.Errorf("resolve targets for %s/%s to find pending drop %s: %w", database, environment, dropID, err)
 		}
 		for _, target := range targets {
-			server := target.Deployment + "/" + target.Target
+			server := searchServerKey(target)
 			if searched[server] {
 				s.logger.Debug("quarantine already searched through another database on the same route",
 					"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target, "drop_id", dropID)
@@ -240,21 +298,26 @@ func (s *Service) pendingDropSearchRoutes(environment, dropID string) ([]pending
 }
 
 // searchQuarantines lists the quarantine of every route, as many at once as a
-// list reads, and returns the listings in route order. Every route is read to
-// the end, so a failure is logged only for a quarantine that could not be
-// read. When some cannot be, the error is the same whichever answers first:
-// the first by route order that retrying will not clear, and otherwise the
-// first by route order.
-func (s *Service) searchQuarantines(ctx context.Context, routes []pendingDropSearchRoute, environment, dropID string) ([]apitypes.PendingDropsTarget, error) {
+// list reads, and returns the listings and the failures in route order. Every
+// route is read to the end, so the caller decides from all of them which
+// failures the drop cannot be found without.
+func (s *Service) searchQuarantines(ctx context.Context, routes []pendingDropSearchRoute, environment, dropID string) ([]apitypes.PendingDropsTarget, []error) {
 	listed := make([]apitypes.PendingDropsTarget, len(routes))
 	failures := make([]error, len(routes))
+	recorded := &recordedDrops{}
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, pendingDropsListConcurrency)
 	for i, route := range routes {
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			out, err := s.listTargetPendingDrops(ctx, route.database, environment, route.target)
+			out, err := s.listTargetPendingDrops(ctx, route.database, environment, route.target, recorded)
+			if errors.Is(err, tern.ErrPendingDropsUnsupported) {
+				s.logger.Debug("left a server out of the pending drop search: its engine has no quarantine",
+					"database", route.database, "environment", environment, "deployment", route.target.Deployment, "target", route.target.Target,
+					"drop_id", dropID)
+				return
+			}
 			if err != nil {
 				failures[i] = err
 				return
@@ -263,28 +326,42 @@ func (s *Service) searchQuarantines(ctx context.Context, routes []pendingDropSea
 		})
 	}
 	wg.Wait()
-	failed := -1
-	for i, err := range failures {
-		if err == nil {
-			continue
-		}
-		if !isRemoteDeploymentUnavailable(err) {
-			failed = i
-			break
-		}
-		if failed < 0 {
-			failed = i
-		}
+	return listed, failures
+}
+
+// failSearch returns the error of the failure firstSearchFailure picks, and
+// logs the others, or returns nil when none failed.
+func (s *Service) failSearch(routes []pendingDropSearchRoute, failures []error, environment, dropID string) error {
+	failed := firstSearchFailure(failures)
+	if failed < 0 {
+		return nil
 	}
 	for i, err := range failures {
 		if err != nil && i != failed {
 			s.logSearchFailure(routes[i], environment, dropID, err)
 		}
 	}
-	if failed >= 0 {
-		return nil, s.searchFailure(routes[failed], environment, dropID, failures[failed])
+	return s.searchFailure(routes[failed], environment, dropID, failures[failed])
+}
+
+// firstSearchFailure returns the index of the failure a search reports, or -1
+// when none failed. It is the same whichever route answers first: the first by
+// route order that retrying will not clear, and otherwise the first by route
+// order.
+func firstSearchFailure(failures []error) int {
+	failed := -1
+	for i, err := range failures {
+		if err == nil {
+			continue
+		}
+		if !isRemoteDeploymentUnavailable(err) {
+			return i
+		}
+		if failed < 0 {
+			failed = i
+		}
 	}
-	return listed, nil
+	return failed
 }
 
 // logSearchFailure logs a quarantine the search could not read.
@@ -357,11 +434,6 @@ func (s *Service) RestorePendingDrop(ctx context.Context, drop pendingDrop) (*ap
 		return nil, fmt.Errorf("database %s has no targets in %s", drop.Database, drop.Environment)
 	}
 	databaseType := targets[0].DatabaseType
-	for _, target := range targets {
-		if target.DatabaseType != storage.DatabaseTypeMySQL {
-			return nil, fmt.Errorf("restore pending drop on %s/%s target %q of type %s: %w", drop.Database, drop.Environment, target.Target, target.DatabaseType, tern.ErrPendingDropsUnsupported)
-		}
-	}
 
 	holdCtx, cancel := context.WithTimeout(ctx, pendingDropRestoreHoldTimeout)
 	defer cancel()
@@ -430,10 +502,10 @@ func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop,
 	// servers maps each server identity to the copies a target on it already
 	// covers, so a second target that reaches the same schemas restores them
 	// once.
-	servers := map[string][]string{}
+	servers := map[string][]*ternv1.PendingDropCopy{}
 	// restoredOn maps each server identity to the copies an earlier restore
 	// renamed back there, so two targets on one server report them once.
-	restoredOn := map[string][]string{}
+	restoredOn := map[string][]*ternv1.PendingDropCopy{}
 	holding, alreadyRestored := 0, 0
 	answers := s.checkTargetsConcurrently(ctx, drop, targets)
 	for i, target := range targets {
@@ -474,31 +546,30 @@ func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop,
 			return nil, err
 		}
 
-		tables := copyTables(resp.GetCopies())
 		if covered, ok := servers[resp.GetServerIdentity()]; ok && resp.GetServerIdentity() != "" {
+			coveredNames, names := comparableNames(covered, resp.GetCopies())
 			switch {
-			case slices.Equal(covered, tables):
+			case slices.Equal(coveredNames, names):
 				s.logger.Info("target reaches the same server and copies as an earlier target; restoring them once",
 					"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target, "drop_id", drop.DropID)
 				checked = append(checked, checkedTarget{target: target, outcome: apitypes.PendingDropRestoreSameServer})
 				continue
-			case slicesOverlap(covered, tables):
+			case slicesOverlap(coveredNames, names):
 				s.logger.Error("two targets on one server cover overlapping copies of a pending drop; nothing was restored",
 					"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target,
-					"drop_id", drop.DropID, "covered", covered, "tables", tables)
+					"drop_id", drop.DropID, "covered", coveredNames, "copies", names)
 				return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 					"%s shares a server with another target of %s/%s, and the two cover some of the same copies of %s, so SchemaBot cannot tell which target restores them. Nothing was restored.",
 					restoreTargetName(target), drop.Database, drop.Environment, drop.DropID)
 			}
 		}
-		servers[resp.GetServerIdentity()] = append(servers[resp.GetServerIdentity()], tables...)
-		slices.Sort(servers[resp.GetServerIdentity()])
+		servers[resp.GetServerIdentity()] = append(servers[resp.GetServerIdentity()], resp.GetCopies()...)
 		holding++
 		checked = append(checked, checkedTarget{target: target, copies: resp.GetCopies(), outcome: apitypes.PendingDropRestoreRestored})
 	}
 	if holding == 0 && alreadyRestored == 0 {
 		return nil, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
-			"No target of %s/%s holds a copy of %s any more. The cleaner may have dropped them. Run 'schemabot pending-drops -d %s -e %s' to list them.",
+			"No target of %s/%s holds a copy of %s any more. They may have expired. Run 'schemabot pending-drops -d %s -e %s' to list them.",
 			drop.Database, drop.Environment, drop.DropID, drop.Database, drop.Environment)
 	}
 	return checked, nil
@@ -536,19 +607,18 @@ func (s *Service) checkTargetsConcurrently(ctx context.Context, drop pendingDrop
 // once per server, and reports whether it counted them. A target with neither
 // answered without refusing and named nothing, which is treated as holding no
 // copy.
-func (s *Service) alreadyRestoredTarget(drop pendingDrop, target routing.ExecutionTarget, resp *ternv1.RestorePendingDropResponse, restoredOn map[string][]string) (checkedTarget, bool) {
+func (s *Service) alreadyRestoredTarget(drop pendingDrop, target routing.ExecutionTarget, resp *ternv1.RestorePendingDropResponse, restoredOn map[string][]*ternv1.PendingDropCopy) (checkedTarget, bool) {
 	attrs := []any{"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target, "drop_id", drop.DropID}
 	if len(resp.GetAlreadyRestored()) == 0 {
 		s.logger.Warn("target answered the check with no copy and no refusal; treating it as holding no copy", attrs...)
 		return checkedTarget{target: target, outcome: apitypes.PendingDropRestoreNoCopy}, false
 	}
-	tables := copyTables(resp.GetAlreadyRestored())
-	if covered, ok := restoredOn[resp.GetServerIdentity()]; ok && resp.GetServerIdentity() != "" && slices.Equal(covered, tables) {
+	if covered, ok := restoredOn[resp.GetServerIdentity()]; ok && resp.GetServerIdentity() != "" && sameCopies(covered, resp.GetAlreadyRestored()) {
 		s.logger.Info("target reaches the same server and restored copies as an earlier target; reporting them once", attrs...)
 		return checkedTarget{target: target, outcome: apitypes.PendingDropRestoreSameServer}, false
 	}
-	restoredOn[resp.GetServerIdentity()] = tables
-	s.logger.Info("an earlier restore renamed the target's copies of the pending drop back", append(attrs, "tables", tables)...)
+	restoredOn[resp.GetServerIdentity()] = resp.GetAlreadyRestored()
+	s.logger.Info("an earlier restore renamed the target's copies of the pending drop back", append(attrs, "copies", copyNames(resp.GetAlreadyRestored()))...)
 	return checkedTarget{target: target, restored: resp.GetAlreadyRestored(), outcome: apitypes.PendingDropRestoreAlreadyRestored}, true
 }
 
@@ -632,7 +702,7 @@ func (s *Service) renameOnTarget(ctx context.Context, drop pendingDrop, entry ch
 		return out
 	}
 
-	resp, err := s.restoreOnTarget(ctx, drop, entry.target, &ternv1.RestorePendingDropRequest{Tables: tables})
+	resp, err := s.restoreOnTarget(ctx, drop, entry.target, renameRequest(entry.copies))
 	if err != nil {
 		if isRemoteDeploymentUnavailable(err) {
 			s.logger.Error("could not reach a target to restore its copy of a pending drop; it still holds it", append(attrs, "error", err)...)
@@ -662,7 +732,7 @@ func (s *Service) renameOnTarget(ctx context.Context, drop pendingDrop, entry ch
 	if resp.GetIncomplete() {
 		s.logger.Error("a target restored part of its copies of a pending drop; it still holds the rest",
 			append(attrs, "failed_table", resp.GetFailedTable(), "restored", len(resp.GetCopies()))...)
-		return notRestored(stillHeld(tables, resp.GetCopies()), "the server logs say why a rename failed")
+		return notRestored(stillHeld(entry.copies, resp.GetCopies()), "the server logs say why a rename failed")
 	}
 	out.Outcome = apitypes.PendingDropRestoreRestored
 	return out
@@ -694,7 +764,7 @@ func (s *Service) restoreOnTarget(ctx context.Context, drop pendingDrop, target 
 // checkRefusalError says why a target refused the check and what to do.
 func checkRefusalError(drop pendingDrop, target routing.ExecutionTarget, refusal ternv1.RestorePendingDropRefusal, copied *ternv1.PendingDropCopy) error {
 	on := restoreTargetName(target)
-	schema, table := copied.GetSourceSchema(), copied.GetSourceTable()
+	schema, table := copied.GetSourceNamespace(), copied.GetSourceTable()
 	switch refusal {
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING:
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
@@ -711,7 +781,7 @@ func checkRefusalError(drop pendingDrop, target routing.ExecutionTarget, refusal
 			"The copies of %s on %s changed during the check. Nothing was restored. Run the same command again.", drop.DropID, on)
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"The pending drops cleaner is running on %s. Nothing was restored. Try again in a minute.", on)
+			"Another pending drops operation holds the lock on %s. Nothing was restored. Try again in a minute.", on)
 	default:
 		return fmt.Errorf("check pending drop %s for %s/%s on %s: target refused with unknown reason %s", drop.DropID, drop.Database, drop.Environment, on, refusal)
 	}
@@ -732,7 +802,7 @@ func renameRefusalReason(refusal ternv1.RestorePendingDropRefusal) string {
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS:
 		return "a table took the source name after the check"
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
-		return "the cleaner was running"
+		return "another pending drops operation held the lock"
 	default:
 		return "the server logs say why the target refused the restore"
 	}
@@ -747,7 +817,8 @@ func restoreTargetName(target routing.ExecutionTarget) string {
 	return target.Deployment
 }
 
-// copyTables returns the copies' names, sorted, as a restore names them.
+// copyTables returns the copies' table names, sorted, as a restore reports
+// them.
 func copyTables(copies []*ternv1.PendingDropCopy) []string {
 	tables := make([]string, 0, len(copies))
 	for _, copied := range copies {
@@ -755,6 +826,92 @@ func copyTables(copies []*ternv1.PendingDropCopy) []string {
 	}
 	slices.Sort(tables)
 	return tables
+}
+
+// copyName names a copy by its quarantine namespace and table together,
+// which tells apart copies that keep one table name in different quarantine
+// namespaces. A copy from a data plane that predates the namespace has its
+// table alone.
+func copyName(copied *ternv1.PendingDropCopy) string {
+	if copied.GetQuarantineNamespace() == "" {
+		return copied.GetTable()
+	}
+	return copied.GetQuarantineNamespace() + "." + copied.GetTable()
+}
+
+// copyNames returns the copies' names, sorted.
+func copyNames(copies []*ternv1.PendingDropCopy) []string {
+	names := make([]string, 0, len(copies))
+	for _, copied := range copies {
+		names = append(names, copyName(copied))
+	}
+	slices.Sort(names)
+	return names
+}
+
+// byTableAlone reports whether a restore compares two sets of copies by table
+// alone. A data plane that predates the quarantine namespace names a copy by
+// its table alone, so while data planes on both versions run, one copy can
+// come back under either name. When either set has a copy without a
+// namespace, both sets are named by table alone. That loses nothing: an
+// engine whose copies share a table name across namespaces always reports
+// the namespace.
+func byTableAlone(a, b []*ternv1.PendingDropCopy) bool {
+	return predatesNamespace(a) || predatesNamespace(b)
+}
+
+// comparableName names a copy for comparison, by table alone or by namespace
+// and table, as byTableAlone decided for the sets it belongs to.
+func comparableName(copied *ternv1.PendingDropCopy, tableAlone bool) string {
+	if tableAlone {
+		return copied.GetTable()
+	}
+	return copyName(copied)
+}
+
+// comparableNames names two sets of copies, sorted, so a restore can compare
+// them.
+func comparableNames(a, b []*ternv1.PendingDropCopy) ([]string, []string) {
+	tableAlone := byTableAlone(a, b)
+	name := func(copies []*ternv1.PendingDropCopy) []string {
+		names := make([]string, 0, len(copies))
+		for _, copied := range copies {
+			names = append(names, comparableName(copied, tableAlone))
+		}
+		slices.Sort(names)
+		return names
+	}
+	return name(a), name(b)
+}
+
+// predatesNamespace reports whether any of the copies came from a data plane
+// that does not report the quarantine namespace.
+func predatesNamespace(copies []*ternv1.PendingDropCopy) bool {
+	return slices.ContainsFunc(copies, func(copied *ternv1.PendingDropCopy) bool { return copied.GetQuarantineNamespace() == "" })
+}
+
+// sameCopies reports whether two sets name the same copies.
+func sameCopies(a, b []*ternv1.PendingDropCopy) bool {
+	namesA, namesB := comparableNames(a, b)
+	return slices.Equal(namesA, namesB)
+}
+
+// renameRequest names the checked copies a restore renames: each one's table,
+// and its quarantine namespace at the same index, so a data plane can tell
+// apart copies that share a table name. Copies from a data plane that
+// predates the namespace are named by their tables alone.
+func renameRequest(copies []*ternv1.PendingDropCopy) *ternv1.RestorePendingDropRequest {
+	sorted := slices.Clone(copies)
+	slices.SortFunc(sorted, func(a, b *ternv1.PendingDropCopy) int { return strings.Compare(copyName(a), copyName(b)) })
+	req := &ternv1.RestorePendingDropRequest{}
+	hasNamespace := slices.ContainsFunc(sorted, func(copied *ternv1.PendingDropCopy) bool { return copied.GetQuarantineNamespace() != "" })
+	for _, copied := range sorted {
+		req.Tables = append(req.Tables, copied.GetTable())
+		if hasNamespace {
+			req.QuarantineNamespaces = append(req.QuarantineNamespaces, copied.GetQuarantineNamespace())
+		}
+	}
+	return req
 }
 
 // checkedSourceTable returns the table the checked copies were dropped from.
@@ -770,16 +927,18 @@ func checkedSourceTable(checked []checkedTarget) string {
 	return ""
 }
 
-// stillHeld returns the tables a target was asked to rename that are not among
-// the copies it renamed.
-func stillHeld(tables []string, renamed []*ternv1.PendingDropCopy) []string {
-	done := copyTables(renamed)
+// stillHeld returns the tables of the copies a target was asked to rename
+// that are not among the copies it renamed.
+func stillHeld(asked, renamed []*ternv1.PendingDropCopy) []string {
+	_, done := comparableNames(asked, renamed)
+	tableAlone := byTableAlone(asked, renamed)
 	var held []string
-	for _, table := range tables {
-		if !slices.Contains(done, table) {
-			held = append(held, table)
+	for _, copied := range asked {
+		if !slices.Contains(done, comparableName(copied, tableAlone)) {
+			held = append(held, copied.GetTable())
 		}
 	}
+	slices.Sort(held)
 	return held
 }
 
@@ -789,13 +948,14 @@ func slicesOverlap(a, b []string) bool {
 
 func pendingDropCopyFromProto(copied *ternv1.PendingDropCopy) apitypes.PendingDropCopy {
 	return apitypes.PendingDropCopy{
-		Table:         copied.GetTable(),
-		DropID:        copied.GetDropId(),
-		QuarantinedAt: copied.GetQuarantinedAt(),
-		SourceSchema:  copied.GetSourceSchema(),
-		SourceTable:   copied.GetSourceTable(),
-		ApplyID:       copied.GetApplyIdentifier(),
-		Rows:          copied.GetRows(),
-		Bytes:         copied.GetBytes(),
+		QuarantineNamespace: copied.GetQuarantineNamespace(),
+		Table:               copied.GetTable(),
+		DropID:              copied.GetDropId(),
+		QuarantinedAt:       copied.GetQuarantinedAt(),
+		SourceNamespace:     copied.GetSourceNamespace(),
+		SourceTable:         copied.GetSourceTable(),
+		ApplyID:             copied.GetApplyIdentifier(),
+		Rows:                copied.GetRows(),
+		Bytes:               copied.GetBytes(),
 	}
 }

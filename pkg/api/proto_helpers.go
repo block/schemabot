@@ -542,6 +542,7 @@ func protoShardPlansToStorage(shards []*ternv1.ShardPlan) ([]storage.ShardPlan, 
 		sp := storage.ShardPlan{
 			Shard:     shardName,
 			Namespace: namespace,
+			Placement: strings.TrimSpace(shard.Placement),
 		}
 		// Carry the shard's own changes so the apply-create fan-out can build
 		// per-shard tasks from per-shard DDL. This is remote/untrusted data-plane

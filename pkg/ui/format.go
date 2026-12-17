@@ -337,6 +337,12 @@ func FormatRowCopyPercent(pct int, rowsCopied, rowsTotal int64) string {
 // NowFunc returns the current time. Override in previews for deterministic output.
 var NowFunc = time.Now
 
+// FormatUTCMinute formats t as UTC to the minute, such as
+// "2026-03-22 14:30 UTC", the form every surface uses for a wall-clock time.
+func FormatUTCMinute(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04 UTC")
+}
+
 // FormatTimeAgo formats a time as a relative string like "5 minutes ago".
 func FormatTimeAgo(t time.Time) string {
 	d := NowFunc().Sub(t)

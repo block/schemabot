@@ -214,12 +214,30 @@ func (c *LocalClient) readEngineProgressForTask(ctx context.Context, eng engine.
 func (c *LocalClient) adoptEngineTerminalTruth(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, progress *engine.ProgressResult, applyState, taskState, requestedBy string) error {
 	now := time.Now()
 	var settledCount, skippedCount int64
+	copies := c.quarantineCopiesFor(apply)
 	for _, task := range tasks {
 		if state.IsTerminalTaskState(task.State) {
 			skippedCount++
 			continue
 		}
 		asStored := *task
+		// A DROP closes here without another poll, so it takes the copies the
+		// engine's report names for its table, and one the report does not
+		// name is read from the quarantine (see quarantineCopies). A read that
+		// fails keeps the task and the apply as stored, for the next claim to
+		// reconcile again.
+		c.recordTaskMovedCopies(c.logger, task, progress.MovedCopies, true)
+		if err := copies.recordOn(ctx, task, taskState); err != nil {
+			*task = asStored
+			// Tasks adopted before this one stay adopted, so the error wraps
+			// ErrTaskVerdictRefused, as a refused write does, for the operator
+			// to leave an operation drive's row claimable rather than derive
+			// it from the partly settled task set.
+			c.logger.Warn("could not read the target to settle what a DROP moved while adopting the engine's terminal outcome; the task stays open and the apply is left for the next claim",
+				append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "task_state", taskState, "error", err)...)
+			return fmt.Errorf("%w: adopt engine terminal state %s for task %s of apply %s (database %s): %w: %w",
+				ErrTaskVerdictRefused, taskState, task.TaskIdentifier, apply.ApplyIdentifier, apply.Database, errDropSettleUnread, err)
+		}
 		if state.IsState(taskState, state.Task.Completed) {
 			task.ProgressPercent = 100
 		}
@@ -245,6 +263,10 @@ func (c *LocalClient) adoptEngineTerminalTruth(ctx context.Context, apply *stora
 			}
 			return fmt.Errorf("adopt engine terminal state %s for task %s of apply %s (database %s) on a cancelled drive: %w",
 				taskState, task.TaskIdentifier, apply.ApplyIdentifier, apply.Database, context.Cause(ctx))
+		}
+		if err := copies.afterWrite(ctx, task); err != nil {
+			c.logger.Error("adopted the engine's terminal outcome onto a DROP task but could not finish its settle on the target",
+				append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "task_state", taskState, "error", err)...)
 		}
 		settledCount++
 	}

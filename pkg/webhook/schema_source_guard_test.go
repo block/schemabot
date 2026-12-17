@@ -1,6 +1,10 @@
 package webhook
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 func guardTestHandler(t *testing.T, databases map[string]api.DatabaseConfig) *Handler {
@@ -172,6 +177,141 @@ func TestUnmanagedSchemaDirMessage(t *testing.T) {
 	assert.Contains(t, msg, "database `orders`")
 	assert.Contains(t, msg, "allowed_dirs")
 	assert.Contains(t, msg, "schemabot.yaml")
+}
+
+// With more unmanaged files than the message lists, it shows the first few by
+// name in sorted order, counts the rest, and ends with the whole remedy on its
+// own lines. Each name is code-spanned, so a name holding a backtick cannot end
+// its span early.
+func TestUnmanagedSchemaDirMessageBoundsTheList(t *testing.T) {
+	const repo = "octocat/hello-world"
+	h := guardTestHandler(t, unmanagedGuardSixDirDatabases(repo))
+
+	msg := h.unmanagedSchemaDirMessage(repo, unmanagedGuardSixFiles)
+
+	want := "This PR changes schema files under directories SchemaBot manages via server config, but no `schemabot.yaml` config resolves for them:\n" +
+		"\n" +
+		"- `db/billing/schema/invoices.sql` (database `orders`)\n" +
+		"- `db/catalog/schema/items.sql` (database `orders`)\n" +
+		"- `db/customers/schema/accounts.sql` (database `orders`)\n" +
+		"- `db/inventory/schema/stock.sql` (database `orders`)\n" +
+		"- `` db/orders/schema/we`ird.sql `` (database `orders`)\n" +
+		"- and 1 more, in `db/shipping/schema`\n" +
+		"\n" +
+		"Restore the `schemabot.yaml` config for these directories, or ask whoever runs SchemaBot to remove the directory from `allowed_dirs` in the server config to offboard it."
+	assert.Equal(t, want, msg)
+	assert.NotContains(t, msg, "db/shipping/schema/parcels.sql", "the file past the bound is counted, not named")
+}
+
+// A message with no more files than it lists names every one and has no
+// "and N more" line, whether it lists one file or exactly as many as it shows.
+func TestUnmanagedSchemaDirMessageWithinTheBoundCountsNothing(t *testing.T) {
+	const repo = "octocat/hello-world"
+	h := guardTestHandler(t, unmanagedGuardSixDirDatabases(repo))
+	sorted := slices.Sorted(slices.Values(unmanagedGuardSixFiles))
+
+	for _, files := range [][]string{sorted[:1], sorted[:maxUnmanagedSchemaFilesShown]} {
+		msg := h.unmanagedSchemaDirMessage(repo, files)
+
+		for _, f := range files {
+			assert.Contains(t, msg, ui.CodeSpan(f))
+		}
+		assert.NotContains(t, msg, "more")
+	}
+}
+
+// When the files past the list are in directories the list does not show, the
+// "and N more" line names those directories, so the remedy for "these
+// directories" reaches each of them. It names at most five and counts the rest.
+func TestUnmanagedSchemaDirMessageNamesTheDirectoriesOfHiddenFiles(t *testing.T) {
+	const repo = "octocat/hello-world"
+	h := guardTestHandler(t, unmanagedGuardSixDirDatabases(repo))
+	billing := make([]string, 0, 8)
+	for i := range 8 {
+		billing = append(billing, fmt.Sprintf("db/billing/schema/t%d.sql", i))
+	}
+
+	tests := []struct {
+		name     string
+		files    []string
+		wantMore string
+	}{
+		{
+			name:     "a directory past the list",
+			files:    append(slices.Clone(billing), "db/shipping/schema/parcels.sql"),
+			wantMore: "- and 4 more, in `db/billing/schema` and `db/shipping/schema`\n",
+		},
+		{
+			name: "more directories than it names",
+			files: append(slices.Clone(billing[:5]),
+				"db/a/schema/x.sql", "db/b/schema/x.sql", "db/c/schema/x.sql",
+				"db/d/schema/x.sql", "db/e/schema/x.sql", "db/f/schema/x.sql", "db/g/schema/x.sql", "db/h/schema/x.sql"),
+			wantMore: "- and 8 more, in `db/billing/schema`, `db/c/schema`, `db/d/schema`, `db/e/schema`, `db/f/schema` and 2 other directories\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := h.unmanagedSchemaDirMessage(repo, tt.files)
+
+			assert.Contains(t, msg, tt.wantMore)
+		})
+	}
+}
+
+// The block's Check Run summary is the message as built: it keeps its line
+// breaks and its whole remedy sentence instead of being flattened to one line
+// and cut short, however many directories the PR leaves unmanaged.
+func TestUnmanagedSchemaDirCheckRunKeepsListAndRemedy(t *testing.T) {
+	const repo = "octocat/hello-world"
+	cfg := nonAggregateConfig()
+	cfg.Databases = unmanagedGuardSixDirDatabases(repo)
+	h, mux, client := newFoldHandler(t, cfg, &foldCheckStore{})
+	serveHeadSHA(t, mux, "abc123")
+	type checkRun struct {
+		Output struct {
+			Summary string `json:"summary"`
+		} `json:"output"`
+	}
+	checkRuns := make(chan checkRun, 1)
+	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
+		var posted checkRun
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted))
+		checkRuns <- posted
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprint(w, `{"id":39}`)
+	})
+
+	h.failClosedOnUnmanagedSchemaDir(t.Context(), client, repo, 1, "abc123", "pull_request", unmanagedGuardSixFiles)
+
+	require.Len(t, checkRuns, 1)
+	summary := (<-checkRuns).Output.Summary
+	assert.Equal(t, h.unmanagedSchemaDirMessage(repo, unmanagedGuardSixFiles), summary)
+	assert.Contains(t, summary, "- `db/billing/schema/invoices.sql` (database `orders`)\n- `db/catalog/schema/items.sql`")
+	assert.Contains(t, summary, "- and 1 more, in `db/shipping/schema`\n\nRestore the `schemabot.yaml` config for these directories, or ask whoever runs SchemaBot to remove the directory from `allowed_dirs` in the server config to offboard it.")
+	assert.NotContains(t, summary, "&#96;", "the summary keeps its code spans instead of escaping their backticks")
+}
+
+// unmanagedGuardSixFiles is one schema file in each of six managed
+// directories, one with a backtick in its name. Sorted, the last file is past
+// the bound on how many the message names.
+var unmanagedGuardSixFiles = []string{
+	"db/orders/schema/we`ird.sql",
+	"db/billing/schema/invoices.sql",
+	"db/catalog/schema/items.sql",
+	"db/customers/schema/accounts.sql",
+	"db/inventory/schema/stock.sql",
+	"db/shipping/schema/parcels.sql",
+}
+
+// unmanagedGuardSixDirDatabases is a server config whose one database manages
+// the directory of each file in unmanagedGuardSixFiles.
+func unmanagedGuardSixDirDatabases(repo string) map[string]api.DatabaseConfig {
+	return map[string]api.DatabaseConfig{
+		"orders": {Type: "mysql", AllowedRepos: []string{repo}, AllowedDirs: []string{
+			"db/orders/schema", "db/billing/schema", "db/catalog/schema",
+			"db/customers/schema", "db/inventory/schema", "db/shipping/schema",
+		}},
+	}
 }
 
 func TestDatabaseForSchemaPath(t *testing.T) {

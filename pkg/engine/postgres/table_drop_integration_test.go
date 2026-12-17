@@ -3,12 +3,15 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
 	"testing"
 
 	"github.com/block/spirit/pkg/utils"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -366,4 +369,33 @@ func TestEnginePlanBlocksATableDropADeclaredForeignKeyReferences(t *testing.T) {
 			assert.Contains(t, usersDrop.ModeReason, `The schema file of table "orders" declares a foreign key that references it, so PostgreSQL refuses to drop it`)
 		})
 	}
+}
+
+// The cleanup lock's connections are prepared the way the apply's pool
+// prepares its own: the pool's hook before each connect and its hook after
+// it both run, so the lock's session carries the same lock and statement
+// bounds and the same startup settings as the pool the move runs on.
+func TestLockDBPreparesConnectionsAsTheApplyPoolDoes(t *testing.T) {
+	dsn, _ := testutil.StartSharedPostgres(t, "table_drop_lock_db")
+	cfg, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	cfg.BeforeConnect = func(_ context.Context, cc *pgx.ConnConfig) error {
+		cc.RuntimeParams["application_name"] = "pending-drops-lock"
+		return nil
+	}
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET lock_timeout = '1234ms'")
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	lockDB := openLockDB(pool)
+	defer utils.CloseAndLog(lockDB)
+	var applicationName, lockTimeout string
+	require.NoError(t, lockDB.QueryRowContext(t.Context(),
+		"SELECT current_setting('application_name'), current_setting('lock_timeout')").Scan(&applicationName, &lockTimeout))
+	assert.Equal(t, "pending-drops-lock", applicationName)
+	assert.Equal(t, "1234ms", lockTimeout)
 }
