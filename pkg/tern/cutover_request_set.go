@@ -108,6 +108,25 @@ func tasksWaitingForCutover(tasks []*storage.Task) bool {
 	return false
 }
 
+// cutoverAlreadyTaken reports whether the engine has taken the cutover of an
+// operation's tasks: one of them is cutting over and none still waits at the
+// cutover. A task reaches cutting_over only from the engine's own progress,
+// so an earlier send was accepted even when its request was left pending.
+// Sending again would ask an engine that is mid-cutover to start one, and an
+// engine that answers that with an error would fail a request whose cutover is
+// running.
+func cutoverAlreadyTaken(tasks []*storage.Task) bool {
+	if tasksWaitingForCutover(tasks) {
+		return false
+	}
+	for _, task := range tasks {
+		if state.IsState(task.State, state.Task.CuttingOver) {
+			return true
+		}
+	}
+	return false
+}
+
 // settleCutoverSet settles a pending cutover request bound to the operations
 // in ids once none of them can still cut over on it: it completes when every
 // one cut over, and fails naming how far it got otherwise. notCutOver is nil
