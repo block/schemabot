@@ -418,7 +418,7 @@ func TestHandleRollbackConfirmBlocksUnsafeChangesWithoutAllowUnsafe(t *testing.T
 	assert.Contains(t, body, "**⛔ Rollback rejected**: 1 unsafe change detected")
 	assert.Contains(t, body, "1. `audit_log`: DROP TABLE removes all data")
 	assert.Contains(t, body, "DROP TABLE `audit_log`")
-	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --allow-unsafe")
 	assert.NotContains(t, body, "schemabot apply")
 	assertRollbackLockPinKept(t, locks)
 }
@@ -440,7 +440,7 @@ func TestHandleRollbackConfirmBlockKeepsDeferCutoverInTheRetry(t *testing.T) {
 	assert.False(t, retry)
 
 	body := requireComment(t, comments, "rollback unsafe-changes refusal")
-	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --defer-cutover")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --defer-cutover --allow-unsafe")
 	assertRollbackLockPinKept(t, locks)
 }
 
@@ -490,7 +490,7 @@ func TestHandleRollbackConfirmUnsafeRetryDropsDeferCutoverOnAllDirectPlan(t *tes
 
 	body := requireComment(t, comments, "rollback unsafe-changes refusal")
 	assert.Contains(t, body, "**⛔ Rollback rejected**: 1 unsafe change detected")
-	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --allow-unsafe")
 	assert.NotContains(t, body, "--defer-cutover")
 	assertRollbackLockPinKept(t, locks)
 }
@@ -543,7 +543,7 @@ func TestHandleRollbackConfirmBlocksShardOnlyUnsafeChange(t *testing.T) {
 	assert.Contains(t, body, "**⛔ Rollback rejected**: 1 unsafe change detected")
 	assert.Contains(t, body, "1. `orders` (shard `80-`)")
 	assert.Contains(t, body, "`legacy`")
-	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --allow-unsafe")
 	assertRollbackLockPinKept(t, locks)
 }
 

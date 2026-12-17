@@ -368,7 +368,7 @@ func TestE2ERollbackConfirmExecutesAndPostsComments(t *testing.T) {
 	assert.Contains(t, refusal, "**⛔ Rollback rejected**: 1 unsafe change detected")
 	assert.Contains(t, refusal, "`idx_name`")
 	assert.Contains(t, refusal, "DROP INDEX")
-	assertPasteableCommand(t, refusal, "schemabot rollback-confirm -e staging")
+	assertPasteableCommand(t, refusal, "schemabot rollback-confirm -e staging --allow-unsafe")
 	applies, err := svc.Storage().Applies().GetByDatabase(ctx, dbName, "mysql", "staging")
 	require.NoError(t, err)
 	for _, a := range applies {

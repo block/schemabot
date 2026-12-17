@@ -98,9 +98,10 @@ func writeRollbackCancel(sb *strings.Builder, tenant string) {
 // RenderRollbackUnsafeChangesBlocked renders the refusal posted when
 // rollback-confirm is given without `--allow-unsafe` and the pinned rollback
 // plan carries unsafe changes. It mirrors the apply refusal: the rollback plan,
-// each unsafe change, and the rollback-confirm command to re-issue with
-// `--allow-unsafe`. Nothing ran and the lock still pins the rollback plan, so
-// the re-issued command confirms the same plan, and unlock cancels it.
+// each unsafe change, and the rollback-confirm command to post, with
+// `--allow-unsafe` already in it. Nothing ran and the lock still pins the
+// rollback plan, so posting that command confirms the plan this comment shows,
+// and unlock cancels it.
 func RenderRollbackUnsafeChangesBlocked(data PlanCommentData) string {
 	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
 		return renderRollbackUnsafeChangesBlocked(data, budget)
@@ -134,8 +135,8 @@ func renderRollbackUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBu
 	if data.DeferCutover {
 		retryCommand += " --defer-cutover"
 	}
-	writeUnsafeChangesRejection(&sb, data, "Rollback rejected", retryCommand, false)
-	sb.WriteString("\nThe lock still pins this rollback plan, so the command above, with `--allow-unsafe`, confirms it.\n\n")
+	writeUnsafeChangesRejection(&sb, data, "Rollback rejected", retryCommand, true)
+	sb.WriteString("\nThe lock still pins this rollback plan, so the command above confirms the plan shown here.\n\n")
 	writeRollbackCancel(&sb, data.Tenant)
 
 	return appendAgentHint(offerSupportChannel(sb.String()), data.AgentHint)
