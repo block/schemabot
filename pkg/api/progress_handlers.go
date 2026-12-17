@@ -1527,6 +1527,7 @@ func (s *Service) progressFromLocalStorage(ctx context.Context, apply *storage.A
 			EstimatedBytes:      task.EstimatedBytes,
 			EstimatedRows:       task.EstimatedRows,
 			PercentComplete:     int32(task.ProgressPercent),
+			ETASeconds:          int64(task.ETASeconds),
 			ChecksumRowsChecked: task.ChecksumRowsChecked,
 			ChecksumRowsTotal:   task.ChecksumRowsTotal,
 			Throttled:           task.Throttled,
