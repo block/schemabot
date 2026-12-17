@@ -2,6 +2,7 @@ package github
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -58,18 +59,37 @@ var http2TransientErrCodes = []string{
 // retry can clear.
 func isAbortedHTTP2Answer(err error) bool {
 	for _, e := range errorTree(err) {
-		msg := e.Error()
-		if msg == http2LostConnectionMessage {
+		if isTransportError(e) && isAbortedHTTP2Message(e.Error()) {
 			return true
-		}
-		if code, ok := goAwayClosedErrCode(msg); ok {
-			return isTransientHTTP2ErrCode(code)
-		}
-		if code, ok := peerStreamResetErrCode(msg); ok {
-			return isTransientHTTP2ErrCode(code)
 		}
 	}
 	return false
+}
+
+func isAbortedHTTP2Message(msg string) bool {
+	if msg == http2LostConnectionMessage {
+		return true
+	}
+	if code, ok := goAwayClosedErrCode(msg); ok {
+		return isTransientHTTP2ErrCode(code)
+	}
+	if code, ok := peerStreamResetErrCode(msg); ok {
+		return isTransientHTTP2ErrCode(code)
+	}
+	return false
+}
+
+// isTransportError reports whether e could have come from the HTTP/2
+// transport: one of net/http's own error types, or a plain message made with
+// errors.New. Only those are read by message. Other error types, go-github's
+// among them, build their message from fields a caller may have left unset.
+func isTransportError(e error) bool {
+	t := reflect.TypeOf(e)
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	pkg := t.PkgPath()
+	return pkg == "errors" || pkg == "net/http" || strings.HasPrefix(pkg, "net/http/")
 }
 
 // goAwayClosedErrCode returns the error code of a GOAWAY-then-close message.

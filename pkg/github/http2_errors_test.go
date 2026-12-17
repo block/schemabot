@@ -100,7 +100,8 @@ func TestFetchPullRequestOverHTTP2RetriesAnAbortedAnswer(t *testing.T) {
 // newHTTP2TestGitHubClient builds a client on the server's own GitHub
 // transport, speaking HTTP/2 without TLS so the test server can write raw
 // frames, with health-check pings short enough for a test to see one go
-// unanswered.
+// unanswered. The request timeout bounds a read whose connection is never
+// closed.
 func newHTTP2TestGitHubClient(t *testing.T, serverURL string) *gh.Client {
 	t.Helper()
 	transport := newGitHubTransport()
@@ -108,7 +109,8 @@ func newHTTP2TestGitHubClient(t *testing.T, serverURL string) *gh.Client {
 	transport.Protocols.SetUnencryptedHTTP2(true)
 	transport.HTTP2.SendPingTimeout = 50 * time.Millisecond
 	transport.HTTP2.PingTimeout = 50 * time.Millisecond
-	return newGitHubClient(t, gh.WithTransport(newGitHubRateLimitTransport(transport)), gh.WithDisableRateLimitCheck(), gh.WithURLs(new(serverURL+"/"), nil))
+	httpClient := &http.Client{Transport: newGitHubRateLimitTransport(transport), Timeout: 10 * time.Second}
+	return newGitHubClient(t, gh.WithHTTPClient(httpClient), gh.WithDisableRateLimitCheck(), gh.WithURLs(new(serverURL+"/"), nil))
 }
 
 // startHTTP2PullRequestServer serves pull request reads over unencrypted

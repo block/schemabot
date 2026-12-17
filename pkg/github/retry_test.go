@@ -46,7 +46,7 @@ func TestIsGitHubUnavailableClassification(t *testing.T) {
 		{name: "404 not found", err: ghErrorResponse(http.StatusNotFound, "Not Found"), want: false},
 		{name: "401 unauthorized", err: ghErrorResponse(http.StatusUnauthorized, "Bad credentials"), want: false},
 		{name: "403 forbidden", err: ghErrorResponse(http.StatusForbidden, "Resource not accessible"), want: false},
-		{name: "primary rate limit means the hourly budget is exhausted", err: &gh.RateLimitError{Rate: gh.Rate{Reset: gh.Timestamp{Time: time.Now().Add(time.Minute)}}, Response: rateLimitedResponse}, want: false},
+		{name: "primary rate limit means the hourly budget is exhausted", err: &gh.RateLimitError{Rate: gh.Rate{Reset: gh.Timestamp{Time: time.Now().Add(time.Minute)}}}, want: false},
 		{name: "secondary rate limit clears within seconds", err: &gh.AbuseRateLimitError{RetryAfter: &retryAfter}, want: true},
 		{name: "wrapped 502", err: fmt.Errorf("fetch file: %w", ghErrorResponse(http.StatusBadGateway, "")), want: true},
 		{name: "context deadline exceeded", err: context.DeadlineExceeded, want: true},
@@ -55,6 +55,7 @@ func TestIsGitHubUnavailableClassification(t *testing.T) {
 		{name: "plain error", err: errors.New("something else"), want: false},
 		{name: "HTTP/2 connection closed after an unanswered ping", err: fmt.Errorf("read body: %w", errors.New("http2: client connection lost")), want: true},
 		{name: "HTTP/2 stream refused, joined with another error", err: errors.Join(errors.New("close body"), errors.New("stream error: stream ID 3; REFUSED_STREAM; received from peer")), want: true},
+		{name: "HTTP/2 stream refused, joined after a protocol error reset", err: errors.Join(errors.New("stream error: stream ID 3; PROTOCOL_ERROR; received from peer"), errors.New("stream error: stream ID 5; REFUSED_STREAM; received from peer")), want: true},
 		{name: "HTTP/2 stream reset for a protocol error", err: errors.New("stream error: stream ID 3; PROTOCOL_ERROR; received from peer"), want: false},
 		{name: "HTTP/2 stream reset raised by the transport", err: errors.New("stream error: stream ID 3; INTERNAL_ERROR"), want: false},
 		{name: "HTTP/2 graceful shutdown then close", err: errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=3, ErrCode=NO_ERROR, debug=""`), want: true},
@@ -90,7 +91,7 @@ func TestIsRejectedRequestError(t *testing.T) {
 		{name: "429 too many requests", err: ghErrorResponse(http.StatusTooManyRequests, "slow down"), want: false},
 		{name: "empty-body 400 from the edge", err: ghErrorResponse(http.StatusBadRequest, ""), want: false},
 		{name: "500 internal server error", err: ghErrorResponse(http.StatusInternalServerError, "boom"), want: false},
-		{name: "primary rate limit", err: &gh.RateLimitError{Rate: gh.Rate{Reset: gh.Timestamp{Time: time.Now().Add(time.Minute)}}, Response: rateLimitedResponse}, want: false},
+		{name: "primary rate limit", err: &gh.RateLimitError{Rate: gh.Rate{Reset: gh.Timestamp{Time: time.Now().Add(time.Minute)}}}, want: false},
 		{name: "secondary rate limit", err: &gh.AbuseRateLimitError{RetryAfter: &retryAfter}, want: false},
 		{name: "context deadline exceeded", err: context.DeadlineExceeded, want: false},
 		{name: "plain error", err: errors.New("something else"), want: false},
@@ -228,11 +229,4 @@ func TestListReviewsRetriesUnavailableRead(t *testing.T) {
 	assert.Equal(t, ReviewApproved, reviews[0].State)
 	assert.Equal(t, "abc123", reviews[0].CommitID)
 	assert.Equal(t, 2, requests)
-}
-
-// rateLimitedResponse is the response go-github attaches to every rate limit
-// error it returns.
-var rateLimitedResponse = &http.Response{
-	StatusCode: http.StatusForbidden,
-	Request:    &http.Request{Method: http.MethodGet, URL: &url.URL{Scheme: "https", Host: "api.github.com", Path: "/repos/o/r/pulls/1"}},
 }
