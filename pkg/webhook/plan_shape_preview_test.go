@@ -30,6 +30,10 @@ func TestPlanShapes_ReplayMatchesWebhookAndListsEachFindingOnce(t *testing.T) {
 				"on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` should be made invisible",
 			message: "should be made invisible",
 		},
+		"rewards": {
+			line:    "1. `reward_tiers`: Character set `utf8mb3` given for column `user_agent` is not allowed\n",
+			message: "given for column `user_agent`",
+		},
 	}
 	shapes := PlanShapes()
 	require.Len(t, shapes, len(findings))

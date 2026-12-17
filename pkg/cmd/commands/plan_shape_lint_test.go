@@ -19,6 +19,7 @@ func TestWritePlanBody_PlanShapesListEachFindingOnce(t *testing.T) {
 		"storefront": "  • carts: Character set `utf8mb3` given for column `gift_note` is not allowed\n",
 		"quotes": "  • estimates in schemas quotes_5, quotes_6, quotes_7, quotes_8, quotes_9, quotes_10, quotes_11, quotes_12 " +
 			"on targets us/quotes-002, us/quotes-003: Index `estimates_series` should be made invisible",
+		"rewards": "  • reward_tiers: Character set `utf8mb3` given for column `user_agent` is not allowed\n",
 	}
 	shapes := webhook.PlanShapes()
 	require.Len(t, shapes, len(findings))

@@ -260,8 +260,10 @@ func TestWritePlanBody_RolloutSummaryCountsATableEveryGroupAltersOnce(t *testing
 	}
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
-	assert.Contains(t, out, "▸ targets primary/testapp_1, primary/testapp_2\n", "%s", out)
-	assert.Contains(t, out, "▸ target primary/testapp_3\n", "%s", out)
+	assert.Equal(t, 1, strings.Count(out, addEmail), "the statement every target runs is listed once:\n%s", out)
+	assertBefore(t, out, "▸ targets primary/testapp_1, primary/testapp_2, primary/testapp_3\n", addEmail)
+	assertBefore(t, out, addEmail, "▸ target primary/testapp_3\n")
+	assertBefore(t, out, "▸ target primary/testapp_3\n", indexEmail)
 	assert.True(t, strings.HasSuffix(out, "\n📋 Plan: 1 table to alter\n\n"), "the one summary closes the plan as the comment's does:\n%s", out)
 }
 
@@ -476,12 +478,9 @@ func TestWritePlanBody_RolloutDisclosesDirectExecutionUnderTheTargetThatRunsIt(t
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	const notice = "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:"
-	assert.Equal(t, 1, strings.Count(out, notice), "only the target that runs it natively discloses it:\n%s", out)
-	assertBefore(t, out, "▸ target prod/payments-002", notice)
-	assert.Contains(t, out, "1. orders: table is 12 MiB, within the direct execution bound", "%s", out)
-	first, _, found := strings.Cut(out, "▸ target prod/payments-002")
-	require.True(t, found)
-	assert.NotContains(t, first, notice, "the target running it through Spirit carries no disclosure")
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "both targets run the statement, so it is listed once:\n%s", out)
+	assert.Equal(t, 1, strings.Count(out, notice), "%s", out)
+	assert.Contains(t, out, "1. orders on target prod/payments-002: table is 12 MiB, within the direct execution bound", "the notice names the only target that runs it natively:\n%s", out)
 }
 
 // The primary plan that reported errors is the only plan the server makes, so

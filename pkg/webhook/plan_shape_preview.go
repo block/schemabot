@@ -33,6 +33,7 @@ func PlanShapes() []PlanShape {
 		shapePlan("ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)", "ledger", severalSchemasOnOneTarget()),
 		shapePlan("ROLLOUT PLANS (ONE SCHEMA PER TARGET)", "storefront", oneSchemaPerTarget()),
 		shapePlan("ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)", "quotes", shardedSchemasWithSomeFindings()),
+		shapePlan("ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)", "rewards", groupsThatShareMostStatements()),
 	}
 }
 
@@ -126,6 +127,29 @@ func shardedSchemasWithSomeFindings() []api.DeploymentPlanDiff {
 				})
 			}
 		}
+		diffs = append(diffs, m)
+	}
+	return diffs
+}
+
+// groupsThatShareMostStatements is a database on five targets, each holding
+// it under the same schema name. Every target adds a column and creates a
+// table, and two targets also add an index the other three already have, so
+// the targets plan in two groups that share most of their statements. The
+// new table raises a lint finding on every target.
+func groupsThatShareMostStatements() []api.DeploymentPlanDiff {
+	const addTier = "ALTER TABLE `members` ADD COLUMN `tier` varchar(32) NULL"
+	const addIndex = "ALTER TABLE `ledger_entries` ADD INDEX `idx_member_id`(`member_id`)"
+	var diffs []api.DeploymentPlanDiff
+	for n := 1; n <= 5; n++ {
+		m := shapeMember(fmt.Sprintf("rewards-%03d", n))
+		sc := shapeAlter("rewards", "members", addTier)
+		sc.TableChanges = append(sc.TableChanges, shapeCreate("rewards", "reward_tiers").TableChanges...)
+		if n > 3 {
+			sc.TableChanges = append(sc.TableChanges, shapeAlter("rewards", "ledger_entries", addIndex).TableChanges...)
+		}
+		m.Changes = []*ternv1.SchemaChange{sc}
+		m.LintViolations = []*ternv1.LintViolation{charsetFinding{table: "reward_tiers", column: "user_agent"}.in("rewards")}
 		diffs = append(diffs, m)
 	}
 	return diffs
