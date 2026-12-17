@@ -3824,6 +3824,21 @@ func PreviewCommentApplyRetrying() string {
 	return RenderApplyStatusComment(data)
 }
 
+// PreviewCommentApplyRunningDegraded renders an apply comment for a rollout
+// that is still copying a table while one deployment has failed, so the status
+// reads "In Progress (degraded)", the same qualifier the CLI shows.
+func PreviewCommentApplyRunningDegraded() string {
+	tables := sampleApplyTables()
+	tables[0].Status = state.Task.Completed
+	tables[1].Status = state.Task.Running
+	tables[1].RowsCopied = 439870
+	tables[1].RowsTotal = 1466232
+	tables[1].PercentComplete = 30
+	tables[1].ETASeconds = 340
+	tables[2].Status = state.Task.Pending
+	return RenderApplyStatusComment(sampleApplyData(state.Apply.RunningDegraded, tables))
+}
+
 // PreviewCommentApplyRemoteRetryablePause renders a sample comment for an
 // active apply whose data plane is retrying a failed table on its own. The
 // stored apply stays active through the pause, so the Retrying status is

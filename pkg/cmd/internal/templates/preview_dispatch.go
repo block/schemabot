@@ -258,6 +258,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentApplyFailedBeforeRowCopy())
 	case PreviewCommentApplyRetrying:
 		fmt.Print(webhooktemplates.PreviewCommentApplyRetrying())
+	case PreviewCommentApplyRunningDegraded:
+		fmt.Print(webhooktemplates.PreviewCommentApplyRunningDegraded())
 	case PreviewCommentApplyRemoteRetryablePause:
 		fmt.Print(webhooktemplates.PreviewCommentApplyRemoteRetryablePause())
 	case PreviewCommentApplyStopped:
