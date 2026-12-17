@@ -268,10 +268,14 @@ func replayMembersByName(plan *apitypes.PlanResponse) (byName map[string]api.Dep
 
 // addReplayAttentionMembers adds the diff of each member the plan lists for
 // attention to byName, carrying the reason as its error, and returns their
-// names.
+// names. A member that planned different changes is an error: the plan does
+// not save its changes, and a replay without them would show it as unplanned.
 func addReplayAttentionMembers(byName map[string]api.DeploymentPlanDiff, plan *apitypes.PlanResponse) ([]string, error) {
 	var names []string
 	for _, a := range plan.Rollout.Attention {
+		if a.Reason == apitypes.PlanMemberDiverged {
+			return nil, fmt.Errorf("member %s planned different changes, and the plan does not save them, so its rollout cannot be replayed", a.Member)
+		}
 		if _, dup := byName[a.Member]; dup {
 			return nil, fmt.Errorf("member %s is both grouped and listed for attention", a.Member)
 		}
@@ -297,9 +301,10 @@ func addReplayGroupMembers(byName map[string]api.DeploymentPlanDiff, plan *apity
 
 // replayMemberOrder is the rollout order of a plan's members, primary first.
 // A plan lists table sizes per member in rollout order, so when every grouped
-// member has a size that order is used. Otherwise the members are ordered by
-// name, which is how deployment orders are usually written. Members listed
-// for attention follow, in the order the plan lists them.
+// member has a size that order is used. Otherwise the members keep the order
+// the plan lists them in, group by group, which keeps each group's first
+// member first. Members listed for attention follow, in the order the plan
+// lists them.
 func replayMemberOrder(rollout *apitypes.PlanRolloutResponse, grouped, attention []string) []string {
 	primary := rollout.Groups[0].Members[0]
 	var sized []string
@@ -309,10 +314,8 @@ func replayMemberOrder(rollout *apitypes.PlanRolloutResponse, grouped, attention
 		}
 	}
 	rest := slices.DeleteFunc(slices.Clone(grouped), func(m string) bool { return m == primary })
-	if slices.ContainsFunc(rest, func(m string) bool { return !slices.Contains(sized, m) }) {
-		slices.Sort(rest)
-	} else {
-		slices.SortFunc(rest, func(a, b string) int { return cmp.Compare(slices.Index(sized, a), slices.Index(sized, b)) })
+	if !slices.ContainsFunc(rest, func(m string) bool { return !slices.Contains(sized, m) }) {
+		slices.SortStableFunc(rest, func(a, b string) int { return cmp.Compare(slices.Index(sized, a), slices.Index(sized, b)) })
 	}
 	return append(append([]string{primary}, rest...), attention...)
 }
@@ -343,6 +346,13 @@ func replayGroupMemberDiff(plan *apitypes.PlanResponse, group *apitypes.PlanMemb
 		return diff
 	}
 	rename := replayMemberRename(group, i)
+	// The plan saves the rollout's drop_tables entries that matched nothing
+	// on every member, and the ignored namespaces SchemaBot manages on any
+	// member, not each member's own lists. Each other member is given the
+	// rollout's lists, so the rollup's intersection and union with the
+	// primary's own lists come back to them.
+	diff.UnmatchedDropTables = slices.Clone(plan.Rollout.UnmatchedDropTables)
+	diff.IgnoredManagedNamespaces = slices.Clone(plan.Rollout.IgnoredManagedNamespaces)
 	diff.Changes = schemaChangesToProto(group.Changes)
 	diff.Shards = shardPlansToProto(group.Shards)
 	sizes := replayMemberSizes(plan.Rollout, name)

@@ -49,14 +49,18 @@ func replayRoundTrip(t *testing.T, diffs []api.DeploymentPlanDiff, planning api.
 	require.NoError(t, err)
 	rollout := api.PlanRolloutResponse(rollup)
 	require.NotEmpty(t, rollout.Groups)
+	rollout.UnmatchedDropTables = rollup.UnmatchedDropTables()
+	rollout.IgnoredManagedNamespaces = rollup.IgnoredManagedNamespaces()
 
 	// The CLI prints the primary plan with the rollout block beside it, and
 	// leaves out the database and its type.
 	plan = &apitypes.PlanResponse{
-		PlanID:  "plan-replay",
-		Changes: rollout.Groups[0].Changes,
-		Shards:  rollout.Groups[0].Shards,
-		Rollout: rollout,
+		PlanID:                   "plan-replay",
+		Changes:                  rollout.Groups[0].Changes,
+		Shards:                   rollout.Groups[0].Shards,
+		UnmatchedDropTables:      diffs[0].UnmatchedDropTables,
+		IgnoredManagedNamespaces: diffs[0].IgnoredManagedNamespaces,
+		Rollout:                  rollout,
 	}
 	raw, err := json.Marshal(plan)
 	require.NoError(t, err)
@@ -127,6 +131,89 @@ func TestReplayMatchesWebhook_SeveralGroups(t *testing.T) {
 	webhook, plan, replay := replayRoundTrip(t, diffs, api.PlanIndependent)
 	require.Len(t, plan.Rollout.Groups, 3, "two plans and the target with nothing to change")
 	assert.Equal(t, webhook, replay)
+}
+
+// A drop_tables entry that names no table on any target is reported once for
+// the database. The printed plan keeps only the entries every target left
+// unmatched, and the replay hands that list back to each target so the
+// comment still reports it.
+func TestReplayMatchesWebhook_DropTablesEntryUnmatchedEverywhere(t *testing.T) {
+	const ddl = "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)"
+	var diffs []api.DeploymentPlanDiff
+	for i := 1; i <= 3; i++ {
+		d := replayMember(fmt.Sprintf("ledger-%03d", i), replayAlter(fmt.Sprintf("ledger_%d", i), "entries", ddl))
+		d.UnmatchedDropTables = []string{"ledger.retired_entries"}
+		diffs = append(diffs, d)
+	}
+	diffs[0].UnmatchedDropTables = append(diffs[0].UnmatchedDropTables, "ledger.archived_entries")
+
+	webhook, plan, replay := replayRoundTrip(t, diffs, api.PlanIndependent)
+	assert.Equal(t, []string{"ledger.retired_entries"}, plan.Rollout.UnmatchedDropTables)
+	assert.Equal(t, webhook, replay)
+	assert.Contains(t, replay, "retired_entries", "the entry no target matched is reported")
+	assert.NotContains(t, replay, "archived_entries", "an entry only the primary left unmatched is not")
+}
+
+// A namespace ignore_namespaces keeps out of the plan on one target only is
+// still one SchemaBot manages. The printed plan lists it once for the
+// rollout, and the replayed rollup reports it as the server's did.
+func TestReplayMemberDiffs_KeepsANamespaceIgnoredOnOneTarget(t *testing.T) {
+	const ddl = "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)"
+	diffs := []api.DeploymentPlanDiff{
+		replayMember("ledger-001", replayAlter("ledger_1", "entries", ddl)),
+		replayMember("ledger-002", replayAlter("ledger_2", "entries", ddl)),
+	}
+	diffs[1].IgnoredManagedNamespaces = []string{"ledger_archive"}
+
+	_, plan, _ := replayRoundTrip(t, diffs, api.PlanIndependent)
+	require.Equal(t, []string{"ledger_archive"}, plan.Rollout.IgnoredManagedNamespaces)
+	plan.DatabaseType = "mysql"
+	replayed, members, err := ReplayMemberDiffs(plan)
+	require.NoError(t, err)
+	rollup, err := api.RollupDeploymentDiffs(replayed, members, api.PlanIndependent)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ledger_archive"}, rollup.IgnoredManagedNamespaces())
+}
+
+// Targets with no table sizes keep the order the plan lists them in. A group
+// whose first target sorts after another of its targets by name is still
+// rebuilt with the same first target, so the replay groups them the way the
+// server did.
+func TestReplayMatchesWebhook_KeepsTheListedOrderWithoutTableSizes(t *testing.T) {
+	addMemo := "ALTER TABLE `invoices` ADD COLUMN `memo` varchar(255)"
+	addDue := "ALTER TABLE `invoices` ADD COLUMN `due_at` datetime"
+	diffs := []api.DeploymentPlanDiff{
+		replayMember("billing-b", replayAlter("billing_b", "invoices", addMemo)),
+		replayMember("billing-d", replayAlter("billing_d", "invoices", addDue)),
+		replayMember("billing-c", replayAlter("billing_c", "invoices", addMemo)),
+		replayMember("billing-a", replayAlter("billing_a", "invoices", addDue)),
+	}
+
+	webhook, plan, replay := replayRoundTrip(t, diffs, api.PlanIndependent)
+	require.Len(t, plan.Rollout.Groups, 2)
+	assert.Equal(t, []string{"commerce/billing-d", "commerce/billing-a"}, plan.Rollout.Groups[1].Members)
+	assert.Empty(t, plan.Rollout.TableSizes)
+	assert.Equal(t, webhook, replay)
+}
+
+// A target that plans different changes from the primary is listed for
+// attention without its changes. The replay cannot rebuild that target's
+// part of the comment, so it fails rather than show the target as unplanned.
+func TestReplayMemberDiffs_RefusesADivergedMember(t *testing.T) {
+	diffs := []api.DeploymentPlanDiff{
+		replayMember("ledger-001", replayAlter("ledger", "entries", "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)")),
+		replayMember("ledger-002", replayAlter("ledger", "entries", "ALTER TABLE `entries` ADD COLUMN `due_at` datetime")),
+	}
+	rollup, err := api.RollupDeploymentDiffs(diffs, driftMembers(diffs), api.PlanMirrored)
+	require.NoError(t, err)
+	rollout := api.PlanRolloutResponse(rollup)
+	require.Len(t, rollout.Attention, 1)
+	require.Equal(t, apitypes.PlanMemberDiverged, rollout.Attention[0].Reason)
+
+	plan := &apitypes.PlanResponse{PlanID: "plan-replay", DatabaseType: "mysql", Changes: rollout.Groups[0].Changes, Rollout: rollout}
+	_, _, err = ReplayMemberDiffs(plan)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "member commerce/ledger-002 planned different changes")
 }
 
 // Sharded targets share one schema name, and a lint finding raised on some of
