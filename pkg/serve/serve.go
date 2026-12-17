@@ -77,6 +77,8 @@ type options struct {
 // for a server GitHub cannot reach, such as one on a laptop: the server only
 // makes outbound requests to GitHub, with nothing in between. It refuses an
 // App whose webhook points at a server, which already acts on those events.
+//
+// Documented in docs/embedding.md (Options); update it in the same change.
 func WithDeliveryPolling() Option {
 	return func(o *options) { o.pollDeliveries = true }
 }
@@ -92,6 +94,8 @@ func withLocalHosting() Option {
 
 // WithLogger sets the logger Run uses. A nil logger is ignored so Run keeps
 // slog.Default(); when unset, Run uses slog.Default().
+//
+// Documented in docs/embedding.md (Options); update it in the same change.
 func WithLogger(logger *slog.Logger) Option {
 	return func(o *options) {
 		if logger != nil {
@@ -107,6 +111,8 @@ func WithLogger(logger *slog.Logger) Option {
 // threads it into the data-plane client factory (so the gRPC/router path uses it
 // too). Inputs are validated when Run registers them, failing startup on a bad
 // type or nil factory. Registering the same type twice keeps the last factory.
+//
+// Documented in docs/embedding.md (Register a custom engine); update it in the same change.
 func WithEngine(databaseType string, factory tern.EngineFactory) Option {
 	return func(o *options) {
 		if o.engines == nil {
@@ -117,6 +123,8 @@ func WithEngine(databaseType string, factory tern.EngineFactory) Option {
 }
 
 // WithBuildInfo sets the build identifiers logged on startup.
+//
+// Documented in docs/embedding.md (Options); update it in the same change.
 func WithBuildInfo(version, commit, date string) Option {
 	return func(o *options) {
 		o.version = version
@@ -745,6 +753,8 @@ func registerPlanetScaleMTLS(cfg *api.ServerConfig, logger *slog.Logger) error {
 // and telemetry, and returns a Server. The caller wires it to a transport
 // (RegisterGRPC / Handler), starts background work (Start), and releases
 // resources (Close). Run is Build plus SchemaBot's own gRPC/HTTP listeners.
+//
+// Documented in docs/embedding.md (The embedding seam); update it in the same change.
 func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server, error) {
 	if err := cfg.ValidateExperimentalStrata(); err != nil {
 		return nil, err
@@ -969,6 +979,8 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 // deployment's startup-probe budget: the HTTP listener (and with it /livez)
 // only starts after boot completes, so the startup probe is what bounds a pod
 // whose storage never becomes reachable.
+//
+// Documented in docs/embedding.md (Lifecycle rules); update it in the same change.
 const (
 	storageBootRetryBudget   = 8 * time.Minute
 	storageBootRetryInterval = 5 * time.Second
@@ -1235,6 +1247,8 @@ func (s *Server) Service() *api.Service { return s.svc }
 // a few thousand tables is refused with ResourceExhausted. Construct gs with
 // grpc.MaxRecvMsgSize(tern.DefaultMaxRecvMsgBytes), as the server Run serves
 // does.
+//
+// Documented in docs/embedding.md (The embedding seam, Lifecycle rules); update it in the same change.
 func (s *Server) RegisterGRPC(ctx context.Context, gs *grpc.Server) error {
 	client := s.dataPlaneClient
 	if client == nil {
@@ -1330,6 +1344,8 @@ func (s *Server) MetricsHandler() http.Handler {
 // The operator starts claiming work as soon as Start returns, so an embedder
 // binds its own listeners before calling it: a process that then fails to bind
 // would exit holding claims a peer has to wait out.
+//
+// Documented in docs/embedding.md (The embedding seam, Lifecycle rules); update it in the same change.
 func (s *Server) Start(ctx context.Context) {
 	s.reconcile = s.webhook.StartTerminalOutcomeReconciliation(ctx, s.logger)
 	if s.targetResolver != nil {
@@ -1415,6 +1431,8 @@ func (s *Server) stopTargetProbe() {
 // declared, alongside what its stage gives up by expiring; none of them gives up
 // anything another process cannot redo or reclaim, which is what makes stopping
 // the right move when the wait is the thing holding the process open.
+//
+// Documented in docs/embedding.md (Lifecycle rules); update it in the same change.
 func (s *Server) Close() error {
 	s.stopTargetProbe()
 	s.webhook.stopQuotaProbes()

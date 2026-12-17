@@ -122,3 +122,10 @@ multi-app/
 Each service has its own `schemabot.yaml` config. For single-namespace databases, the config lives inside the namespace directory alongside the SQL files. For multiple namespaces (like `payments` with `payments` + `payments_audit`), the config lives at the schema root above the namespace directories.
 
 Use `deploy/aws/scripts/setup-test-repo.sh` to push this layout to a test repo.
+
+## Embedded Data Plane
+
+`embedded-data-plane/main.go` runs SchemaBot as a data plane inside a Go program: it builds the
+server with `serve.Build`, serves the Tern service on its own gRPC server, and shuts down in order.
+It builds with the rest of the module. [Embedding SchemaBot](../docs/embedding.md) walks through it,
+and `TestEmbeddingDocProgramMatchesExample` keeps the two identical.

@@ -183,6 +183,8 @@ func connectionIdentityHash(resolved *inventory.Target) string {
 var _ Client = (*TargetRouter)(nil)
 
 // NewTargetRouter creates a data-plane target router.
+//
+// Documented in docs/embedding.md (Resolve targets); update it in the same change.
 func NewTargetRouter(config TargetRouterConfig) (*TargetRouter, error) {
 	if config.Resolver == nil {
 		return nil, fmt.Errorf("target resolver is required")
