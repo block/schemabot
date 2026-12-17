@@ -28,6 +28,11 @@ type LogEntry struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
+// MaxLogWindow is the most entries one log read returns, from the server's own
+// log and from each data-plane source alike. A larger limit is served as this
+// many entries.
+const MaxLogWindow = 999
+
 type LogsResponse struct {
 	ApplyID string `json:"apply_id,omitempty"`
 	// Target echoes the target the read was narrowed to, empty for a read of
