@@ -921,16 +921,23 @@ CREATE INDEX CONCURRENTLY idx_webhook_events_provider_repo_pr ON webhook_events 
 
 ## What the `tasks.shard` column holds
 
-Each row in `tasks` is one statement of an apply. Its `shard` column is a name,
-not a flag: `NOT NULL DEFAULT ''`, so a row that is not tied to a shard holds an
-empty string rather than NULL.
+A work row in `tasks` is one planned execution step of an apply: one change in
+the stored plan, built by `NewPlanTask` in `pkg/storage/task_rows.go`. A step is
+usually one DDL statement, but not always. PostgreSQL plans a table that does
+not exist yet as a single create step whose DDL holds the table and its indexes
+together (`greenfieldCreateSet` in `pkg/engine/postgres/postgres.go`), and that
+step is one row. A progress detail row, described below, is a different kind of
+row: it reports a shard's progress and is never a step.
+
+The `shard` column is a name, not a flag: `NOT NULL DEFAULT ''`, so a row that is
+not tied to a shard holds an empty string rather than NULL.
 
 | Engine | Rows written | `shard` |
 |--------|--------------|---------|
-| Spirit (MySQL) | One per statement | Always blank |
-| PostgreSQL | One per statement | Always blank |
-| PlanetScale (`type: vitess`) | One per statement, plus a detail row for each shard that statement runs on | Blank on the statement row. The shard's name on each detail row |
-| Strata (`type: strata`, experimental, see [Strata](strata-engine.md)) | One per (table, shard) the plan changes | The shard's name |
+| Spirit (MySQL) | One work row per planned change | Always blank |
+| PostgreSQL | One work row per planned change, which can be a table's create step with its indexes | Always blank |
+| PlanetScale (`type: vitess`) | One work row per planned change, plus a detail row for each shard that change runs on | Blank on the work row. The shard's name on each detail row |
+| Strata (`type: strata`, experimental, see [Strata](strata-engine.md)) | One work row per planned change, for each (table, shard) the plan changes. A table with several changes on a shard has several rows there | The shard's name |
 
 The name is the shard's own name, kept as the engine reports it: a Vitess key
 range such as `-80`, `80-` or `40-80`, or whatever name a Strata deployment
@@ -944,13 +951,16 @@ Two things write a non-blank `shard`.
 - **A per-shard work row, from a plan that lists shards.** When a stored plan
   names the shards that change (`ShardPlan` in `pkg/storage/types.go`), creating
   the apply makes one operation per (keyspace, shard, table), with the key
-  `<namespace>/<shard>/<table>`, and one task for it. The task's `shard` is the
+  `<namespace>/<shard>/<table>`, and one task for each of the shard's planned
+  changes to that table (`buildShardedApplyOperationGroups` in
+  `pkg/api/plan_handlers.go`). Usually that is one task, but an operation can own
+  several with the same namespace, shard and table. Each task's `shard` is the
   shard part of that key. The drive sends the shard to the engine as its only
   target shard, so the engine does that shard's work and no other. This is the
   Strata shape. A plan narrowed with `--shard` creates rows for the named shards
   only; the apply that finishes the rollout creates the rest.
 - **A shard detail row, copied from engine progress.** For PlanetScale, the
-  statement row stays blank. While the apply runs, the driver that holds its
+  work row stays blank. While the apply runs, the driver that holds its
   lease reads each shard's progress and writes one row per shard under the same
   operation, table and namespace, with the shard's state, rows copied, row total,
   ETA, and cutover attempts. It rewrites those rows on every poll. Only the lease
@@ -960,8 +970,8 @@ Two things write a non-blank `shard`.
   When the control plane drives a remote data plane, it writes the same rows from
   the progress the data plane reports.
 
-The drive loads, for each operation, the rows with a blank `shard`, plus the one
-row whose namespace, shard and table spell out the operation's key
+The drive loads, for each operation, the rows with a blank `shard`, plus the rows
+whose namespace, shard and table spell out the operation's key
 (`GetByApplyOperationID` in `pkg/storage/internal/sqlstore/tasks.go`). A detail
 row matches neither, which is how it stays out of the work.
 
@@ -969,22 +979,38 @@ row matches neither, which is how it stays out of the work.
 
 A Strata table has no row of its own, so nothing stores its overall progress
 across its shards: each surface works it out when it reads. A PlanetScale
-table's statement row holds the figures the engine reports for the whole table.
+table's work row holds the figures the engine reports for the whole table.
 
-- **The progress API** answers with one row per table. For PlanetScale it takes
-  the statement row and attaches the table's detail rows as its `shards` list.
-  For a Strata apply it rolls the per-shard work rows up into one row per
-  keyspace table, with the shards listed under it, and takes the row's state from
-  the shard that most needs attention, such as a failed one. A table that runs on only one shard of its keyspace
-  keeps its own row.
-- **The CLI** (`schemabot progress`) shows the same breakdown under the table:
-  a `Shards:` line that counts the shards by state, then each shard with its
-  state, percent, rows and ETA. `apply --shard` and `logs --shard` select shards
-  by the same names.
-- **The PR comment** lists a table's shards while the table is in flight, in
-  shard-name order, and leaves the listing out once the table settles. MySQL
-  applies never read shard rows. A row with a shard is never split into one row
-  per statement.
+- **The progress API** answers with one row per table, but how it gets the shard
+  breakdown depends on the path. For a Strata apply, `shardedTableRows` in
+  `pkg/api/progress_sharded.go` rolls the per-shard work rows up into one row per
+  keyspace table, with the shards listed under it. The one exception is a table
+  whose change runs as a single operation on the full-keyrange shard, named `-`
+  (`state.FullKeyRangeShard`, tested by `runsOnOnlyShard`). That table keeps its
+  own work rows and has no shard list. For PlanetScale, only the
+  path through `LocalClient.Progress` in `pkg/tern/local_client.go` loads the
+  detail rows. It lists them as the table's `shards`, and recomputes the table's
+  rows, percent and ETA from them when it reads, because progress is a
+  projection of stored state (UX-3 in [Invariants](invariants.md)). The path
+  through `progressFromLocalStorage` in `pkg/api/progress_handlers.go` serves a
+  finished apply, and an apply with several operations, from the stored work rows
+  without loading detail rows. A table on that path carries the work row's own
+  figures and no shard list.
+- **The CLI** (`schemabot progress`) shows the breakdown under the table when it
+  has one: a `Shards:` line that counts the shards by state, then the shards it
+  lists, each with its state, percent, rows and ETA. `apply --shard` and
+  `logs --shard` select shards by the same names.
+- **The PR comment** lists a table's shards while the table is in flight, and
+  leaves the listing out once the table settles. MySQL applies never read shard
+  rows. A row with a shard is never split into one row per statement.
+
+The CLI and the PR comment pick their shard lines with the same code,
+`ListsEachPart` and `ListParts` in `pkg/presentation/part_listing.go` (UX-8).
+A table on one shard lists none. A table on up to eight shards lists every shard
+in the order the surface holds them. A table on many shards lists only the failed
+shards and the shards that are working, ranks the copying ones by progress, and
+leaves the others to the count, so the listing is neither complete nor in
+shard-name order. See that file for the limits.
 
 To see which kind of row an apply holds, group its tasks by shard:
 
@@ -995,5 +1021,5 @@ WHERE apply_id = 42
 ORDER BY table_name, shard;
 ```
 
-A blank `shard` is a statement row. For PlanetScale it sits above its detail
-rows. For Strata every row has a shard, and no row stands for the table.
+A blank `shard` is a work row. For PlanetScale it sits above its detail rows. For
+Strata every row has a shard, and no row stands for the table.
