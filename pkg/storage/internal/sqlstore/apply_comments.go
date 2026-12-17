@@ -186,41 +186,7 @@ func (s *applyCommentStore) DeleteByApply(ctx context.Context, applyID int64) er
 // not supersede it, or the apply gains a duplicate summary at its next
 // terminal transition.
 func (s *applyCommentStore) Supersede(ctx context.Context, applyID int64, commentState string) error {
-	lease, hasLease, err := applyLeaseFromContext(ctx, applyID)
-	if err != nil {
-		return err
-	}
-	if !hasLease {
-		_, err := s.db.ExecContext(ctx, `
-			UPDATE apply_comments SET superseded_at = NOW(), updated_at = NOW()
-			WHERE apply_id = ? AND comment_state = ? AND superseded_at IS NULL
-		`, applyID, commentState)
-		return err
-	}
-	query := s.dialect.JoinedUpdate(
-		"apply_comments", "c", "applies", "a", "a.id = c.apply_id",
-		[]JoinedUpdateAssignment{
-			{Column: "superseded_at", Expr: "NOW()"},
-			{Column: "updated_at", Expr: "NOW()"},
-		},
-		"c.apply_id = ? AND c.comment_state = ? AND c.superseded_at IS NULL AND "+s.dialect.LeaseTokenFence("applies", "a", "id", "lease_token"),
-	)
-	result, err := s.db.ExecContext(ctx, query, applyID, commentState, lease.Token)
-	if err != nil {
-		return err
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("read apply comment supersede rows affected for apply %d state %s: %w", applyID, commentState, err)
-	}
-	if rows == 0 {
-		// Zero rows can mean the row was missing, already superseded, or the lease
-		// was lost. The first two are benign; surface only a lost lease.
-		if err := ensureApplyLeaseStillOwned(ctx, s.db, lease); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.updateCommentMarker(ctx, applyID, commentState, commentMarker{column: "superseded_at", expr: "NOW()", unchanged: "superseded_at IS NULL", operation: "supersede"})
 }
 
 // ClearPendingFreeze removes the pending-freeze marker for a single
@@ -228,24 +194,37 @@ func (s *applyCommentStore) Supersede(ctx context.Context, applyID int64, commen
 // landed on GitHub. A missing row or an already-clear marker is not an error;
 // with a lease in context, a zero-row update surfaces a lost lease.
 func (s *applyCommentStore) ClearPendingFreeze(ctx context.Context, applyID int64, commentState string) error {
+	return s.updateCommentMarker(ctx, applyID, commentState, commentMarker{column: "pending_freeze_github_comment_id", expr: "NULL", unchanged: "pending_freeze_github_comment_id IS NOT NULL", operation: "pending-freeze clear"})
+}
+
+// commentMarker is an update of one apply comment column: set column to expr
+// on a row where unchanged still holds. operation names it in errors.
+type commentMarker struct {
+	column, expr, unchanged, operation string
+}
+
+// updateCommentMarker applies m to the (apply_id, comment_state) row. With an
+// apply lease in context the update is fenced by that lease. Zero rows can
+// mean the row was missing or already updated, which are benign, or that the
+// lease was lost, which is the only one surfaced.
+func (s *applyCommentStore) updateCommentMarker(ctx context.Context, applyID int64, commentState string, m commentMarker) error {
 	lease, hasLease, err := applyLeaseFromContext(ctx, applyID)
 	if err != nil {
 		return err
 	}
 	if !hasLease {
-		_, err := s.db.ExecContext(ctx, `
-			UPDATE apply_comments SET pending_freeze_github_comment_id = NULL, updated_at = NOW()
-			WHERE apply_id = ? AND comment_state = ? AND pending_freeze_github_comment_id IS NOT NULL
-		`, applyID, commentState)
+		_, err := s.db.ExecContext(ctx,
+			"UPDATE apply_comments SET "+m.column+" = "+m.expr+", updated_at = NOW() WHERE apply_id = ? AND comment_state = ? AND "+m.unchanged,
+			applyID, commentState)
 		return err
 	}
 	query := s.dialect.JoinedUpdate(
 		"apply_comments", "c", "applies", "a", "a.id = c.apply_id",
 		[]JoinedUpdateAssignment{
-			{Column: "pending_freeze_github_comment_id", Expr: "NULL"},
+			{Column: m.column, Expr: m.expr},
 			{Column: "updated_at", Expr: "NOW()"},
 		},
-		"c.apply_id = ? AND c.comment_state = ? AND c.pending_freeze_github_comment_id IS NOT NULL AND "+s.dialect.LeaseTokenFence("applies", "a", "id", "lease_token"),
+		"c.apply_id = ? AND c.comment_state = ? AND c."+m.unchanged+" AND "+s.dialect.LeaseTokenFence("applies", "a", "id", "lease_token"),
 	)
 	result, err := s.db.ExecContext(ctx, query, applyID, commentState, lease.Token)
 	if err != nil {
@@ -253,15 +232,10 @@ func (s *applyCommentStore) ClearPendingFreeze(ctx context.Context, applyID int6
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("read apply comment pending-freeze clear rows affected for apply %d state %s: %w", applyID, commentState, err)
+		return fmt.Errorf("read apply comment %s rows affected for apply %d state %s: %w", m.operation, applyID, commentState, err)
 	}
 	if rows == 0 {
-		// Zero rows can mean the row was missing, the marker was already clear,
-		// or the lease was lost. The first two are benign; surface only a lost
-		// lease.
-		if err := ensureApplyLeaseStillOwned(ctx, s.db, lease); err != nil {
-			return err
-		}
+		return ensureApplyLeaseStillOwned(ctx, s.db, lease)
 	}
 	return nil
 }
