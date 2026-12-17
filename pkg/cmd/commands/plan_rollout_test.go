@@ -266,8 +266,8 @@ func TestWritePlanBody_RolloutSummaryCountsATableEveryGroupAltersOnce(t *testing
 
 // A sharded rollout's plans open on a header per namespace, which brings its
 // own blank line. The group heading leaves that line to the header, so one
-// blank line separates the heading from "── ns_0 ──", as one does everywhere
-// else in the plan.
+// blank line separates the heading from "── 2 schemas ──", as one does
+// everywhere else in the plan.
 func TestWritePlanBody_RolloutGroupHeadingAndNamespaceHeaderAreOneBlankLineApart(t *testing.T) {
 	inNamespaces := func(namespaces ...string) []*apitypes.SchemaChangeResponse {
 		var changes []*apitypes.SchemaChangeResponse
@@ -296,7 +296,7 @@ func TestWritePlanBody_RolloutGroupHeadingAndNamespaceHeaderAreOneBlankLineApart
 	}
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
-	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002\n\n  ── ns_0 ──\n", "%s", out)
+	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002\n\n  ── 2 schemas ──\n  ns_0, ns_1\n", "%s", out)
 	assert.NotContains(t, out, "prod/payments-002\n\n\n", "no second blank line under the heading:\n%s", out)
 	assert.Contains(t, out, "▸ target prod/payments-003\n\n  No schema changes detected\n", "%s", out)
 }

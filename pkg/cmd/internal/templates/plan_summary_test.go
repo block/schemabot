@@ -186,8 +186,8 @@ func TestWritePlanSummaryWithVSchema_MatchesThePlainSummaryLine(t *testing.T) {
 }
 
 // Six keyspaces add the same table and the engine finalizes each. The finalize
-// is part of the DDL's work, so they collapse like any keyspaces with identical
-// DDL. Keyspaces whose only work is a finalize keep a line each instead.
+// is part of the DDL's work, so they fold like any keyspaces with identical
+// DDL. Keyspaces whose only work is a finalize fold the same way.
 func TestWriteNamespaceChangesCollapsesFinalizedKeyspacesWithTheSameDDL(t *testing.T) {
 	changes := []DDLChange{{ChangeType: "create", TableName: "refunds", DDL: "CREATE TABLE `refunds` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}}
 	var withDDL, finalizeOnly []NamespaceChange
@@ -197,12 +197,13 @@ func TestWriteNamespaceChangesCollapsesFinalizedKeyspacesWithTheSameDDL(t *testi
 	}
 
 	collapsed := ansi.Strip(captureStdout(t, func() { WriteNamespaceChanges(withDDL, false, "payments", schema.DialectMySQL) }))
-	assert.Contains(t, collapsed, "... and 3 more keyspaces with identical changes")
+	assert.Contains(t, collapsed, "── 6 keyspaces ──", "%s", collapsed)
 	assert.Equal(t, 1, strings.Count(collapsed, "+ refunds"), "%s", collapsed)
 	assert.NotContains(t, collapsed, "Finalized by the engine")
 
 	listed := ansi.Strip(captureStdout(t, func() { WriteNamespaceChanges(finalizeOnly, false, "payments", schema.DialectMySQL) }))
-	assert.Equal(t, 6, strings.Count(listed, "~ Finalized by the engine once every shard's DDL has landed"), "%s", listed)
+	assert.Contains(t, listed, "── 6 keyspaces ──", "%s", listed)
+	assert.Equal(t, 1, strings.Count(listed, "~ Finalized by the engine once every shard's DDL has landed"), "%s", listed)
 }
 
 // A PostgreSQL set of new objects is one change stored under its first table,

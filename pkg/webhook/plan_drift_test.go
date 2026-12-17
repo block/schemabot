@@ -786,6 +786,7 @@ func TestDeploymentPlanGroups_DiscloseEachTargetsUnsafeChanges(t *testing.T) {
 	assert.True(t, groups[0].Primary)
 	assert.Empty(t, groups[0].UnsafeChanges, "the primary target has nothing to run")
 	assert.Equal(t, []templates.UnsafeChangeData{{
+		Namespace:  "testapp",
 		Table:      "bikes",
 		Reason:     "has_timestamp: column created_at uses TIMESTAMP",
 		DDL:        create,
@@ -859,7 +860,7 @@ func TestMemberUnsafeChanges_ShardsWithTheSameFindingsInAnotherOrderShareOneChan
 	assert.Equal(t, []templates.UnsafeChangeData{{
 		Table: "users", Reason: column + "; " + index, DDL: dropCol, ChangeType: "alter",
 		Shards: []string{"-80", "80-"}, TotalShards: 2,
-	}}, memberUnsafeChanges(cs))
+	}}, memberUnsafeChanges(cs, storage.DatabaseTypeMySQL))
 }
 
 // Targets that run the same DDL share a group, but each target's unsafe
@@ -911,12 +912,12 @@ func TestMemberUnsafeChanges_DropIsUnsafeWithoutAVerdict(t *testing.T) {
 		{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER},
 	}}}}
 	assert.Equal(t, []templates.UnsafeChangeData{{
-		Table: "legacy", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy`", ChangeType: "drop",
-	}}, memberUnsafeChanges(cs))
+		Namespace: "testapp", Table: "legacy", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy`", ChangeType: "drop",
+	}}, memberUnsafeChanges(cs, storage.DatabaseTypeMySQL))
 
 	var list []templates.UnsafeChangeData
 	for _, target := range []string{"eu", "us", "us"} {
-		for _, uc := range memberUnsafeChanges(cs) {
+		for _, uc := range memberUnsafeChanges(cs, storage.DatabaseTypeMySQL) {
 			addUnsafeTarget(&list, uc, target)
 		}
 	}
@@ -942,10 +943,10 @@ func TestMemberUnsafeChanges_ListsVSchemaChanges(t *testing.T) {
 	}}
 
 	assert.Equal(t, []templates.UnsafeChangeData{
-		{Table: "legacy", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy`", ChangeType: "drop"},
+		{Namespace: "commerce", Table: "legacy", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy`", ChangeType: "drop"},
 		{Table: "commerce/vschema.json", Reason: "removes vindex orders_lookup, which routes queries on orders", ChangeType: apitypes.VSchemaChangeType},
 		{Table: "customers/vschema.json", Reason: "VSchema deletions were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe", ChangeType: apitypes.VSchemaChangeType},
-	}, memberUnsafeChanges(cs))
+	}, memberUnsafeChanges(cs, storage.DatabaseTypeMySQL))
 }
 
 // Each target notes what it found on its own tables. Targets that run the

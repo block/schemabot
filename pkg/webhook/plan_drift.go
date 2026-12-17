@@ -15,6 +15,7 @@ import (
 	"github.com/block/schemabot/pkg/proto/ternconv"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -324,7 +325,7 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 		groups[at].LintViolations = addMemberLint(groups[at].LintViolations, e.LintViolations, names[i])
 		// An unsafe change is disclosed under the targets that carry it too, so
 		// one --allow-unsafe consents to it on every target the apply runs.
-		for _, uc := range memberUnsafeChanges(e.ChangeSet) {
+		for _, uc := range memberUnsafeChanges(e.ChangeSet, e.DatabaseType) {
 			addUnsafeTarget(&groups[at].UnsafeChanges, uc, names[i])
 		}
 	}
@@ -570,8 +571,28 @@ func qualifyModeTables[T modeChange](list []T) {
 // Each namespace's unsafe VSchema change follows its table changes, read by
 // apitypes.SchemaChangeResponse.VSchemaUnsafeChanges as the primary plan's
 // are, so an undecodable record is listed as unsafe rather than dropped.
-func memberUnsafeChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
-	return append(memberUnsafeTableChanges(cs), memberUnsafeVSchemaChanges(cs)...)
+func memberUnsafeChanges(cs tern.ChangeSet, databaseType string) []templates.UnsafeChangeData {
+	noun := templates.NamespaceNounFor(databaseType == storage.DatabaseTypeMySQL, databaseType)
+	tables := templates.FoldUnsafeNamespaces(memberUnsafeTableChanges(cs), noun, memberNamespacesWithTableChanges(cs))
+	return append(tables, memberUnsafeVSchemaChanges(cs)...)
+}
+
+// memberNamespacesWithTableChanges counts the namespaces one member's plan
+// changes a table in, as PlanResponse.NamespacesWithTableChanges counts the
+// primary plan's.
+func memberNamespacesWithTableChanges(cs tern.ChangeSet) int {
+	namespaces := make(map[string]bool)
+	for _, sc := range cs.Changes {
+		if len(sc.GetTableChanges()) > 0 {
+			namespaces[sc.GetNamespace()] = true
+		}
+	}
+	for _, sp := range cs.Shards {
+		if sp != nil && len(sp.GetChanges()) > 0 {
+			namespaces[sp.GetNamespace()] = true
+		}
+	}
+	return len(namespaces)
 }
 
 // memberUnsafeVSchemaChanges lists each namespace's unsafe VSchema change in
@@ -620,10 +641,10 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 				// Shards whose reasons name the same findings in any order share
 				// an entry, which keeps the first shard's reason text.
 				at := slices.IndexFunc(out, func(c templates.UnsafeChangeData) bool {
-					return c.Table == uc.Table && sameUnsafeReason(c.Reason, uc.Reason)
+					return c.Namespace == sp.GetNamespace() && c.Table == uc.Table && sameUnsafeReason(c.Reason, uc.Reason)
 				})
 				if at < 0 {
-					out = append(out, templates.UnsafeChangeData{Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
+					out = append(out, templates.UnsafeChangeData{Namespace: sp.GetNamespace(), Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
 					at = len(out) - 1
 				}
 				out[at].Shards = append(out[at].Shards, sp.GetShard())
@@ -637,7 +658,7 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 	for _, sc := range cs.Changes {
 		for _, tc := range sc.GetTableChanges() {
 			if uc, ok := unsafeOf(tc); ok {
-				out = append(out, templates.UnsafeChangeData{Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
+				out = append(out, templates.UnsafeChangeData{Namespace: sc.GetNamespace(), Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
 			}
 		}
 	}
@@ -654,7 +675,7 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 func addUnsafeTarget(list *[]templates.UnsafeChangeData, change templates.UnsafeChangeData, target string) {
 	for i := range *list {
 		existing := &(*list)[i]
-		if existing.Table == change.Table && sameUnsafeReason(existing.Reason, change.Reason) && slices.Equal(existing.Shards, change.Shards) {
+		if sameUnsafeChange(*existing, change) {
 			if !slices.Contains(existing.Targets, target) {
 				existing.Targets = append(existing.Targets, target)
 			}
@@ -663,6 +684,16 @@ func addUnsafeTarget(list *[]templates.UnsafeChangeData, change templates.Unsafe
 	}
 	change.Targets = []string{target}
 	*list = append(*list, change)
+}
+
+// sameUnsafeChange reports whether two targets' unsafe changes are the same
+// change: on the same table, for the same findings, on the same shards and in
+// the same namespaces.
+func sameUnsafeChange(a, b templates.UnsafeChangeData) bool {
+	if a.Table != b.Table || !sameUnsafeReason(a.Reason, b.Reason) {
+		return false
+	}
+	return slices.Equal(a.Shards, b.Shards) && slices.Equal(a.Namespaces, b.Namespaces)
 }
 
 // memberPlanChanges renders one member's plan into the shape the comment renders

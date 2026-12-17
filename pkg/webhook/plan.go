@@ -1417,7 +1417,7 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 		return nil
 	}
 	total := plannedShardCount(shards)
-	type key struct{ table, reason string }
+	type key struct{ namespace, table, reason string }
 	var order []key
 	byKey := make(map[key]*templates.UnsafeChangeData)
 	for _, sp := range shards {
@@ -1429,10 +1429,10 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 			if !ok {
 				continue
 			}
-			k := key{table: unsafeChange.Table, reason: unsafeChange.Reason}
+			k := key{namespace: sp.Namespace, table: unsafeChange.Table, reason: unsafeChange.Reason}
 			uc := byKey[k]
 			if uc == nil {
-				uc = &templates.UnsafeChangeData{Table: unsafeChange.Table, Reason: unsafeChange.Reason, DDL: unsafeChange.DDL, ChangeType: unsafeChange.ChangeType, TotalShards: total}
+				uc = &templates.UnsafeChangeData{Namespace: sp.Namespace, Table: unsafeChange.Table, Reason: unsafeChange.Reason, DDL: unsafeChange.DDL, ChangeType: unsafeChange.ChangeType, TotalShards: total}
 				byKey[k] = uc
 				order = append(order, k)
 			}
@@ -1494,6 +1494,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 		for _, t := range sc.TableChanges {
 			if uc, ok := t.DisclosedUnsafeChange(); ok {
 				unsafe = append(unsafe, templates.UnsafeChangeData{
+					Namespace:  sc.Namespace,
 					Table:      uc.Table,
 					Reason:     uc.Reason,
 					DDL:        uc.DDL,
@@ -1506,6 +1507,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 	for i := range unsafe {
 		unsafe[i].FindingColumns = columns[unsafe[i].Table]
 	}
+	unsafe = templates.FoldUnsafeNamespaces(unsafe, templates.NamespaceNounFor(planResp.DatabaseType == storage.DatabaseTypeMySQL, planResp.DatabaseType), planResp.NamespacesWithTableChanges())
 	for _, sc := range planResp.Changes {
 		if sc == nil {
 			continue
