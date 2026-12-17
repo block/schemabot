@@ -109,11 +109,7 @@ func TestE2EWebhookMetrics(t *testing.T) {
 
 	setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	// Send an issue_comment webhook (plan command).
 	commentReq := buildWebhookRequest(t, webhookPayloadOpts{
