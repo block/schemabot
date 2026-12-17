@@ -27,13 +27,14 @@ func (s *driverPoolStore) Heartbeat(ctx context.Context, server *storage.DriverP
 		[]string{"server_id"},
 		[]UpsertAssignment{
 			{Column: "drivers"},
+			{Column: "moves_honor_pending_drop_fence"},
 			{Column: "updated_at", Expr: now},
 		},
 	)
 	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO driver_pools (server_id, drivers, updated_at)
-		VALUES (?, ?, `+now+`)
-		`+upsert, server.ServerID, server.Drivers); err != nil {
+		INSERT INTO driver_pools (server_id, drivers, moves_honor_pending_drop_fence, updated_at)
+		VALUES (?, ?, ?, `+now+`)
+		`+upsert, server.ServerID, server.Drivers, server.MovesHonorPendingDropFence); err != nil {
 		return fmt.Errorf("heartbeat driver pool %s: %w", server.ServerID, err)
 	}
 	return nil
@@ -63,7 +64,7 @@ func (s *driverPoolStore) Deregister(ctx context.Context, serverID string) error
 // storage.DriverPoolLiveWindow.
 func (s *driverPoolStore) ListLive(ctx context.Context) ([]*storage.DriverPool, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT server_id, drivers, created_at, updated_at
+		SELECT server_id, drivers, moves_honor_pending_drop_fence, created_at, updated_at
 		FROM driver_pools
 		WHERE updated_at >= `+driverPoolCutoff(s.dialect, storage.DriverPoolLiveWindow.Microseconds())+`
 		ORDER BY server_id`)
@@ -75,7 +76,7 @@ func (s *driverPoolStore) ListLive(ctx context.Context) ([]*storage.DriverPool, 
 	var servers []*storage.DriverPool
 	for rows.Next() {
 		var server storage.DriverPool
-		if err := rows.Scan(&server.ServerID, &server.Drivers, &server.CreatedAt, &server.UpdatedAt); err != nil {
+		if err := rows.Scan(&server.ServerID, &server.Drivers, &server.MovesHonorPendingDropFence, &server.CreatedAt, &server.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan live driver pool: %w", err)
 		}
 		servers = append(servers, &server)

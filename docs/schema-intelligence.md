@@ -1234,7 +1234,16 @@ CLI and the PR comment name the coverage, as in the example below. A shard
 that failed or stopped before it reported adds nothing. A shard sets `copies_no_rows: true` when every
 change it runs on the table copies no rows (a `CREATE TABLE`, a `DROP TABLE`,
 or an instant `ALTER`), so a running shard reads as applying rather than as a
-table copy. `estimated_bytes` is the table's planned size
+table copy. A shard the engine's throttler is holding back sets
+`throttled: true` and its own `throttle_reason`. The table's `throttled` and
+`throttle_reason` name only its first throttled shard, so the shards say which
+ones are held back. The CLI and the PR comment count them on the shards line
+(`· 31 throttled`), end each listed shard's line with `throttled`, and add one
+note per signal under the table with the reading of its slowest shard
+(`Throttled on 28 shards: commit-latency 112.4ms >= 100ms`). When the
+held-back shards name different signals, each shard's line names its own
+(`throttled: commit-latency`).
+`estimated_bytes` is the table's planned size
 across all its shards, and `planned_shards` the number of shards the plan
 recorded it spanning. A shard whose wave has not started reports its
 operation's state and no rows. A table on its keyspace's only shard keeps its
@@ -1793,13 +1802,13 @@ schemabot status -e production
 ```
 
 ```text
-2 active schema changes
+2 active applies
 
   APPLY ID          DATABASE  ENV         STATE                STARTED         SOURCE
   apply-example-73  shop      production  Running              20 minutes ago  example/store#42
   apply-example-72  billing   production  Waiting for cutover  2 hours ago     example/billing#73
 
-Recent schema changes
+Recent applies
 1 total: 1 Completed
 
   APPLY ID          DATABASE  ENV         STATE      STARTED     SOURCE
@@ -1854,7 +1863,7 @@ request set it; a server that predates `active=false` omits the echo.
 
 Without `--state` or `--failed`, `schemabot status` makes one request for each
 half. It lists every active apply first, newest first, then the finished ones a
-page at a time under **Recent schema changes**. `--limit` and `--after` page
+page at a time under **Recent applies**. `--limit` and `--after` page
 the finished applies; a page reached with `--after` lists only finished
 applies.
 
@@ -1885,12 +1894,12 @@ schemabot status -e staging -n 1000
 Output excerpt (illustrative values):
 
 ```text
-1 active schema change
+1 active apply
 
   APPLY ID            DATABASE  ENV      STATE    STARTED         SOURCE
   apply-example-1171  shop      staging  Running  20 minutes ago  example/store#42
 
-Recent schema changes
+Recent applies
 1170 total: 1150 Completed · 20 Failed
 
   APPLY ID            DATABASE  ENV      STATE      STARTED         SOURCE
@@ -1898,7 +1907,7 @@ Recent schema changes
   ...
   apply-example-172   billing   staging  Completed  9 days ago      example/billing#75
 
-Showing the 1000 most recent schema changes. Add --after apply-example-172 for the next 1000.
+Showing the 1000 most recent applies. Add --after apply-example-172 for the next 1000.
 Use 'schemabot status <apply_id>' to view details
 ```
 
@@ -1909,7 +1918,7 @@ schemabot status -e staging -n 1000 --after apply-example-172
 Output excerpt (illustrative values):
 
 ```text
-Recent schema changes
+Recent applies
 1170 total: 1150 Completed · 20 Failed
 
   APPLY ID           DATABASE  ENV      STATE      STARTED      SOURCE
@@ -2363,7 +2372,10 @@ part of that work, so it is not counted, and a namespace whose VSchema change
 the engine generates entirely from the plan's DDL has nothing to review, so it
 is counted by its DDL alone. A plan with no changes omits every count; a plan
 whose only work is a finalize carries `finalize_count` alone, and
-`list-plans` renders it as `1 finalize` rather than `no changes`. The
+`list-plans` renders it as `1 finalize` rather than `no changes`. A rollback
+plan also carries `restore_count`, the number of tables it restores from
+quarantine, so a rollback that only restores tables renders as `2 restore`
+rather than `no changes`. The
 repository, PR, and
 head SHA it was planned from appear when the plan came from a PR (an ad-hoc
 CLI plan has none, and older plans may lack the SHA); `deployment` names the
@@ -2379,7 +2391,7 @@ that member's `deployment/target` as `narrowed_to`; it says nothing about the
 environment's other members and is applied to that member alone. A plan of the
 whole rollout omits the field. Likewise, a plan of a sharded target made for
 some of its shards first carries those shards, sorted, as `narrowed_to_shards`;
-it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. Because a plan is
+it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. A rollback plan that brings dropped tables back from quarantine lists them as `rollback_restores`, each with its `namespace`, `table`, `drop_id`, and, when known, `estimated_rows`, `estimated_bytes`, and `expires_at`; the apply restores them, rows included, before it runs anything else. Because a plan is
 stamped with the commit it was computed from, a caller can join it back to the
 repository to inspect the proposed change at that commit. To establish what
 actually ran, inspect the apply's task DDL and outcome through progress.
@@ -2947,10 +2959,12 @@ logged. Its state and history are unchanged. See
 
 The database-independent route, `GET /api/logs?apply_id=apply-example-73`,
 returns the same shape. The default window is the latest 50 entries, returned
-oldest first. Set `limit` to request a larger window. When `truncated` is true,
-older entries exist; increasing the limit reads further back. There is no
-pagination cursor. Remote deployment logs cap the window at 999 entries per
-source, so increasing the limit cannot always recover the whole lifecycle.
+oldest first. Set `limit` to request a larger window, up to 999 entries. A
+larger `limit` is served as 999, for SchemaBot's own log and for each remote
+deployment source alike. When `truncated` is true, older entries exist.
+Increasing the limit reads further back, up to 999 entries. There is no
+pagination cursor, so the whole lifecycle of an apply with more entries than
+that cannot be read through this endpoint.
 
 An `apply_id` the server never stored answers `404` with `error_code`
 `not_found` and a message that names the ID. `schemabot logs <apply_id>`

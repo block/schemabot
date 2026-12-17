@@ -126,19 +126,39 @@ func (s *planCommentStore) MarkMinimized(ctx context.Context, id int64) error {
 	return nil
 }
 
-// MarkDeleted stamps deleted_at after the GitHub delete call succeeded.
-// An already-deleted row is not an error.
-func (s *planCommentStore) MarkDeleted(ctx context.Context, id int64) error {
+// UnmarkDeleted clears deleted_at on a comment whose GitHub delete did not
+// happen. A row that is not marked deleted is not an error.
+func (s *planCommentStore) UnmarkDeleted(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `
+		UPDATE plan_comments
+		SET deleted_at = NULL,
+		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+		WHERE id = ? AND deleted_at IS NOT NULL
+	`, id)
+	if err != nil {
+		return fmt.Errorf("clear the deleted mark of plan comment %d: %w", id, err)
+	}
+	return nil
+}
+
+// MarkDeleted stamps deleted_at. The sweep stamps it before the GitHub delete
+// call. It reports whether this call stamped the row; an already-deleted or
+// missing row reports false and is not an error.
+func (s *planCommentStore) MarkDeleted(ctx context.Context, id int64) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
 		UPDATE plan_comments
 		SET deleted_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE id = ? AND deleted_at IS NULL
 	`, id)
 	if err != nil {
-		return fmt.Errorf("mark plan comment %d deleted: %w", id, err)
+		return false, fmt.Errorf("mark plan comment %d deleted: %w", id, err)
 	}
-	return nil
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read rows affected marking plan comment %d deleted: %w", id, err)
+	}
+	return rows == 1, nil
 }
 
 // canonicalizePlanCommentIdentity folds the identity keys that appear in this

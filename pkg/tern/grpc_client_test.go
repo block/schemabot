@@ -554,10 +554,12 @@ type capturingTernServer struct {
 	// cutoverEchoesCommandID answers Cutover with the request's command id,
 	// as a data plane that records each command once does.
 	cutoverEchoesCommandID bool
-	cutoverMessage         string
-	startCalled            bool // tracks whether Start was actually invoked
-	startCalls             int
-	startCaller            string
+	// duringCutover runs while a Cutover call is in flight, before it answers.
+	duringCutover  func()
+	cutoverMessage string
+	startCalled    bool // tracks whether Start was actually invoked
+	startCalls     int
+	startCaller    string
 	// startHook, when set, runs on every Start with the call's 1-based number
 	// and returns that call's error in place of startErr.
 	startHook func(call int) error
@@ -722,7 +724,11 @@ func (s *capturingTernServer) Cutover(_ context.Context, req *ternv1.CutoverRequ
 	accepted := s.cutoverAccepted
 	message := s.cutoverMessage
 	echo := s.cutoverEchoesCommandID
+	during := s.duringCutover
 	s.mu.Unlock()
+	if during != nil {
+		during()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -8539,8 +8545,8 @@ func TestGRPCClient_ResumeApplyStartsDeferredDeployFromPendingRequest(t *testing
 }
 
 func TestGRPCClient_ResumeApplyStartErrorLeavesApplyStopped(t *testing.T) {
-	// When the operator accepts a stored start request but remote Tern rejects
-	// the Start RPC, keep the apply stopped with a visible reason and leave the
+	// When the operator accepts a stored start request but remote Tern refuses
+	// the Start RPC outright, keep the apply stopped with a visible reason and leave the
 	// start request pending for a later retry/reconciliation attempt.
 	server := &capturingTernServer{
 		progressState:    ternv1.State_STATE_STOPPED,
@@ -8551,7 +8557,7 @@ func TestGRPCClient_ResumeApplyStartErrorLeavesApplyStopped(t *testing.T) {
 			Status:          state.Task.Stopped,
 			PercentComplete: 35,
 		}},
-		startErr: status.Error(codes.Unavailable, "remote start unavailable"),
+		startErr: status.Error(codes.FailedPrecondition, "remote start unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
@@ -8959,7 +8965,7 @@ func TestGRPCClient_ResumeApplyCutoverErrorFailsPendingRequest(t *testing.T) {
 	// A cutover RPC failure leaves a visible failed control request so the
 	// operator does not retry indefinitely without a new operator request.
 	server := &capturingTernServer{
-		cutoverErr: status.Error(codes.Unavailable, "remote cutover unavailable"),
+		cutoverErr: status.Error(codes.FailedPrecondition, "remote cutover unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
@@ -9033,9 +9039,9 @@ func TestGRPCClient_ProcessPendingCutoverNotAcceptedRestoresApplyState(t *testin
 		wantRequestErr string
 	}{
 		{
-			name: "call fails with data plane unavailable",
+			name: "data plane refuses the call as a failed precondition",
 			configure: func(server *capturingTernServer, _ *GRPCClient) {
-				server.cutoverErr = status.Error(codes.Unavailable, "remote cutover unavailable")
+				server.cutoverErr = status.Error(codes.FailedPrecondition, "remote cutover unavailable")
 			},
 			wantErr:        "remote cutover unavailable",
 			wantRequestErr: "remote cutover failed",
@@ -9093,7 +9099,7 @@ func TestGRPCClient_ProcessPendingCutoverNotAcceptedRestoresApplyState(t *testin
 // the apply wedged behind a failed request.
 func TestGRPCClient_ProcessPendingCutoverRestoreFailureKeepsRequestPending(t *testing.T) {
 	server := &capturingTernServer{
-		cutoverErr: status.Error(codes.Unavailable, "remote cutover unavailable"),
+		cutoverErr: status.Error(codes.FailedPrecondition, "remote cutover unavailable"),
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
@@ -10904,18 +10910,21 @@ func TestGRPCMethodDeadlineCoversEveryTernRPC(t *testing.T) {
 		ternv1.Tern_StorageSchemaPlan_FullMethodName:       true,
 	}
 	control := map[string]bool{
-		ternv1.Tern_Progress_FullMethodName:           true,
-		ternv1.Tern_BatchProgress_FullMethodName:      true,
-		ternv1.Tern_Logs_FullMethodName:               true,
-		ternv1.Tern_Cutover_FullMethodName:            true,
-		ternv1.Tern_Health_FullMethodName:             true,
-		ternv1.Tern_Stop_FullMethodName:               true,
-		ternv1.Tern_Cancel_FullMethodName:             true,
-		ternv1.Tern_Start_FullMethodName:              true,
-		ternv1.Tern_DriverCapacity_FullMethodName:     true,
-		ternv1.Tern_ResolveNamespaces_FullMethodName:  true,
-		ternv1.Tern_ListPendingDrops_FullMethodName:   true,
-		ternv1.Tern_RestorePendingDrop_FullMethodName: true,
+		ternv1.Tern_Progress_FullMethodName:                true,
+		ternv1.Tern_BatchProgress_FullMethodName:           true,
+		ternv1.Tern_Logs_FullMethodName:                    true,
+		ternv1.Tern_Cutover_FullMethodName:                 true,
+		ternv1.Tern_Health_FullMethodName:                  true,
+		ternv1.Tern_Stop_FullMethodName:                    true,
+		ternv1.Tern_Cancel_FullMethodName:                  true,
+		ternv1.Tern_Start_FullMethodName:                   true,
+		ternv1.Tern_DriverCapacity_FullMethodName:          true,
+		ternv1.Tern_ResolveNamespaces_FullMethodName:       true,
+		ternv1.Tern_ListPendingDrops_FullMethodName:        true,
+		ternv1.Tern_RestorePendingDrop_FullMethodName:      true,
+		ternv1.Tern_DropPendingDrop_FullMethodName:         true,
+		ternv1.Tern_SettlePendingDrop_FullMethodName:       true,
+		ternv1.Tern_PrunePendingDropRecords_FullMethodName: true,
 	}
 
 	require.Empty(t, ternv1.Tern_ServiceDesc.Streams, "streaming RPCs bypass the unary deadline interceptor")
@@ -11216,4 +11225,65 @@ func TestRemoteTaskStateChangeMessageCarriesTheFailureCause(t *testing.T) {
 		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", State: state.Task.Failed, ErrorMessage: cause}))
 	assert.Equal(t, "Remote task users on shard 80-c0 changed state",
 		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0", State: state.Task.Running, ErrorMessage: cause}))
+}
+
+// A DROP that ran on a data plane leaves its copy recorded on the data
+// plane's task row. Progress serves that copy across the gRPC hop, and the
+// control plane mirrors it onto its own task row, so control-plane storage
+// knows where the dropped table went. A later answer from a data plane that
+// predates the field carries no copies, and the mirrored record stays.
+func TestGRPCClient_MirrorsTheCopiesADataPlaneDropMoved(t *testing.T) {
+	ordersCopy := engine.MovedCopy{
+		SourceNamespace:     "testdb",
+		SourceTable:         "orders",
+		QuarantineNamespace: "_pending_drops",
+		QuarantineTable:     "_orders_20261212",
+		DropID:              "drop-orders",
+	}
+	remoteApply := &storage.Apply{
+		ID:              46,
+		ApplyIdentifier: "apply-drop-orders",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Engine:          storage.EngineSpirit,
+		State:           state.Apply.Completed,
+	}
+	remoteTask := &storage.Task{
+		ID: 14, ApplyID: remoteApply.ID, TaskIdentifier: "task-drop-orders",
+		Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit,
+		Namespace: "testdb", TableName: "orders", DDLAction: "drop", State: state.Task.Completed,
+		MovedCopies: []engine.MovedCopy{ordersCopy},
+	}
+	dataPlane := &LocalClient{
+		config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+		storage: &exactProgressStorage{
+			applies: &exactProgressApplyStore{apply: remoteApply},
+			tasks:   &exactProgressTaskStore{tasks: []*storage.Task{remoteTask}},
+		},
+		logger: slog.Default(),
+	}
+	served, err := dataPlane.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: remoteApply.ApplyIdentifier, Environment: "staging"})
+	require.NoError(t, err)
+	assert.True(t, served.ReportsMovedCopies, "a data plane that records copies says so")
+	require.Len(t, served.Tables, 1)
+
+	storedApply := &storage.Apply{ID: 32, ApplyIdentifier: remoteApply.ApplyIdentifier, State: state.Apply.Running}
+	storedTask := &storage.Task{
+		ID: 38, ApplyID: storedApply.ID, TaskIdentifier: "task-drop-orders",
+		Namespace: "testdb", TableName: "orders", DDLAction: "drop", State: state.Task.Running,
+	}
+	controlPlane := &GRPCClient{
+		storage: &mockStorage{
+			tasks: &mockTaskStore{tasks: []*storage.Task{storedTask}},
+			logs:  &mockApplyLogStore{},
+		},
+	}
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, controlPlane.syncStoredTasksFromRemoteTasks(t.Context(), storedApply, []*storage.Task{storedTask}, served.Tables, now))
+	assert.Equal(t, []engine.MovedCopy{ordersCopy}, storedTask.MovedCopies,
+		"the control plane records the copy the data plane's DROP moved")
+
+	olderDataPlane := []*ternv1.TableProgress{{TableName: "orders", Namespace: "testdb", Status: state.Task.Completed}}
+	require.NoError(t, controlPlane.syncStoredTasksFromRemoteTasks(t.Context(), storedApply, []*storage.Task{storedTask}, olderDataPlane, now))
+	assert.Equal(t, []engine.MovedCopy{ordersCopy}, storedTask.MovedCopies,
+		"an answer without copies never erases a mirrored one")
 }

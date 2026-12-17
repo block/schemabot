@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -432,6 +433,56 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		require.NoError(t, err)
 		require.NotNil(t, gotLegacy)
 		assert.Zero(t, gotLegacy.PlanChangeOrdinal)
+	})
+
+	// A DROP task records the copies its statement moved into pending drops.
+	// A task reads back with every copy in the order it was written, a task
+	// that moved nothing reads back with none, and a later write that carries
+	// no copies, such as a stale progress write, keeps the recorded ones.
+	t.Run("MovedCopies_RecordedByUpdate_SurviveAWriteWithoutThem", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_moved_copies_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_moved_copies", 904)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		drop := newTask(apply, "task_moved_copies_drop", "orders", now)
+		_, err := store.Tasks().Create(ctx, drop)
+		require.NoError(t, err)
+		untouched := newTask(apply, "task_moved_copies_none", "users", now)
+		_, err = store.Tasks().Create(ctx, untouched)
+		require.NoError(t, err)
+
+		copies := []engine.MovedCopy{
+			{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010203", DropID: "drop_orders", QuarantinedAt: now, ExpiresAt: now.Add(7 * 24 * time.Hour)},
+			{SourceNamespace: "app", SourceTable: "orders", QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_20261212T010305"},
+		}
+		got, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Empty(t, got.MovedCopies)
+		got.State = state.Task.Completed
+		got.MovedCopies = copies
+		require.NoError(t, store.Tasks().Update(ctx, got))
+
+		recorded, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, recorded)
+		assertMovedCopies(t, copies, recorded.MovedCopies)
+
+		recorded.MovedCopies = nil
+		recorded.State = state.Task.Failed
+		require.NoError(t, store.Tasks().Update(ctx, recorded))
+		kept, err := store.Tasks().Get(ctx, drop.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, kept)
+		assert.Equal(t, state.Task.Failed, kept.State)
+		assertMovedCopies(t, copies, kept.MovedCopies)
+
+		gotUntouched, err := store.Tasks().Get(ctx, untouched.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, gotUntouched)
+		assert.Empty(t, gotUntouched.MovedCopies)
 	})
 
 	t.Run("Create_Get_Update", func(t *testing.T) {
@@ -1192,4 +1243,31 @@ func createSet(t *testing.T, store storage.Storage, apply *storage.Apply, identi
 func referencingSet(i int) string {
 	return fmt.Sprintf(`CREATE TYPE app.note_kind_%d AS ENUM ('new');
 CREATE TABLE app.notes_%d (id bigint PRIMARY KEY, kind app.note_kind_%d, refund_id bigint REFERENCES app.refunds (id));`, i, i, i)
+}
+
+// assertSameCopyTime asserts a moved copy's time survived storage: unset
+// stays unset, and a set time keeps its milliseconds.
+func assertSameCopyTime(t *testing.T, want, got time.Time, what string, args ...any) {
+	t.Helper()
+	label := fmt.Sprintf(what, args...)
+	if want.IsZero() {
+		assert.True(t, got.IsZero(), "%s is unset, got %s", label, got)
+		return
+	}
+	assert.WithinDuration(t, want, got, time.Millisecond, label)
+}
+
+// assertMovedCopies checks that got holds the copies in want, in order. A
+// copy's time is compared within a millisecond, the precision its name
+// records, since a stored time need not round-trip exactly.
+func assertMovedCopies(t *testing.T, want, got []engine.MovedCopy) {
+	t.Helper()
+	require.Len(t, got, len(want))
+	for i := range want {
+		w, g := want[i], got[i]
+		assert.Equal(t, [5]string{w.SourceNamespace, w.SourceTable, w.QuarantineNamespace, w.QuarantineTable, w.DropID},
+			[5]string{g.SourceNamespace, g.SourceTable, g.QuarantineNamespace, g.QuarantineTable, g.DropID}, "copy %d", i)
+		assertSameCopyTime(t, w.QuarantinedAt, g.QuarantinedAt, "copy %d quarantine time", i)
+		assertSameCopyTime(t, w.ExpiresAt, g.ExpiresAt, "copy %d expiry", i)
+	}
 }
