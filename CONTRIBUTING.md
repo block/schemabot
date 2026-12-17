@@ -47,6 +47,18 @@ Vitess cluster without applying a schema or seeding data, so the commands it
 prints at the end are the demonstration. It builds the LocalScale image first;
 `make build-localscale-image` builds it on its own.
 
+### Preview a plan comment from real plans
+
+A change to how plans render can be checked against real databases before it merges. Save the plans with the CLI, then render them through your branch's code:
+
+```bash
+schemabot plan -s schema/ledger --json > plans.json
+go run ./pkg/cmd/planreplay -plans plans.json                     # the PR comment
+go run ./pkg/cmd/planreplay -plans plans.json -surface cli        # the CLI output
+```
+
+Use a CLI at least as new as the server that made the plans, since an older one drops fields it does not know. `go run ./pkg/cmd/planreplay -h` lists the flags that match a deployment's comment, such as `-environments` and `-operations-at-once`.
+
 See [docs/architecture.md](./docs/architecture.md) for an overview of how SchemaBot works.
 
 [docs/design/](./docs/design/) holds the design notes behind specific features: what was decided, the alternatives, and what a change to that code must preserve. Read the one that covers the code you are changing:
