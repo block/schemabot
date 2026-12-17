@@ -12,7 +12,10 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/metrics"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -332,9 +335,44 @@ func isRestoreOnlyRollback(plan *storage.Plan, req ApplyRequest) bool {
 }
 
 // restoreOnlyRollback restores the tables of a rollback plan that has nothing
-// else to run, and stores no apply. The lock the caller named must still be
-// held, as it must for an apply.
-func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, req ApplyRequest) (*apitypes.ApplyResponse, error) {
+// else to run, then stores the rollback as an apply that is already
+// completed. The lock the caller named must still be held, as it must for an
+// apply.
+//
+// The stored apply is what makes the restores count as a completed rollback:
+// the PR check reaches action_required (MG-7), and the merge gate request it
+// records fences plans read before the restores and re-plans the target's
+// other PRs (MG-1). The restores run first, because an apply stored before
+// them would claim a change a failed restore never made. Should storing it
+// fail, the tables stay restored and the refusal names them.
+func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, req ApplyRequest, options map[string]string) (*apitypes.ApplyResponse, int64, error) {
+	apply, err := s.admitRestoreOnlyRollback(ctx, plan, req, options)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := s.restoreRollbackDrops(ctx, plan, req); err != nil {
+		return nil, 0, err
+	}
+	storedApplyID, err := s.storage.Applies().Create(ctx, apply)
+	if err != nil {
+		return nil, 0, s.keepRestoresNamed(plan, req, applyCreationError(plan, req.LockID, apply, err))
+	}
+	apply.ID = storedApplyID
+	restored := rollbackRestoresMade(plan, req)
+	s.logger.Info("rollback restored its tables from quarantine and had nothing else to run, so it is stored as a completed rollback apply",
+		append(apply.LogAttrs(), "plan_id", plan.PlanIdentifier, "restored", len(restored))...)
+	s.finishRestoreOnlyRollback(ctx, apply)
+	return &apitypes.ApplyResponse{Accepted: true, ApplyID: apply.ApplyIdentifier, Restored: restored, RestoredOnly: true}, storedApplyID, nil
+}
+
+// admitRestoreOnlyRollback checks a rollback whose only work is restoring
+// tables the way an apply of its plan is checked, and builds the completed
+// apply that will record it. The lock the caller named must still be held,
+// and the selector must name the plan's target, so a request naming another
+// rollout member restores nothing. The apply carries the lock intent an apply
+// of the plan would, so storing it is refused when the lock no longer pins
+// the plan or the rollback plan already ran.
+func (s *Service) admitRestoreOnlyRollback(ctx context.Context, plan *storage.Plan, req ApplyRequest, options map[string]string) (*storage.Apply, error) {
 	lock, err := s.storage.Locks().Get(ctx, plan.Database, plan.DatabaseType)
 	if err != nil {
 		return nil, fmt.Errorf("look up the lock on %s/%s before restoring the tables of rollback plan %s: %w", plan.Database, plan.DatabaseType, plan.PlanIdentifier, err)
@@ -342,19 +380,63 @@ func (s *Service) restoreOnlyRollback(ctx context.Context, plan *storage.Plan, r
 	if err := refuseNamedLockNotHeld(plan.Database, plan.DatabaseType, req.LockID, lock); err != nil {
 		return nil, err
 	}
-	// The selector is checked against the plan as it is for an apply, so a
-	// request naming another rollout member restores nothing.
-	if _, _, err := s.applyTargets(plan, req); err != nil {
+	targets, narrowedTo, err := s.applyTargets(plan, req)
+	if err != nil {
 		return nil, err
 	}
-	if err := s.restoreRollbackDrops(ctx, plan, req); err != nil {
-		return nil, err
+	now := time.Now()
+	opts := storage.ApplyOptionsFromMap(options)
+	opts.Rollback = true
+	opts.PinnedRollback = isPinnedRollback(plan, req)
+	opts.NarrowedTo = narrowedTo
+	if req.freezeOverride != nil {
+		opts.FreezeOverride = req.freezeOverride.Identifier
 	}
-	restored := rollbackRestoresMade(plan, req)
-	s.logger.Info("rollback restored its tables from quarantine and has nothing else to run, so no apply is stored",
-		"plan_id", plan.PlanIdentifier, "database", plan.Database, "deployment", plan.Deployment, "environment", req.Environment,
-		"repository", plan.Repository, "pull_request", plan.PullRequest, "restored", len(restored))
-	return &apitypes.ApplyResponse{Accepted: true, Restored: restored}, nil
+	var lockID int64
+	if lock != nil {
+		lockID = lock.ID
+	}
+	return &storage.Apply{
+		ApplyIdentifier:       engine.NewApplyID(),
+		LockID:                lockID,
+		ExpectedLockOwner:     req.ExpectedLockOwner,
+		ExpectedPendingPlanID: req.ExpectedPendingPlanID,
+		PlanID:                plan.ID,
+		Database:              plan.Database,
+		DatabaseType:          plan.DatabaseType,
+		Repository:            plan.Repository,
+		PullRequest:           plan.PullRequest,
+		Environment:           req.Environment,
+		Deployment:            targets[0].Deployment,
+		Caller:                resolveCaller(ctx, req.Caller),
+		InstallationID:        req.InstallationID,
+		Engine:                storage.EngineForType(plan.DatabaseType),
+		State:                 state.Apply.Completed,
+		Options:               storage.MarshalApplyOptions(opts),
+		StartedAt:             &now,
+		CompletedAt:           &now,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+	}, nil
+}
+
+// finishRestoreOnlyRollback runs for a rollback stored already completed what
+// a drive's terminal tail runs for one it completes: it records the merge gate
+// request and refreshes the PR check. Each step is logged and left to its
+// reconciler on failure, as it is after a drive; the apply stays completed.
+func (s *Service) finishRestoreOnlyRollback(ctx context.Context, apply *storage.Apply) {
+	if s.hasMergeGateConsumer() {
+		s.recordMergeGateRequest(ctx, apply, metrics.MergeGateSourceRestoreOnlyRollback)
+	} else {
+		s.logger.Debug("no merge gate consumer registered on this server; no merge gate request recorded for the restore-only rollback",
+			apply.LogAttrs()...)
+	}
+	if s.OnRestoreOnlyRollbackStored == nil {
+		s.logger.Debug("no check refresh registered for a restore-only rollback on this server; its PR check is left as it is",
+			apply.LogAttrs()...)
+		return
+	}
+	s.OnRestoreOnlyRollbackStored(apply)
 }
 
 // refuseRestoresUnshownByCaller refuses an apply over HTTP of a plan that

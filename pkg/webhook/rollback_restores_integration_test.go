@@ -3,6 +3,7 @@
 package webhook
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/checkstate"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -162,8 +164,10 @@ func (f *rollbackRestoreFlow) requireCheckBlockedByRollback(t *testing.T) {
 // A PR's apply dropped refunds while the quarantine was on. Rolling it back
 // from a PR comment plans a restore of refunds' quarantined copy, and
 // rollback-confirm restores it with its rows. Restoring was all the rollback
-// had to do, so no rollback apply runs: the confirm releases the lock itself
-// and leaves the PR's check blocked until a fresh plan shows the target.
+// had to do, so its rollback apply is stored already completed, with no tasks
+// to run: the confirm releases the lock itself, the apply records the merge
+// gate request that re-plans the target's other PRs, and the PR's check stays
+// blocked by the completed rollback until a fresh plan shows the target.
 func TestE2ERollbackConfirmRestoresADroppedTableWithItsRows(t *testing.T) {
 	f := newRollbackRestoreFlow(t, "webhook_rbrestore_only", rollbackTestSchemaWithoutIndex)
 
@@ -183,12 +187,41 @@ func TestE2ERollbackConfirmRestoresADroppedTableWithItsRows(t *testing.T) {
 	lock, err := f.svc.Storage().Locks().Get(t.Context(), f.dbName, "mysql")
 	require.NoError(t, err)
 	assert.Nil(t, lock, "a rollback that only restored releases its lock")
+	rollback := f.requireRestoreOnlyRollbackStored(t)
+	request, err := f.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), rollback.ID)
+	require.NoError(t, err)
+	require.NotNil(t, request, "the completed rollback records the merge gate request")
+	assert.Equal(t, f.dbName, request.DatabaseName)
+	assert.Equal(t, "staging", request.Environment)
+	// The completed rollback's check refresh runs in the background; once it
+	// finishes, the check still blocks with the completed rollback's reason.
+	drainCtx, cancel := context.WithTimeout(t.Context(), webhookIntegrationPollDeadline)
+	defer cancel()
+	f.h.DrainInProcessWebhookWork(drainCtx)
+	require.NoError(t, drainCtx.Err(), "the completed rollback's check refresh finishes")
+	f.requireCheckBlockedByRollback(t)
+}
+
+// requireRestoreOnlyRollbackStored returns the one rollback apply stored for
+// the target, which is completed and has no tasks.
+func (f *rollbackRestoreFlow) requireRestoreOnlyRollbackStored(t *testing.T) *storage.Apply {
+	t.Helper()
 	applies, err := f.svc.Storage().Applies().GetByDatabase(t.Context(), f.dbName, "mysql", "staging")
 	require.NoError(t, err)
+	var rollbacks []*storage.Apply
 	for _, a := range applies {
-		assert.False(t, a.IsRollback(), "a rollback that only restores stores no apply (found %s)", a.ApplyIdentifier)
+		if a.IsRollback() {
+			rollbacks = append(rollbacks, a)
+		}
 	}
-	f.requireCheckBlockedByRollback(t)
+	require.Len(t, rollbacks, 1, "a rollback that only restores is stored as one apply")
+	rollback := rollbacks[0]
+	assert.Equal(t, state.Apply.Completed, rollback.State)
+	assert.NotNil(t, rollback.CompletedAt)
+	tasks, err := f.svc.Storage().Tasks().GetByApplyID(t.Context(), rollback.ID)
+	require.NoError(t, err)
+	assert.Empty(t, tasks, "a rollback that only restores has no tasks to run")
+	return rollback
 }
 
 // A PR's apply dropped refunds and added an index to users. Its rollback

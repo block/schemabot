@@ -674,14 +674,19 @@ copy still in quarantine, the rollback restores it, rows included:
   its DDL and finish with the table missing. Here the rollback reads the restore's answer the
   opposite way from `pending-drops restore`: the CLI reports a copy already renamed back as
   success ("was already restored"), while the rollback treats that same answer as a refusal.
-- **A rollback that only restores admits no apply.** From the CLI, its result is the
+- **A rollback that only restores is stored as a completed apply.** It has nothing for a
+  drive to run, so after the restores it is stored already completed, with no tasks. It then
+  takes the steps a drive's terminal tail takes for a completed rollback: it records the
+  merge gate request, which fences plans read before the restores and re-plans the target's
+  other PRs (MG-1), and refreshes the PR check, which a completed rollback leaves
+  `action_required` (MG-7). The restores run first, because an apply stored before them
+  would claim a change a failed restore never made. From the CLI, its result is the
   restore's and the rollback's lock is released. From a PR comment, the confirm posts one
   comment naming the restored tables and releases the lock itself.
 - **A PR rollback that restores blocks the check first.** Before it restores anything, the
   confirm writes `action_required` to the stored check state and the Check Run (MG-7),
-  whether or not the rollback has statements left to run. A rollback that only restores has
-  no apply to reach the terminal state that moves the check, and a mixed one could restore
-  and then fail to admit its apply. The write is conditioned on no newer apply of the PR, so
+  whether or not the rollback has statements left to run. Either kind of rollback could
+  restore and then fail to store its apply, which would leave no apply to move the check. The write is conditioned on no newer apply of the PR, so
   a rollback planned before one refuses and restores nothing. A restart after the write
   leaves the check blocking, never green, and a refused restore leaves it blocking with a
   comment that says the rollback did not start.

@@ -1351,7 +1351,10 @@ type UnsettledWork struct {
 // and environment in place before persisting; Update rewrites these fields on
 // the struct even though its SQL statement writes only state and progress.
 type ApplyStore interface {
-	// Create stores a new apply and returns its ID.
+	// Create stores a new apply and returns its ID. It records StartedAt and
+	// CompletedAt when they are set, so an apply stored already terminal, such
+	// as a rollback whose only work was restoring tables, carries the times
+	// terminal readers order and filter by.
 	// Returns ErrActiveApplyExists if another active apply already exists for
 	// the same database, database type, and environment.
 	Create(ctx context.Context, apply *Apply) (int64, error)

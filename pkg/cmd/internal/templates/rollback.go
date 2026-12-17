@@ -104,7 +104,7 @@ func WriteRollbackRestored(restored []*apitypes.RollbackRestore) {
 }
 
 // WriteRollbackRestoredOnly reports a rollback that restored its tables and
-// had nothing else to run, so no apply was started.
+// had nothing else to run, so its apply was stored already completed.
 func WriteRollbackRestoredOnly(restored []*apitypes.RollbackRestore) {
 	WriteRollbackRestored(restored)
 	fmt.Printf("\n%s\n", presentation.RollbackRestoredOnly)

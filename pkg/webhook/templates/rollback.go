@@ -483,7 +483,7 @@ type RollbackRestoredData struct {
 	Environment string
 	Restored    []*apitypes.RollbackRestore
 	// RestoredOnly says restoring the tables was all the rollback had to do,
-	// so no rollback apply runs.
+	// so its apply is stored already completed and nothing runs.
 	RestoredOnly bool
 	// LockHeldBy names the lock owner when a rollback that only restored
 	// could not release the database lock.

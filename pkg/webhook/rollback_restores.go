@@ -83,10 +83,11 @@ func (c rollbackConfirmRequest) logAttrs() []any {
 
 // gateRollbackRestoresOnCheck blocks the PR's check before a rollback-confirm
 // restores tables from quarantine, and reports whether the confirm stops, with
-// its disposition. A rollback that only restores stores no apply, so no apply
-// reaches the terminal state that moves the check to action_required. A mixed
-// rollback restores before it stores its apply. Either way the check is
-// blocked first (MG-7). A plan with no restores passes through untouched.
+// its disposition. Every rollback restores before its apply is stored or
+// reaches the terminal state that moves the check to action_required, whether
+// that apply is stored already completed because the restores were all it had
+// to do or runs the rest of the rollback. Either way the check is blocked first
+// (MG-7). A plan with no restores passes through untouched.
 func (h *Handler) gateRollbackRestoresOnCheck(ctx context.Context, confirm rollbackConfirmRequest, suppressRetryComments bool) (stop, retry bool, err error) {
 	if len(confirm.plan.Restores()) == 0 {
 		return false, false, nil
@@ -229,10 +230,10 @@ func (h *Handler) latestPRApplyOnTarget(ctx context.Context, confirm rollbackCon
 
 // answerRollbackRestored posts the tables a rollback-confirm restored from
 // quarantine, and reports whether the confirm is done: a rollback whose only
-// work was the restores stores no apply, so its lock is released here and
-// nothing is left to track. A failed release keeps the lock, and the comment
+// work was the restores is stored already completed, so its lock is released
+// here and nothing is left to track. A failed release keeps the lock, and the comment
 // says how to release it.
-func (h *Handler) answerRollbackRestored(ctx context.Context, confirm rollbackConfirmRequest, resp *apitypes.ApplyResponse, applyID int64) bool {
+func (h *Handler) answerRollbackRestored(ctx context.Context, confirm rollbackConfirmRequest, resp *apitypes.ApplyResponse) bool {
 	if len(resp.Restored) == 0 {
 		return false
 	}
@@ -240,7 +241,7 @@ func (h *Handler) answerRollbackRestored(ctx context.Context, confirm rollbackCo
 		Database:     confirm.plan.Database,
 		Environment:  confirm.environment,
 		Restored:     resp.Restored,
-		RestoredOnly: applyID <= 0,
+		RestoredOnly: resp.RestoredOnly,
 		Tenant:       h.deploymentTenant(),
 	}
 	if data.RestoredOnly {

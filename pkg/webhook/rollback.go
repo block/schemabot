@@ -1434,7 +1434,7 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		return false, nil
 	}
 
-	if h.answerRollbackRestored(ctx, confirm, applyResp, applyID) {
+	if h.answerRollbackRestored(ctx, confirm, applyResp) {
 		h.service.ClearPendingObserver(pendingObserver)
 		return false, nil
 	}

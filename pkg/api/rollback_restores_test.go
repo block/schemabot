@@ -344,10 +344,11 @@ func refundsRollbackPlan(alsoReverts bool) *storage.Plan {
 // rollbackApplyStorage is the storage of a service that both restores a
 // rollback's tables and queues its apply.
 type rollbackApplyStorage struct {
-	svc     *Service
-	applies *restoreApplyStore
-	created *capturingApplyStore
-	client  *restoreTernClient
+	svc       *Service
+	applies   *restoreApplyStore
+	created   *capturingApplyStore
+	client    *restoreTernClient
+	mergeGate *capturingMergeGateStore
 }
 
 // newRollbackApplyService serves plan, with shop on the one target a
@@ -360,6 +361,7 @@ func newRollbackApplyService(t *testing.T, plan *storage.Plan) rollbackApplyStor
 	client := &restoreTernClient{targets: map[string]*restoreTarget{
 		"shop-001": {server: "uuid-1", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-drop")}},
 	}}
+	mergeGate := &capturingMergeGateStore{}
 	svc := newRestoreServiceWithStorage(t, &mockStorageWithApplyStores{
 		plans:      &staticPlanStore{plan: plan},
 		applies:    applies,
@@ -367,8 +369,9 @@ func newRollbackApplyService(t *testing.T, plan *storage.Plan) rollbackApplyStor
 		locks:      &emptyLockStore{},
 		applyLogs:  &noopApplyLogStore{},
 		operations: &restoreOperationStore{},
+		mergeGate:  mergeGate,
 	}, client, "shop-001")
-	return rollbackApplyStorage{svc: svc, applies: applies, created: created, client: client}
+	return rollbackApplyStorage{svc: svc, applies: applies, created: created, client: client, mergeGate: mergeGate}
 }
 
 // A rollback that restores refunds and reverts a users change renames
@@ -389,18 +392,68 @@ func TestExecuteApplyRestoresARollbacksTablesBeforeQueuingIt(t *testing.T) {
 	require.NotNil(t, env.created.apply, "the users reversal is queued after the restore")
 }
 
-// A rollback whose only work is restoring refunds restores it and stores no
-// apply: there is nothing left to run.
-func TestExecuteApplyFinishesARestoreOnlyRollbackWithoutAnApply(t *testing.T) {
+// A rollback whose only work is restoring refunds restores it, then stores
+// itself as a completed rollback apply with no tasks to run. Like a rollback a
+// drive completes, it records the merge gate request that re-plans the
+// target's other PRs and hands the apply to the PR check refresh, which blocks
+// the PR's check.
+func TestExecuteApplyStoresARestoreOnlyRollbackAsACompletedApply(t *testing.T) {
 	env := newRollbackApplyService(t, refundsRollbackPlan(false))
+	woken := 0
+	env.svc.OnMergeGateRecorded = func() { woken++ }
+	var refreshed *storage.Apply
+	env.svc.OnRestoreOnlyRollbackStored = func(apply *storage.Apply) { refreshed = apply }
 
 	resp, applyID, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging"})
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames())
-	assert.Equal(t, &apitypes.ApplyResponse{Accepted: true, Restored: []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: restoreDropID}}}, resp)
-	assert.Zero(t, applyID)
-	assert.Nil(t, env.created.apply)
+	require.NotNil(t, env.created.apply, "the restore-only rollback is stored as an apply")
+	stored := env.created.apply
+	assert.Equal(t, &apitypes.ApplyResponse{
+		Accepted:     true,
+		ApplyID:      stored.ApplyIdentifier,
+		Restored:     []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: restoreDropID}},
+		RestoredOnly: true,
+	}, resp)
+	assert.Equal(t, int64(123), applyID)
+	assert.Equal(t, state.Apply.Completed, stored.State)
+	assert.True(t, stored.IsRollback())
+	require.NotNil(t, stored.StartedAt)
+	require.NotNil(t, stored.CompletedAt)
+	assert.Equal(t, "shop", stored.Database)
+	assert.Equal(t, "staging", stored.Environment)
+	assert.Empty(t, env.created.taskStore.tasks, "a restore-only rollback has no tasks for a drive to run")
+
+	require.Len(t, env.mergeGate.recorded, 1)
+	assert.Equal(t, int64(123), env.mergeGate.recorded[0].ApplyID)
+	assert.Equal(t, stored.ApplyIdentifier, env.mergeGate.recorded[0].ApplyIdentifier)
+	assert.Equal(t, "shop", env.mergeGate.recorded[0].DatabaseName)
+	assert.Equal(t, 1, woken)
+	require.NotNil(t, refreshed)
+	assert.Equal(t, int64(123), refreshed.ID)
+	assert.Equal(t, stored.ApplyIdentifier, refreshed.ApplyIdentifier)
+}
+
+// When the restore-only rollback cannot be stored, the refusal names refunds,
+// which stays restored, and nothing records a merge gate request or refreshes
+// the PR check for an apply that does not exist.
+func TestExecuteApplyNamesTheRestoresWhenARestoreOnlyRollbackIsNotStored(t *testing.T) {
+	env := newRollbackApplyService(t, refundsRollbackPlan(false))
+	env.created.err = errors.New("storage unavailable")
+	env.svc.OnMergeGateRecorded = func() {}
+	refreshed := false
+	env.svc.OnRestoreOnlyRollbackStored = func(*storage.Apply) { refreshed = true }
+
+	_, _, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging"})
+	require.Error(t, err)
+
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames())
+	kept, ok := errors.AsType[*rollbackRestoresKeptError](err)
+	require.True(t, ok, "the refusal names the restored tables: %v", err)
+	assert.Equal(t, []string{"shop.refunds"}, kept.Tables)
+	assert.Empty(t, env.mergeGate.recorded)
+	assert.False(t, refreshed)
 }
 
 // A rollback never creates empty a table it planned to restore. When the

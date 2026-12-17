@@ -2830,12 +2830,12 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 			req.freezeOverride = override
 		}
 	}
-	// A rollback whose only work is restoring tables from quarantine stores no
-	// apply: there is nothing left for one to run.
+	// A rollback whose only work is restoring tables from quarantine has
+	// nothing for a drive to run, so its apply is stored already completed.
 	if isRestoreOnlyRollback(plan, req) {
-		resp, err := s.restoreOnlyRollback(admitCtx, plan, req)
+		resp, storedApplyID, err := s.restoreOnlyRollback(admitCtx, plan, req, options)
 		recordApplyOutcome("restore from quarantine", err)
-		return resp, 0, err
+		return resp, storedApplyID, err
 	}
 	applyIdentifier, storedApplyID, err := s.enqueueApply(admitCtx, plan, req, options, attachObserver)
 	if err != nil {
