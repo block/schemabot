@@ -186,20 +186,6 @@ func protoIndexCatalogToAPI(indexes []*ternv1.IndexCatalog) []*apitypes.IndexCat
 	return result
 }
 
-func protoSchemaFilesToAPI(sf map[string]*ternv1.SchemaFiles) map[string]*apitypes.SchemaFiles {
-	result := make(map[string]*apitypes.SchemaFiles, len(sf))
-	for namespace, nsFiles := range sf {
-		if nsFiles == nil {
-			result[namespace] = &apitypes.SchemaFiles{Files: map[string]string{}}
-			continue
-		}
-		files := make(map[string]string, len(nsFiles.Files))
-		maps.Copy(files, nsFiles.Files)
-		result[namespace] = &apitypes.SchemaFiles{Files: files}
-	}
-	return result
-}
-
 // tableChangeResponseFromProto converts a proto table change to its HTTP API
 // form. This is the single proto→apitypes hop for table changes: every field —
 // identity, unsafe, and execution-mode annotations — is mapped here so a new

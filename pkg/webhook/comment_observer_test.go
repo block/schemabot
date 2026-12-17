@@ -104,6 +104,13 @@ func (stubTaskStore) GetShardProgressByApplyOperationID(context.Context, int64) 
 	return nil, nil
 }
 
+// terminalSummary renders apply's terminal summary the way OnTerminal does,
+// from the operation rows the observer's store returns.
+func terminalSummary(t *testing.T, o *CommentObserver, apply *storage.Apply) string {
+	ops, err := o.stor.ApplyOperations().ListByApply(t.Context(), o.applyID)
+	return o.summaryCommentFromOps(t.Context(), apply, ops, err, nil, o.shardsByTable(t.Context(), apply, ops))
+}
+
 func newDispatchTestObserver(opStore storage.ApplyOperationStore) *CommentObserver {
 	return &CommentObserver{
 		stor:   &stubStorage{ops: opStore},
@@ -142,8 +149,8 @@ func TestCommentObserverRendersVSchemaFromEngineResumeState(t *testing.T) {
 	})
 
 	t.Run("terminal summary of a VSchema-only apply reports the VSchema outcome", func(t *testing.T) {
-		body := observer(`{"vschema_status":"applied","vschema_diffs":[{"namespace":"commerce_sharded","diff":"+ \"xxhash\": {}"}]}`).
-			formatTerminalSummaryComment(psApply(state.Apply.Completed))
+		o := observer(`{"vschema_status":"applied","vschema_diffs":[{"namespace":"commerce_sharded","diff":"+ \"xxhash\": {}"}]}`)
+		body := terminalSummary(t, o, psApply(state.Apply.Completed))
 		assert.Contains(t, body, "Applied successfully — your schema change is live!")
 		assert.Contains(t, body, "**`commerce_sharded`**: Applied")
 		assert.NotContains(t, body, "0 tables")
@@ -216,7 +223,7 @@ func TestFormatTerminalSummaryCommentRoutesMultiDeployment(t *testing.T) {
 		{ID: 2, Deployment: "us", State: state.ApplyOperation.Completed},
 	}})
 
-	body := o.formatTerminalSummaryComment(completedApply())
+	body := terminalSummary(t, o, completedApply())
 
 	assert.Contains(t, body, "## ✅ Schema Change Applied")
 	assert.Contains(t, body, "**Deployments**: 2 completed")
@@ -231,7 +238,7 @@ func TestFormatTerminalSummaryCommentRoutesSingleDeployment(t *testing.T) {
 		{ID: 1, Deployment: "eu", State: state.ApplyOperation.Completed},
 	}})
 
-	body := o.formatTerminalSummaryComment(completedApply())
+	body := terminalSummary(t, o, completedApply())
 
 	assert.Contains(t, body, "## ✅ Schema Change Applied")
 	assert.NotContains(t, body, "**Deployments**:")
@@ -242,7 +249,7 @@ func TestFormatTerminalSummaryCommentRoutesSingleDeployment(t *testing.T) {
 func TestFormatTerminalSummaryCommentFallsBackOnLoadError(t *testing.T) {
 	o := newDispatchTestObserver(&stubApplyOperationStore{err: errors.New("db unavailable")})
 
-	body := o.formatTerminalSummaryComment(completedApply())
+	body := terminalSummary(t, o, completedApply())
 
 	assert.Contains(t, body, "## ✅ Schema Change Applied")
 	assert.NotContains(t, body, "**Deployments**:")
