@@ -718,7 +718,7 @@ func TestInitCompletionShowsSchemaFiles(t *testing.T) {
 func TestInitCommandNamePreservesLocalBinary(t *testing.T) {
 	require.Equal(t, "./schemabot", initCommandName("schemabot", "./schemabot"))
 	require.Equal(t, "schemabot", initCommandName("schemabot", "schemabot"))
-	require.Equal(t, "sq schemabot", initCommandName("sq schemabot", "/tmp/sq-schemabot"))
+	require.Equal(t, "acme schemabot", initCommandName("acme schemabot", "/tmp/acme-schemabot"))
 	require.Equal(t, "'/tmp/my cli/schemabot'", initCommandName("schemabot", "/tmp/my cli/schemabot"))
 }
 
