@@ -899,7 +899,7 @@ func TestWatchModel_RefusedControlShowsServerMessageAsPlainLine(t *testing.T) {
 		trigger func(WatchModel) tea.Cmd
 	}{
 		{name: "start", trigger: WatchModel.triggerDeploy},
-		{name: "cutover", trigger: WatchModel.triggerCutover},
+		{name: "cutover", trigger: func(m WatchModel) tea.Cmd { return m.triggerCutover(0) }},
 		{name: "stop", trigger: WatchModel.triggerStop},
 		{name: "skip-revert", trigger: WatchModel.triggerSkipRevert},
 	}
