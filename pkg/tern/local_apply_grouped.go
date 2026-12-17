@@ -1015,6 +1015,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			msg, ps.lastTaskState, newState)
 		ps.lastTaskState = newState
 		ps.stateEnteredAt = now
+		ps.timeoutStop.reset()
 	}
 
 	// Surface once, at Warn, when a sharded engine reached an active state but
@@ -1114,15 +1115,9 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	}
 
 	// Timeout: cancel the apply if waiting for manual deploy too long.
-	if result.State == engine.StateWaitingForDeploy && opts.DeferDeploy &&
-		!ps.stateEnteredAt.IsZero() && time.Since(ps.stateEnteredAt) > waitingForManualActionTimeout {
-		logger.Info("waiting-for-deploy timed out, cancelling apply",
-			"timeout", waitingForManualActionTimeout)
-		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
-			fmt.Sprintf("Waiting for deploy timed out after %s, cancelling", waitingForManualActionTimeout), "", "")
-		if _, err := eng.Stop(ctx, controlReq); err != nil {
-			logger.Error("timeout stop failed", append(apply.MutableLogAttrs(), "error", err)...)
-		}
+	heldForDeploy := result.State == engine.StateWaitingForDeploy && opts.DeferDeploy
+	if heldForDeploy && ps.waitedPastManualActionTimeout() {
+		c.stopForManualActionTimeout(ctx, eng, controlReq, manualWaitTimeout{logger: logger, apply: apply, record: &ps.timeoutStop, waitingFor: "deploy", now: now})
 	}
 
 	// Timeout: cancel the apply if waiting for manual cutover too long. An
@@ -1130,7 +1125,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	// it releases the copy drive below for the deployment-ordered cutover claim
 	// to pick up later, so it must not be cancelled for "inaction".
 	heldForCutover := result.State == engine.StateWaitingForCutover && opts.DeferCutover && !releaseAtCutoverBarrier
-	cutoverTimedOut := heldForCutover && !ps.stateEnteredAt.IsZero() && time.Since(ps.stateEnteredAt) > waitingForManualActionTimeout
+	cutoverTimedOut := heldForCutover && ps.waitedPastManualActionTimeout()
 
 	// The progress sync above recorded every task waiting for its cutover, so
 	// a deferred cutover slows its poll until an operator acts. A barrier park
@@ -1142,13 +1137,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	}
 
 	if cutoverTimedOut {
-		logger.Info("waiting-for-cutover timed out, cancelling apply",
-			"timeout", waitingForManualActionTimeout)
-		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
-			fmt.Sprintf("Waiting for cutover timed out after %s, cancelling", waitingForManualActionTimeout), "", "")
-		if _, err := eng.Stop(ctx, controlReq); err != nil {
-			logger.Error("timeout stop failed", append(apply.MutableLogAttrs(), "error", err)...)
-		}
+		c.stopForManualActionTimeout(ctx, eng, controlReq, manualWaitTimeout{logger: logger, apply: apply, record: &ps.timeoutStop, waitingFor: "cutover", now: now})
 	}
 
 	// If --skip-revert was set, auto-skip the revert window immediately. Only an
@@ -1619,6 +1608,119 @@ func startRefusalLeftNothingRunning(s engine.State) bool {
 	default:
 		return false
 	}
+}
+
+// timeoutStopState is what the drive has told the operator about stopping an
+// apply whose wait for a manual deploy or cutover timed out. The stop itself
+// goes out at every progress tick until the engine stops, so each record here
+// is written once per timeout instead of once per tick.
+type timeoutStopState struct {
+	// announced is set once the timeline records that the wait timed out.
+	announced bool
+	// refusalRecorded is set once the timeline records the engine's refusal.
+	refusalRecorded bool
+	// failingSince is when the stop first failed with an error in this
+	// timeout, so the failure escalates after timeoutStopEscalationAfter.
+	failingSince time.Time
+	// escalated is set once the timeline records a failure that outlived
+	// timeoutStopEscalationAfter.
+	escalated bool
+}
+
+// reset forgets everything recorded, for when the apply leaves the state whose
+// wait timed out.
+func (s *timeoutStopState) reset() {
+	*s = timeoutStopState{}
+}
+
+// waitedPastManualActionTimeout reports whether the apply has been in its
+// current waiting state longer than waitingForManualActionTimeout.
+func (ps *atomicPollState) waitedPastManualActionTimeout() bool {
+	return !ps.stateEnteredAt.IsZero() && time.Since(ps.stateEnteredAt) > waitingForManualActionTimeout
+}
+
+// manualWaitTimeout is the timed-out wait of one tick that the drive stops the
+// apply for: which wait it is (deploy or cutover), what the drive has recorded
+// about stopping it so far, and the logger carrying the apply's identity.
+type manualWaitTimeout struct {
+	logger     *slog.Logger
+	apply      *storage.Apply
+	record     *timeoutStopState
+	waitingFor string
+	now        time.Time
+}
+
+// logAttrs returns the apply's log attributes, which name the wait, followed by
+// extra key/value pairs.
+func (w manualWaitTimeout) logAttrs(extra ...any) []any {
+	return append(append(w.apply.MutableLogAttrs(), "waiting_for", w.waitingFor), extra...)
+}
+
+// stopForManualActionTimeout stops an apply that waited past
+// waitingForManualActionTimeout for an operator to deploy or cut over. The
+// timeout is recorded on the apply timeline once. The stop is sent again at
+// every progress tick until the engine stops, since the apply stays in the
+// waiting state until it does. An error is logged at Warn while it is recent
+// and escalates to Error logging plus a one-time timeline event once it has
+// outlived timeoutStopEscalationAfter. An engine answer that is not an
+// acceptance is logged with the engine's reason at every tick and recorded on
+// the timeline once.
+func (c *LocalClient) stopForManualActionTimeout(ctx context.Context, eng engine.Engine, controlReq *engine.ControlRequest, w manualWaitTimeout) {
+	if w.record.announced {
+		w.logger.Debug("the wait for a manual action is still timed out; the stop is sent again", w.logAttrs()...)
+	} else {
+		w.logger.Info(fmt.Sprintf("waiting-for-%s timed out, cancelling apply", w.waitingFor),
+			"timeout", waitingForManualActionTimeout)
+		c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelWarn, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
+			fmt.Sprintf("Waiting for %s timed out after %s, cancelling", w.waitingFor, waitingForManualActionTimeout), "", "")
+		w.record.announced = true
+	}
+	result, err := eng.Stop(ctx, controlReq)
+	refusal, refused := controlResultRefusal("stop", result)
+	switch {
+	case err != nil:
+		c.reportTimeoutStopFailure(ctx, w, err)
+	case refused:
+		c.reportTimeoutStopRefusal(ctx, w, refusal)
+	default:
+		w.record.failingSince = time.Time{}
+		w.logger.Info("the engine accepted the stop for the timed-out wait", w.logAttrs()...)
+	}
+}
+
+// reportTimeoutStopFailure logs a stop of a timed-out wait that failed with an
+// error and that the drive sends again at the next progress tick.
+func (c *LocalClient) reportTimeoutStopFailure(ctx context.Context, w manualWaitTimeout, stopErr error) {
+	if w.record.failingSince.IsZero() {
+		w.record.failingSince = w.now
+	}
+	failingFor := w.now.Sub(w.record.failingSince)
+	if failingFor < timeoutStopEscalationAfter {
+		w.logger.Warn("stopping the apply after its wait timed out failed; the drive sends the stop again at the next progress tick",
+			w.logAttrs("failing_for", failingFor, "error", stopErr)...)
+		return
+	}
+	if !w.record.escalated {
+		c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+			fmt.Sprintf("Stopping the apply after its wait for %s timed out has failed for %s. SchemaBot keeps retrying every progress tick. See server logs", w.waitingFor, ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
+		w.record.escalated = true
+	}
+	w.logger.Error("stopping the apply after its wait timed out has been failing beyond the escalation window; the apply keeps waiting and the drive keeps retrying",
+		w.logAttrs("failing_for", failingFor, "error", stopErr)...)
+}
+
+// reportTimeoutStopRefusal logs a stop of a timed-out wait that the engine
+// answered without accepting, and records the engine's reason on the timeline
+// once. The drive sends the stop again at the next progress tick.
+func (c *LocalClient) reportTimeoutStopRefusal(ctx context.Context, w manualWaitTimeout, refusal string) {
+	w.logger.Error("the engine did not accept the stop after the wait timed out; the apply keeps waiting and the drive sends the stop again at the next progress tick",
+		w.logAttrs("refusal", refusal)...)
+	if w.record.refusalRecorded {
+		return
+	}
+	c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+		fmt.Sprintf("The engine did not stop the apply after its wait for %s timed out: %s. SchemaBot keeps retrying every progress tick", w.waitingFor, refusal), "", "")
+	w.record.refusalRecorded = true
 }
 
 // autoTriggerCutover fires the engine cutover for a drive that is not
