@@ -19,7 +19,7 @@ const (
 
 // rollbackScenario is an index tried out in staging and then taken back: the
 // apply already ran, the author rolls it back, and a later commit drops the
-// index from the pull request, so an staging plan can pass the check
+// index from the pull request, so an environment plan can pass the check
 // again.
 type rollbackScenario struct {
 	Applied       string   `json:"applied"`
