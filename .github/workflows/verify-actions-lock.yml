@@ -7,6 +7,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Required checks must also report on the merge queue or it waits forever.
+  merge_group:
 
 permissions:
   contents: read
