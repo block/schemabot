@@ -245,6 +245,17 @@ func TestRollbackCmd_ApplySaysItShowedThePlanEveryMemberRuns(t *testing.T) {
 	assert.Equal(t, "plan-rollback-1", req.PlanID)
 	assert.Empty(t, req.Target, "a rollback runs on every member the apply ran on")
 	assert.True(t, req.RendersRollout, "the rollback says it showed the plan every member runs")
+	assert.False(t, req.ShowsRestores, "a rollback that restores nothing does not send the restore capability")
 	require.NotNil(t, req.LockID, "the rollback names the lock it took")
 	assert.Equal(t, int64(57), *req.LockID)
+}
+
+// A rollback that lists tables it restores says so on its apply, and only a
+// rollback does: a server that predates restores never sees the flag.
+func TestShowsRollbackRestores(t *testing.T) {
+	restoring := &apitypes.PlanResponse{RollbackRestores: []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: "drop_refunds"}}}
+
+	assert.True(t, showsRollbackRestores(restoring, "rollback"))
+	assert.False(t, showsRollbackRestores(&apitypes.PlanResponse{}, "rollback"))
+	assert.False(t, showsRollbackRestores(restoring, "apply"))
 }

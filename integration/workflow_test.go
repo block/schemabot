@@ -82,6 +82,16 @@ func startTestServer(t *testing.T, appDBName, appDSN string) testServer {
 
 func startTestServerWithOperatorInterval(t *testing.T, appDBName, appDSN string, operatorInterval time.Duration) testServer {
 	t.Helper()
+	ts := startTestServerWithoutOperator(t, appDBName, appDSN)
+	startTestOperatorWithInterval(t, ts.Service, operatorInterval)
+	return ts
+}
+
+// startTestServerWithoutOperator starts the API server with its operator idle,
+// for a test that must seed rows the operator would otherwise claim half-built.
+// The test starts the operator with startTestOperator once the rows are in place.
+func startTestServerWithoutOperator(t *testing.T, appDBName, appDSN string) testServer {
+	t.Helper()
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -110,7 +120,6 @@ func startTestServerWithOperatorInterval(t *testing.T, appDBName, appDSN string,
 	svc := schemabotapi.New(store, serverConfig, map[string]tern.Client{
 		appDBName + "/staging": localClient,
 	}, logger)
-	startTestOperatorWithInterval(t, svc, operatorInterval)
 
 	mux := http.NewServeMux()
 	svc.ConfigureRoutes(mux)

@@ -160,7 +160,7 @@ func (c *LocalClient) cancelForFailedSibling(ctx context.Context, logger *slog.L
 		logger.WarnContext(ctx, "halted operation's stored engine state could not be fully reclaimed; the apply log names what was left in place",
 			append(attrs, "error", err)...)
 	}
-	cancelled, skipped, _, err := c.markTasksWithState(cancelCtx, own, apply.ID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled)
+	cancelled, skipped, _, err := c.markTasksWithState(cancelCtx, own, apply.ID, StatementIndex[engine.TableProgress]{}, nil, state.Task.Cancelled)
 	if err != nil {
 		// The engine work is cancelled but some task rows did not record it.
 		// The drive stands down without settling the operation, so the row

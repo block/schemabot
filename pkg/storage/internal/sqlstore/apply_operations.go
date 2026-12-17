@@ -27,7 +27,7 @@ import (
 // applyOperationColumns lists all columns for SELECT queries.
 const applyOperationColumns = `id, apply_id, plan_id, deployment, operation_key, operation_kind, target, external_id, external_operation_id, state, error_message,
 	cutover_policy, on_failure, attempt, already_converged, rollout_step, ended_by_operation_id, started_at, completed_at, lease_owner, lease_token, lease_acquired_at,
-	engine_resume_context, engine_resume_metadata, progress_metadata, created_at, updated_at`
+	engine_resume_context, engine_resume_metadata, progress_metadata, created_at, updated_at, placement`
 
 // applyOperationStore implements storage.ApplyOperationStore using MySQL.
 type applyOperationStore struct {
@@ -100,11 +100,11 @@ func insertApplyOperation(ctx context.Context, exec queryExecer, identity identi
 	id, err := identity.InsertID(ctx, exec, `
 		INSERT INTO apply_operations (
 			apply_id, plan_id, deployment, operation_key, operation_kind, target, external_id, external_operation_id, state, error_message, cutover_policy, on_failure,
-			already_converged, rollout_step, started_at, completed_at, engine_resume_context, engine_resume_metadata
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			already_converged, rollout_step, started_at, completed_at, engine_resume_context, engine_resume_metadata, placement
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		ad.ApplyID, nullInt64(ad.PlanID), ad.Deployment, ad.OperationKey, operationKind, ad.Target, nullString(ad.ExternalID), nullString(ad.ExternalOperationID), stateVal, nullString(storedMessage(ctx, "apply_operations.error_message", ad.ErrorMessage, ad.LogAttrs)), cutoverPolicy, onFailure,
-		ad.AlreadyConverged, ad.RolloutStep, ad.StartedAt, ad.CompletedAt, nullString(ad.EngineResumeContext), nullString(ad.EngineResumeMetadata),
+		ad.AlreadyConverged, ad.RolloutStep, ad.StartedAt, ad.CompletedAt, nullString(ad.EngineResumeContext), nullString(ad.EngineResumeMetadata), ad.Placement,
 	)
 	if err != nil {
 		if classifier.IsDuplicateKey(err) {
@@ -1804,6 +1804,117 @@ func (s *applyOperationStore) driverCapClause(staleClaimCutoff string, caps []st
 	return clause.String(), args
 }
 
+// placementCopyingStates lists the operation states in which an operation is
+// copying rows on the host its placement names. An operation waiting for or
+// running its cutover is not: its copy is done and it no longer loads the host,
+// so a sibling on the same placement can start its copy then.
+func placementCopyingStates() []string {
+	return []string{
+		state.ApplyOperation.Running,
+		state.ApplyOperation.Resuming,
+		state.ApplyOperation.Recovering,
+		state.ApplyOperation.CatchingUp,
+		state.ApplyOperation.Checksumming,
+		state.ApplyOperation.PostChecksum,
+	}
+}
+
+// placementCopyingTaskStates are the task states in which a table's copy may
+// still be running or about to run. A sibling in a copying state whose tasks
+// have all left these states has finished copying: under a manual deferred
+// cutover its driver keeps the claim and the operation stays running while
+// every table waits for the operator, and that sibling must not hold the
+// placement, or the shard that shares its host could never copy and reach
+// the cutover with it. A state missing here frees the placement early, which
+// the soft gate tolerates; it never strands a shard.
+func placementCopyingTaskStates() []string {
+	return []string{
+		state.Task.Pending,
+		state.Task.Running,
+		state.Task.Recovering,
+		state.Task.CatchingUp,
+		state.Task.Checksumming,
+		state.Task.PostChecksum,
+	}
+}
+
+// placementGateSQL excludes an operation that would start a copy while a
+// sibling is copying on its placement. An engine names a placement for each
+// shard it plans, such as the host that serves it, and an apply copies one
+// operation at a time per placement, so tables whose shards share a host take
+// turns instead of contending for its buffer pool and disk. An operation with
+// no placement is not limited. A sibling is an operation of the same apply,
+// deployment and target: each rollout member's placements name its own hosts,
+// and a mirrored member's plan carries the primary's, so members never wait on
+// each other's placements. Like the driver cap, the gate is soft: drivers
+// claiming at the same instant can each see the placement free and each start
+// a copy there, and those copies run to completion.
+//
+// A sibling counts by its state, not by its lease. Its copy may still be
+// running after the driver that dispatched it dies, on a remote data plane for
+// one, so a stale lease does not free the placement until crash recovery
+// settles the operation. The exception is failed_retryable, which is copying only
+// while a driver redispatches it, so it counts only under a fresh lease. A
+// sibling in a copying state whose tasks have all finished copying (see
+// placementCopyingTaskStates) does not count either; one with no tasks does.
+//
+// It gates only the arms that start a copy, never crash recovery. A row it
+// holds back is pending, stopped, or awaiting a retry, none of which counts,
+// so it waits only on siblings that are copying. Those finish, or crash
+// recovery re-leases them, so the placement always frees and no operation is
+// stranded behind another.
+//
+// It begins with AND, takes three format arguments in order: the copying-state
+// placeholder list, the copying task-state placeholder list, and the dialect's
+// staleness cutoff expression. It binds one argument per copying state, one
+// per copying task state, and then failed_retryable.
+const placementGateSQL = `
+				AND (
+					apply_operations.placement = ''
+					OR NOT EXISTS (
+						SELECT 1
+						FROM apply_operations AS copying_here
+						WHERE copying_here.apply_id = apply_operations.apply_id
+							AND copying_here.deployment = apply_operations.deployment
+							AND copying_here.target = apply_operations.target
+							AND copying_here.placement = apply_operations.placement
+							AND copying_here.id <> apply_operations.id
+							AND (
+								(
+									copying_here.state IN (%s)
+									AND (
+										NOT EXISTS (
+											SELECT 1
+											FROM tasks AS op_task
+											WHERE op_task.apply_operation_id = copying_here.id
+										)
+										OR EXISTS (
+											SELECT 1
+											FROM tasks AS copying_task
+											WHERE copying_task.apply_operation_id = copying_here.id
+												AND copying_task.state IN (%s)
+										)
+									)
+								)
+								OR (
+									copying_here.state = ?
+									AND copying_here.lease_owner <> ''
+									AND copying_here.updated_at >= %s
+								)
+							)
+					)
+				)`
+
+// placementGateClause renders placementGateSQL and returns it with its
+// positional arguments.
+func placementGateClause(staleClaimCutoff string) (string, []any) {
+	copying := placementCopyingStates()
+	copyingTasks := placementCopyingTaskStates()
+	clause := fmt.Sprintf(placementGateSQL, placeholders(len(copying)), placeholders(len(copyingTasks)), staleClaimCutoff)
+	args := append(stringArgs(copying), stringArgs(copyingTasks)...)
+	return clause, append(args, state.ApplyOperation.FailedRetryable)
+}
+
 // deploymentLeaseCountSQL is freshLeaseCountSQL for one deployment of one
 // environment: it excludes the candidate row when it belongs to that
 // deployment and the apply already holds the deployment's cap of fresh
@@ -2153,6 +2264,14 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	// failed_retryable arm's crash-recovery branch take it.
 	claimFilter := storage.BuildOperationClaimFilter(opts...)
 	driverCap, driverCapArgs := s.driverCapClause(staleClaimCutoff, claimFilter.DeploymentDriverCaps)
+	// copyStartCap gates the arms that start or restart a copy: the pending
+	// arm, a stopped operation's resume, and a deliberate redispatch. Each is
+	// bounded by the apply's driver cap and by its placement (see
+	// placementGateClause). The deferred-deploy arm starts no copy and takes
+	// driverCap alone; crash recovery takes neither.
+	placementGate, placementGateArgs := placementGateClause(staleClaimCutoff)
+	copyStartCap := driverCap + placementGate
+	copyStartCapArgs := append(append([]any{}, driverCapArgs...), placementGateArgs...)
 	notDeferred := s.deferredCutoverWorkExclusion(claimFilter)
 	// startExclusions gates every arm that starts or resumes work: the
 	// deferred-cutover exclusion and the operations the driver holds back
@@ -2241,7 +2360,7 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	// failed_retryable) are themselves counted: each operation drops out of the
 	// count as it settles, so the rest drain behind it exactly as the pending
 	// arm's do.
-	queryArgs = append(queryArgs, driverCapArgs...)
+	queryArgs = append(queryArgs, copyStartCapArgs...)
 	queryArgs = append(queryArgs, deferredQueueArgs...)
 	queryArgs = append(queryArgs, stringArgs(activeStates)...)
 	// Stale-active barrier-park exemption (see the staleness clause below): a
@@ -2285,7 +2404,7 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	queryArgs = append(queryArgs, storage.ApplyOperationKindGroupFinalizer)
 	queryArgs = append(queryArgs, operationStartGateArgs()...)
 	queryArgs = append(queryArgs, claimableParentArgs()...)
-	queryArgs = append(queryArgs, driverCapArgs...)
+	queryArgs = append(queryArgs, copyStartCapArgs...)
 	queryArgs = append(queryArgs, deferredQueueArgs...)
 	queryArgs = append(queryArgs,
 		state.ApplyOperation.Stopped,
@@ -2330,7 +2449,7 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	queryArgs = append(queryArgs, stringArgs(redispatchParents)...)
 	queryArgs = append(queryArgs, maxRecoveryAttempts)
 	queryArgs = append(queryArgs, redispatchWindowArgs...)
-	queryArgs = append(queryArgs, driverCapArgs...)
+	queryArgs = append(queryArgs, copyStartCapArgs...)
 	queryArgs = append(queryArgs, deferredQueueArgs...)
 	queryArgs = append(queryArgs, stringArgs(crashRecoveryParents)...)
 	queryArgs = append(queryArgs, notDeferredRecoveryArgs...)
@@ -2457,7 +2576,7 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 						AND cr.status = ?
 				)
 				AND `+parentClaimable+`
-				AND `+driverCap+startExclusions+deferredQueue+`
+				AND `+copyStartCap+startExclusions+deferredQueue+`
 			)
 			OR (
 				state IN (%s)
@@ -2492,7 +2611,7 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 						AND `+parentClaimable+`
 					)
 				)
-				AND `+driverCap+startExclusions+deferredQueue+`
+				AND `+copyStartCap+startExclusions+deferredQueue+`
 			)
 			OR (
 				state = ?
@@ -2574,7 +2693,7 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 								-- Names no column of a, but belongs to this arm
 								-- alone: a deliberate redispatch starts work, so
 								-- it is capped; crash recovery below is not.
-								AND `+driverCap+startExclusions+deferredQueue+`
+								AND `+copyStartCap+startExclusions+deferredQueue+`
 							)
 							OR (
 								a.state IN (%s)
@@ -4067,7 +4186,7 @@ func scanApplyOperationInto(s scanner) (*storage.ApplyOperation, error) {
 	if err := s.Scan(
 		&ad.ID, &ad.ApplyID, &planID, &ad.Deployment, &ad.OperationKey, &ad.OperationKind, &ad.Target, &externalID, &externalOperationID, &ad.State, &errMsg,
 		&ad.CutoverPolicy, &ad.OnFailure, &ad.Attempt, &ad.AlreadyConverged, &ad.RolloutStep, &endedByOperationID, &startedAt, &completedAt, &ad.LeaseOwner, &ad.LeaseToken, &leaseAcquiredAt,
-		&engineResumeContext, &engineResumeMetadata, &progressMetadata, &ad.CreatedAt, &ad.UpdatedAt,
+		&engineResumeContext, &engineResumeMetadata, &progressMetadata, &ad.CreatedAt, &ad.UpdatedAt, &ad.Placement,
 	); err != nil {
 		return nil, err
 	}

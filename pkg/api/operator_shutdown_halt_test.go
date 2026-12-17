@@ -173,6 +173,26 @@ func TestStopOperatorHaltsEveryClientDespiteFailures(t *testing.T) {
 	assert.Equal(t, int64(1), healthy.halts.Load(), "a client that will not come down does not leave its peers held")
 }
 
+// An embedder registers a client over one the service built, which stays open
+// because a drive may still run an engine through it. Shutdown halts that
+// replaced client as well as the cached one, and a replaced client that will not
+// come down marks its deployment failed, so its claims are not handed back.
+func TestShutdownHaltsAClientARegistrationReplaced(t *testing.T) {
+	svc := New(&mockStorage{}, &ServerConfig{}, nil, slog.New(slog.DiscardHandler))
+	replaced := &haltingTernClient{mockTernClient: &mockTernClient{}, haltErr: errors.New("runner still copying")}
+	_, created, err := svc.installTernClient("orders/staging", replaced)
+	require.NoError(t, err)
+	require.True(t, created)
+	registered := &haltingTernClient{mockTernClient: &mockTernClient{}}
+	svc.RegisterTernClient("orders", "staging", registered)
+
+	outcome := svc.haltEnginesForShutdown()
+
+	assert.Equal(t, int64(1), replaced.halts.Load(), "the replaced client's engine is halted")
+	assert.Equal(t, int64(1), registered.halts.Load())
+	assert.True(t, outcome.failedDeployments["orders"], "the replaced client's failed halt is attributed to its deployment")
+}
+
 // A deployment can mix targets driven in this process with targets served by a
 // separate Tern service. A client that delegates to that service owns no engines
 // here — it halts its own on its own shutdown — so shutdown skips it and still

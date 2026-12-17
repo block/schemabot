@@ -11,7 +11,7 @@ import (
 func restoredTarget(target, table, schema string) apitypes.PendingDropRestoreTarget {
 	return apitypes.PendingDropRestoreTarget{
 		Deployment: "dataplane", Target: target, Outcome: apitypes.PendingDropRestoreRestored,
-		Restored: []apitypes.PendingDropCopy{{Table: table, DropID: "drop-3e9b0c7d21a4f586", SourceSchema: schema, SourceTable: "users"}},
+		Restored: []apitypes.PendingDropCopy{{Table: table, DropID: "drop-3e9b0c7d21a4f586", SourceNamespace: schema, SourceTable: "users"}},
 	}
 }
 

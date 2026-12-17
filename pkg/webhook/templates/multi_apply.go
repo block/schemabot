@@ -220,14 +220,20 @@ func writeTargetRolloutSummaryDetails(sb *strings.Builder, data MultiDeploymentA
 
 // completedTargetRolloutOutcome states a completed multi-target rollout in the
 // words its table-step headline uses once every table is done: "2 tables done
-// on 4 targets", or "rolled back" for a rollback. A target that already had
-// the change ran no table, so it is not counted.
+// on 4 targets", or "rolled back" for a rollback. A rollout run table by table
+// is counted by its tables, as the status comment's headline counts it, even
+// when its targets reached a table with different DDL and the body gives each
+// DDL its own line. A target that already had the change ran no table, so it
+// is not counted.
 func completedTargetRolloutOutcome(data MultiDeploymentApplyData, g presentation.Group, tables []TableProgressData) string {
+	progress := targetRolloutProgress(data, g)
+	if steps, ok := data.Model.TableSteps(g); ok && progress.Total > progress.AlreadyHad {
+		return presentation.TableStepsHeadline(steps, progress, true, data.Rollback)
+	}
 	verb := "done"
 	if data.Rollback {
 		verb = "rolled back"
 	}
-	progress := data.Model.TargetProgress(g)
 	changing := progress.Total - progress.AlreadyHad
 	return fmt.Sprintf("%d %s %s on %s", len(tables), pluralize(progressUnit(tables), len(tables)), verb, presentation.TargetNoun.Count(changing))
 }
@@ -248,14 +254,7 @@ func targetRolloutTables(data MultiDeploymentApplyData, g presentation.Group) []
 // and its first failure, the part of its body that stays visible.
 func writeTargetRolloutStatus(sb *strings.Builder, data MultiDeploymentApplyData, g presentation.Group) {
 	settled := state.IsState(data.Model.State, state.SettledApplyStates...)
-	progress := data.Model.TargetProgress(g)
-	// The comment leaves out a deployment only when every target in it
-	// already had the change, so counting those targets keeps "all" for a
-	// rollout that changed every target and only then.
-	if leftOut := len(data.Model.Deployments) - len(g.Members); leftOut > 0 {
-		progress.Total += leftOut
-		progress.AlreadyHad += leftOut
-	}
+	progress := targetRolloutProgress(data, g)
 	status := targetRolloutStatus(progress, settled, data.Rollback)
 	if steps, ok := data.Model.TableSteps(g); ok && progress.Total > progress.AlreadyHad {
 		status = presentation.TableStepsHeadline(steps, progress, settled, data.Rollback)
@@ -265,6 +264,19 @@ func writeTargetRolloutStatus(sb *strings.Builder, data MultiDeploymentApplyData
 	writeAggregateFirstFailure(sb, data.Model.FirstFailure)
 	writeStoppedAtCutoverNote(sb, data.Model.Deployments, targetNoun)
 	sb.WriteString("\n")
+}
+
+// targetRolloutProgress is a sole multi-target deployment's target progress.
+// The comment leaves out a deployment only when every target in it already
+// had the change, so counting those targets keeps "all" for a rollout that
+// changed every target and only then.
+func targetRolloutProgress(data MultiDeploymentApplyData, g presentation.Group) presentation.TargetProgress {
+	progress := data.Model.TargetProgress(g)
+	if leftOut := len(data.Model.Deployments) - len(g.Members); leftOut > 0 {
+		progress.Total += leftOut
+		progress.AlreadyHad += leftOut
+	}
+	return progress
 }
 
 // targetRolloutStatus states a multi-target rollout's progress in one line:
