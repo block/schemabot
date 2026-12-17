@@ -2835,19 +2835,19 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 		singleKeyspace = true
 	}
 
+	noun := NamespaceNounFor(data.IsMySQL, data.DatabaseType)
+	folds := foldKeyspaceChanges(data.Changes, !data.IsMySQL)
+
 	// The VSchema diff budget is per comment, not per keyspace: split it
-	// across the keyspaces that will render a diff so a multi-keyspace plan
-	// stays bounded.
+	// across the diffs that will render, one per fold of keyspaces sharing a
+	// diff, so a multi-keyspace plan stays bounded.
 	diffCount := 0
-	for _, ks := range data.Changes {
-		if ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
+	for _, fold := range folds {
+		if ks := fold.Item; ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
 			diffCount++
 		}
 	}
 	diffBudget := vschemaDiffBudget(diffCount)
-
-	noun := NamespaceNounFor(data.IsMySQL, data.DatabaseType)
-	folds := foldKeyspaceChanges(data.Changes, !data.IsMySQL)
 	total := 0
 	for _, fold := range folds {
 		total += len(fold.Namespaces)

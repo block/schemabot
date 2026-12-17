@@ -1176,9 +1176,12 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 		return "no-changes"
 	}
 
+	// An unsafe finding's line names the namespace it holds in, so two
+	// environments whose findings hold in different namespaces render apart
+	// even when the DDL and the findings read the same.
 	var unsafeFindings []string
 	for _, change := range result.UnsafeChanges() {
-		unsafeFindings = append(unsafeFindings, change.Table+":"+change.ChangeType+":"+change.Reason)
+		unsafeFindings = append(unsafeFindings, fmt.Sprintf("%s:%d:%s:%s:%s", renderedNamespace(change.Namespace, result.Database), change.PlanNamespaces, change.Table, change.ChangeType, change.Reason))
 	}
 	// A refusal is part of what the plan's output says, so two plans that run
 	// the same DDL but are refused differently render apart.
