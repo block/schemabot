@@ -86,7 +86,7 @@ func TestCutoverCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 		{
 			name:       "the cutover's outcome was unconfirmed and the schema change has since completed",
 			status:     storage.ControlRequestFailed,
-			errMessage: "SchemaBot could not confirm the cutover: the database did not answer for 5 minutes after it was sent.",
+			errMessage: "SchemaBot could not confirm the cutover: the database had not confirmed it 5 minutes after it was sent.",
 			applyState: state.Apply.Completed,
 			want:       "the cutover request failed. The schema change is now `completed`. The PR progress comment shows whether the cutover ran.",
 			notWant:    "did not take effect",

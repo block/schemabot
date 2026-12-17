@@ -791,7 +791,7 @@ func TestSettleLostVerifiedTask_UnknownVerdictWritesNothing(t *testing.T) {
 	client, apply, task, recording := lostWorkPollFixture(&phaseSequenceEngine{}, lostWorkTrustBudgetAmple)
 	before := *task
 
-	err := client.settleLostVerifiedTask(t.Context(), apply, task, replanVerdict(99), engine.StatePending)
+	err := client.settleLostVerifiedTask(t.Context(), apply, task, replanVerdict(99), engine.StatePending, client.quarantineCopiesFor(apply))
 
 	require.ErrorContains(t, err, "unknown re-plan verdict 99")
 	assert.Empty(t, recording.states, "nothing is written for a verdict with no state")
@@ -812,7 +812,7 @@ func TestSettleLostVerifiedTask_EveryVerdictSettles(t *testing.T) {
 		require.Contains(t, want, verdict, "verdict %d has an expected settlement", verdict)
 		client, apply, task, recording := lostWorkPollFixture(&phaseSequenceEngine{}, lostWorkTrustBudgetAmple)
 
-		require.NoError(t, client.settleLostVerifiedTask(t.Context(), apply, task, verdict, engine.StatePending), "verdict %d", verdict)
+		require.NoError(t, client.settleLostVerifiedTask(t.Context(), apply, task, verdict, engine.StatePending, client.quarantineCopiesFor(apply)), "verdict %d", verdict)
 
 		assert.Equal(t, []string{want[verdict]}, recording.states, "verdict %d", verdict)
 		assert.Equal(t, want[verdict], task.State, "verdict %d", verdict)

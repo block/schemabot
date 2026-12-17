@@ -203,6 +203,10 @@ type ShardProgress struct {
 	// CopiesNoRows is true when every change the shard runs on the table
 	// copies no rows, so a running shard reads as applying.
 	CopiesNoRows bool
+	// Throttled reports that the engine's throttler is pausing this shard,
+	// and ThrottleReason names the signal.
+	Throttled      bool
+	ThrottleReason string
 }
 
 // Display-only task states. These are not persisted apply states (see pkg/applystate)
@@ -372,6 +376,8 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 				ChecksumRowsChecked: sh.ChecksumRowsChecked,
 				ChecksumRowsTotal:   sh.ChecksumRowsTotal,
 				CopiesNoRows:        sh.CopiesNoRows,
+				Throttled:           sh.Throttled,
+				ThrottleReason:      ui.TerminalSafeLine(sh.ThrottleReason),
 			})
 			copies = append(copies, presentation.ShardCopy{RowsCopied: sh.RowsCopied, RowsTotal: sh.RowsTotal, ETASeconds: sh.ETASeconds})
 		}
