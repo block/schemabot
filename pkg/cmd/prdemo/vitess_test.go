@@ -1,17 +1,11 @@
-//go:build ignore
-
-// Generate fictional Vitess PR comments through the production webhook
-// templates, for the Vitess PR workflow recording.
-// scripts/prepare-pr-vitess-demo.py runs it from the repository root:
-// go run ./pkg/cmd/prdemo/vitess.go
-package main
+package prdemo
 
 import (
-	"encoding/json"
-	"fmt"
-	"os"
 	"strconv"
+	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -19,26 +13,16 @@ import (
 )
 
 const (
-	database    = "shop"
-	keyspace    = "shop"
-	table       = "orders"
-	environment = "staging"
-	requestedBy = "octocat"
-	repository  = "example/shop"
-	headSHA     = "abcdef1234567890abcdef1234567890abcdef12"
-	lockOwner   = "example/shop#42"
-	applyID     = "apply-7f3c91a2b8d4"
+	keyspace      = "shop"
+	table         = "orders"
+	vitessApplyID = "apply-7f3c91a2b8d4"
 	// The change the docs' worked example makes: a column on a table sharded
 	// on customer_id, so every shard runs its own copy.
-	addColumn = "ALTER TABLE `orders` ADD COLUMN `note` varchar(255) DEFAULT NULL"
+	addNoteColumn = "ALTER TABLE `orders` ADD COLUMN `note` varchar(255) DEFAULT NULL"
 	// deployRequest is the PlanetScale deploy request the apply drives. The
 	// org, database and number are fictional.
 	deployRequest = "https://app.planetscale.com/example-org/shop/deploy-requests/118"
-	// percentStep is how far the copy advances between progress updates.
-	percentStep = 4
 )
-
-var startedAt = time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 
 // recordedShards are the four shards of a keyspace split on customer_id, with
 // the row count each one holds. The counts differ so the recording reads as a
@@ -59,21 +43,19 @@ var recordedShards = []struct {
 // what a real keyspace looks like mid-copy.
 var shardLead = []int{6, -4, 2, -7}
 
-func plan(locked bool) string {
+func vitessPlan(locked bool) string {
 	data := templates.PlanCommentData{
 		Database:     database,
 		SchemaName:   database,
-		Environment:  environment,
+		Environment:  staging,
 		HeadSHA:      headSHA,
 		Repository:   repository,
 		RequestedBy:  requestedBy,
 		DatabaseType: "vitess",
-		Changes:      []templates.KeyspaceChangeData{{Keyspace: keyspace, Statements: []string{addColumn}}},
+		Changes:      []templates.KeyspaceChangeData{{Keyspace: keyspace, Statements: []string{addNoteColumn}}},
 	}
 	if locked {
-		data.IsLocked = true
-		data.LockOwner = lockOwner
-		data.LockAcquired = startedAt.Format("2006-01-02 15:04:05 UTC")
+		lock(&data)
 	}
 	return templates.RenderPlanComment(data)
 }
@@ -139,7 +121,7 @@ func shards(frame int, status string) []templates.ShardProgressData {
 // table reads 100% only once every shard has finished. It carries the deploy
 // request link on every state, since that is the operator's entry point into
 // PlanetScale's own view of the same change.
-func apply(applyState, taskState string, frame int) templates.ApplyStatusCommentData {
+func vitessApply(applyState, taskState string, frame int) templates.ApplyStatusCommentData {
 	total := rowsTotal()
 	perShard := shards(frame, taskState)
 	var copied int64
@@ -149,17 +131,17 @@ func apply(applyState, taskState string, frame int) templates.ApplyStatusComment
 	percent := int(copied * 100 / total)
 	return templates.ApplyStatusCommentData{
 		Database:         database,
-		Environment:      environment,
+		Environment:      staging,
 		RequestedBy:      requestedBy,
 		State:            applyState,
 		Engine:           storage.EnginePlanetScale,
-		ApplyID:          applyID,
+		ApplyID:          vitessApplyID,
 		StartedAt:        startedAt.Format(time.RFC3339),
 		DeployRequestURL: deployRequest,
 		Tables: []templates.TableProgressData{{
 			Namespace:       keyspace,
 			TableName:       table,
-			DDL:             addColumn,
+			DDL:             addNoteColumn,
 			Status:          taskState,
 			ChangeType:      "alter",
 			Started:         true,
@@ -172,44 +154,44 @@ func apply(applyState, taskState string, frame int) templates.ApplyStatusComment
 	}
 }
 
-func main() {
-	templates.TimestampFunc = func() string { return startedAt.Format("2006-01-02 15:04:05 UTC") }
-	templates.NowFunc = func() time.Time { return startedAt.Add(time.Minute) }
-
+// TestVitessComments renders the comments of a column added to a sharded
+// keyspace through a PlanetScale deploy request, from the plan to the summary.
+func TestVitessComments(t *testing.T) {
+	pinClock(t)
 	progress := map[string]string{}
 	for p := 0; p <= 100; p += percentStep {
-		data := apply(state.Apply.Running, state.Task.Running, p)
+		data := vitessApply(state.Apply.Running, state.Task.Running, p)
 		data.Step, data.StepsTotal = 1, 1
-		data.Statement = addColumn
+		data.Statement = addNoteColumn
 		progress[strconv.Itoa(p)] = templates.RenderApplyStatusComment(data)
 	}
 
 	// Cutover: every shard has copied its rows and Vitess is swapping them in.
-	cutover := apply(state.Apply.CuttingOver, state.Task.CuttingOver, 100)
+	cutover := vitessApply(state.Apply.CuttingOver, state.Task.CuttingOver, 100)
 
 	// The revert window: the change is live, the original tables are still
 	// there, and the comment counts down to when that stops being true.
-	revert := apply(state.Apply.RevertWindow, state.Task.RevertWindow, 100)
+	revert := vitessApply(state.Apply.RevertWindow, state.Task.RevertWindow, 100)
 	revert.RevertExpiresAt = startedAt.Add(36 * time.Minute).Format(time.RFC3339)
 
-	complete := apply(state.Apply.Completed, state.Task.Completed, 100)
+	complete := vitessApply(state.Apply.Completed, state.Task.Completed, 100)
 	complete.CompletedAt = startedAt.Add(36 * time.Minute).Format(time.RFC3339)
 
 	summary := complete
 
-	out := map[string]any{
-		"plan":     plan(false),
-		"apply":    plan(true),
+	plan := vitessPlan(false)
+	writeComments(t, "vitess", map[string]any{
+		"plan":     plan,
+		"apply":    vitessPlan(true),
 		"running":  progress,
 		"cutover":  templates.RenderApplyStatusComment(cutover),
 		"revert":   templates.RenderApplyStatusComment(revert),
 		"complete": templates.RenderApplyStatusComment(complete),
 		"summary":  templates.RenderApplySummaryComment(summary),
-	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", " ")
-	if err := enc.Encode(out); err != nil {
-		fmt.Fprintln(os.Stderr, "encode Vitess demo comments:", err)
-		os.Exit(1)
-	}
+	})
+
+	assert.Contains(t, plan, "`note`")
+	assert.Len(t, progress, 100/percentStep+1)
+	assert.Contains(t, progress["48"], "80-c0")
+	assert.Contains(t, templates.RenderApplyStatusComment(revert), deployRequest)
 }

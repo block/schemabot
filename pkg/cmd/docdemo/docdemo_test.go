@@ -1,12 +1,17 @@
-//go:build ignore
-
-// Generate fictional CLI scenarios through the production output templates.
-// Run from the repository root: go run ./pkg/cmd/docdemo/main.go > assets/src/cli-demo.json
-package main
+// Package docdemo renders the fictional scenarios the CLI guide's GIFs show,
+// through the production CLI templates and commands. Regenerate the GIFs'
+// scenarios from the repository root:
+//
+//	go test ./pkg/cmd/docdemo -run TestCLIDemos -count=1 -args -docdemo.out "$PWD/assets/src/cli-demo.json"
+//
+// Without -docdemo.out the test renders every scenario and checks it, so the
+// GIFs keep up with the CLI in CI.
+package docdemo
 
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,18 +23,23 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/commands"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/schema"
-	"github.com/charmbracelet/x/ansi"
-
-	t "github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
+
+var outFile = flag.String("docdemo.out", "", "file the scenarios are written to as JSON; empty only checks them")
 
 type Frame struct {
 	Seconds float64 `json:"seconds"`
@@ -55,11 +65,18 @@ func capture(fn func()) string {
 	done := make(chan []byte)
 	go func() { b, _ := io.ReadAll(r); done <- b }()
 	fn()
-	w.Close()
+	must(w.Close())
 	os.Stdout = old
 	b := <-done
-	r.Close()
+	must(r.Close())
 	return string(b)
+}
+
+// must stops the scenario on an error its fixture cannot recover from.
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
 }
 
 const ddl = "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"
@@ -78,16 +95,12 @@ func live(p int, phase string, throttled bool, key string) string {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/progress/apply/") {
-			if err := json.NewEncoder(w).Encode(response); err != nil {
-				panic(err)
-			}
+			must(json.NewEncoder(w).Encode(response))
 			return
 		}
 		if r.Method == http.MethodPost && (r.URL.Path == "/api/cutover" || r.URL.Path == "/api/stop") {
 			var request apitypes.ControlRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				panic(err)
-			}
+			must(json.NewDecoder(r.Body).Decode(&request))
 			if request.ApplyID != "apply-example-73" || request.Environment != "staging" {
 				panic("wrong cutover target")
 			}
@@ -96,9 +109,7 @@ func live(p int, phase string, throttled bool, key string) string {
 			} else {
 				stops++
 			}
-			if err := json.NewEncoder(w).Encode(apitypes.ControlResponse{Accepted: true}); err != nil {
-				panic(err)
-			}
+			must(json.NewEncoder(w).Encode(apitypes.ControlResponse{Accepted: true}))
 			return
 		}
 		panic("unexpected fixture request: " + r.Method + " " + r.URL.Path)
@@ -207,25 +218,19 @@ func vitess(phase string, percentages []int, enter bool) string {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/progress/apply/") {
-			if err := json.NewEncoder(w).Encode(response); err != nil {
-				panic(err)
-			}
+			must(json.NewEncoder(w).Encode(response))
 			return
 		}
 		if r.Method != http.MethodPost || r.URL.Path != expected {
 			panic("unexpected Vitess control: " + r.Method + " " + r.URL.Path)
 		}
 		var request apitypes.ControlRequest
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			panic(err)
-		}
+		must(json.NewDecoder(r.Body).Decode(&request))
 		if request.ApplyID != response.ApplyID || request.Environment != response.Environment {
 			panic("wrong Vitess control target")
 		}
 		requests++
-		if err := json.NewEncoder(w).Encode(apitypes.ControlResponse{Accepted: true}); err != nil {
-			panic(err)
-		}
+		must(json.NewEncoder(w).Encode(apitypes.ControlResponse{Accepted: true}))
 	}))
 	defer server.Close()
 	model := commands.NewWatchModel(server.URL, "shop", "staging", true)
@@ -283,15 +288,15 @@ func vitess(phase string, percentages []int, enter bool) string {
 func vitessDemo() Demo {
 	renderPlan := func(apply bool) string {
 		return capture(func() {
-			t.WritePlanHeader(t.PlanHeaderData{Database: "shop", SchemaName: "schema", IsApply: apply})
-			t.WriteEnvironmentHeader("staging")
-			changes := []t.DDLChange{{TableName: "orders", ChangeType: "alter", DDL: ddl}}
-			t.WriteNamespaceChanges([]t.NamespaceChange{{Namespace: "commerce", Changes: changes}}, false, "shop", schema.DialectMySQL)
-			t.WritePlanSummary(changes)
+			templates.WritePlanHeader(templates.PlanHeaderData{Database: "shop", SchemaName: "schema", IsApply: apply})
+			templates.WriteEnvironmentHeader("staging")
+			changes := []templates.DDLChange{{TableName: "orders", ChangeType: "alter", DDL: ddl}}
+			templates.WriteNamespaceChanges([]templates.NamespaceChange{{Namespace: "commerce", Changes: changes}}, false, "shop", schema.DialectMySQL)
+			templates.WritePlanSummary(changes)
 		})
 	}
 	plan := renderPlan(false)
-	confirm := renderPlan(true) + t.ApplyPrompt
+	confirm := renderPlan(true) + templates.ApplyPrompt
 	frames := []Frame{
 		{3, "schemabot plan -s ./schema -e staging", "Review the change for the commerce keyspace", plan},
 		{2, "schemabot apply -s ./schema -e staging --defer-deploy", "Review the plan before creating the deploy request", confirm + "▌"},
@@ -314,20 +319,20 @@ func vitessDemo() Demo {
 // once it is lifted the same apply runs.
 func freezeDemo() Demo {
 	confirm := capture(func() {
-		t.WritePlanHeader(t.PlanHeaderData{Database: "shop", SchemaName: "schema", IsMySQL: true, IsApply: true})
-		changes := []t.DDLChange{{TableName: "orders", ChangeType: "alter", DDL: ddl}}
-		t.WriteEnvironmentHeader("production")
-		t.WriteNamespaceChanges([]t.NamespaceChange{{Namespace: "shop", Changes: changes}}, true, "shop", schema.DialectMySQL)
-		t.WritePlanSummary(changes)
-	}) + t.ApplyPrompt
+		templates.WritePlanHeader(templates.PlanHeaderData{Database: "shop", SchemaName: "schema", IsMySQL: true, IsApply: true})
+		changes := []templates.DDLChange{{TableName: "orders", ChangeType: "alter", DDL: ddl}}
+		templates.WriteEnvironmentHeader("production")
+		templates.WriteNamespaceChanges([]templates.NamespaceChange{{Namespace: "shop", Changes: changes}}, true, "shop", schema.DialectMySQL)
+		templates.WritePlanSummary(changes)
+	}) + templates.ApplyPrompt
 	freeze := apitypes.Freeze{
 		ID: "freeze-abc", Environment: "production", Kind: "on_demand", Running: "continue",
 		StartsAt: time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC), Reason: "Holiday code freeze",
 		CreatedBy: "alice", Source: "manual", InEffect: true,
 	}
-	created := capture(func() { t.WriteFreezeCreated(freeze) })
+	created := capture(func() { templates.WriteFreezeCreated(freeze) })
 	refused := capture(func() {
-		t.WriteChangeGateRefused(t.ChangeGateRefusedData{Environment: "production", Operation: "apply",
+		templates.WriteChangeGateRefused(templates.ChangeGateRefusedData{Environment: "production", Operation: "apply",
 			Blockers: []apitypes.ChangeGateBlocker{{Gate: "freeze", ID: freeze.ID, Reason: freeze.Reason}}})
 	})
 	if !strings.Contains(refused, "production is frozen. This change did not start.") {
@@ -336,7 +341,7 @@ func freezeDemo() Demo {
 	liftedFreeze := freeze
 	liftedAt := time.Date(2026, 1, 20, 16, 0, 0, 0, time.UTC)
 	liftedFreeze.InEffect, liftedFreeze.LiftedAt, liftedFreeze.LiftedBy, liftedFreeze.LiftReason = false, &liftedAt, "alice", "Holidays are over"
-	lifted := capture(func() { t.WriteFreezeLifted(liftedFreeze) })
+	lifted := capture(func() { templates.WriteFreezeLifted(liftedFreeze) })
 	frames := []Frame{
 		{3, `schemabot freeze -e production --reason "Holiday code freeze"`, "Start a holiday code freeze", created},
 		{2, "schemabot apply -s ./schema -e production", "A schema change is ready to ship", confirm + "▌"},
@@ -413,16 +418,12 @@ func followLogView(count int) string {
 			cancel()
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(apitypes.LogsResponse{ApplyID: "apply-example-73", Logs: entries}); err != nil {
-			panic(err)
-		}
+		must(json.NewEncoder(w).Encode(apitypes.LogsResponse{ApplyID: "apply-example-73", Logs: entries}))
 	}))
 	defer server.Close()
 	output := capture(func() {
 		cmd := commands.LogsCmd{ApplyIDArg: "apply-example-73", Limit: 50, Follow: true}
-		if err := cmd.Run(ctx, &commands.Globals{Endpoint: server.URL}); err != nil {
-			panic(err)
-		}
+		must(cmd.Run(ctx, &commands.Globals{Endpoint: server.URL}))
 	})
 	mu.Lock()
 	failure := unexpected
@@ -448,23 +449,19 @@ func fleetInventory() string {
 			panic("unexpected inventory request")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(response); err != nil {
-			panic(err)
-		}
+		must(json.NewEncoder(w).Encode(response))
 	}))
 	defer server.Close()
 	return capture(func() {
-		if err := (&commands.DatabasesCmd{}).Run(&commands.Globals{Endpoint: server.URL}); err != nil {
-			panic(err)
-		}
+		must((&commands.DatabasesCmd{}).Run(&commands.Globals{Endpoint: server.URL}))
 	})
 }
 
 func busyFleet(now time.Time) []string {
-	data := t.StatusListData{Sectioned: true, ActiveCount: 3, Limit: 12, HasMore: true, StateCounts: map[string]int{state.Apply.Completed: 483, state.Apply.Failed: 9, state.Apply.Stopped: 5}}
+	data := templates.StatusListData{Sectioned: true, ActiveCount: 3, Limit: 12, HasMore: true, StateCounts: map[string]int{state.Apply.Completed: 483, state.Apply.Failed: 9, state.Apply.Stopped: 5}}
 	names := []string{"shop", "billing", "catalog", "accounts", "inventory", "search", "analytics", "notifications"}
-	for i := 0; i < 15; i++ {
-		apply := t.ActiveApplyData{ApplyID: fmt.Sprintf("apply-example-%02d", 73-i), Database: names[i%len(names)], Environment: "staging", State: state.Apply.Running, Caller: fmt.Sprintf("github:alex@acme/store#%d", 42-i), StartedAt: now.Add(-time.Duration(10+i*25) * time.Minute).Format(time.RFC3339)}
+	for i := range 15 {
+		apply := templates.ActiveApplyData{ApplyID: fmt.Sprintf("apply-example-%02d", 73-i), Database: names[i%len(names)], Environment: "staging", State: state.Apply.Running, Caller: fmt.Sprintf("github:alex@acme/store#%d", 42-i), StartedAt: now.Add(-time.Duration(10+i*25) * time.Minute).Format(time.RFC3339)}
 		if i < 3 {
 			data.Active = append(data.Active, apply)
 			continue
@@ -482,7 +479,7 @@ func busyFleet(now time.Time) []string {
 	// terminal, where SOURCE is a short labeled link.
 	previousHyperlinks := ui.Hyperlinks
 	ui.Hyperlinks = true
-	output := capture(func() { t.WriteStatusList(data) })
+	output := capture(func() { templates.WriteStatusList(data) })
 	ui.Hyperlinks = previousHyperlinks
 	if !strings.Contains(output, "3 active applies") || !strings.Contains(output, "497 total:") || !strings.Contains(output, "12 most recent") {
 		panic("fleet summary missing")
@@ -623,9 +620,7 @@ func rolloutStart(stoppedAt []int) string {
 			}
 		case "POST /api/start":
 			var request apitypes.ControlRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				panic(err)
-			}
+			must(json.NewDecoder(r.Body).Decode(&request))
 			if request.ApplyID != rolloutApplyID || request.Environment != "production" {
 				panic("wrong start request")
 			}
@@ -633,9 +628,7 @@ func rolloutStart(stoppedAt []int) string {
 		default:
 			panic("unexpected start request: " + r.Method + " " + r.URL.Path)
 		}
-		if err := json.NewEncoder(w).Encode(response); err != nil {
-			panic(err)
-		}
+		must(json.NewEncoder(w).Encode(response))
 	}))
 	defer server.Close()
 	output := runInTerminalWithInput("", "start-fixture", server.URL)
@@ -675,9 +668,7 @@ func watchViewPressing(response apitypes.ProgressResponse, stop bool) string {
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/progress/apply/"):
 		case stop && r.Method == http.MethodPost && r.URL.Path == "/api/stop":
 			var request apitypes.ControlRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				panic(err)
-			}
+			must(json.NewDecoder(r.Body).Decode(&request))
 			if request.ApplyID != response.ApplyID || request.Environment != response.Environment {
 				panic("wrong stop request")
 			}
@@ -686,9 +677,7 @@ func watchViewPressing(response apitypes.ProgressResponse, stop bool) string {
 		default:
 			panic("unexpected watch request: " + r.Method + " " + r.URL.Path)
 		}
-		if err := json.NewEncoder(w).Encode(body); err != nil {
-			panic(err)
-		}
+		must(json.NewEncoder(w).Encode(body))
 	}))
 	defer server.Close()
 	model := commands.NewWatchModel(server.URL, response.Database, response.Environment, true)
@@ -753,9 +742,7 @@ func rolloutApply(target string) string {
 			response = apitypes.StatusResponse{}
 		case "POST /api/plan":
 			var request apitypes.PlanRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				panic(err)
-			}
+			must(json.NewDecoder(r.Body).Decode(&request))
 			if request.Database != "shop" || request.Environment != "production" || request.Target != target || !request.RendersRollout {
 				panic("wrong rollout plan request")
 			}
@@ -767,9 +754,7 @@ func rolloutApply(target string) string {
 			response = fixtureLockAnswer(r)
 		case "POST /api/apply":
 			var request apitypes.ApplyRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				panic(err)
-			}
+			must(json.NewDecoder(r.Body).Decode(&request))
 			if request.PlanID != plan.PlanID || request.Environment != "production" || request.Target != plan.NarrowedTo || !request.RendersRollout || request.Options["defer_cutover"] != "" {
 				panic("wrong rollout apply request")
 			}
@@ -783,9 +768,7 @@ func rolloutApply(target string) string {
 		default:
 			panic("unexpected rollout request: " + r.Method + " " + r.URL.Path)
 		}
-		if err := json.NewEncoder(w).Encode(response); err != nil {
-			panic(err)
-		}
+		must(json.NewEncoder(w).Encode(response))
 	}))
 	defer server.Close()
 
@@ -794,21 +777,13 @@ func rolloutApply(target string) string {
 		panic(err)
 	}
 	defer func() {
-		if err := os.RemoveAll(dir); err != nil {
-			panic(err)
-		}
+		must(os.RemoveAll(dir))
 	}()
 	schemaDir := filepath.Join(dir, "schema")
-	if err := os.MkdirAll(filepath.Join(schemaDir, "shop"), 0o755); err != nil {
-		panic(err)
-	}
-	if err := os.WriteFile(filepath.Join(schemaDir, "schemabot.yaml"), []byte("database: shop\ntype: mysql\n"), 0o644); err != nil {
-		panic(err)
-	}
+	must(os.MkdirAll(filepath.Join(schemaDir, "shop"), 0o755))
+	must(os.WriteFile(filepath.Join(schemaDir, "schemabot.yaml"), []byte("database: shop\ntype: mysql\n"), 0o644))
 	orders := "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `status` varchar(32) NOT NULL,\n  PRIMARY KEY (`id`),\n  KEY `idx_status` (`status`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n"
-	if err := os.WriteFile(filepath.Join(schemaDir, "shop", "orders.sql"), []byte(orders), 0o644); err != nil {
-		panic(err)
-	}
+	must(os.WriteFile(filepath.Join(schemaDir, "shop", "orders.sql"), []byte(orders), 0o644))
 	args := []string{"apply-fixture", server.URL, schemaDir}
 	if target != "" {
 		args = append(args, target)
@@ -927,7 +902,7 @@ func rolloutStopDemo() Demo {
 // splitAtConfirmation separates the plan and prompt the apply command printed
 // from what it printed once confirmed, so the renderer can type the answer.
 func splitAtConfirmation(output string) (string, string) {
-	prompt := t.ApplyPrompt
+	prompt := templates.ApplyPrompt
 	before, after, found := strings.Cut(output, prompt)
 	if !found {
 		panic("apply prompt missing: " + output)
@@ -942,89 +917,86 @@ func fixtureLockAnswer(r *http.Request) map[string]any {
 		return map[string]any{"lock": nil}
 	}
 	var request map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		panic(err)
-	}
+	must(json.NewDecoder(r.Body).Decode(&request))
 	return map[string]any{"lock": map[string]any{"database": request["database"], "database_type": request["database_type"], "owner": request["owner"]}, "created": true}
 }
 
-func main() {
-	t.SetPreviewMode()
+// TestMain renders as an interactive terminal would. Given arguments, the
+// test binary is the child process runInTerminal starts, and runs the CLI
+// command they name against a loopback fixture instead of the tests.
+func TestMain(m *testing.M) {
+	flag.Parse()
+	templates.SetPreviewMode()
 	// The demos capture output through a pipe but stand for an interactive
 	// terminal, so they render the colors one takes.
 	ui.Colors = true
 	time.Local = time.UTC
 	// A fictional explicit token prevents the fixture from reading cached logins.
-	if err := os.Setenv("SCHEMABOT_TOKEN", "fictional-doc-fixture"); err != nil {
+	must(os.Setenv("SCHEMABOT_TOKEN", "fictional-doc-fixture"))
+	if flag.NArg() > 0 {
+		runFixture(flag.Args())
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// runFixture runs the CLI command args name against the fixture listening on
+// the loopback endpoint args[1].
+func runFixture(args []string) {
+	endpoint := loopbackEndpoint(args[0], args[1])
+	var cmd interface {
+		Run(context.Context, *commands.Globals) error
+	}
+	switch args[0] {
+	case "rollback-fixture":
+		cmd = &commands.RollbackCmd{ApplyID: "apply-example-85", Environment: "staging", Watch: true}
+	case "start-fixture":
+		cmd = &commands.StartCmd{ControlFlags: commands.ControlFlags{ApplyID: rolloutApplyID, Environment: "production"}, Watch: true}
+	case "apply-fixture":
+		apply := &commands.ApplyCmd{SchemaDir: args[2], Environment: "production", Watch: true, Output: commands.OutputFormatInteractive, LogHeartbeat: 10 * time.Second}
+		if len(args) == 4 {
+			apply.Target = args[3]
+		}
+		cmd = apply
+	default:
+		panic("unknown fixture " + args[0])
+	}
+	must(cmd.Run(context.Background(), &commands.Globals{Endpoint: endpoint}))
+}
+
+// loopbackEndpoint is the fixture's endpoint, which must be a loopback HTTP
+// URL so a fixture never sends a command anywhere else.
+func loopbackEndpoint(fixture, raw string) string {
+	endpoint, err := url.Parse(raw)
+	if err != nil {
 		panic(err)
 	}
-	if len(os.Args) == 3 && os.Args[1] == "rollback-fixture" {
-		endpoint, err := url.Parse(os.Args[2])
-		if err != nil {
-			panic(err)
-		}
-		if endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" {
-			panic("rollback fixture requires a loopback HTTP endpoint")
-		}
-		cmd := commands.RollbackCmd{ApplyID: "apply-example-85", Environment: "staging", Watch: true}
-		if err := cmd.Run(context.Background(), &commands.Globals{Endpoint: endpoint.String()}); err != nil {
-			panic(err)
-		}
-		return
+	if endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" {
+		panic(fixture + " requires a loopback HTTP endpoint")
 	}
-	if len(os.Args) == 3 && os.Args[1] == "start-fixture" {
-		endpoint, err := url.Parse(os.Args[2])
-		if err != nil {
-			panic(err)
-		}
-		if endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" {
-			panic("start fixture requires a loopback HTTP endpoint")
-		}
-		cmd := commands.StartCmd{ControlFlags: commands.ControlFlags{ApplyID: rolloutApplyID, Environment: "production"}, Watch: true}
-		if err := cmd.Run(context.Background(), &commands.Globals{Endpoint: endpoint.String()}); err != nil {
-			panic(err)
-		}
-		return
+	return endpoint.String()
+}
+
+// TestCLIDemos renders every scenario of the CLI guide's GIFs and writes them
+// to -docdemo.out when it is set.
+func TestCLIDemos(t *testing.T) {
+	demos := renderDemos()
+	if *outFile != "" {
+		out, err := json.MarshalIndent(demos, "", "  ")
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(*outFile, append(out, '\n'), 0o644))
 	}
-	if (len(os.Args) == 4 || len(os.Args) == 5) && os.Args[1] == "apply-fixture" {
-		endpoint, err := url.Parse(os.Args[2])
-		if err != nil {
-			panic(err)
-		}
-		if endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" {
-			panic("apply fixture requires a loopback HTTP endpoint")
-		}
-		cmd := commands.ApplyCmd{SchemaDir: os.Args[3], Environment: "production", Watch: true, Output: commands.OutputFormatInteractive, LogHeartbeat: 10 * time.Second}
-		if len(os.Args) == 5 {
-			cmd.Target = os.Args[4]
-		}
-		if err := cmd.Run(context.Background(), &commands.Globals{Endpoint: endpoint.String()}); err != nil {
-			panic(err)
-		}
-		return
+	names := make([]string, 0, len(demos))
+	for _, demo := range demos {
+		names = append(names, demo.Name)
 	}
-	renderPlan := func(apply bool) string {
-		return capture(func() {
-			t.WritePlanHeader(t.PlanHeaderData{Database: "shop", SchemaName: "schema", IsMySQL: true, IsApply: apply})
-			changes := []t.DDLChange{{TableName: "orders", ChangeType: "alter", DDL: ddl}}
-			t.WriteEnvironmentHeader("staging")
-			t.WriteNamespaceChanges([]t.NamespaceChange{{Namespace: "shop", Changes: changes}}, true, "shop", schema.DialectMySQL)
-			t.WritePlanSummary(changes)
-		})
-	}
-	plan := renderPlan(false)
-	confirm := renderPlan(true) + t.ApplyPrompt
-	demos := []Demo{{Name: "cli-plan-apply", Title: "Review the plan. Follow the change.", Height: 740, Frames: []Frame{
-		{4, "schemabot plan -s ./schema -e staging", "See the DDL before running it", plan},
-		{2, "schemabot apply -s ./schema -e staging", "Review the plan and type yes to confirm", confirm + "▌"},
-		{0.3, "", "", confirm + "y▌"},
-		{0.3, "", "", confirm + "ye▌"},
-		{0.8, "", "", confirm + "yes"},
-		{2, "", "After confirming, follow the apply", live(10, state.Apply.Running, false, "")},
-		{1, "", "", live(35, state.Apply.Running, false, "")},
-		{1, "", "", live(65, state.Apply.Running, false, "")},
-		{1, "", "", live(90, state.Apply.Running, false, "")},
-		{4, "", "The change is complete", live(100, state.Apply.Completed, false, "")}}}}
+	assert.Equal(t, []string{"cli-plan-apply", "cli-cutover", "cli-mysql-throttle", "cli-stop", "cli-vitess", "cli-rollback", "cli-multi-target", "cli-target", "cli-multi-target-stop", "cli-freeze", "cli-ops"}, names)
+	assert.Contains(t, demos[0].Frames[1].Output, templates.ApplyPrompt)
+}
+
+// renderDemos renders the scenarios, in the order the guide shows them.
+func renderDemos() []Demo {
+	demos := []Demo{planApplyDemo()}
 	now := time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
 	frames := []Frame{{2, "schemabot progress apply-example-73", "Follow an apply started with --defer-cutover", live(20, state.Apply.Running, false, "")}}
 	for p := 25; p <= 60; p += 5 {
@@ -1055,7 +1027,7 @@ func main() {
 		{2, "", "Press s to request a stop", live(55, state.Apply.Running, false, "s")},
 		{3, "", "Wait for Stopped; the CLI shows how to resume", live(55, state.Apply.Stopped, false, "")},
 		{2, "schemabot start apply-example-73 -e staging", "Resume the stopped change", capture(func() {
-			t.WriteStartSuccess(t.StartData{Database: "shop", Environment: "staging", ApplyID: "apply-example-73", StartedCount: 1})
+			templates.WriteStartSuccess(templates.StartData{Database: "shop", Environment: "staging", ApplyID: "apply-example-73", StartedCount: 1})
 		})},
 		{1, "", "Start opens the live watcher automatically", live(55, state.Apply.Running, false, "")},
 	}
@@ -1067,7 +1039,7 @@ func main() {
 	demos = append(demos, vitessDemo(), rollbackDemo(), rolloutDemo(), targetDemo(), rolloutStopDemo(), freezeDemo())
 	fleetLines := busyFleet(now)
 	pull := capture(func() {
-		t.WritePullSchema(&apitypes.PullSchemaResponse{Database: "shop", Type: "mysql", Environment: "staging", TableCount: 1, Namespaces: map[string]*apitypes.PulledNamespace{"shop": {Lint: []*apitypes.LintViolationResponse{{Table: "orders", Column: "created_at", Severity: "warning", Linter: "zero_date", Message: `column "created_at" with type "datetime" has a zero default value`}}, Tables: map[string]string{"orders": "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `status` varchar(32) NOT NULL,\n  `created_at` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"}}}})
+		templates.WritePullSchema(&apitypes.PullSchemaResponse{Database: "shop", Type: "mysql", Environment: "staging", TableCount: 1, Namespaces: map[string]*apitypes.PulledNamespace{"shop": {Lint: []*apitypes.LintViolationResponse{{Table: "orders", Column: "created_at", Severity: "warning", Linter: "zero_date", Message: `column "created_at" with type "datetime" has a zero default value`}}, Tables: map[string]string{"orders": "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `status` varchar(32) NOT NULL,\n  `created_at` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"}}}})
 	})
 	demos = append(demos, Demo{Name: "cli-ops", Title: "Know your database fleet.", Height: 960, Frames: []Frame{
 		{2, "schemabot databases", "See the databases and environments in your fleet", fleetInventory()},
@@ -1081,11 +1053,34 @@ func main() {
 		{0.6, "", "Follow the final cutover", followLogView(20)},
 		{2.5, "", "The engine confirms completion", followLogView(22)},
 	}})
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(demos); err != nil {
-		panic(err)
+	return demos
+}
+
+// planApplyDemo reviews a plan, confirms the apply, and follows it to
+// completion.
+func planApplyDemo() Demo {
+	renderPlan := func(apply bool) string {
+		return capture(func() {
+			templates.WritePlanHeader(templates.PlanHeaderData{Database: "shop", SchemaName: "schema", IsMySQL: true, IsApply: apply})
+			changes := []templates.DDLChange{{TableName: "orders", ChangeType: "alter", DDL: ddl}}
+			templates.WriteEnvironmentHeader("staging")
+			templates.WriteNamespaceChanges([]templates.NamespaceChange{{Namespace: "shop", Changes: changes}}, true, "shop", schema.DialectMySQL)
+			templates.WritePlanSummary(changes)
+		})
 	}
+	plan := renderPlan(false)
+	confirm := renderPlan(true) + templates.ApplyPrompt
+	return Demo{Name: "cli-plan-apply", Title: "Review the plan. Follow the change.", Height: 740, Frames: []Frame{
+		{4, "schemabot plan -s ./schema -e staging", "See the DDL before running it", plan},
+		{2, "schemabot apply -s ./schema -e staging", "Review the plan and type yes to confirm", confirm + "▌"},
+		{0.3, "", "", confirm + "y▌"},
+		{0.3, "", "", confirm + "ye▌"},
+		{0.8, "", "", confirm + "yes"},
+		{2, "", "After confirming, follow the apply", live(10, state.Apply.Running, false, "")},
+		{1, "", "", live(35, state.Apply.Running, false, "")},
+		{1, "", "", live(65, state.Apply.Running, false, "")},
+		{1, "", "", live(90, state.Apply.Running, false, "")},
+		{4, "", "The change is complete", live(100, state.Apply.Completed, false, "")}}}
 }
 
 // rollbackDemo runs both confirmation choices through the real rollback command.
@@ -1109,9 +1104,7 @@ func rollbackDemo() Demo {
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/rollback/plan":
 			var request apitypes.ControlRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				panic(err)
-			}
+			must(json.NewDecoder(r.Body).Decode(&request))
 			if request.ApplyID != "apply-example-85" || request.Environment != "staging" {
 				panic("wrong rollback source")
 			}
@@ -1124,9 +1117,7 @@ func rollbackDemo() Demo {
 		case "GET /api/locks/shop/mysql", "POST /api/locks/acquire":
 			if r.Method == http.MethodPost {
 				var request map[string]any
-				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-					panic(err)
-				}
+				must(json.NewDecoder(r.Body).Decode(&request))
 				if request["database"] != "shop" || request["database_type"] != "mysql" || request["owner"] == "" {
 					panic("wrong rollback lock")
 				}
@@ -1136,9 +1127,7 @@ func rollbackDemo() Demo {
 			response = map[string]any{"lock": nil}
 		case "POST /api/apply":
 			var request apitypes.ApplyRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				panic(err)
-			}
+			must(json.NewDecoder(r.Body).Decode(&request))
 			if request.PlanID != plan.PlanID || request.Environment != "staging" || request.Options["allow_unsafe"] == "true" {
 				panic("wrong rollback apply")
 			}
@@ -1166,9 +1155,7 @@ func rollbackDemo() Demo {
 		default:
 			panic("unexpected rollback request: " + r.Method + " " + r.URL.Path)
 		}
-		if err := json.NewEncoder(w).Encode(response); err != nil {
-			panic(err)
-		}
+		must(json.NewEncoder(w).Encode(response))
 	}))
 	defer server.Close()
 	run := func(answer string) string {
@@ -1179,22 +1166,16 @@ func rollbackDemo() Demo {
 		if _, err := io.WriteString(writer, answer+"\n"); err != nil {
 			panic(err)
 		}
-		if err := writer.Close(); err != nil {
-			panic(err)
-		}
+		must(writer.Close())
 		old := os.Stdin
 		os.Stdin = input
 		defer func() {
 			os.Stdin = old
-			if err := input.Close(); err != nil {
-				panic(err)
-			}
+			must(input.Close())
 		}()
 		return capture(func() {
 			cmd := commands.RollbackCmd{ApplyID: "apply-example-85", Environment: "staging", Watch: true}
-			if err := cmd.Run(context.Background(), &commands.Globals{Endpoint: server.URL}); err != nil {
-				panic(err)
-			}
+			must(cmd.Run(context.Background(), &commands.Globals{Endpoint: server.URL}))
 		})
 	}
 	requestSequence := func() string {
@@ -1207,14 +1188,14 @@ func rollbackDemo() Demo {
 		panic("declined rollback performed a write")
 	}
 	preview, _, found := strings.Cut(declined, "\nRollback cancelled.")
-	if !found || !strings.Contains(ansi.Strip(preview), "ALTER TABLE `orders`\n        ADD INDEX `idx_status`(`status`);") || !strings.Contains(preview, t.ANSIBlue()+"ALTER") {
+	if !found || !strings.Contains(ansi.Strip(preview), "ALTER TABLE `orders`\n        ADD INDEX `idx_status`(`status`);") || !strings.Contains(preview, templates.ANSIBlue()+"ALTER") {
 		panic("rollback preview missing")
 	}
 	fixtureMu.Lock()
 	requests = nil
 	watchingCommand = true
 	fixtureMu.Unlock()
-	accepted := rollbackInteractive(server.URL)
+	accepted := runInTerminal("rollback-fixture", server.URL)
 	fixtureMu.Lock()
 	watchingCommand = false
 	polls := watchPolls
@@ -1270,13 +1251,7 @@ func rollbackDemo() Demo {
 	return Demo{Name: "cli-rollback", Title: "Review a rollback. Follow the new change.", Height: 740, Frames: frames}
 }
 
-// rollbackInteractive gives the actual command terminal input while capturing
-// its output. The helper process runs this generator's loopback-only mode.
-func rollbackInteractive(endpoint string) string {
-	return runInTerminal("rollback-fixture", endpoint)
-}
-
-// runInTerminal runs this generator in one of its loopback-only fixture modes
+// runInTerminal runs this test binary in one of its loopback-only fixture modes
 // with terminal input that answers the confirmation prompt with yes.
 func runInTerminal(args ...string) string {
 	return runInTerminalWithInput("yes\n", args...)
