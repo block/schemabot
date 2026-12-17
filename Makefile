@@ -141,6 +141,8 @@ lint: check-closeandlog check-webhookheaders check-severityglyphs ## Run all lin
 	@docker run --rm -v $$(pwd):/app -w /app golangci/golangci-lint:latest golangci-lint run --timeout=5m
 	@echo "Running golangci-lint (consumer module)..."
 	@docker run --rm -v $$(pwd):/app -w /app/e2e/consumermodule golangci/golangci-lint:latest golangci-lint run --timeout=5m
+	@echo "Running golangci-lint (production code only tests use)..."
+	@docker run --rm -v $$(pwd):/app -w /app golangci/golangci-lint:latest golangci-lint run --config .golangci.test-only-code.yaml --timeout=5m ./...
 
 check-closeandlog: ## Run closeandlog analyzer (flags _ = x.Close() patterns)
 	@echo "Running closeandlog analyzer..."
