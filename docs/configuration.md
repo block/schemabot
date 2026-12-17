@@ -699,7 +699,7 @@ SchemaBot dials each address under `tern_deployments` itself and has no setting 
 | Connections | The client dials on first use, one client per deployment and environment. Each client holds two connections to the address: one for most calls, and a second one, with no retries, for plans that a pull request must authorize. Expect two connections from each server for each deployment and environment you list. |
 | Load balancing | The client sets no balancing policy, so grpc-go's default applies, which uses one resolved address at a time. Point the address at one stable name, such as a mesh virtual host or a gateway, and let the mesh spread the calls. |
 | Message size | The client accepts responses up to 16 MiB, and the Tern gRPC server accepts requests up to 16 MiB. Raise any request or response size limit in the mesh to at least that. Neither limit is configurable (see [gRPC Mode](#grpc-mode)). |
-| Keepalive | The client sets no keepalive pings. The control plane calls each deployment's `Health` RPC every 30 seconds, each call bounded by 5 seconds, so a connection carries traffic at least that often. Set mesh idle timeouts above 30 seconds. |
+| Keepalive | The client sets no keepalive pings, and nothing guarantees traffic on a connection at a fixed rate. The control plane runs a `Health` sweep every 30 seconds, but it probes deployments one after another, so a sweep can take longer, and `Health` uses only the main connection: the connection for authorized plans can sit idle between plans. A mesh may close an idle connection; the client reconnects on the next call. Allow that reconnect rather than relying on the health check to keep a connection open. |
 
 Set per-call timeouts in the mesh above the deadlines the client applies when the caller sets none:
 
@@ -707,11 +707,11 @@ Set per-call timeouts in the mesh above the deadlines the client applies when th
 |---|---|
 | Progress polls, control requests (stop, start, cutover, cancel), `Health`, and every call not in the next two rows | 60 seconds |
 | `Plan`, `PlanDiff`, `PullSchema`, `Apply`, `Revert`, `SkipRevert`, `CompareSchemaFileChange`, `StorageSchemaPlan` | 5 minutes |
-| `StorageSchemaApply` | The storage apply budget plus 60 seconds |
+| `StorageSchemaApply` | 61 minutes: the maximum storage apply budget (one hour) plus 60 seconds, whatever budget the request names |
 
 A mesh that enforces a shorter route timeout ends those calls early. A caller that sets its own deadline keeps it.
 
-The client retries a call that fails with `UNAVAILABLE`, which is how a refused connection, a reset, or a mesh drain shows up. Reads that a person or review waits on (`PullSchema`, `Plan`, `PlanDiff`, `CompareSchemaFileChange`, `ResolveNamespaces`, `ListPendingDrops`) get up to five attempts over about fifteen seconds. Polls (`Progress`, `BatchProgress`, `Health`, `DriverCapacity`) get up to three attempts over about a second. State-changing calls (`Apply`, `Cutover`, `Stop`, `Cancel`, `Start`, `Revert`, `SkipRevert`) are never retried by the client, because the operator owns their redelivery. Do not add mesh-level retries for them. The retries the client already does cover a pod restart or a mesh drain that ends within the budget.
+The client retries a call that fails with `UNAVAILABLE`, which is how a refused connection, a reset, or a mesh drain shows up. Reads that a person or review waits on (`PullSchema`, `Plan`, `PlanDiff`, `CompareSchemaFileChange`, `ResolveNamespaces`, `ListPendingDrops`) get up to five attempts over about fifteen seconds. The exception is a `Plan` or `PlanDiff` that a pull request must authorize: it goes over the second connection, which has retries turned off, so SchemaBot can check the authorization again before each attempt it makes itself. Polls (`Progress`, `BatchProgress`, `Health`, `DriverCapacity`) get up to three attempts over about a second. State-changing calls (`Apply`, `Cutover`, `Stop`, `Cancel`, `Start`, `Revert`, `SkipRevert`) are never retried by the client, because the operator owns their redelivery. Do not add mesh-level retries for them, or for `Plan` and `PlanDiff`: a retry in the mesh skips the authorization check, and could resend a plan after its authorization was revoked. The retries the client already does cover a pod restart or a mesh drain that ends within the budget.
 
 On the mesh side, match three things for each environment:
 
