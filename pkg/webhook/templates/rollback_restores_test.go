@@ -118,3 +118,28 @@ func TestRenderRollbackRestored_LockNotReleased(t *testing.T) {
 	assert.Contains(t, rendered, "```\nschemabot unlock --tenant acme\n```")
 	assert.NotContains(t, rendered, "Lock released.")
 }
+
+// A rollback-confirm refused for an unsafe change confirms the same plan when
+// re-issued with --allow-unsafe, so the refusal lists the restore of refunds
+// that the re-issued command runs first, ahead of the unsafe statement.
+func TestRenderRollbackUnsafeChangesBlocked_ListsRestores(t *testing.T) {
+	rendered := RenderRollbackUnsafeChangesBlocked(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP COLUMN `nickname`"},
+		}},
+		HasUnsafeChanges: true,
+		UnsafeChanges:    []UnsafeChangeData{{Table: "users", Reason: "drops column nickname", ChangeType: "alter"}},
+		RollbackRestores: []*apitypes.RollbackRestore{{Namespace: "testapp", Table: "refunds", DropID: "drop-7d3e9f"}},
+	})
+
+	restores := "**This rollback plan restores these tables from quarantine with their rows, before it runs anything else:**\n\n" +
+		"- `testapp.refunds` (`drop-7d3e9f`)\n"
+	assert.Contains(t, rendered, restores)
+	assert.Less(t, strings.Index(rendered, restores), strings.Index(rendered, "DROP COLUMN `nickname`"))
+	assert.Contains(t, rendered, "add `--allow-unsafe` to confirm 1 unsafe change on `users`:\n```\nschemabot rollback-confirm -e staging\n```")
+}

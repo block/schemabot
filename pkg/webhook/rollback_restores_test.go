@@ -3,10 +3,12 @@ package webhook
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
 
+	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/stretchr/testify/assert"
@@ -227,4 +229,45 @@ func TestRollbackConfirmRestoreGateRetriesWhenTheBlockIsNotShown(t *testing.T) {
 	assert.Zero(t, lockStore.releaseCalls, "the pinned rollback must survive for the retried delivery")
 	body := requireComment(t, comments, "retryable rollback-confirm comment")
 	assert.Contains(t, body, "check before restoring its dropped tables, so the rollback did not start")
+}
+
+// A rollback that restored refunds and then failed before its apply was
+// stored leaves refunds restored. The PR comment names refunds as restored
+// and never says nothing was applied, whether the lock stopped pinning the
+// plan meanwhile or storing the apply failed.
+func TestRollbackExecutionErrorMessageNamesTablesRestoredBeforeTheFailure(t *testing.T) {
+	restoredNote := " The rollback already restored `shop.refunds` from quarantine. It stays restored, and planning the rollback again plans only the rest."
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{
+			name:  "the lock stopped pinning the plan",
+			cause: fmt.Errorf("store rollback apply: %w", storage.ErrLockIntentChanged),
+			want:  msgRollbackLockIntentChangedAfterRestores + restoredNote,
+		},
+		{
+			name:  "storing the apply failed",
+			cause: errors.New("connection reset by peer"),
+			want:  "Failed to execute rollback. See SchemaBot server logs for details." + restoredNote,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := &api.RollbackRestoresKeptError{Tables: []string{"shop.refunds"}, Err: tc.cause}
+
+			message := rollbackExecutionErrorMessage("staging", "", err)
+
+			assert.Equal(t, tc.want, message)
+			assert.NotContains(t, message, "nothing was applied")
+		})
+	}
+}
+
+// A rollback that failed before restoring anything keeps its answer: the lock
+// change says nothing was applied, and no table is named.
+func TestRollbackExecutionErrorMessageWithoutRestoresNamesNoTable(t *testing.T) {
+	message := rollbackExecutionErrorMessage("staging", "", fmt.Errorf("store rollback apply: %w", storage.ErrLockIntentChanged))
+
+	assert.Equal(t, msgRollbackLockIntentChanged, message)
 }

@@ -202,6 +202,34 @@ func TestE2ERollbackConfirmRestoresADroppedTableWithItsRows(t *testing.T) {
 	f.requireCheckBlockedByRollback(t)
 }
 
+// A restore-only rollback-confirm stored its completed apply but stopped
+// before it released the lock, so the lock still pins the rollback plan. The
+// next rollback-confirm finishes it: it releases the lock and names refunds as
+// restored, rather than answering that the rollback already ran and leaving
+// the database locked. It stores no second apply and restores nothing again.
+func TestE2ERollbackConfirmFinishesARestoreOnlyRollbackThatKeptItsLock(t *testing.T) {
+	f := newRollbackRestoreFlow(t, "webhook_rbrestore_relock", rollbackTestSchemaWithoutIndex)
+	f.comment(t, fmt.Sprintf("schemabot rollback %s -e staging", f.apply.ApplyIdentifier))
+	awaitCommentContaining(t, f.result, "Rollback Plan")
+	pinned, err := f.svc.Storage().Locks().Get(t.Context(), f.dbName, "mysql")
+	require.NoError(t, err)
+	require.NotNil(t, pinned, "the rollback plan is pinned by the lock")
+	f.comment(t, "schemabot rollback-confirm -e staging")
+	awaitCommentContaining(t, f.result, "## Rollback Complete")
+	require.NoError(t, f.svc.Storage().Locks().Acquire(t.Context(), pinned), "put back the lock the confirm stopped before releasing")
+
+	f.comment(t, "schemabot rollback-confirm -e staging")
+	done := awaitCommentContaining(t, f.result, "## Rollback Complete")
+	assert.Contains(t, done, fmt.Sprintf("`%s.refunds`", f.dbName))
+	assert.Contains(t, done, "Rollback complete: restoring these tables was all it had to do. Lock released.")
+
+	lock, err := f.svc.Storage().Locks().Get(t.Context(), f.dbName, "mysql")
+	require.NoError(t, err)
+	assert.Nil(t, lock, "the second confirm releases the lock the first one kept")
+	f.requireRestoreOnlyRollbackStored(t)
+	f.requireRefundsRestored(t)
+}
+
 // requireRestoreOnlyRollbackStored returns the one rollback apply stored for
 // the target, which is completed and has no tasks.
 func (f *rollbackRestoreFlow) requireRestoreOnlyRollbackStored(t *testing.T) *storage.Apply {
