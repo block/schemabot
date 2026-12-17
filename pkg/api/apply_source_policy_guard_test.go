@@ -73,6 +73,40 @@ func functionsOf(file *ast.File) []*ast.FuncDecl {
 	return functions
 }
 
+// bodiesOf returns, by name, the body of each function in file and the value of
+// each package-level variable or constant, so a binding such as
+// `var enqueue = (*Service).EnqueueAuthorizedApply` is read like a function
+// that references what it binds.
+func bodiesOf(file *ast.File) map[string]ast.Node {
+	bodies := map[string]ast.Node{}
+	for _, fn := range functionsOf(file) {
+		bodies[fn.Name.Name] = fn.Body
+	}
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			addValueBodies(bodies, spec)
+		}
+	}
+	return bodies
+}
+
+// addValueBodies records the values of a package-level var or const spec under
+// each name the spec declares.
+func addValueBodies(bodies map[string]ast.Node, spec ast.Spec) {
+	value, ok := spec.(*ast.ValueSpec)
+	if !ok || len(value.Values) == 0 {
+		return
+	}
+	values := &ast.CompositeLit{Elts: value.Values}
+	for _, name := range value.Names {
+		bodies[name.Name] = values
+	}
+}
+
 // TestEnqueueAuthorizedApplyHasNoInRepositoryCaller pins AZ-14: the entry point
 // that queues an apply without evaluating source policy is for host code that
 // has already gated its own callers, so nothing in this repository calls it. A
@@ -88,9 +122,9 @@ func TestEnqueueAuthorizedApplyHasNoInRepositoryCaller(t *testing.T) {
 
 	var callers []string
 	for path, file := range parseNonTestGoFiles(t, filepath.Join("..", "..")) {
-		for _, fn := range functionsOf(file) {
-			if referencesName(fn, "EnqueueAuthorizedApply") {
-				callers = append(callers, filepath.ToSlash(path)+":"+fn.Name.Name)
+		for name, body := range bodiesOf(file) {
+			if firstSelectionIn(body, "EnqueueAuthorizedApply") != noSelection {
+				callers = append(callers, filepath.ToSlash(path)+":"+name)
 			}
 		}
 	}
@@ -102,11 +136,6 @@ func TestEnqueueAuthorizedApplyHasNoInRepositoryCaller(t *testing.T) {
 	for caller, reason := range inProcessCallers {
 		assert.Contains(t, callers, caller, "inProcessCallers lists %s (%s), which no longer calls EnqueueAuthorizedApply", caller, reason)
 	}
-}
-
-// referencesName reports whether fn selects a member called name.
-func referencesName(fn *ast.FuncDecl, name string) bool {
-	return firstSelection(fn, name) != noSelection
 }
 
 // noSelection is the position firstSelection reports when there is no match,
@@ -137,7 +166,10 @@ func scanAPIPackage(t *testing.T) packageScan {
 	scan := packageScan{references: map[string]map[string]bool{}, functions: map[string]*ast.FuncDecl{}}
 	for _, file := range parseNonTestGoFiles(t, ".") {
 		for _, fn := range functionsOf(file) {
-			scan.record(fn)
+			scan.functions[fn.Name.Name] = fn
+		}
+		for name, body := range bodiesOf(file) {
+			scan.record(name, body)
 		}
 	}
 	slices.Sort(scan.applyCreators)
@@ -145,23 +177,22 @@ func scanAPIPackage(t *testing.T) packageScan {
 	return scan
 }
 
-// record adds fn's name, its references, and whether it creates an apply row.
-func (scan *packageScan) record(fn *ast.FuncDecl) {
-	name := fn.Name.Name
-	scan.functions[name] = fn
+// record adds a body's name, its references, and whether it may create an
+// apply row.
+func (scan *packageScan) record(name string, body ast.Node) {
 	if name == "apiRoutes" {
-		scan.handlers = routeHandlerNames(fn)
+		scan.handlers = routeHandlerNames(body)
 	}
 	if scan.references[name] == nil {
 		scan.references[name] = map[string]bool{}
 	}
-	ast.Inspect(fn.Body, func(node ast.Node) bool {
+	ast.Inspect(body, func(node ast.Node) bool {
 		scan.references[name][mentionedName(node)] = true
-		if call, ok := node.(*ast.CallExpr); ok && createsApplyRow(call) {
-			scan.applyCreators = append(scan.applyCreators, name)
-		}
 		return true
 	})
+	if mayCreateApplyRow(body) {
+		scan.applyCreators = append(scan.applyCreators, name)
+	}
 }
 
 // mentionedName is the identifier node names, or the member it selects, and
@@ -198,17 +229,33 @@ func TestNoRouteQueuesAnApplyWithoutSourcePolicy(t *testing.T) {
 	// With ExecuteApply taken out, no route reaches any function that stores
 	// an apply, directly or on its way to being stored. Only ExecuteApply and
 	// EnqueueAuthorizedApply may.
-	reached := reachable(scan.references, scan.handlers, map[string]bool{"ExecuteApply": true})
+	// apiRoutes is a root too, so a handler written inline in the table, or
+	// wrapped in another call, is followed like a named one.
+	roots := append(slices.Clone(scan.handlers), "apiRoutes")
+	reached := reachable(scan.references, roots, map[string]bool{"ExecuteApply": true})
 	for _, name := range []string{"EnqueueAuthorizedApply", "queueValidatedApply", "createStoredApply", "restoreOnlyRollback"} {
 		assert.False(t, reached[name],
 			"a route handler reaches %s without passing through ExecuteApply, so the apply it queues skips source policy (AZ-14)", name)
 	}
 
 	// New code that stores an apply has to be one of the known creators, which
-	// sit behind queueValidatedApply. A store held in a local variable rather
-	// than reached through Applies() is not seen here.
-	assert.Equal(t, []string{"createStoredApply", "restoreOnlyRollback"}, scan.applyCreators,
-		"the functions that create an apply row changed. Each must be reached only through ExecuteApply or EnqueueAuthorizedApply (AZ-14)")
+	// sit behind queueValidatedApply. Code that hands the apply store somewhere
+	// the scan cannot follow counts as a creator unless it is listed in
+	// readOnlyStoreHolders with the reason the store is only read there.
+	readOnlyStoreHolders := map[string]string{
+		"RoutingTernClient": "passes the store to tern.RoutingClient as an ApplyLookup, whose one method, GetByApplyIdentifier, only reads",
+	}
+	var creators []string
+	for _, name := range scan.applyCreators {
+		if _, readOnly := readOnlyStoreHolders[name]; !readOnly {
+			creators = append(creators, name)
+		}
+	}
+	assert.Equal(t, []string{"createStoredApply", "restoreOnlyRollback"}, creators,
+		"the functions that may create an apply row changed. Each must be reached only through ExecuteApply or EnqueueAuthorizedApply (AZ-14), or, if it only reads the store, be listed in readOnlyStoreHolders with the reason")
+	for name, reason := range readOnlyStoreHolders {
+		assert.Contains(t, scan.applyCreators, name, "readOnlyStoreHolders lists %s (%s), which no longer hands the store on", name, reason)
+	}
 
 	// ExecuteApply evaluates source policy before it queues, and that
 	// evaluation is the server config's check.
@@ -222,9 +269,9 @@ func TestNoRouteQueuesAnApplyWithoutSourcePolicy(t *testing.T) {
 
 // routeHandlerNames returns the handler named by each entry of the route table
 // that apiRoutes returns.
-func routeHandlerNames(apiRoutes *ast.FuncDecl) []string {
+func routeHandlerNames(apiRoutes ast.Node) []string {
 	var names []string
-	ast.Inspect(apiRoutes.Body, func(node ast.Node) bool {
+	ast.Inspect(apiRoutes, func(node ast.Node) bool {
 		route, ok := node.(*ast.CompositeLit)
 		if !ok || len(route.Elts) != 2 {
 			return true
@@ -240,19 +287,103 @@ func routeHandlerNames(apiRoutes *ast.FuncDecl) []string {
 	return names
 }
 
-// createsApplyRow reports whether call stores an apply through the storage's
-// Applies() store.
-func createsApplyRow(call *ast.CallExpr) bool {
+// mayCreateApplyRow reports whether body calls a Create method on the apply
+// store, either on Applies() itself or on a variable assigned from it. Any other
+// use of the store, such as passing it to a call or storing it in a field,
+// fails closed, because the scan cannot follow the store from there.
+func mayCreateApplyRow(body ast.Node) bool {
+	stores := applyStoreUses{aliases: map[string]bool{}}
+	ast.Inspect(body, stores.visit)
+	return stores.creates || stores.escapes > 0
+}
+
+// applyStoreUses counts how a body uses the apply store.
+type applyStoreUses struct {
+	aliases map[string]bool // variables assigned from Applies()
+	creates bool            // a Create method is called on the store
+	escapes int             // Applies() calls neither called on nor assigned
+}
+
+func (u *applyStoreUses) visit(node ast.Node) bool {
+	switch n := node.(type) {
+	case *ast.AssignStmt:
+		u.recordAliases(n)
+	case *ast.CallExpr:
+		u.recordCall(n)
+	case *ast.BinaryExpr:
+		u.recordNilCheck(n)
+	}
+	return true
+}
+
+// recordNilCheck offsets the escape counted for Applies() in a comparison with
+// nil, such as `s.storage.Applies() == nil`, which only checks the store exists.
+func (u *applyStoreUses) recordNilCheck(cmp *ast.BinaryExpr) {
+	storeVsNil := isAppliesCall(cmp.X) && isNilIdent(cmp.Y)
+	nilVsStore := isAppliesCall(cmp.Y) && isNilIdent(cmp.X)
+	if storeVsNil || nilVsStore {
+		u.escapes--
+	}
+}
+
+func isNilIdent(expr ast.Expr) bool {
+	ident, ok := expr.(*ast.Ident)
+	return ok && ident.Name == "nil"
+}
+
+// recordAliases notes each variable assigned from Applies(). Inspect visits the
+// right side afterwards, so recordCall offsets the escape it counts there.
+func (u *applyStoreUses) recordAliases(assign *ast.AssignStmt) {
+	for i, rhs := range assign.Rhs {
+		ident, ok := assignedIdent(assign, i)
+		if ok && isAppliesCall(rhs) {
+			u.aliases[ident] = true
+			u.escapes--
+		}
+	}
+}
+
+// recordCall counts an Applies() call as an escape, and undoes that when the
+// call is the receiver of a method; a Create method on the store, or on an
+// alias of it, marks the body as a creator.
+func (u *applyStoreUses) recordCall(call *ast.CallExpr) {
+	if isAppliesCall(call) {
+		u.escapes++
+	}
 	method, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || !strings.HasPrefix(method.Sel.Name, "Create") {
-		return false
-	}
-	store, ok := method.X.(*ast.CallExpr)
 	if !ok {
-		return false
+		return
 	}
-	accessor, ok := store.Fun.(*ast.SelectorExpr)
-	return ok && accessor.Sel.Name == "Applies"
+	onStore := isAppliesCall(method.X)
+	if onStore {
+		u.escapes--
+	}
+	if onStore || u.isAlias(method.X) {
+		u.creates = u.creates || strings.HasPrefix(method.Sel.Name, "Create")
+	}
+}
+
+func (u *applyStoreUses) isAlias(expr ast.Expr) bool {
+	ident, ok := expr.(*ast.Ident)
+	return ok && u.aliases[ident.Name]
+}
+
+// assignedIdent is the variable on the left of the i-th value of assign.
+func assignedIdent(assign *ast.AssignStmt, i int) (string, bool) {
+	if len(assign.Lhs) != len(assign.Rhs) {
+		return "", false
+	}
+	ident, ok := assign.Lhs[i].(*ast.Ident)
+	if !ok || ident.Name == "_" {
+		return "", false
+	}
+	return ident.Name, true
+}
+
+// isAppliesCall reports whether node is a call of an Applies method.
+func isAppliesCall(node ast.Node) bool {
+	call, ok := node.(*ast.CallExpr)
+	return ok && isSelectionOf(call.Fun, "Applies")
 }
 
 // reachable returns every function name reachable from roots through
@@ -275,8 +406,13 @@ func reachable(references map[string]map[string]bool, roots []string, blocked ma
 // firstSelection is the source position of the first selection of name in fn,
 // or noSelection when fn never selects it.
 func firstSelection(fn *ast.FuncDecl, name string) token.Pos {
+	return firstSelectionIn(fn.Body, name)
+}
+
+// firstSelectionIn is firstSelection over any node.
+func firstSelectionIn(body ast.Node, name string) token.Pos {
 	first := noSelection
-	ast.Inspect(fn.Body, func(node ast.Node) bool {
+	ast.Inspect(body, func(node ast.Node) bool {
 		if isSelectionOf(node, name) {
 			first = min(first, node.Pos())
 		}
