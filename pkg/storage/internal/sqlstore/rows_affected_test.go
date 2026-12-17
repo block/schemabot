@@ -27,12 +27,13 @@ func (unreadableResult) LastInsertId() (int64, error) { return 0, nil }
 func (unreadableResult) RowsAffected() (int64, error) { return 0, errRowCountUnavailable }
 
 // stubConn is a SQL driver connection whose statements return what the test
-// sets, so the store's error paths run without a database. A query returns no
-// rows unless queryErr or rowsErr is set.
+// sets, so the store's error paths run without a database. A query returns
+// rows rows of one id column, then ends with rowsErr, or fails with queryErr.
 type stubConn struct {
 	execResult driver.Result
 	execErr    error
 	queryErr   error
+	rows       int
 	rowsErr    error
 }
 
@@ -53,15 +54,24 @@ func (c stubConn) QueryContext(context.Context, string, []driver.NamedValue) (dr
 	if c.queryErr != nil {
 		return nil, c.queryErr
 	}
-	return stubRows{nextErr: c.rowsErr}, nil
+	return &stubRows{rows: c.rows, nextErr: c.rowsErr}, nil
 }
 
-// stubRows ends with nextErr, or with no rows when nextErr is nil.
-type stubRows struct{ nextErr error }
+// stubRows yields rows ids, then ends with nextErr, or with io.EOF when nextErr
+// is nil.
+type stubRows struct {
+	rows    int
+	nextErr error
+}
 
-func (stubRows) Columns() []string { return nil }
-func (stubRows) Close() error      { return nil }
-func (r stubRows) Next([]driver.Value) error {
+func (*stubRows) Columns() []string { return []string{"id"} }
+func (*stubRows) Close() error      { return nil }
+func (r *stubRows) Next(dest []driver.Value) error {
+	if r.rows > 0 {
+		dest[0] = int64(r.rows)
+		r.rows--
+		return nil
+	}
 	if r.nextErr != nil {
 		return r.nextErr
 	}
@@ -238,5 +248,39 @@ func TestLockStore_ListErrorReturnsNoLocks(t *testing.T) {
 		require.ErrorIs(t, err, errStub)
 		assert.Nil(t, locks)
 		assert.Contains(t, err.Error(), "read all locks")
+	})
+}
+
+// scanRows returns no rows when the read or a scan fails after rows were read,
+// so a caller never acts on a partial list.
+func TestScanRowsReturnsNoPartialList(t *testing.T) {
+	query := func(t *testing.T, conn stubConn) *sql.Rows {
+		db := sql.OpenDB(stubConnector{conn: conn})
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		rows, err := db.QueryContext(t.Context(), "SELECT id")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rows.Close()) })
+		return rows
+	}
+	scanID := func(s scanner) (int64, error) {
+		var id int64
+		return id, s.Scan(&id)
+	}
+
+	t.Run("read", func(t *testing.T) {
+		ids, err := scanRows(query(t, stubConn{rows: 1, rowsErr: errStub}), scanID)
+		require.ErrorIs(t, err, errStub)
+		assert.Nil(t, ids)
+	})
+	t.Run("scan", func(t *testing.T) {
+		scans := 0
+		ids, err := scanRows(query(t, stubConn{rows: 2}), func(s scanner) (int64, error) {
+			if scans++; scans == 2 {
+				return 0, errStub
+			}
+			return scanID(s)
+		})
+		require.ErrorIs(t, err, errStub)
+		assert.Nil(t, ids)
 	})
 }
