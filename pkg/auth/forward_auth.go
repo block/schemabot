@@ -55,6 +55,14 @@ type ForwardAuthConfig struct {
 	// mutate their database must be able to watch the result.
 	OperatorGroups []string
 
+	// ControlGroups are the per-database control groups (the union across
+	// every configured database's control_groups). Members are admitted to
+	// control-tier endpoints only: stop, start, cutover and cancel. As with
+	// OperatorGroups, the handler enforces the per-database scope once the
+	// apply resolves. Control members also get the read tier, so they can
+	// watch the change they control.
+	ControlGroups []string
+
 	// TrustedGatewaySPIFFE lists the SPIFFE IDs of caller-forwarding gateways.
 	// Such a gateway terminates the caller's mTLS, verifies the client
 	// certificate, and forwards the caller's SPIFFE ID in CallerSPIFFEHeader.
@@ -133,6 +141,7 @@ type ForwardAuthAuthorizer struct {
 	readGroups        []string
 	writeGroups       []string
 	operatorGroups    []string
+	controlGroups     []string
 	gatewaySPIFFE     []string
 	callerHeader      string
 	readServiceSPIFFE []string
@@ -259,6 +268,7 @@ func NewForwardAuthAuthorizer(cfg ForwardAuthConfig, logger *slog.Logger) (*Forw
 		readGroups:        cfg.ReadGroups,
 		writeGroups:       cfg.WriteGroups,
 		operatorGroups:    cfg.OperatorGroups,
+		controlGroups:     cfg.ControlGroups,
 		gatewaySPIFFE:     gateways,
 		callerHeader:      callerHeader,
 		readServiceSPIFFE: readServices,
@@ -340,6 +350,21 @@ func (a *ForwardAuthAuthorizer) Middleware(next http.Handler) http.Handler {
 				writeAuthError(w, http.StatusForbidden, msg)
 				return
 			}
+		case TierControl:
+			// Control admission adds the per-database control groups to the
+			// write lane. The handler enforces which databases each grant
+			// covers once the apply resolves.
+			if !a.canControl(groups) {
+				a.logger.Warn("forward-auth authorization denied for control operation",
+					"path", r.URL.Path, "subject", user)
+				authDecision(r, tier, "deny", "not_controller")
+				msg := "this operation requires membership in a write-access group"
+				if len(a.operatorGroups) > 0 || len(a.controlGroups) > 0 {
+					msg += " or in an operator or control group for the database"
+				}
+				writeAuthError(w, http.StatusForbidden, msg)
+				return
+			}
 		default: // TierRead
 			if !a.canRead(groups) {
 				a.logger.Warn("forward-auth authorization denied for read operation",
@@ -353,7 +378,7 @@ func (a *ForwardAuthAuthorizer) Middleware(next http.Handler) http.Handler {
 		reason := ""
 		if a.breakGlassSource(r) {
 			reason = reasonLoopbackSource
-			if tier == TierWrite {
+			if tier.Mutates() {
 				// The subject is caller-supplied header input on this path —
 				// clamp it like the other untrusted values this file logs.
 				a.logger.Warn("forward-auth write admitted with identity headers from a loopback source; the forwarded identity is caller-supplied, not proxy-verified (direct-to-pod break-glass)",
@@ -505,7 +530,7 @@ func (a *ForwardAuthAuthorizer) authorizeGatewayCaller(w http.ResponseWriter, r 
 		writeAuthError(w, http.StatusForbidden, "service caller is not authorized for read access")
 		return nil, true
 	}
-	if tier == TierWrite {
+	if tier.Mutates() {
 		a.logger.Warn("forward-auth service caller denied for write operation; service callers are read-only",
 			"path", r.URL.Path, "remote_addr", r.RemoteAddr, "gateway", gatewayID, "caller", caller)
 		authDecision(r, tier, "deny", "service_caller_write")
@@ -523,15 +548,23 @@ func (a *ForwardAuthAuthorizer) authorizeGatewayCaller(w http.ResponseWriter, r 
 
 // canRead reports whether the caller may use read-tier endpoints. With no
 // configured read groups, reads are open to any authenticated caller; otherwise
-// the caller must be in a read group (write-group and database-operator members
+// the caller must be in a read group (write, operator and control group members
 // can always read — anyone who can mutate must be able to watch the result).
 func (a *ForwardAuthAuthorizer) canRead(groups []string) bool {
 	if len(a.readGroups) == 0 {
 		return true
 	}
-	return matchesAnyGroup(groups, a.readGroups) ||
-		matchesAnyGroup(groups, a.writeGroups) ||
-		matchesAnyGroup(groups, a.operatorGroups)
+	return matchesAnyGroup(groups, a.readGroups) || a.canControl(groups)
+}
+
+// canControl reports whether the caller may reach control-tier endpoints:
+// members of a write group, of any database's operator groups, or of any
+// database's control groups. The tiers nest, so everyone admitted here can
+// also read.
+func (a *ForwardAuthAuthorizer) canControl(groups []string) bool {
+	return matchesAnyGroup(groups, a.writeGroups) ||
+		matchesAnyGroup(groups, a.operatorGroups) ||
+		matchesAnyGroup(groups, a.controlGroups)
 }
 
 // extractGroups collects the caller's groups from the groups header, supporting

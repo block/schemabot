@@ -670,6 +670,47 @@ func TestForwardAuth_OperatorGroupsGetReadTier(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 }
 
+// A database's control group lets its members run stop, start, cutover and
+// cancel from the CLI, and watch the result, without being able to plan or
+// apply. The handler then decides which databases the grant covers.
+func TestForwardAuth_ControlGroups(t *testing.T) {
+	cfg := auth.ForwardAuthConfig{
+		TrustedProxyCIDRs: []string{trustedCIDR},
+		ReadGroups:        []string{"users"},
+		WriteGroups:       []string{"ops"},
+		OperatorGroups:    []string{"payments-team"},
+		ControlGroups:     []string{"payments-control"},
+	}
+	cases := []struct {
+		name, method, path, groups string
+		want                       int
+	}{
+		{"control member stops", http.MethodPost, "/api/stop", "payments-control", http.StatusOK},
+		{"control member starts", http.MethodPost, "/api/start", "payments-control", http.StatusOK},
+		{"control member runs a cutover", http.MethodPost, "/api/cutover", "payments-control", http.StatusOK},
+		{"control member cancels", http.MethodPost, "/api/cancel", "payments-control", http.StatusOK},
+		{"control member reads", http.MethodGet, "/api/status", "payments-control", http.StatusOK},
+		{"control member cannot plan", http.MethodPost, "/api/plan", "payments-control", http.StatusForbidden},
+		{"control member cannot apply", http.MethodPost, "/api/apply", "payments-control", http.StatusForbidden},
+		{"control member cannot revert", http.MethodPost, "/api/revert", "payments-control", http.StatusForbidden},
+		{"operator member stops", http.MethodPost, "/api/stop", "payments-team", http.StatusOK},
+		{"write member stops", http.MethodPost, "/api/stop", "ops", http.StatusOK},
+		{"reader cannot stop", http.MethodPost, "/api/stop", "users", http.StatusForbidden},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			handler, _ := newForwardAuth(t, cfg)
+			req := httptest.NewRequestWithContext(t.Context(), c.method, c.path, nil)
+			req.RemoteAddr = trustedIPAddr
+			req.Header.Set("X-Forwarded-User", "bob")
+			req.Header.Set("X-Forwarded-Groups", c.groups)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, c.want, rec.Code, rec.Body.String())
+		})
+	}
+}
+
 func TestForwardAuth_SPIFFEOnlyMode(t *testing.T) {
 	// SPIFFE-only (no CIDR) trusts a request purely by the SVID its XFCC carries —
 	// the mesh sidecar mode. The source IP is irrelevant; only the SVID matters.

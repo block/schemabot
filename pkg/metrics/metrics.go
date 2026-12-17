@@ -637,7 +637,11 @@ var knownDirectWriteAuthReasons = map[string]bool{
 	"freeze_allow":            true,
 	"not_freeze_admin":        true,
 	"not_freeze_approver":     true,
-	"unknown":                 true,
+	"control_allow":           true,
+
+	"control_identity_unverified": true,
+
+	"unknown": true,
 }
 
 // RecordDirectWriteAuthorization increments the counter for per-database
@@ -680,7 +684,7 @@ func RecordDirectWriteAuthorization(ctx context.Context, operation, database, en
 // RecordAuthDecision increments the counter for API auth decisions on the
 // direct request path (every API authorizer, including the allow-all one, so
 // unauthenticated deployments still have an alertable write signal). Labels
-// are inherently low-cardinality: tier is read/write, decision is allow/deny,
+// are inherently low-cardinality: tier is read/control/write, decision is allow/deny,
 // reason is a fixed set.
 func RecordAuthDecision(ctx context.Context, tier, decision, reason string) {
 	addCounter(ctx, "schemabot.auth_decisions.total",

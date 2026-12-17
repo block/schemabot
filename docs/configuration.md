@@ -2776,7 +2776,7 @@ The authorizer proves the request came from the trusted proxy, then reads the fo
 
 - **Trust anchor (required, fail-closed).** With neither `trusted_proxy_cidrs` nor `trusted_proxy_spiffe` set, the server refuses to start. There are three modes: **CIDR only** (trust any request whose source IP is in a trusted network), **SPIFFE only** (trust any request whose XFCC carries a trusted SPIFFE ID), or **both** (require the source CIDR *and* a matching XFCC SPIFFE ID — defense in depth). `X-Forwarded-Client-Cert` (XFCC) is a spoofable HTTP header, so SPIFFE-only is safe only when the proxy sanitizes inbound XFCC and the server is not directly reachable (a service mesh) — the server logs a startup warning in that mode.
 - **Loopback sources.** On the identity-header lane, a request from a loopback address is the break-glass lane by default. A kubectl port-forward arrives that way, so its identity headers are typed by the person running it. Such a request is admitted, but its identity is not verified: features that record who acted, such as freeze attribution and override approval, treat it as unverified, and writes log a warning with reason `loopback_source`. `trusted_mesh_loopback_sources` names the loopback addresses a mesh sidecar delivers proxied requests from, such as Istio's `127.0.0.6` when the sidecar delivers to the pod IP. A request from one of them that passed the SPIFFE check is verified like any other proxied request, while a port-forward from `127.0.0.1` stays break-glass. Listing an address trusts every process in the pod's network namespace like the proxy: any of them can connect from `127.0.0.6` and send an XFCC header that names the proxy, just as it already can from the pod IP under SPIFFE-only trust. List one only when nothing else in the pod sends requests to SchemaBot. Each entry must be one loopback IP. `127.0.0.1` and `::1` are refused, including in IPv4-mapped form, and the setting requires `trusted_proxy_spiffe`: the source address does not identify the sender, so the SPIFFE check is the only check of who sent the request. With `trusted_proxy_cidrs` also set, the CIDR check runs first, so each listed address must be inside one of those networks (`127.0.0.6/32`), or the server refuses to start. Istio's IPv6 source, `::6`, is not a loopback address, so it never needs listing. The service-caller gateway lane verifies its caller whatever the source address; there, the setting changes only whether a request from a listed address is counted with reason `loopback_source`.
-- **Tiers.** Reads are open to any authenticated caller unless `read_groups` is set; writes require membership in `write_groups`, or in a database's `operator_groups` (see [Per-database write scoping](#per-database-write-scoping-forward-auth)). Only the canonical header is read, so a smuggled underscore variant (`X_Forwarded_User`) is ignored.
+- **Tiers.** Reads are open to any authenticated caller unless `read_groups` is set; writes require membership in `write_groups`, or in a database's `operator_groups` (see [Per-database write scoping](#per-database-write-scoping-forward-auth)). The control commands (`stop`, `start`, `cutover`, `cancel`) also admit a database's `control_groups` (see [Per-database control](#per-database-control-forward-auth)). Only the canonical header is read, so a smuggled underscore variant (`X_Forwarded_User`) is ignored.
 - **Service callers (read-only).** `trusted_gateway_spiffe` + `read_service_spiffe` open a second lane for services calling as themselves: a caller-forwarding gateway terminates the caller's mTLS, verifies the client certificate, and forwards the caller's SPIFFE ID in `caller_spiffe_header`. The header is honored only when the XFCC-verified peer is a listed gateway, the forwarded caller must appear in `read_service_spiffe`, and service callers never get the write tier (denied with reason `service_caller_write`). The user and groups headers are never read on this lane, and the identity-header proxy always wins — the gateway lane is consulted only when the request did not arrive through the trusted proxy. `trusted_proxy_cidrs`, when set, gate this lane like everything else: a gateway SVID claimed from outside the trusted networks is never honored. **List a gateway only if it strips inbound copies of the caller header before setting it from the verified certificate** — otherwise any caller could forge an identity through it. The lane fails closed: gateways without callers (or callers without a gateway) refuse to start, the lane requires SPIFFE-anchored proxy trust (`trusted_proxy_spiffe`) — under CIDR-only trust an in-CIDR gateway request would be mistaken for the identity-header proxy, leaving the lane unreachable, so that combination refuses to start too — and an empty config disables the lane entirely.
 
 ### Per-database write scoping (forward-auth)
@@ -2823,6 +2823,28 @@ Group names in `operator_groups` match the same way as `read_groups`/`write_grou
 These are server-instance values owned by the platform operator. Keep them in the server's own configuration — never in repo-editable config, where a database team could grant themselves direct write with a self-merged PR.
 
 Scoped operators bypass PR source policy (`allowed_repos`/`allowed_dirs` are not evaluated for direct API plans), so a scoped grant trades the GitOps audit trail for direct access. Grant it for staging-style environments; before granting a production environment, add a trusted-source or stored-plan gate.
+
+### Per-database control (forward-auth)
+
+`control_groups` lets a database's team run the control commands from the CLI/API on *their* database only: `stop`, `start`, `cutover`, and `cancel`. Each acts on an apply that was already reviewed and approved and brings in no DDL, so the grant reaches every environment the database has and needs no `operator_environments` entry:
+
+```yaml
+auth:
+  type: forward_auth
+databases:
+  payments:
+    type: mysql
+    control_groups: [payments-oncall]     # forwarded groups granted the control commands
+    environments:
+      staging:
+        dsn: "env:STAGING_PAYMENTS_DSN"
+      production:
+        dsn: "env:PROD_PAYMENTS_DSN"
+```
+
+The control commands form their own tier, between read and write. The middleware admits `write_groups`, every database's `operator_groups`, and every database's `control_groups` to it; write-tier routes do not admit `control_groups`. The handler then resolves the database from the stored apply and allows a control member only on a database that lists one of their groups. A control member gets no plan, apply, revert, skip-revert, release, rollback, lock, or settings access, and also gets the read tier, deployment-wide. `write_groups` and `operator_groups` keep their own rules for these commands, so an operator scoped to staging still needs a control grant to stop a production change.
+
+A control grant applies only to an identity the trusted proxy verified, so a request on the loopback break-glass lane cannot use it, and a gateway-verified service caller never reaches the control tier. A denied request is a `403` naming the groups that would grant it. `control_groups` requires `auth.type: forward_auth` and unique entries; either mistake is a startup error. Group names match the same way as `operator_groups`, and the same advice applies: org-qualify them on a proxy that forwards groups from more than one organization, and keep them in the server's own configuration.
 
 ## Multi-Environment Deployment
 

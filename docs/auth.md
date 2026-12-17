@@ -698,7 +698,7 @@ In this example:
 - Other users cannot write unless you [grant database access](#per-database-operator-scoping)
 
 To limit readers too, put their group names in `read_groups`. Members of
-`write_groups` or any database's `operator_groups` also have read access;
+`write_groups` or any database's `operator_groups` or `control_groups` also have read access;
 you do not need to list them twice. Read access covers the entire deployment,
 not just the databases a team may change.
 
@@ -723,13 +723,16 @@ identity and port-forwarding considerations.
 
 ### What read and write access include
 
-Before granting access, choose what the caller needs to do. The API has two
+Before granting access, choose what the caller needs to do. The API has three
 permission levels, called **tiers** in configuration and logs:
 
 | Access | Operations |
 |---|---|
 | Read | List databases, pull live schemas, view stored plans, status, progress, logs, history, locks, and environment freezes |
-| Write | Create plans, apply changes, stop or resume work, run a cutover, cancel, revert, skip revert, roll back, acquire or release locks, set or lift environment freezes, change settings, run check or webhook maintenance, and inspect or converge SchemaBot's own storage schema |
+| Control | Stop or resume work, run a cutover, and cancel, all on a change that was already applied |
+| Write | Create plans, apply changes, everything in Control, revert, skip revert, roll back, acquire or release locks, set or lift environment freezes, change settings, run check or webhook maintenance, and inspect or converge SchemaBot's own storage schema |
+
+Each level includes the ones above it.
 
 Creating a plan requires write access because it stages a change. Reading a
 plan that already exists requires only read access.
@@ -743,7 +746,8 @@ restricted to one database. Per-database and per-environment permissions apply
 to writes under `forward_auth`.
 
 In the route rules, `GET` and `HEAD` requests are reads, as is `POST /api/pull`.
-Other requests require write access by default.
+`POST` to `/api/stop`, `/api/start`, `/api/cutover`, and `/api/cancel` is
+control. Other requests require write access by default.
 
 `POST /api/storage/schema/plan` reads without changing anything, and still
 requires write access under that default. It reports the internal shape of
@@ -797,6 +801,31 @@ There are two details to account for:
   operator can release a lock only when it was taken by a member of one of
   their operator groups for that database; any other lock, and forcing a
   release, requires an admin.
+
+<a id="per-database-control"></a>
+
+### Let a team stop and start its own changes
+
+A team that cannot apply from the CLI may still need to stop its own schema
+change when it strains the database, or start it again later. Add the team's
+group to the database's `control_groups`:
+
+```yaml
+databases:
+  payments:
+    type: mysql
+    control_groups: [myorg/payments-oncall]
+```
+
+Members can run `stop`, `start`, `cutover`, and `cancel` on `payments` changes in every
+environment the database has, and can read everything other readers can. They
+cannot plan, apply, revert, or roll back, and they cannot control another
+database's changes. Every change they control was already reviewed and
+applied, so the grant needs no `operator_environments` entry.
+
+The grant needs an identity the proxy verified. A request with
+caller-supplied identity headers, such as one through a port-forward, cannot
+use it. Configuring `control_groups` with another auth type is a startup error.
 
 <a id="calling-schemabot-as-a-service"></a>
 

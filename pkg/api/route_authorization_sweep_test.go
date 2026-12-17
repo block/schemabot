@@ -49,7 +49,7 @@ func (s *staticTaskStore) GetByDatabase(context.Context, string) ([]*storage.Tas
 // it proves it denies scoped operators by default.
 func TestMutatingRoutesDenyScopedOperatorByDefault(t *testing.T) {
 	operator := &auth.User{Subject: "bob", Groups: []string{"payments-team"}}
-	runMutatingRouteSweep(t, scopedWriteConfig(), operator, nil)
+	runMutatingRouteSweep(t, scopedWriteConfig(), operator, false, nil)
 }
 
 // A freeze group lets its members set and lift freezes and approve overrides, and nothing else. The
@@ -60,7 +60,7 @@ func TestMutatingRoutesDenyFreezeOnlyCallerByDefault(t *testing.T) {
 	cfg := scopedWriteConfig()
 	cfg.Freeze = FreezeConfig{Groups: []string{"incident-commanders"}}
 	commander := &auth.User{Subject: "ida", Groups: []string{"incident-commanders"}}
-	runMutatingRouteSweep(t, cfg, commander, map[string]bool{
+	runMutatingRouteSweep(t, cfg, commander, false, map[string]bool{
 		"POST /api/freezes":           true,
 		"POST /api/freezes/{id}/lift": true,
 
@@ -68,10 +68,30 @@ func TestMutatingRoutesDenyFreezeOnlyCallerByDefault(t *testing.T) {
 	})
 }
 
+// A control group lets its members run stop, start, cutover and cancel on their own
+// database's applies, and nothing else. The sweep, driven as a verified caller
+// in the orders database's control group and no other group, requires a 403
+// from every other write route, including routes added later, and no 403 from
+// the four control routes.
+func TestMutatingRoutesDenyControlOnlyCallerByDefault(t *testing.T) {
+	cfg := scopedWriteConfig()
+	db := cfg.Databases["orders"]
+	db.ControlGroups = []string{"orders-control"}
+	cfg.Databases["orders"] = db
+	controller := &auth.User{Subject: "carol", Groups: []string{"orders-control"}}
+	runMutatingRouteSweep(t, cfg, controller, true, map[string]bool{
+		"POST /api/stop":    true,
+		"POST /api/start":   true,
+		"POST /api/cutover": true,
+		"POST /api/cancel":  true,
+	})
+}
+
 // runMutatingRouteSweep drives every write-tier route as caller and requires a
 // 403 from each route not in allowed, and anything but a 403 from each route
-// in it.
-func runMutatingRouteSweep(t *testing.T, cfg *ServerConfig, caller *auth.User, allowed map[string]bool) {
+// in it. verified says whether the caller's identity came from the
+// authenticating proxy rather than a loopback break-glass request.
+func runMutatingRouteSweep(t *testing.T, cfg *ServerConfig, caller *auth.User, verified bool, allowed map[string]bool) {
 	t.Helper()
 	// Every stored object resolves to the orders database, which the
 	// payments-team operator's grant does not cover. The rollback source
@@ -175,6 +195,9 @@ func runMutatingRouteSweep(t *testing.T, cfg *ServerConfig, caller *auth.User, a
 			used[route.pattern] = true
 
 			ctx := auth.WithUser(t.Context(), caller)
+			if verified {
+				ctx = auth.WithVerifiedUser(t.Context(), caller)
+			}
 			req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)

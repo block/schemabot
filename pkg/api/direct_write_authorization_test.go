@@ -465,3 +465,164 @@ func TestForceLockReleaseIsAdminOnly(t *testing.T) {
 		assert.Nil(t, locks.lock, "the ownership-checked release path serves the operator grant")
 	})
 }
+
+// controlConfig is scopedWriteConfig with a control grant: payments-control may
+// run the control commands on the payments database in any environment.
+func controlConfig() *ServerConfig {
+	cfg := scopedWriteConfig()
+	db := cfg.Databases["payments"]
+	db.ControlGroups = []string{"payments-control"}
+	cfg.Databases["payments"] = db
+	return cfg
+}
+
+func TestServerConfig_ValidateControlScoping(t *testing.T) {
+	t.Run("a control grant needs no operator environments", func(t *testing.T) {
+		cfg := controlConfig()
+		db := cfg.Databases["payments"]
+		db.OperatorGroups = nil
+		cfg.Databases["payments"] = db
+		cfg.Auth.ForwardAuth.OperatorEnvironments = nil
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("requires forward_auth", func(t *testing.T) {
+		cfg := controlConfig()
+		db := cfg.Databases["payments"]
+		db.OperatorGroups = nil
+		cfg.Databases["payments"] = db
+		cfg.Auth = AuthConfig{Type: "none"}
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "databases.payments.control_groups requires auth type forward_auth")
+	})
+
+	t.Run("duplicate control groups are rejected", func(t *testing.T) {
+		cfg := controlConfig()
+		db := cfg.Databases["payments"]
+		db.ControlGroups = []string{"payments-control", " payments-control "}
+		cfg.Databases["payments"] = db
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "databases.payments.control_groups")
+	})
+}
+
+func TestServerConfig_ControlGroupUnion(t *testing.T) {
+	cfg := controlConfig()
+	db := cfg.Databases["orders"]
+	db.ControlGroups = []string{"orders-control", "payments-control"}
+	cfg.Databases["orders"] = db
+	assert.Equal(t, []string{"orders-control", "payments-control"}, cfg.ControlGroupUnion())
+}
+
+func TestAuthorizeDirectControl(t *testing.T) {
+	cfg := controlConfig()
+	controller := &auth.User{Subject: "carol", Groups: []string{"payments-control"}}
+	operator := &auth.User{Subject: "bob", Groups: []string{"payments-team"}}
+
+	t.Run("a control member controls their database in every environment", func(t *testing.T) {
+		for _, env := range []string{"staging", "production"} {
+			result := cfg.AuthorizeDirectControl(controller, true, "payments", env)
+			assert.True(t, result.Allowed, env)
+			assert.Equal(t, DirectWriteReasonControlAllow, result.Reason, env)
+			assert.Equal(t, "payments-control", result.MatchedPrincipal, env)
+		}
+	})
+
+	t.Run("a control member cannot plan or apply", func(t *testing.T) {
+		result := cfg.AuthorizeDirectWrite(controller, "payments", "staging")
+		assert.False(t, result.Allowed)
+		assert.Equal(t, DirectWriteReasonNotDatabaseOperator, result.Reason)
+	})
+
+	t.Run("a control member is denied on another team's database", func(t *testing.T) {
+		result := cfg.AuthorizeDirectControl(controller, true, "orders", "staging")
+		assert.False(t, result.Allowed)
+		assert.Equal(t, DirectWriteReasonNotDatabaseOperator, result.Reason)
+	})
+
+	t.Run("an unverified control member is denied", func(t *testing.T) {
+		result := cfg.AuthorizeDirectControl(controller, false, "payments", "production")
+		assert.False(t, result.Allowed)
+		assert.Equal(t, DirectWriteReasonControlUnverified, result.Reason)
+	})
+
+	t.Run("an operator keeps their environment scope", func(t *testing.T) {
+		assert.True(t, cfg.AuthorizeDirectControl(operator, true, "payments", "staging").Allowed)
+		result := cfg.AuthorizeDirectControl(operator, true, "payments", "production")
+		assert.False(t, result.Allowed)
+		assert.Equal(t, DirectWriteReasonEnvironmentNotAllowed, result.Reason)
+	})
+
+	t.Run("missing identity is denied", func(t *testing.T) {
+		result := cfg.AuthorizeDirectControl(nil, true, "payments", "staging")
+		assert.False(t, result.Allowed)
+		assert.Equal(t, DirectWriteReasonMissingIdentity, result.Reason)
+	})
+}
+
+// A team's control group lets them stop their own production schema change
+// from the CLI. The grant stops at the control commands and at their database:
+// plan stays refused, another team's apply stays refused, and a caller whose
+// identity the proxy did not verify cannot use the grant.
+func TestHandlersEnforceControlGrants(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	controller := &auth.User{Subject: "carol", Groups: []string{"payments-control"}}
+	stopRequest := `{"apply_id":"apply-1","environment":"production"}`
+	storeFor := func(database string) *mockStorageWithApplyStores {
+		return &mockStorageWithApplyStores{applies: &staticApplyStore{apply: &storage.Apply{
+			ApplyIdentifier: "apply-1",
+			Database:        database,
+			Environment:     "production",
+		}}}
+	}
+
+	t.Run("stop on their database passes authorization", func(t *testing.T) {
+		svc := New(storeFor("payments"), controlConfig(), nil, logger)
+		rec := scopedDenialRequest(t, svc.handleStop, controller, http.MethodPost, "/api/stop", stopRequest)
+		// The fixture apply records no deployment, so a request that clears
+		// authorization stops at the next step.
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Contains(t, rec.Body.String(), "no deployment recorded for it")
+	})
+
+	t.Run("stop on another team's database is denied", func(t *testing.T) {
+		svc := New(storeFor("orders"), controlConfig(), nil, logger)
+		rec := scopedDenialRequest(t, svc.handleStop, controller, http.MethodPost, "/api/stop", stopRequest)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Contains(t, rec.Body.String(), "orders")
+	})
+
+	t.Run("revert stays a write", func(t *testing.T) {
+		svc := New(storeFor("payments"), controlConfig(), nil, logger)
+		rec := scopedDenialRequest(t, svc.handleRevert, controller, http.MethodPost, "/api/revert", stopRequest)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "payments-control", "control groups do not grant revert")
+	})
+
+	t.Run("plan stays refused", func(t *testing.T) {
+		svc := New(&mockStorage{}, controlConfig(), nil, logger)
+		rec := scopedDenialRequest(t, svc.handlePlan, controller, http.MethodPost, "/api/plan",
+			`{"database":"payments","environment":"staging","type":"mysql","schema_files":{"default":{"files":{"t.sql":"CREATE TABLE t (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)"}}}}`)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+	})
+
+	t.Run("an unverified identity cannot use the grant", func(t *testing.T) {
+		svc := New(storeFor("payments"), controlConfig(), nil, logger)
+		ctx := auth.WithUser(t.Context(), controller)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/stop", strings.NewReader(stopRequest))
+		rec := httptest.NewRecorder()
+		svc.handleStop(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Contains(t, rec.Body.String(), "not verified")
+	})
+
+	t.Run("a denied stop names the control groups", func(t *testing.T) {
+		svc := New(storeFor("payments"), controlConfig(), nil, logger)
+		stranger := &auth.User{Subject: "dave", Groups: []string{"orders-team"}}
+		rec := scopedDenialRequest(t, svc.handleStop, stranger, http.MethodPost, "/api/stop", stopRequest)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Contains(t, rec.Body.String(), "payments-control")
+	})
+}

@@ -16,7 +16,7 @@ const (
 	// list, history, and reading live schema (pull). Any valid token may use it.
 	TierRead Tier = iota
 	// TierWrite covers everything that stages or makes a change: plan, apply,
-	// cutover, control operations, locks, and settings. It requires membership
+	// locks, settings, and the control operations outside TierControl. It requires membership
 	// in a deployment write group, or in some database's operator groups — for
 	// operators the mutating handler then enforces the per-database and
 	// per-environment scope once the target resolves. General users go through
@@ -26,7 +26,20 @@ const (
 	// workflow, not open read access. Viewing existing plan results and reading a
 	// schema (pull) stay in TierRead.
 	TierWrite
+	// TierControl covers the commands that act on an apply someone already
+	// reviewed and approved: stop, start, cutover and cancel. They bring in no
+	// DDL, so a database's control groups may run them without being able to
+	// plan or apply. Write groups and operator groups still reach them. Every
+	// check that asks whether a request mutates uses Mutates, so this tier is
+	// treated as a write everywhere a control group is not configured.
+	TierControl
 )
+
+// Mutates reports whether the tier changes anything. Only TierRead does not,
+// so a tier added later counts as a mutation until it is classified.
+func (t Tier) Mutates() bool {
+	return t != TierRead
+}
 
 func (t Tier) String() string {
 	switch t {
@@ -34,6 +47,8 @@ func (t Tier) String() string {
 		return "read"
 	case TierWrite:
 		return "write"
+	case TierControl:
+		return "control"
 	default:
 		return "unknown"
 	}
@@ -46,9 +61,18 @@ var readPaths = map[string]bool{
 	"/api/pull": true,
 }
 
+// controlPaths are the POST endpoints in the control tier. Each acts on an
+// existing apply named in the request, never on new DDL.
+var controlPaths = map[string]bool{
+	"/api/stop":    true,
+	"/api/start":   true,
+	"/api/cutover": true,
+	"/api/cancel":  true,
+}
+
 // TierForRequest classifies an API request into the access tier it requires.
-// GET/HEAD requests are read, the explicit read-only endpoints are read, and
-// everything else is write — so a newly added mutating-looking endpoint fails
+// GET/HEAD requests are read, the explicit read-only endpoints are read, POSTs
+// to the control endpoints are control, and everything else is write — so a newly added mutating-looking endpoint fails
 // closed (requires authorization) until it is classified here. Exported so the
 // route authorization sweep test enforces per-database scoping against the same
 // rule the middleware admits with.
@@ -59,6 +83,11 @@ func TierForRequest(method, path string) Tier {
 	switch method {
 	case http.MethodGet, http.MethodHead:
 		return TierRead
+	case http.MethodPost:
+		if controlPaths[path] {
+			return TierControl
+		}
+		return TierWrite
 	default:
 		return TierWrite
 	}
