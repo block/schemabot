@@ -5,16 +5,10 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 )
 
-// prPlanRequest builds the plan request for a PR's schema in one environment,
-// carrying every field the schema read from the PR decides. Every PR plan goes
-// through here: the plan command, the plan an apply command posts for the
-// operator to confirm, the re-plan the confirm runs before applying, and the
-// merge gate's refresh. The confirm compares its re-plan against the plan the
-// operator saw, so a field set on one of these paths and not another would make
-// the two plans differ for a reason that has nothing to do with the schema.
-//
-// Callers add only what their own command decides: the rollout member and
-// shards it is narrowed to, and how the apply will group its work.
+// prPlanRequest builds every PR plan's request from the schema read from the
+// PR. The confirm compares its re-plan against the plan the operator saw, so
+// both must be built alike. Callers add only what their command decides: the
+// rollout member, the shards, and how the apply groups its work.
 func prPlanRequest(repo string, pr int, environment string, schemaResult *ghclient.SchemaRequestResult) api.PlanRequest {
 	prNumber := int32(pr)
 	return api.PlanRequest{
