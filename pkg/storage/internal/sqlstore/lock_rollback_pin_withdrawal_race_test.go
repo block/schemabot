@@ -56,10 +56,10 @@ func testRollbackPinWithdrawalWaitsForApplyCreate(t *testing.T, newStore func(t 
 		withdraw func(ctx context.Context, store *Storage) (bool, error)
 	}{
 		{"ClearPendingPlanID", func(ctx context.Context, store *Storage) (bool, error) {
-			return store.Locks().ClearPendingPlanID(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
+			return store.Locks().ClearPendingPlanID(ctx, withdrawRaceObservedLock(), nil)
 		}},
 		{"ReleaseUnconsumedRollbackPin", func(ctx context.Context, store *Storage) (bool, error) {
-			return store.Locks().ReleaseUnconsumedRollbackPin(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
+			return store.Locks().ReleaseUnconsumedRollbackPin(ctx, withdrawRaceObservedLock(), nil)
 		}},
 	}
 	for _, tc := range withdrawals {
@@ -140,6 +140,17 @@ const (
 	withdrawRacePin      = storage.RollbackPendingPlanPrefix + "withdraw_race_plan"
 )
 
+// withdrawRaceObservedLock is the lock the withdrawals in the race tests were
+// made against.
+func withdrawRaceObservedLock() *storage.Lock {
+	return &storage.Lock{
+		DatabaseName:  withdrawRaceDatabase,
+		DatabaseType:  storage.DatabaseTypeMySQL,
+		Owner:         withdrawRaceOwner,
+		PendingPlanID: withdrawRacePin,
+	}
+}
+
 // seedRollbackPin stores the rollback plan the race tests pin and a lock that
 // pins it, and returns the plan's row ID and the lock.
 func seedRollbackPin(ctx context.Context, t *testing.T, store *Storage) (int64, *storage.Lock) {
@@ -199,7 +210,7 @@ func testApplyCreateWaitsForRollbackPinWithdrawal(t *testing.T, newStore func(t 
 			withdrawn := make(chan error, 1)
 			go func() {
 				_, err := store.locks.withdrawUnconsumedRollbackPin(ctx, "withdraw rollback pin in race test",
-					withdrawRaceDatabase, storage.DatabaseTypeMySQL, withdrawRaceOwner, withdrawRacePin,
+					withdrawRaceObservedLock(), nil,
 					func(ctx context.Context, tx *rebindTx, lockID int64) error {
 						if err := tc.write(ctx, tx, lockID); err != nil {
 							return err

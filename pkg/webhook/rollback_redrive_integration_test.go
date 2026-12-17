@@ -66,6 +66,8 @@ func (s *rollbackRedriveLocks) AcquireIfPendingPlanID(ctx context.Context, lock 
 //   - afterPostingMark, when set, runs once after a posting mark succeeds.
 //   - beforeInjectedErr, when set, runs once just before recordPlanErr or
 //     postingMarkErr is returned.
+//   - afterHeartbeat, when set, runs once after a heartbeat finds the lease
+//     held.
 type rollbackRedriveEvents struct {
 	storage.WebhookEventStore
 	afterRecordPlan   func(ctx context.Context)
@@ -73,6 +75,18 @@ type rollbackRedriveEvents struct {
 	postingMarkErr    error
 	afterPostingMark  func(ctx context.Context)
 	beforeInjectedErr func(ctx context.Context)
+	afterHeartbeat    func(ctx context.Context)
+}
+
+func (s *rollbackRedriveEvents) Heartbeat(ctx context.Context, id int64, leaseToken string, leaseDuration time.Duration) error {
+	if err := s.WebhookEventStore.Heartbeat(ctx, id, leaseToken, leaseDuration); err != nil {
+		return err
+	}
+	if hook := s.afterHeartbeat; hook != nil {
+		s.afterHeartbeat = nil
+		hook(ctx)
+	}
+	return nil
 }
 
 func (s *rollbackRedriveEvents) runBeforeInjectedErr(ctx context.Context) {
@@ -592,6 +606,35 @@ func TestE2ERollbackFailedPostAfterLosingTheDeliveryLeavesThePin(t *testing.T) {
 	require.NotNil(t, second)
 	lock := f.lock(t)
 	require.NotNil(t, lock)
+	assert.Equal(t, rollbackPendingPlanID(second.CommandProgress.PlanID), lock.PendingPlanID, "the displaced attempt leaves the recorded pin")
+
+	f.result.FailCommentPostContaining.Store(nil)
+	retry, err = f.rollback(t, second)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	awaitCommentContaining(t, f.result, "## Schema Rollback Plan")
+	assert.Equal(t, 1, f.postedPlanComments())
+}
+
+// The plan comment fails to post while the attempt holds the delivery, and
+// another driver claims the delivery after the attempt's heartbeat confirmed
+// the lease and before it withdraws. The driver that holds the delivery resumes
+// from the recorded pin and may already have posted it, so the displaced
+// attempt leaves the pin, and the holder posts the plan once.
+func TestE2ERollbackFailedPostWithTheDeliveryClaimedAfterTheHeartbeatLeavesThePin(t *testing.T) {
+	f := newRollbackRedriveFixture(t, "webhook_rb_post_failed_claimed")
+	planHeading := "## Schema Rollback Plan"
+	f.result.FailCommentPostContaining.Store(&planHeading)
+	first := f.claim(t)
+	var second *storage.WebhookEvent
+	f.events.afterHeartbeat = func(context.Context) { second = f.redrive(t, first) }
+
+	retry, err := f.rollback(t, first)
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	assert.True(t, retry)
+	require.NotNil(t, second)
+	lock := f.lock(t)
+	require.NotNil(t, lock, "the displaced attempt leaves the lock the command took")
 	assert.Equal(t, rollbackPendingPlanID(second.CommandProgress.PlanID), lock.PendingPlanID, "the displaced attempt leaves the recorded pin")
 
 	f.result.FailCommentPostContaining.Store(nil)

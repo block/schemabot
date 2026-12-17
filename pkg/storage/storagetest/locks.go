@@ -811,7 +811,7 @@ func TestLocks(t *testing.T, h Harness) {
 			{"intruder", "rollback:plan-1"},
 			{"owner-a", ""},
 		} {
-			cleared, err := store.Locks().ClearPendingPlanID(ctx, "plan_clear_db", storage.DatabaseTypeMySQL, tc.owner, tc.plan)
+			cleared, err := store.Locks().ClearPendingPlanID(ctx, observedLock("plan_clear_db", tc.owner, tc.plan), nil)
 			require.NoError(t, err)
 			assert.False(t, cleared, "owner %q plan %q", tc.owner, tc.plan)
 		}
@@ -824,7 +824,7 @@ func TestLocks(t *testing.T, h Harness) {
 
 		// Owner and pending plan both match: the plan and its disclosure
 		// record are withdrawn, and the owner keeps the lock.
-		cleared, err := store.Locks().ClearPendingPlanID(ctx, "plan_clear_db", storage.DatabaseTypeMySQL, "owner-a", "rollback:plan-1")
+		cleared, err := store.Locks().ClearPendingPlanID(ctx, observedLock("plan_clear_db", "owner-a", "rollback:plan-1"), nil)
 		require.NoError(t, err)
 		assert.True(t, cleared)
 		stored, err = store.Locks().Get(ctx, "plan_clear_db", storage.DatabaseTypeMySQL)
@@ -850,10 +850,10 @@ func TestLocks(t *testing.T, h Harness) {
 		}
 		for _, w := range []withdrawal{
 			{name: "ClearPendingPlanID", releasesLock: false, run: func(store storage.Storage, database, owner, pin string) (bool, error) {
-				return store.Locks().ClearPendingPlanID(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
+				return store.Locks().ClearPendingPlanID(ctx, observedLock(database, owner, pin), nil)
 			}},
 			{name: "ReleaseUnconsumedRollbackPin", releasesLock: true, run: func(store storage.Storage, database, owner, pin string) (bool, error) {
-				return store.Locks().ReleaseUnconsumedRollbackPin(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
+				return store.Locks().ReleaseUnconsumedRollbackPin(ctx, observedLock(database, owner, pin), nil)
 			}},
 		} {
 			t.Run(w.name, func(t *testing.T) {
@@ -958,6 +958,8 @@ func TestLocks(t *testing.T, h Harness) {
 			})
 		}
 	})
+
+	t.Run("RollbackPinWithdrawalLeaseMoved", func(t *testing.T) { testRollbackPinWithdrawalLeaseMoved(t, h) })
 
 	t.Run("AcquireIfPendingPlanID", func(t *testing.T) {
 		ctx := t.Context()
@@ -1321,7 +1323,7 @@ func TestLocks(t *testing.T, h Harness) {
 
 	t.Run("ClearPendingPlanID_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
-		_, err := store.Locks().ClearPendingPlanID(t.Context(), "err_db", storage.DatabaseTypeMySQL, "owner-a", "plan-1")
+		_, err := store.Locks().ClearPendingPlanID(t.Context(), observedLock("err_db", "owner-a", "plan-1"), nil)
 		require.Error(t, err)
 	})
 
