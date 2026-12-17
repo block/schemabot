@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -74,10 +72,7 @@ func sendApplyConfirm(t *testing.T, svc *api.Service, dbName, comment string) *p
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client := gh.NewClient(nil)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": confirmEnvironmentUsersSQL}, schemabotConfig, dbName)
