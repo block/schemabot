@@ -600,6 +600,8 @@ func (s *Service) haltEnginesForShutdown() engineHaltOutcome {
 
 	s.ternMu.Lock()
 	clients := maps.Clone(s.ternClients)
+	// A replaced client may still run an engine for work that holds it.
+	retired := s.retiredTernClientsLocked()
 	defaultClient := s.defaultTernClient
 	s.ternMu.Unlock()
 
@@ -607,6 +609,11 @@ func (s *Service) haltEnginesForShutdown() engineHaltOutcome {
 	for key, client := range clients {
 		if err := s.haltEngine(ctx, client); err != nil {
 			outcome.failedDeployments[deploymentFromTernClientKey(key)] = true
+		}
+	}
+	for _, entry := range retired {
+		if err := s.haltEngine(ctx, entry.client); err != nil {
+			outcome.failedDeployments[deploymentFromTernClientKey(entry.key)] = true
 		}
 	}
 	if defaultClient != nil {
