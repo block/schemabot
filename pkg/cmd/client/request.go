@@ -582,24 +582,35 @@ const maxHTMLErrorRunes = 200
 // checkNonJSONResponse provides a clear error when the server returns non-JSON
 // (e.g., an HTML auth page from a proxy). Falls back to the original parse error.
 func checkNonJSONResponse(resp *http.Response, body []byte, parseErr error) error {
-	ct := resp.Header.Get("Content-Type")
-	if strings.Contains(ct, "html") || (len(body) > 0 && body[0] == '<') {
-		// Extract visible text from HTML for context (strip tags).
-		text := stripHTMLTags(string(body))
-		text = strings.Join(strings.Fields(text), " ") // collapse whitespace
-		// The tokenizer decodes character references, so a control rune can
-		// arrive spelled out as one. They are removed before the text is cut to
-		// length, which is counted in runes so the cut never splits one.
-		text = ui.TerminalSafe(text)
-		if runes := []rune(text); len(runes) > maxHTMLErrorRunes {
-			text = string(runes[:maxHTMLErrorRunes]) + "..."
-		}
-		if text != "" {
+	if strings.Contains(resp.Header.Get("Content-Type"), "html") || looksLikeHTML(body) {
+		if text := htmlPageText(body); text != "" {
 			return fmt.Errorf("unexpected response from server (received HTML, expected JSON):\n  %s", text)
 		}
 		return fmt.Errorf("unexpected response from server (received HTML, expected JSON)")
 	}
 	return fmt.Errorf("parse response: %w", parseErr)
+}
+
+// looksLikeHTML reports whether body is a markup page rather than JSON or
+// plain text, such as the error page a proxy or sign-in gateway sends.
+func looksLikeHTML(body []byte) bool {
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	return len(trimmed) > 0 && trimmed[0] == '<'
+}
+
+// htmlPageText returns the visible text of an HTML page on one line, bounded
+// to maxHTMLErrorRunes, so an error can quote what the page said without its
+// markup.
+func htmlPageText(body []byte) string {
+	text := strings.Join(strings.Fields(stripHTMLTags(string(body))), " ")
+	// The tokenizer decodes character references, so a control rune can
+	// arrive spelled out as one. They are removed before the text is cut to
+	// length, which is counted in runes so the cut never splits one.
+	text = ui.TerminalSafe(text)
+	if runes := []rune(text); len(runes) > maxHTMLErrorRunes {
+		text = string(runes[:maxHTMLErrorRunes]) + "..."
+	}
+	return text
 }
 
 // stripHTMLTags extracts visible text from HTML using the x/net/html tokenizer.
@@ -626,8 +637,12 @@ func stripHTMLTags(s string) string {
 				skip = false
 			}
 		case html.TextToken:
+			// Each text run is followed by a space so that the words of
+			// adjacent elements, such as a heading and the paragraph after it,
+			// do not run together. Callers collapse the extra white space.
 			if !skip {
 				b.Write(tokenizer.Text())
+				b.WriteByte(' ')
 			}
 		}
 	}
@@ -1038,14 +1053,47 @@ func apiErrorText(statusCode int, body []byte) string {
 		}
 	}
 
+	if looksLikeHTML(body) {
+		return htmlErrorText(statusCode, body)
+	}
 	bodyStr := string(body)
-	if len(bodyStr) > 100 {
-		bodyStr = bodyStr[:100] + "..."
+	if runes := []rune(bodyStr); len(runes) > 100 {
+		bodyStr = string(runes[:100]) + "..."
 	}
 	if bodyStr == "" {
 		return fmt.Sprintf("HTTP %d", statusCode)
 	}
 	return fmt.Sprintf("HTTP %d: %s", statusCode, bodyStr)
+}
+
+// htmlErrorText describes an error answered with an HTML page. SchemaBot's
+// API answers in JSON, so a page came from something in front of it, such as
+// a proxy or sign-in gateway, and its markup would bury what it says. A 401
+// or 403 page means the request was refused before SchemaBot saw it, which
+// is most often a sign-in or access problem the operator can fix.
+func htmlErrorText(statusCode int, body []byte) string {
+	var b strings.Builder
+	if refusedBeforeSchemaBot(statusCode) {
+		fmt.Fprintf(&b, "HTTP %d: the request was refused before it reached SchemaBot.", statusCode)
+	} else {
+		fmt.Fprintf(&b, "HTTP %d: the server answered with an HTML page instead of SchemaBot's JSON.", statusCode)
+	}
+	if text := htmlPageText(body); text != "" {
+		fmt.Fprintf(&b, " The page said: \"%s\"", text)
+		if !strings.ContainsAny(text[len(text)-1:], ".!?") {
+			b.WriteString(".")
+		}
+	}
+	if refusedBeforeSchemaBot(statusCode) {
+		b.WriteString(" Check that you are signed in and have access to run this command, then try again.")
+	}
+	return b.String()
+}
+
+// refusedBeforeSchemaBot reports whether an HTML answer's status is an
+// authentication or authorization refusal.
+func refusedBeforeSchemaBot(statusCode int) bool {
+	return statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden
 }
 
 // SetLocalAuth binds the private runtime credential to its verified endpoint.
