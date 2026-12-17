@@ -49,6 +49,8 @@ const ApplyTargetLockWait = 10 * time.Second
 // run — without it, such a row's expired lease would be reclaimed forever,
 // ahead of every newer delivery. Rows that exhaust the budget without reaching
 // a terminal state are left for reconciliation/monitoring to surface.
+//
+// Documented in docs/webhook-recovery.md (Retries and the dead letter); update it in the same change.
 const MaxWebhookEventAttempts = 5
 
 // MaxWebhookEventPurgeBatch is the most rows one DeleteTerminalOlderThan call
@@ -4174,6 +4176,8 @@ const SynthesizedWebhookDeliveryIDPrefix = "recon:"
 // so the wait is the window plus up to one reconcile interval, and longer
 // for a head deep in a busy repository's open PR listing, which a scan
 // reaches once per cycle rather than once per pass.
+//
+// Documented in docs/webhook-recovery.md (What the scan looks at); update it in the same change.
 const WebhookEventFailedCoverageCoolOff = 30 * time.Minute
 
 // AutoPlanPullRequestActions are the pull_request actions that trigger

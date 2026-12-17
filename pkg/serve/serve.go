@@ -1912,6 +1912,8 @@ func getEnv(key, defaultValue string) string {
 // so a malformed value ("off", "disabled") is treated as intent to disable —
 // an operator reaching for a kill switch mid-incident must get the
 // switched-off behavior, not a warning in pod logs they are not watching.
+//
+// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 func webhookReconcileSynthesisOptions(logger *slog.Logger) []webhook.HandlerOption {
 	if value := os.Getenv("WEBHOOK_RECONCILE_SYNTHESIS"); value != "" {
 		enabled, err := strconv.ParseBool(value)
@@ -1949,6 +1951,8 @@ func webhookReconcileScanBoundsOptions(logger *slog.Logger) []webhook.HandlerOpt
 
 // parseWebhookReconcileScanBounds reads the scan-bound environment variables,
 // returning zero for each that is unset or rejected.
+//
+// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 func parseWebhookReconcileScanBounds(logger *slog.Logger) (maxPages int, lookback time.Duration) {
 	if value := os.Getenv("WEBHOOK_RECONCILE_MAX_PAGES"); value != "" {
 		switch parsed, err := strconv.Atoi(value); {
@@ -1989,6 +1993,8 @@ func parseWebhookReconcileScanBounds(logger *slog.Logger) (maxPages int, lookbac
 // A server that does not run the webhook reconciler is checked too: it shares
 // its storage with deployments that do, and a deployment that omits the
 // variable runs the default lookback.
+//
+// Documented in docs/webhook-recovery.md (Page budget and the cursor); update it in the same change.
 func validateStorageRetentionWindows(cfg *api.ServerConfig) error {
 	if !cfg.StorageRetentionEnabled() {
 		return nil
@@ -2070,6 +2076,8 @@ func parseSynchronizeQuietPeriod(logger *slog.Logger) time.Duration {
 // value ("off", "disabled") is treated as intent to disable — an operator
 // reaching for a kill switch mid-incident must get the switched-off behavior,
 // not a warning in pod logs they are not watching.
+//
+// Documented in docs/webhook-recovery.md (Recovery from a lost `check_suite` or `pull_request` event); update it in the same change.
 func checkSuiteRecoveryOptions(logger *slog.Logger) []webhook.HandlerOption {
 	if value := os.Getenv("WEBHOOK_CHECK_SUITE_RECOVERY"); value != "" {
 		enabled, err := strconv.ParseBool(value)

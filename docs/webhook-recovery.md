@@ -67,7 +67,7 @@ A row is in one of these states, from `pkg/storage/types.go`:
 | State | Meaning |
 | --- | --- |
 | `pending` | Stored, waiting for a driver. A row with a not-before time stays `pending` until that time. |
-| `processing` | A driver holds a lease on the row and renews it every 20 seconds. |
+| `processing` | A driver holds a lease on the row and renews it every 20 seconds, a third of the lease. |
 | `failed_retryable` | An attempt failed, and the row waits for its next retry. |
 | `completed` | The work finished. |
 | `superseded` | The work was never done because a newer delivery for the same pull request covers it. |
@@ -76,24 +76,28 @@ A row is in one of these states, from `pkg/storage/types.go`:
 
 Drivers claim a row when it is `pending` and due, `failed_retryable` and due
 with attempts left, or `processing` with an expired lease and attempts left. A
-driver polls every second and is also woken when a row arrives. The lease lasts
-one minute and a driver renews it while it works, so a row whose driver dies
-becomes claimable by another driver within about a minute.
+driver polls on an interval of 1 second (`defaultDurableWebhookPollInterval` in
+`pkg/webhook/handler.go`) and is also woken when a row arrives. The lease lasts
+1 minute (`defaultDurableWebhookLeaseDuration` in the same file) and a driver
+renews it every 20 seconds while it works, so a row whose driver dies becomes
+claimable by another driver within about a minute.
 
 ### Retries and the dead letter
 
-Each claim spends one attempt, and a row gets five attempts
-(`storage.MaxWebhookEventAttempts`). After a retryable failure, the row waits 1
-minute, then 2, 4 and 8, each with up to a quarter more added at random so a
-batch of failures does not retry in the same second. The fifth failure leaves
-the row `failed`.
+Each claim spends one attempt, and a row gets 5 attempts
+(`storage.MaxWebhookEventAttempts` in `pkg/storage/types.go`). After a retryable
+failure, the row waits 1 minute (`durableWebhookRetryBaseDelay` in
+`pkg/webhook/durable_dispatch.go`), then twice as long each time: 2, 4 and 8
+minutes. Each wait has up to a quarter more added at random so a batch of
+failures does not retry in the same second. The last failure leaves the row
+`failed`.
 
 Some refusals cost no attempt, so a long GitHub outage or an exhausted API
 quota does not use up the budget: a refusal by the
 [quota reserve](configuration.md#github-quota-reserve) or by GitHub's primary
 rate limit waits for the quota to reset and gives the attempt back, for up to
-three hours after the delivery arrived. After that window each refusal costs an
-attempt.
+3 hours (`unchargedRefusalWindow` in `pkg/webhook/durable_dispatch.go`) after the
+delivery arrived. After that window each refusal costs an attempt.
 
 A delivery is dead lettered, `failed_permanent`, when retrying cannot help. The
 driver logs `failure_reason` with one of these:
@@ -112,8 +116,9 @@ A `failed` or dead lettered row is not lost, but it needs a lever:
 - **Organic delivery** (GitHub's own delivery ID): **Redeliver** on the GitHub
   App's **Advanced** settings page reuses the delivery ID, and SchemaBot reopens
   a finished row under that ID with a fresh attempt budget. It is the only way
-  to reopen a dead lettered row. GitHub keeps a delivery redeliverable for 3
-  days, and `storage_retention.webhook_events` cannot be shorter than that (see
+  to reopen a dead lettered row. GitHub keeps a delivery redeliverable for 72
+  hours (`api.MinStorageRetentionWebhookEvents` in `pkg/api/config.go`), and
+  `storage_retention.webhook_events` cannot be shorter than that (see
   [Webhook inbox window](configuration.md#webhook-inbox-window)).
 - **Recovery delivery** (an ID starting `recon:`): there is nothing to redeliver.
   A new push to the pull request creates a fresh delivery, and so does
@@ -147,14 +152,15 @@ The third step is the one that recovers lost deliveries.
 
 | Setting | Default | How to change it |
 | --- | --- | --- |
-| Interval between passes | 30 minutes | Fixed |
-| Grace period | 15 minutes | Fixed |
-| Lookback | 48 hours | `WEBHOOK_RECONCILE_LOOKBACK` |
-| Page budget per repository per pass | 5 pages of 100 pull requests | `WEBHOOK_RECONCILE_MAX_PAGES` |
+| Interval between passes | 30 minutes (`defaultWebhookReconcileInterval`) | Fixed |
+| Grace period | 15 minutes (`defaultWebhookReconcileGrace`) | Fixed |
+| Lookback | 48 hours (`defaultWebhookReconcileLookback`) | `WEBHOOK_RECONCILE_LOOKBACK` |
+| Page budget per repository per pass | 5 pages (`defaultWebhookReconcileMaxPages`) of 100 pull requests (`webhookReconcilePageSize`) | `WEBHOOK_RECONCILE_MAX_PAGES` |
 | Recover what it finds | On | `WEBHOOK_RECONCILE_SYNTHESIS=false` turns it off |
 
-These are environment variables on the server, read once at startup, so set them
-on every replica. The scan only covers repositories listed under `repos:` in the
+The constants are in `pkg/webhook/durable_reconcile.go`. The variables are
+environment variables on the server, read once at startup, so set them on every
+replica. The scan only covers repositories listed under `repos:` in the
 server config. With an empty `repos:` list, which allows every repository, there
 is no list to scan, and the scan is skipped. The first two steps still run.
 
@@ -173,7 +179,7 @@ A head is **covered** when the inbox has a row that planned it or will plan it.
 | --- | --- |
 | `pull_request` `opened`, `synchronize` or `reopened`, in any state except the ones below | Yes |
 | `failed_permanent`, whether organic or recovery | Yes. The failure was deterministic, so planning again would fail the same way. |
-| `failed` and organic | For 30 minutes after it failed, so an operator can redeliver. After that, no. |
+| `failed` and organic | For 30 minutes (`storage.WebhookEventFailedCoverageCoolOff`) after it failed, so an operator can redeliver. After that, no. |
 | `failed` and a recovery delivery | No. There is nothing to redeliver, so recovery must be free to try again. |
 | `superseded` | No. Its work was handed to a newer delivery, which cannot vouch for this head. |
 | Any other event type, such as `check_run` or `closed` | No. These do not plan the head. |
@@ -216,18 +222,20 @@ The next pass continues from there. Once a walk reaches the cutoff, the cycle is
 complete and the next one starts at the newest page. The cursor lives in the
 `settings` table under `webhook_reconcile_scan_cursor:<owner/name>`. It is
 component state, so the settings listing leaves it out. Each pass claims a
-repository's cursor with a compare and set, held for 15 minutes, so replicas that
-tick together take turns instead of overwriting each other.
+repository's cursor with a compare and set, held for 15 minutes
+(`defaultWebhookReconcileScanClaim`), so replicas that tick together take turns
+instead of overwriting each other.
 
-The budget is counted in pages fetched, so the smallest budget is 2: one page for
-each walk. A value below 2, or one that is not an integer, is logged as an error
+The budget is counted in pages fetched, so the smallest budget is 2
+(`webhook.MinWebhookReconcileMaxPages`): one page for each walk. A value below 2, or one that is not an integer, is logged as an error
 and the default stays. The same goes for a `WEBHOOK_RECONCILE_LOOKBACK` that is
 not a positive Go duration such as `24h`.
 
 For a repository whose pull requests updated within the lookback fit in the page
 budget, which is 500 at the default, a lost delivery is found within about one
-interval plus the grace period, 45 minutes at the defaults. For a larger one, a head deep in the listing waits for the scan
-cycle to reach it, which is the cycle's pass count times the interval.
+interval plus the grace period, 45 minutes at the defaults. For a larger one, a
+head deep in the listing waits for the scan cycle to reach it, which is the
+cycle's pass count times the interval.
 
 Raising the lookback past about 71 hours raises the floor on
 `storage_retention.webhook_events`, and the server refuses to start if the window
@@ -266,7 +274,8 @@ push to a pull request branch
 ```
 
 The delivery is deferred on purpose. The `pull_request` delivery nearly always
-arrives and plans the head within seconds, so the 2 minute wait lets it win. When
+arrives and plans the head within seconds, so the wait of 2 minutes
+(`defaultCheckSuiteRecoveryGrace` in `pkg/webhook/check_suite.go`) lets it win. When
 the grace passes, a driver reads each pull request at the suite head again from
 GitHub and keeps only those still open at that head, since the payload is minutes
 old by then. For each, it asks the same coverage question the reconciler asks and
@@ -302,9 +311,10 @@ nothing there. See [Subscribe to Events](github-app-setup.md#subscribe-to-events
 
 ### Recovery budget
 
-A recovery delivery that fails gets the same five attempts as any other. When it
+A recovery delivery that fails gets the same attempt budget as any other. When it
 ends `failed`, the next scan or suite finds the head uncovered again and reopens
-the same row with a fresh budget, counting each reopen. After 8 reopens, the next
+the same row with a fresh budget, counting each reopen. After 8 reopens (`maxSynthesizedRecoveryReopens` in
+`pkg/webhook/durable_dispatch.go`), the next
 time it runs out of attempts the driver dead letters it as `recovery_exhausted`,
 but only if the head already shows a blocking SchemaBot check that does not promise
 a retry, or the repository publishes no checks. That check keeps the merge blocked
@@ -323,8 +333,9 @@ all metrics.
 ### Inbox health
 
 The gauges (`inbox_claimable_depth`, `inbox_oldest_claimable_age_seconds`,
-`inbox_stuck_processing`, `inbox_depth`) are sampled every 30 seconds from the
-inbox table. Every replica reads the same table, so aggregate those across
+`inbox_stuck_processing`, `inbox_depth`) are sampled every 30 seconds
+(`api.WebhookInboxMetricsInterval` in `pkg/api/webhook_inbox_metrics.go`) from
+the inbox table. Every replica reads the same table, so aggregate those across
 replicas with `max`, not `sum`. The collection failure counter and the two
 histograms are recorded by each replica for its own work, so sum their rates and
 buckets across replicas.

@@ -496,6 +496,8 @@ const (
 	// purged delivery run as a first delivery. It also clears what the webhook
 	// reconciler reads with its default lookback; a raised lookback is checked
 	// in serve.Build, which is where the lookback is resolved.
+	//
+	// Documented in docs/webhook-recovery.md (How a delivery moves through the inbox); update it in the same change.
 	MinStorageRetentionWebhookEvents = 72 * time.Hour
 
 	// MinStorageRetentionApplyLogs bounds storage_retention.apply_logs from
