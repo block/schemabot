@@ -3518,10 +3518,7 @@ schemabot apply -e production
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-### 2 of 3 targets
-
-- `us/testapp_1`
-- `us/testapp_2`
+### All 3 targets
 
 ```sql
 ALTER TABLE `users`
@@ -3531,8 +3528,6 @@ ALTER TABLE `users`
 ### Target `us/testapp_3`
 
 ```sql
-ALTER TABLE `users`
-    ADD COLUMN `email` varchar(255) NULL;
 ALTER TABLE `users`
     ADD INDEX `idx_email`(`email`);
 ```
@@ -4108,40 +4103,16 @@ schemabot apply -e production
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-### 4 of 5 targets
+### All 5 targets
 
-| Target | Schema Name |
+| Target | Schema Names |
 |---|---|
+| `us/ledger-001` | `ledger_0`, `ledger_1`, `ledger_2`, `ledger_3` |
 | `us/ledger-002` | `ledger_4` |
 | `us/ledger-003` | `ledger_5` |
 | `us/ledger-004` | `ledger_6` |
 | `us/ledger-005` | `ledger_7` |
 
-```sql
-CREATE TABLE `audit_events` (
-    `id` bigint NOT NULL AUTO_INCREMENT,
-    `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
-    `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
-```
-
-```sql
-CREATE TABLE `write_audit_events` (
-    `id` bigint NOT NULL AUTO_INCREMENT,
-    `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
-    `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
-```
-
-### Target `us/ledger-001`
-
-#### Schema Names: `ledger_0`, `ledger_1`, `ledger_2`, `ledger_3`
 ```sql
 CREATE TABLE `audit_events` (
     `id` bigint NOT NULL AUTO_INCREMENT,
@@ -4189,7 +4160,7 @@ schemabot apply -e production
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-### 4 of 6 targets
+### All 6 targets
 
 | Target | Schema Name |
 |---|---|
@@ -4197,6 +4168,8 @@ schemabot apply -e production
 | `us/storefront-002` | `storefront_2` |
 | `us/storefront-003` | `storefront_3` |
 | `us/storefront-004` | `storefront_4` |
+| `us/storefront-005` | `storefront_5` |
+| `us/storefront-006` | `storefront_6` |
 
 ```sql
 ALTER TABLE `carts`
@@ -4209,11 +4182,6 @@ ALTER TABLE `carts`
 |---|---|
 | `us/storefront-005` | `storefront_5` |
 | `us/storefront-006` | `storefront_6` |
-
-```sql
-ALTER TABLE `carts`
-    ADD COLUMN `gift_note` varchar(255) NULL;
-```
 
 ```sql
 CREATE TABLE `cart_notes` (
@@ -4251,9 +4219,14 @@ schemabot apply -e production
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-### Target `us/quotes-001`
+### All 3 targets
 
-#### Schema Names: `quotes_1`, `quotes_2`, `quotes_3`, `quotes_4`
+| Target | Schema Names |
+|---|---|
+| `us/quotes-001` | `quotes_1`, `quotes_2`, `quotes_3`, `quotes_4` |
+| `us/quotes-002` | `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8` |
+| `us/quotes-003` | `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` |
+
 ```sql
 ALTER TABLE `estimates`
     DROP COLUMN `held_version`,
@@ -4261,31 +4234,7 @@ ALTER TABLE `estimates`
 ```
 
 ⚠️ **Issues**: 1 unsafe change detected
-1. `estimates` in all 4 schemas: Unsafe operation detected: `` DROP COLUMN `held_version` ``
-
-### Target `us/quotes-002`
-
-#### Schema Names: `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`
-```sql
-ALTER TABLE `estimates`
-    DROP COLUMN `held_version`,
-    ADD COLUMN `series_id` varchar(64) NULL;
-```
-
-⚠️ **Issues**: 1 unsafe change detected
-1. `estimates` in all 4 schemas: Unsafe operation detected: `` DROP COLUMN `held_version` ``
-
-### Target `us/quotes-003`
-
-#### Schema Names: `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12`
-```sql
-ALTER TABLE `estimates`
-    DROP COLUMN `held_version`,
-    ADD COLUMN `series_id` varchar(64) NULL;
-```
-
-⚠️ **Issues**: 1 unsafe change detected
-1. `estimates` in all 4 schemas: Unsafe operation detected: `` DROP COLUMN `held_version` ``
+1. `estimates`: Unsafe operation detected: `` DROP COLUMN `held_version` ``
 
 💡 **Lint Warnings**: 1 advisory finding
 1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` should be made invisible before dropping to ensure it is not in use
