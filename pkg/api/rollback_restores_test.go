@@ -449,7 +449,7 @@ func TestExecuteApplyNamesTheRestoresWhenARestoreOnlyRollbackIsNotStored(t *test
 	require.Error(t, err)
 
 	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames())
-	kept, ok := errors.AsType[*rollbackRestoresKeptError](err)
+	kept, ok := errors.AsType[*RollbackRestoresKeptError](err)
 	require.True(t, ok, "the refusal names the restored tables: %v", err)
 	assert.Equal(t, []string{"shop.refunds"}, kept.Tables)
 	assert.Empty(t, env.mergeGate.recorded)
@@ -498,13 +498,13 @@ func TestExecuteApplyRefusesARollbackWhoseRestoreDoesNotFinish(t *testing.T) {
 		{
 			name:              "the data plane predates listing pending drops",
 			breakRestore:      func(env rollbackApplyStorage) { env.client.targets["shop-001"].outdated = true },
-			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback stopped. Upgrade it, then plan the rollback again.",
 			dataPlaneOutdated: true,
 		},
 		{
 			name:              "the data plane lists pending drops but predates restoring them",
 			breakRestore:      func(env rollbackApplyStorage) { env.client.targets["shop-001"].restoreOutdated = true },
-			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback stopped. Upgrade it, then plan the rollback again.",
 			dataPlaneOutdated: true,
 		},
 	}
@@ -638,18 +638,60 @@ func TestExecuteApplyNamesRestoredTablesWhenStoringTheApplyFails(t *testing.T) {
 			assert.True(t, tc.cause(err), "the refusal keeps its cause, got %v", err)
 			assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames(), "refunds stays restored")
 			assert.Zero(t, applyID)
-			answer := withRestoredTables(tc.message(err), err)
+			answer := WithRestoredTables(tc.message(err), err)
 			assert.True(t, strings.HasPrefix(answer, endSentence(tc.message(err))+" "), "the cause leads the answer: %s", answer)
 			assert.Contains(t, answer, "The rollback already restored `shop.refunds` from quarantine. It stays restored, and planning the rollback again plans only the rest.")
 		})
 	}
 }
 
+// A rollback that restores refunds and then returns stops when the copy of
+// returns is gone. refunds was renamed back first and is not undone, so the
+// refusal keeps its words and status and names refunds as restored, and
+// nothing is queued.
+func TestExecuteApplyNamesTheTablesRestoredBeforeALaterTableIsRefused(t *testing.T) {
+	plan := refundsRollbackPlan(true)
+	plan.RecordRestores(map[string][]storage.PlanRestore{"shop": {
+		{Table: "refunds", DropID: restoreDropID, SourceApply: "apply-drop"},
+		{Table: "returns", DropID: "drop-5a1c9e0b7d24f318", SourceApply: "apply-drop"},
+	}})
+	env := newRollbackApplyService(t, plan)
+
+	_, applyID, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging"})
+
+	refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err)
+	require.True(t, ok, "want a restore refusal, got %v", err)
+	assert.Contains(t, refusal.message, "drop-5a1c9e0b7d24f318")
+	kept, ok := errors.AsType[*RollbackRestoresKeptError](err)
+	require.True(t, ok, "the refusal names the tables restored before it")
+	assert.Equal(t, []string{"shop.refunds"}, kept.Tables)
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames(), "refunds stays restored")
+	assert.Zero(t, applyID)
+	assert.Nil(t, env.created.apply, "nothing is queued when a restore is refused")
+	assert.Equal(t, endSentence(refusal.message)+" The rollback already restored `shop.refunds` from quarantine. It stays restored, and planning the rollback again plans only the rest.",
+		WithRestoredTables(refusal.message, err))
+}
+
+// A refusal of the first table follows no restore, so it reads as it always
+// does.
+func TestExecuteApplyRefusalOfTheFirstTableNamesNoRestore(t *testing.T) {
+	env := newRollbackApplyService(t, refundsRollbackPlan(true))
+	env.client.targets["shop-001"].copies = nil
+
+	_, _, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging"})
+
+	refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err)
+	require.True(t, ok, "want a restore refusal, got %v", err)
+	_, kept := errors.AsType[*RollbackRestoresKeptError](err)
+	assert.False(t, kept, "nothing was restored before the refusal")
+	assert.Equal(t, refusal.message, WithRestoredTables(refusal.message, err))
+}
+
 // An apply refusal that follows no restore reads as it always does.
 func TestWithRestoredTablesLeavesOtherRefusalsAlone(t *testing.T) {
 	err := &applyStorageError{Operation: "store apply and tasks", Plan: &storage.Plan{}, Err: errors.New("connection reset by peer")}
 
-	assert.Equal(t, applyStorageFailedMessage("plan-1"), withRestoredTables(applyStorageFailedMessage("plan-1"), err))
+	assert.Equal(t, applyStorageFailedMessage("plan-1"), WithRestoredTables(applyStorageFailedMessage("plan-1"), err))
 }
 
 // A restore-only rollback checks its target selector against the plan as an

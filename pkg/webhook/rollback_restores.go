@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/checkstate"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -249,6 +251,26 @@ func (h *Handler) answerRollbackRestored(ctx context.Context, confirm rollbackCo
 	}
 	h.postComment(confirm.repo, confirm.pr, confirm.installationID, templates.RenderRollbackRestored(data))
 	return data.RestoredOnly
+}
+
+// rollbackStoredRestoreOnly reports whether existing, the apply plan already
+// produced, records a rollback whose only work was restoring tables: one
+// stored completed, with nothing else to run.
+func rollbackStoredRestoreOnly(plan *storage.Plan, existing *storage.Apply) bool {
+	return len(plan.Restores()) > 0 && !plan.HasWork() && state.IsState(existing.State, state.Apply.Completed)
+}
+
+// finishStoredRestoreOnlyRollback finishes a restore-only rollback whose apply
+// is stored but whose lock still pins its plan: the confirm that stored it
+// stopped before releasing the lock and posting the restored tables. A
+// restore-only rollback releases its lock as it finishes, so a lock still
+// pinning the plan means that release is owed. It does both now, so the
+// re-drive leaves the database unlocked and the PR naming what came back.
+func (h *Handler) finishStoredRestoreOnlyRollback(ctx context.Context, confirm rollbackConfirmRequest, existing *storage.Apply) {
+	h.logger.Info("rollback-confirm found the restore-only rollback already stored while the lock still pins its plan; releasing the lock and posting the restored tables",
+		append(existing.LogAttrs(), "command", action.RollbackConfirm, "plan_id", confirm.plan.PlanIdentifier, "lock_owner", confirm.lock.Owner)...)
+	restores := api.PlanContentFromStorage(confirm.plan).RollbackRestores
+	h.answerRollbackRestored(ctx, confirm, &apitypes.ApplyResponse{Accepted: true, ApplyID: existing.ApplyIdentifier, Restored: restores, RestoredOnly: true})
 }
 
 // releaseRestoreOnlyRollbackLock releases the lock of a rollback whose only

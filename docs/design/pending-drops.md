@@ -682,14 +682,19 @@ copy still in quarantine, the rollback restores it, rows included:
   `action_required` (MG-7). The restores run first, because an apply stored before them
   would claim a change a failed restore never made. From the CLI, its result is the
   restore's and the rollback's lock is released. From a PR comment, the confirm posts one
-  comment naming the restored tables and releases the lock itself.
+  comment naming the restored tables and releases the lock itself. A confirm that stops
+  after storing the apply but before releasing the lock leaves the lock pinning the plan,
+  so the next confirm finishes it: it releases the lock and names the restored tables.
 - **A PR rollback that restores blocks the check first.** Before it restores anything, the
   confirm writes `action_required` to the stored check state and the Check Run (MG-7),
   whether or not the rollback has statements left to run. Either kind of rollback could
   restore and then fail to store its apply, which would leave no apply to move the check. The write is conditioned on no newer apply of the PR, so
   a rollback planned before one refuses and restores nothing. A restart after the write
   leaves the check blocking, never green, and a refused restore leaves it blocking with a
-  comment that says the rollback did not start.
+  comment that says the rollback stopped.
+- **A rollback that stops part-way names what it restored.** Restores are not undone, so a
+  rollback refused on a later table, or one whose apply fails to store, answers with its
+  cause followed by the tables already back, on the PR as from the CLI.
 - **Rollback runs on one target.** Rollback is refused for an apply in an environment with
   several targets, so a rollback restores one copy on one target.
 - **Both quarantine engines share the decision.** MySQL and PostgreSQL differ only in the
