@@ -2867,12 +2867,9 @@ type StartResponse struct {
 	StartedCount int64  `json:"started_count"`
 }
 
-// ReleaseResponse is the HTTP response for POST /api/release.
-type ReleaseResponse struct {
-	Accepted     bool   `json:"accepted"`
-	ErrorMessage string `json:"error_message,omitempty"`
-	Status       string `json:"status,omitempty"`
-}
+// ReleaseResponse is the HTTP response for POST /api/release, which answers
+// like the other control endpoints.
+type ReleaseResponse = ControlResponse
 
 // ProgressResponse is the HTTP response for GET /api/progress/apply/{apply_id}.
 type ProgressResponse struct {
