@@ -87,7 +87,14 @@ func (e rollbackRestoreEntry) response() *apitypes.RollbackRestore {
 	}
 }
 
-func (e rollbackRestoreEntry) label() string { return e.namespace + "." + e.Table }
+// label names the table as namespace.table, or by itself when it has no
+// namespace.
+func (e rollbackRestoreEntry) label() string {
+	if e.namespace == "" {
+		return e.Table
+	}
+	return e.namespace + "." + e.Table
+}
 
 // rollbackRestoresFor returns the tables a rollback planned with drops
 // restores from quarantine: none when it plans every drop as a CREATE.
@@ -543,13 +550,9 @@ func (e *rollbackRestoresKeptError) Unwrap() error { return e.Err }
 // refusal names the tables the rollback already restored. A request that
 // restored nothing gets err back unchanged.
 func (s *Service) keepRestoresNamed(plan *storage.Plan, req ApplyRequest, err error) error {
-	restored := rollbackRestoresMade(plan, req)
-	if len(restored) == 0 {
+	tables := rollbackRestoreLabels(plan, req)
+	if len(tables) == 0 {
 		return err
-	}
-	tables := make([]string, 0, len(restored))
-	for _, table := range restored {
-		tables = append(tables, qualifiedRestoreName(table))
 	}
 	s.logger.Warn("rollback restored its tables from quarantine, but storing its apply failed; the tables stay restored",
 		"plan_id", plan.PlanIdentifier, "database", plan.Database, "database_type", plan.DatabaseType, "deployment", plan.Deployment,
@@ -557,11 +560,17 @@ func (s *Service) keepRestoresNamed(plan *storage.Plan, req ApplyRequest, err er
 	return &rollbackRestoresKeptError{Tables: tables, Err: err}
 }
 
-func qualifiedRestoreName(table *apitypes.RollbackRestore) string {
-	if table.Namespace == "" {
-		return table.Table
+// rollbackRestoreLabels names the tables an apply of plan restored from
+// quarantine, as namespace.table.
+func rollbackRestoreLabels(plan *storage.Plan, req ApplyRequest) []string {
+	if !req.restoresFromQuarantine {
+		return nil
 	}
-	return table.Namespace + "." + table.Table
+	var labels []string
+	for _, entry := range rollbackRestores(plan.Restores()).entries() {
+		labels = append(labels, entry.label())
+	}
+	return labels
 }
 
 // withRestoredTables ends message with the tables the rollback restored
@@ -571,6 +580,10 @@ func withRestoredTables(message string, err error) string {
 	if !ok {
 		return message
 	}
-	return fmt.Sprintf("%s The rollback already restored `%s` from quarantine. They stay restored, and planning the rollback again plans only the rest.",
-		endSentence(message), strings.Join(kept.Tables, "`, `"))
+	stays := "They stay"
+	if len(kept.Tables) == 1 {
+		stays = "It stays"
+	}
+	return fmt.Sprintf("%s The rollback already restored `%s` from quarantine. %s restored, and planning the rollback again plans only the rest.",
+		endSentence(message), strings.Join(kept.Tables, "`, `"), stays)
 }

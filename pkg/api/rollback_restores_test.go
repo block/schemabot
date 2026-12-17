@@ -414,6 +414,9 @@ func TestExecuteApplyRefusesARollbackWhoseRestoreDoesNotFinish(t *testing.T) {
 		name         string
 		breakRestore func(env rollbackApplyStorage)
 		want         string
+		// dataPlaneOutdated marks a refusal that answers 501 with
+		// data_plane_outdated and renames nothing.
+		dataPlaneOutdated bool
 	}{
 		{
 			name:         "copy gone",
@@ -440,14 +443,16 @@ func TestExecuteApplyRefusesARollbackWhoseRestoreDoesNotFinish(t *testing.T) {
 			want:         "An earlier restore already brought shop.refunds back",
 		},
 		{
-			name:         "the data plane predates listing pending drops",
-			breakRestore: func(env rollbackApplyStorage) { env.client.targets["shop-001"].outdated = true },
-			want:         "cannot restore pending drops, so shop.refunds was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+			name:              "the data plane predates listing pending drops",
+			breakRestore:      func(env rollbackApplyStorage) { env.client.targets["shop-001"].outdated = true },
+			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+			dataPlaneOutdated: true,
 		},
 		{
-			name:         "the data plane lists pending drops but predates restoring them",
-			breakRestore: func(env rollbackApplyStorage) { env.client.targets["shop-001"].restoreOutdated = true },
-			want:         "cannot restore pending drops, so shop.refunds was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+			name:              "the data plane lists pending drops but predates restoring them",
+			breakRestore:      func(env rollbackApplyStorage) { env.client.targets["shop-001"].restoreOutdated = true },
+			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+			dataPlaneOutdated: true,
 		},
 	}
 	for _, tt := range tests {
@@ -462,6 +467,11 @@ func TestExecuteApplyRefusesARollbackWhoseRestoreDoesNotFinish(t *testing.T) {
 			assert.Contains(t, refusal.message, tt.want)
 			assert.Zero(t, applyID)
 			assert.Nil(t, env.created.apply, "nothing is queued when the restore does not finish")
+			if tt.dataPlaneOutdated {
+				assert.Equal(t, http.StatusNotImplemented, refusal.status)
+				assert.Equal(t, apitypes.ErrCodeDataPlaneOutdated, refusal.code)
+				assert.Empty(t, env.client.renames(), "an outdated data plane renames nothing")
+			}
 		})
 	}
 }
@@ -577,7 +587,7 @@ func TestExecuteApplyNamesRestoredTablesWhenStoringTheApplyFails(t *testing.T) {
 			assert.Zero(t, applyID)
 			answer := withRestoredTables(tc.message(err), err)
 			assert.True(t, strings.HasPrefix(answer, endSentence(tc.message(err))+" "), "the cause leads the answer: %s", answer)
-			assert.Contains(t, answer, "The rollback already restored `shop.refunds` from quarantine. They stay restored, and planning the rollback again plans only the rest.")
+			assert.Contains(t, answer, "The rollback already restored `shop.refunds` from quarantine. It stays restored, and planning the rollback again plans only the rest.")
 		})
 	}
 }

@@ -4309,7 +4309,7 @@ func (s *Service) rollbackPlanFor(ctx context.Context, apply *storage.Apply, sho
 	if showsRestores {
 		return s.ExecuteRollbackPlanRestoringDrops(ctx, apply)
 	}
-	s.logger.Info("rollback plan creates dropped tables empty because the client does not show restores",
+	s.logger.Info("rollback plan offers no restores because the client does not show them; a table the apply dropped is planned as a CREATE TABLE",
 		append(apply.LogAttrs(), "operation", "rollback_plan")...)
 	return s.ExecuteRollbackPlanForApply(ctx, apply)
 }
