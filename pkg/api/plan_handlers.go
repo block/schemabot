@@ -4296,37 +4296,12 @@ func buildApplyTasks(
 	return tasks
 }
 
-func buildApplyTask(
-	plan *storage.Plan,
-	ddlChange storage.TableChange,
-	environment string,
-	applyOpts storage.ApplyOptions,
-	shard string,
-	now time.Time,
-) *storage.Task {
-	return &storage.Task{
-		TaskIdentifier: engine.NewTaskID(),
-		PlanID:         plan.ID,
-		Database:       plan.Database,
-		DatabaseType:   plan.DatabaseType,
-		Engine:         storage.EngineForType(plan.DatabaseType),
-		Repository:     plan.Repository,
-		PullRequest:    plan.PullRequest,
-		Environment:    environment,
-		State:          state.Task.Pending,
-		Options:        storage.MarshalApplyOptions(applyOpts),
-		Namespace:      ddlChange.Namespace,
-		TableName:      ddlChange.Table,
-		Shard:          shard,
-		DDL:            ddlChange.DDL,
-		DDLAction:      ddlChange.Operation,
-		ExecutionMode:  ddlChange.ExecutionMode,
-		ModeReason:     ddlChange.ModeReason,
-		EstimatedBytes: ddlChange.TaskEstimatedBytes(shard),
-		EstimatedRows:  ddlChange.TaskEstimatedRows(shard),
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
+// buildApplyTask is the pending task row for one of plan's changes, with the
+// engine the plan's database type runs on and the apply's options.
+func buildApplyTask(plan *storage.Plan, ddlChange storage.TableChange, environment string, applyOpts storage.ApplyOptions, shard string, now time.Time) *storage.Task {
+	task := storage.NewPlanTask(plan, ddlChange, shard, now)
+	task.Environment, task.Engine, task.Options = environment, storage.EngineForType(plan.DatabaseType), storage.MarshalApplyOptions(applyOpts)
+	return task
 }
 
 // rollbackDrops says what a rollback plan does with a table the apply dropped.
