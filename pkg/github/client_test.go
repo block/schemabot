@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1326,6 +1327,55 @@ func TestOpenPullRequestHeadedAtMatchesOnlyAnOpenPRsHead(t *testing.T) {
 	pr, err = ic.OpenPullRequestHeadedAt(t.Context(), "octocat/hello-world", "group-418")
 	require.NoError(t, err)
 	assert.Zero(t, pr)
+}
+
+// GitHub lists a pull request's commits oldest first, a hundred to a page. The
+// newest commits come from the last page, topped up from the page before it
+// when the last page holds fewer than asked for, and pages in between are
+// never read.
+func TestRecentPullRequestCommitsReadsNewestFromTheLastPages(t *testing.T) {
+	t.Parallel()
+
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	pageOf := func(first, count int) []*gh.RepositoryCommit {
+		commits := make([]*gh.RepositoryCommit, count)
+		for i := range commits {
+			commits[i] = &gh.RepositoryCommit{SHA: new("c" + strconv.Itoa(first+i))}
+		}
+		return commits
+	}
+	var pagesRead []string
+	var mu sync.Mutex
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/commits", func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		mu.Lock()
+		pagesRead = append(pagesRead, page)
+		mu.Unlock()
+		w.Header().Set("Link", `<https://api.github.com/repos/octocat/hello-world/pulls/1/commits?page=4>; rel="last"`)
+		switch page {
+		case "1":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(1, 100)))
+		case "3":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(201, 100)))
+		case "4":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(301, 2)))
+		default:
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+		}
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/2/commits", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(pageOf(1, 3)))
+	})
+
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	shas, err := ic.RecentPullRequestCommits(t.Context(), "octocat/hello-world", 1, 4)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c302", "c301", "c300", "c299"}, shas)
+	assert.Equal(t, []string{"1", "4", "3"}, pagesRead)
+
+	shas, err = ic.RecentPullRequestCommits(t.Context(), "octocat/hello-world", 2, 4)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c3", "c2", "c1"}, shas, "a short pull request returns every commit, newest first")
 }
 
 // A merge group branch whose name does not follow the pr-<n>-<sha> shape

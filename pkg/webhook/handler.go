@@ -669,11 +669,13 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 // check state is not written: the publish is the same aggregate fold every
 // terminal refresh runs, so it shows only what stored check state says. It runs
 // under the terminal refresh's deadline, and a publish that fails again leaves
-// the row's outcome publish token set for the next reconciliation pass.
-func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) {
+// the row's outcome publish token set for the next reconciliation pass. It
+// reports whether the refresh's own deadline ended the publish.
+func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) (reachedDeadline bool) {
 	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
 	defer cancel()
 	h.publishTerminalApplyOutcome(ctx, a, logCtx, applyCheckLogFields(a, logCtx))
+	return errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut)
 }
 
 // publishTerminalApplyOutcome publishes a terminal apply's stored outcome on
@@ -1152,17 +1154,53 @@ func (h *Handler) clientForRepo(repo string, installationID int64) (*github.Inst
 // reconciliation pass refreshes; the rest wait for the next pass.
 const terminalCheckReconcileBatch = 100
 
+// unpublishedOutcomeDeadlineStreakLimit is how many consecutive stored outcomes
+// of one installation an unpublished-outcome pass publishes that each end at
+// the refresh deadline before it skips that installation's remaining rows. A
+// run of them means requests for that installation are not being answered,
+// and every further row would wait out its own deadline while the inbox sweeps
+// behind the pass wait too. Rows left out keep their outcome publish token and
+// are published by the next pass.
+const unpublishedOutcomeDeadlineStreakLimit = 3
+
 // summaryReconcileBatch bounds how many missing summaries one reconciliation
 // pass posts. Each repair is a GitHub post that can wait out a request timeout,
 // and the pass runs ahead of the inbox sweeps, so a backlog drains over several
 // passes instead of holding the rest of the pass behind it.
 const summaryReconcileBatch = 25
 
+// ReconcileInterruptedTerminalApplyOutcomes is the terminal outcome repair a
+// replica runs once as it starts. It posts the summaries and completes the
+// stored check state that a process interrupted mid-publish left behind, which
+// is the half-written state a restart exists to repair. It does not publish
+// stored outcomes whose Check Run write was lost: that stage is an aggregate
+// fold against GitHub per row, and a rolling deploy would send every starting
+// replica's folds at the same rows within seconds. The webhook reconcile pass,
+// ReconcileTerminalApplyOutcomes, runs it and reaches those rows within one
+// interval. The outcome stays owed until then, because the row keeps its
+// publish token.
+func (h *Handler) ReconcileInterruptedTerminalApplyOutcomes(ctx context.Context) {
+	if h.service == nil {
+		h.logger.Debug("skipping startup terminal outcome reconciliation without service")
+		return
+	}
+	h.ReconcileMissingSummaryComments(ctx)
+	h.reconcileTerminalApplyChecksInProgress(ctx)
+	if !h.webhookReconciler {
+		h.logger.Warn("startup terminal outcome reconciliation does not publish stored outcomes whose Check Run write was lost. This replica runs no webhook reconcile pass, so another replica's pass or the merge gate request publishes them")
+		return
+	}
+	h.logger.Info("startup terminal outcome reconciliation does not publish stored outcomes whose Check Run write was lost. This replica's webhook reconcile pass publishes them within one interval",
+		"interval", h.webhookReconcileInterval)
+}
+
 // ReconcileTerminalApplyOutcomes repairs what a terminal apply owes its PR when
 // the publisher that should have delivered it failed or never ran: the summary
-// comment, then the check. It runs at startup and on every webhook reconcile
-// pass. The two repairs are independent, because either half of a terminal
-// publish can fail without the other.
+// comment, then the check. It runs on every webhook reconcile pass; a replica
+// starting up runs ReconcileInterruptedTerminalApplyOutcomes instead, which
+// leaves out the republish of unpublished outcomes. The two repairs are
+// independent, because either half of a terminal publish can fail without the
+// other.
 //
 // Each repair is driven by stored state, so it retries exactly what storage
 // still records as undelivered: a summary with no recorded comment, stored
@@ -1179,7 +1217,9 @@ func (h *Handler) ReconcileTerminalApplyOutcomes(ctx context.Context) {
 // blocks it, until this runs. The refresh is the same one every terminal
 // publisher runs, so a check another writer completed first is a no-op. It
 // then publishes the outcomes whose stored check write landed but whose Check
-// Run publish did not.
+// Run publish did not. That second stage runs only here, on the webhook
+// reconcile pass, and not at startup: see
+// ReconcileInterruptedTerminalApplyOutcomes.
 func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
 	if h.service == nil {
 		h.logger.Debug("skipping terminal check reconciliation without service")
@@ -1196,7 +1236,13 @@ func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
 // passed its deadline, so a publisher still delivering the outcome is not
 // raced, and each publish is the same aggregate fold the refresh runs. Each
 // pass takes the page after the one the previous pass took, and starts from
-// the first again after a page that comes back short.
+// the first again after a page that comes back short. The deadline streak is
+// kept per installation: once an installation's consecutive publishes each end
+// at the refresh deadline, the pass skips that installation's remaining rows
+// and goes on with the others, so one installation whose requests are not
+// answered does not hold up the rest. A pass that skips rows leaves the page
+// just before the first one, so the next pass starts at the first row it did
+// not publish.
 func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 	// The extra second covers a stored timestamp kept in whole seconds, which
 	// can read up to a second earlier than the write it stamped.
@@ -1217,9 +1263,51 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies whose stored check outcome no Check Run shows", "count", len(applies))
-	for _, apply := range applies {
+	deadlineStreaks := map[int64]int{}
+	// skipped holds, per installation in the order its first row was skipped,
+	// that row and how many rows this pass left out.
+	type skippedRows struct {
+		first *storage.Apply
+		count int
+	}
+	var skippedOrder []int64
+	skipped := map[int64]*skippedRows{}
+	firstSkipped := -1
+	for i, apply := range applies {
+		if deadlineStreaks[apply.InstallationID] >= unpublishedOutcomeDeadlineStreakLimit {
+			h.logger.Debug("skipping stored check outcome this pass: its installation's last publishes each reached the refresh deadline; it stays owed a publish",
+				append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
+			if firstSkipped < 0 {
+				firstSkipped = i
+			}
+			if skipped[apply.InstallationID] == nil {
+				skipped[apply.InstallationID] = &skippedRows{first: apply}
+				skippedOrder = append(skippedOrder, apply.InstallationID)
+			}
+			skipped[apply.InstallationID].count++
+			continue
+		}
 		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
-		h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation")
+		if !h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation") {
+			deadlineStreaks[apply.InstallationID] = 0
+			continue
+		}
+		deadlineStreaks[apply.InstallationID]++
+	}
+	for _, installationID := range skippedOrder {
+		rows := skipped[installationID]
+		h.logger.Warn("unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines; they stay owed a publish and the next pass starts at the first one left out",
+			append(rows.first.LogAttrs(),
+				"installation_id", installationID,
+				"consecutive_deadlines", unpublishedOutcomeDeadlineStreakLimit,
+				"deadline", h.terminalCheckRefreshDeadline(),
+				"skipped", rows.count)...)
+	}
+	if firstSkipped > 0 {
+		// The next pass reads the rows after the cursor, so it starts at the
+		// first row this pass left out. Rows after it that were published are
+		// no longer owed, and the rest are retried with it.
+		h.unpublishedOutcomeCursor.Store(applies[firstSkipped-1].ID)
 	}
 }
 
