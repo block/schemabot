@@ -339,7 +339,7 @@ func (s *applyStore) settleAppliesStoppedForEndedOperation(ctx context.Context, 
 		return nil, err
 	}
 	for _, apply := range settled {
-		if err := settleStoppedForEndedOperation(ctx, tx, apply); err != nil {
+		if err := settleStoppedForEndedOperation(ctx, tx, s.dialect, s.identity, apply); err != nil {
 			return nil, err
 		}
 	}
@@ -405,8 +405,14 @@ func appliesWithPendingCancel(ctx context.Context, tx *rebindTx, applyIDs []int6
 // The stop SchemaBot recorded is left pending here, and so is any cutover an
 // operator asked for. The reaper answers both once the apply is failed, through
 // the same settlement every other path uses.
-func settleStoppedForEndedOperation(ctx context.Context, tx *rebindTx, settled *storage.EndedOperationApply) error {
+func settleStoppedForEndedOperation(ctx context.Context, tx *rebindTx, dialect Dialect, identity identityInserter, settled *storage.EndedOperationApply) error {
 	apply := settled.Apply
+	// The DROP TABLE tasks this settlement ends record the copies they moved
+	// in it, as Update records them (OW-12).
+	endingDropTasks, err := openDropTaskIDs(ctx, tx, "apply_id = ?", apply.ID)
+	if err != nil {
+		return fmt.Errorf("settle apply %s stopped for ended operation %d: %w", apply.ApplyIdentifier, settled.EndedOperation.ID, err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE apply_operations
 		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
@@ -433,6 +439,9 @@ func settleStoppedForEndedOperation(ctx context.Context, tx *rebindTx, settled *
 		WHERE apply_id = ? AND state = ?
 	`, state.Task.Failed, apply.ID, state.Task.FailedRetryable); err != nil {
 		return fmt.Errorf("fail retryable tasks of apply %s stopped for ended operation %d: %w", apply.ApplyIdentifier, settled.EndedOperation.ID, err)
+	}
+	if err := recordCopiesOfEndedTasks(ctx, tx, dialect, identity, endingDropTasks); err != nil {
+		return fmt.Errorf("settle apply %s stopped for ended operation %d: %w", apply.ApplyIdentifier, settled.EndedOperation.ID, err)
 	}
 	if err := failStoppedForMemberFailure(ctx, tx, settled); err != nil {
 		return err

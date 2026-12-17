@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -630,4 +632,147 @@ func (s *capturingTernServer) answerCutover(accepted bool, message string) {
 	defer s.mu.Unlock()
 	s.cutoverAccepted = accepted
 	s.cutoverMessage = message
+}
+
+// A shard's share of a cutover set whose call ends with a dropped connection
+// may still have reached the data plane, which records the request before it
+// answers. The request stays pending with the loss stamped for that shard's
+// operation instead of failing the operator's command, and the shard's next
+// drive sends its share again once the data plane answers.
+func TestGRPCClient_DeferredCutoverSetShareThatLosesItsAnswerStaysPending(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	_, dsn := setupMySQLContainer(t)
+	stor := createControlPlaneStorage(t, dsn)
+	server := &capturingTernServer{cutoverErr: status.Error(codes.Unavailable, "answer lost")}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+	client.storage = stor
+
+	apply, ops := seedCutoverTurnApply(t, stor, "apply-cutover-set-unanswered", storage.CutoverPolicyBarrier, []cutoverTurnMember{
+		{deployment: "eu", operationKey: "commerce/-80/widgets", remoteID: "remote-eu", remoteOperationID: "41", opState: state.ApplyOperation.WaitingForCutover, taskState: state.Task.WaitingForCutover},
+		{deployment: "eu", operationKey: "commerce/80-/widgets", remoteID: "remote-eu", remoteOperationID: "42", opState: state.ApplyOperation.WaitingForCutover, taskState: state.Task.WaitingForCutover},
+	})
+	first := ops[0]
+	require.NoError(t, stor.ControlRequests().CompletePending(t.Context(), apply.ID, storage.ControlOperationCutover))
+	requestCutoverSet(t, stor, apply.ID, ops[0].ID, ops[1].ID)
+
+	driveApply := *apply
+	driveApply.Deployment = first.Deployment
+	scope, err := client.loadOperationApplyTaskScope(t.Context(), &driveApply, first.ID)
+	require.NoError(t, err)
+	err = client.processPendingCutoverControlRequest(t.Context(), &driveApply, scope)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outcome unknown, request left pending")
+	requireCutoverRequestPending(t, stor, apply.ID, true, "a send that lost its answer does not fail the command")
+	held, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	require.NotNil(t, held)
+	assert.Equal(t, storage.ControlRequestPending, held.Status)
+	since, err := held.CutoverOutcomeUnknownSince(first.ID)
+	require.NoError(t, err)
+	assert.False(t, since.IsZero(), "the lost answer is stamped for the shard's operation")
+
+	server.mu.Lock()
+	server.cutoverErr = nil
+	server.cutoverAccepted = true
+	server.mu.Unlock()
+	driveCutoverRequestAs(t, client, apply, first)
+	assert.Equal(t, 2, server.getCutoverCalls(), "the shard's next drive sends its share again")
+	requireCutoverRequestPending(t, stor, apply.ID, true, "the command waits for both shards to cut over")
+	answered, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	since, err = answered.CutoverOutcomeUnknownSince(first.ID)
+	require.NoError(t, err)
+	assert.True(t, since.IsZero(), "an answered send clears the record of the earlier lost answer")
+}
+
+// A shard's share of a cutover set that has lost its answer for the whole
+// window settles the command as unconfirmed. The timeline says the outcome
+// could not be confirmed, not that the data plane refused the cutover. A
+// server error is held the same way as a dropped connection, since the data
+// plane may have recorded the request before it failed.
+func TestGRPCClient_DeferredCutoverSetShareUnansweredForTheWindowSettlesAsUnconfirmed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	_, dsn := setupMySQLContainer(t)
+	stor := createControlPlaneStorage(t, dsn)
+	server := &capturingTernServer{cutoverErr: status.Error(codes.Internal, "data plane storage failed")}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+	client.storage = stor
+
+	apply, ops := seedCutoverTurnApply(t, stor, "apply-cutover-set-unconfirmed", storage.CutoverPolicyBarrier, []cutoverTurnMember{
+		{deployment: "eu", operationKey: "commerce/-80/widgets", remoteID: "remote-eu", remoteOperationID: "41", opState: state.ApplyOperation.WaitingForCutover, taskState: state.Task.WaitingForCutover},
+		{deployment: "eu", operationKey: "commerce/80-/widgets", remoteID: "remote-eu", remoteOperationID: "42", opState: state.ApplyOperation.WaitingForCutover, taskState: state.Task.WaitingForCutover},
+	})
+	first := ops[0]
+	require.NoError(t, stor.ControlRequests().CompletePending(t.Context(), apply.ID, storage.ControlOperationCutover))
+	requestCutoverSet(t, stor, apply.ID, ops[0].ID, ops[1].ID)
+	_, err := stor.ControlRequests().UpdateMetadata(t.Context(), apply.ID, storage.ControlOperationCutover, func(req *storage.ApplyControlRequest) ([]byte, error) {
+		return req.WithCutoverOutcomeUnknownSince(first.ID, time.Now().Add(-cutoverOutcomeUnknownWindow-time.Minute))
+	})
+	require.NoError(t, err)
+
+	driveApply := *apply
+	driveApply.Deployment = first.Deployment
+	scope, err := client.loadOperationApplyTaskScope(t.Context(), &driveApply, first.ID)
+	require.NoError(t, err)
+	err = client.processPendingCutoverControlRequest(t.Context(), &driveApply, scope)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not confirm the cutover")
+	settled, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	assert.Equal(t, storage.ControlRequestFailed, settled.Status)
+	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for; "+remoteCutoverOutcomeUnconfirmedMessage, settled.ErrorMessage)
+	logs, err := stor.ApplyLogs().List(t.Context(), storage.ApplyLogFilter{ApplyID: apply.ID})
+	require.NoError(t, err)
+	var messages []string
+	for _, entry := range logs {
+		messages = append(messages, entry.Message)
+	}
+	assert.Contains(t, messages, remoteCutoverOutcomeUnconfirmedMessage)
+	for _, message := range messages {
+		assert.NotContains(t, message, "was not accepted", "the timeline does not claim a refusal")
+	}
+}
+
+// A cutover bound to one member of a multi-deployment apply is sent by that
+// member's drive alone. A send that lost its answer is stamped for that
+// member's operation, so a sibling's window is not opened or closed by it.
+func TestGRPCClient_BoundCutoverThatLosesItsAnswerIsStampedForItsOperation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	_, dsn := setupMySQLContainer(t)
+	stor := createControlPlaneStorage(t, dsn)
+	server := &capturingTernServer{cutoverErr: status.Error(codes.Unavailable, "answer lost")}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+	client.storage = stor
+
+	apply, ops := seedCutoverTurnApply(t, stor, "apply-cutover-bound-unanswered", storage.CutoverPolicyBarrier, []cutoverTurnMember{
+		{deployment: "eu", remoteID: "remote-eu", opState: state.ApplyOperation.WaitingForCutover, taskState: state.Task.WaitingForCutover},
+		{deployment: "us", remoteID: "remote-us", opState: state.ApplyOperation.WaitingForCutover, taskState: state.Task.WaitingForCutover},
+	})
+	eu := ops[0]
+	require.NoError(t, stor.ControlRequests().CompletePending(t.Context(), apply.ID, storage.ControlOperationCutover))
+	requestCutoverBoundTo(t, stor, apply.ID, eu.ID)
+
+	driveApply := *apply
+	driveApply.Deployment = eu.Deployment
+	scope, err := client.loadOperationApplyTaskScope(t.Context(), &driveApply, eu.ID)
+	require.NoError(t, err)
+	err = client.processPendingCutoverControlRequest(t.Context(), &driveApply, scope)
+	require.ErrorContains(t, err, "outcome unknown, request left pending")
+	held, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	since, err := held.CutoverOutcomeUnknownSince(eu.ID)
+	require.NoError(t, err)
+	assert.False(t, since.IsZero(), "the lost answer is stamped for eu's operation")
+	unbound, err := held.CutoverOutcomeUnknownSince(0)
+	require.NoError(t, err)
+	assert.True(t, unbound.IsZero(), "nothing is stamped for a send not bound to an operation")
 }

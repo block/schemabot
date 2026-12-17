@@ -70,6 +70,11 @@ type TableProgressData struct {
 	// left the queue, whether or not it reported rows before it settled.
 	Started bool
 
+	// Quarantine is the copy the deployment kept of a dropped table's rows,
+	// noted under the table's statement in a summary. Nil for every row whose
+	// statement kept no copy.
+	Quarantine *QuarantinedCopy
+
 	// ErrorMessage is the task's last error. Rendered for states where the
 	// per-table error explains what the user is seeing (e.g. a retrying or
 	// failed task).
@@ -170,6 +175,10 @@ type ShardProgressData struct {
 	// ahead with no total reported, so a queued target says how much it will
 	// copy.
 	PlannedRows *int64
+	// Throttled reports that the engine's throttler is pausing this shard,
+	// and ThrottleReason names the signal, as the CLI's shard line does.
+	Throttled      bool
+	ThrottleReason string
 }
 
 // part is the shard or target as the shared part listing reads it.
@@ -177,7 +186,10 @@ func (m ShardProgressData) part() presentation.Part {
 	return presentation.Part{
 		Name: m.Shard, Status: m.Status, PercentComplete: m.PercentComplete, RowsCopied: m.RowsCopied, RowsTotal: m.RowsTotal,
 		ChecksumRowsChecked: m.ChecksumRowsChecked, ChecksumRowsTotal: m.ChecksumRowsTotal,
-		PlannedRows: m.PlannedRows,
+		PlannedRows: m.PlannedRows, Throttled: m.Throttled,
+		// The reason is the engine's text, so it is escaped for the PR
+		// comment as the table's throttle note escapes it.
+		ThrottleReason: engineReasonMarkdown(strings.Join(strings.Fields(m.ThrottleReason), " ")),
 	}
 }
 
@@ -743,26 +755,38 @@ func writeCutoverSummary(sb *strings.Builder, tables []TableProgressData) {
 }
 
 // runningPercentText is the percent the progress summary shows beside its
-// running count, or "" when there is none to show truthfully. One running table
-// shows its own percent. Several show the rows copied over the rows to copy
-// across all of them, so the figure does not depend on the order the tables are
-// listed in. When any of them has no row total yet the rows cannot be weighed
+// running count, or "" when there is none to show truthfully. The figure is the
+// rows copied over the rows to copy across the running tables, so it does not
+// depend on the order the tables are listed in. A table whose copy has not moved
+// a row yet counts as none copied, whatever percent its engine reports, so the
+// summary agrees with that table's row, which reads as starting its copy. When
+// no rows have moved at all there is no percent to show.
+//
+// When any running table has no row total yet the rows cannot be weighed
 // against each other, so no percent is shown. That includes a table with no
 // rows copied and no total: it may be empty, or its estimate may not have
 // arrived, and a read cannot tell which, so leaving it out could overstate the
-// progress of the others.
+// progress of the others. A lone running table with no row total shows a
+// percent only when its own line does: a concurrent index build that is not
+// waiting on another session's lock shows the build's percent, as its line
+// does, and any other such table shows none, since its line reads as running
+// with no figure. work is the apply's build work, which only a table that
+// does not continue an earlier step reads.
 //
 // The figure covers only the tables running at this render. It moves when a
 // table joins or leaves that set, so it can fall between polls, for example
 // when a nearly finished table moves on to checksumming; it is not a
 // monotonic progress bar for the apply.
-func runningPercentText(running []TableProgressData) string {
-	if len(running) == 1 {
+func runningPercentText(running []TableProgressData, work apitypes.BuildWork) string {
+	if len(running) == 1 && running[0].RowsTotal <= 0 {
 		t := running[0]
-		if ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied) == 0 {
+		if t.ContinuesStep {
+			work = apitypes.BuildWork{}
+		}
+		if !work.IsConcurrentIndexBuild() || work.HolderWait.Waiting() {
 			return ""
 		}
-		return ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal)
+		return ui.IndexBuildPercentText(t.PercentComplete, work)
 	}
 
 	var copied, total int64
@@ -783,7 +807,7 @@ func runningPercentText(running []TableProgressData) string {
 // For multi-table applies, shows "X/N complete · Y running (Z%) · ..." at a glance.
 // For single-table applies, the summary is skipped — the header and progress bar
 // already communicate the state, making the summary line redundant.
-func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
+func writeProgressSummary(sb *strings.Builder, tables []TableProgressData, work apitypes.BuildWork) {
 	total := len(tables)
 	if total <= 1 {
 		return
@@ -861,7 +885,7 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		}
 		if runningEstimateExceeded {
 			label += " (finalizing copy)"
-		} else if pct := runningPercentText(runningTables); pct != "" {
+		} else if pct := runningPercentText(runningTables, work); pct != "" {
 			label += fmt.Sprintf(" (%s)", pct)
 		}
 		parts = append(parts, label)
@@ -991,7 +1015,7 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 	// running-percent summary would surface stale pre-stop numbers. The per-table
 	// "Resuming…" lines below convey state without it.
 	if data.State != state.Apply.Resuming {
-		writeProgressSummary(sb, data.Tables)
+		writeProgressSummary(sb, data.Tables, data.BuildWork)
 	}
 	sb.WriteString("\n")
 
@@ -1363,15 +1387,18 @@ func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []Shar
 	if !presentation.ListsEachPart(len(members)) {
 		return
 	}
+	groups := memberThrottleGroups(members)
+	mixed := presentation.MixedThrottleSignals(groups)
 	part := func(i int) presentation.Part {
 		p := members[i].part()
 		p.RunningLabel = runningWord
-		return p
+		return presentation.MarkThrottleSignal(p, mixed)
 	}
 	c := presentation.CountParts(len(members), func(i int) string { return members[i].Status })
 	c.PendingLabel = pendingWord
 	c.RunningLabel = runningWord
-	fmt.Fprintf(sb, "- %s: %d (%s)\n", ui.CapitalizeFirst(noun.Plural), len(members), strings.Join(c.Phrases(), ", "))
+	c.Throttled = presentation.CountThrottled(groups)
+	fmt.Fprintf(sb, "- %s: %d (%s)\n", ui.CapitalizeFirst(noun.Plural), len(members), c.Summary())
 	if !budget.listsMembers() {
 		return
 	}
@@ -1383,6 +1410,20 @@ func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []Shar
 		p := part(line.Part)
 		fmt.Fprintf(sb, "  - %s %s: %s\n", presentation.PartGlyph(p.Status), ui.CodeSpan(p.Name), presentation.PartDetail(p, pendingWord))
 	}
+}
+
+// memberThrottleGroups groups the members the throttler holds back by the
+// signal each names (presentation.GroupThrottledParts). The groups carry the
+// engine's own reasons, which the table's notes escape as they render them
+// (writeTableDetails).
+func memberThrottleGroups(members []ShardProgressData) []presentation.ThrottleGroup {
+	return presentation.GroupThrottledParts(len(members), func(i int) presentation.Part {
+		m := members[i]
+		return presentation.Part{
+			Status: m.Status, PercentComplete: m.PercentComplete, Throttled: m.Throttled,
+			ThrottleReason: strings.Join(strings.Fields(m.ThrottleReason), " "),
+		}
+	})
 }
 
 // renderInFlightTable writes a table the engine is working on as every surface
@@ -1422,6 +1463,7 @@ func tableFacts(table TableProgressData, work apitypes.BuildWork) presentation.T
 		ChecksumRowsTotal:   table.ChecksumRowsTotal,
 		Throttled:           table.Throttled,
 		ThrottleReason:      table.ThrottleReason,
+		ThrottleGroups:      memberThrottleGroups(table.Shards),
 		BuildWork:           work,
 		PlannedShards:       table.PlannedShards,
 	}.WithShardCoverage(len(table.Shards), reporting)
@@ -2130,6 +2172,7 @@ func writeSummaryTableDDL(sb *strings.Builder, dialect schema.Dialect, t TablePr
 	if t.DDL != "" {
 		writeSQLFencedBlock(sb, ddl.FormatDDLForDialect(dialect, t.DDL), budget)
 	}
+	sb.WriteString(quarantineNote(t.Quarantine))
 	sb.WriteString("\n")
 }
 
@@ -2283,6 +2326,8 @@ func shardProgressFromResponse(shards []*apitypes.ShardProgressResponse) []Shard
 			RowsTotal:           sh.RowsTotal,
 			ChecksumRowsChecked: sh.ChecksumRowsChecked,
 			ChecksumRowsTotal:   sh.ChecksumRowsTotal,
+			Throttled:           sh.Throttled,
+			ThrottleReason:      sh.ThrottleReason,
 		})
 	}
 	return out

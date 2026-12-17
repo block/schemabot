@@ -33,7 +33,7 @@ import (
 
 const (
 	budgetRepo       = "octocat/hello-world"
-	budgetHeadSHA    = "head-sha"
+	budgetHeadSHA    = "6e4d5c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d"
 	budgetRootOrders = "svc/app/schema"
 	budgetRootLedger = "svc/billing/schema"
 	budgetLegacyDir  = "svc/app/resources/legacy-sql"
@@ -247,6 +247,7 @@ func serveBudgetRepo(t *testing.T, tree budgetRepoTree, shape budgetShape, laten
 		respond(w, map[string]any{
 			"type": "file", "name": path.Base(p), "path": p,
 			"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(content)),
+			"sha": gitBlobSHA(content),
 		})
 	})
 
@@ -309,6 +310,46 @@ func TestSymlinkTargetBlobsAreReadOncePerSHA(t *testing.T) {
 
 	assert.Equal(t, len(budgetNamespaces), first, "24 symlinks name %d distinct targets", len(budgetNamespaces))
 	assert.Equal(t, first, requests.count("blob"), "a second pass reads no blob")
+}
+
+// One delivery discovers configs at the pull request head through more than
+// one lookup on the same installation. At a full commit SHA, each
+// schemabot.yaml the first lookup read is served to the next without a
+// request, while a directory GitHub answered not-found is asked again, since
+// that answer can change for a commit GitHub has just received (AV-15).
+func TestFindAllConfigsForPRReadsEachConfigOncePerCommit(t *testing.T) {
+	ic, requests := serveBudgetRepo(t, newBudgetRepoTree(), largeOnboardingShape(budgetRoots), 0)
+	reads := func() map[string]int {
+		requests.mu.Lock()
+		defer requests.mu.Unlock()
+		byPath := map[string]int{}
+		for _, p := range requests.probes {
+			byPath[p]++
+		}
+		return byPath
+	}
+
+	_, err := discoverBudgetPR(t.Context(), ic)
+	require.NoError(t, err)
+	first := reads()
+	configs, err := discoverBudgetPR(t.Context(), ic)
+	require.NoError(t, err)
+	second := reads()
+
+	require.Len(t, configs, 2)
+	assert.Equal(t, "db0", configs[0].Config.Database)
+	assert.Equal(t, "db1", configs[1].Config.Database)
+	for _, root := range budgetRoots {
+		config := configPathForDir(root)
+		assert.Equal(t, 1, first[config], "first lookup reads %s", config)
+		assert.Equal(t, 1, second[config], "the second lookup at the same commit does not read %s again", config)
+	}
+	for p, n := range first {
+		if p == configPathForDir(budgetRootOrders) || p == configPathForDir(budgetRootLedger) {
+			continue
+		}
+		assert.Equal(t, 2*n, second[p], "%s held no config, so the second lookup asks again", p)
+	}
 }
 
 // With the server's directories covering every config location, a removed

@@ -79,14 +79,21 @@ func (h *Handler) postCommandErrorLanded(
 	repo string, pr int, installationID int64,
 	commandName, environment, requestedBy, errorDetail string,
 ) bool {
-	return h.postCommentBestEffortID(repo, pr, installationID, templates.RenderGenericError(templates.SchemaErrorData{
+	return h.postCommentBestEffortID(repo, pr, installationID, h.commandErrorBody(commandName, environment, requestedBy, errorDetail)) != 0
+}
+
+// commandErrorBody renders the generic command-failure comment that
+// postCommandError posts, for a caller that posts it another way, such as
+// postTerminalAnswer.
+func (h *Handler) commandErrorBody(commandName, environment, requestedBy, errorDetail string) string {
+	return templates.RenderGenericError(templates.SchemaErrorData{
 		RequestedBy:  requestedBy,
 		Timestamp:    templates.NowFunc().UTC().Format("2006-01-02 15:04:05"),
 		Environment:  environment,
 		Environments: h.deploymentEnvironmentScope(environment),
 		CommandName:  commandName,
 		ErrorDetail:  errorDetail,
-	})) != 0
+	})
 }
 
 // postChangeGateRefusal posts a change gate's answer to a PR command, for an

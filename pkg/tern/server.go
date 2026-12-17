@@ -430,9 +430,28 @@ func (s *Server) Cutover(ctx context.Context, req *ternv1.CutoverRequest) (*tern
 	}
 	resp, err := s.client.Cutover(ctx, req)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(cutoverErrorCode(err), err.Error())
 	}
 	return resp, nil
+}
+
+// applyOutOfScopeError is a control refused because its apply belongs to
+// another database than the client's.
+type applyOutOfScopeError struct{ error }
+
+func (e applyOutOfScopeError) Unwrap() error { return e.error }
+
+// cutoverErrorCode tells a remote caller apart a cutover the data plane
+// refused from one it may have recorded. A missing apply and an apply of
+// another database are refusals, so they get their own codes. Anything else
+// stays Internal, which the caller reads as an unknown outcome, because a
+// storage failure can come after the request was recorded.
+func cutoverErrorCode(err error) codes.Code {
+	var outOfScope applyOutOfScopeError
+	if errors.As(err, &outOfScope) {
+		return codes.FailedPrecondition
+	}
+	return applyLookupErrorCode(err)
 }
 
 func (s *Server) Stop(ctx context.Context, req *ternv1.StopRequest) (*ternv1.StopResponse, error) {
