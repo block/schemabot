@@ -2038,7 +2038,7 @@ along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows
 `AcrossTargetsPercent`, `TableChangeKeys`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
 `ThrottleAcrossTargets` in `pkg/presentation`; a stored task's row, which `api.StoredTableProgress` builds for both surfaces
 and `templates.TableProgressFromResponse` converts for the PR comment; and whether the table keeps its bar or reads as its halt,
-the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
+the halt's label, whether any target began the table, and how far a stopped table got across its targets, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
 (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
 `TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`,

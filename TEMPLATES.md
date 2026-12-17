@@ -12682,6 +12682,40 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 </details>
 
 <details>
+<summary><a name="multitarget-rollout-stopped-one-deployment"></a><strong>Multi-target Rollout Stopped (One Deployment)</strong></summary>
+
+
+## Schema Change Status — Production
+
+**Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @aparajon at 2026-03-15 14:10:00 UTC*
+
+⏹️ Rolling out: 1 of 3 targets done, 2 stopped
+
+**`orders`**: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 55.00%
+
+```sql
+ALTER TABLE `orders`
+    ADD COLUMN `source` varchar(32) DEFAULT NULL;
+```
+- Rows: 132,000 / 240,000
+- Targets: 3 (2 stopped, 1 complete)
+  - ✓ `payments-001`: 80,000 rows
+  - ○ `payments-002`: stopped at 40.00% · 32,000 / 80,000 rows
+  - ○ `payments-003`: stopped at 25.00% · 20,000 / 80,000 rows
+
+
+---
+
+Paused — to resume from where it stopped:
+```
+schemabot start apply-a1b2c3d4e5f6 -e production
+```
+
+</details>
+
+<details>
 <summary><a name="summary-multitarget-rollout-with-a-target-that-already-had-it"></a><strong>Summary: Multi-target Rollout With A Target That Already Had It</strong></summary>
 
 
