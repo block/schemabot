@@ -57,6 +57,9 @@ func run(root, allowPath string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, err := range r.skipped {
+		fmt.Fprintln(os.Stderr, "warning: skipped a Go file that does not parse:", err)
+	}
 	var problems []string
 	for _, doc := range filterDocs(files) {
 		content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(doc)))
@@ -81,15 +84,12 @@ func newRepo(root string) (*repo, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	index, err := buildGoIndex(root, files)
-	if err != nil {
-		return nil, nil, err
-	}
+	index, skipped := buildGoIndex(root, files)
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, nil, err
 	}
-	r := &repo{root: root, topLevel: map[string]bool{}, index: index}
+	r := &repo{root: root, topLevel: map[string]bool{}, index: index, skipped: skipped}
 	for _, e := range entries {
 		r.topLevel[e.Name()] = true
 	}

@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -12,7 +13,7 @@ import (
 const pathSegment = `(?:\.\.?|\.?[A-Za-z0-9_][A-Za-z0-9_.-]*)`
 
 var (
-	fenceRe      = regexp.MustCompile("^(```|~~~)")
+	fenceRe      = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
 	codeSpanRe   = regexp.MustCompile("`([^`\n]+)`")
 	linkTargetRe = regexp.MustCompile(`\]\(([^()\s]*)|^\s{0,3}\[[^\]]+\]:\s*(\S+)|(?:src|href)="([^"]+)"`)
 	schemeRe     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
@@ -41,6 +42,7 @@ type repo struct {
 	root     string
 	topLevel map[string]bool // names in the repository root
 	index    goIndex
+	skipped  []error // Go files left out of the index because they do not parse
 }
 
 func (r *repo) exists(rel string) bool {
@@ -62,15 +64,46 @@ func (c *docChecker) found(t docText, msg string) []finding {
 // blocks are skipped.
 func (c *docChecker) check(content string) []finding {
 	var found []finding
-	inFence := false
+	var fence fenceState
 	for i, line := range strings.Split(content, "\n") {
-		if fenceRe.MatchString(strings.TrimSpace(line)) {
-			inFence = !inFence
-		} else if !inFence {
-			found = append(found, c.checkLine(docText{i + 1, line})...)
+		l := docText{i + 1, line}
+		if !fence.skips(l) {
+			found = append(found, c.checkLine(l)...)
 		}
 	}
 	return found
+}
+
+// fenceState tracks a fenced code block. A block opened by a run of backticks
+// or tildes closes only at a run of the same character that is at least as
+// long and has nothing after it, so a shorter example fence inside the block
+// does not end it.
+type fenceState struct {
+	char byte
+	size int // 0 outside a block
+}
+
+// skips reports whether a line is a fence or inside a fenced block, and moves
+// past it.
+func (f *fenceState) skips(l docText) bool {
+	m := fenceRe.FindStringSubmatch(strings.TrimSpace(l.text))
+	if m == nil {
+		return f.size > 0
+	}
+	marker := fenceState{char: m[1][0], size: len(m[1])}
+	switch {
+	case f.size == 0:
+		*f = marker
+	case marker.closes(*f) && strings.TrimSpace(m[2]) == "":
+		f.size = 0
+	}
+	return true
+}
+
+// closes reports whether the fence marker m is long enough, and of the right
+// character, to close the block that open started.
+func (m fenceState) closes(open fenceState) bool {
+	return m.char == open.char && m.size >= open.size
 }
 
 // checkLine checks the paths, qualified names, and links on one line.
@@ -110,32 +143,36 @@ func isLocalTarget(target string) bool {
 	return target != "" && !schemeRe.MatchString(target) && !strings.ContainsAny(target, "*{}$<>")
 }
 
-// pathCandidate returns the repo path a code span names, or "" when the span
-// is not a path this check can judge. A span counts as a path when it has a
-// slash and starts with a top-level repo entry or a relative prefix, so a
-// shell snippet, URL, glob, or example value is left alone.
-func (c *docChecker) pathCandidate(span string) string {
+// pathCandidates returns the repo paths a code span may name, or nil when the
+// span is not a path this check can judge. A span counts as a path when it has
+// a slash and starts with a top-level repo entry or a relative prefix, so a
+// shell snippet, URL, glob, or example value is left alone. A span starting
+// with ./ may be relative to the doc or, like a command run from the
+// repository root, to the root, so it has both candidates.
+func (c *docChecker) pathCandidates(span string) []string {
 	m := pathRe.FindStringSubmatch(span)
 	if m == nil {
-		return ""
+		return nil
 	}
 	switch {
+	case strings.HasPrefix(m[1], "./"):
+		return []string{path.Join(path.Dir(c.doc), m[1]), path.Clean(m[1])}
 	case relativeRe.MatchString(m[1]):
-		return path.Join(path.Dir(c.doc), m[1])
+		return []string{path.Join(path.Dir(c.doc), m[1])}
 	case c.topLevel[strings.SplitN(m[1], "/", 2)[0]]:
-		return path.Clean(m[1])
+		return []string{path.Clean(m[1])}
 	}
-	return ""
+	return nil
 }
 
 // checkSpan verifies a code span that names a repo path or a qualified Go
 // name.
 func (c *docChecker) checkSpan(span docText) []finding {
-	p := c.pathCandidate(span.text)
-	if p == "" {
+	candidates := c.pathCandidates(span.text)
+	if candidates == nil {
 		return c.checkQualified(span)
 	}
-	if c.exists(p) {
+	if slices.ContainsFunc(candidates, c.exists) {
 		return nil
 	}
 	return c.found(span, "path does not exist")

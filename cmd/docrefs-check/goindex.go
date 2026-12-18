@@ -27,12 +27,15 @@ type goIndex map[string]*nameSet
 
 // buildGoIndex parses the Go files among files, which are slash paths under
 // root. Test files count toward their package, because docs name tests too.
+// A file that does not parse, such as a template with a .go extension, is
+// left out and returned in skipped, so one bad file does not hide every doc
+// finding.
 //
 // A package name the module shares with a package it imports from outside,
 // such as grpc, is left out: a doc's grpc.NewServer means
 // google.golang.org/grpc, and this index cannot see that package's names.
-func buildGoIndex(root string, files []string) (goIndex, error) {
-	idx := goIndex{}
+func buildGoIndex(root string, files []string) (idx goIndex, skipped []error) {
+	idx = goIndex{}
 	external := readExternalImports(root)
 	fset := token.NewFileSet()
 	for _, rel := range files {
@@ -41,7 +44,8 @@ func buildGoIndex(root string, files []string) (goIndex, error) {
 		}
 		file, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, parser.SkipObjectResolution)
 		if err != nil {
-			return nil, err
+			skipped = append(skipped, err)
+			continue
 		}
 		pkg := strings.TrimSuffix(file.Name.Name, "_test")
 		if idx[pkg] == nil {
@@ -51,11 +55,12 @@ func buildGoIndex(root string, files []string) (goIndex, error) {
 		external.add(file)
 	}
 	external.prune(idx)
-	return idx, nil
+	return idx, skipped
 }
 
 var (
 	majorVersionElem = regexp.MustCompile(`^v[0-9]+$`)
+	gopkgVersion     = regexp.MustCompile(`\.v[0-9]+$`)
 	moduleLine       = regexp.MustCompile(`(?m)^module\s+(\S+)`)
 )
 
@@ -77,7 +82,8 @@ func readExternalImports(root string) *externalImports {
 	return e
 }
 
-// add records the name of each of file's imports from outside the module.
+// add records the names of each of file's imports from outside the module:
+// the default name and, for an aliased import, the alias.
 func (e *externalImports) add(file *ast.File) {
 	for _, imp := range file.Imports {
 		importPath := strings.Trim(imp.Path.Value, `"`)
@@ -85,16 +91,21 @@ func (e *externalImports) add(file *ast.File) {
 			continue
 		}
 		e.names[importName(importPath)] = true
+		if imp.Name != nil { // a blank or dot import's name matches no package
+			e.names[imp.Name.Name] = true
+		}
 	}
 }
 
 // importName is the package name an import gets by default: the last path
-// element, or the one before a /vN suffix, without dashes.
+// element, or the one before a /vN suffix, without a gopkg.in .vN suffix, a
+// go- prefix or -go suffix, or dashes.
 func importName(importPath string) string {
 	dir, name := path.Split(importPath)
 	if majorVersionElem.MatchString(name) {
 		name = path.Base(dir)
 	}
+	name = strings.TrimSuffix(strings.TrimPrefix(gopkgVersion.ReplaceAllString(name, ""), "go-"), "-go")
 	return strings.ReplaceAll(name, "-", "")
 }
 

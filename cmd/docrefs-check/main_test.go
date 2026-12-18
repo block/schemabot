@@ -36,6 +36,16 @@ func writeTree(t *testing.T, files map[string]string) string {
 	return root
 }
 
+// runTree writes files under a fresh directory, checks its docs, and returns
+// the problems found.
+func runTree(t *testing.T, files map[string]string) []string {
+	t.Helper()
+	root := writeTree(t, files)
+	problems, err := run(root, filepath.Join(root, "allowlist.txt"))
+	require.NoError(t, err)
+	return problems
+}
+
 func TestDocRefsReportsOnlyWhatDoesNotResolve(t *testing.T) {
 	tests := []struct {
 		name string
@@ -55,6 +65,12 @@ func TestDocRefsReportsOnlyWhatDoesNotResolve(t *testing.T) {
 		{"url and anchor links are skipped", "[a](https://example.com/x) [b](#top) [c](mailto:a@b.c)", nil},
 		{"link inside a code span is not a link", "`[x](missing.md)`", nil},
 		{"fenced block is skipped", "```\n`pkg/widget/gone.go` widget.Gone\n```", nil},
+		{"inner fence does not close a longer fence", "````\n```\n`pkg/widget/gone.go`\n```\n`widget.Gone`\n````\n`widget.Missing`", []string{"widget.Missing"}},
+		{"backtick fence does not close a tilde fence", "~~~\n```\n`pkg/widget/gone.go`\n```\n`widget.Gone`\n~~~", nil},
+		{"fence with text after it does not close a block", "```\n``` text\n`widget.Gone`\n```", nil},
+		{"./ path from the repository root", "Run `./scripts/run.sh`.", nil},
+		{"./ path from the doc", "See `./sibling.md`.", nil},
+		{"./ path missing from both", "Run `./scripts/gone.sh`.", []string{"./scripts/gone.sh"}},
 		{"declared qualified name", "`widget.MaxWidgets` and `widget.NewWidget()`", nil},
 		{"missing qualified name", "`widget.Gone`", []string{"widget.Gone"}},
 		{"method and field", "`widget.Widget.Spin` and `widget.Widget.Name`", nil},
@@ -65,13 +81,12 @@ func TestDocRefsReportsOnlyWhatDoesNotResolve(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			root := writeTree(t, map[string]string{
+			problems := runTree(t, map[string]string{
 				"pkg/widget/widget.go": widgetSource,
+				"scripts/run.sh":       "#!/bin/sh",
 				"docs/sibling.md":      "sibling",
 				"docs/doc.md":          tt.doc,
 			})
-			problems, err := run(root, filepath.Join(root, "allowlist.txt"))
-			require.NoError(t, err)
 			assert.Len(t, problems, len(tt.want), "%v", problems)
 			for i, ref := range tt.want {
 				assert.Contains(t, problems[i], "`"+ref+"`")
@@ -83,21 +98,54 @@ func TestDocRefsReportsOnlyWhatDoesNotResolve(t *testing.T) {
 // The module's own grpc package must not stand in for google.golang.org/grpc,
 // whose names the index cannot see.
 func TestDocRefsSkipsAPackageNameSharedWithAnExternalImport(t *testing.T) {
-	root := writeTree(t, map[string]string{
+	problems := runTree(t, map[string]string{
 		"go.mod":               "module example.com/m\n",
 		"e2e/grpc/helpers.go":  "package grpc\n\nfunc Dial() {}\n",
 		"pkg/server/server.go": "package server\n\nimport _ \"google.golang.org/grpc\"\n",
 		"pkg/widget/widget.go": widgetSource,
 		"docs/doc.md":          "`grpc.NewServer` and `*grpc.Server`, but not `widget.Gone`",
 	})
-	problems, err := run(root, filepath.Join(root, "allowlist.txt"))
-	require.NoError(t, err)
 	require.Len(t, problems, 1, "%v", problems)
 	assert.Contains(t, problems[0], "`widget.Gone`")
 }
 
+// A Go file that does not parse is left out of the index instead of hiding
+// every doc finding.
+func TestDocRefsSkipsAGoFileThatDoesNotParse(t *testing.T) {
+	problems := runTree(t, map[string]string{
+		"pkg/widget/widget.go": widgetSource,
+		"pkg/scaffold/main.go": "package {{.Name}}\n",
+		"docs/doc.md":          "`widget.Gone`",
+	})
+	require.Len(t, problems, 1, "%v", problems)
+	assert.Contains(t, problems[0], "`widget.Gone`")
+}
+
+func TestImportName(t *testing.T) {
+	for importPath, want := range map[string]string{
+		"google.golang.org/grpc":           "grpc",
+		"github.com/go-sql-driver/mysql":   "mysql",
+		"github.com/google/go-github/v68":  "github",
+		"gopkg.in/yaml.v3":                 "yaml",
+		"github.com/aws/aws-sdk-go-v2/aws": "aws",
+	} {
+		assert.Equal(t, want, importName(importPath), importPath)
+	}
+}
+
+// An aliased import's alias is a name a doc may use for the external package.
+func TestDocRefsSkipsAnImportAlias(t *testing.T) {
+	problems := runTree(t, map[string]string{
+		"go.mod":               "module example.com/m\n",
+		"pkg/yamlx/yamlx.go":   "package yamlx\n\nfunc Load() {}\n",
+		"pkg/server/server.go": "package server\n\nimport yamlx \"gopkg.in/yaml.v3\"\n\nvar _ = yamlx.Marshal\n",
+		"docs/doc.md":          "`yamlx.Marshal`",
+	})
+	assert.Empty(t, problems)
+}
+
 func TestDocRefsChecksOnlyTheDocsInScope(t *testing.T) {
-	root := writeTree(t, map[string]string{
+	problems := runTree(t, map[string]string{
 		"README.md":                "`pkg/gone.go`",
 		"docs/nested/a.md":         "`pkg/gone.go`",
 		"pkg/thing/README.md":      "`pkg/gone.go`",
@@ -105,8 +153,6 @@ func TestDocRefsChecksOnlyTheDocsInScope(t *testing.T) {
 		"examples/README.md":       "`pkg/gone.go`",
 		"docs/nested/not-a-doc.go": "package nested",
 	})
-	problems, err := run(root, filepath.Join(root, "allowlist.txt"))
-	require.NoError(t, err)
 	require.Len(t, problems, 3)
 	assert.Contains(t, problems[0], "README.md:1:")
 	assert.Contains(t, problems[1], "docs/nested/a.md:1:")
