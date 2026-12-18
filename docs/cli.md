@@ -55,24 +55,10 @@ Use a local filesystem that supports exclusive directory rename for `--schema-di
 
 ## Connect GitHub
 
-To have SchemaBot plan every pull request, create its GitHub App with
-`schemabot github create-app`. In your browser you create the App and install
-it on your repositories; there are no keys to download or copy. `init` offers
-the same steps once your schema is ready.
-
-```bash
-schemabot github create-app --org acme-corp --webhook-url https://schemabot.acme.example/webhook
-```
-
-Leave out `--org` to create the App under your personal account. Leave out
-`--webhook-url` when the server runs on your laptop, and start it with
-`schemabot serve --poll`: GitHub cannot reach a laptop, so the server reads
-the App's events from GitHub instead. The command saves the
-App's credentials under `~/.schemabot/credentials/`, where `schemabot serve`
-finds them, and prints a `github:` block for a server config that names the
-App itself. [Create the App from the CLI](github-app-setup.md#create-the-app-from-the-cli)
-covers every option, the private test repository the setup page can create,
-and what to do when more than one App is saved.
+To have SchemaBot plan every pull request, follow the
+[GitHub App setup guide](github-app-setup.md#create-the-app-from-the-cli).
+It starts with `schemabot github create-app`, which creates and installs the
+App for you.
 
 ## Manage a local runtime
 
