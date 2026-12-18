@@ -9,14 +9,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/block/spirit/pkg/utils"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -67,11 +66,7 @@ func newUnsafeConsentFixture(t *testing.T, dbName string, wrapStorage func(stora
 	})
 	execOnTarget(t, dbName, usersWithoutAuthorsSchema, legacyAuditTable)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": usersWithoutAuthorsSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	handler := newE2EHandler(t, svc, client)

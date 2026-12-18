@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/spirit/pkg/check"
 	"github.com/block/spirit/pkg/checksum"
 	"github.com/block/spirit/pkg/dbconn"
 	spiritflags "github.com/block/spirit/pkg/flags"
@@ -323,9 +324,45 @@ func (e *Engine) runStatementPhase(ctx context.Context, database, stopLabel, fai
 // genuine failure transitions to StateFailed. The caller must not run later
 // phases when this returns false.
 func (e *Engine) executeCreateStatements(ctx context.Context, host, username, password, database string, creates []string) bool {
+	// Every CREATE TABLE is checked before the first one runs, so a missing
+	// grant fails the apply before it has created any table.
+	target := &lazyTargetDB{dsn: targetDSN(host, username, password, database)}
+	defer target.close()
+	logger := e.changeLogger()
+	if !e.runStatementPhase(ctx, database, "the CREATE TABLE privilege check", "CREATE TABLE", creates, func(ctx context.Context, stmt string) error {
+		return requirePrivileges(ctx, logger, target, database, stmt)
+	}) {
+		return false
+	}
 	return e.runStatementPhase(ctx, database, "CREATE TABLE", "CREATE TABLE", creates, func(ctx context.Context, stmt string) error {
 		return e.executeSingleStatement(ctx, host, username, password, database, stmt)
 	})
+}
+
+// requirePrivileges fails stmt before it runs when the target's user lacks a
+// privilege it needs. MySQL would refuse the statement too, but with an error
+// SchemaBot can render only as a missing privilege, while the engine's reason
+// names the table and the grant to add. The failure is permanent: a retry
+// fails the same way until someone grants the privilege.
+func requirePrivileges(ctx context.Context, logger *slog.Logger, target *lazyTargetDB, database, stmt string) error {
+	return privilegeFailure(privilegeRefusal(ctx, logger, target, database, stmt))
+}
+
+// privilegeFailure turns a privilege check's result into the apply's error. A
+// refusal is permanent and carries the engine's reason. A failure to read the
+// privileges is not a refusal, so it is returned as it is and never marked
+// permanent.
+func privilegeFailure(reason string, refused bool, err error) error {
+	if err != nil {
+		return err
+	}
+	if !refused {
+		return nil
+	}
+	return &engine.PermanentError{Err: &engine.OperatorMessage{
+		Message: reason,
+		Err:     fmt.Errorf("%s: %w", reason, check.ErrRefused),
+	}}
 }
 
 // executeAlterPhase routes each ALTER between the Spirit runner and direct

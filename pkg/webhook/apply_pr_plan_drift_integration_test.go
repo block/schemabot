@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -17,7 +16,6 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -51,11 +49,7 @@ func newPRPlanDriftFixtureWithStorage(t *testing.T, dbName string, wrapStorage f
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"events.sql": indexAddSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	handler := newE2EHandler(t, svc, client)

@@ -579,21 +579,11 @@ func (e *Engine) releaseDrained(rm *runningSchemaChange, exited runExit, raceWin
 	return runExit{}, false
 }
 
-// installRunningSchemaChange publishes rm as the engine's tracked schema
-// change. Accepting new work releases the previous change's drained outcome in
-// the same critical section, so no poll can ever observe the new change's
-// tracked state alongside an older change's result — one schema change's
-// outcome never bleeds into the next one's progress.
-func (e *Engine) installRunningSchemaChange(rm *runningSchemaChange) {
-	e.mu.Lock()
-	e.runningSchemaChange = rm
-	e.drainedOutcome = nil
-	e.mu.Unlock()
-}
-
-// installAndRun publishes rm like installRunningSchemaChange and starts its
-// run in the same critical section, so no halt, drain, or progress poll can
-// find the change published without the run that executes it.
+// installAndRun publishes rm as the engine's tracked schema change and starts
+// its run in the same critical section, so no halt, drain, or progress poll can
+// find the change published without the run that executes it. Accepting new
+// work releases the previous change's drained outcome under the same lock, so
+// one schema change's outcome never bleeds into the next one's progress.
 func (e *Engine) installAndRun(rm *runningSchemaChange, run func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1016,8 +1006,13 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		// refuses so the operator learns at plan time how the apply will
 		// behave — routed to direct execution when the policy permits, or
 		// guaranteed to fail when it doesn't. The diff emits only CREATE,
-		// ALTER, and DROP, so every statement that can be refused here is an
-		// ALTER.
+		// ALTER, and DROP. An ALTER can be refused here for its shape or its
+		// table, and a CREATE TABLE for a privilege the target's user lacks.
+		if stmtType == ddl.StatementCreateTable {
+			if err := verdicts.recordPrivileges(ctx, &change); err != nil {
+				return nil, err
+			}
+		}
 		if verdictApplies(stmtType) {
 			currentCreateTable, ok := currentByTable[pc.TableName]
 			if !ok {

@@ -7,6 +7,7 @@ to see what is changing across your fleet.
 | What would you like to do? | Start here |
 |---|---|
 | Try SchemaBot for the first time | [Initialize your database](#initialize-your-database) or [try the demo](../README.md#quick-start) |
+| Plan every pull request | [Connect GitHub](#connect-github) |
 | See what is in a database | [Read the live schema](#read-the-live-schema) |
 | Recover a dropped table | [List quarantined tables](#list-quarantined-tables) |
 | Make a schema change | [Plan and apply a change](#plan-and-apply-a-change) |
@@ -51,6 +52,13 @@ own `--dsn`, naming the same host and port. Every database's connection
 variable then has to be set wherever the runtime starts. To keep a database's
 state somewhere else, choose a new `--runtime` and `--profile`.
 Use a local filesystem that supports exclusive directory rename for `--schema-dir`.
+
+## Connect GitHub
+
+To have SchemaBot plan every pull request, follow the
+[GitHub App setup guide](github-app-setup.md#create-the-app-from-the-cli).
+It starts with `schemabot github create-app`, which creates and installs the
+App for you.
 
 ## Manage a local runtime
 
@@ -1337,7 +1345,7 @@ schemabot checks show acme/store 412
 $ schemabot checks show acme/store 412
 acme/store#412 is open at 43da12bb.
 Check Run "SchemaBot (staging)" on 43da12bb: in_progress (started 2026-09-10T05:16:44Z).
-Missing on 43da12bb: SchemaBot (production). `sq schemabot checks backfill acme/store` will not recreate it while "SchemaBot (staging)" (in_progress) has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.
+Missing on 43da12bb: SchemaBot (production). `schemabot checks backfill acme/store` will not recreate it while "SchemaBot (staging)" (in_progress) has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.
 
 ENVIRONMENT  DATABASE    COMMIT            STATUS       CONCLUSION       DISPOSITION
 staging      _aggregate  43da12bb          in_progress  -                aggregate_rollup
@@ -1425,7 +1433,8 @@ refused with a retry delay rather than spending the quota the merge gate needs.
 
 ### Recover missing GitHub checks
 
-SchemaBot has automatic reconciliation for missing checks. When you need an
+SchemaBot has [automatic reconciliation](webhook-recovery.md) for missing checks.
+When you need an
 explicit recovery sweep, `checks backfill` finds missing checks and recreates
 them through the normal server flow. Start with a bounded dry run once GitHub
 is reachable; it cannot repair a GitHub outage while the API is unavailable.
@@ -1627,7 +1636,7 @@ https://github.com/acme/ledger/pull/88  SchemaBot (production)  in_progress  31h
 https://github.com/acme/ledger/pull/91  SchemaBot (production)  queued       unknown  -           -
 https://github.com/acme/store/pull/412  SchemaBot (staging)     in_progress  5h12m0s  schemabot   awaiting_replan_after_apply
 
-A run waiting on an operator will not clear on its own. Read the stored rows behind one with `sq schemabot checks show <owner/repo> <pr>`.
+A run waiting on an operator will not clear on its own. Read the stored rows behind one with `schemabot checks show <owner/repo> <pr>`.
 
 No missing SchemaBot Check Runs found.
 ```

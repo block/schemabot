@@ -768,11 +768,6 @@ type startResponseWrapper struct{ r *apitypes.StartResponse }
 func (w startResponseWrapper) IsAccepted() bool        { return w.r.Accepted }
 func (w startResponseWrapper) GetErrorMessage() string { return w.r.ErrorMessage }
 
-type releaseResponseWrapper struct{ r *apitypes.ReleaseResponse }
-
-func (w releaseResponseWrapper) IsAccepted() bool        { return w.r.Accepted }
-func (w releaseResponseWrapper) GetErrorMessage() string { return w.r.ErrorMessage }
-
 // checkAccepted checks that an API response has accepted=true.
 // Returns a formatted error using the operation name if not accepted.
 func checkAccepted(result acceptedResponse, operation string) error {
@@ -941,7 +936,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 	}
 
 	applyID := applyResult.ApplyID
-	if applyID == "" && len(applyResult.Restored) > 0 {
+	if applyResult.RestoredOnly {
 		return "", writeRestoredOnly(applyResult, database, environment, format)
 	}
 
@@ -1000,11 +995,12 @@ func stoppedBeforeSubmit(ctx context.Context, operation string) error {
 type notSubmittedError struct{ err error }
 
 // writeRestoredOnly reports a rollback that restored its tables from
-// quarantine and had nothing else to run, so the server stored no apply to
-// watch.
+// quarantine and had nothing else to run, so the server stored its apply
+// already completed, with nothing to watch.
 func writeRestoredOnly(applyResult *apitypes.ApplyResponse, database, environment string, format OutputFormat) error {
 	if format == OutputFormatJSON {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"apply_id":    applyResult.ApplyID,
 			"database":    database,
 			"environment": environment,
 			"restored":    applyResult.Restored,

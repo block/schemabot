@@ -1552,7 +1552,7 @@ func writeChecksStuckSection(w io.Writer, report *checksBackfillReport) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(w, "\nA run waiting on an operator will not clear on its own. Read the stored rows behind one with `sq schemabot checks show <owner/repo> <pr>`."); err != nil {
+	if _, err := fmt.Fprintln(w, "\nA run waiting on an operator will not clear on its own. Read the stored rows behind one with `schemabot checks show <owner/repo> <pr>`."); err != nil {
 		return err
 	}
 	_, err := fmt.Fprintln(w)
