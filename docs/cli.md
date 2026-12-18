@@ -64,8 +64,10 @@ the same steps once your schema is ready.
 schemabot github create-app --org acme-corp --webhook-url https://schemabot.acme.example/webhook
 ```
 
-Leave out `--org` to create the App under your personal account, and leave out
-`--webhook-url` when the server runs on your laptop. The command saves the
+Leave out `--org` to create the App under your personal account. Leave out
+`--webhook-url` when the server runs on your laptop, and start it with
+`schemabot serve --poll`: GitHub cannot reach a laptop, so the server reads
+the App's events from GitHub instead. The command saves the
 App's credentials under `~/.schemabot/credentials/`, where `schemabot serve`
 finds them, and prints a `github:` block for a server config that names the
 App itself. [Create the App from the CLI](github-app-setup.md#create-the-app-from-the-cli)
