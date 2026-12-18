@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -618,8 +618,7 @@ func (rt *rateLimitSchemaReads) RoundTrip(req *http.Request) (*http.Response, er
 func TestDiscoveryKeepsPrimaryRateLimitOnTheErrorChain(t *testing.T) {
 	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
 	plain, mux := setupGitHubServer(t)
-	client := gh.NewClient(&http.Client{Transport: &rateLimitSchemaReads{resetAt: resetAt}})
-	client.BaseURL = plain.BaseURL
+	client := newGitHubClient(t, gh.WithTransport(&rateLimitSchemaReads{resetAt: resetAt}), gh.WithURLs(new(plain.BaseURL()), nil))
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
 	h := &Handler{
 		service:   api.New(&foldStorage{checks: &foldCheckStore{}}, &api.ServerConfig{Repos: map[string]api.RepoConfig{"octocat/hello-world": {}}}, nil, testLogger()),

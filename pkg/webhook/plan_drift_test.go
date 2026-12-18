@@ -975,8 +975,8 @@ func TestDeploymentPlanGroups_DifferentNotesSplit(t *testing.T) {
 // A target whose schemas each split a column evenly between two collations,
 // with the same tables and the same messages in both, keeps one finding per
 // schema: gathering the target's findings never takes one schema's finding
-// for a repeat of another's, so the PR comment folds each schema's tie on its
-// own and lists both.
+// for a repeat of another's. The PR comment then lists the tie once and says
+// it holds in both schemas.
 func TestAddMemberLint_KeepsIdenticalFindingsOfDifferentNamespacesApart(t *testing.T) {
 	tie := func(namespace, table, collation string) *ternv1.LintViolation {
 		return &ternv1.LintViolation{
@@ -1017,6 +1017,7 @@ func TestAddMemberLint_KeepsIdenticalFindingsOfDifferentNamespacesApart(t *testi
 		Changes:        []templates.KeyspaceChangeData{{Keyspace: "shop", Statements: []string{"ALTER TABLE `orders` ADD COLUMN `note` varchar(255)"}}},
 		LintViolations: group,
 	})
-	assert.Equal(t, 2, strings.Count(comment, "`users` uses `utf8mb4_bin`; `orders` uses `utf8mb4_general_ci`"), "%s", comment)
-	assert.Equal(t, 2, strings.Count(comment, "ERROR 1267"), "each schema's tie is its own finding")
+	assert.Equal(t, 1, strings.Count(comment, "`users` uses `utf8mb4_bin`; `orders` uses `utf8mb4_general_ci`"), "%s", comment)
+	assert.Equal(t, 1, strings.Count(comment, "ERROR 1267"), "the two schemas' ties are one finding that names both:\n%s", comment)
+	assert.Contains(t, comment, "1. `users` in both schemas", "%s", comment)
 }

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net/url"
 
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 )
 
 // PointWebhook makes the App send its webhooks to webhookURL, and reports
@@ -23,7 +23,7 @@ func PointWebhook(ctx context.Context, apiURL *url.URL, saved Saved, webhookURL 
 	if current.GetURL() == webhookURL {
 		return false, nil
 	}
-	if _, _, err := client.Apps.UpdateHookConfig(ctx, &github.HookConfig{URL: new(webhookURL)}); err != nil {
+	if _, _, err := client.Apps.UpdateHookConfig(ctx, github.HookConfig{URL: new(webhookURL)}); err != nil {
 		return false, fmt.Errorf("point the webhook of app %s at %s: %w", saved.App.Slug, webhookURL, err)
 	}
 	return true, nil

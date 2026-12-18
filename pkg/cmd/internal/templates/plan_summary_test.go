@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
@@ -349,13 +350,13 @@ func TestPlanOutputDropsTerminalEscapesFromSchemaFiles(t *testing.T) {
 		},
 		"a lint finding's table": {
 			render: func() {
-				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders" + schemaFileAttack, Message: "has no primary key"}})
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders" + schemaFileAttack, Message: "has no primary key"}}, presentation.NamespaceScope{})
 			},
 			want: "  • orders" + schemaFileAttackCleaned + ": has no primary key\n",
 		},
 		"a lint finding's message": {
 			render: func() {
-				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders", Message: "column \"x" + schemaFileAttack + "\" is unused"}})
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders", Message: "column \"x" + schemaFileAttack + "\" is unused"}}, presentation.NamespaceScope{})
 			},
 			want: "  • orders: column \"x" + schemaFileAttackCleaned + "\" is unused\n",
 		},

@@ -393,6 +393,14 @@ type Service struct {
 	// against any still-live per-driver observer.
 	OnApplyTerminalSummary ApplyTerminalSummaryCallback
 
+	// OnRestoreOnlyRollbackStored is called after a rollback whose only work
+	// was restoring tables from quarantine is stored as a completed rollback
+	// apply. No drive runs for that apply, so this is how its PR check reaches
+	// the outcome a completed rollback's terminal refresh gives it. Set by the
+	// webhook handler to run that refresh. It must not block: the apply's
+	// response waits on it.
+	OnRestoreOnlyRollbackStored func(apply *storage.Apply)
+
 	// OnMergeGateRecorded is called after a drive tail durably records a
 	// merge gate request. A merge gate consumer registers it to start draining
 	// at once instead of on its next poll; the durable request row stays the
