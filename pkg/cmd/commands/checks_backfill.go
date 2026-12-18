@@ -91,7 +91,7 @@ const checksSynthesizeMergeQueueBatchSize = 20
 
 // checksBackfillMergeQueueDryRunStatus is a dry run's action for a merge group
 // missing a check.
-const checksBackfillMergeQueueDryRunStatus = "would post the passing merge queue check if the group is still queued"
+const checksBackfillMergeQueueDryRunStatus = "would post the merge queue check if the group is still queued"
 
 // checksScanNamedBatchSize matches the server's cap on named PRs per scan.
 const checksScanNamedBatchSize = 30
@@ -203,7 +203,7 @@ type checksBackfillAction struct {
 }
 
 // checksMergeQueueAction is one merge group missing a SchemaBot check, and
-// (after acting) the outcome of posting the passing check on its head. Until
+// (after acting) the outcome of posting the check on its head. Until
 // the check exists, the group blocks every PR queued behind it.
 type checksMergeQueueAction struct {
 	Repo string `json:"repo"`
@@ -1118,7 +1118,7 @@ func markSynthesizeBatchFailed(actionByPR map[repoPR]*checksBackfillAction, repo
 	}
 }
 
-// actOnMergeQueue asks the server to post the passing merge queue check on
+// actOnMergeQueue asks the server to post the merge queue check on
 // each merge group head the scan found missing one, per repository, in
 // server-bounded batches. The server lists the queue again and posts only on
 // a head it still holds, so a group that merged or left the queue since the
