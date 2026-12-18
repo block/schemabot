@@ -10,8 +10,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -151,10 +149,7 @@ func newRollbackRedriveFixture(t *testing.T, dbName string) *rollbackRedriveFixt
 	_, err = f.schemabot.ExecContext(t.Context(), "DELETE FROM webhook_events")
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	f.result = setupFakeGitHubForPlan(t, mux, map[string]string{
 		"users.sql": rollbackTestSchemaWithIndex,
 	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
