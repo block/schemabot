@@ -10,11 +10,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -78,9 +77,7 @@ func newNarrowedApplyCheckFixture(t *testing.T, repo string, pr int, database st
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
-	ghc := gh.NewClient(nil)
-	ghc.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	ghc := newFakeGitHubClient(t, server.URL)
 	installClient := ghclient.NewInstallationClient(ghc, logger)
 
 	return &narrowedApplyCheckFixture{

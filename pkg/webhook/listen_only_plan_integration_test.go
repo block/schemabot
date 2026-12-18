@@ -10,13 +10,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -96,10 +95,7 @@ func runListenOnlyAutoPlan(t *testing.T, allowedEnvironments, environmentDirecto
 		mux.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 
 	result := setupFakeGitHubForPlan(t, mux, schemaSQL, "database: listen_only_orders\ntype: mysql\n", "listen_only_orders")
 	var compares atomic.Int32

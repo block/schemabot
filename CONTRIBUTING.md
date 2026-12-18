@@ -47,6 +47,18 @@ Vitess cluster without applying a schema or seeding data, so the commands it
 prints at the end are the demonstration. It builds the LocalScale image first;
 `make build-localscale-image` builds it on its own.
 
+### Preview a plan comment from real plans
+
+A change to how plans render can be checked against real databases before it merges. Save the plans with the CLI, then render them through your branch's code:
+
+```bash
+schemabot plan -s schema/ledger --json > plans.json
+go test ./pkg/cmd/commands -run TestReplaySavedPlans -count=1 -args -replay.plans "$PWD/plans.json" -replay.out "$PWD/comment.md"
+go test ./pkg/cmd/commands -run TestReplaySavedPlans -count=1 -args -replay.plans "$PWD/plans.json" -replay.surface cli -replay.out "$PWD/cli.txt"
+```
+
+Use a CLI at least as new as the server that made the plans, since an older one drops fields it does not know. Pass absolute paths, since `go test` runs in the package directory. The `-replay.*` flags in `pkg/cmd/commands/plan_replay_test.go` match a deployment's comment, such as `-replay.environments` and `-replay.operations-at-once`. Plan output does not carry what ignore_namespaces kept out, so pass those directories with `-replay.ignored-namespaces`. With one environment, the replay renders a `plan -e` comment, and `-replay.requested-database` sets the `-d` that command named.
+
 See [docs/architecture.md](./docs/architecture.md) for an overview of how SchemaBot works.
 
 [docs/design/](./docs/design/) holds the design notes behind specific features: what was decided, the alternatives, and what a change to that code must preserve. Read the one that covers the code you are changing:

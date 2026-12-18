@@ -6,12 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,12 +31,9 @@ func rateLimitedPullRequestRead(t *testing.T, transport http.RoundTripper, reset
 		assert.NoError(t, err)
 	}))
 	t.Cleanup(server.Close)
-	client := gh.NewClient(&http.Client{Transport: transport})
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL, gh.WithTransport(transport))
 
-	_, _, err = client.PullRequests.Get(t.Context(), "octocat", "example", 1)
+	_, _, err := client.PullRequests.Get(t.Context(), "octocat", "example", 1)
 	require.Error(t, err)
 	return err
 }
