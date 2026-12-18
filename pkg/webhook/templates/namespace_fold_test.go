@@ -65,8 +65,8 @@ func TestPlanCommentNamesAFewIdenticalSchemasInline(t *testing.T) {
 // The DDL budget is shared across the blocks the comment renders, so sixteen
 // schemas that fold into two blocks count as two.
 func TestCountPlanDDLBlocksCountsFoldedSchemasOnce(t *testing.T) {
-	assert.Equal(t, 2, countPlanDDLBlocks(sixteenSchemas(12)))
-	assert.Equal(t, 1, countPlanDDLBlocks(sixteenSchemas(0)))
+	assert.Equal(t, 2, countPlanDDLBlocks(sixteenSchemas(12), true))
+	assert.Equal(t, 1, countPlanDDLBlocks(sixteenSchemas(0), true))
 }
 
 // Sixteen keyspaces share one VSchema diff, so the comment renders it once and

@@ -28,7 +28,13 @@ type PlanShape struct {
 }
 
 // PlanShapes is every shape of a database split across many schemas that the
-// previews cover.
+// previews cover. Each finding a shape carries is one its DDL raises, so a
+// preview never shows a warning the statements above it could not cause.
+//
+// A preview's plan summary counts each rollout group's listed statements once,
+// not once per target: summarizeRollout counts combinedTargetPlanChanges, the
+// way a sharded keyspace's summary counts a statement once however many shards
+// run it.
 func PlanShapes() []PlanShape {
 	return []PlanShape{
 		shapePlan("ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)", "ledger", severalSchemasOnOneTarget()),
@@ -60,35 +66,41 @@ const (
 
 // severalSchemasOnOneTarget is a database whose first target holds four of its
 // schemas and whose other four targets hold one schema each. Every schema
-// creates the same two tables and raises the same lint finding.
+// creates the same two tables, and each table raises the same lint finding.
 func severalSchemasOnOneTarget() []api.DeploymentPlanDiff {
+	tableNames := []string{"audit_events", "write_audit_events"}
 	tables := func(ns string) *ternv1.SchemaChange {
-		return shapeCreate(ns, "audit_events", "write_audit_events")
+		return shapeCreate(ns, tableNames...)
 	}
-	charset := func(ns string) *ternv1.LintViolation {
-		return charsetFinding{table: "audit_events", column: "user_agent"}.in(ns)
+	charset := func(ns string) []*ternv1.LintViolation {
+		var findings []*ternv1.LintViolation
+		for _, table := range tableNames {
+			findings = append(findings, charsetFinding{table: table, column: "user_agent"}.in(ns))
+		}
+		return findings
 	}
 	first := shapeMember("ledger-001")
 	for n := range 4 {
 		ns := fmt.Sprintf("ledger_%d", n)
 		first.Changes = append(first.Changes, tables(ns))
-		first.LintViolations = append(first.LintViolations, charset(ns))
+		first.LintViolations = append(first.LintViolations, charset(ns)...)
 	}
 	diffs := []api.DeploymentPlanDiff{first}
 	for n := 4; n < 8; n++ {
 		ns := fmt.Sprintf("ledger_%d", n)
 		m := shapeMember(fmt.Sprintf("ledger-%03d", n-2))
 		m.Changes = []*ternv1.SchemaChange{tables(ns)}
-		m.LintViolations = []*ternv1.LintViolation{charset(ns)}
+		m.LintViolations = charset(ns)
 		diffs = append(diffs, m)
 	}
 	return diffs
 }
 
 // oneSchemaPerTarget is a database whose six targets each hold it under a
-// schema of their own. Four targets add a column and two also create a table.
+// schema of their own. Every target adds a utf8mb3 column, which raises a lint
+// finding, and two also create a table.
 func oneSchemaPerTarget() []api.DeploymentPlanDiff {
-	const addNote = "ALTER TABLE `carts` ADD COLUMN `gift_note` varchar(255) NULL"
+	const addNote = "ALTER TABLE `carts` ADD COLUMN `gift_note` varchar(255) CHARACTER SET utf8mb3 NULL"
 	var diffs []api.DeploymentPlanDiff
 	for n := 1; n <= 6; n++ {
 		ns := fmt.Sprintf("storefront_%d", n)
@@ -107,10 +119,11 @@ func oneSchemaPerTarget() []api.DeploymentPlanDiff {
 }
 
 // shardedSchemasWithSomeFindings is a database sharded into twelve schemas,
-// four on each of three targets. Every schema drops a column, which is unsafe,
-// and two targets also raise a lint finding the third does not.
+// four on each of three targets. Every schema drops an index and a column, and
+// dropping the column is unsafe. The first target already made the index
+// invisible, so only the other two raise the finding that asks for it.
 func shardedSchemasWithSomeFindings() []api.DeploymentPlanDiff {
-	const ddl = "ALTER TABLE `estimates` DROP COLUMN `held_version`, ADD COLUMN `series_id` varchar(64) NULL"
+	const ddl = "ALTER TABLE `estimates` DROP INDEX `estimates_series`, DROP COLUMN `held_version`, ADD COLUMN `series_id` varchar(64) NULL"
 	var diffs []api.DeploymentPlanDiff
 	for t := range 3 {
 		m := shapeMember(fmt.Sprintf("quotes-%03d", t+1))
@@ -122,7 +135,7 @@ func shardedSchemasWithSomeFindings() []api.DeploymentPlanDiff {
 			m.Changes = append(m.Changes, sc)
 			if t > 0 {
 				m.LintViolations = append(m.LintViolations, &ternv1.LintViolation{
-					Namespace: ns, Table: "estimates", Column: "series_id", Linter: "invisible_index_before_drop", Severity: "warning",
+					Namespace: ns, Table: "estimates", Linter: "invisible_index_before_drop", Severity: "warning",
 					Message: "Index `estimates_series` should be made invisible before dropping to ensure it is not in use",
 				})
 			}
@@ -134,6 +147,8 @@ func shardedSchemasWithSomeFindings() []api.DeploymentPlanDiff {
 
 // shapePlan rolls diffs up the way the server plans a rollout and returns the
 // plan it reports, with the primary member's changes and findings at the top.
+// Only the previews and tests call it, on the fixed shapes above, so a rollup
+// error is a broken fixture and panics rather than returning.
 func shapePlan(title, database string, diffs []api.DeploymentPlanDiff) PlanShape {
 	members := make([]routing.ExecutionTarget, len(diffs))
 	for i, d := range diffs {

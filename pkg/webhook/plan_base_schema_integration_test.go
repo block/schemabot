@@ -29,10 +29,7 @@ func newBaseSchemaPlanFlow(t *testing.T, dbName string, environments ...string) 
 	svc := setupE2EService(t, dbName)
 	configureE2EServiceEnvironments(t, svc, dbName, environments...)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": baseSchemaUsersTable}, schemabotConfig, dbName)

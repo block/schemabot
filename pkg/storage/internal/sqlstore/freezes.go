@@ -290,15 +290,7 @@ func listFreezes(ctx context.Context, q queryer, query string, args ...any) ([]*
 	}
 	defer utils.CloseAndLog(rows)
 
-	var freezes []*storage.EnvironmentFreeze
-	for rows.Next() {
-		freeze, err := scanFreeze(rows)
-		if err != nil {
-			return nil, err
-		}
-		freezes = append(freezes, freeze)
-	}
-	return freezes, rows.Err()
+	return scanRows(rows, scanFreeze)
 }
 
 // freezeEnvironmentFilter returns the WHERE prefix and arguments that narrow
@@ -342,7 +334,7 @@ func freezeTimePtr(t *time.Time) *time.Time {
 	return &normalized
 }
 
-func scanFreeze(row interface{ Scan(dest ...any) error }) (*storage.EnvironmentFreeze, error) {
+func scanFreeze(row scanner) (*storage.EnvironmentFreeze, error) {
 	var (
 		freeze      storage.EnvironmentFreeze
 		deployments []byte

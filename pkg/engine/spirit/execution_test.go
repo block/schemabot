@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/block/mysql"
+	"github.com/block/spirit/pkg/check"
 	"github.com/block/spirit/pkg/checksum"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/status"
@@ -528,4 +529,35 @@ func TestUnconfirmedStatementMatches(t *testing.T) {
 	known := unconfirmedStatement{host: "db-1:3306", database: "orders_db", connID: 7}
 	assert.True(t, known.matches("db-1:3306", "orders_db"))
 	assert.False(t, known.matches("db-2:3306", "orders_db"))
+}
+
+// A missing privilege fails the apply permanently with the engine's reason,
+// while a failure to read the privileges stays retryable and is not reported
+// as a refusal.
+func TestPrivilegeFailure(t *testing.T) {
+	const reason = "insufficient privileges to create table `child`: its foreign keys need REFERENCES on `app`.`parent`. Grant it to the user, then run the statement again"
+
+	t.Run("refusal is permanent", func(t *testing.T) {
+		err := privilegeFailure(reason, true, nil)
+		require.Error(t, err)
+		var permanent *engine.PermanentError
+		require.ErrorAs(t, err, &permanent)
+		var message *engine.OperatorMessage
+		require.ErrorAs(t, err, &message)
+		assert.Equal(t, reason, message.Message)
+		assert.ErrorIs(t, err, check.ErrRefused)
+	})
+
+	t.Run("read failure is not permanent", func(t *testing.T) {
+		readErr := errors.New("read the privileges the statement needs: connection refused")
+		err := privilegeFailure("", false, readErr)
+		require.ErrorIs(t, err, readErr)
+		var permanent *engine.PermanentError
+		assert.False(t, errors.As(err, &permanent))
+		assert.NotErrorIs(t, err, check.ErrRefused)
+	})
+
+	t.Run("held privileges pass", func(t *testing.T) {
+		assert.NoError(t, privilegeFailure("", false, nil))
+	})
 }

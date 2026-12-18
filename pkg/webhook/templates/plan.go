@@ -484,6 +484,9 @@ type PlanCommentData struct {
 	// rollback restores from quarantine, rows included, before it runs
 	// anything else.
 	RollbackRestores []*apitypes.RollbackRestore
+	// RollbackEmptyTables lists, on a rollback plan comment only, the dropped
+	// tables the rollback creates again without their rows, and why.
+	RollbackEmptyTables []*apitypes.RollbackEmptyTable
 
 	// ApplyAuthorization lists who may run the apply the comment offers. Nil
 	// when PR command authorization is off or the reader may run the apply.
@@ -2974,10 +2977,11 @@ const keyspaceFinalizeNote = "_Finalized by the engine once every shard's DDL ha
 // changes — one per unsharded keyspace with statements and one per group of
 // shards that share a change — so the comment's DDL budget is shared across
 // exactly those sections. A section renders its statements as separate
-// blocks, but they draw on the section's share together.
-func countPlanDDLBlocks(changes []KeyspaceChangeData) int {
+// blocks, but they draw on the section's share together. isMySQL is the
+// plan's, so the keyspaces fold exactly as writeKeyspaceChanges folds them.
+func countPlanDDLBlocks(changes []KeyspaceChangeData, isMySQL bool) int {
 	count := 0
-	for _, fold := range foldKeyspaceChanges(changes, true) {
+	for _, fold := range foldKeyspaceChanges(changes, !isMySQL) {
 		ks := fold.Item
 		if len(ks.Shards) == 0 {
 			if len(ks.Statements) > 0 {
@@ -4479,12 +4483,12 @@ func combinedTargetPlanChanges(data PlanCommentData) []KeyspaceChangeData {
 // primary plan's, or every target plan's when the rollout renders them.
 func countCommentDDLBlocks(data PlanCommentData) int {
 	if !RendersTargetPlans(data.DeploymentDrift) {
-		return countPlanDDLBlocks(data.Changes)
+		return countPlanDDLBlocks(data.Changes, data.IsMySQL)
 	}
 	count := 0
 	for _, g := range data.DeploymentDrift.Plans {
 		if !g.Empty() {
-			count += countPlanDDLBlocks(targetPlanChanges(g, data))
+			count += countPlanDDLBlocks(targetPlanChanges(g, data), data.IsMySQL)
 		}
 	}
 	return count

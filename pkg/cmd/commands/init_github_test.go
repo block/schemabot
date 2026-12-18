@@ -78,7 +78,7 @@ func TestCreateAppCommandKeepsTheSchemaDir(t *testing.T) {
 	assert.Equal(t, "schemabot github create-app", createAppCommand("schemabot", "schema"))
 	assert.Equal(t, "schemabot github create-app", createAppCommand("schemabot", ""))
 	assert.Equal(t, "schemabot github create-app --schema-dir db/schema", createAppCommand("schemabot", "db/schema"))
-	assert.Equal(t, "sq schemabot github create-app --schema-dir 'my schema'", createAppCommand("sq schemabot", "my schema"))
+	assert.Equal(t, "acme schemabot github create-app --schema-dir 'my schema'", createAppCommand("acme schemabot", "my schema"))
 
 	g, out, _ := fakeInitGitHub("n\n", nil, nil)
 	require.NoError(t, g.offerGitHub(t.Context(), "my schema", "schemabot"))

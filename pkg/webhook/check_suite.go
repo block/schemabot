@@ -55,6 +55,8 @@ const checkSuiteRerunAction = "rerequested"
 // recovery pass then no-ops on coverage. The grace only delays recovery of a
 // genuinely lost delivery, so it trades a few minutes of convergence lag for
 // never racing the primary signal.
+//
+// Documented in docs/webhook-recovery.md (Recovery from a lost `check_suite` or `pull_request` event); update it in the same change.
 const defaultCheckSuiteRecoveryGrace = 2 * time.Minute
 
 // checkSuitePayload represents the relevant fields from a GitHub check_suite

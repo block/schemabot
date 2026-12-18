@@ -379,6 +379,10 @@ func PlanContentFromStorage(plan *storage.Plan) *apitypes.PlanResponse {
 	// A rollback plan's restores are work its apply runs, so the stored plan
 	// shows them as the fresh rollback plan did.
 	resp.RollbackRestores = rollbackRestores(plan.Restores()).response()
+	// So are the tables it creates again without their rows, which a stored
+	// plan has to keep disclosing: its CREATE TABLE statements alone do not
+	// say the rows are lost.
+	resp.RollbackEmptyTables = storedRollbackEmptyTables(plan.EmptyTables())
 	resp.KeepNarrowedShards()
 	return resp
 }

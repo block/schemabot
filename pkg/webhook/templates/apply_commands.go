@@ -338,7 +338,7 @@ var (
 )
 
 func renderBlockedChangesRejected(data PlanCommentData, words blockedRejection) string {
-	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
+	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes, data.IsMySQL), 0, func(budget *ddlBlockBudget) string {
 		return renderBlockedChangesRejectedBody(data, words, budget)
 	})
 }
