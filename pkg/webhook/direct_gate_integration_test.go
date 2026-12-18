@@ -290,6 +290,20 @@ func (f *newlyDirectFixture) awaitComment(t *testing.T, want string) string {
 	}
 }
 
+// awaitPendingPlanMovedOff waits for the pending confirmation to leave plan.
+// The stop posts its comment before it re-pins the confirmation onto the
+// re-plan that comment shows, so the move can land after the comment does.
+func (f *newlyDirectFixture) awaitPendingPlanMovedOff(t *testing.T, plan, msg string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		lock, err := f.svc.Storage().Locks().Get(t.Context(), f.dbName, "mysql")
+		require.NoError(c, err)
+		require.NotNil(c, lock, "the paused apply keeps the database locked for this PR")
+		assert.Equal(c, "octocat/hello-world#1", lock.Owner)
+		assert.NotEqual(c, plan, lock.PendingPlanID)
+	}, webhookIntegrationPollDeadline, 100*time.Millisecond, msg)
+}
+
 func (f *newlyDirectFixture) pendingPlanID(t *testing.T) string {
 	t.Helper()
 	lock, err := f.svc.Storage().Locks().Get(t.Context(), f.dbName, "mysql")
@@ -333,7 +347,7 @@ func TestE2EReplanNewlyDirectDowngradesToConfirm(t *testing.T) {
 	requireNoApplies(t, f.svc, f.dbName)
 	assert.Equal(t, []string{"id"}, appPrimaryKeyColumns(t, f.dbName, "users"),
 		"the stopped apply left the primary key unchanged")
-	assert.NotEqual(t, f.directPlan.PlanID, f.pendingPlanID(t),
+	f.awaitPendingPlanMovedOff(t, f.directPlan.PlanID,
 		"the pending confirmation moved onto the re-plan the paused comment renders")
 }
 
@@ -369,7 +383,7 @@ func TestE2EReplanWithChangedObjectsStopsAndConfirmApplies(t *testing.T) {
 	assert.Contains(t, body, "add `--allow-unsafe` to confirm 1 unsafe change on `users`:\n```\nschemabot apply-confirm -e staging\n```\n")
 	assert.NotContains(t, body, "schemabot apply-confirm -e staging --allow-unsafe")
 	requireNoApplies(t, f.svc, f.dbName)
-	assert.NotEqual(t, f.directPlan.PlanID, f.pendingPlanID(t),
+	f.awaitPendingPlanMovedOff(t, f.directPlan.PlanID,
 		"the pending confirmation moved onto the re-plan the paused comment renders")
 
 	f.comment(t, "schemabot apply-confirm -e staging --allow-unsafe")
@@ -414,7 +428,7 @@ func TestE2EReplanWithDDLDriftStopsAndConfirmApplies(t *testing.T) {
 		"the unsafe statement acts on another object than the one the opt-in was given for")
 	assert.NotContains(t, body, "schemabot apply-confirm -e staging --allow-unsafe")
 	requireNoApplies(t, f.svc, f.dbName)
-	assert.NotEqual(t, f.directPlan.PlanID, f.pendingPlanID(t),
+	f.awaitPendingPlanMovedOff(t, f.directPlan.PlanID,
 		"the pending confirmation moved onto the re-plan the paused comment renders")
 
 	f.comment(t, "schemabot apply-confirm -e staging --allow-unsafe")
@@ -440,7 +454,7 @@ func TestE2EApplyConfirmStopsWhenAChangeNewlyRunsDirect(t *testing.T) {
 	requireNoApplies(t, f.svc, f.dbName)
 	assert.Equal(t, []string{"id"}, appPrimaryKeyColumns(t, f.dbName, "users"),
 		"the stopped confirm left the primary key unchanged")
-	assert.NotEqual(t, shown.PlanIdentifier, f.pendingPlanID(t),
+	f.awaitPendingPlanMovedOff(t, shown.PlanIdentifier,
 		"the pending confirmation moved onto the re-plan that discloses the direct change")
 
 	f.comment(t, "schemabot apply-confirm -e staging --allow-unsafe")
