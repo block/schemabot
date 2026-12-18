@@ -1337,7 +1337,7 @@ schemabot checks show acme/store 412
 $ schemabot checks show acme/store 412
 acme/store#412 is open at 43da12bb.
 Check Run "SchemaBot (staging)" on 43da12bb: in_progress (started 2026-09-10T05:16:44Z).
-Missing on 43da12bb: SchemaBot (production). `sq schemabot checks backfill acme/store` will not recreate it while "SchemaBot (staging)" (in_progress) has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.
+Missing on 43da12bb: SchemaBot (production). `schemabot checks backfill acme/store` will not recreate it while "SchemaBot (staging)" (in_progress) has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.
 
 ENVIRONMENT  DATABASE    COMMIT            STATUS       CONCLUSION       DISPOSITION
 staging      _aggregate  43da12bb          in_progress  -                aggregate_rollup
@@ -1628,7 +1628,7 @@ https://github.com/acme/ledger/pull/88  SchemaBot (production)  in_progress  31h
 https://github.com/acme/ledger/pull/91  SchemaBot (production)  queued       unknown  -           -
 https://github.com/acme/store/pull/412  SchemaBot (staging)     in_progress  5h12m0s  schemabot   awaiting_replan_after_apply
 
-A run waiting on an operator will not clear on its own. Read the stored rows behind one with `sq schemabot checks show <owner/repo> <pr>`.
+A run waiting on an operator will not clear on its own. Read the stored rows behind one with `schemabot checks show <owner/repo> <pr>`.
 
 No missing SchemaBot Check Runs found.
 ```
