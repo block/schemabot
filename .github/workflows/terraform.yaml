@@ -34,3 +34,10 @@ jobs:
       # Plans and applies against mocked AWS, so it needs no credentials.
       - name: Test
         run: terraform test
+      # The root folders `schemabot aws create` writes. Validate makes no AWS calls.
+      - name: Validate the examples
+        run: |
+          for example in examples/*/; do
+            terraform -chdir="$example" init -backend=false -input=false
+            terraform -chdir="$example" validate
+          done
