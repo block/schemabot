@@ -674,11 +674,6 @@ func lowercaseUnquotedTypes(ddl string) string {
 	return ddl
 }
 
-// formatCreateTable formats a CREATE TABLE statement with line breaks.
-func formatCreateTable(ddl string) string {
-	return formatCreateTableWithOptions(ddl, layoutDisplay)
-}
-
 func formatCreateTableWithOptions(ddl string, mode layoutMode) string {
 	multiline := mode == layoutSchemaFileTable
 	// Find the opening parenthesis

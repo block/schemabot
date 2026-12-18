@@ -6,14 +6,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"reflect"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -99,10 +97,7 @@ func newETagPRTestClient(t *testing.T, server *etagPRServer) *InstallationClient
 	httpServer := httptest.NewServer(mux)
 	t.Cleanup(httpServer.Close)
 
-	ghc := gh.NewClient(nil)
-	baseURL, err := url.Parse(httpServer.URL + "/")
-	require.NoError(t, err)
-	ghc.BaseURL = baseURL
+	ghc := newFakeGitHubClient(t, httpServer.URL)
 	return NewInstallationClient(ghc, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 

@@ -14,6 +14,8 @@ const (
 	// dispatch, backpressure shows up as inbox depth rather than request
 	// latency, so this cadence must be tight enough to catch a growing backlog
 	// well within the dispatch expectation.
+	//
+	// Documented in docs/webhook-recovery.md (Inbox health); update it in the same change.
 	WebhookInboxMetricsInterval = 30 * time.Second
 
 	// WebhookInboxMetricsTimeout bounds a single inbox snapshot so a slow or

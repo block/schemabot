@@ -112,6 +112,15 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 	paths, peerOfPath := baseFreshnessPaths(schema, sharedSchemaPeers)
 	changed, changedLinkTargets, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, prInfo.HeadSHA, paths)
 	if err != nil && len(changed) == 0 {
+		if run, cancelled := runCancelled(ctx); cancelled {
+			// Every caller retries a gate error, and the durable driver
+			// re-drives a cancelled run, whose answer is the command's. A
+			// rejection posted here would precede that answer.
+			h.logger.Warn("base schema freshness check stopped because the command's run was cancelled; posting no rejection, because the durable driver re-drives the command",
+				"repo", repo, "pr", pr, "environment", environment, "database", schema.Database, "database_type", schema.Type,
+				"action", action, "cause", context.Cause(run), "error", err)
+			return false, fmt.Errorf("base schema freshness gate compare %s against %s tip for %s#%d: run cancelled: %w", schema.SchemaPath, prInfo.BaseRef, repo, pr, err)
+		}
 		h.logger.Error("apply stopped: could not verify base schema freshness",
 			"repo", repo,
 			"pr", pr,
