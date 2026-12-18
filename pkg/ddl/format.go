@@ -204,12 +204,12 @@ const (
 // layoutDDL lays out a statement's canonical text for mode. The layout is
 // plain string splitting on the canonical text, so it applies to any
 // dialect's canonical form. Statements of other kinds stay unchanged.
-func layoutDDL(ddl string, mode layoutMode) string {
+func layoutDDL(dialect schema.Dialect, ddl string, mode layoutMode) string {
 	upperDDL := strings.ToUpper(ddl)
 
 	switch {
 	case strings.HasPrefix(upperDDL, "CREATE TABLE"):
-		return formatCreateTableWithOptions(ddl, mode)
+		return formatCreateTableWithOptions(dialect, ddl, mode)
 	case strings.HasPrefix(upperDDL, "ALTER TABLE"):
 		return formatAlterTable(ddl, mode == layoutDisplay)
 	case mode == layoutDisplay && createIndexPattern.MatchString(ddl):
@@ -583,7 +583,7 @@ func isIdentifierByte(c byte) bool {
 func formatDDLForDialect(dialect schema.Dialect, parser StatementParser, stmt string, mode layoutMode) (string, bool) {
 	raw := strings.TrimRight(strings.TrimSpace(stmt), ";") + ";"
 	canonical := parser.Canonicalize(raw)
-	formatted := layoutDDL(canonical, mode)
+	formatted := layoutDDL(dialect, canonical, mode)
 	if dialect == schema.DialectMySQL {
 		formatted = spaceColumnLists(lowercaseTypes(formatted))
 	}
@@ -674,7 +674,7 @@ func lowercaseUnquotedTypes(ddl string) string {
 	return ddl
 }
 
-func formatCreateTableWithOptions(ddl string, mode layoutMode) string {
+func formatCreateTableWithOptions(dialect schema.Dialect, ddl string, mode layoutMode) string {
 	multiline := mode == layoutSchemaFileTable
 	// Find the opening parenthesis
 	openParen := findOpeningParen(ddl)
@@ -696,22 +696,18 @@ func formatCreateTableWithOptions(ddl string, mode layoutMode) string {
 		return ddl
 	}
 
-	header := ddl[:openParen+1]           // "CREATE TABLE `name` ("
-	body := ddl[openParen+1 : closeParen] // column definitions
-	footer := ddl[closeParen:]            // ") ENGINE = ..."
+	header := ddl[:openParen+1]                                    // "CREATE TABLE `name` ("
+	body := ddl[openParen+1 : closeParen]                          // column definitions
+	footer := createTableFooter(dialect, mode, ddl[closeParen+1:]) // " ENGINE=..."
 
 	// Split the body by commas (respecting parentheses for things like VARCHAR(255))
 	parts := splitByComma(body)
 
-	// Format table options
-	options := strings.TrimSpace(footer[1:]) // Skip the ")"
-	options, partition := splitPartitionClause(options)
-
 	if len(parts) <= 1 && mode == layoutSchemaFileStatement {
 		// Single column — no line-break formatting for columns,
 		// but still format table options if present
-		if options != "" || partition != "" {
-			return header + strings.TrimSpace(body) + ")" + formatFooter(options, partition)
+		if footer != "" {
+			return header + strings.TrimSpace(body) + ")" + footer
 		}
 		return ddl
 	}
@@ -732,8 +728,25 @@ func formatCreateTableWithOptions(ddl string, mode layoutMode) string {
 		sb.WriteString("\n")
 	}
 	sb.WriteString(")")
-	sb.WriteString(formatFooter(options, partition))
+	sb.WriteString(footer)
 	return sb.String()
+}
+
+// createTableFooter renders what follows a CREATE TABLE's column list. A MySQL
+// table writes its options the way SHOW CREATE TABLE writes them. Another
+// dialect keeps its parser's canonical options, so formatting never restyles
+// them: a schema file keeps the canonical text as it is, and display only
+// moves a PARTITION BY clause onto a line of its own.
+func createTableFooter(dialect schema.Dialect, mode layoutMode, canonical string) string {
+	options, partition := splitPartitionClause(strings.TrimSpace(canonical))
+	switch {
+	case dialect == schema.DialectMySQL:
+		return formatFooter(writtenTableOptions(options), partition)
+	case mode == layoutSchemaFileTable:
+		return canonical
+	default:
+		return formatFooter(options, partition)
+	}
 }
 
 // opensPartitionBound reports whether the CREATE TABLE text before its first
@@ -791,13 +804,13 @@ func splitPartitionClause(options string) (opts, partition string) {
 }
 
 // formatFooter renders what follows the column list's closing parenthesis:
-// the table options on the same line, written as MySQL's SHOW CREATE TABLE
-// writes them, then the PARTITION BY clause on a line of its own.
+// the table options on the same line, then the PARTITION BY clause on a line
+// of its own.
 func formatFooter(options, partition string) string {
 	var sb strings.Builder
 	if options != "" {
 		sb.WriteString(" ")
-		sb.WriteString(writtenTableOptions(options))
+		sb.WriteString(options)
 	}
 	if partition != "" {
 		if options != "" {

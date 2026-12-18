@@ -576,7 +576,7 @@ func TestFormatCreateTableQuotedContent(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, formatCreateTableWithOptions(tt.input, layoutDisplay))
+			assert.Equal(t, tt.expected, formatCreateTableWithOptions(schema.DialectMySQL, tt.input, layoutDisplay))
 		})
 	}
 }
@@ -886,6 +886,23 @@ func TestFormatDDLForDialect(t *testing.T) {
 		assert.Contains(t, got, "uuid")
 		assert.Contains(t, got, "jsonb")
 		assert.NotContains(t, got, "`")
+	})
+
+	t.Run("mysql spaces key lists whatever their names", func(t *testing.T) {
+		got := FormatDDLForDialect(schema.DialectMySQL,
+			"CREATE TABLE `t` (`key` int, `index` int, `at` date, KEY `index`(`key`), UNIQUE KEY `key`(`index`)) "+
+				"PARTITION BY RANGE (year(`at`)) SUBPARTITION BY KEY(`key`) SUBPARTITIONS 2 "+
+				"(PARTITION p0 VALUES LESS THAN (2020), PARTITION p1 VALUES LESS THAN MAXVALUE)")
+		assert.Equal(t, "CREATE TABLE `t` (\n"+
+			"    `key` int,\n"+
+			"    `index` int,\n"+
+			"    `at` date,\n"+
+			"    INDEX `index` (`key`),\n"+
+			"    UNIQUE `key` (`index`)\n"+
+			") PARTITION BY RANGE (year(`at`)) SUBPARTITION BY KEY (`key`) SUBPARTITIONS 2 (\n"+
+			"    PARTITION `p0` VALUES LESS THAN (2020),\n"+
+			"    PARTITION `p1` VALUES LESS THAN (MAXVALUE)\n"+
+			");", got)
 	})
 
 	t.Run("postgres CREATE TABLE is line-broken like the MySQL layout", func(t *testing.T) {
@@ -1655,10 +1672,76 @@ func TestSpaceColumnLists(t *testing.T) {
 		},
 		"keyword in a name":  {"`KEY(x` int, KEY(`KEY(x`)", "`KEY(x` int, KEY (`KEY(x`)"},
 		"name ending a word": {"`monkey`(`a`)", "`monkey`(`a`)"},
+		"partition by key":   {"PARTITION BY KEY(`id`) PARTITIONS 4", "PARTITION BY KEY (`id`) PARTITIONS 4"},
+		"subpartition by key": {
+			"PARTITION BY RANGE (year(`at`)) SUBPARTITION BY KEY(`id`)",
+			"PARTITION BY RANGE (year(`at`)) SUBPARTITION BY KEY (`id`)",
+		},
+		"names that are keywords": {
+			"`key` int, `index` int, INDEX `index`(`key`), UNIQUE `key`(`index`)",
+			"`key` int, `index` int, INDEX `index` (`key`), UNIQUE `key` (`index`)",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tc.want, spaceColumnLists(tc.in))
+		})
+	}
+}
+
+func TestWrittenTableOptions(t *testing.T) {
+	cases := map[string]struct{ in, want string }{
+		"charset and collation": {
+			"ENGINE = InnoDB DEFAULT CHARACTER SET = UTF8MB4 DEFAULT COLLATE = UTF8MB4_0900_AI_CI",
+			"ENGINE=InnoDB DEFAULT CHARSET=UTF8MB4 COLLATE=UTF8MB4_0900_AI_CI",
+		},
+		"equals sign in a comment": {"COMMENT = 'a = b'", "COMMENT='a = b'"},
+		"quoted value":             {"ENCRYPTION = 'Y'", "ENCRYPTION='Y'"},
+		"already written":          {"ENGINE=InnoDB COMMENT='x'", "ENGINE=InnoDB COMMENT='x'"},
+		"unknown option":           {"STATS_SAMPLE_PAGES = 10", "STATS_SAMPLE_PAGES=10"},
+		"unterminated quote":       {"COMMENT = 'a = b", "COMMENT='a = b"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, writtenTableOptions(tc.in))
+		})
+	}
+}
+
+// Only a MySQL table's options are rewritten. Another dialect's stay in its
+// parser's canonical form, and its schema file keeps the canonical text as it
+// is, so formatting a file never restyles its options.
+func TestCreateTableFooter(t *testing.T) {
+	cases := map[string]struct {
+		dialect schema.Dialect
+		mode    layoutMode
+		in      string
+		want    string
+	}{
+		"mysql display": {
+			schema.DialectMySQL, layoutDisplay,
+			" ENGINE = InnoDB COMMENT = 'a = b' PARTITION BY HASH (`id`) PARTITIONS 4",
+			" ENGINE=InnoDB COMMENT='a = b'\n  PARTITION BY HASH (`id`) PARTITIONS 4",
+		},
+		"mysql schema file": {
+			schema.DialectMySQL, layoutSchemaFileTable,
+			" ENGINE = InnoDB", " ENGINE=InnoDB",
+		},
+		"postgres display": {
+			schema.DialectPostgres, layoutDisplay,
+			" WITH (fillfactor = 70) PARTITION BY RANGE (at)",
+			" WITH (fillfactor = 70)\n  PARTITION BY RANGE (at)",
+		},
+		"postgres schema file": {
+			schema.DialectPostgres, layoutSchemaFileTable,
+			" WITH (fillfactor = 70) PARTITION BY RANGE (at)",
+			" WITH (fillfactor = 70) PARTITION BY RANGE (at)",
+		},
+		"no options": {schema.DialectPostgres, layoutDisplay, "", ""},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, createTableFooter(tc.dialect, tc.mode, tc.in))
 		})
 	}
 }
