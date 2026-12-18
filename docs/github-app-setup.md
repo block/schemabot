@@ -438,7 +438,7 @@ SchemaBot reads `private-key` once, when the server starts, and holds the key in
 1. **Generate a new key.** In the App's settings, under **Private keys**, click **Generate a private key**. Leave the old key active.
 2. **Deploy the new key and restart.** Point `private-key` at the new `.pem` contents, in the same format you already use, and restart every server that runs this App. A rolling restart is fine: the old key still works, so a server on the old key and a server on the new key both authenticate.
 3. **Confirm each server signs with the new key.** Right after it starts, a server calls GitHub as the App to fetch its slug. Look for `fetched GitHub App slug` in the log. Then run a PR command such as `schemabot plan` on a test PR and check that SchemaBot replies.
-4. **Revoke the old key.** Wait until every server has restarted on the new key, then delete the old key in the App's settings. A server still on the old key can no longer authenticate to GitHub.
+4. **Revoke the old key.** Wait until every server has restarted on the new key, then delete the old key in the App's settings. A server still on the old key keeps using the installation tokens it already holds, which GitHub issues for an hour. It stops authenticating when it next needs a new token, so a server you missed can fail up to an hour after you revoke, not at once.
 
 If the new key is wrong, the server logs it and keeps starting, so check the log in step 3 before you revoke anything:
 
