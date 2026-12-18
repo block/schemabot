@@ -420,6 +420,13 @@ type CheckStore interface {
 	// outcome is already recorded or superseded, and the write changes nothing.
 	MarkActionRequiredForHeldApply(ctx context.Context, check *Check, apply *Apply) (bool, error)
 
+	// MarkActionRequiredBeforeRollbackRestore blocks stored check state before
+	// a rollback restores tables. Like MarkActionRequiredForApply it releases
+	// ownership and returns false when an apply newer than newest exists for
+	// the target, but it records no outcome of newest, so neither newest's
+	// lease nor a cancelled newest's completed task history refuses it.
+	MarkActionRequiredBeforeRollbackRestore(ctx context.Context, check *Check, newest *Apply) (bool, error)
+
 	// MarkCancelledApplyFailed marks stored check state as a terminal failure
 	// owned by a cancelled apply when a completed forward task proves that apply
 	// may have changed the target. The row may be owned by this apply, an older
@@ -1344,7 +1351,10 @@ type UnsettledWork struct {
 // and environment in place before persisting; Update rewrites these fields on
 // the struct even though its SQL statement writes only state and progress.
 type ApplyStore interface {
-	// Create stores a new apply and returns its ID.
+	// Create stores a new apply and returns its ID. It records StartedAt and
+	// CompletedAt when they are set, so an apply stored already terminal, such
+	// as a rollback whose only work was restoring tables, carries the times
+	// terminal readers order and filter by.
 	// Returns ErrActiveApplyExists if another active apply already exists for
 	// the same database, database type, and environment.
 	Create(ctx context.Context, apply *Apply) (int64, error)

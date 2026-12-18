@@ -7,13 +7,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -42,11 +40,7 @@ func TestE2EAutoPlanTellsUnauthorizedAuthorWhoCanApply(t *testing.T) {
 		db.OperatorTeams = []string{"octocat/orders-operators"}
 		config.Databases[dbName] = db
 
-		mux := http.NewServeMux()
-		server := httptest.NewServer(mux)
-		t.Cleanup(server.Close)
-		client := gh.NewClient(nil)
-		client.BaseURL, _ = url.Parse(server.URL + "/")
+		mux, client := newFakeGitHub(t)
 
 		result := setupFakeGitHubForPlan(t, mux, map[string]string{
 			"orders.sql": "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `total_cents` bigint NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",

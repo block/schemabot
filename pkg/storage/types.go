@@ -49,6 +49,8 @@ const ApplyTargetLockWait = 10 * time.Second
 // run — without it, such a row's expired lease would be reclaimed forever,
 // ahead of every newer delivery. Rows that exhaust the budget without reaching
 // a terminal state are left for reconciliation/monitoring to surface.
+//
+// Documented in docs/webhook-recovery.md (Retries and the dead letter); update it in the same change.
 const MaxWebhookEventAttempts = 5
 
 // MaxWebhookEventPurgeBatch is the most rows one DeleteTerminalOlderThan call
@@ -1250,6 +1252,14 @@ type PlanRestore struct {
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
+// PlanEmptyTable is a table a rollback plan creates again without its rows,
+// because no copy of it can be restored (NamespacePlanData.EmptyTables).
+type PlanEmptyTable struct {
+	Table string `json:"table"`
+	// Reason says why no copy can be restored, as the API reports it.
+	Reason string `json:"reason"`
+}
+
 // NamespacePlanData contains plan data for a single namespace. OriginalFiles is
 // captured once for the namespace and applies to every table/artifact change in
 // Tables and Artifacts.
@@ -1318,6 +1328,13 @@ type NamespacePlanData struct {
 	// quarantined, rows included, instead of creating them empty. The plan
 	// withholds these tables, so it carries no statement for them.
 	Restores []PlanRestore `json:"restores,omitempty"`
+
+	// EmptyTables lists, on a rollback plan only, the tables of this
+	// namespace the rolled-back apply dropped that the rollback creates again
+	// without their rows, each with why. The plan's CREATE TABLE statements
+	// bring them back; this records that their rows do not come with them,
+	// so a stored plan discloses it as the fresh plan did.
+	EmptyTables []PlanEmptyTable `json:"empty_tables,omitempty"`
 }
 
 // ChangesVSchema reports whether this namespace carries a VSchema change.
@@ -1809,6 +1826,45 @@ func (p *Plan) Restores() map[string][]PlanRestore {
 		restores[ns] = nsData.Restores
 	}
 	return restores
+}
+
+// RecordEmptyTables stores the tables a rollback plan creates again without
+// their rows, keyed by namespace.
+func (p *Plan) RecordEmptyTables(empty map[string][]PlanEmptyTable) {
+	if p == nil || len(empty) == 0 {
+		return
+	}
+	if p.Namespaces == nil {
+		p.Namespaces = make(map[string]*NamespacePlanData, len(empty))
+	}
+	for ns, tables := range empty {
+		nsData := p.Namespaces[ns]
+		if nsData == nil {
+			nsData = &NamespacePlanData{}
+			p.Namespaces[ns] = nsData
+		}
+		nsData.EmptyTables = slices.Clone(tables)
+	}
+}
+
+// EmptyTables returns the tables the plan creates again without their rows,
+// keyed by namespace. It is empty on every plan but a rollback that brings a
+// dropped table back empty.
+func (p *Plan) EmptyTables() map[string][]PlanEmptyTable {
+	if p == nil {
+		return nil
+	}
+	var empty map[string][]PlanEmptyTable
+	for ns, nsData := range p.Namespaces {
+		if nsData == nil || len(nsData.EmptyTables) == 0 {
+			continue
+		}
+		if empty == nil {
+			empty = make(map[string][]PlanEmptyTable)
+		}
+		empty[ns] = nsData.EmptyTables
+	}
+	return empty
 }
 
 // VSchemaNamespaces returns, in sorted order, every namespace in the plan that
@@ -4174,6 +4230,8 @@ const SynthesizedWebhookDeliveryIDPrefix = "recon:"
 // so the wait is the window plus up to one reconcile interval, and longer
 // for a head deep in a busy repository's open PR listing, which a scan
 // reaches once per cycle rather than once per pass.
+//
+// Documented in docs/webhook-recovery.md (What the scan looks at); update it in the same change.
 const WebhookEventFailedCoverageCoolOff = 30 * time.Minute
 
 // AutoPlanPullRequestActions are the pull_request actions that trigger

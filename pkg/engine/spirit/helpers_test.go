@@ -123,3 +123,13 @@ func TestGroupChangesByNamespace_SingleNamespace(t *testing.T) {
 		assert.Empty(t, got)
 	})
 }
+
+// installRunningSchemaChange publishes rm as the engine's tracked schema
+// change without starting a run, for tests that set up the change's state by
+// hand.
+func (e *Engine) installRunningSchemaChange(rm *runningSchemaChange) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.runningSchemaChange = rm
+	e.drainedOutcome = nil
+}

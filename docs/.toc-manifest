@@ -29,3 +29,4 @@ docs/storage-outage-behavior.md
 docs/storage-schema.md
 docs/strata-engine.md
 docs/vitess.md
+docs/webhook-recovery.md
