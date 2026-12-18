@@ -55,9 +55,10 @@ Use the gentlest command that does the job:
 
 - **Stop before you cancel.** A stop takes effect quickly and keeps the
   checkpoint, so nothing is lost if the change turns out to be fine.
-- **Every command also works as a PR comment** that names the apply
-  (`schemabot stop <apply-id>`, `schemabot cutover <apply-id>`, and so on),
-  even on the PR that started it. Use the PR when the change's owner should
+- **Every command also works as a PR comment** that names the apply and
+  its environment (`schemabot stop <apply-id> -e <environment>`,
+  `schemabot cutover <apply-id> -e <environment>`, and so on), even on the
+  PR that started it. Use the PR when the change's owner should
   see the action in their timeline.
 - **Confirm the effect** with `schemabot status <apply-id>`. A command is a
   request, and the apply's state says when it has acted.
@@ -115,7 +116,8 @@ the steps below.
 ### What to do, in order
 
 1. **Cancel, or stop.** Run `schemabot cancel <apply-id> -e <environment>`
-   (or `stop`, to keep the copy). The request is stored, so it survives
+   (or `stop`, to keep the copy). `cancel` asks for confirmation; pass `-y`
+   from a script or to skip the prompt. The request is stored, so it survives
    restarts, but a driver has to act on it. Tables that had already finished
    are counted as skipped, so skipped tables alone say nothing. If the apply
    is still active a few minutes later and shows the signs in
