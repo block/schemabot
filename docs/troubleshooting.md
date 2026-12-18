@@ -97,6 +97,14 @@ the broken part, the normal commands stop working too.
 
 ### Which part is stuck
 
+In local mode, the server runs the engine itself and keeps a single storage,
+so there is only one side and this table does not apply. With a remote data
+plane, compare what the two sides report. `schemabot status <apply-id>`
+shows what the control plane holds.
+`schemabot logs <apply-id> --deployment <deployment>` shows what the data
+plane did, using the deployment name from the apply's progress
+([read the logs](cli.md#read-the-logs)).
+
 | The control plane is stuck | The data plane is stuck |
 |---|---|
 | The data plane finished or cancelled the change, but the control plane's apply stays `running` | Operations stay `running` and keep their lease, but make no progress |
@@ -147,9 +155,11 @@ requests disagreeing. The steps below write the same end state a driver
 would have written, and each update changes nothing if a driver moved the
 row first.
 
-**Pick the storage.** Edit the storage of the side that is stuck. A control
-plane and a remote data plane each keep their own rows, with their own row
-IDs, so look the apply up in the storage you are about to change. Connect to
+**Pick the storage.** Edit the storage of the side that
+[Which part is stuck](#which-part-is-stuck) points to. In local mode there
+is only one. A control plane and a remote data plane each keep their own
+rows, with their own row IDs, so look the apply up in the storage you are
+about to change. Connect to
 that storage database with a role that can write to it.
 
 **Read the rows first**, and note each ID, state and lease token:
