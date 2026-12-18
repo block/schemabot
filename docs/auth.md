@@ -823,6 +823,18 @@ cannot plan, apply, revert, or roll back, and they cannot control another
 database's changes. Every change they control was already reviewed and
 applied, so the grant needs no `operator_environments` entry.
 
+A group can be in both `operator_groups` and `control_groups`. It then plans
+and applies only in the `operator_environments`, and stops and starts the
+database's changes in every environment:
+
+```yaml
+databases:
+  payments:
+    type: mysql
+    operator_groups: [myorg/payments-team]
+    control_groups: [myorg/payments-team]
+```
+
 The grant needs an identity the proxy verified. A request with
 caller-supplied identity headers, such as one through a port-forward, cannot
 use it. Configuring `control_groups` with another auth type is a startup error.

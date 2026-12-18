@@ -555,6 +555,24 @@ func TestAuthorizeDirectControl(t *testing.T) {
 		assert.Equal(t, DirectWriteReasonEnvironmentNotAllowed, result.Reason)
 	})
 
+	t.Run("one group can write in operator environments and control everywhere", func(t *testing.T) {
+		both := controlConfig()
+		db := both.Databases["payments"]
+		db.ControlGroups = []string{"payments-team"}
+		both.Databases["payments"] = db
+		require.NoError(t, both.Validate())
+
+		assert.True(t, both.AuthorizeDirectWrite(operator, "payments", "staging").Allowed)
+		write := both.AuthorizeDirectWrite(operator, "payments", "production")
+		assert.False(t, write.Allowed)
+		assert.Equal(t, DirectWriteReasonEnvironmentNotAllowed, write.Reason)
+
+		control := both.AuthorizeDirectControl(operator, true, "payments", "production")
+		assert.True(t, control.Allowed)
+		assert.Equal(t, DirectWriteReasonControlAllow, control.Reason)
+		assert.Equal(t, "payments-team", control.MatchedPrincipal)
+	})
+
 	t.Run("missing identity is denied", func(t *testing.T) {
 		result := cfg.AuthorizeDirectControl(nil, true, "payments", "staging")
 		assert.False(t, result.Allowed)
