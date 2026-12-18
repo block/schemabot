@@ -484,7 +484,7 @@ func TestWriteChecksBackfillReportRendersStuckDisposition(t *testing.T) {
 	assert.Contains(t, rendered, "REASON")
 	assert.Contains(t, rendered, apitypes.WaitingOnOperator)
 	assert.Contains(t, rendered, checkstate.ReasonReconciliationOwed)
-	assert.Contains(t, rendered, "sq schemabot checks show <owner/repo> <pr>")
+	assert.Contains(t, rendered, "schemabot checks show <owner/repo> <pr>")
 
 	// A bare substring check would pass on the "in_progress" and "2h0m0s"
 	// cells that already carry a hyphen, so the two cells that matter are

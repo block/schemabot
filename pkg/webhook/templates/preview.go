@@ -4218,6 +4218,36 @@ func PreviewCommentMultiTargetApplyInProgressOneDeployment() string {
 	})
 }
 
+// PreviewCommentMultiTargetApplyStopped renders a rollout stopped part-way
+// across three targets, the PR comment's side of the CLI's stopped rollout
+// preview: one target had finished, the other two stopped mid-copy, so the
+// table's line says how far the copy got across all three.
+func PreviewCommentMultiTargetApplyStopped() string {
+	const addColumn = "ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL"
+	const rows = 80_000
+	var ops []presentation.Operation
+	var details []*ApplyStatusCommentData
+	for i, copied := range []int64{rows, 32_000, 20_000} {
+		target := fmt.Sprintf("payments-%03d", i+1)
+		opState, taskState := state.ApplyOperation.Stopped, state.Task.Stopped
+		if copied == rows {
+			opState, taskState = state.ApplyOperation.Completed, state.Task.Completed
+		}
+		ops = append(ops, presentation.Operation{Deployment: "prod", Target: target, State: opState, Parallel: true})
+		details = append(details, sampleDeploymentDetail(target, opState, []TableProgressData{
+			{TableName: "orders", DDL: addColumn, Status: taskState, RowsCopied: copied, RowsTotal: rows, PercentComplete: int(copied * 100 / rows)},
+		}))
+	}
+	return RenderMultiDeploymentApplyComment(MultiDeploymentApplyData{
+		Model:       presentation.Derive(ops),
+		ApplyID:     "apply-a1b2c3d4e5f6",
+		Environment: "production",
+		RequestedBy: "aparajon",
+		StartedAt:   sampleTime().Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+		Details:     details,
+	})
+}
+
 // PreviewCommentMultiDeploymentApplyDivergentPlans renders a rollout whose
 // members were planned independently and so run different plans: `eu` is
 // already at the desired schema bar one index, while `us` still needs all

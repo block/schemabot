@@ -116,7 +116,18 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 		// prHeadline is the PR comment's reading where its wording for the
 		// same rolled-up state is not yet the CLI's; empty means it is.
 		prHeadline string
+		// rows is the table's rows line, checked on both surfaces when set.
+		rows string
 	}{
+		{
+			name: "stopped part-way on every target",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped, copied: 100, total: 1000},
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped, copied: 300, total: 1000},
+			},
+			headline: "🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 20.00%",
+			rows:     "Rows: 400 / 2,000",
+		},
 		{
 			name: "running on one target and failed on another, before any rows are known",
 			targets: []parityTarget{
@@ -265,8 +276,14 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 					opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total, constraintsRemoved: target.removed,
 				}
 			}
-			cli := tableHeadline(t, renderRollout(t, targetRolloutData(rollout)), cliTableHeadline)
-			pr := tableHeadline(t, renderPRRollout(tc.targets), prTableHeadline)
+			cliOut := renderRollout(t, targetRolloutData(rollout))
+			prOut := renderPRRollout(tc.targets)
+			cli := tableHeadline(t, cliOut, cliTableHeadline)
+			pr := tableHeadline(t, prOut, prTableHeadline)
+			if tc.rows != "" {
+				assert.Equal(t, tc.rows, rowsLine(t, cliOut), "CLI rows")
+				assert.Equal(t, tc.rows, rowsLine(t, prOut), "PR comment rows")
+			}
 			wantPR := tc.headline
 			if tc.prHeadline != "" {
 				wantPR = tc.prHeadline
@@ -476,9 +493,15 @@ func tableReading(t *testing.T, out string, tableLine *regexp.Regexp) (percent, 
 	t.Helper()
 	line := tableLine.FindStringSubmatch(out)
 	require.NotNil(t, line, "no table line with a bar:\n%s", out)
+	return line[1], rowsLine(t, out)
+}
+
+// rowsLine is a rendered table's rows line.
+func rowsLine(t *testing.T, out string) string {
+	t.Helper()
 	row := rolledRowLine.FindStringSubmatch(out)
 	require.NotNil(t, row, "no rows line:\n%s", out)
-	return line[1], strings.TrimSpace(row[1])
+	return strings.TrimSpace(row[1])
 }
 
 // A database sharded one schema per target keeps `orders` in `orders_0`,

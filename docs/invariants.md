@@ -2038,7 +2038,7 @@ along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows
 `AcrossTargetsPercent`, `TableChangeKeys`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
 `ThrottleAcrossTargets` in `pkg/presentation`; a stored task's row, which `api.StoredTableProgress` builds for both surfaces
 and `templates.TableProgressFromResponse` converts for the PR comment; and whether the table keeps its bar or reads as its halt,
-the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
+the halt's label, whether any target began the table, and how far a stopped table got across its targets, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
 (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
 `TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`,
@@ -2422,7 +2422,9 @@ plan itself re-plans against its own live schema and judges the apply on that ve
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for MySQL the engine's refusal checks, including
 the judgement that a statement on a table the online copy refuses requires a copy, in
 `judgeStatement` in `pkg/engine/spirit/direct.go`, run by both the plan and the apply's
-routing; for PostgreSQL the
+routing, and the check of the privileges a new table needs, such as `REFERENCES` for its foreign
+keys, in `recordPrivileges` in the same file, which the apply repeats before it creates any table
+(`requirePrivileges` in `pkg/engine/spirit/execution.go`); for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
 table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals and
 the blocked changes recorded for files a planner refuses as written in
@@ -2592,7 +2594,7 @@ resolver identity assertions (`pkg/inventory/overrides.go`), discovery scoped to
 configured inventory environment (`pkg/etre/resolver.go`), rollout member selection
 (`pkg/api/rollout_member_selector.go`, `applyTargets` in `pkg/api/plan_handlers.go`), the PostgreSQL
 apply's check that planned DDL names the schema it targets (`pkg/engine/postgres/apply.go`, and
-`validateEnumValueAdd` in `pkg/engine/postgres/enum_type_apply.go` for an enum label addition), and
+`validateEnumTypeStep` in `pkg/engine/postgres/enum_type_apply.go` for an enum type step), and
 source policy (`pkg/webhook/schema_source_policy.go`).
 
 ### AZ-2: Authorization fails closed at every tier
@@ -2833,6 +2835,35 @@ handler's own App client (`pkg/webhook/delivery_poll.go`); `TestUnsignedDelivery
 (`pkg/webhook/unsigned_delivery_test.go`), `TestHandlePolledDelivery_KeepsTheAppOwnershipCheck`
 (`pkg/webhook/polled_delivery_test.go`).
 
+### AZ-14: An apply is queued only after its plan's source is checked
+
+A plan made from a pull request records the repository, pull request, and schema path it came
+from, and server config says which sources may change each database. A request that queues an
+apply carries none of that. The apply reads the source back off the stored plan and checks it
+against the config as it stands when the apply is queued, so a repository taken off a database's
+allowed list after the plan was made can no longer apply it. Config that cannot answer the
+question, whether the server has no config or has none for the database, is a refusal and never a
+pass. A plan with no recorded source was made directly through the API rather than discovered from
+a pull request, so it has no source to check and stays governed by its route's authorization (AZ-2,
+AZ-4).
+
+Every request that queues an apply reaches the check, because `ExecuteApply` is the only way to
+queue one on a request's behalf and it runs the check first. `EnqueueAuthorizedApply` skips the
+check, for a host that has authorized its own callers, and so it is never reachable from a request:
+no HTTP handler and no webhook handler calls it, nothing else in this repository does, and no route
+reaches the code that stores an apply except through `ExecuteApply`. *Breaks if violated:* an apply
+runs against a database from a source the operator stopped allowing for it. *Enforced:*
+`ExecuteApply` and `authorizeStoredPlanSource` (`pkg/api/plan_handlers.go`), which call
+`ServerConfig.AuthorizePlanSource` (`pkg/api/source_policy.go`), reached from `POST /api/apply`
+(`handleApply`) and from the webhook's apply and rollback commands (`pkg/webhook/apply_execute.go`,
+`pkg/webhook/rollback.go`); `TestNoRouteQueuesAnApplyWithoutSourcePolicy` follows calls from every
+route in the table and fails on a path to the queue that avoids `ExecuteApply`, and on a new
+function that stores an apply; `TestEnqueueAuthorizedApplyHasNoInRepositoryCaller` fails on any
+caller of `EnqueueAuthorizedApply` that is not allowlisted with its reason;
+`TestHTTPApplyRefusesAPlanWhoseSourceTheServerNoLongerAllows` drives `POST /api/apply` against a
+plan whose repository the config does not allow (all in
+`pkg/api/apply_source_policy_guard_test.go`).
+
 ## Structural enforcement
 
 The strongest invariants are enforced by structure, so regressions fail CI instead of review:
@@ -2842,6 +2873,10 @@ The strongest invariants are enforced by structure, so regressions fail CI inste
   recovery arm (ST-8).
 - **Route-table sweep.** Every mutating endpoint requires a denial fixture proving its
   handler-level authorization check (AZ-2).
+- **Source policy coverage.** A call-graph test follows calls from every route in the table and
+  fails on any path that reaches the code storing an apply without passing through `ExecuteApply`,
+  where source policy is checked. A second test fails on any caller of `EnqueueAuthorizedApply`,
+  which skips that check (AZ-14).
 - **Change gate coverage.** A call-graph test fails on any path that creates an apply or records a
   start or cutover without running the change gates (AZ-10).
 - **Engine conformance.** Engines run a shared conformance kit, and an engine that cannot
