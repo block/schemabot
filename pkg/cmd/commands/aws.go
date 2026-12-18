@@ -308,16 +308,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 
-	profileFlag := " --profile " + setup.Profile
-	if madeDefault {
-		profileFlag = ""
-	}
-	_, _ = fmt.Fprintf(out, "\n  %s %s  %s\n", style.green.Render("✓"), style.bold.Render("SchemaBot is running"), style.blue.Render(outputs.URL))
-	profileNote := fmt.Sprintf("The CLI profile %q holds its URL and an API token", setup.Profile)
-	if madeDefault {
-		profileNote += ", and is your default profile"
-	}
-	_, _ = fmt.Fprintf(out, "    %s\n\n  Try it\n    %s\n", style.faint.Render(profileNote+"."), style.blue.Render(cliname.Name()+" databases"+profileFlag))
+	printAWSRunning(out, style, outputs.URL, setup.Profile, madeDefault)
 
 	// Connecting GitHub prints as it goes, so Terraform's output goes to the
 	// terminal there.
@@ -355,6 +346,21 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	_, _ = fmt.Fprintf(out, "\n  %s\n", style.faint.Render("Terraform folder: "+dir))
 	return nil
+}
+
+// printAWSRunning says where SchemaBot runs, which CLI profile reaches it,
+// and the first command to try.
+func printAWSRunning(out io.Writer, style awsStyles, url, profile string, madeDefault bool) {
+	profileFlag := " --profile " + profile
+	if madeDefault {
+		profileFlag = ""
+	}
+	_, _ = fmt.Fprintf(out, "\n  %s %s  %s\n", style.green.Render("✓"), style.bold.Render("SchemaBot is running"), style.blue.Render(url))
+	profileNote := fmt.Sprintf("The CLI profile %q holds its URL and an API token", profile)
+	if madeDefault {
+		profileNote += ", and is your default profile"
+	}
+	_, _ = fmt.Fprintf(out, "    %s\n\n  Try it\n    %s\n", style.faint.Render(profileNote+"."), style.blue.Render(cliname.Name()+" databases"+profileFlag))
 }
 
 // sources picks the module and image the setup runs. A release uses its own
