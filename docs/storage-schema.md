@@ -940,8 +940,11 @@ not tied to a shard holds an empty string rather than NULL.
 
 The name is the shard's own name, kept as the engine reports it: a Vitess key
 range such as `-80`, `80-` or `40-80`, or whatever name a Strata deployment
-gives its shards. SchemaBot treats it as plain text and looks a shard's row up by an
-exact, case-sensitive match. A blank name is never a shard: it means the row has none.
+gives its shards. SchemaBot treats it as plain text. Shard names that differ only
+by case are not supported: the progress write matches a shard's detail row
+exactly, but on MySQL storage the operation key that ties a work row to its
+apply operation compares without case. A blank name is never a shard: it means
+the row has none.
 A shard name cannot contain `/`, which separates the parts of an operation key.
 
 Two things write a non-blank `shard`.
@@ -953,7 +956,7 @@ Two things write a non-blank `shard`.
   and one task for each of that shard's planned changes to the table. Each
   task's `shard` is the shard part of that key, and the engine is told to do
   that shard's work and no other. This is the Strata shape. A plan narrowed with
-  `--shard` creates rows for the named shards only; the apply that finishes the
+  `--shard` creates rows for the named shards only. The apply that finishes the
   rollout creates the rest.
 - **A shard detail row, copied from engine progress.** For PlanetScale, the
   work row stays blank. While the apply runs, the process driving it reads each
@@ -979,7 +982,7 @@ table's work row holds the figures the engine reports for the whole table.
   work rows are rolled up into one row per keyspace table, with the shards listed
   under it, except for a table that runs as a single operation on the
   full-keyrange shard, named `-` (`state.FullKeyRangeShard` in
-  `pkg/state/shard_keys.go`); that table keeps its own work rows and has no shard
+  `pkg/state/shard_keys.go`). That table keeps its own work rows and has no shard
   list. For PlanetScale, only the path through `LocalClient.Progress` in
   `pkg/tern/local_client.go` loads the detail rows. It lists them as the table's
   `shards` and recomputes the table's rows, percent and ETA from them when it
