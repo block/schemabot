@@ -1085,26 +1085,10 @@ func (o *CommentObserver) resolveShardedPlan(apply *storage.Apply, ops []*storag
 	return o.shardedPlans.resolve(ctx, o.stor, apply, ops)
 }
 
-// formatTerminalSummaryComment renders the apply's terminal summary comment,
-// choosing the single- or multi-deployment layout by the apply's operation-row
-// count via formatApplySummaryComment. It loads the operation rows (as returned
-// by ListByApply) so a multi-deployment apply renders the aggregated summary;
-// a single operation (every apply today, until the fan-out lands) renders the
-// single-deployment summary byte-for-byte. A load failure falls back to the
-// single-deployment summary so a transient storage error never blocks the
-// terminal comment.
-func (o *CommentObserver) formatTerminalSummaryComment(apply *storage.Apply) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	ops, err := o.stor.ApplyOperations().ListByApply(ctx, o.applyID)
-	return o.summaryCommentFromOps(ctx, apply, ops, err, nil, o.shardsByTable(ctx, apply, ops))
-}
-
 // summaryCommentFromOps renders the terminal summary from already-loaded
-// operation rows, applying the same single-deployment fallback as
-// formatTerminalSummaryComment when the load failed. Callers that already hold
-// the operation set (e.g. OnTerminal) use this to avoid re-reading
-// apply_operations. A failed apply's summary carries the collapsed recent-logs
+// operation rows, choosing the single- or multi-deployment layout by their
+// count. When the load failed it renders the single-deployment layout, so a
+// transient storage error never blocks the terminal comment. A failed apply's summary carries the collapsed recent-logs
 // section, appended after whichever layout rendered, so triage data lands on
 // the PR without an extra operator step.
 func (o *CommentObserver) summaryCommentFromOps(ctx context.Context, apply *storage.Apply, ops []*storage.ApplyOperation, opsErr error, tasks []*storage.Task, shardsByTable map[string][]*storage.Task) string {

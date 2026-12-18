@@ -176,6 +176,7 @@ func showStoredPlan(endpoint, planID, environment string, outputJSON bool) error
 		writePlanBody(result.Plan, environment, false)
 	}
 	templates.WriteStoredRollbackRestores(result.Plan)
+	templates.WriteRollbackEmptyTables(result.Plan)
 	return nil
 }
 

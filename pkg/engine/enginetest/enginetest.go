@@ -163,18 +163,6 @@ var contractCases = []contractCase{
 	{name: CaseSkipRevertUnsupported, harnessField: "SkipRevertUnsupported", fixtureType: reflect.TypeFor[func(*testing.T) ControlFixture](), engineMethods: []string{"SkipRevert"}, run: runSkipRevertUnsupported},
 }
 
-// engineMethodExclusions documents the engine.Engine methods this suite
-// deliberately does not pin, keyed by method name with the reason. The suite
-// exists for the cross-engine error-typing contract the driver layer depends
-// on; behavior that is inherently engine-specific belongs to each engine's
-// own tests. A new engine.Engine method must either be pinned by a contract
-// case or carry a reason here — the completeness test fails it otherwise.
-var engineMethodExclusions = map[string]string{
-	"Name":  "identifier accessor with no backend behavior to pin",
-	"Plan":  "plan output is engine-specific; each engine's own tests pin it",
-	"Apply": "apply orchestration is engine-specific; each engine's own tests pin it",
-}
-
 // Run executes the engine contract suite against the harness. Every
 // registered case runs as a subtest; a case is either exercised by its
 // fixture or skipped with the harness's documented reason — a case with

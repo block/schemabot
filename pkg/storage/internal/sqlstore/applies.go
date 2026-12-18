@@ -959,12 +959,12 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 		INSERT INTO applies (
 			apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
-			state, error_message, options, attempt, expected_pending_plan_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			state, error_message, options, attempt, expected_pending_plan_id, started_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID),
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID), nullTimePtr(apply.StartedAt), nullTimePtr(apply.CompletedAt),
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {

@@ -7,13 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -35,12 +32,7 @@ func setupSynthesizedDispatchTest(t *testing.T, dbName, headSHA string) (*Handle
 	t.Helper()
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -227,11 +219,7 @@ func TestE2EReconcilerReplansOnceAfterRetentionDeletesObservedRetarget(t *testin
 			_, err = schemabotDB.ExecContext(ctx, "DELETE FROM settings WHERE setting_key = ?", prTargetObservationKey(repo, 1))
 			require.NoError(t, err)
 
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 			config := tc.config
 			if config == "" {
 				config = fmt.Sprintf("database: %s\ntype: mysql\n", tc.dbName)

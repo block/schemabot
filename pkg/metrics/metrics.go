@@ -2677,6 +2677,9 @@ const (
 	// MergeGateSourceSweep marks a request recorded by a consumer's sweep
 	// over recently completed applies that have no request.
 	MergeGateSourceSweep = "sweep"
+	// MergeGateSourceRestoreOnlyRollback marks a request recorded inline when
+	// a rollback whose only work was restoring tables is stored completed.
+	MergeGateSourceRestoreOnlyRollback = "restore_only_rollback"
 )
 
 // RecordMergeGateRecorded counts durable merge gate requests recorded
