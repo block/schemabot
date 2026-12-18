@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // gateRefusalEdit is one edit the fake GitHub accepted for a PR comment.
@@ -117,13 +119,62 @@ func TestE2EAutomaticApplyRefusedByAFreezeAnswersWithTheRefusalAlone(t *testing.
 
 	refusal := awaitCommentContaining(t, apply, "## ❄️ Apply Blocked by a Freeze\n")
 	assert.Contains(t, refusal, "incident 44")
-	// The refusal is the command's last word, so every comment it posted
-	// has been accepted by now.
-	apply.postedMu.Lock()
-	posted := slices.Clone(apply.postedComments)
-	apply.postedMu.Unlock()
+	// The refusal is the command's last word, so once the fake has accepted
+	// it, every comment the command posted has been accepted.
+	posted := awaitAcceptedComment(t, apply, "## ❄️ Apply Blocked by a Freeze\n")
 	require.Len(t, posted, 1, "the refusal is the command's only comment")
 	assert.Equal(t, refusal, posted[0].Body)
+
+	check := rolloutCheck(t, svc, dbName)
+	assert.Equal(t, "action_required", check.Conclusion, "the change the apply did not run keeps the check from passing")
+	assert.True(t, check.HasChanges)
+	requireNoApplies(t, svc, dbName)
+	requireNoApplyLock(t, svc, dbName)
+}
+
+// awaitAcceptedComment waits until the fake GitHub has accepted a comment
+// containing want, and returns every comment it has accepted by then. The
+// comments channel hears a post before the fake records it as accepted.
+func awaitAcceptedComment(t *testing.T, result *planFlowResult, want string) []postedComment {
+	t.Helper()
+	var posted []postedComment
+	require.Eventually(t, func() bool {
+		result.postedMu.Lock()
+		posted = slices.Clone(result.postedComments)
+		result.postedMu.Unlock()
+		return slices.ContainsFunc(posted, func(c postedComment) bool { return strings.Contains(c.Body, want) })
+	}, webhookIntegrationPollDeadline, 10*time.Millisecond, "no accepted comment contains %q", want)
+	return posted
+}
+
+// A freeze refusal is the apply command's answer, so when GitHub cannot take
+// it the delivery stays retryable, and the re-drive posts the refusal rather
+// than ending with no answer on the PR.
+func TestE2EAutomaticApplyRefusedByAFreezePostsTheRefusalAgainWhenGitHubCouldNotTakeIt(t *testing.T) {
+	dbName := "webhook_apply_frozen_redrive"
+	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
+		{name: "us", liveSchema: usersBaseSchema},
+	}, api.PlanIndependent)
+	freezeDatabase(t, svc, dbName, driftEnv, "incident 50")
+	refusalHeading := "## ❄️ Apply Blocked by a Freeze"
+	h, apply := newRolloutHandler(t, svc, dbName, map[string]string{"users.sql": usersWithEmailSchema},
+		func(_ *http.ServeMux, result *planFlowResult) {
+			result.FailCommentPostContaining.Store(&refusalHeading)
+		})
+	durable := CommandResult{Action: action.Apply, Environment: driftEnv, SuppressRetryComments: true}
+
+	retry, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, driftEnv, "", 12345, "mona", durable)
+	require.ErrorIs(t, err, errAnswerNotPosted)
+	assert.True(t, retry, "an answer GitHub failed to take keeps the delivery retryable")
+	awaitCommentContaining(t, apply, refusalHeading)
+
+	apply.FailCommentPostContaining.Store(nil)
+	retry, err = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, driftEnv, "", 12345, "mona", durable)
+	require.NoError(t, err)
+	assert.False(t, retry, "the refusal landed, so the delivery is done")
+	posted := awaitAcceptedComment(t, apply, refusalHeading)
+	require.Len(t, posted, 1, "the re-driven refusal is the command's only accepted comment")
+	assert.Contains(t, posted[0].Body, "incident 50")
 
 	requireNoApplies(t, svc, dbName)
 	requireNoApplyLock(t, svc, dbName)
