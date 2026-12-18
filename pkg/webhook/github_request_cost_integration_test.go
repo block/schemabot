@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // A pull request in a large repository edits hundreds of files outside any
@@ -71,6 +73,57 @@ func TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A PR changes the schema of two databases and also edits documentation files
+// outside any schema directory. Each database already has a passing result on
+// the head, so the unscoped aggregate fold is about to pass and first
+// discovers which databases the head changes. That discovery makes the same
+// GitHub requests when the PR edits one documentation file as when it edits
+// hundreds, so a monorepo's routine edits cannot multiply the requests every
+// fold makes (AV-15).
+func TestE2EAggregateFoldRequestsDoNotGrowWithNonSchemaFiles(t *testing.T) {
+	var few, many map[string]int
+	t.Run("one non-schema file", func(t *testing.T) {
+		few = githubRequestsToFoldAggregate(t, 1)
+	})
+	t.Run("many non-schema files", func(t *testing.T) {
+		many = githubRequestsToFoldAggregate(t, 250)
+	})
+	require.NotEmpty(t, few, "the fold made GitHub requests to count")
+	assert.Equal(t, 1, few["GET /repos/octocat/hello-world/pulls/1/files"], "the fold read the PR's changed files to discover its databases")
+	assert.Positive(t, few["GET /repos/octocat/hello-world/contents/orders/schemabot.yaml"], "the fold read the config of a database the PR changes")
+	assert.Equal(t, few, many, "GitHub requests by method and path, for one non-schema file vs many")
+}
+
+// githubRequestsToFoldAggregate folds the unscoped aggregate of a PR that
+// changes the schema of two databases, both with a passing result on the head,
+// and edits nonSchemaFiles documentation files in directories of their own. It
+// returns every GitHub request the fold made, counted by method and path.
+func githubRequestsToFoldAggregate(t *testing.T, nonSchemaFiles int) map[string]int {
+	t.Helper()
+	paths := slices.Clone(twoDatabasePRPaths)
+	for i := range nonSchemaFiles {
+		paths = append(paths, fmt.Sprintf("docs/guides/section%03d/internal/page.md", i))
+	}
+	store := &foldCheckStore{byPR: []*storage.Check{passingProductionRow("orders"), passingProductionRow("payments")}}
+
+	mux := http.NewServeMux()
+	requests := &githubRequestCounter{counts: make(map[string]int)}
+	server := httptest.NewServer(requests.wrap(defaultOpenPullRequest(mux)))
+	t.Cleanup(server.Close)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
+	h, installClient := newFoldHandlerOnClient(t, unscopedTwoDatabaseConfig(), store, client)
+	serveHeadSHA(t, mux, "abc123")
+	serveUnscopedPRInputs(t, mux, paths, twoDatabasePRConfigs)
+	serveCheckRunCreate(t, mux)
+
+	_, err := h.updateAggregateCheckOnce(t.Context(), installClient, "octocat/hello-world", 1, "abc123")
+	require.NoError(t, err)
+
+	require.Len(t, store.upserted, 1)
+	assert.Equal(t, checkConclusionSuccess, store.upserted[0].Conclusion, "the fold was about to pass, so it proved which databases the head changes")
+	return requests.snapshot()
 }
 
 // assertGitHubCostDoesNotGrow checks the requests a plan flow made for one
