@@ -131,6 +131,8 @@ github.com/block/pg-sprite v0.5.11 h1:FIkrIHO1DvEKt6/W55Yf7bys6mQ7p3/cqtzIuHXbfv
 github.com/block/pg-sprite v0.5.11/go.mod h1:2YYA73EkSI1BveAge3XWfocbfCf3ExMFUvKMW/Jz2vg=
 github.com/block/spirit v0.21.1-0.20261218004645-961df9432dc9 h1:1XzsKc+ACsmGdkboPAA8L8nbGAZIRW2K8xL/TTRGbe0=
 github.com/block/spirit v0.21.1-0.20261218004645-961df9432dc9/go.mod h1:KvNJ0KLqKgLuDFuL5kWo4RJNU7AOmho5MO2sb4AwCh4=
+github.com/block/spirit v0.21.1-0.20261218172555-a88de644aea0 h1:p9fG3DL/vl9hq/64ydJeGtWCYGcKTExIzEOto2zqv2c=
+github.com/block/spirit v0.21.1-0.20261218172555-a88de644aea0/go.mod h1:KvNJ0KLqKgLuDFuL5kWo4RJNU7AOmho5MO2sb4AwCh4=
 github.com/block/vitess v0.0.0-20261127151041-736af1367a3e h1:Pn0FrWRZb83JxBZcBiiuio04z/CIgRX1UDWZw+oQDBQ=
 github.com/block/vitess v0.0.0-20261127151041-736af1367a3e/go.mod h1:16jJQLcXZFKulnQzkHYvJBnbE7+AfQFgbeUdtp/mwns=
 github.com/bndr/gotabulate v1.1.2 h1:yC9izuZEphojb9r+KYL4W9IJKO/ceIO8HDwxMA24U4c=
