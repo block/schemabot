@@ -76,7 +76,7 @@ stops, and `stop` or `cancel` is accepted but never takes effect. Drivers
 hold each active apply and carry out every command on it, so when a driver is
 the broken part, the normal commands stop working too.
 
-### Rule out slow and paused first
+### Check that it is not just slow or paused
 
 - **A pause after a restart is normal.** When a pod stops, another pod
   claims its work once the lease goes stale, after about
