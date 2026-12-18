@@ -10703,11 +10703,12 @@ func TestClearObserverIfCurrent(t *testing.T) {
 	client.observers[1] = newReg
 	assert.False(t, client.clearObserverIfCurrent(1, oldReg),
 		"a replaced observer must not clear its replacement")
-	assert.Same(t, newObs, client.getObserver(1), "the replacement stays registered")
+	require.NotNil(t, client.currentRegistration(1), "the replacement stays registered")
+	assert.Same(t, newObs, client.currentRegistration(1).observer)
 
 	assert.True(t, client.clearObserverIfCurrent(1, newReg),
 		"the current observer clears itself")
-	assert.Nil(t, client.getObserver(1))
+	assert.Nil(t, client.currentRegistration(1))
 }
 
 // A superseded observer never publishes again — the new apply owner's observer
@@ -10733,7 +10734,7 @@ func TestObserverPollStopsForSupersededObserver(t *testing.T) {
 	client.SetObserver(applyID, obs)
 
 	require.Eventually(t, func() bool {
-		return client.getObserver(applyID) == nil
+		return client.currentRegistration(applyID) == nil
 	}, 5*time.Second, 10*time.Millisecond,
 		"the poll loop must unregister a superseded observer and stop")
 	assert.Zero(t, obs.progressCalls.Load(), "a superseded observer receives no further progress callbacks")
@@ -11051,7 +11052,7 @@ func TestObserverPollKeepsAnObserverRegisteredDuringTerminal(t *testing.T) {
 				"the resumed apply's observer must receive progress")
 
 			applies.setState(state.Apply.Completed)
-			require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+			require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 				5*time.Second, 10*time.Millisecond,
 				"the resumed apply's observer must receive its terminal update and then be cleared")
 			assert.Equal(t, int32(1), stopped.terminal.Load(), "the stopped observer's terminal update runs once")
@@ -11115,13 +11116,14 @@ func TestObserverPollHoldsTheStopBackFromAnObserverRegisteredWhileStopped(t *tes
 
 	waitForTicks(t, applies, 5)
 	assert.Equal(t, int32(0), resumed.terminal.Load(), "the resumed observer must not receive the earlier stop")
-	assert.Same(t, resumed, client.getObserver(applyID), "the resumed observer must stay registered")
+	require.NotNil(t, client.currentRegistration(applyID), "the resumed observer must stay registered")
+	assert.Same(t, resumed, client.currentRegistration(applyID).observer)
 
 	applies.setState(state.Apply.Running)
 	require.Eventually(t, func() bool { return resumed.progress.Load() > 0 },
 		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive progress")
 	applies.setState(state.Apply.Completed)
-	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive its terminal update and then be cleared")
 	assert.Equal(t, int32(1), stopped.terminal.Load())
 }
@@ -11143,7 +11145,7 @@ func TestObserverPollDeliversASecondStopAfterTheApplyResumes(t *testing.T) {
 		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive progress")
 
 	applies.setState(state.Apply.Stopped)
-	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond, "the second stop must reach the resumed observer before the grace ends")
 	// Clearing the observer ends the poll, so nothing can deliver it again.
 	assert.Equal(t, int32(1), stopped.terminal.Load())
@@ -11162,7 +11164,7 @@ func TestObserverPollDeliversTheStopOnceTheHandoffGracePasses(t *testing.T) {
 	client.SetObserver(applyID, resumed)
 	close(stopped.release)
 
-	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond, "the observer of a start that never resumed must receive the stop and be cleared")
 }
 
@@ -11183,7 +11185,7 @@ func TestObserverPollKeepsAReplacementWhenTheTerminalUpdatePanics(t *testing.T) 
 	require.Eventually(t, func() bool { return resumed.progress.Load() > 0 },
 		5*time.Second, 10*time.Millisecond, "the replacement must be polled after the panic")
 	applies.setState(state.Apply.Completed)
-	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond)
 }
 
@@ -11197,7 +11199,7 @@ func TestObserverPollTreatsAReattachedObserverAsTheSameRegistration(t *testing.T
 	client.SetObserver(applyID, stopped)
 	close(stopped.release)
 
-	require.Eventually(t, func() bool { return client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond, "the observer is cleared after its terminal update")
 	waitForTicks(t, applies, 0)
 	assert.Equal(t, int32(1), stopped.terminal.Load())

@@ -449,6 +449,12 @@ SchemaBot listens to these GitHub `pull_request` webhook actions:
 
 Other `pull_request` actions are ignored by the check-run lifecycle.
 
+GitHub never resends a webhook that failed, so a lost `pull_request` delivery
+would leave a head with no check. SchemaBot stores each delivery before it acts
+on it, recovers a lost push from the `check_suite` delivery sent beside it, and
+scans open PRs for heads no delivery planned. See
+[Webhook recovery](webhook-recovery.md).
+
 ### Merge Queue Events
 
 When a repository uses a GitHub merge queue, branch protection re-evaluates the
@@ -992,7 +998,9 @@ backfill for PRs that predate check enablement. Per open PR it reports heads
 whose expected SchemaBot Check Run is missing and (outside `--dry-run`)
 recreates each by replaying the auto-plan flow server-side. Check Runs that
 exist but never completed are reported for investigation, never acted on — an
-uncompleted run can belong to a genuinely in-flight apply.
+uncompleted run can belong to a genuinely in-flight apply. The automatic layers
+that run before an operator needs this command, and a runbook for it, are in
+[Webhook recovery](webhook-recovery.md#running-checks-backfill).
 
 A PR that changes managed schema needs a plan to recreate its check, and a
 plan reads every changed database's schema once per environment. Without

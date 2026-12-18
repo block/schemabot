@@ -2236,30 +2236,9 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		if t.TableName == "" {
 			continue
 		}
-		row := TableProgressData{
-			TableName:       t.TableName,
-			Namespace:       t.Keyspace,
-			DDL:             t.DDL,
-			Status:          shownStatuses[i],
-			RowsCopied:      t.RowsCopied,
-			RowsTotal:       t.RowsTotal,
-			PercentComplete: int(t.PercentComplete),
-			ETASeconds:      t.ETASeconds,
-			IsInstant:       t.IsInstant,
-			ChangeType:      t.ChangeType,
-			EstimatedBytes:  t.EstimatedBytes,
-			EstimatedRows:   t.EstimatedRows,
-
-			RowsTotalPlanned:    t.RowsTotalPlanned,
-			ChecksumRowsChecked: t.ChecksumRowsChecked,
-			ChecksumRowsTotal:   t.ChecksumRowsTotal,
-			Throttled:           t.Throttled,
-			ThrottleReason:      t.ThrottleReason,
-			ConstraintsRemoved:  t.ConstraintsRemoved,
-			Shards:              shardProgressFromResponse(t.Shards),
-			PlannedShards:       int(t.PlannedShards),
-			Started:             t.StartedAt != "",
-		}
+		row := TableProgressFromResponse(t)
+		row.Status = shownStatuses[i]
+		row.Shards = shardProgressFromResponse(t.Shards)
 		rows, err := RowsPerStatement(resp.DatabaseType, t.TableName, row)
 		if err != nil {
 			slog.Warn("progress comment renders a table as one row: its DDL could not be read as one row per statement",

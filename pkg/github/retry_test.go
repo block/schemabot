@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,6 +53,12 @@ func TestIsGitHubUnavailableClassification(t *testing.T) {
 		{name: "connection dropped before the answer", err: &url.Error{Op: "Get", URL: "https://api.github.com/repos/o/r/pulls/1", Err: io.EOF}, want: true},
 		{name: "answer cut off partway", err: fmt.Errorf("decode response: %w", io.ErrUnexpectedEOF), want: true},
 		{name: "plain error", err: errors.New("something else"), want: false},
+		{name: "HTTP/2 connection closed after an unanswered ping", err: fmt.Errorf("read body: %w", errors.New("http2: client connection lost")), want: true},
+		{name: "HTTP/2 stream refused, joined with another error", err: errors.Join(errors.New("close body"), errors.New("stream error: stream ID 3; REFUSED_STREAM; received from peer")), want: true},
+		{name: "HTTP/2 stream refused, joined after a protocol error reset", err: errors.Join(errors.New("stream error: stream ID 3; PROTOCOL_ERROR; received from peer"), errors.New("stream error: stream ID 5; REFUSED_STREAM; received from peer")), want: true},
+		{name: "HTTP/2 stream reset for a protocol error", err: errors.New("stream error: stream ID 3; PROTOCOL_ERROR; received from peer"), want: false},
+		{name: "HTTP/2 stream reset raised by the transport", err: errors.New("stream error: stream ID 3; INTERNAL_ERROR"), want: false},
+		{name: "HTTP/2 graceful shutdown then close", err: errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=3, ErrCode=NO_ERROR, debug=""`), want: true},
 	}
 
 	for _, tt := range tests {

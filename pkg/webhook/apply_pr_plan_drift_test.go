@@ -20,7 +20,7 @@ import (
 // the same way. A plan whose comment never posted is one nobody saw, and a
 // rollout member's plan is not one the PR's comment shows on its own, so
 // neither counts.
-func TestShowsTheSameChangeAs(t *testing.T) {
+func TestShowsTheSameChangeAtHead(t *testing.T) {
 	current := &storage.Plan{
 		ID: 20, PlanIdentifier: "plan_apply", HeadSHA: "abc123",
 		Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
@@ -40,7 +40,7 @@ func TestShowsTheSameChangeAs(t *testing.T) {
 		return &plan
 	}
 
-	assert.True(t, showsTheSameChangeAs(earlier(nil), current))
+	assert.True(t, showsTheSameChangeAtHead(earlier(nil), current, current.HeadSHA))
 	for name, edit := range map[string]func(*storage.Plan){
 		"the same plan":          func(p *storage.Plan) { p.PlanIdentifier = current.PlanIdentifier },
 		"never posted":           func(p *storage.Plan) { p.PostingAt, p.ShownAt = nil, nil },
@@ -55,16 +55,16 @@ func TestShowsTheSameChangeAs(t *testing.T) {
 		"another target":         func(p *storage.Plan) { p.Target = "orders-replica" },
 		"narrowed to one member": func(p *storage.Plan) { p.NarrowedTo = "default/orders-primary" },
 	} {
-		assert.False(t, showsTheSameChangeAs(earlier(edit), current), name)
+		assert.False(t, showsTheSameChangeAtHead(earlier(edit), current, current.HeadSHA), name)
 	}
 
 	noHead := *current
 	noHead.HeadSHA = ""
-	assert.False(t, showsTheSameChangeAs(earlier(func(p *storage.Plan) { p.HeadSHA = "" }), &noHead),
+	assert.False(t, showsTheSameChangeAtHead(earlier(func(p *storage.Plan) { p.HeadSHA = "" }), &noHead, noHead.HeadSHA),
 		"two plans with no head are not known to show the same change")
 
 	unrecorded := earlier(func(p *storage.Plan) { p.ShownAt = nil })
-	assert.True(t, showsTheSameChangeAs(unrecorded, current),
+	assert.True(t, showsTheSameChangeAtHead(unrecorded, current, current.HeadSHA),
 		"a plan whose comment began posting counts even when its post was never recorded")
 	assert.True(t, publicationUnrecorded(unrecorded))
 	assert.False(t, publicationUnrecorded(earlier(nil)))
@@ -75,7 +75,7 @@ func TestShowsTheSameChangeAs(t *testing.T) {
 // so does a plan narrowed to the same shards or to more of them. A plan
 // narrowed to other shards does not show the apply's work, and a plan narrowed
 // to some shards does not show the work of an apply of every shard.
-func TestShowsTheSameChangeAsComparesTheShardsTheApplyRuns(t *testing.T) {
+func TestShowsTheSameChangeAtHeadComparesTheShardsTheApplyRuns(t *testing.T) {
 	plan := func(id int64, shards ...string) *storage.Plan {
 		postingAt := time.Date(2026, 11, 30, 1, 40, 59, 0, time.UTC)
 		return &storage.Plan{
@@ -87,11 +87,11 @@ func TestShowsTheSameChangeAsComparesTheShardsTheApplyRuns(t *testing.T) {
 	}
 	narrowed := plan(20, "-80")
 
-	assert.True(t, showsTheSameChangeAs(plan(10), narrowed), "the plan of every shard shows shard -80")
-	assert.True(t, showsTheSameChangeAs(plan(10, "-80"), narrowed), "a plan narrowed the same way")
-	assert.True(t, showsTheSameChangeAs(plan(10, "-80", "80-"), narrowed), "a plan narrowed to more shards shows -80 too")
-	assert.False(t, showsTheSameChangeAs(plan(10, "80-"), narrowed), "a plan of shard 80- does not show -80")
-	assert.False(t, showsTheSameChangeAs(plan(10, "-80"), plan(20)), "a plan of shard -80 does not show every shard")
+	assert.True(t, showsTheSameChangeAtHead(plan(10), narrowed, narrowed.HeadSHA), "the plan of every shard shows shard -80")
+	assert.True(t, showsTheSameChangeAtHead(plan(10, "-80"), narrowed, narrowed.HeadSHA), "a plan narrowed the same way")
+	assert.True(t, showsTheSameChangeAtHead(plan(10, "-80", "80-"), narrowed, narrowed.HeadSHA), "a plan narrowed to more shards shows -80 too")
+	assert.False(t, showsTheSameChangeAtHead(plan(10, "80-"), narrowed, narrowed.HeadSHA), "a plan of shard 80- does not show -80")
+	assert.False(t, showsTheSameChangeAtHead(plan(10, "-80"), plan(20), "abc123"), "a plan of shard -80 does not show every shard")
 }
 
 // Two plans of one head can post their comments in the other order from the

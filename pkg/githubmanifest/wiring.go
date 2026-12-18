@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 )
 
 // orgPermissions are the permissions in Permissions that GitHub grants
@@ -79,7 +79,7 @@ func CheckRepo(ctx context.Context, apiURL *url.URL, saved Saved, fullName strin
 	if err != nil {
 		return RepoAccess{}, err
 	}
-	inst, resp, err := client.Apps.FindRepositoryInstallation(ctx, owner, name)
+	inst, resp, err := client.Apps.GetRepositoryInstallation(ctx, owner, name)
 	switch {
 	case resp != nil && resp.StatusCode == http.StatusNotFound:
 		return RepoAccess{
@@ -169,9 +169,9 @@ func AccountInstallation(ctx context.Context, apiURL *url.URL, saved Saved, acco
 	if err != nil {
 		return Installation{}, false, err
 	}
-	find := client.Apps.FindUserInstallation
+	find := client.Apps.GetUserInstallation
 	if saved.App.OwnerIsOrg {
-		find = client.Apps.FindOrganizationInstallation
+		find = client.Apps.GetOrganizationInstallation
 	}
 	got, resp, err := find(ctx, account)
 	switch {

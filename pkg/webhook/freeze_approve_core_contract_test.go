@@ -12,7 +12,7 @@ import (
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -452,7 +452,7 @@ func TestPostTerminalAnswerDispositionByPostFailure(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			client := gh.NewClient(&http.Client{Transport: refusingTransport{err: tc.postErr}})
+			client := newGitHubClient(t, gh.WithTransport(refusingTransport{err: tc.postErr}))
 			logger := testLogger()
 			h := &Handler{
 				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, logger)}),
