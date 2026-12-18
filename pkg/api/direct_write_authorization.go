@@ -59,9 +59,9 @@ type DirectWriteAuthorizationResult struct {
 
 // scopedWriteEnabled reports whether any caller outside the write groups can
 // pass the middleware write gate: a database opts into scoped direct write or
-// control, or freeze groups are configured. When false, the middleware write gate
-// (write groups only) is the whole decision and the handler-level check is a
-// pass-through, preserving the semantics of deployments that configure
+// control, or freeze groups are configured. When false, the middleware write
+// gate (write groups only) is the whole decision and the handler-level check
+// is a pass-through, preserving the semantics of deployments that configure
 // neither.
 func (c *ServerConfig) scopedWriteEnabled() bool {
 	if len(trimmedNonEmpty(c.Freeze.Groups)) > 0 {
@@ -103,13 +103,12 @@ func (c *ServerConfig) AuthorizeDirectWrite(user *auth.User, database, environme
 	return DirectWriteAuthorizationResult{Allowed: true, Reason: DirectWriteReasonScopedAllow, MatchedPrincipal: matched}
 }
 
-// AuthorizeDirectControl decides whether the caller may run a control
-// command (stop, start, cutover, cancel, release, revert, skip-revert)
-// against an apply on the given
-// database and environment. Everyone AuthorizeDirectWrite allows is allowed.
-// A member of the database's control groups is allowed too, in any of the
-// database's environments, but only with a verified identity: an unverified
-// caller's groups are only claimed.
+// AuthorizeDirectControl decides whether the caller may run a control command
+// (stop, start, cutover, cancel, release, revert, skip-revert) against an
+// apply on the given database and environment. Everyone AuthorizeDirectWrite
+// allows is allowed. A member of the database's control groups is allowed too,
+// in any of the database's environments, but only with a verified identity: an
+// unverified caller's groups are only claimed.
 func (c *ServerConfig) AuthorizeDirectControl(user *auth.User, verified bool, database, environment string) DirectWriteAuthorizationResult {
 	result := c.AuthorizeDirectWrite(user, database, environment)
 	if result.Allowed || user == nil {

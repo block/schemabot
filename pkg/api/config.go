@@ -1652,13 +1652,16 @@ type DatabaseConfig struct {
 
 	// ControlGroups are forwarded identity groups (see auth.forward_auth)
 	// whose members may run the control commands (stop, start, cutover,
-	// cancel, release, revert and skip-revert) from the direct API/CLI against this database only, in every
-	// environment the database has. These commands act on an apply that was
-	// already reviewed and approved, so the grant carries no plan or apply
-	// access and needs no auth.forward_auth.operator_environments entry.
-	// Members also get the read tier. The grant needs a verified identity, so
-	// the loopback break-glass lane never uses it. Requires auth type
-	// "forward_auth".
+	// cancel, release, revert and skip-revert) from the direct API/CLI
+	// against this database only, in every environment the database has.
+	// These commands act on an apply that was already reviewed and approved,
+	// so the grant carries no plan or apply access and needs no
+	// auth.forward_auth.operator_environments entry. Two of them still reach
+	// further than a stop: release lets a rollout paused after a failed
+	// deployment go on to its remaining deployments, and skip-revert gives up
+	// the revert window for good. Members also get the read tier. The grant
+	// needs a verified identity, so the loopback break-glass lane never uses
+	// it. Requires auth type "forward_auth".
 	//
 	// Like OperatorGroups, these are server-instance values owned by the
 	// platform operator, never repo-editable configuration.

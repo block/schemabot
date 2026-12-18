@@ -625,23 +625,21 @@ var knownDirectWriteAuthStatuses = map[string]bool{
 }
 
 var knownDirectWriteAuthReasons = map[string]bool{
-	"scoped_lane_disabled":    true,
-	"target_unresolved":       true,
-	"admin_allow":             true,
-	"scoped_allow":            true,
-	"missing_identity":        true,
-	"not_admin":               true,
-	"not_database_operator":   true,
-	"environment_not_allowed": true,
-	"missing_database_config": true,
-	"freeze_allow":            true,
-	"not_freeze_admin":        true,
-	"not_freeze_approver":     true,
-	"control_allow":           true,
-
+	"scoped_lane_disabled":        true,
+	"target_unresolved":           true,
+	"admin_allow":                 true,
+	"scoped_allow":                true,
+	"missing_identity":            true,
+	"not_admin":                   true,
+	"not_database_operator":       true,
+	"environment_not_allowed":     true,
+	"missing_database_config":     true,
+	"freeze_allow":                true,
+	"not_freeze_admin":            true,
+	"not_freeze_approver":         true,
+	"control_allow":               true,
 	"control_identity_unverified": true,
-
-	"unknown": true,
+	"unknown":                     true,
 }
 
 // RecordDirectWriteAuthorization increments the counter for per-database

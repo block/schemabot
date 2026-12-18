@@ -825,6 +825,11 @@ readers can. They cannot plan, apply, or roll back, and they cannot control
 another database's changes. Every change they control was already reviewed and
 applied, so the grant needs no `operator_environments` entry.
 
+Two of the commands reach further than a stop. `release` lets a rollout that
+paused after a failed deployment go on to its remaining deployments, which
+applies the reviewed DDL to more targets. `skip-revert` gives up the revert
+window for good. Grant `control_groups` to a team you trust with both.
+
 A group can be in both `operator_groups` and `control_groups`. It then plans
 and applies only in the `operator_environments`, and runs the control commands
 on the database's changes in every environment:
@@ -1086,8 +1091,10 @@ Use these counters to see which requests are allowed or denied. The
 
 Filter by `decision` and `reason` to investigate denials. For example,
 `decision=deny` with `reason=not_admin` on the API auth counter means callers
-lacked admin access. These are metric attributes; the query syntax depends on
-your monitoring system.
+lacked admin access. On the [control commands](#control-commands), a denial
+reports `reason=not_controller` instead: the caller is in no write group,
+operator group, or control group. These are metric attributes; the query
+syntax depends on your monitoring system.
 
 Use the matching server logs to investigate individual requests. Some
 requests are denied before SchemaBot knows the target database, so that

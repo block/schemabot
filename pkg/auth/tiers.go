@@ -16,11 +16,11 @@ const (
 	// list, history, and reading live schema (pull). Any valid token may use it.
 	TierRead Tier = iota
 	// TierWrite covers everything that stages or makes a change: plan, apply,
-	// locks, settings, and the control operations outside TierControl. It requires membership
-	// in a deployment write group, or in some database's operator groups — for
-	// operators the mutating handler then enforces the per-database and
-	// per-environment scope once the target resolves. General users go through
-	// the PR-comment workflow instead.
+	// locks, settings, and the control operations outside TierControl. It
+	// requires membership in a deployment write group, or in some database's
+	// operator groups — for operators the mutating handler then enforces the
+	// per-database and per-environment scope once the target resolves. General
+	// users go through the PR-comment workflow instead.
 	// Planning is included deliberately — running a plan stages a change against
 	// a specific database and reads its live schema, so it belongs to the change
 	// workflow, not open read access. Viewing existing plan results and reading a
@@ -28,10 +28,11 @@ const (
 	TierWrite
 	// TierControl covers the commands that act on an apply someone already
 	// reviewed and approved: stop, start, cutover, cancel, release, revert and
-	// skip-revert. They bring in no new DDL, so a database's control groups may run them without being able to
-	// plan or apply. Write groups and operator groups still reach them. Every
-	// check that asks whether a request mutates uses Mutates, so this tier is
-	// treated as a write everywhere a control group is not configured.
+	// skip-revert. They bring in no new DDL, so a database's control groups
+	// may run them without being able to plan or apply. Write groups and
+	// operator groups still reach them. Every check that asks whether a
+	// request mutates uses Mutates, so this tier is treated as a write
+	// everywhere a control group is not configured.
 	TierControl
 )
 
@@ -75,10 +76,11 @@ var controlPaths = map[string]bool{
 
 // TierForRequest classifies an API request into the access tier it requires.
 // GET/HEAD requests are read, the explicit read-only endpoints are read, POSTs
-// to the control endpoints are control, and everything else is write — so a newly added mutating-looking endpoint fails
-// closed (requires authorization) until it is classified here. Exported so the
-// route authorization sweep test enforces per-database scoping against the same
-// rule the middleware admits with.
+// to the control endpoints are control, and everything else is write — so a
+// newly added mutating-looking endpoint fails closed (requires authorization)
+// until it is classified here. Exported so the route authorization sweep test
+// enforces per-database scoping against the same rule the middleware admits
+// with.
 func TierForRequest(method, path string) Tier {
 	if readPaths[path] {
 		return TierRead

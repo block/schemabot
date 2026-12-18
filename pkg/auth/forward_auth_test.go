@@ -371,20 +371,28 @@ func TestForwardAuth_GatewayServiceCallerUnlistedDenied(t *testing.T) {
 
 func TestForwardAuth_GatewayServiceCallerWriteDenied(t *testing.T) {
 	// Service callers are read-only by design: even a listed caller is denied
-	// write-tier endpoints with an explicit read-only message, so an operator
-	// triaging the denial sees a policy decision, not a trust failure.
-	handler, captured := newForwardAuth(t, serviceCallerConfig())
+	// write-tier and control-tier endpoints with an explicit read-only
+	// message, so an operator triaging the denial sees a policy decision, not
+	// a trust failure. Configured control groups do not open the control tier
+	// to service callers.
+	cfg := serviceCallerConfig()
+	cfg.ControlGroups = []string{"payments-control"}
+	for _, path := range []string{"/api/plan", "/api/stop"} {
+		t.Run(path, func(t *testing.T) {
+			handler, captured := newForwardAuth(t, cfg)
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/plan", nil)
-	req.RemoteAddr = untrustedAddr
-	req.Header.Set("X-Forwarded-Client-Cert", "URI="+gatewaySVID)
-	req.Header.Set("X-Forwarded-Caller-Spiffe-Id", callerSVID)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, nil)
+			req.RemoteAddr = untrustedAddr
+			req.Header.Set("X-Forwarded-Client-Cert", "URI="+gatewaySVID)
+			req.Header.Set("X-Forwarded-Caller-Spiffe-Id", callerSVID)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
 
-	assert.Equal(t, http.StatusForbidden, rec.Code)
-	assert.Contains(t, rec.Body.String(), "read-only")
-	assert.Nil(t, captured.user)
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Contains(t, rec.Body.String(), "read-only")
+			assert.Nil(t, captured.user)
+		})
+	}
 }
 
 func TestForwardAuth_GatewayMissingCallerIdentityDenied(t *testing.T) {

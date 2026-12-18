@@ -807,14 +807,14 @@ func (s *Service) authorizeControlRequest(w http.ResponseWriter, r *http.Request
 }
 
 // decodeControlRequest decodes a control request (stop, start, cutover,
-// cancel, release, revert, skip-revert),
-// loads the apply record, authorizes the caller against the apply's database,
-// and returns a Tern client using the deployment stored on that apply. Control
-// operations are scoped by apply_id + environment; the database is derived
-// from storage so callers cannot target a different database than the one
-// originally planned — which is also why per-database authorization happens
-// here, after the target resolves, and not in the middleware. operation is the
-// control operation name, used for authorization decisions and metrics.
+// cancel, release, revert, skip-revert), loads the apply record, authorizes
+// the caller against the apply's database, and returns a Tern client using the
+// deployment stored on that apply. Control operations are scoped by apply_id +
+// environment; the database is derived from storage so callers cannot target a
+// different database than the one originally planned — which is also why
+// per-database authorization happens here, after the target resolves, and not
+// in the middleware. operation is the control operation name, used for
+// authorization decisions and metrics.
 func (s *Service) decodeControlRequest(w http.ResponseWriter, r *http.Request, operation string, dest any,
 	applyID, environment *string) (tern.Client, *storage.Apply, string, bool) {
 
