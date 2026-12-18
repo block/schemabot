@@ -36,6 +36,7 @@ type rollbackScenario struct {
 // TestRollbackComments renders the comments of an index applied in staging,
 // rolled back, and then dropped from the pull request.
 func TestRollbackComments(t *testing.T) {
+	pinClock(t)
 	demo := rollbackDemo()
 	writeComments(t, "rollback", map[string]any{"rollback": demo})
 

@@ -943,16 +943,18 @@ func TestMain(m *testing.M) {
 // runFixture runs the CLI command args name against the fixture listening on
 // the loopback endpoint args[1].
 func runFixture(args []string) {
-	endpoint := loopbackEndpoint(args[0], args[1])
 	var cmd interface {
 		Run(context.Context, *commands.Globals) error
 	}
 	switch args[0] {
 	case "rollback-fixture":
+		requireArgs(args, 2, 2)
 		cmd = &commands.RollbackCmd{ApplyID: "apply-example-85", Environment: "staging", Watch: true}
 	case "start-fixture":
+		requireArgs(args, 2, 2)
 		cmd = &commands.StartCmd{ControlFlags: commands.ControlFlags{ApplyID: rolloutApplyID, Environment: "production"}, Watch: true}
 	case "apply-fixture":
+		requireArgs(args, 3, 4)
 		apply := &commands.ApplyCmd{SchemaDir: args[2], Environment: "production", Watch: true, Output: commands.OutputFormatInteractive, LogHeartbeat: 10 * time.Second}
 		if len(args) == 4 {
 			apply.Target = args[3]
@@ -961,7 +963,15 @@ func runFixture(args []string) {
 	default:
 		panic("unknown fixture " + args[0])
 	}
-	must(cmd.Run(context.Background(), &commands.Globals{Endpoint: endpoint}))
+	must(cmd.Run(context.Background(), &commands.Globals{Endpoint: loopbackEndpoint(args[0], args[1])}))
+}
+
+// requireArgs panics unless the fixture got between least and most
+// arguments, its own name included.
+func requireArgs(args []string, least, most int) {
+	if len(args) < least || len(args) > most {
+		panic(fmt.Sprintf("%s takes %d to %d arguments, its name included, but got %d", args[0], least, most, len(args)))
+	}
 }
 
 // loopbackEndpoint is the fixture's endpoint, which must be a loopback HTTP

@@ -213,6 +213,7 @@ type scenario struct {
 // in parallel, narrowed to one target, stopped and started again, and
 // refused by a freeze.
 func TestMultiTargetComments(t *testing.T) {
+	pinClock(t)
 	// Every target copies in parallel and cuts over as soon as its own copy is
 	// done, so the smallest finishes first.
 	steps := [][]int{

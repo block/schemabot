@@ -5,15 +5,12 @@ The comments come from the production webhook templates
 authenticated gh; render-pr-multi-target-demo.cjs uses the committed output offline.
 """
 from pathlib import Path
-import json,re,runpy
+import json,runpy
 root=Path(__file__).resolve().parent.parent
 m=runpy.run_path(str(root/'scripts/render-pr-mockups.py'))
 cache={}
 raw=m['prdemo_comments']('TestRollbackComments','rollback')
 def render(body):
- # The templates stamp the current time; pin it so the output is reproducible.
- body=re.sub(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC','2026-09-01 10:00:00 UTC',body)
- body=re.sub(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z','2026-09-01T10:00:00Z',body)
  return m['render_markdown'](m['prepare'](body),cache)
 # Commands an operator types and the commit message stay plain text; every
 # other field is a comment.
