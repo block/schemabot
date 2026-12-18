@@ -200,7 +200,7 @@ func TestProgressOperationsCarryOperationKey(t *testing.T) {
 		},
 	}
 
-	responses, _ := progressOperationsFromRows(ops)
+	responses, _ := ProgressOperationsFromRows(ops)
 	require.Len(t, responses, 2)
 	assert.Equal(t, "commerce/-80/users", responses[0].OperationKey)
 	assert.Equal(t, "commerce/80-/users", responses[1].OperationKey)
@@ -229,7 +229,7 @@ func TestProgressOperationsCarryAlreadyConverged(t *testing.T) {
 		{ID: 2, Deployment: "primary", Target: "testapp-002", State: state.ApplyOperation.Completed},
 	}
 
-	responses, _ := progressOperationsFromRows(ops)
+	responses, _ := ProgressOperationsFromRows(ops)
 	require.Len(t, responses, 2)
 	assert.True(t, responses[0].AlreadyConverged)
 	assert.False(t, responses[1].AlreadyConverged)
@@ -251,7 +251,7 @@ func TestProgressOperationsCarryEndedBy(t *testing.T) {
 		{ID: 3, Deployment: "primary", OperationKey: "shop/80-/users", State: state.ApplyOperation.Failed, EndedByOperationID: 99},
 	}
 
-	responses, _ := progressOperationsFromRows(ops)
+	responses, _ := ProgressOperationsFromRows(ops)
 	require.Len(t, responses, 3)
 	assert.Nil(t, responses[0].EndedBy)
 	assert.Equal(t, &apitypes.ProgressOperationRef{Deployment: "primary", OperationKey: "shop/-40/users"}, responses[1].EndedBy)
@@ -272,7 +272,7 @@ func TestProgressOperationsCarryRolloutStep(t *testing.T) {
 		{ID: 2, Deployment: "primary", Target: "testapp-002", State: state.ApplyOperation.Pending},
 	}
 
-	responses, _ := progressOperationsFromRows(ops)
+	responses, _ := ProgressOperationsFromRows(ops)
 	require.Len(t, responses, 2)
 	assert.Equal(t, 2, responses[0].RolloutStep)
 	assert.Equal(t, 0, responses[1].RolloutStep)
@@ -296,7 +296,7 @@ func TestProgressAttributesEachTableToItsOperation(t *testing.T) {
 		{ID: 3, Deployment: "eu-west", Target: "orders-eu", State: state.Apply.Pending},
 	}
 
-	responses, operationByID := progressOperationsFromRows(ops)
+	responses, operationByID := ProgressOperationsFromRows(ops)
 	require.Len(t, responses, 3)
 	assert.Nil(t, responses[0].Metadata, "an operation that recorded no progress metadata carries none")
 	assert.Equal(t, map[string]string{
@@ -379,7 +379,7 @@ func TestProgressOperationsCarryTheirFirstTaskError(t *testing.T) {
 		{ApplyOperationID: new(int64(2)), TableName: "orders", ErrorMessage: "lock wait timeout exceeded"},
 		{ApplyOperationID: new(int64(3)), TableName: "orders"},
 	}
-	responses, _ := progressOperationsFromRows(ops)
+	responses, _ := ProgressOperationsFromRows(ops)
 
 	setProgressOperationErrors(responses, ops, tasks)
 

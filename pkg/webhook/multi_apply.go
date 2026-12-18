@@ -181,7 +181,7 @@ func deriveApplyPresentation(applyState string, ops []*storage.ApplyOperation, t
 	inputs := make([]presentation.Operation, 0, len(ops))
 	endedBy := endedByRefs(ops)
 	for _, op := range ops {
-		input := applyOperationToPresentation(op, released)
+		input := presentation.StoredOperation(op, released)
 		input.Error = op.FailureMessage(tasksByOp[op.ID])
 		input.Retrying = storage.TasksRetrying(tasksByOp[op.ID])
 		input.EndedBy = endedBy[op.ID]
@@ -215,39 +215,6 @@ func endedByRefs(ops []*storage.ApplyOperation) map[int64]*presentation.Operatio
 		refs[op.ID] = &presentation.OperationRef{Deployment: ended.Deployment, OperationKey: ended.OperationKey}
 	}
 	return refs
-}
-
-// applyOperationToPresentation maps one storage operation row to the neutral
-// presentation input, resolving the rollout-policy values at the boundary:
-// cutover_policy "barrier" becomes the Barrier flag and "parallel" becomes the
-// Parallel flag (the two are mutually exclusive), and on_failure becomes the
-// ContinueOnFailure flag — true only when on_failure is exactly "continue" — and
-// the PauseOnFailure flag — true only when it is exactly "pause". Any other value
-// leaves both false (halt), the safe default the claim predicate and the
-// aggregate projection also assume. released is the apply-level release latch: a
-// released pause behaves like continue, so the held siblings run degraded
-// instead of paused.
-func applyOperationToPresentation(op *storage.ApplyOperation, released bool) presentation.Operation {
-	// The row's key, kind and start come through the same mapping the stored
-	// derivation reads, so the header settles exactly as applies.state does.
-	rollout := op.RolloutOperation(released)
-	return presentation.Operation{
-		Deployment:        op.Deployment,
-		Target:            op.Target,
-		State:             op.State,
-		OperationKey:      rollout.OperationKey,
-		Work:              rollout.Work,
-		Finalizer:         rollout.Finalizer,
-		NeverStarted:      rollout.NeverStarted,
-		AlreadyConverged:  op.AlreadyConverged,
-		RolloutStep:       op.RolloutStep,
-		Barrier:           op.CutoverPolicy == storage.CutoverPolicyBarrier,
-		Parallel:          op.CutoverPolicy == storage.CutoverPolicyParallel,
-		ContinueOnFailure: op.OnFailure == storage.OnFailureContinue,
-		PauseOnFailure:    op.OnFailure == storage.OnFailurePause,
-		Released:          released,
-		Error:             op.ErrorMessage,
-	}
 }
 
 // buildDeploymentDetail builds the single-deployment comment data for one
