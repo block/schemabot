@@ -4987,12 +4987,6 @@ func (n *unsafeAttribution) noteFor(c UnsafeChangeData, finding string) string {
 	return "changed by open PRs " + ui.JoinWithAnd(refs)
 }
 
-// carriesNote reports whether any finding of a change carries an attribution
-// note.
-func (n *unsafeAttribution) carriesNote(c UnsafeChangeData) bool {
-	return slices.ContainsFunc(unsafeFindings(c), func(f string) bool { return n.noteFor(c, f) != "" })
-}
-
 // unsafeFindings is the findings of a change's unsafe reason, or one empty
 // finding when the reason lists none, so every change is matched at least
 // once.
