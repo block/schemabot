@@ -10426,12 +10426,12 @@ DROP TABLE `audit_log`;
 
 **🚨 To proceed with these destructive changes**:
 1. Deploy application code that no longer reads from or writes to the dropped table.
-2. Add `--allow-unsafe` to confirm 1 unsafe change on `audit_log`:
+2. Post this command to confirm 1 unsafe change on `audit_log`:
    ```
-   schemabot rollback-confirm -e staging
+   schemabot rollback-confirm -e staging --allow-unsafe
    ```
 
-The lock still pins this rollback plan, so the command above, with `--allow-unsafe`, confirms it.
+The lock still pins this rollback plan, so the command above confirms the plan shown here.
 
 To cancel, comment:
 ```

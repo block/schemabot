@@ -119,10 +119,10 @@ func TestRenderRollbackRestored_LockNotReleased(t *testing.T) {
 	assert.NotContains(t, rendered, "Lock released.")
 }
 
-// A rollback-confirm refused for an unsafe change confirms the same plan when
-// re-issued with --allow-unsafe, so the refusal lists the restore of refunds
-// and the empty creation of payouts that the re-issued command runs, ahead of
-// the unsafe statement.
+// A rollback-confirm refused for an unsafe change offers the command, with
+// --allow-unsafe, that confirms the same plan, so the refusal lists the restore
+// of refunds and the empty creation of payouts that the command runs first,
+// ahead of the unsafe statement.
 func TestRenderRollbackUnsafeChangesBlocked_ListsRestores(t *testing.T) {
 	rendered := RenderRollbackUnsafeChangesBlocked(PlanCommentData{
 		Database:     "testapp",
@@ -147,5 +147,5 @@ func TestRenderRollbackUnsafeChangesBlocked_ListsRestores(t *testing.T) {
 		"- `testapp.refunds` (`drop-7d3e9f`)\n"
 	assert.Contains(t, rendered, restores)
 	assert.Less(t, strings.Index(rendered, restores), strings.Index(rendered, "DROP COLUMN `nickname`"))
-	assert.Contains(t, rendered, "add `--allow-unsafe` to confirm 1 unsafe change on `users`:\n```\nschemabot rollback-confirm -e staging\n```")
+	assert.Contains(t, rendered, "post this command to confirm 1 unsafe change on `users`:\n```\nschemabot rollback-confirm -e staging --allow-unsafe\n```")
 }
