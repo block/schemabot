@@ -1516,9 +1516,8 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 	// afterward via updateApplyStateFromOperations.
 	marked, err := s.markOperationFromOwnResult(operationLeaseCtx, driverID, op)
 	if err != nil {
-		s.logger.Error("operator: failed to update apply_operation from its tasks; derived apply state not updated",
-			append(apply.LogAttrs(),
-				"driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "error", err)...)
+		s.logOperationResultNotRecorded(operationLeaseCtx, append(apply.LogAttrs(),
+			"driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment), err)
 		return claimSpent
 	}
 	if !marked {
@@ -1954,10 +1953,8 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 	// way: the drive failed its tasks with that reason.
 	marked, err := s.markOperationFromOwnResult(operationLeaseCtx, driverID, op)
 	if err != nil {
-		s.logger.Error("operator: failed to update apply_operation from its tasks; derived apply state not updated",
-			append(apply.LogAttrs(),
-				"driver", driverID, "apply_operation_id", op.ID,
-				"operation_deployment", op.Deployment, "error", err)...)
+		s.logOperationResultNotRecorded(operationLeaseCtx, append(apply.LogAttrs(),
+			"driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment), err)
 		return claimSpent
 	}
 	if !marked {
@@ -3333,6 +3330,20 @@ func (s *Service) failOperationWithoutTasks(opCtx, applyCtx context.Context, dri
 	// publishes the summary here; the gate on OperationCount keeps the single-op
 	// caller (which still publishes via its per-driver observer) unchanged.
 	s.publishTerminalSummaryIfWon(applyCtx, driverID, apply, result)
+}
+
+// logOperationResultNotRecorded logs a drive whose outcome could not be
+// written to its apply_operation row. Shutdown cancels the driver context,
+// which fails that write too; the claim is then handed back and the next
+// driver records the outcome, so the interrupted write is logged at info
+// rather than as a failure.
+func (s *Service) logOperationResultNotRecorded(ctx context.Context, attrs []any, err error) {
+	attrs = append(attrs, "error", err)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		s.logger.Info("operator: shutdown interrupted recording this apply_operation's result from its tasks; its claim is handed back and the next driver records it", attrs...)
+		return
+	}
+	s.logger.Error("operator: failed to update apply_operation from its tasks; derived apply state not updated", attrs...)
 }
 
 // settledDriveErrorAllowsOperationUpdate reports whether the drive proved the

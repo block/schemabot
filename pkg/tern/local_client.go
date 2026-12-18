@@ -4734,8 +4734,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 			}
 			settled, err := reads.settledControlRequests(ctx, c)
 			if err != nil {
-				c.logger.Error("progress: serving a task-less operation without its apply's settled control requests; a rejected command stays invisible to the accepting plane until the next poll",
-					append(scopedOp.LogAttrs(), "error", err)...)
+				c.logProgressWithoutSettledRequests(ctx, "progress: serving a task-less operation without its apply's settled control requests; a rejected command stays invisible to the accepting plane until the next poll", scopedOp.LogAttrs(), err)
 			}
 			return &ternv1.ProgressResponse{
 				State:                  storageStateToProto(scopedOp.State),
@@ -4766,8 +4765,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 			"apply_id", apply.ApplyIdentifier, "operation_count", len(ops), "state", apply.State)
 		settled, err := reads.settledControlRequests(ctx, c)
 		if err != nil {
-			c.logger.Error("progress: serving a task-less apply without its settled control requests; a rejected command stays invisible to the accepting plane until the next poll",
-				append(apply.LogAttrs(), "error", err)...)
+			c.logProgressWithoutSettledRequests(ctx, "progress: serving a task-less apply without its settled control requests; a rejected command stays invisible to the accepting plane until the next poll", apply.LogAttrs(), err)
 		}
 		return &ternv1.ProgressResponse{
 			State:                  storageStateToProto(apply.State),
@@ -5015,8 +5013,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		resp.ApplyId = apply.ApplyIdentifier
 		settled, err := reads.settledControlRequests(ctx, c)
 		if err != nil {
-			c.logger.Error("progress: serving an apply without its settled control requests; a rejected command stays invisible to the accepting plane until the next poll",
-				append(apply.LogAttrs(), "error", err)...)
+			c.logProgressWithoutSettledRequests(ctx, "progress: serving an apply without its settled control requests; a rejected command stays invisible to the accepting plane until the next poll", apply.LogAttrs(), err)
 		}
 		resp.SettledControlRequests = settled
 		if eng, err := engineNameToProto(apply.Engine); err != nil {
@@ -5200,6 +5197,19 @@ func (c *LocalClient) loadStoredShardsByTable(ctx context.Context, apply *storag
 		}
 	}
 	return byTable
+}
+
+// logProgressWithoutSettledRequests logs a progress response served without
+// the apply's settled control requests. When the caller hung up, gRPC
+// cancelled the read and the response is never delivered, so nothing was
+// withheld from anyone and the read is logged at debug.
+func (c *LocalClient) logProgressWithoutSettledRequests(ctx context.Context, msg string, attrs []any, err error) {
+	attrs = append(attrs, "error", err)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		c.logger.Debug(msg+": the caller hung up before the response was sent", attrs...)
+		return
+	}
+	c.logger.Error(msg, attrs...)
 }
 
 // settledControlRequests projects the apply's terminal control requests onto the
