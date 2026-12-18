@@ -14,9 +14,10 @@ import (
 // plane" heading of docs/embedding.md, up to the closing fence.
 var embeddingSketchBlock = regexp.MustCompile("(?s)### The minimum data plane\n.*?\n```go\n(.*?\n)```\n")
 
-// embeddingSketchCall matches a qualified name such as serve.Build or
+// embeddingSketchCall matches a chained call such as
+// srv.Service().StopClaiming, a qualified name such as serve.Build or
 // srv.RegisterGRPC, or a call to a local helper such as drainGRPC(.
-var embeddingSketchCall = regexp.MustCompile(`\b[a-z]\w*\.[A-Z]\w*|\b[a-z]\w*[A-Z]\w*\(`)
+var embeddingSketchCall = regexp.MustCompile(`\b[a-z]\w*\.[A-Z]\w*\(\)\.[A-Z]\w*|\b[a-z]\w*\.[A-Z]\w*|\b[a-z]\w*[A-Z]\w*\(`)
 
 // The sketch in docs/embedding.md lists the calls the program in
 // examples/embedded-data-plane makes, and `go build ./...` compiles that

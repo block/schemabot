@@ -144,10 +144,10 @@ rules:
 - **A passing contract suite.** Run `enginetest.Run` from `pkg/engine/enginetest` with your own
   `Harness`.
 
-The key you register under is the `type` of the database in config. It cannot be `mysql`,
-`vitess` or `postgres`, which have built-in engines, and it must be a type with a SQL dialect that
-SchemaBot can parse, or startup refuses it. In this release, `strata` is the one type that meets
-both limits. It is experimental, and `Build` refuses a config that uses it unless
+The key you register under is the `type` of the database in config. It must be a type with a SQL
+dialect that SchemaBot can parse, or startup refuses it. Registering under `mysql`, `vitess` or
+`postgres` does not replace the built-in engine: startup accepts it, but SchemaBot never calls
+that factory. In this release, `strata` is the one other type with a dialect SchemaBot parses. It is experimental, and `Build` refuses a config that uses it unless
 `experimental-strata-enabled` is `true`. See [Strata](strata-engine.md) and
 [Experimental integrations](configuration.md#experimental-integrations).
 
@@ -166,7 +166,7 @@ Three backends sit behind the one interface:
 | Etre (`etre.EtreResolver`) | An Etre entity registry records the clusters. Several `etre` blocks, each with a `database_type`, serve several engines from one data plane. |
 | Per-type router (`inventory.TypeRoutingResolver`) | One data plane serves several engines, and the request's database type picks the resolver. |
 
-`BuildResolver` fails closed, so a bad config stops startup and not the first request. It
+`TargetResolverConfig.BuildResolver` fails closed, so a bad config stops startup and not the first request. It
 requires exactly one discovery backend. The Etre keys are in
 [Etre inventory environment mapping](configuration.md#etre-inventory-environment-mapping) and
 [PostgreSQL Etre targets](configuration.md#postgresql-etre-targets).
@@ -182,7 +182,7 @@ than one, is a startup error.
 
 ### A resolver of your own
 
-`serve.Build` accepts no resolver as an option. `BuildResolver` is exported for a host that wants
+`serve.Build` accepts no resolver as an option. `TargetResolverConfig.BuildResolver` is exported for a host that wants
 the built-in resolvers outside `Build`. A host with an inventory they cannot express assembles the
 router itself:
 
