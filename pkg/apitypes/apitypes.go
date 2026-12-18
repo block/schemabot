@@ -1321,7 +1321,8 @@ const (
 	// quarantine, so no copy of it exists and none will.
 	RollbackEmptyCopyNeverMoved = "copy_never_moved"
 	// RollbackEmptyCopyUnconfirmed means the copy is not yet confirmed in
-	// quarantine. Planning the rollback again once it is restores the rows.
+	// quarantine. Planning the rollback again once it is restores the rows. It
+	// is given only when no other reason keeps the table out.
 	RollbackEmptyCopyUnconfirmed = "copy_unconfirmed"
 	// RollbackEmptyNameShared means the rollback also changes a table of the
 	// same name in another namespace, and restoring this one would hold that

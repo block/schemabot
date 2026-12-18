@@ -70,6 +70,16 @@ func ordersDrop(state storage.PendingDropTargetState) *applyDropRecords {
 	}
 }
 
+// shardedOrdersDrop is ordersDrop with one copy on each of two shards, in
+// the given states.
+func shardedOrdersDrop(first, second storage.PendingDropTargetState) *applyDropRecords {
+	drop := ordersDrop(first)
+	copied := *drop.targets[5][0]
+	copied.Target, copied.State = "payments-staging-target-2", second
+	drop.targets[5] = append(drop.targets[5], &copied)
+	return drop
+}
+
 // ordersDropSourcePlan is a source plan of a dbType database whose apply
 // dropped orders and added a column to users.
 func ordersDropSourcePlan(dbType string) *storage.Plan {
@@ -224,7 +234,9 @@ func TestRollbackPlanShowsRestoresReadsTheQuery(t *testing.T) {
 // coming back empty for that reason. Both tables are rolled back,
 // payments.orders without its rows. When the copy was already dropped, the
 // plan names that instead, since no copy is left that sharing the name holds
-// back.
+// back. When the copy is not yet confirmed in quarantine, the plan names the
+// shared name, since planning again once it is confirmed would still create
+// the table empty.
 func TestExecuteRollbackPlanCreatesADropWhoseNameChangesInAnotherNamespace(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -233,6 +245,7 @@ func TestExecuteRollbackPlanCreatesADropWhoseNameChangesInAnotherNamespace(t *te
 	}{
 		{name: "copy quarantined", copy: storage.PendingDropTargetQuarantined, reason: apitypes.RollbackEmptyNameShared},
 		{name: "copy dropped", copy: storage.PendingDropTargetDropped, reason: apitypes.RollbackEmptyCopyDropped},
+		{name: "copy not yet quarantined", copy: storage.PendingDropTargetExpected, reason: apitypes.RollbackEmptyNameShared},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := ordersDropSourcePlan(storage.DatabaseTypeMySQL)
@@ -277,7 +290,9 @@ func TestExecuteRollbackPlanCreatesADropWhoseNameChangesInAnotherNamespace(t *te
 
 // A dropped table comes back empty when its copy cannot be restored: the
 // copy was dropped for good, the table was dropped with no copy kept, or the
-// apply recorded no copy at all. The rollback keeps the CREATE TABLE, plans no
+// apply recorded no copy at all. When one shard's copy is gone and another's
+// is not yet confirmed, the plan names the copy that is gone, since waiting
+// for the other one restores nothing. The rollback keeps the CREATE TABLE, plans no
 // restore, and names the table as coming back empty with the reason, on MySQL
 // and PostgreSQL alike. The stored plan records it too, so a comment rebuilt
 // from storage after a restart still says the rows are lost.
@@ -292,6 +307,7 @@ func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
 		{name: "copy never moved", drops: ordersDrop(storage.PendingDropTargetNeverMoved), reason: apitypes.RollbackEmptyCopyNeverMoved},
 		{name: "copy not yet quarantined", drops: ordersDrop(storage.PendingDropTargetExpected), reason: apitypes.RollbackEmptyCopyUnconfirmed},
 		{name: "copy already restored", drops: ordersDrop(storage.PendingDropTargetRestored), reason: apitypes.RollbackEmptyCopyRestored},
+		{name: "one copy not yet quarantined and another never moved", drops: shardedOrdersDrop(storage.PendingDropTargetExpected, storage.PendingDropTargetNeverMoved), reason: apitypes.RollbackEmptyCopyNeverMoved},
 		{name: "no copy recorded", drops: &applyDropRecords{drops: ordersDrop(storage.PendingDropTargetQuarantined).drops}, reason: apitypes.RollbackEmptyNoCopy},
 		{name: "no drop recorded", drops: &applyDropRecords{}, reason: apitypes.RollbackEmptyNoCopy},
 	}
