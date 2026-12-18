@@ -2821,18 +2821,7 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 		// A rollback undoes a change, so the change gates never hold it. Only
 		// the webhook's pinned rollback is known to be one: the rollback
 		// option is the caller's to set.
-		gatedCtx, override, err := s.checkChangeGates(ctx, changeGateInput{
-			Checkpoint:  changeGateCheckpointStart,
-			Environment: req.Environment,
-			Deployments: s.changeGateDeployments(plan.Database, req.Environment, plan.Deployment, req.Target != ""),
-			Database:    plan.Database,
-			Repository:  plan.Repository,
-			Action:      storage.FreezeOverrideActionApply,
-			ResolveTargetID: func(ctx context.Context) (string, error) {
-				return s.applyOverrideTargetFor(ctx, plan, req)
-			},
-			Override: strings.TrimSpace(req.Override),
-		}, resolveCaller(ctx, req.Caller))
+		gatedCtx, override, err := s.checkChangeGates(ctx, s.applyChangeGateInput(plan, req), resolveCaller(ctx, req.Caller))
 		if err != nil {
 			recordApplyError("change gate", err)
 			return nil, 0, err
@@ -2875,6 +2864,56 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 		resp.FreezeOverride = req.freezeOverride.Identifier
 	}
 	return resp, storedApplyID, nil
+}
+
+// applyChangeGateInput is what the change gates decide on for an apply of
+// plan, before the apply is created.
+func (s *Service) applyChangeGateInput(plan *storage.Plan, req ApplyRequest) changeGateInput {
+	return changeGateInput{
+		Checkpoint:  changeGateCheckpointStart,
+		Environment: req.Environment,
+		Deployments: s.changeGateDeployments(plan.Database, req.Environment, plan.Deployment, req.Target != ""),
+		Database:    plan.Database,
+		Repository:  plan.Repository,
+		Action:      storage.FreezeOverrideActionApply,
+		ResolveTargetID: func(ctx context.Context) (string, error) {
+			return s.applyOverrideTargetFor(ctx, plan, req)
+		},
+		Override: strings.TrimSpace(req.Override),
+	}
+}
+
+// CheckApplyChangeGates asks the change gates about an apply of req before
+// the caller commits to it, so that a refusal can be the caller's whole
+// answer: a PR command refused by a freeze takes no lock and announces no
+// apply. It returns what ExecuteApply's gate would return now: nil when
+// nothing blocks the apply or an override would admit it,
+// *ChangeGateRefusedError when a gate refuses it, and
+// *ChangeGateUnavailableError when one could not decide. A refusal is the
+// apply's answer, so an override request the approval policy asks for is
+// recorded here. An admission is not: nothing is recorded, and ExecuteApply
+// runs the gates again and is the one that admits the apply (AZ-10), so a
+// freeze that starts in between still refuses it.
+func (s *Service) CheckApplyChangeGates(ctx context.Context, req ApplyRequest) error {
+	ctx, span := otel.Tracer("schemabot").Start(ctx, "CheckApplyChangeGates",
+		trace.WithAttributes(
+			attribute.String("plan_id", req.PlanID),
+			attribute.String("environment", req.Environment),
+		),
+	)
+	defer span.End()
+
+	plan, err := s.loadPlanForApply(ctx, span, req)
+	if err != nil {
+		return err
+	}
+	if isPinnedRollback(plan, req) {
+		return nil
+	}
+	in := s.applyChangeGateInput(plan, req)
+	in.Precheck = true
+	_, _, err = s.checkChangeGates(ctx, in, resolveCaller(ctx, req.Caller))
+	return err
 }
 
 // isPinnedRollback reports whether req is the webhook's pinned PR rollback of

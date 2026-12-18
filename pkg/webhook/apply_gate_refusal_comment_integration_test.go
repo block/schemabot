@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,15 +68,77 @@ func freezeDatabase(t *testing.T, svc *api.Service, dbName, environment, reason 
 	})
 }
 
-// An automatic apply posts its "Applying now" comment before the
-// change gates run, so a freeze that refuses the apply afterwards leaves that
-// comment promising a run that never happens. The refusal comment still posts,
-// the lock is released, and the earlier comment is edited to say it did not run.
-func TestE2EAutomaticApplyRefusedByAFreezeEditsItsComment(t *testing.T) {
-	dbName := "webhook_apply_frozen_edit"
+// freezeStartsAfterTheCheck hides the freezes in effect from the first look
+// at them, the check a PR apply makes before it takes the lock, the way a
+// planned freeze that starts while the apply is being announced is missed
+// there. The gate the apply passes at its dispatch is the next look, and sees
+// it.
+type freezeStartsAfterTheCheck struct {
+	storage.Storage
+	looked *atomic.Bool
+}
+
+func startFreezesAfterTheCheck(st storage.Storage) storage.Storage {
+	return freezeStartsAfterTheCheck{Storage: st, looked: &atomic.Bool{}}
+}
+
+func (s freezeStartsAfterTheCheck) Freezes() storage.FreezeStore {
+	return freezesUnseenAtTheCheck{FreezeStore: s.Storage.Freezes(), looked: s.looked}
+}
+
+type freezesUnseenAtTheCheck struct {
+	storage.FreezeStore
+	looked *atomic.Bool
+}
+
+func (f freezesUnseenAtTheCheck) ListInEffect(ctx context.Context, environment string) ([]*storage.EnvironmentFreeze, error) {
+	// The empty environment is the freeze metrics' look across every
+	// environment, not a change gate's.
+	if environment != "" && f.looked.CompareAndSwap(false, true) {
+		return nil, nil
+	}
+	return f.FreezeStore.ListInEffect(ctx, environment)
+}
+
+// A freeze in effect answers a PR apply with its refusal alone, as a held lock
+// answers with its own: the command takes no lock and posts no comment saying
+// the apply is running, so the PR never reads that an apply that never ran is
+// applying.
+func TestE2EAutomaticApplyRefusedByAFreezeAnswersWithTheRefusalAlone(t *testing.T) {
+	dbName := "webhook_apply_frozen_one_comment"
 	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
 		{name: "us", liveSchema: usersBaseSchema},
 	}, api.PlanIndependent)
+	freezeDatabase(t, svc, dbName, driftEnv, "incident 44")
+
+	apply := runRolloutWebhookWithFiles(t, svc, dbName,
+		buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot apply -e " + driftEnv, isPR: true}, nil),
+		map[string]string{"users.sql": usersWithEmailSchema})
+
+	refusal := awaitCommentContaining(t, apply, "## ❄️ Apply Blocked by a Freeze\n")
+	assert.Contains(t, refusal, "incident 44")
+	// The refusal is the command's last word, so every comment it posted
+	// has been accepted by now.
+	apply.postedMu.Lock()
+	posted := slices.Clone(apply.postedComments)
+	apply.postedMu.Unlock()
+	require.Len(t, posted, 1, "the refusal is the command's only comment")
+	assert.Equal(t, refusal, posted[0].Body)
+
+	requireNoApplies(t, svc, dbName)
+	requireNoApplyLock(t, svc, dbName)
+}
+
+// A freeze that starts after the apply's first look at the freezes, while the
+// apply is taking the lock and posting its "Applying now" comment, is caught
+// by the gate the apply passes at its dispatch. That comment then promises a
+// run that never happens, so the refusal comment still posts, the lock is
+// released, and the earlier comment is edited to say it did not run.
+func TestE2EAutomaticApplyRefusedByAFreezeEditsItsComment(t *testing.T) {
+	dbName := "webhook_apply_frozen_edit"
+	svc := setupE2ERolloutServiceWithStorage(t, dbName, []deploymentSpec{
+		{name: "us", liveSchema: usersBaseSchema},
+	}, api.PlanIndependent, startFreezesAfterTheCheck)
 	freezeDatabase(t, svc, dbName, driftEnv, "incident 45")
 
 	var edits <-chan gateRefusalEdit
@@ -104,14 +168,15 @@ func TestE2EAutomaticApplyRefusedByAFreezeEditsItsComment(t *testing.T) {
 	requireNoApplyLock(t, svc, dbName)
 }
 
-// The edited footer points at the refusal comment, so when that comment did not
+// When a freeze that started after the check refuses the apply, the edited
+// footer points at the refusal comment, so when that comment did not
 // post, the footer says why nothing ran and what to comment to see the reason,
 // rather than pointing at a comment that does not exist.
 func TestE2EAutomaticApplyRefusedByAFreezeNamesTheNextStepWhenTheRefusalDoesNotPost(t *testing.T) {
 	dbName := "webhook_apply_frozen_unposted"
-	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
+	svc := setupE2ERolloutServiceWithStorage(t, dbName, []deploymentSpec{
 		{name: "us", liveSchema: usersBaseSchema},
-	}, api.PlanIndependent)
+	}, api.PlanIndependent, startFreezesAfterTheCheck)
 	freezeDatabase(t, svc, dbName, driftEnv, "incident 48")
 
 	var edits <-chan gateRefusalEdit
@@ -162,7 +227,7 @@ func TestE2EAutomaticApplyRefusedByAFreezeMakesNoLockClaimWhenTheReleaseFails(t 
 	dbName := "webhook_apply_frozen_lock_held"
 	svc := setupE2ERolloutServiceWithStorage(t, dbName, []deploymentSpec{
 		{name: "us", liveSchema: usersBaseSchema},
-	}, api.PlanIndependent, func(st storage.Storage) storage.Storage { return refuseLockRelease{st} })
+	}, api.PlanIndependent, func(st storage.Storage) storage.Storage { return refuseLockRelease{startFreezesAfterTheCheck(st)} })
 	t.Cleanup(func() {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
@@ -192,9 +257,9 @@ func TestE2EAutomaticApplyRefusedByAFreezeMakesNoLockClaimWhenTheReleaseFails(t 
 // on. The refusal comment is posted and the lock is released regardless.
 func TestE2EAutomaticApplyRefusedByAFreezeSurvivesAFailedEdit(t *testing.T) {
 	dbName := "webhook_apply_frozen_edit_fails"
-	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
+	svc := setupE2ERolloutServiceWithStorage(t, dbName, []deploymentSpec{
 		{name: "us", liveSchema: usersBaseSchema},
-	}, api.PlanIndependent)
+	}, api.PlanIndependent, startFreezesAfterTheCheck)
 	freezeDatabase(t, svc, dbName, driftEnv, "incident 46")
 
 	var edits <-chan gateRefusalEdit

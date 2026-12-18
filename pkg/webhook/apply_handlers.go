@@ -591,6 +591,13 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
+	requester := api.PullRequestRequester{Login: requestedBy, Repository: repo, PullRequest: pr, Author: prInfo.User}
+	if blocked, gateErr := h.refuseApplyByChangeGate(ctx, requester, installationID, database, environment, planResp.PlanID, result); gateErr != nil {
+		return true, gateErr
+	} else if blocked {
+		return false, nil
+	}
+
 	// Acquire lock. PendingPlanID pins the confirmation plan this lock was
 	// posted with so apply-confirm can load the exact plan the human reviewed
 	// (not whatever happens to be newest in the plans table at confirm time).
@@ -903,6 +910,48 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return true, fmt.Errorf("apply command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
 			repo, pr, database, environment, context.Cause(parent))
 	}
+	return false, nil
+}
+
+// refuseApplyByChangeGate asks the change gates about an apply before it takes
+// the lock or posts its comment, so a freeze answers the command with its
+// refusal alone, as a held lock does, and the PR never reads that the apply is
+// running. A refusal is the command's answer. A gate that could not decide
+// stops the command too, before anything is held, and leaves it retryable.
+// Any other failure of the check is logged and the apply goes on: the gate in
+// ExecuteApply still decides whether the apply is admitted (AZ-10), and it
+// refuses a freeze that starts after this check.
+func (h *Handler) refuseApplyByChangeGate(ctx context.Context, requester api.PullRequestRequester, installationID int64, database, environment, planID string, result CommandResult) (blocked bool, err error) {
+	repo, pr, requestedBy := requester.Repository, requester.PullRequest, requester.Login
+	req := api.ApplyRequest{
+		PlanID:      planID,
+		Environment: environment,
+		Caller:      formatGitHubCaller(requestedBy, repo, pr),
+		Target:      result.Target,
+	}
+	if result.OverrideGiven {
+		req.Override = result.Override
+	}
+	// The requester executeApply records too, so an override request this
+	// check records names who asked for it on which PR.
+	gateErr := h.service.CheckApplyChangeGates(api.WithPullRequestOverrideRequester(ctx, requester), req)
+	if gateErr == nil {
+		return false, nil
+	}
+	attrs := []any{"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planID, "error", gateErr}
+	if _, refused := errors.AsType[*api.ChangeGateRefusedError](gateErr); refused {
+		h.logger.Info("apply refused by a change gate before it took the lock", attrs...)
+		h.postChangeGateRefusal(repo, pr, installationID, action.Apply, environment, requestedBy, gateErr)
+		return true, nil
+	}
+	if isChangeGateError(gateErr) {
+		h.logger.Error("apply stopped before it took the lock: a change gate could not decide; the command stays retryable", attrs...)
+		if !result.SuppressRetryComments {
+			h.postChangeGateRefusal(repo, pr, installationID, action.Apply, environment, requestedBy, gateErr)
+		}
+		return true, fmt.Errorf("apply command change gate check %s#%d: %w", repo, pr, gateErr)
+	}
+	h.logger.Warn("could not ask the change gates before taking the lock; the apply goes on, and its own change gate decides", attrs...)
 	return false, nil
 }
 
