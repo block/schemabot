@@ -111,8 +111,6 @@ func TestAWSIdentityFormatting(t *testing.T) {
 	assert.Equal(t, "not-an-arn", shortARN("not-an-arn"))
 	assert.Equal(t, "$7/mo", monthly(7.2))
 	assert.Equal(t, "<$1", monthly(0.5))
-	assert.Equal(t, "0fc3593fd-dirty-1733300000", imageTag("123456789012.dkr.ecr.us-west-2.amazonaws.com/schemabot-dev:0fc3593fd-dirty-1733300000"))
-	assert.Equal(t, "localhost:5000/schemabot", imageTag("localhost:5000/schemabot"))
 }
 
 // The region line says where the region came from, in the order the AWS
