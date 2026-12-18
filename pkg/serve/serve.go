@@ -2126,7 +2126,7 @@ func checkSuiteRecoveryOptions(logger *slog.Logger) []webhook.HandlerOption {
 // function. The local host injects its private-token authorizer separately and
 // rejects service authentication configuration before Build.
 func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *slog.Logger) (auth.Authorizer, error) {
-	return buildAuthorizer(ctx, cfg.Auth, cfg.PRCommandAuthorization.AdminTeams, cfg.ScopedWriteGroupUnion(), logger)
+	return buildAuthorizer(ctx, cfg.Auth, cfg.PRCommandAuthorization.AdminTeams, cfg.ScopedWriteGroupUnion(), cfg.ControlGroupUnion(), logger)
 }
 
 // buildAuthorizer selects the API authorizer from config. The default
@@ -2136,8 +2136,9 @@ func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *s
 // rather than silently disabling auth.
 // operatorGroups is the union of every database's operator_groups; forward-auth
 // admits its members to the write tier, with per-database enforcement in the
-// handlers.
-func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
+// handlers. controlGroups is the union of every database's control_groups;
+// forward-auth admits its members to the control tier only.
+func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups, controlGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
 	// Embedders can pass a config that never went through the config
 	// loader's validation. Validate it here, before choosing an
 	// authenticator, so a rule the loader enforces, such as tokens listed
@@ -2174,6 +2175,7 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 			"read_groups", len(fa.ReadGroups),
 			"write_groups", len(fa.WriteGroups),
 			"operator_groups", len(operatorGroups),
+			"control_groups", len(controlGroups),
 			"trusted_gateway_spiffe", len(fa.TrustedGatewaySPIFFE),
 			"read_service_spiffe", len(fa.ReadServiceSPIFFE),
 			"trusted_mesh_loopback_sources", len(fa.TrustedMeshLoopbackSources))
@@ -2186,6 +2188,7 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 			ReadGroups:                 fa.ReadGroups,
 			WriteGroups:                fa.WriteGroups,
 			OperatorGroups:             operatorGroups,
+			ControlGroups:              controlGroups,
 			TrustedGatewaySPIFFE:       fa.TrustedGatewaySPIFFE,
 			CallerSPIFFEHeader:         fa.CallerSPIFFEHeader,
 			ReadServiceSPIFFE:          fa.ReadServiceSPIFFE,
