@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -76,5 +77,22 @@ func TestPassingAggregateOutput(t *testing.T) {
 		title, summary := passingAggregateOutput(aggregateSentinel, unmanaged)
 		assert.Equal(t, "No schema changes managed by SchemaBot", title)
 		assert.Contains(t, summary, "SchemaBot does not manage in any environment")
+	})
+
+	// GitHub answers 422 to a Check Run whose text is over the limit, which
+	// would leave the PR with no passing check and no explanation.
+	t.Run("a PR declaring thousands of unmanaged configs stays under the Check Run limit", func(t *testing.T) {
+		many := make([]templates.UnmanagedSchemaConfigNoticeData, 2000)
+		for i := range many {
+			many[i] = templates.UnmanagedSchemaConfigNoticeData{
+				Database:   fmt.Sprintf("database_%04d", i),
+				SchemaPath: fmt.Sprintf("services/team_%04d/service_%04d/schema", i, i),
+			}
+		}
+
+		_, summary := passingAggregateOutput(aggregateSentinel, many)
+
+		assert.Less(t, len(summary), maxCheckRunTextLength)
+		assert.Contains(t, summary, "- and 1980 more\n")
 	})
 }
