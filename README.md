@@ -110,6 +110,7 @@ Start here:
 - [Building blocks](./docs/building-blocks.md): Use Spirit and pg-sprite on their own, without SchemaBot
 - [Configuration](./docs/configuration.md): Set things up for your environment
 - [Authentication](./docs/auth.md): Choose who can read and change your databases
+- [Embedding](./docs/embedding.md): Run SchemaBot as a Go library inside your own service
 
 Every other guide is in [docs/](./docs/). For the bigger picture, read the
 [vision](./docs/vision.md), the [safety invariants](./docs/invariants.md)

@@ -1279,6 +1279,8 @@ Used for: local development, self-hosted deployments, single-binary setups.
 
 Used for: distributed deployments where SchemaBot and the database engine run on different hosts.
 
+A service can also embed SchemaBot as a Go library and serve the data plane itself, with its own engine or target inventory. [Embedding SchemaBot](embedding.md) covers the entry points, the two routing layers, and which authorization checks stay on the control plane.
+
 **Identity resolution (`apply_identifier` vs `external_id`):**
 
 In gRPC mode, SchemaBot and Tern maintain separate storage with separate IDs. SchemaBot generates an `apply_identifier` for HTTP callers when it queues the apply. The operator later calls remote Tern, receives Tern's own apply ID, and stores that remote ID as `external_id`:

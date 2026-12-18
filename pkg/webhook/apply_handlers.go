@@ -19,14 +19,6 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// handleApplyCommand handles the "schemabot apply -e <env>" PR comment command.
-// It is the synchronous goSafe entry point: it runs applyCommandCore and
-// discards the durability disposition, which only a durable issue_comment
-// driver consumes.
-func (h *Handler) handleApplyCommand(repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.applyCommandCore(context.Background(), repo, pr, environment, databaseName, installationID, requestedBy, result)
-}
-
 // applyCommandCore generates a plan, acquires a lock, and applies automatically
 // unless safety rechecks require a manual confirmation. It returns a durability
 // disposition for the durable issue_comment driver:
@@ -58,10 +50,10 @@ func (h *Handler) handleApplyCommand(repo string, pr int, environment, databaseN
 // single terminal answer if the retry budget is exhausted.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while the durable driver
+// request path passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 //
-// The core logs each failure at its site, so the synchronous wrapper can discard
+// The core logs each failure at its site, so the request path can discard
 // the result without losing observability.
 func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel, client, err := h.commandBootstrap(parent, repo, installationID)
@@ -940,14 +932,6 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 	return false, nil
 }
 
-// handleApplyConfirmCommand handles the "schemabot apply-confirm -e <env>" PR comment command.
-// It is the synchronous goSafe entry point: it runs applyConfirmCommandCore and
-// discards the durability disposition, which only a durable issue_comment
-// driver consumes.
-func (h *Handler) handleApplyConfirmCommand(repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.applyConfirmCommandCore(context.Background(), repo, pr, environment, databaseName, installationID, requestedBy, result)
-}
-
 // applyConfirmCommandCore verifies lock ownership, re-plans for drift detection,
 // executes the apply, and watches progress. It returns a durability disposition
 // for the durable issue_comment driver:
@@ -985,7 +969,7 @@ func (h *Handler) handleApplyConfirmCommand(repo string, pr int, environment, da
 // single terminal answer if the retry budget is exhausted.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while the durable driver
+// request path passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 // The hand-off to executeApply is terminal unless executeApply reports that
 // the run was cancelled before the apply was dispatched: then it posted no
@@ -993,7 +977,7 @@ func (h *Handler) handleApplyConfirmCommand(repo string, pr int, environment, da
 // the command's answer. A cancel that lands after the apply was stored leaves
 // the outcome terminal, so the stored apply is not re-driven.
 //
-// The core logs each failure at its site, so the synchronous wrapper can discard
+// The core logs each failure at its site, so the request path can discard
 // the result without losing observability.
 func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel, client, err := h.commandBootstrap(parent, repo, installationID)
@@ -1396,14 +1380,6 @@ func applyCommandOptionsOf(result CommandResult) templates.ApplyCommandOptions {
 	}
 }
 
-// handleUnlockCommand handles the "schemabot unlock" PR comment command. It is
-// the synchronous goSafe entry point: it runs unlockCommandCore and discards
-// the durability disposition, which only a durable issue_comment driver
-// consumes.
-func (h *Handler) handleUnlockCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.unlockCommandCore(context.Background(), time.Now(), repo, pr, installationID, requestedBy, result)
-}
-
 // unlockRejectionError marks a deterministic unlock rejection: the message is
 // the command's answer, which the same input will always reproduce, so a
 // durable driver must not re-drive it. It renders the wrapped error verbatim
@@ -1481,8 +1457,8 @@ func isUnlockRejection(err error) bool {
 // redelivered command may release locks acquired after the original comment,
 // as long as they predate the redelivery. That is deliberate — Redeliver is
 // an operator action to re-run the command now, and the authorization and
-// active-apply gates re-evaluate against current state. The synchronous
-// wrapper passes time.Now().
+// active-apply gates re-evaluate against current state. The request
+// path passes time.Now().
 //
 // A terminal rejection is a per-delivery decision: it is deterministic for
 // the PR head this delivery read, and a later push can change the answer.
@@ -1500,12 +1476,12 @@ func isUnlockRejection(err error) bool {
 // single terminal answer if the retry budget is exhausted.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while the durable driver
+// request path passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 //
 // Every failure is logged where it is classified — by the core at its own
-// exits, and by the authorization gates for gate outcomes — so the synchronous
-// wrapper can discard the result without losing observability.
+// exits, and by the authorization gates for gate outcomes — so the request
+// path can discard the result without losing observability.
 func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, 30*time.Second)
 	defer cancel()

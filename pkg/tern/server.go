@@ -59,6 +59,8 @@ func WithStorageSchemaService(service StorageSchemaService) ServerOption {
 // plane sends here runs on one of these drivers, so the control plane refuses
 // a deferred apply that could never have all its operations here waiting at
 // once.
+//
+// Documented in docs/embedding.md (Resolve targets); update it in the same change.
 func WithDriverCapacity(servers storage.DriverPoolStore, maxDriversPerApply int) ServerOption {
 	return func(s *Server) {
 		s.driverCapacity = &driverCapacitySource{servers: servers, maxDriversPerApply: maxDriversPerApply}

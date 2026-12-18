@@ -2593,6 +2593,8 @@ func (e *applyPlanError) LogAttrs() []any {
 // invariants still apply: the plan must exist, match the requested
 // environment, and carry stored routing metadata, and storage still enforces
 // one active apply per target.
+//
+// Documented in docs/embedding.md (The authorization boundary); update it in the same change.
 func (s *Service) EnqueueAuthorizedApply(ctx context.Context, req ApplyRequest) (*apitypes.ApplyResponse, int64, error) {
 	ctx, span := otel.Tracer("schemabot").Start(ctx, "EnqueueAuthorizedApply",
 		trace.WithAttributes(
