@@ -42,11 +42,11 @@ func TestDatabaseScopedCommandOnUnconfiguredDatabaseAnswersFromRegistry(t *testi
 			h.handleMultiEnvPlan("octocat/hello-world", 1, "payments", tenant, 12345, "hubot", false, 0, true, 0, nil, prSchemaAdmission{})
 		}},
 		{"apply", func(h *Handler, tenant string) {
-			h.handleApplyCommand("octocat/hello-world", 1, "staging", "payments", 12345, "hubot",
+			_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "payments", 12345, "hubot",
 				CommandResult{Action: action.Apply, Tenant: tenant})
 		}},
 		{"apply-confirm", func(h *Handler, tenant string) {
-			h.handleApplyConfirmCommand("octocat/hello-world", 1, "staging", "payments", 12345, "hubot",
+			_, _ = h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "payments", 12345, "hubot",
 				CommandResult{Action: action.ApplyConfirm, Tenant: tenant})
 		}},
 	}
@@ -109,7 +109,7 @@ func TestAggregateLeaderDatabaseScopedCommandKeepsSearchingTheRepository(t *test
 			h.handleMultiEnvPlan("octocat/hello-world", 1, "payments", "", 12345, "hubot", false, 0, true, 0, nil, prSchemaAdmission{})
 		}},
 		{"apply", func(h *Handler) {
-			h.handleApplyCommand("octocat/hello-world", 1, "staging", "payments", 12345, "hubot",
+			_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "payments", 12345, "hubot",
 				CommandResult{Action: action.Apply})
 		}},
 	}

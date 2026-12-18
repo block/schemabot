@@ -386,12 +386,6 @@ func (h *Handler) withPullRequestOverrideRequester(ctx context.Context, client *
 	})
 }
 
-// handleStopCommand handles the "schemabot stop <apply-id> -e <env>" PR
-// comment command by recording durable stop intent for the operator owner.
-func (h *Handler) handleStopCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.stopCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
-}
-
 // stopCommandCore runs a stop command. Every PR control command core (stop,
 // cancel, start, release, cutover, skip-revert, revert) returns the same
 // disposition for a durable issue_comment driver:
@@ -416,10 +410,10 @@ func (h *Handler) handleStopCommand(repo string, pr int, installationID int64, r
 // terminal answer if the retry budget is exhausted.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while a durable driver
+// request path passes context.Background(), while a durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 //
-// Every failure is logged where it is classified, so the synchronous wrapper
+// Every failure is logged where it is classified, so the request path
 // can discard the result without losing observability.
 func (h *Handler) stopCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
@@ -452,12 +446,6 @@ func (h *Handler) stopCommandCore(parent context.Context, repo string, pr int, i
 		SkippedCount: resp.SkippedCount,
 	}))
 	return false, nil
-}
-
-// handleCancelCommand handles the "schemabot cancel <apply-id> -e <env>" PR
-// comment command by recording durable cancel intent for the operator owner.
-func (h *Handler) handleCancelCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.cancelCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
 }
 
 // cancelCommandCore runs a cancel command and returns its disposition for a
@@ -494,12 +482,6 @@ func (h *Handler) cancelCommandCore(parent context.Context, repo string, pr int,
 		SkippedCount:   resp.SkippedCount,
 	}))
 	return false, nil
-}
-
-// handleStartCommand handles the "schemabot start <apply-id> -e <env>" PR
-// comment command by recording durable start intent for the operator owner.
-func (h *Handler) handleStartCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.startCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
 }
 
 // queuedStartWithoutSentTime reports whether a start command the durable
@@ -836,15 +818,9 @@ func (h *Handler) postStartWithdrawnAfterAcknowledgement(ctx context.Context, re
 	}))
 }
 
-// handleReleaseCommand handles the "schemabot release <apply-id> -e <env>" PR
-// comment command by recording a durable release latch so the operator lets a
-// rollout paused after an on_failure=pause failure proceed.
-func (h *Handler) handleReleaseCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.releaseCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
-}
-
-// releaseCommandCore runs a release command and returns its disposition for a
-// durable driver, as stopCommandCore describes.
+// releaseCommandCore runs a release command, which records a durable release
+// latch so a rollout paused after an on_failure=pause failure proceeds. It
+// returns its disposition for a durable driver, as stopCommandCore describes.
 func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
@@ -906,12 +882,6 @@ func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int
 		Status:      resp.Status,
 	}))
 	return false, nil
-}
-
-// handleCutoverCommand handles the "schemabot cutover <apply-id> -e <env>" PR
-// comment command by recording durable cutover intent for the operator owner.
-func (h *Handler) handleCutoverCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.cutoverCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
 }
 
 // cutoverCommandCore runs a cutover command and returns its disposition for a
@@ -979,14 +949,9 @@ func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int
 	return false, nil
 }
 
-// handleSkipRevertCommand handles the "schemabot skip-revert <apply-id> -e
-// <env>" PR comment command, which closes an apply's revert window early.
-func (h *Handler) handleSkipRevertCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.skipRevertCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
-}
-
-// skipRevertCommandCore runs a skip-revert command and returns its
-// disposition for a durable driver, as stopCommandCore describes.
+// skipRevertCommandCore runs a skip-revert command, which closes an apply's
+// revert window early. It returns its disposition for a durable driver, as
+// stopCommandCore describes.
 func (h *Handler) skipRevertCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
@@ -1025,14 +990,9 @@ func (h *Handler) skipRevertCommandCore(parent context.Context, repo string, pr 
 	return false, nil
 }
 
-// handleRevertCommand handles the "schemabot revert <apply-id> -e <env>" PR
-// comment command, which reverts a completed apply inside its revert window.
-func (h *Handler) handleRevertCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.revertCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
-}
-
-// revertCommandCore runs a revert command and returns its disposition for a
-// durable driver, as stopCommandCore describes.
+// revertCommandCore runs a revert command, which reverts a completed apply
+// inside its revert window. It returns its disposition for a durable driver,
+// as stopCommandCore describes.
 func (h *Handler) revertCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
