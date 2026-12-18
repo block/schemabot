@@ -1086,6 +1086,11 @@ func groupsToList(order []int, work []planWork, sectioned bool) []int {
 // shard of a namespace is named once, and the same table run directly in two
 // namespaces is named in each. When the notices span more than one namespace,
 // each table is qualified with its namespace so the two entries read apart.
+//
+// A notice carries the DDL of the first statement that runs directly on its
+// table. The engine plans one statement per table, and the direct execution
+// policy decides it by the table's size, so a table's notice in one namespace
+// stands for its only statement there.
 func directChangeNotices(result *apitypes.PlanResponse) []templates.UnsafeChange {
 	type notice struct {
 		namespace string

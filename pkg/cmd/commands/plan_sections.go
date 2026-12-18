@@ -83,11 +83,30 @@ func rolloutStatementSections(noun presentation.Noun, rollout *apitypes.PlanRoll
 	}
 	var sections []rolloutSection
 	for _, s := range split {
+		if listsOneStatementUnderTwoLabels(s) {
+			return nil, false
+		}
 		sec := newRolloutSection(plans, s)
 		sec.on = sectionDisclosureTargets(noun, rollout, plans, s)
 		sections = append(sections, sec)
 	}
 	return sections, true
+}
+
+// listsOneStatementUnderTwoLabels reports whether a section lists the same
+// DDL twice, under different labels. A section's notices name their targets
+// by DDL alone, so such a section keeps the groups rather than let one copy's
+// targets stand for the other's. Copies with different labels run in
+// different places, so they land in different sections.
+func listsOneStatementUnderTwoLabels(s presentation.StatementSection) bool {
+	seen := make(map[string]bool, len(s.Statements))
+	for _, st := range s.Statements {
+		if seen[st.Statement] {
+			return true
+		}
+		seen[st.Statement] = true
+	}
+	return false
 }
 
 // planSectionable reports whether a group's plan is statements a section can

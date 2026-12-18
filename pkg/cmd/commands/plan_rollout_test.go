@@ -483,6 +483,32 @@ func TestWritePlanBody_RolloutDisclosesDirectExecutionUnderTheTargetThatRunsIt(t
 	assert.Contains(t, out, "1. orders on target prod/payments-002: table is 12 MiB, within the direct execution bound", "the notice names the only target that runs it natively:\n%s", out)
 }
 
+// Three targets run the same ALTER, and only one of them flags it unsafe:
+// its own table holds data the change would lose. The statement is listed
+// once, and the unsafe change names the one target that flags it.
+func TestWritePlanBody_RolloutNamesTheTargetThatFlagsASharedStatementUnsafe(t *testing.T) {
+	unsafe := addColumnTo("region")
+	unsafe[0].TableChanges[0].IsUnsafe = true
+	unsafe[0].TableChanges[0].UnsafeReason = "narrows a column that holds longer values"
+	plan := &apitypes.PlanResponse{
+		Database: "orders",
+		Engine:   "spirit",
+		Changes:  addColumnTo("region"),
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members:     3,
+			Independent: true,
+			Groups: []*apitypes.PlanMemberGroupResponse{
+				{Members: []string{"prod/payments-001", "prod/payments-002"}, Primary: true, Changes: addColumnTo("region")},
+				{Members: []string{"prod/payments-003"}, Changes: unsafe},
+			},
+		},
+	}
+
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "every target runs the statement, so it is listed once:\n%s", out)
+	assertBefore(t, out, "Unsafe Changes Detected", "orders on target prod/payments-003: narrows a column that holds longer values")
+}
+
 // The primary plan that reported errors is the only plan the server makes, so
 // the rollout lists every other target as not planned. Those targets follow
 // the errors, so the errors are not read as the verdict on every target.
