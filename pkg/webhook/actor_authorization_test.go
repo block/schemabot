@@ -438,7 +438,7 @@ func TestHandleApplyCommandBlocksUnauthorizedActorBeforePlanning(t *testing.T) {
 	})
 	h := actorAuthTestHandler(cfg, installClient)
 
-	h.handleApplyCommand("octocat/hello-world", 1, "staging", "", 12345, "mona", CommandResult{Action: action.Apply})
+	_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "mona", CommandResult{Action: action.Apply})
 
 	body := requireComment(t, comments, "unauthorized apply comment")
 	assert.Contains(t, body, "SchemaBot Command Not Authorized")
@@ -463,7 +463,7 @@ func TestHandleApplyCommandResolvesMixedCaseConsumerDatabase(t *testing.T) {
 	})
 	h := actorAuthTestHandler(cfg, installClient)
 
-	h.handleApplyCommand("octocat/hello-world", 1, "staging", "", 12345, "mona", CommandResult{Action: action.Apply})
+	_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "mona", CommandResult{Action: action.Apply})
 
 	body := requireComment(t, comments, "mixed-case consumer database apply comment")
 	assert.Contains(t, body, "SchemaBot Command Not Authorized")
@@ -562,7 +562,7 @@ func TestHandleRollbackCommandBlocksUnauthorizedActor(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := actorAuthStorageTestHandler(cfg, &actorAuthStorage{apply: actorAuthRollbackApply(), locks: locks}, installClient)
 
-	h.handleRollbackCommand("octocat/hello-world", 1, 12345, "mona", CommandResult{Action: action.Rollback, ApplyID: "apply_abcd1234", Environment: "staging"})
+	_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "mona", CommandResult{Action: action.Rollback, ApplyID: "apply_abcd1234", Environment: "staging"})
 
 	body := requireComment(t, comments, "unauthorized rollback comment")
 	assert.Contains(t, body, "SchemaBot Command Not Authorized")
@@ -594,7 +594,7 @@ func TestHandleRollbackCommandAllowsAuthorizedActor(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := actorAuthStorageTestHandler(cfg, &actorAuthStorage{apply: actorAuthRollbackApply(), locks: locks}, installClient)
 
-	h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", CommandResult{Action: action.Rollback, ApplyID: "apply_abcd1234", Environment: "staging"})
+	_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", CommandResult{Action: action.Rollback, ApplyID: "apply_abcd1234", Environment: "staging"})
 
 	body := requireComment(t, comments, "rollback blocked-by-lock comment")
 	assert.Contains(t, body, "Rollback Blocked")
@@ -626,7 +626,7 @@ func TestHandleRollbackConfirmCommandBlocksUnauthorizedActor(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := actorAuthStorageTestHandler(cfg, &actorAuthStorage{locks: locks, plan: rollbackAuthPlan()}, installClient)
 
-	h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "mona", CommandResult{Action: action.RollbackConfirm})
+	_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "mona", CommandResult{Action: action.RollbackConfirm})
 
 	body := requireComment(t, comments, "unauthorized rollback-confirm comment")
 	assert.Contains(t, body, "SchemaBot Command Not Authorized")
@@ -651,7 +651,7 @@ func TestHandleRollbackConfirmCommandAllowsAuthorizedActor(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := actorAuthStorageTestHandler(cfg, &actorAuthStorage{locks: &actorAuthLockStore{}}, installClient)
 
-	h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
+	_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
 
 	body := requireComment(t, comments, "rollback-confirm no-lock comment")
 	assert.Contains(t, body, "No Lock Found")
@@ -697,7 +697,7 @@ func TestHandleUnlockCommandBlocksUnauthorizedActor(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := actorAuthStorageTestHandler(cfg, &actorAuthStorage{locks: locks}, installClient)
 
-	h.handleUnlockCommand("octocat/hello-world", 1, 12345, "mona", CommandResult{Action: action.Unlock, Force: true, Database: "orders"})
+	_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "mona", CommandResult{Action: action.Unlock, Force: true, Database: "orders"})
 
 	body := requireComment(t, comments, "unauthorized unlock comment")
 	assert.Contains(t, body, "SchemaBot Command Not Authorized")
@@ -725,7 +725,7 @@ func TestHandleUnlockCommandAllowsAuthorizedActor(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := actorAuthStorageTestHandler(cfg, &actorAuthStorage{locks: locks}, installClient)
 
-	h.handleUnlockCommand("octocat/hello-world", 1, 12345, "hubot", CommandResult{Action: action.Unlock, Force: true, Database: "orders"})
+	_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "hubot", CommandResult{Action: action.Unlock, Force: true, Database: "orders"})
 
 	body := requireComment(t, comments, "unlock success comment")
 	assert.Contains(t, body, "Lock Released")
@@ -754,7 +754,7 @@ func TestHandleUnlockCommandUnconfiguredDatabaseHint(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := actorAuthStorageTestHandler(cfg, &actorAuthStorage{locks: locks}, installClient)
 
-	h.handleUnlockCommand("octocat/hello-world", 1, 12345, "hubot", CommandResult{Action: action.Unlock, Force: true, Database: "payments"})
+	_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "hubot", CommandResult{Action: action.Unlock, Force: true, Database: "payments"})
 
 	body := requireComment(t, comments, "unconfigured-database unlock comment")
 	assert.Contains(t, body, "database `payments` is not configured on this SchemaBot instance")
