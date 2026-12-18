@@ -639,14 +639,6 @@ type observerPoll struct {
 	handoff        *terminalHandoff
 }
 
-// getObserver returns the observer for an apply, or nil.
-func (c *GRPCClient) getObserver(applyID int64) ProgressObserver {
-	if reg := c.currentRegistration(applyID); reg != nil {
-		return reg.observer
-	}
-	return nil
-}
-
 // currentRegistration returns the apply's observer registration, or nil.
 func (c *GRPCClient) currentRegistration(applyID int64) *observerRegistration {
 	c.observerMu.RLock()
