@@ -1094,17 +1094,20 @@ func directChangeNotices(result *apitypes.PlanResponse) []templates.UnsafeChange
 	var found []notice
 	seen := make(map[[3]string]bool)
 	namespaces := make(map[string]bool)
+	// A plan that changes several namespaces names each notice's namespace,
+	// even when only one of them runs anything directly, so the notice says
+	// which namespace's table blocks writes.
 	add := func(namespace string, tc *apitypes.TableChangeResponse) {
+		ns := renderedNamespace(cmp.Or(namespace, tc.Namespace), result.Database)
+		namespaces[ns] = true
 		if !tc.DirectExecution() {
 			return
 		}
-		ns := renderedNamespace(cmp.Or(namespace, tc.Namespace), result.Database)
 		key := [3]string{ns, tc.TableName, tc.ModeReason}
 		if seen[key] {
 			return
 		}
 		seen[key] = true
-		namespaces[ns] = true
 		found = append(found, notice{namespace: ns, change: tc})
 	}
 	for _, sc := range result.Changes {

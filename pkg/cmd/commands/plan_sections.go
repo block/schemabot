@@ -50,8 +50,9 @@ func (d disclosureTargets) name(changes []templates.UnsafeChange, on map[string]
 // groups' plans themselves.
 //
 // A rollout with a plan the sections cannot carry whole keeps its groups: one
-// that the engine refuses part of, which is disclosed per group, and one of a
-// sharded keyspace or a VSchema change, which are listed per keyspace.
+// that the engine refuses part of, which is disclosed per group, one of a
+// sharded keyspace or a VSchema change, which are listed per keyspace, and one
+// no section order lists in the order each member runs it.
 func rolloutStatementSections(noun presentation.Noun, rollout *apitypes.PlanRolloutResponse, plans []*apitypes.PlanResponse, work []planWork) ([]rolloutSection, bool) {
 	var statements []presentation.GroupStatement
 	var order []string
@@ -76,8 +77,12 @@ func rolloutStatementSections(noun presentation.Noun, rollout *apitypes.PlanRoll
 	if !presentation.SectionsListFewerStatements(statements) {
 		return nil, false
 	}
+	split, ok := presentation.SectionStatements(statements, order)
+	if !ok {
+		return nil, false
+	}
 	var sections []rolloutSection
-	for _, s := range presentation.SectionStatements(statements, order) {
+	for _, s := range split {
 		sec := newRolloutSection(plans, s)
 		sec.on = sectionDisclosureTargets(noun, rollout, plans, s)
 		sections = append(sections, sec)
@@ -89,7 +94,26 @@ func rolloutStatementSections(noun presentation.Noun, rollout *apitypes.PlanRoll
 // list on their own.
 func planSectionable(plan *apitypes.PlanResponse, w planWork) bool {
 	return len(plan.Shards) == 0 && len(w.vschemaChanges) == 0 && len(w.finalize) == 0 &&
-		w.refused == 0 && len(w.withoutStatement) == 0
+		w.refused == 0 && len(w.withoutStatement) == 0 && !disclosesInSomeNamespaces(plan)
+}
+
+// disclosesInSomeNamespaces reports whether the plan runs a statement in
+// several namespaces but runs it directly, or flags it unsafe, in only some
+// of them. A section lists the statement once, so its notice would read as
+// holding in every namespace, as the PR comment's sections would.
+func disclosesInSomeNamespaces(plan *apitypes.PlanResponse) bool {
+	type verdict struct{ direct, unsafe bool }
+	seen := make(map[string]verdict)
+	for _, tbl := range plan.RenderedTables() {
+		key := tbl.DDL + "\x00" + presentation.StatementLabel(tbl.LabeledCatalogOnly(), tbl.Notes)
+		_, unsafe := tbl.DisclosedUnsafeChange()
+		v := verdict{direct: tbl.DirectExecution(), unsafe: unsafe}
+		if prev, ok := seen[key]; ok && prev != v {
+			return true
+		}
+		seen[key] = v
+	}
+	return false
 }
 
 // newRolloutSection builds the section's plan from the table changes of the

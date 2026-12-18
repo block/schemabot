@@ -71,7 +71,7 @@ func TestSharedStatementIsListedOnceInTheCLIAndThePRComment(t *testing.T) {
 	assertBefore(t, cli, "ADD COLUMN `note`", "1. orders: "+reason)
 	assertBefore(t, comment, "- `users` on target `c`: "+reason, "ADD COLUMN `note`")
 	assertBefore(t, comment, "ADD COLUMN `note`", "- `orders`: "+reason)
-	assert.Contains(t, comment, "### All 3 targets\n\n```sql\nALTER TABLE `users`", comment)
+	assert.Contains(t, comment, "### All 3 targets\n\n- `a`\n- `b`\n- `c`\n\n```sql\nALTER TABLE `users`", comment)
 	assert.Contains(t, comment, "### Target `c`\n\n```sql\nALTER TABLE `orders`", comment)
 	assert.Contains(t, comment, "📋 **Plan**: **2** tables to alter · rolling out to all 3 targets", comment)
 	assert.Contains(t, cli, "📋 Plan: 2 tables to alter", cli)
@@ -102,4 +102,55 @@ func TestPlanShapeSharingMostStatementsListsEachOnceOnBothSurfaces(t *testing.T)
 	assertBefore(t, cli, "▸ targets us/rewards-004, us/rewards-005\n", "ADD INDEX `idx_member_id`")
 	assertBefore(t, comment, "### All 5 targets\n", "ADD COLUMN `tier`")
 	assertBefore(t, comment, "### 2 of 5 targets\n", "ADD INDEX `idx_member_id`")
+}
+
+// Target c drops a column in schemas s1 and s2 and runs the s1 drop natively,
+// while targets a and b drop it in s1 only. A section would list the drop
+// once and its notice would read as holding in both of c's schemas, so both
+// surfaces keep each group's plan and the notice stays with c.
+func TestDirectChangeInOneOfSeveralSchemasKeepsItsGroupOnBothSurfaces(t *testing.T) {
+	const drop = "ALTER TABLE `users` DROP COLUMN `legacy`"
+	const reason = "table is 12 MiB, within the direct execution bound"
+	alter := func(namespace, mode string) *apitypes.SchemaChangeResponse {
+		return &apitypes.SchemaChangeResponse{Namespace: namespace, TableChanges: []*apitypes.TableChangeResponse{
+			{TableName: "users", Namespace: namespace, DDL: drop, ChangeType: "alter", ExecutionMode: mode, ModeReason: reason},
+		}}
+	}
+	primary := []*apitypes.SchemaChangeResponse{alter("s1", "")}
+	plan := &apitypes.PlanResponse{
+		Database: "testapp", Engine: "spirit", Changes: primary,
+		Rollout: &apitypes.PlanRolloutResponse{Members: 3, Independent: true, Groups: []*apitypes.PlanMemberGroupResponse{
+			{Members: []string{"a", "b"}, Primary: true, Changes: primary},
+			{Members: []string{"c"}, Changes: []*apitypes.SchemaChangeResponse{alter("s1", "direct"), alter("s2", "")}},
+		}},
+	}
+	keyspace := func(namespace string) webhooktemplates.KeyspaceChangeData {
+		return webhooktemplates.KeyspaceChangeData{Keyspace: namespace, Statements: []string{drop}, Tables: map[string]string{drop: "users"}}
+	}
+	primaryKeyspaces := []webhooktemplates.KeyspaceChangeData{keyspace("s1")}
+	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Database: "testapp", Environment: "production", IsMySQL: true, DatabaseType: "mysql",
+		Changes: primaryKeyspaces,
+		DeploymentDrift: &webhooktemplates.DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: []webhooktemplates.DeploymentDriftEntry{
+				{Deployment: "a", Primary: true, Class: "planned"},
+				{Deployment: "b", Class: "planned"},
+				{Deployment: "c", Class: "planned"},
+			},
+			Plans: []webhooktemplates.DeploymentPlanGroup{
+				{Members: []string{"a", "b"}, Primary: true, Changes: primaryKeyspaces},
+				{Members: []string{"c"}, Changes: []webhooktemplates.KeyspaceChangeData{keyspace("s1"), keyspace("s2")}, DirectChanges: []webhooktemplates.DirectChangeData{
+					{Namespace: "s1", Table: "s1.users", Reason: reason},
+				}},
+			},
+		},
+	})
+	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
+
+	for surface, out := range map[string]string{"CLI": cli, "comment": comment} {
+		assert.Equal(t, 2, strings.Count(out, "DROP COLUMN `legacy`"), "%s lists each group's plan, c's two schemas together:\n%s", surface, out)
+	}
+	assertBefore(t, comment, "### Target `c`", "- `s1.users`: "+reason)
+	assertBefore(t, cli, "▸ target c\n", "1. s1.users: "+reason)
 }

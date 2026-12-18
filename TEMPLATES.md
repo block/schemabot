@@ -4269,6 +4269,12 @@ ALTER TABLE `estimates`
 
 ### All 5 targets
 
+- `us/rewards-001`
+- `us/rewards-002`
+- `us/rewards-003`
+- `us/rewards-004`
+- `us/rewards-005`
+
 ```sql
 ALTER TABLE `members`
     ADD COLUMN `tier` varchar(32) NULL;
