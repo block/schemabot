@@ -311,6 +311,7 @@ func (f *newlyDirectFixture) awaitPendingPlanMovedOff(t *testing.T, plan, msg st
 		lock, err := f.svc.Storage().Locks().Get(t.Context(), f.dbName, "mysql")
 		require.NoError(c, err)
 		require.NotNil(c, lock, "the paused apply keeps the database locked for this PR")
+		assert.Equal(c, "octocat/hello-world#1", lock.Owner)
 		assert.NotEqual(c, plan, lock.PendingPlanID)
 	}, webhookIntegrationPollDeadline, 100*time.Millisecond, msg)
 }
