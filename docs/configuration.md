@@ -715,9 +715,10 @@ The client retries a call that fails with `UNAVAILABLE`, which is how a refused 
 
 | Calls | Attempts |
 |---|---|
-| Reads that a person or review waits on: `PullSchema`, `Plan`, `PlanDiff`, `CompareSchemaFileChange`, `ResolveNamespaces`, `ListPendingDrops` | up to 5 attempts over about fifteen seconds |
-| Polls: `Progress`, `BatchProgress`, `Health`, `DriverCapacity` | up to 3 attempts over about a second |
-| State-changing calls: `Apply`, `Cutover`, `Stop`, `Cancel`, `Start`, `Revert`, `SkipRevert` | never retried by the client, because the operator owns their redelivery |
+| Reads that a person or review waits on: `PullSchema`, `Plan`, `PlanDiff`, `CompareSchemaFileChange`, `ResolveNamespaces`, `ListPendingDrops` | up to 5 attempts, with at most 15 seconds of waits between them |
+| Polls: `Progress`, `BatchProgress`, `Health`, `DriverCapacity` | up to 3 attempts, with at most 1 second of waits between them |
+| State-changing calls: `Apply`, `Cutover`, `Stop`, `Cancel`, `Start`, `Revert`, `SkipRevert`, `StorageSchemaApply`, `RestorePendingDrop`, `DropPendingDrop`, `SettlePendingDrop`, `PrunePendingDropRecords` | never retried by the client, because a repeated call could act twice |
+| Other reads: `Logs`, `StorageSchemaPlan` | never retried by the client |
 
 The exception is a `Plan` or `PlanDiff` that a pull request must authorize: it goes over the second connection, which has retries turned off, so SchemaBot can check the authorization again before each attempt it makes itself. Do not add mesh-level retries for state-changing calls, or for `Plan` and `PlanDiff`: a retry in the mesh skips the authorization check, and could resend a plan after its authorization was revoked. The retries the client already does cover a pod restart or a mesh drain that ends within the budget.
 

@@ -22,10 +22,11 @@ import (
 
 const meshDocHeading = "### Connecting through a service mesh or gateway"
 
-// neverRetriedMethods are the state-changing calls the doc says the client never
-// retries. The code has no table for them: they are the calls retryServiceConfig
-// leaves out on purpose, so this list is the one place that names them.
-var neverRetriedMethods = []string{"Apply", "Cutover", "Stop", "Cancel", "Start", "Revert", "SkipRevert"}
+// readsNotRetried are the read-only calls retryServiceConfig leaves out. Every
+// other method it leaves out is treated as state-changing, so a new RPC with no
+// retry policy must appear in the doc's state-changing row until someone
+// decides it is a read and adds it here.
+var readsNotRetried = []string{"Logs", "StorageSchemaPlan"}
 
 // meshDocSection returns the text of the mesh section, up to the next heading.
 func meshDocSection(t *testing.T) string {
@@ -154,64 +155,127 @@ func TestMeshDocDeadlinesMatchClient(t *testing.T) {
 func TestMeshDocRetriesMatchClient(t *testing.T) {
 	rows := docTableRows(t, meshDocSection(t), "| Calls | Attempts |")
 
-	docAttempts := map[string]int{}
-	var docNeverRetried []string
-	attemptsCell := regexp.MustCompile(`^up to (\d+) attempts`)
+	doc := parseRetryTable(t, rows)
+	code := retryPoliciesByMethod(t)
+	require.Equal(t, code, doc.policies, "the retry table must list the methods retryServiceConfig retries, with their attempts and wait budget")
+
+	// Every Tern method sits in exactly one row, so the doc cannot leave a
+	// write out of the state-changing row the mesh is told not to retry.
+	var writes []string
+	for name := range ternMethods() {
+		require.Equal(t, 1, doc.rowsNaming[name], "the retry table must name %s in exactly one row", name)
+		if _, retried := code[name]; !retried && !slices.Contains(readsNotRetried, name) {
+			writes = append(writes, name)
+		}
+	}
+	slices.Sort(writes)
+	require.Equal(t, writes, doc.neverRetried["State-changing calls"])
+	require.Equal(t, slices.Sorted(slices.Values(readsNotRetried)), doc.neverRetried["Other reads"])
+}
+
+// retryPolicy is what the doc states about a retried method: its attempts, and
+// the most time the client waits between them, rounded up to a whole second.
+type retryPolicy struct {
+	attempts    int
+	waitSeconds int
+}
+
+// retryTable is the doc's retry table, read into the facts the test compares.
+type retryTable struct {
+	policies     map[string]retryPolicy
+	neverRetried map[string][]string // row label, such as "Other reads", to its methods
+	rowsNaming   map[string]int      // method to the number of rows that name it
+}
+
+var attemptsCell = regexp.MustCompile(`^up to (\d+) attempts, with at most (\d+) seconds? of waits between them$`)
+
+func parseRetryTable(t *testing.T, rows [][]string) retryTable {
+	t.Helper()
+	table := retryTable{policies: map[string]retryPolicy{}, neverRetried: map[string][]string{}, rowsNaming: map[string]int{}}
 	for _, row := range rows {
 		require.Len(t, row, 2)
 		names := backtickedNames(row[0])
+		for _, name := range names {
+			table.rowsNaming[name]++
+		}
 		m := attemptsCell.FindStringSubmatch(row[1])
 		if m == nil {
 			require.True(t, strings.HasPrefix(row[1], "never retried"), "unrecognized attempts cell %q", row[1])
-			docNeverRetried = names
+			label, _, _ := strings.Cut(row[0], ":")
+			table.neverRetried[label] = names
 			continue
 		}
-		var attempts int
-		_, err := fmt.Sscan(m[1], &attempts)
+		var policy retryPolicy
+		_, err := fmt.Sscan(m[1], &policy.attempts)
+		require.NoError(t, err)
+		_, err = fmt.Sscan(m[2], &policy.waitSeconds)
 		require.NoError(t, err)
 		for _, name := range names {
-			docAttempts[name] = attempts
+			table.policies[name] = policy
 		}
 	}
-
-	codeAttempts := retryAttemptsByMethod(t)
-	require.Equal(t, codeAttempts, docAttempts, "the retry table must list the methods retryServiceConfig retries, with their maxAttempts")
-
-	slices.Sort(docNeverRetried)
-	require.Equal(t, slices.Sorted(slices.Values(neverRetriedMethods)), docNeverRetried)
-	methods := ternMethods()
-	for _, name := range neverRetriedMethods {
-		require.Contains(t, methods, name, "never-retried method %s is not a Tern method", name)
-		require.NotContains(t, codeAttempts, name, "%s is retried by retryServiceConfig", name)
-	}
+	return table
 }
 
-// retryAttemptsByMethod parses retryServiceConfig into method name to maxAttempts.
-func retryAttemptsByMethod(t *testing.T) map[string]int {
+// configRetryPolicy is one retryPolicy block of retryServiceConfig.
+type configRetryPolicy struct {
+	MaxAttempts       int     `json:"maxAttempts"`
+	InitialBackoff    string  `json:"initialBackoff"`
+	MaxBackoff        string  `json:"maxBackoff"`
+	BackoffMultiplier float64 `json:"backoffMultiplier"`
+}
+
+// maxWait is the longest the client can wait across all its retries. gRPC
+// waits a random time up to the current backoff, so the sum of the backoffs is
+// the bound.
+func (p configRetryPolicy) maxWait(t *testing.T) time.Duration {
+	t.Helper()
+	backoff, err := time.ParseDuration(p.InitialBackoff)
+	require.NoError(t, err)
+	limit, err := time.ParseDuration(p.MaxBackoff)
+	require.NoError(t, err)
+	var total time.Duration
+	for range p.MaxAttempts - 1 {
+		total += min(backoff, limit)
+		backoff = time.Duration(float64(backoff) * p.BackoffMultiplier)
+	}
+	return total
+}
+
+// retryPoliciesByMethod parses retryServiceConfig into method name to the
+// policy the doc states for it.
+func retryPoliciesByMethod(t *testing.T) map[string]retryPolicy {
 	t.Helper()
 	var config struct {
 		MethodConfig []struct {
 			Name []struct {
 				Method string `json:"method"`
 			} `json:"name"`
-			RetryPolicy struct {
-				MaxAttempts int `json:"maxAttempts"`
-			} `json:"retryPolicy"`
+			RetryPolicy configRetryPolicy `json:"retryPolicy"`
 		} `json:"methodConfig"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(retryServiceConfig), &config))
 
-	attempts := map[string]int{}
+	policies := map[string]retryPolicy{}
 	for _, mc := range config.MethodConfig {
+		wait := mc.RetryPolicy.maxWait(t)
+		policy := retryPolicy{attempts: mc.RetryPolicy.MaxAttempts, waitSeconds: int((wait + time.Second - 1) / time.Second)}
 		for _, n := range mc.Name {
-			attempts[n.Method] = mc.RetryPolicy.MaxAttempts
+			policies[n.Method] = policy
 		}
 	}
-	return attempts
+	return policies
 }
 
 func TestMeshDocMessageLimitMatchesClient(t *testing.T) {
 	require.Zero(t, DefaultMaxRecvMsgBytes%(1<<20), "the doc states the limit in whole MiB")
-	want := fmt.Sprintf("%d MiB (`DefaultMaxRecvMsgBytes` in `pkg/tern/grpc_client.go`)", DefaultMaxRecvMsgBytes>>20)
-	require.Contains(t, meshDocSection(t), want)
+	mib := DefaultMaxRecvMsgBytes >> 20
+	section := meshDocSection(t)
+	require.Contains(t, section, fmt.Sprintf("%d MiB (`DefaultMaxRecvMsgBytes` in `pkg/tern/grpc_client.go`)", mib))
+	// The server's limit is the same constant; pkg/serve's grpc_recovery_test
+	// proves the server refuses a request past it.
+	require.Contains(t, section, fmt.Sprintf("the Tern gRPC server accepts requests up to the same %d MiB", mib))
+	raw, err := os.ReadFile("../../docs/configuration.md")
+	require.NoError(t, err)
+	require.Contains(t, string(raw), fmt.Sprintf("the Tern gRPC server accepts at most %d MiB per request", mib))
 }
