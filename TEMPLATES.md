@@ -4099,6 +4099,217 @@ schemabot apply -e production
 </details>
 
 <details>
+<summary><a name="rollout-plans-several-schemas-on-one-target"></a><strong>Rollout Plans (Several Schemas On One Target)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `ledger` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+### 4 of 5 targets
+
+| Target | Schema Name |
+|---|---|
+| `us/ledger-002` | `ledger_4` |
+| `us/ledger-003` | `ledger_5` |
+| `us/ledger-004` | `ledger_6` |
+| `us/ledger-005` | `ledger_7` |
+
+```sql
+CREATE TABLE `audit_events` (
+    `id` bigint NOT NULL AUTO_INCREMENT,
+    `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
+    `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
+    PRIMARY KEY(`id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `write_audit_events` (
+    `id` bigint NOT NULL AUTO_INCREMENT,
+    `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
+    `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
+    PRIMARY KEY(`id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+### Target `us/ledger-001`
+
+#### Schema Names: `ledger_0`, `ledger_1`, `ledger_2`, `ledger_3`
+```sql
+CREATE TABLE `audit_events` (
+    `id` bigint NOT NULL AUTO_INCREMENT,
+    `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
+    `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
+    PRIMARY KEY(`id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `write_audit_events` (
+    `id` bigint NOT NULL AUTO_INCREMENT,
+    `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
+    `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
+    PRIMARY KEY(`id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `audit_events` in all 8 schemas: Character set `utf8mb3` given for column `user_agent` is not allowed
+2. `write_audit_events` in all 8 schemas: Character set `utf8mb3` given for column `user_agent` is not allowed
+
+📋 **Plan**: **10** tables to create · rolling out to all 5 targets
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production
+```
+
+</details>
+
+<details>
+<summary><a name="rollout-plans-one-schema-per-target"></a><strong>Rollout Plans (One Schema Per Target)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `storefront` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+### 4 of 6 targets
+
+| Target | Schema Name |
+|---|---|
+| `us/storefront-001` | `storefront_1` |
+| `us/storefront-002` | `storefront_2` |
+| `us/storefront-003` | `storefront_3` |
+| `us/storefront-004` | `storefront_4` |
+
+```sql
+ALTER TABLE `carts`
+    ADD COLUMN `gift_note` varchar(255) CHARACTER SET utf8 NULL;
+```
+
+### 2 of 6 targets
+
+| Target | Schema Name |
+|---|---|
+| `us/storefront-005` | `storefront_5` |
+| `us/storefront-006` | `storefront_6` |
+
+```sql
+ALTER TABLE `carts`
+    ADD COLUMN `gift_note` varchar(255) CHARACTER SET utf8 NULL;
+```
+
+```sql
+CREATE TABLE `cart_notes` (
+    `id` bigint NOT NULL AUTO_INCREMENT,
+    `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
+    `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
+    PRIMARY KEY(`id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `carts`: Character set `utf8mb3` given for column `gift_note` is not allowed
+
+📋 **Plan**: **1** table to create, **2** tables to alter · rolling out to all 6 targets
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production
+```
+
+</details>
+
+<details>
+<summary><a name="rollout-plans-sharded-schemas-findings-on-some-targets"></a><strong>Rollout Plans (Sharded Schemas, Findings On Some Targets)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `quotes` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+### Target `us/quotes-001`
+
+#### Schema Names: `quotes_1`, `quotes_2`, `quotes_3`, `quotes_4`
+```sql
+ALTER TABLE `estimates`
+    DROP INDEX `estimates_series`,
+    DROP COLUMN `held_version`,
+    ADD COLUMN `series_id` varchar(64) NULL;
+```
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `estimates` in all 4 schemas: Unsafe operation detected: `` DROP COLUMN `held_version` ``
+
+### Target `us/quotes-002`
+
+#### Schema Names: `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`
+```sql
+ALTER TABLE `estimates`
+    DROP INDEX `estimates_series`,
+    DROP COLUMN `held_version`,
+    ADD COLUMN `series_id` varchar(64) NULL;
+```
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `estimates` in all 4 schemas: Unsafe operation detected: `` DROP COLUMN `held_version` ``
+
+### Target `us/quotes-003`
+
+#### Schema Names: `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12`
+```sql
+ALTER TABLE `estimates`
+    DROP INDEX `estimates_series`,
+    DROP COLUMN `held_version`,
+    ADD COLUMN `series_id` varchar(64) NULL;
+```
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `estimates` in all 4 schemas: Unsafe operation detected: `` DROP COLUMN `held_version` ``
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` should be made invisible before dropping to ensure it is not in use
+
+📋 **Plan**: **12** tables to alter · rolling out to all 3 targets
+
+
+---
+
+▶️ **To apply**:
+1. Deploy application code that no longer reads from or writes to any dropped columns.
+2. Make any dropped indexes invisible, then verify application queries no longer rely on them for safe performance.
+3. Add `--allow-unsafe` to confirm 3 unsafe changes on `estimates`:
+   ```
+   schemabot apply -e production
+   ```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-copy-discarded-on-another-target-paused"></a><strong>Rollout Plans (Copy Discarded On Another Target, Paused)</strong></summary>
 
 
