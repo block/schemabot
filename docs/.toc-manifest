@@ -14,6 +14,7 @@ docs/design/partitioned-parent-index-flow.md
 docs/design/pending-drops.md
 docs/design/target-credential-self-heal.md
 docs/direct-execution.md
+docs/embedding.md
 docs/engines.md
 docs/freeze.md
 docs/github-app-setup.md

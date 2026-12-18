@@ -942,6 +942,8 @@ const OperationKeyDelimiter = state.OperationKeyDelimiter
 // per-shard apply_operation, a shard-scoped dispatch stamps it on the data
 // plane's operation row, and the task loaders match shard-tagged task rows
 // against it to distinguish drive tasks from reflected per-shard progress rows.
+// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+// update it in the same change.
 func ShardOperationKey(namespace, shard, table string) string {
 	return namespace + OperationKeyDelimiter + shard + OperationKeyDelimiter + table
 }
