@@ -740,6 +740,8 @@ type fakeControlEngine struct {
 	engine.Engine
 	stopCount               int
 	stopErr                 error
+	stopResult              *engine.ControlResult
+	stopNoResult            bool
 	cancelCount             int
 	cancelErr               error
 	startCount              int
@@ -806,6 +808,12 @@ func (e *fakeControlEngine) Stop(context.Context, *engine.ControlRequest) (*engi
 	e.stopCount++
 	if e.stopErr != nil {
 		return nil, e.stopErr
+	}
+	if e.stopNoResult {
+		return nil, nil
+	}
+	if e.stopResult != nil {
+		return e.stopResult, nil
 	}
 	return &engine.ControlResult{Accepted: true}, nil
 }
