@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -591,6 +592,19 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
+	if refused, retry, gateErr := h.refuseApplyByChangeGate(ctx, client, gatedApply{
+		requester:      api.PullRequestRequester{Login: requestedBy, Repository: repo, PullRequest: pr, Author: prInfo.User},
+		installationID: installationID,
+		schema:         schemaResult,
+		plan:           planResp,
+		environment:    environment,
+		rollout:        rollout,
+		runsMemberWork: runsMemberWork,
+		result:         result,
+	}); refused {
+		return retry, gateErr
+	}
+
 	// Acquire lock. PendingPlanID pins the confirmation plan this lock was
 	// posted with so apply-confirm can load the exact plan the human reviewed
 	// (not whatever happens to be newest in the plans table at confirm time).
@@ -904,6 +918,116 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			repo, pr, database, environment, context.Cause(parent))
 	}
 	return false, nil
+}
+
+// gatedApply is a planned PR apply on its way to the lock: who asked for it
+// and what it would run.
+type gatedApply struct {
+	requester      api.PullRequestRequester
+	installationID int64
+	schema         *ghclient.SchemaRequestResult
+	plan           *apitypes.PlanResponse
+	environment    string
+	rollout        reviewDriftOutcome
+	runsMemberWork bool
+	result         CommandResult
+}
+
+// logAttrs are the identifiers of the apply's change gate logs.
+func (a gatedApply) logAttrs() []any {
+	return []any{"repo", a.requester.Repository, "pr", a.requester.PullRequest, "database", a.schema.Database,
+		"database_type", a.schema.Type, "environment", a.environment, "plan_id", a.plan.PlanID}
+}
+
+// refuseApplyByChangeGate asks the change gates about an apply before it takes
+// the lock or posts its comment, so a freeze answers the command with its
+// refusal alone, as a held lock does, and the PR never reads that the apply is
+// running. A refusal is the command's answer, posted as one, so a post GitHub
+// may accept on a later attempt is retried. A gate that could not decide stops
+// the command too, before anything is held, and leaves it retryable. Either way
+// the check state of the plan the apply found is stored first, as it is for an
+// apply that pauses, so the merge gate blocks on work the apply did not run
+// (MG-12). Any other failure of the check is logged and the apply goes on: the
+// gate in ExecuteApply still decides whether the apply is admitted (AZ-10), and
+// it refuses a freeze that starts after this check.
+func (h *Handler) refuseApplyByChangeGate(ctx context.Context, client *ghclient.InstallationClient, a gatedApply) (refused, retry bool, err error) {
+	repo, pr, requestedBy := a.requester.Repository, a.requester.PullRequest, a.requester.Login
+	gateErr := h.askApplyChangeGates(ctx, a)
+	if gateErr == nil {
+		return false, false, nil
+	}
+	attrs := append(a.logAttrs(), "error", gateErr)
+	if storeErr := h.storeGateRefusedApplyCheck(ctx, client, a); storeErr != nil {
+		h.logger.Error("apply stopped by a change gate before it took the lock, and its check state could not be stored; nothing ran and the command stays retryable",
+			append(a.logAttrs(), "gate_error", gateErr, "error", storeErr)...)
+		h.postGatedApplyRetryable(a, h.commandErrorBody(action.Apply, a.environment, requestedBy,
+			"SchemaBot could not record the check state for this apply. Nothing was applied. Retry the command, and see server logs if it persists."))
+		return true, true, fmt.Errorf("apply command %s#%d change gate refusal: %w", repo, pr, storeErr)
+	}
+	if _, isRefusal := errors.AsType[*api.ChangeGateRefusedError](gateErr); !isRefusal {
+		h.logger.Error("apply stopped before it took the lock: a change gate could not decide; the command stays retryable", attrs...)
+		h.postGatedApplyRetryable(a, h.changeGateRefusalBody(action.Apply, a.environment, requestedBy, gateErr))
+		return true, true, fmt.Errorf("apply command change gate check %s#%d: %w", repo, pr, gateErr)
+	}
+	h.logger.Info("apply refused by a change gate before it took the lock", attrs...)
+	retry, err = h.postTerminalAnswer(repo, pr, a.installationID, a.result,
+		h.changeGateRefusalBody(action.Apply, a.environment, requestedBy, gateErr))
+	return true, retry, err
+}
+
+// postGatedApplyRetryable posts the answer of an apply stopped before the lock
+// that stays retryable. A durable delivery posts nothing, since its re-drive
+// answers.
+func (h *Handler) postGatedApplyRetryable(a gatedApply, body string) {
+	if a.result.SuppressRetryComments {
+		h.logger.Debug("retryable apply answer not posted; the durable delivery re-drives the command", a.logAttrs()...)
+		return
+	}
+	h.postCommentBestEffortID(a.requester.Repository, a.requester.PullRequest, a.installationID, body)
+}
+
+// askApplyChangeGates returns the change gate answer that stops the apply: a
+// refusal, or a gate that could not decide. A failure of the check itself is
+// logged and returns nil, since the gate at the dispatch decides.
+func (h *Handler) askApplyChangeGates(ctx context.Context, a gatedApply) error {
+	repo, pr, requestedBy := a.requester.Repository, a.requester.PullRequest, a.requester.Login
+	req := api.ApplyRequest{
+		PlanID:      a.plan.PlanID,
+		Environment: a.environment,
+		Caller:      formatGitHubCaller(requestedBy, repo, pr),
+		Target:      a.result.Target,
+	}
+	if a.result.OverrideGiven {
+		req.Override = a.result.Override
+	}
+	// The requester executeApply records too, so an override request this
+	// check records names who asked for it on which PR.
+	gateErr := h.service.CheckApplyChangeGates(api.WithPullRequestOverrideRequester(ctx, a.requester), req)
+	if gateErr == nil || isChangeGateError(gateErr) {
+		return gateErr
+	}
+	h.logger.Warn("could not ask the change gates before taking the lock; the apply goes on, and its own change gate decides",
+		append(a.logAttrs(), "error", gateErr)...)
+	return nil
+}
+
+// storeGateRefusedApplyCheck stores the check state of the plan an apply a
+// change gate stopped found, the record an apply that pauses stores. A PR
+// closed by now leaves the aggregate check alone, as close cleanup has run.
+func (h *Handler) storeGateRefusedApplyCheck(ctx context.Context, client *ghclient.InstallationClient, a gatedApply) error {
+	repo, pr := a.requester.Repository, a.requester.PullRequest
+	headSHA, err := h.storeApplyCheckRecord(ctx, client, repo, pr, a.schema, a.plan, a.environment, a.rollout, a.runsMemberWork)
+	if errors.Is(err, errPRClosed) {
+		h.logger.Info("check state of the apply a change gate stopped not stored because the PR is closed; the aggregate check is left alone", a.logAttrs()...)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store check state of plan %s: %w", a.plan.PlanID, err)
+	}
+	if headSHA != "" {
+		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
+	}
+	return nil
 }
 
 // stopApplyOnClosedPR answers an apply whose check state store found the PR

@@ -56,6 +56,11 @@ type changeGateInput struct {
 	// Override is the requester's trimmed reason for asking an approver to
 	// override the blockers. Empty when none was given.
 	Override string
+	// Precheck asks what the gates would decide without admitting the
+	// change: an override that would admit it is neither recorded nor
+	// counted, because the gate that admits the change runs again and does
+	// both. A refusal is the change's answer, so it is recorded as usual.
+	Precheck bool
 }
 
 // changeGate is one check an apply, start or cutover must pass at a
@@ -275,10 +280,7 @@ func (s *Service) checkChangeGates(ctx context.Context, in changeGateInput, call
 		return ctx, nil, &ChangeGateUnavailableError{Checkpoint: in.Checkpoint, Gate: "override", Err: err}
 	}
 	if approved != nil {
-		for _, gate := range distinctChangeGateNames(blockers) {
-			metrics.RecordChangeGateOverride(ctx, in.Environment, gate, string(in.Checkpoint))
-		}
-		s.logger.Info("change gate admitted the change on an approved override", append(attrs,
+		s.recordOverrideAdmission(ctx, in, blockers, "change gate admitted the change on an approved override", append(attrs,
 			"override_request", approved.Identifier, "requested_by", approved.RequestedBy, "approved_by", approved.ApprovedBy,
 			"reason", approved.Reason, "blockers", approved.Blockers)...)
 		return admitCtx, approved, nil
@@ -292,10 +294,7 @@ func (s *Service) checkChangeGates(ctx context.Context, in changeGateInput, call
 			return ctx, nil, &ChangeGateUnavailableError{Checkpoint: in.Checkpoint, Gate: "override", Err: err}
 		}
 		if admitted != nil {
-			for _, gate := range distinctChangeGateNames(blockers) {
-				metrics.RecordChangeGateOverride(ctx, in.Environment, gate, string(in.Checkpoint))
-			}
-			s.logger.Info("change gate admitted the change on the requester's override reason", append(attrs,
+			s.recordOverrideAdmission(ctx, in, blockers, "change gate admitted the change on the requester's override reason", append(attrs,
 				"override_request", admitted.Identifier, "requested_by", admitted.RequestedBy,
 				"reason", admitted.Reason, "blockers", admitted.Blockers)...)
 			return admitCtx, admitted, nil
@@ -328,6 +327,19 @@ func (s *Service) checkChangeGates(ctx context.Context, in changeGateInput, call
 	}
 	s.logger.Warn("change gate refused the change", append(attrs, "blockers", changeGateBlockerIDs(blockers))...)
 	return ctx, nil, refusal
+}
+
+// recordOverrideAdmission counts and logs a change an override admitted. A
+// precheck admits nothing, so it records nothing: the gate that admits the
+// change does.
+func (s *Service) recordOverrideAdmission(ctx context.Context, in changeGateInput, blockers []apitypes.ChangeGateBlocker, message string, attrs ...any) {
+	if in.Precheck {
+		return
+	}
+	for _, gate := range distinctChangeGateNames(blockers) {
+		metrics.RecordChangeGateOverride(ctx, in.Environment, gate, string(in.Checkpoint))
+	}
+	s.logger.Info(message, attrs...)
 }
 
 // approvedOverride returns the first override request a second person
@@ -415,6 +427,10 @@ func (s *Service) overrideOnReason(ctx context.Context, in changeGateInput, bloc
 	request, err := s.newOverrideRequest(ctx, in, blockers)
 	if err != nil || request == nil {
 		return nil, err
+	}
+	if in.Precheck {
+		// Unsaved: the gate that admits the change records its own.
+		return request, nil
 	}
 	return overrides.CreateOnReason(ctx, request)
 }
