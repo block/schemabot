@@ -119,6 +119,11 @@ type PlanRequest struct {
 	// Restores are the tables a rollback plan restores from quarantine,
 	// recorded on its stored plan. Only the rollback planner sets them.
 	Restores rollbackRestores `json:"-"`
+
+	// EmptyTables are the dropped tables a rollback plan creates again
+	// without their rows, recorded on its stored plan so the plan keeps
+	// saying so. Only the rollback planner sets them.
+	EmptyTables map[string][]storage.PlanEmptyTable `json:"-"`
 }
 
 type unsupportedPullSchemaError struct {
@@ -1671,6 +1676,7 @@ func planRow(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaCha
 		CreatedAt:             time.Now(),
 	}
 	storedPlan.RecordRestores(req.Restores)
+	storedPlan.RecordEmptyTables(req.EmptyTables)
 	storedPlan.RecordIgnoreTables(req.IgnoreTables)
 	storedPlan.RecordDropTables(req.DropTables)
 	return storedPlan, nil
@@ -2591,6 +2597,8 @@ func (e *applyPlanError) LogAttrs() []any {
 // Keep in sync with AZ-14 in docs/invariants.md: no HTTP or webhook handler
 // may call this, and TestEnqueueAuthorizedApplyHasNoInRepositoryCaller fails
 // on any caller in this repository that is not listed with its reason.
+//
+// Documented in docs/embedding.md (The authorization boundary); update it in the same change.
 func (s *Service) EnqueueAuthorizedApply(ctx context.Context, req ApplyRequest) (*apitypes.ApplyResponse, int64, error) {
 	ctx, span := otel.Tracer("schemabot").Start(ctx, "EnqueueAuthorizedApply",
 		trace.WithAttributes(
@@ -4335,7 +4343,7 @@ func (s *Service) ExecuteRollbackPlanRestoringDrops(ctx context.Context, apply *
 	return s.executeRollbackPlan(ctx, apply, rollbackRestoresDrops)
 }
 
-func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply, drops rollbackDrops) (*apitypes.PlanResponse, error) {
+func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply, dropsMode rollbackDrops) (*apitypes.PlanResponse, error) {
 	// Every caller resolves the apply through the rollback source guardrails
 	// first, so a nil apply is a programmer invariant violation: an internal
 	// failure that retrying the same request cannot repair.
@@ -4440,10 +4448,11 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	// A table the apply dropped comes back from its quarantined copy, rows
 	// included, while every copy is still there. The rollback withholds it
 	// like a table it leaves alone, so the plan does not create it empty.
-	restores, err := s.rollbackRestoresFor(ctx, drops, apply, plan, full)
+	drops, err := s.rollbackRestoresFor(ctx, dropsMode, apply, plan, full)
 	if err != nil {
 		return nil, err
 	}
+	restores := drops.restores
 	checked := full
 	leftAlone := rollbackTablesOutsideSource(full, plan)
 	if withheld := rollbackWithheldTableNames(leftAlone, restores); len(withheld) > 0 {
@@ -4504,6 +4513,7 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	if err != nil {
 		return nil, fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
 	}
+	req.EmptyTables = drops.empty.stored()
 	if err := s.storePlanResponse(ctx, req, resp, route); err != nil {
 		return nil, err
 	}
@@ -4515,6 +4525,7 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	}
 	out.RollbackLeavesAlone = leftAlone
 	out.RollbackRestores = restores.response()
+	out.RollbackEmptyTables = drops.empty
 	return out, nil
 }
 

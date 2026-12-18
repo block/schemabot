@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -672,10 +671,7 @@ func TestPostFailingAggregatesWithBlockReportsWhetherTheBlockLanded(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := setupE2EServiceWithConfig(t, &api.ServerConfig{Repos: tt.repos})
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-			client := newFakeGitHubClient(t, server.URL)
+			mux, client := newFakeGitHub(t)
 			h := newE2EHandler(t, svc, client)
 			installClient := ghclient.NewInstallationClient(client, h.logger)
 

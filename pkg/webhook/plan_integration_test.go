@@ -40,11 +40,7 @@ func TestE2EPlanWithChanges(t *testing.T) {
 	dbConfig.AllowedDirs = []string{"schema"}
 	svc.Config().Databases[dbName] = dbConfig
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -53,11 +49,7 @@ func TestE2EPlanWithChanges(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",
@@ -151,11 +143,7 @@ func TestE2EPlanUnscopedRejectsMultipleManagedDatabases(t *testing.T) {
 		AllowedDirs:  []string{"schema2"},
 	}
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -210,11 +198,7 @@ func TestE2EPlanUnscopedPlansOwnedDatabaseWhenPRTouchesUnownedConfig(t *testing.
 	dbConfig.AllowedDirs = []string{"schema"}
 	svc.Config().Databases[dbName] = dbConfig
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -262,11 +246,7 @@ func TestE2EPlanUnscopedPlansRegisteredDatabaseWhenPRTouchesUnregisteredConfig(t
 	dbName := "webhook_plan_registry_owned"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -362,11 +342,7 @@ func TestE2EPlanCommandOnRenameVacatingSchemaPlansDatabase(t *testing.T) {
 	dbName := "webhook_plan_rename_vacated"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	result := setupFakeGitHubForRenameVacatingSchema(t, mux, dbName)
 	h := newE2EHandler(t, svc, client)
@@ -391,24 +367,12 @@ func TestE2EAutoPlanOnRenameVacatingSchemaPlansDatabase(t *testing.T) {
 	dbName := "webhook_autoplan_rename_vacated"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	result := setupFakeGitHubForRenameVacatingSchema(t, mux, dbName)
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	assertRenameVacatingSchemaIsPlanned(t, result, dbName)
@@ -440,11 +404,7 @@ func TestE2EPlanSourcePolicyBlocksUnauthorizedRepo(t *testing.T) {
 	dbConfig.AllowedDirs = []string{"schema"}
 	svc.Config().Databases[dbName] = dbConfig
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -517,11 +477,7 @@ func TestE2EPlanNoChanges(t *testing.T) {
 	require.NoError(t, err)
 	_ = db.Close()
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -530,11 +486,7 @@ func TestE2EPlanNoChanges(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",
@@ -595,11 +547,7 @@ func TestE2EPlanConfigNotFound(t *testing.T) {
 	dbName := "webhook_plan_noconfig"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	// The PR changes a schema file, but no schemabot.yaml config exists.
 	schemaFiles := map[string]string{
@@ -607,11 +555,7 @@ func TestE2EPlanConfigNotFound(t *testing.T) {
 	}
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, "", dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",
@@ -679,11 +623,7 @@ func TestE2EPlanCommentShowsTableSizes(t *testing.T) {
 	_, err = appDB.ExecContext(t.Context(), "ANALYZE TABLE `items`")
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -696,11 +636,7 @@ func TestE2EPlanCommentShowsTableSizes(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",
@@ -760,11 +696,7 @@ func TestE2EPlanCommentShowsCollationChanges(t *testing.T) {
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -780,11 +712,7 @@ func TestE2EPlanCommentShowsCollationChanges(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",
@@ -835,18 +763,11 @@ func TestE2EPlanCleansStalePlanOnlyChecksBeforeConvergingAggregates(t *testing.T
 		Conclusion:   checkConclusionActionRequired,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",
@@ -912,18 +833,11 @@ func TestE2EPlanScopedToOneEnvironmentBlocksOnOtherEnvironmentApply(t *testing.T
 		Status:       checkStatusInProgress,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",
@@ -948,11 +862,7 @@ func TestE2EMultiEnvPlan(t *testing.T) {
 	dbName := "webhook_multi_env"
 	svc := setupE2EServiceMultiEnv(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -961,11 +871,7 @@ func TestE2EMultiEnvPlan(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	// "schemabot plan" without -e → multi-env plan
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -1024,11 +930,7 @@ func TestE2EMultiEnvPlanDifferentChanges(t *testing.T) {
 	require.NoError(t, err)
 	_ = db.Close()
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1037,11 +939,7 @@ func TestE2EMultiEnvPlanDifferentChanges(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan",
@@ -1143,11 +1041,7 @@ func TestE2EPlanUsesServerSideTarget(t *testing.T) {
 	t.Cleanup(func() { _ = svc.Close() })
 
 	// Set up fake GitHub API
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1200,11 +1094,7 @@ func TestE2EPlanExcludesIgnoredNamespaces(t *testing.T) {
 	dbConfig.AllowedDirs = []string{"schema"}
 	svc.Config().Databases[dbName] = dbConfig
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\nignore_namespaces:\n  - local_fixtures\n", dbName)
 	schemaFiles := map[string]string{
@@ -1214,11 +1104,7 @@ func TestE2EPlanExcludesIgnoredNamespaces(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",
@@ -1273,11 +1159,7 @@ func TestE2EPlanIgnoringEveryNamespaceFails(t *testing.T) {
 	dbConfig.AllowedDirs = []string{"schema"}
 	svc.Config().Databases[dbName] = dbConfig
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\nignore_namespaces:\n  - %s\n  - local_fixtures\n", dbName, dbName)
 	schemaFiles := map[string]string{
@@ -1287,11 +1169,7 @@ func TestE2EPlanIgnoringEveryNamespaceFails(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot plan -e staging",

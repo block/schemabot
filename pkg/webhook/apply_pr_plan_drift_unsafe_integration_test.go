@@ -58,10 +58,7 @@ func TestE2EPausedApplyAsksForUnsafeConsentAgainWhenThePlanGainedUnsafeChanges(t
 		require.NoError(t, err, "seed the target")
 	}
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": usersWithoutAuthorsSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	handler := newE2EHandler(t, svc, client)

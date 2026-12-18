@@ -1283,7 +1283,52 @@ type PlanResponse struct {
 	// renames each copy back before it runs anything else. Empty on every
 	// other plan.
 	RollbackRestores []*RollbackRestore `json:"rollback_restores,omitempty"`
+	// RollbackEmptyTables lists, on a rollback plan only, the tables the apply
+	// being rolled back dropped that the rollback creates again without their
+	// rows, because no copy of them can be restored, each with the reason.
+	// The plan's CREATE TABLE statements bring them back. Empty on every other
+	// plan.
+	RollbackEmptyTables []*RollbackEmptyTable `json:"rollback_empty_tables,omitempty"`
 }
+
+// RollbackEmptyTable is a dropped table a rollback creates again without its
+// rows (PlanResponse.RollbackEmptyTables).
+type RollbackEmptyTable struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	// Reason says why no copy can be restored: one of the RollbackEmpty
+	// reasons.
+	Reason string `json:"reason"`
+}
+
+// Reasons a rollback creates a dropped table again without its rows
+// (RollbackEmptyTable.Reason).
+const (
+	// RollbackEmptyNoCopy means no copy of the table is recorded for the
+	// apply, such as when it dropped the table while the quarantine was off.
+	// A copy a release that does not record copies made may still sit in the
+	// quarantine, unrecorded.
+	RollbackEmptyNoCopy = "no_copy"
+	// RollbackEmptyCopyDropped means the copy was dropped from the quarantine,
+	// past its retention or otherwise.
+	RollbackEmptyCopyDropped = "copy_dropped"
+	// RollbackEmptyCopyMissing means the copy is no longer in the quarantine,
+	// and neither a restore nor a drop of it is recorded.
+	RollbackEmptyCopyMissing = "copy_missing"
+	// RollbackEmptyCopyRestored means the copy was already restored.
+	RollbackEmptyCopyRestored = "copy_restored"
+	// RollbackEmptyCopyNeverMoved means the drop never moved the table into
+	// quarantine, so no copy of it exists and none will.
+	RollbackEmptyCopyNeverMoved = "copy_never_moved"
+	// RollbackEmptyCopyUnconfirmed means the copy is not yet confirmed in
+	// quarantine. Planning the rollback again once it is restores the rows. It
+	// is given only when no other reason keeps the table out.
+	RollbackEmptyCopyUnconfirmed = "copy_unconfirmed"
+	// RollbackEmptyNameShared means the rollback also changes a table of the
+	// same name in another namespace, and restoring this one would hold that
+	// change back.
+	RollbackEmptyNameShared = "name_shared"
+)
 
 // RollbackRestore is a table a rollback restores from quarantine
 // (PlanResponse.RollbackRestores, ApplyResponse.Restored).

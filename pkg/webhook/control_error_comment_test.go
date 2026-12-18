@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // controlOperationApplyStore serves the apply a control command loads. The
@@ -72,7 +74,7 @@ func TestControlCommandInternalFailureKeepsErrorOutOfComment(t *testing.T) {
 	var logs bytes.Buffer
 	h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
-	h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+	_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "control operation failure comment")
 	assert.Contains(t, body, controlFailureLine("stop"))
@@ -99,7 +101,7 @@ func TestControlCommandAuthoredRefusalShowsItsText(t *testing.T) {
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
 
-	h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+	_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "control operation refusal comment")
 	assert.Contains(t, body, "stop is not supported for this schema change. Use cancel to permanently cancel it")
@@ -147,16 +149,7 @@ func controlFailureLine(command string) string {
 // the fixed line and keeps the failure's own text out of the PR comment.
 func TestEveryControlCommandNamesItselfInFailureLine(t *testing.T) {
 	const repo, pr, installation, requester = "octocat/hello-world", 1, int64(12345), "testuser"
-	commands := map[string]func(h *Handler, r CommandResult){
-		"stop":        func(h *Handler, r CommandResult) { h.handleStopCommand(repo, pr, installation, requester, r) },
-		"cancel":      func(h *Handler, r CommandResult) { h.handleCancelCommand(repo, pr, installation, requester, r) },
-		"start":       func(h *Handler, r CommandResult) { h.handleStartCommand(repo, pr, installation, requester, r) },
-		"release":     func(h *Handler, r CommandResult) { h.handleReleaseCommand(repo, pr, installation, requester, r) },
-		"cutover":     func(h *Handler, r CommandResult) { h.handleCutoverCommand(repo, pr, installation, requester, r) },
-		"skip-revert": func(h *Handler, r CommandResult) { h.handleSkipRevertCommand(repo, pr, installation, requester, r) },
-		"revert":      func(h *Handler, r CommandResult) { h.handleRevertCommand(repo, pr, installation, requester, r) },
-	}
-	for name, run := range commands {
+	for _, name := range []string{action.Stop, action.Cancel, action.Start, action.Release, action.Cutover, action.SkipRevert, action.Revert} {
 		t.Run(name, func(t *testing.T) {
 			client, mux := setupGitHubServer(t)
 			comments := recordComments(t, mux)
@@ -166,7 +159,9 @@ func TestEveryControlCommandNamesItselfInFailureLine(t *testing.T) {
 			}}
 			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-			run(h, planControlCommandResult())
+			core, ok := issueCommentCommandCoreFor(name)
+			require.True(t, ok, "no core for %s", name)
+			_, _ = core(t.Context(), h, durableCommand{repo: repo, pr: pr, installationID: installation, requestedBy: requester, result: planControlCommandResult()})
 
 			body := requireComment(t, comments, name+" failure comment")
 			assert.Contains(t, body, controlFailureLine(name))
@@ -185,7 +180,7 @@ func TestControlCommandOnApplyWithoutDeploymentSaysRetryWillNotHelp(t *testing.T
 	st := &planControlStorage{applies: &controlOperationApplyStore{apply: apply}}
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	h.handleCutoverCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+	_, _ = h.cutoverCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "missing deployment comment")
 	assert.Contains(t, body, "The cutover was not attempted for apply")
@@ -256,7 +251,7 @@ func TestStopCommandOnPostgresNamesTheRemedyInCommentTerms(t *testing.T) {
 			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 			h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
 
-			h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+			_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 			body := requireComment(t, comments, "refused PostgreSQL stop comment")
 			assert.Contains(t, html.UnescapeString(body), tt.want)

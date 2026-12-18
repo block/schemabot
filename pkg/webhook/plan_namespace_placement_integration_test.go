@@ -129,10 +129,7 @@ func newMultiEnvPlanHarnessWithRepo(t *testing.T, productionTargets []api.Target
 	}, logger)
 	t.Cleanup(func() { _ = svc.Close() })
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	result := setupFakeGitHubForPlan(t, mux, files, "database: "+dbName+"\ntype: mysql\n"+configExtra, dbName)
 

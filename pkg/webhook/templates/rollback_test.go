@@ -736,11 +736,11 @@ func TestRenderRollbackKeepsQuotesSchemaAuthoredNames(t *testing.T) {
 // change.
 func TestRenderRollbackKeepsCountsTheRestAndPointsAtTheSourcePlan(t *testing.T) {
 	var changes []*apitypes.RollbackKeptChange
-	for i := range maxRollbackKeptListed + 3 {
+	for i := range maxRollbackListed + 3 {
 		changes = append(changes, &apitypes.RollbackKeptChange{Namespace: "app", Name: "mood", Label: fmt.Sprintf("'label_%02d'", i)})
 	}
 	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{Changes: changes, PlanID: "plan_source"})
-	assert.Equal(t, maxRollbackKeptListed, strings.Count(rendered, "- the label "))
+	assert.Equal(t, maxRollbackListed, strings.Count(rendered, "- the label "))
 	assert.Contains(t, rendered, "- and 3 more, listed in the plan the apply ran: `schemabot list-plans -e staging plan_source`\n")
 }
 

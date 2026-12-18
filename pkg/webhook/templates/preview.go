@@ -4821,6 +4821,29 @@ func PreviewCommentRollbackPlanRestores() string {
 	})
 }
 
+// PreviewCommentRollbackPlanEmptyTables renders a rollback plan comment for
+// an apply that dropped refunds and audit_log: the copy of refunds is still
+// quarantined, so the rollback restores it, but audit_log's copy was already
+// dropped, so the rollback creates audit_log again without its rows.
+func PreviewCommentRollbackPlanEmptyTables() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply-8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"CREATE TABLE `audit_log` (\n  `id` bigint NOT NULL,\n  `event` varchar(64) NOT NULL,\n  PRIMARY KEY (`id`)\n)"},
+		}},
+		RollbackRestores: []*apitypes.RollbackRestore{sampleRollbackRestore()},
+		RollbackEmptyTables: []*apitypes.RollbackEmptyTable{{
+			Namespace: "testapp", Table: "audit_log", Reason: apitypes.RollbackEmptyCopyDropped,
+		}},
+	})
+}
+
 // PreviewCommentRollbackRestoredOnly renders the comment rollback-confirm
 // posts when restoring refunds was all the rollback had to do.
 func PreviewCommentRollbackRestoredOnly() string {
