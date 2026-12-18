@@ -2422,7 +2422,9 @@ plan itself re-plans against its own live schema and judges the apply on that ve
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for MySQL the engine's refusal checks, including
 the judgement that a statement on a table the online copy refuses requires a copy, in
 `judgeStatement` in `pkg/engine/spirit/direct.go`, run by both the plan and the apply's
-routing; for PostgreSQL the
+routing, and the check of the privileges a new table needs, such as `REFERENCES` for its foreign
+keys, in `recordPrivileges` in the same file, which the apply repeats before it creates any table
+(`requirePrivileges` in `pkg/engine/spirit/execution.go`); for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
 table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals and
 the blocked changes recorded for files a planner refuses as written in
