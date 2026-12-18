@@ -489,23 +489,53 @@ func (h *Handler) reconcileWebhookInbox(ctx context.Context) {
 // yet died before recording completion. The reason stays agnostic between those.
 const webhookReconcileStuckReason = "terminated by reconciler: processing lease expired at attempt cap without a terminal write"
 
+// errDurableCommandStuck is the cause a swept command's terminal answer is
+// built from. The answer is the generic command failure line, which never
+// carries the error's own text.
+var errDurableCommandStuck = errors.New("the command's driver stopped before recording an outcome")
+
 // terminateStuckWebhookEvents marks failed every inbox row parked in processing
 // with an expired lease at the attempt cap — the driver reached the cap and its
 // lease expired without a terminal write. FindNext stops reclaiming a processing row once attempts reach the
 // cap, so without this sweep such a row stays unclaimable forever and its
 // delivery GUID deduplicates every redelivery. Terminalizing it emits the row
 // as a failure and makes it eligible for the redeliver-reopen path.
+//
+// A swept PR comment command gets the same terminal comment a command gets when
+// it fails through its last attempt, so the commenter is never left without an
+// answer (AV-7). The sweep answers only the rows its own update moved, so two
+// pods sweeping at once post one comment per row. A comment that cannot be
+// posted is logged and never undoes the sweep or holds back the other rows.
 func (h *Handler) terminateStuckWebhookEvents(ctx context.Context, store storage.WebhookEventStore) {
 	terminated, err := store.TerminateStuckProcessing(ctx, webhookReconcileStuckReason)
 	if err != nil {
-		h.logger.Warn("webhook reconciler failed to terminate stuck processing events", "error", err)
+		h.logger.Warn("webhook reconciler failed to terminate stuck processing events",
+			"terminated_before_error", len(terminated), "error", err)
+	}
+	if len(terminated) == 0 {
 		return
 	}
-	if terminated == 0 {
-		return
+	h.logger.Warn("webhook reconciler terminated stuck processing events", "terminated", len(terminated))
+	metrics.RecordWebhookReconcileStuckTerminated(ctx, int64(len(terminated)))
+	for _, event := range terminated {
+		h.logger.Warn("webhook reconciler terminated a stuck processing event",
+			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
+			"repo", event.Repository, "pr", event.PullRequest, "attempts", event.Attempts)
+		if sweptCommandAlreadyAnswered(event) {
+			h.logger.Info("webhook reconciler posted no terminal comment for the swept command because its answer was recorded as posted",
+				"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest,
+				"comment_id", event.CommandProgress.CommentID)
+			continue
+		}
+		h.postDurableCommandTerminalComment(event, errDurableCommandStuck)
 	}
-	h.logger.Warn("webhook reconciler terminated stuck processing events", "terminated", terminated)
-	metrics.RecordWebhookReconcileStuckTerminated(ctx, terminated)
+}
+
+// sweptCommandAlreadyAnswered reports whether a swept command recorded its
+// answer comment as posted before its driver stopped. The PR already shows
+// that answer, so a failure comment would contradict it.
+func sweptCommandAlreadyAnswered(event *storage.WebhookEvent) bool {
+	return event.CommandProgress != nil && event.CommandProgress.CommentPostedAt != nil
 }
 
 // reconcileRepoWebhookInbox scans one repository's recently updated open PRs

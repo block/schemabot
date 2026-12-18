@@ -286,16 +286,18 @@ func (s *recordingWebhookEventStore) CountTerminalOlderThan(context.Context, tim
 	return 0, errors.New("CountTerminalOlderThan not implemented by recordingWebhookEventStore")
 }
 
-func (s *recordingWebhookEventStore) TerminateStuckProcessing(_ context.Context, reason string) (int64, error) {
+func (s *recordingWebhookEventStore) TerminateStuckProcessing(_ context.Context, reason string) ([]*storage.WebhookEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := time.Now()
-	var terminated int64
+	var terminated []*storage.WebhookEvent
 	for _, event := range s.events {
 		leaseExpired := event.LeaseExpiresAt != nil && !event.LeaseExpiresAt.After(now)
 		if event.State == storage.WebhookEventProcessing && leaseExpired &&
 			event.Attempts >= storage.MaxWebhookEventAttempts {
+			// The caller gets the row as it was before the update.
+			before := *event
 			event.State = storage.WebhookEventFailed
 			event.LastError = reason
 			event.LeaseOwner = ""
@@ -307,7 +309,7 @@ func (s *recordingWebhookEventStore) TerminateStuckProcessing(_ context.Context,
 				completedAt := now
 				event.CompletedAt = &completedAt
 			}
-			terminated++
+			terminated = append(terminated, &before)
 		}
 	}
 	return terminated, nil

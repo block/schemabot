@@ -1036,8 +1036,13 @@ type WebhookEventStore interface {
 	// reopenTerminalWebhookEvent), so this sweep is the automatic complement: it
 	// terminalizes rows nobody redelivered, emitting each as a durable failure
 	// (for metrics/alerting) and draining the stuck-processing gauge without
-	// operator action. Returns the number of rows terminated.
-	TerminateStuckProcessing(ctx context.Context, reason string) (int64, error)
+	// operator action. Returns exactly the rows this call terminated, as they
+	// were read just before the update, so the caller can answer a command that
+	// would otherwise never hear back. A row that another caller terminated or a
+	// redelivery reopened first is not returned, so one row is handed to one
+	// caller. When it fails part-way, the rows already terminated are returned
+	// together with the error.
+	TerminateStuckProcessing(ctx context.Context, reason string) ([]*WebhookEvent, error)
 
 	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
 	// state (WebhookEventStatesTerminal) and were received more than age ago,
