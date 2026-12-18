@@ -3,10 +3,8 @@
 package webhook
 
 import (
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync/atomic"
 	"testing"
 
@@ -15,7 +13,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -57,10 +54,7 @@ func TestRollbackConfirmHandlerDoesNotFetchPRForNoLock(t *testing.T) {
 	httpClient := &http.Client{Transport: &prFetchCountingTransport{base: http.DefaultTransport, count: &prFetchCalls}}
 	client := newGitHubClient(t, gh.WithHTTPClient(httpClient), gh.WithURLs(new(server.URL+"/"), nil))
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	applyIdentifier := "apply_rbconfirm_dedup"
 	_, err := svc.Storage().Applies().Create(t.Context(), &storage.Apply{

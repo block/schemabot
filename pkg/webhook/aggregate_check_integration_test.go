@@ -8,10 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -642,32 +640,11 @@ func TestE2EPassingAggregateOnNonSchemaPR(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(gh.Blob{Content: "AGENTS.md", Encoding: new("utf-8")})
 			})
 
-			// Capture check runs
-			checkRuns := make(chan checkRunCapture, 10)
-			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-				var body checkRunCapture
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				checkRuns <- body
-				w.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-			})
+			checkRuns := captureCheckRuns(mux)
 
-			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-			installClient := ghclient.NewInstallationClient(client, logger)
-			factory := &fakeClientFactory{client: installClient}
+			h := newSluglessE2EHandler(t, svc, client)
 
-			h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
-
-			req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-				action:  "opened",
-				headSHA: "abc123",
-				headRef: "feature-branch",
-			}, nil)
-
-			rr := httptest.NewRecorder()
-			h.ServeHTTP(rr, req)
-
-			require.Equal(t, http.StatusOK, rr.Code)
+			rr := servePROpened(t, h)
 			assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 			// Wait for both passing aggregates (staging + production)
@@ -725,31 +702,11 @@ func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 	})
 
 	// Any check-run POST here is a failure — a participant must stay silent.
-	checkRuns := make(chan checkRunCapture, 10)
-	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-		var body checkRunCapture
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		checkRuns <- body
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
+	checkRuns := captureCheckRuns(mux)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
+	h := newSluglessE2EHandler(t, svc, client)
 
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
-
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	// Wait until async config discovery reads the PR files, then drain
@@ -796,14 +753,7 @@ func TestE2ECheckRunRerequestReplansCurrentPR(t *testing.T) {
 		})
 	})
 
-	checkRuns := make(chan checkRunCapture, 10)
-	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-		var body checkRunCapture
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		checkRuns <- body
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
+	checkRuns := captureCheckRuns(mux)
 
 	h := newE2EHandler(t, svc, client)
 	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{
@@ -923,20 +873,9 @@ func TestE2EPassingAggregateSynchronizeUpdatesNewSHA(t *testing.T) {
 	})
 
 	// Capture check runs with HEAD SHA
-	checkRuns := make(chan checkRunCapture, 10)
-	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-		var body checkRunCapture
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		checkRuns <- body
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
+	checkRuns := captureCheckRuns(mux)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	// Step 1: PR opened with sha1
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
@@ -1178,32 +1117,11 @@ func TestE2EPassingAggregateOnSQLWithoutSchemabotYAML(t *testing.T) {
 		},
 	})
 
-	// Capture check runs
-	checkRuns := make(chan checkRunCapture, 10)
-	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-		var body checkRunCapture
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		checkRuns <- body
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
+	checkRuns := captureCheckRuns(mux)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
+	h := newSluglessE2EHandler(t, svc, client)
 
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
-
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	// Should post passing aggregate even though .sql files changed
@@ -1251,32 +1169,11 @@ func TestE2EPassingAggregateWithoutAllowedEnvs(t *testing.T) {
 		})
 	})
 
-	// Capture check runs
-	checkRuns := make(chan checkRunCapture, 10)
-	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-		var body checkRunCapture
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		checkRuns <- body
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
+	checkRuns := captureCheckRuns(mux)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
+	h := newSluglessE2EHandler(t, svc, client)
 
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
-
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	// Single-instance mode posts a global "SchemaBot" passing aggregate
@@ -1312,21 +1209,9 @@ func TestE2EFailingAggregateOnPlanError(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, "unconfigured-db")
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
+	h := newSluglessE2EHandler(t, svc, client)
 
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
-
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
+	servePROpened(t, h)
 
 	// Should get a comment with the error
 	select {
