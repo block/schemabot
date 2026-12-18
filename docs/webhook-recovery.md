@@ -192,8 +192,10 @@ which databases the pull request touches. See
 
 When a head is not covered, the reconciler counts it as missing. With recovery on
 (the default), it then stores a recovery delivery for it: a `pull_request`
-`synchronize` row whose ID is `recon:` followed by a digest of the repository, the
-pull request number and the first 12 characters of the head SHA. A driver
+`synchronize` row whose ID has the shape `recon:<digest>:<pr>@<sha12>`. The
+digest covers the repository and the targets SchemaBot found for the head. The
+pull request number and the first 12 characters of the head SHA follow it in
+plain text, so an operator can find a head's row from those two. A driver
 claims it and plans it through the same flow as any push. The ID is the same
 every time the same head and target are found missing, so two replicas, or the
 reconciler and `check_suite` recovery, produce one row between them.

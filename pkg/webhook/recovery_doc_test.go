@@ -3,6 +3,7 @@ package webhook
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -73,10 +74,61 @@ func TestWebhookRecoveryDocMatchesDefaults(t *testing.T) {
 		{"check suite grace", fmt.Sprintf("the wait of %s (`defaultCheckSuiteRecoveryGrace`", docDuration(defaultCheckSuiteRecoveryGrace))},
 		{"recovery reopens", fmt.Sprintf("After %d reopens (`maxSynthesizedRecoveryReopens`", maxSynthesizedRecoveryReopens)},
 		{"inbox sampling", fmt.Sprintf("sampled every %s (`api.WebhookInboxMetricsInterval`", docDuration(api.WebhookInboxMetricsInterval))},
+		{"poll cadence", fmt.Sprintf("about the %s poll cadence", docDuration(defaultDurableWebhookPollInterval))},
+
+		// Restatements outside the settings: the layer table, the check_suite
+		// section and the metrics tables.
+		{"layer table check suite", fmt.Sprintf("| About %s after the push |", docDuration(defaultCheckSuiteRecoveryGrace))},
+		{"layer table reconciler", fmt.Sprintf("| Every %s, over a %d hour window |", docDuration(defaultWebhookReconcileInterval), int(defaultWebhookReconcileLookback.Hours()))},
+		{"check suite diagram", fmt.Sprintf("not claimable for %s", docDuration(defaultCheckSuiteRecoveryGrace))},
+		{"check suite against reconciler", fmt.Sprintf("in minutes instead of up to %d.", int((defaultWebhookReconcileInterval + defaultWebhookReconcileGrace).Minutes()))},
+		{"failed cover in metrics", fmt.Sprintf("aged out of its %d minute cover", int(storage.WebhookEventFailedCoverageCoolOff.Minutes()))},
+		{"scan passes in metrics", fmt.Sprintf("waits passes times %s", docDuration(defaultWebhookReconcileInterval))},
 	}
+	wants := make([]string, 0, len(tests))
 	for _, tt := range tests {
+		wants = append(wants, tt.want)
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Contains(t, doc, tt.want, "docs/webhook-recovery.md is out of step with the code; update the guide")
 		})
+	}
+	t.Run("every duration is pinned", func(t *testing.T) {
+		assert.Empty(t, unpinnedDurations(doc, wants),
+			"docs/webhook-recovery.md states a duration this test does not check; add a row for it above")
+	})
+}
+
+// docDurationPattern finds a duration the guide states: "30 minutes",
+// "48 hour window", or a bare bound such as "up to 45".
+var docDurationPattern = regexp.MustCompile(`\b\d+ (?:second|minute|hour|day)s?\b|\bup to \d+\b`)
+
+// unpinnedDurations returns each duration in doc that no want covers, so a
+// restated default cannot drift while the row that pins it is updated.
+func unpinnedDurations(doc string, wants []string) []string {
+	pinned := make([]bool, len(doc))
+	for _, want := range wants {
+		markOccurrences(pinned, doc, want)
+	}
+	var unpinned []string
+	for _, span := range docDurationPattern.FindAllStringIndex(doc, -1) {
+		if !pinned[span[0]] || !pinned[span[1]-1] {
+			unpinned = append(unpinned, doc[span[0]:span[1]])
+		}
+	}
+	return unpinned
+}
+
+// markOccurrences sets pinned for every byte of each occurrence of want in doc.
+func markOccurrences(pinned []bool, doc, want string) {
+	for from := 0; ; {
+		i := strings.Index(doc[from:], want)
+		if i < 0 {
+			return
+		}
+		start := from + i
+		for j := start; j < start+len(want); j++ {
+			pinned[j] = true
+		}
+		from = start + 1
 	}
 }
