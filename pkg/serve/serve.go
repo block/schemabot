@@ -1663,6 +1663,11 @@ func buildWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Service, logge
 	return buildSingleAppWebhookRuntime(serverConfig, svc, logger)
 }
 
+// buildSingleAppWebhookRuntime resolves the single App's private key once, at
+// startup, and holds it for the life of the process.
+// Documented in docs/github-app-setup.md (Rotating the Private Key);
+// update it in the same change.
+// Its log message is quoted there and checked by TestKeyRotationLogLinesAreDocumented.
 func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Service, logger *slog.Logger) (webhookRuntime, error) {
 	// The credentials are resolved once and the outcome decides the runtime.
 	// An App that is not configured, or whose credentials are declared but not
@@ -1780,7 +1785,9 @@ func disabledWebhookRuntime(logger *slog.Logger) webhookRuntime {
 // resolves the remaining per-App credentials (private key, webhook secret)
 // and assembles the dispatch tables and ClientSet. Any resolution error
 // fails startup so a misconfigured multi-App deployment never serves the
-// webhook endpoint.
+// webhook endpoint. Each App's private key is read once, at startup.
+// Documented in docs/github-app-setup.md (Rotating the Private Key);
+// update it in the same change.
 func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Service, logger *slog.Logger) (webhookRuntime, error) {
 	appsByID, err := serverConfig.ResolveGitHubAppsByID()
 	if err != nil {
