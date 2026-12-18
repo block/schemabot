@@ -34,6 +34,16 @@ type Installation struct {
 	Requested bool
 }
 
+// SettingsURL is where the account's owner reviews the installation on
+// githubURL, the GitHub the App lives on: its repositories, and permissions
+// waiting to be accepted.
+func (i Installation) SettingsURL(githubURL string) string {
+	if i.AccountIsOrg {
+		return fmt.Sprintf("%s/organizations/%s/settings/installations/%d", githubURL, i.Account, i.ID)
+	}
+	return fmt.Sprintf("%s/settings/installations/%d", githubURL, i.ID)
+}
+
 // RepoTotal is how many repositories the App can see when the user chose
 // them one by one.
 func (i Installation) RepoTotal() int {
@@ -54,9 +64,9 @@ func (i Installation) ShownRepos() (names []string, more int) {
 	return names, i.RepoTotal() - len(names)
 }
 
-// errInstallationSuspended is returned for an installation its account has
+// ErrInstallationSuspended is returned for an installation its account has
 // suspended: it cannot mint tokens, so SchemaBot cannot use it.
-var errInstallationSuspended = errors.New("the installation is suspended")
+var ErrInstallationSuspended = errors.New("the installation is suspended")
 
 // maxListedRepos bounds how many repositories VerifyInstallation lists.
 const maxListedRepos = 100
@@ -75,7 +85,7 @@ func VerifyInstallation(ctx context.Context, apiURL *url.URL, saved Saved, id in
 		return Installation{}, fmt.Errorf("look up installation %d of app %s: %w", id, saved.App.Slug, err)
 	}
 	if inst.SuspendedAt != nil {
-		return Installation{}, fmt.Errorf("installation %d of app %s on %s: %w", id, saved.App.Slug, inst.GetAccount().GetLogin(), errInstallationSuspended)
+		return Installation{}, fmt.Errorf("installation %d of app %s on %s: %w", id, saved.App.Slug, inst.GetAccount().GetLogin(), ErrInstallationSuspended)
 	}
 	out := Installation{
 		ID:           id,
