@@ -123,6 +123,20 @@ type UnsafeChangeData struct {
 	// VSchemaNamespace names the namespace whose VSchema this change alters.
 	// Empty for a change to a table.
 	VSchemaNamespace string
+	// Namespace is the namespace whose plan carries this change. Empty when
+	// unknown.
+	Namespace string
+	// Namespaces names every namespace whose plan carries this same change,
+	// once FoldUnsafeNamespaces merged their copies, so a change a database
+	// runs in each of its schemas is listed once.
+	Namespaces []string
+	// TotalNamespaces is how many namespaces the plan changes, so the line
+	// reads "in all 8 schemas" or "in 3 of 8 schemas". Zero when the plan
+	// changes one namespace, whose name the line leaves out.
+	TotalNamespaces int
+	// NamespaceNoun is what the plan calls its namespaces, set with
+	// TotalNamespaces.
+	NamespaceNoun presentation.Noun
 }
 
 // NamespaceNounFor is what a plan calls its namespaces: the schemas of a
@@ -132,6 +146,32 @@ func NamespaceNounFor(isMySQL bool, databaseType string) presentation.Noun {
 		return presentation.SchemaNoun
 	}
 	return presentation.NamespaceNounFor(databaseType)
+}
+
+// FoldUnsafeNamespaces merges the unsafe changes that differ only in their
+// namespace into one change naming each namespace that carries it. total is
+// how many namespaces the plan changes; when it is one or fewer, no line
+// names a namespace and the changes are returned as they are.
+func FoldUnsafeNamespaces(changes []UnsafeChangeData, noun presentation.Noun, total int) []UnsafeChangeData {
+	if total <= 1 {
+		return changes
+	}
+	folds := presentation.FoldNamespaces(changes,
+		func(c UnsafeChangeData) string { return c.Namespace },
+		func(c UnsafeChangeData) string {
+			return fmt.Sprintf("%q %q %q %q %q %d %q %d %q", c.Table, c.Reason, c.DDL, c.ChangeType, c.Shards, c.TotalShards, c.Targets, c.TotalTargets, c.VSchemaNamespace)
+		})
+	folded := make([]UnsafeChangeData, 0, len(folds))
+	for _, fold := range folds {
+		c := fold.Item
+		if len(fold.Namespaces) > 0 {
+			c.Namespaces = fold.Namespaces
+			c.TotalNamespaces = total
+			c.NamespaceNoun = noun
+		}
+		folded = append(folded, c)
+	}
+	return folded
 }
 
 // BlockedChangeData is a planned change the engine deterministically refuses:
@@ -2802,30 +2842,30 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 		singleKeyspace = true
 	}
 
+	noun := NamespaceNounFor(data.IsMySQL, data.DatabaseType)
+	folds := foldKeyspaceChanges(data.Changes, !data.IsMySQL)
+
 	// The VSchema diff budget is per comment, not per keyspace: split it
-	// across the keyspaces that will render a diff so a multi-keyspace plan
-	// stays bounded.
+	// across the diffs that will render, one per fold of keyspaces sharing a
+	// diff, so a multi-keyspace plan stays bounded.
 	diffCount := 0
-	for _, ks := range data.Changes {
-		if ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
+	for _, fold := range folds {
+		if ks := fold.Item; ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
 			diffCount++
 		}
 	}
 	diffBudget := vschemaDiffBudget(diffCount)
-
-	for _, ks := range data.Changes {
+	total := 0
+	for _, fold := range folds {
+		total += len(fold.Namespaces)
+	}
+	for _, fold := range folds {
+		ks := fold.Item
 		hasVSchemaChanges := ks.VSchemaChanged && !data.IsMySQL
-		hasDDLChanges := len(ks.Statements) > 0 || len(ks.Shards) > 0
-		if !hasDDLChanges && !hasVSchemaChanges && !ks.Finalize {
-			continue
-		}
+		hasDDLChanges := keyspaceHasDDL(ks)
 
 		if !singleKeyspace {
-			label := "Keyspace"
-			if schemaNamespaces {
-				label = "Schema Name"
-			}
-			writeNamespaceLabel(sb, data, label, ui.CodeSpan(ks.Keyspace))
+			writeKeyspaceFoldLabel(sb, data, fold.Namespaces, presentation.NamespaceScope{Noun: noun, Total: total})
 		}
 
 		if hasVSchemaChanges {
@@ -2851,10 +2891,81 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 	}
 }
 
+// foldKeyspaceChanges folds the keyspaces whose changes render identically,
+// so a database split into many schemas that runs the same change in each
+// shows that change once, headed by the schemas it runs in, and a schema whose
+// change differs stands on its own rather than among copies of the rest.
+// Keyspaces with nothing to render are left out; vschema says whether the
+// plan renders VSchema changes. countPlanDDLBlocks folds with this too, so
+// the DDL budget is shared across exactly the blocks the comment renders.
+func foldKeyspaceChanges(changes []KeyspaceChangeData, vschema bool) []presentation.NamespaceFold[KeyspaceChangeData] {
+	var withWork []KeyspaceChangeData
+	for _, ks := range changes {
+		if keyspaceHasWork(ks, vschema) {
+			withWork = append(withWork, ks)
+		}
+	}
+	return presentation.FoldNamespaces(withWork,
+		func(ks KeyspaceChangeData) string { return ks.Keyspace },
+		keyspaceWorkKey)
+}
+
+// keyspaceHasWork reports whether a keyspace has anything to render: DDL, a
+// VSchema change when the plan renders them, or a finalize.
+func keyspaceHasWork(ks KeyspaceChangeData, vschema bool) bool {
+	if keyspaceHasDDL(ks) || ks.Finalize {
+		return true
+	}
+	return vschema && ks.VSchemaChanged
+}
+
 // keyspaceHasDDL reports whether a keyspace has DDL to render, in its own
 // statements or on any of its shards.
 func keyspaceHasDDL(ks KeyspaceChangeData) bool {
 	return len(ks.Statements) > 0 || len(ks.Shards) > 0
+}
+
+// keyspaceWorkKey is everything the comment renders for a keyspace's changes
+// except the keyspace's name: its statements, what each is labelled with,
+// its shards, and its VSchema change. Two keyspaces with the same key render
+// the same blocks. Table sizes and collation changes are left out: they
+// render in sections of their own, which name each keyspace.
+func keyspaceWorkKey(ks KeyspaceChangeData) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "statements %q\n", ks.Statements)
+	for _, sh := range ks.Shards {
+		fmt.Fprintf(&b, "shard %q %t %q\n", sh.Shard, sh.Satisfied, sh.Statements)
+	}
+	for _, stmt := range keyspaceStatements(ks) {
+		fmt.Fprintf(&b, "statement %q table %q catalog %t refused %t notes %q\n",
+			stmt, ks.Tables[stmt], ks.CatalogOnly[stmt], ks.Refused[stmt], ks.Notes[stmt])
+	}
+	fmt.Fprintf(&b, "vschema %t %q finalize %t\n", ks.VSchemaChanged, ks.VSchemaDiff, ks.Finalize)
+	return b.String()
+}
+
+// writeKeyspaceFoldLabel labels the changes of a fold of keyspaces: by name
+// for one keyspace, as a list for a few, and for many as how many of the
+// plan's total they are, with the names in a collapsed grid beneath.
+func writeKeyspaceFoldLabel(sb *strings.Builder, data PlanCommentData, namespaces []string, scope presentation.NamespaceScope) {
+	label := "Keyspace"
+	if scope.Noun == presentation.SchemaNoun {
+		label = "Schema Name"
+	}
+	if len(namespaces) == 1 {
+		writeNamespaceLabel(sb, data, label, ui.CodeSpan(namespaces[0]))
+		return
+	}
+	label = "Keyspaces"
+	if scope.Noun == presentation.SchemaNoun {
+		label = "Schema Names"
+	}
+	if len(namespaces) <= shardNamesInlineLimit {
+		writeNamespaceLabel(sb, data, label, strings.Join(inlineCodeList(namespaces), ", "))
+		return
+	}
+	writeNamespaceLabel(sb, data, label, presentation.CoveragePhrase(scope.Noun, len(namespaces), scope.Total))
+	writeCollapsedNameGrid(sb, "", label, namespaces)
 }
 
 // keyspaceFinalizeNote is the plan comment's line for a keyspace whose only
@@ -2866,10 +2977,12 @@ const keyspaceFinalizeNote = "_Finalized by the engine once every shard's DDL ha
 // changes — one per unsharded keyspace with statements and one per group of
 // shards that share a change — so the comment's DDL budget is shared across
 // exactly those sections. A section renders its statements as separate
-// blocks, but they draw on the section's share together.
-func countPlanDDLBlocks(changes []KeyspaceChangeData) int {
+// blocks, but they draw on the section's share together. isMySQL is the
+// plan's, so the keyspaces fold exactly as writeKeyspaceChanges folds them.
+func countPlanDDLBlocks(changes []KeyspaceChangeData, isMySQL bool) int {
 	count := 0
-	for _, ks := range changes {
+	for _, fold := range foldKeyspaceChanges(changes, !isMySQL) {
+		ks := fold.Item
 		if len(ks.Shards) == 0 {
 			if len(ks.Statements) > 0 {
 				count++
@@ -4370,12 +4483,12 @@ func combinedTargetPlanChanges(data PlanCommentData) []KeyspaceChangeData {
 // primary plan's, or every target plan's when the rollout renders them.
 func countCommentDDLBlocks(data PlanCommentData) int {
 	if !RendersTargetPlans(data.DeploymentDrift) {
-		return countPlanDDLBlocks(data.Changes)
+		return countPlanDDLBlocks(data.Changes, data.IsMySQL)
 	}
 	count := 0
 	for _, g := range data.DeploymentDrift.Plans {
 		if !g.Empty() {
-			count += countPlanDDLBlocks(targetPlanChanges(g, data))
+			count += countPlanDDLBlocks(targetPlanChanges(g, data), data.IsMySQL)
 		}
 	}
 	return count
@@ -4786,6 +4899,9 @@ func splitDestructiveDrops(changes []UnsafeChangeData, databaseType string) (dro
 // targets that carry it when that is not all of them.
 func unsafeChangeLabel(c UnsafeChangeData) string {
 	table := ui.CodeSpan(c.Table)
+	if c.TotalNamespaces > 0 && len(c.Namespaces) > 0 {
+		table += " in " + presentation.NamespacesPhrase(c.NamespaceNoun, c.Namespaces, c.TotalNamespaces, ui.CodeSpan)
+	}
 	if len(c.Shards) > 0 {
 		table = fmt.Sprintf("%s (%s)", table, planShardList(c.Shards, c.TotalShards))
 	}

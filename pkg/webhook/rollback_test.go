@@ -666,11 +666,41 @@ func TestPlanDirectChangesListsEveryNamespaceOfAMixedPlan(t *testing.T) {
 
 	direct := planDirectChanges(planResp)
 	require.Len(t, direct, 2)
-	assert.Equal(t, "events", direct[0].Table)
+	assert.Equal(t, "commerce.events", direct[0].Table, "a plan with direct changes in two namespaces names each one's")
 	assert.Equal(t, []string{"-80"}, direct[0].Shards)
-	assert.Equal(t, "codes", direct[1].Table)
+	assert.Equal(t, 2, direct[0].TotalShards)
+	assert.Equal(t, "lookup.codes", direct[1].Table)
 	assert.Equal(t, "the table has ~300 rows", direct[1].Reason)
 	assert.Empty(t, direct[1].Shards)
+}
+
+// Two keyspaces each run `users` directly: commerce on one of its two shards,
+// customer on all four of its own. Each keyspace's change is listed apart,
+// named with its keyspace, and counted against that keyspace's shards, so
+// customer's reads as every shard rather than four of six.
+func TestPlanDirectChangesCountEachKeyspacesOwnShards(t *testing.T) {
+	users := func(namespace string) *apitypes.TableChangeResponse {
+		return &apitypes.TableChangeResponse{TableName: "users", Namespace: namespace, ChangeType: "alter",
+			ExecutionMode: "direct", ModeReason: "the table has ~500 rows"}
+	}
+	shard := func(namespace, name string, changed bool) *apitypes.ShardPlanResponse {
+		sp := &apitypes.ShardPlanResponse{Namespace: namespace, Shard: name}
+		if changed {
+			sp.Changes = []*apitypes.TableChangeResponse{users(namespace)}
+		}
+		return sp
+	}
+	planResp := &apitypes.PlanResponse{
+		Shards: []*apitypes.ShardPlanResponse{
+			shard("commerce", "-80", true), shard("commerce", "80-", false),
+			shard("customer", "-40", true), shard("customer", "40-80", true), shard("customer", "80-c0", true), shard("customer", "c0-", true),
+		},
+	}
+
+	direct := planDirectChanges(planResp)
+	require.Len(t, direct, 2)
+	assert.Equal(t, templates.DirectChangeData{Namespace: "commerce", Table: "commerce.users", Reason: "the table has ~500 rows", Shards: []string{"-80"}, TotalShards: 2}, direct[0])
+	assert.Equal(t, templates.DirectChangeData{Namespace: "customer", Table: "customer.users", Reason: "the table has ~500 rows", Shards: []string{"-40", "40-80", "80-c0", "c0-"}, TotalShards: 4}, direct[1])
 }
 
 // A rollback whose stored plan removes a vindex is refused without
