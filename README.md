@@ -104,6 +104,7 @@ Start here:
 - [GitHub App setup](./docs/github-app-setup.md): Connect SchemaBot to your repositories
 - [CLI guide](./docs/cli.md): Inspect your databases and run changes
 - [Roll back a schema change](./docs/rollback.md): Undo an apply on an open PR, or reverse a merged one
+- [Troubleshooting](./docs/troubleshooting.md): Find the fix for a blocked PR, a missing check, or a stuck apply
 - [AI agents](./docs/ai-agents.md): Give your agent the schema, the plan, and clear boundaries, or drop in the ready-made [agent skill](./skills/schemabot/SKILL.md)
 - [Engines](./docs/engines.md): See how changes run on [MySQL](./docs/mysql.md), [PostgreSQL](./docs/postgresql.md), and [Vitess](./docs/vitess.md)
 - [Building blocks](./docs/building-blocks.md): Use Spirit and pg-sprite on their own, without SchemaBot
