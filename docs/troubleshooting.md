@@ -55,9 +55,10 @@ Use the gentlest command that does the job:
 
 - **Stop before you cancel.** A stop takes effect quickly and keeps the
   checkpoint, so nothing is lost if the change turns out to be fine.
-- **Every command also works as a PR comment** (`schemabot stop`,
-  `schemabot cutover`, and so on) on the PR that started the apply. Use the
-  PR when the change's owner should see the action in their timeline.
+- **Every command also works as a PR comment** that names the apply
+  (`schemabot stop <apply-id>`, `schemabot cutover <apply-id>`, and so on),
+  even on the PR that started it. Use the PR when the change's owner should
+  see the action in their timeline.
 - **Confirm the effect** with `schemabot status <apply-id>`. A command is a
   request, and the apply's state says when it has acted.
 
@@ -78,8 +79,11 @@ the broken part, the normal tools stop working too.
   another pod claims its work once the lease goes stale, after about
   1 minute (`storage.ApplyLeaseStaleAfter`) plus one driver poll. A pod that
   shuts down cleanly hands its work back at once.
-- **Throttled is not stuck.** A throttled copy still shows rows moving, and
-  the progress display names the reason.
+- **Throttled is not stuck.** A throttle can pause a copy, so rows may not
+  move while it lasts. On MySQL the progress display marks it `(throttled)`
+  and names the reason ([throttling](mysql.md#throttling)). SchemaBot does
+  not show a Vitess deploy request's throttle, only a slow copy, so check its
+  throttle state in PlanetScale first ([throttling](vitess.md#throttling)).
 - **`stopped` and `failed_retryable` are waiting, not stuck.** See the
   [state reference](apply-lifecycle.md#state-reference).
 - **A pending apply no driver has claimed** shows up in the
@@ -100,17 +104,23 @@ the broken part, the normal tools stop working too.
 
 A stuck data plane can hold up every database in the environment, because
 drivers claim work oldest first. SchemaBot frees most of these on its own:
-a drive whose tables have shown no progress for 5 minutes
+a drive that has written no task progress to storage for 5 minutes
 (`storage.ApplyDriveStallAfter`) while its lease stays fresh is cancelled,
 logged as `operator: drive has mirrored no task progress for the full stall
-window`, and the operation is claimed again.
+window`, and the operation is claimed again. The check looks at those writes,
+not at row counts: a drive that keeps polling rewrites its tasks even when
+their counts do not move, so a copy frozen that way stays active and needs
+the steps below.
 
 ### What to do, in order
 
-1. **Cancel, or stop.** Run `schemabot cancel <apply-id>` (or `stop`, to keep
-   the copy). The request is stored, so it survives restarts, but a driver
-   has to act on it. If the output shows some tables skipped and the apply
-   still active, the rest are held by a stuck driver.
+1. **Cancel, or stop.** Run `schemabot cancel <apply-id> -e <environment>`
+   (or `stop`, to keep the copy). The request is stored, so it survives
+   restarts, but a driver has to act on it. Tables that had already finished
+   are counted as skipped, so skipped tables alone say nothing. If the apply
+   is still active a few minutes later and shows the signs in
+   [Which part is stuck](#which-part-is-stuck), no driver is acting on the
+   request.
 2. **If the data plane is stuck, restart its pods.** A pod that stops
    renewing its lease lets another pod claim the work about a minute later.
    If a fresh pod claims the operation and it sticks the same way, the
