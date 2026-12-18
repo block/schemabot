@@ -7,6 +7,7 @@ to see what is changing across your fleet.
 | What would you like to do? | Start here |
 |---|---|
 | Try SchemaBot for the first time | [Initialize your database](#initialize-your-database) or [try the demo](../README.md#quick-start) |
+| Plan every pull request | [Connect GitHub](#connect-github) |
 | See what is in a database | [Read the live schema](#read-the-live-schema) |
 | Recover a dropped table | [List quarantined tables](#list-quarantined-tables) |
 | Make a schema change | [Plan and apply a change](#plan-and-apply-a-change) |
@@ -51,6 +52,13 @@ own `--dsn`, naming the same host and port. Every database's connection
 variable then has to be set wherever the runtime starts. To keep a database's
 state somewhere else, choose a new `--runtime` and `--profile`.
 Use a local filesystem that supports exclusive directory rename for `--schema-dir`.
+
+## Connect GitHub
+
+To have SchemaBot plan every pull request, follow the
+[GitHub App setup guide](github-app-setup.md#create-the-app-from-the-cli).
+It starts with `schemabot github create-app`, which creates and installs the
+App for you.
 
 ## Manage a local runtime
 
