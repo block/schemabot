@@ -25,7 +25,7 @@ func TestTroubleshootingDocMatchesCode(t *testing.T) {
 	t.Run("quoted durations", func(t *testing.T) {
 		for _, want := range []string{
 			"after about " + minutes(t, storage.ApplyLeaseStaleAfter) + " (`storage.ApplyLeaseStaleAfter`)",
-			"once it has waited " + minutes(t, OperatorStuckPendingApplyThreshold) + " (`api.OperatorStuckPendingApplyThreshold`)",
+			"`updated_at` is more than " + minutes(t, storage.ApplyLeaseStaleAfter) + " old (`storage.ApplyLeaseStaleAfter`)",
 			"written no task progress to storage for " + minutes(t, storage.ApplyDriveStallAfter) + " (`storage.ApplyDriveStallAfter`)",
 		} {
 			assert.Truef(t, strings.Contains(doc, want), "docs/troubleshooting.md must contain %q", want)
