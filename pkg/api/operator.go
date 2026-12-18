@@ -1514,13 +1514,7 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 	// would never be durably recorded. The operation row is authoritative for
 	// its own deployment; the parent state is derived from the operation rows
 	// afterward via updateApplyStateFromOperations.
-	marked, err := s.markOperationFromOwnResult(operationLeaseCtx, driverID, op)
-	if err != nil {
-		s.logOperationResultNotRecorded(operationLeaseCtx, append(apply.LogAttrs(),
-			"driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment), err)
-		return claimSpent
-	}
-	if !marked {
+	if !s.recordOperationResult(operationLeaseCtx, driverID, apply, op) {
 		return claimSpent
 	}
 
@@ -1951,13 +1945,7 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 	//
 	// An operation its remote apply settled before reaching arrives the same
 	// way: the drive failed its tasks with that reason.
-	marked, err := s.markOperationFromOwnResult(operationLeaseCtx, driverID, op)
-	if err != nil {
-		s.logOperationResultNotRecorded(operationLeaseCtx, append(apply.LogAttrs(),
-			"driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment), err)
-		return claimSpent
-	}
-	if !marked {
+	if !s.recordOperationResult(operationLeaseCtx, driverID, apply, op) {
 		return claimSpent
 	}
 
@@ -3332,18 +3320,25 @@ func (s *Service) failOperationWithoutTasks(opCtx, applyCtx context.Context, dri
 	s.publishTerminalSummaryIfWon(applyCtx, driverID, apply, result)
 }
 
-// logOperationResultNotRecorded logs a drive whose outcome could not be
-// written to its apply_operation row. Shutdown cancels the driver context,
-// which fails that write too; the claim is then handed back and the next
-// driver records the outcome, so the interrupted write is logged at info
+// recordOperationResult writes a finished drive's outcome to its
+// apply_operation row from the operation's own tasks, and reports whether the
+// row reached a terminal state the parent apply can be derived from. A row its
+// tasks leave running stays claimable for a later poll. Shutdown cancels the
+// driver context, which fails this write too; the claim is then handed back and
+// the next driver records the outcome, so the interrupted write logs at warn
 // rather than as a failure.
-func (s *Service) logOperationResultNotRecorded(ctx context.Context, attrs []any, err error) {
-	attrs = append(attrs, "error", err)
+func (s *Service) recordOperationResult(ctx context.Context, driverID int, apply *storage.Apply, op *storage.ApplyOperation) bool {
+	marked, err := s.markOperationFromOwnResult(ctx, driverID, op)
+	if err == nil {
+		return marked
+	}
+	attrs := append(apply.LogAttrs(), "driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "error", err)
 	if errors.Is(ctx.Err(), context.Canceled) {
-		s.logger.Info("operator: shutdown interrupted recording this apply_operation's result from its tasks; its claim is handed back and the next driver records it", attrs...)
-		return
+		s.logger.Warn("operator: shutdown interrupted recording this apply_operation's result from its tasks; its claim is handed back and the next driver records it", attrs...)
+		return false
 	}
 	s.logger.Error("operator: failed to update apply_operation from its tasks; derived apply state not updated", attrs...)
+	return false
 }
 
 // settledDriveErrorAllowsOperationUpdate reports whether the drive proved the
