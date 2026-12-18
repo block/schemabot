@@ -1559,6 +1559,16 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 			}
 		}
 		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
+			if c.ChangeType == VSchemaChangeType {
+				// A VSchema change's Table already names its keyspace, so it
+				// carries no namespace of its own and no schema count.
+				key := strings.Join([]string{c.Table, c.DDL, c.Reason}, "\x00")
+				if !seen[key] {
+					seen[key] = true
+					result = append(result, c)
+				}
+				return
+			}
 			for _, own := range group.membersOwnNamespaces(namespace) {
 				key := strings.Join([]string{own, c.Table, c.DDL, c.Reason}, "\x00")
 				if seen[key] {
@@ -1571,7 +1581,9 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 		})
 	}
 	for i := range result {
-		result[i].PlanNamespaces = len(namespaces)
+		if result[i].ChangeType != VSchemaChangeType {
+			result[i].PlanNamespaces = len(namespaces)
+		}
 	}
 	return result
 }
