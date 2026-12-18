@@ -7,6 +7,7 @@ to see what is changing across your fleet.
 | What would you like to do? | Start here |
 |---|---|
 | Try SchemaBot for the first time | [Initialize your database](#initialize-your-database) or [try the demo](../README.md#quick-start) |
+| Plan every pull request | [Connect GitHub](#connect-github) |
 | See what is in a database | [Read the live schema](#read-the-live-schema) |
 | Recover a dropped table | [List quarantined tables](#list-quarantined-tables) |
 | Make a schema change | [Plan and apply a change](#plan-and-apply-a-change) |
@@ -51,6 +52,25 @@ own `--dsn`, naming the same host and port. Every database's connection
 variable then has to be set wherever the runtime starts. To keep a database's
 state somewhere else, choose a new `--runtime` and `--profile`.
 Use a local filesystem that supports exclusive directory rename for `--schema-dir`.
+
+## Connect GitHub
+
+To have SchemaBot plan every pull request, create its GitHub App with
+`schemabot github create-app`. In your browser you create the App and install
+it on your repositories; there are no keys to download or copy. `init` offers
+the same steps once your schema is ready.
+
+```bash
+schemabot github create-app --org acme-corp --webhook-url https://schemabot.acme.example/webhook
+```
+
+Leave out `--org` to create the App under your personal account, and leave out
+`--webhook-url` when the server runs on your laptop. The command saves the
+App's credentials under `~/.schemabot/credentials/`, where `schemabot serve`
+finds them, and prints a `github:` block for a server config that names the
+App itself. [Create the App from the CLI](github-app-setup.md#create-the-app-from-the-cli)
+covers every option, the private test repository the setup page can create,
+and what to do when more than one App is saved.
 
 ## Manage a local runtime
 
