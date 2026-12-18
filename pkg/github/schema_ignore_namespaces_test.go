@@ -7,11 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -55,11 +54,7 @@ func schemaRequestClient(t *testing.T, namespaces ...string) *InstallationClient
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(server.Client())
-	client.DisableRateLimitCheck = true
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newGitHubClient(t, gh.WithHTTPClient(server.Client()), gh.WithDisableRateLimitCheck(), gh.WithURLs(new(server.URL+"/"), nil))
 	return NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 

@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -168,8 +166,7 @@ func TestE2EMergeGateRetriesWhenOriginatingOutcomeCannotPublish(t *testing.T) {
 	// GitHub answers nothing, so the PR head cannot be read.
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	h := newE2EHandler(t, svc, client)
 	drainWebhookWorkOnCleanup(t, h)
 
