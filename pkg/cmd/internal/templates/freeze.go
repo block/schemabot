@@ -49,13 +49,6 @@ func cancelledBeforeStart(f apitypes.Freeze) bool {
 	return f.LiftedAt != nil && f.LiftedAt.Before(f.StartsAt)
 }
 
-// endedOnSchedule reports a freeze whose window closed at its planned end
-// with no one lifting it. Before its start it reads the same way from the
-// server, so only the clock tells the two apart.
-func endedOnSchedule(f apitypes.Freeze) bool {
-	return !f.InEffect && f.LiftedAt == nil && f.EndsAt != nil && !f.EndsAt.After(ui.NowFunc())
-}
-
 // freezeState is the word after a freeze's kind that says where it stands:
 // cancelled, lifted, in effect or ended. A freeze that has not started yet
 // has none.
@@ -67,7 +60,7 @@ func freezeState(f apitypes.Freeze) string {
 		return ", lifted"
 	case f.InEffect:
 		return ", in effect"
-	case endedOnSchedule(f):
+	case f.Ended:
 		return ", ended"
 	}
 	return ""

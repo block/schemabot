@@ -356,7 +356,8 @@ example:
 }
 ```
 
-The response has `"in_effect": false` until the freeze starts.
+The response has `"in_effect": false` until the freeze starts. Once its
+window passes, the response has `"ended": true`.
 
 ### List and lift
 

@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
-	"github.com/block/schemabot/pkg/ui"
 )
 
 var (
@@ -61,15 +60,6 @@ func (s *freezeAPI) start(t *testing.T) string {
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL
-}
-
-// pinFreezeClock sets the CLI's clock, which tells a planned freeze that has
-// not started from one whose window has passed.
-func pinFreezeClock(t *testing.T, now time.Time) {
-	t.Helper()
-	prev := ui.NowFunc
-	ui.NowFunc = func() time.Time { return now }
-	t.Cleanup(func() { ui.NowFunc = prev })
 }
 
 func runFreezeCmd(endpoint string, run func(*Globals) error) (string, error) {
@@ -234,7 +224,6 @@ func TestFreezeCommandsShowTheServerMessage(t *testing.T) {
 }
 
 func TestFreezeListCmdPrintsEachGroup(t *testing.T) {
-	pinFreezeClock(t, freezeStart)
 	active := freezeFixture()
 	lifted := freezeFixture()
 	lifted.ID, lifted.InEffect = "freeze-old", false
@@ -302,19 +291,19 @@ func TestFreezeShowCmdPrintsDetail(t *testing.T) {
 // An on-call engineer checks whether a planned freeze is over before applying
 // a hotfix. The heading says so in words, so they need not compare the window
 // against the clock: the same freeze reads (planned) before its window and
-// (planned, ended) after it.
+// (planned, ended) once the server says its window has passed.
 func TestFreezeShowCmdSaysWhenAPlannedFreezeHasEnded(t *testing.T) {
 	f := freezeFixture()
 	f.Kind, f.InEffect, f.EndsAt = "planned", false, &freezeEnd
-	api := &freezeAPI{status: http.StatusOK, reply: f}
-	endpoint := api.start(t)
+	show := func(ended bool) string {
+		f.Ended = ended
+		api := &freezeAPI{status: http.StatusOK, reply: f}
+		out, err := runFreezeCmd(api.start(t), (&FreezeShowCmd{ID: "freeze-abc"}).Run)
+		require.NoError(t, err)
+		return out
+	}
 
-	pinFreezeClock(t, freezeStart.Add(-time.Hour))
-	before, err := runFreezeCmd(endpoint, (&FreezeShowCmd{ID: "freeze-abc"}).Run)
-	require.NoError(t, err)
-	pinFreezeClock(t, freezeEnd.Add(time.Hour))
-	after, err := runFreezeCmd(endpoint, (&FreezeShowCmd{ID: "freeze-abc"}).Run)
-	require.NoError(t, err)
+	before, after := show(false), show(true)
 
 	assert.Contains(t, before, "Freeze freeze-abc  production (planned)\n")
 	assert.Contains(t, after, "Freeze freeze-abc  production (planned, ended)\n")
