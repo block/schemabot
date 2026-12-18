@@ -179,9 +179,9 @@ Before you write, check three things:
 
 - **No driver holds the rows you will change.** On the apply and on each
   operation, `lease_owner` is empty or `updated_at` is more than
-  1 minute old (`storage.ApplyLeaseStaleAfter`). If a pod keeps claiming the apply again, scale the stuck side down to
-  zero pods for the edit and back up afterwards. That pauses everything that
-  side serves, so keep the window short.
+  1 minute old (`storage.ApplyLeaseStaleAfter`). If a pod claims the apply
+  between your read and your write, the guarded updates below change
+  nothing. Read the rows again and retry once the lease has gone stale.
 - **You know the end state of each row.** When the control plane is stuck,
   use the state the data plane already reached. When the data plane is
   stuck, use `cancelled`. States are lowercase.
