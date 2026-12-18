@@ -68,11 +68,7 @@ func seedConfirmationPlan(t *testing.T, svc *api.Service, dbName, planID, enviro
 // the comments the handler posts.
 func sendApplyConfirm(t *testing.T, svc *api.Service, dbName, comment string) *planFlowResult {
 	t.Helper()
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": confirmEnvironmentUsersSQL}, schemabotConfig, dbName)

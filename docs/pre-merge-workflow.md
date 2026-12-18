@@ -176,8 +176,8 @@ are examples of each stage, not a transcript of one apply.
 The full command set, with every flag, is in the help comment
 (`schemabot help` on any PR) and in
 [architecture.md](architecture.md#user-layer-cli--pr-comments--api).
-Every control operation (`stop`, `start`, `cutover`, `cancel`, `rollback`) is
-a PR comment too, so the whole lifecycle of a change stays on the PR. Copy the
+Every control command (`stop`, `start`, `cutover`, `cancel`, `release`,
+`revert`, `skip-revert`) and `rollback` is a PR comment too, so the whole lifecycle of a change stays on the PR. Copy the
 next command from SchemaBot's own comment rather than typing it: the comment
 always renders the exact next command with the apply ID, the environment, and
 any other required flags filled in.
@@ -297,7 +297,12 @@ If the check is still missing, ask an operator to check event processing and
 branch-protection configuration. Operators can also sweep open PRs for missing
 or stuck checks with
 `schemabot checks backfill`, described in
-[check-runs.md](check-runs.md#backfilling-missing-check-runs). Disabling the
+[check-runs.md](check-runs.md#backfilling-missing-check-runs). SchemaBot also
+recovers many lost webhooks on its own: within minutes for a push, and otherwise
+on a later reconciler pass, for a repository listed under `repos:` and a pull
+request updated within the reconciler's lookback. A repository with many open
+pull requests can take several passes. Outside those limits a check needs the
+backfill. [webhook-recovery.md](webhook-recovery.md) explains how. Disabling the
 required check is the last resort, never the first, because it removes the
 merge gate for every PR in the repository.
 

@@ -218,6 +218,22 @@ func TestDDLSummaryParts_CountsEachObjectOfANewObjectSet(t *testing.T) {
 	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes, 0))
 }
 
+// Only a PostgreSQL plan holds a set of new objects, so the summary reads a
+// change it knows runs on the MySQL family as one table without parsing it.
+// A change whose dialect is unknown is parsed, as before.
+func TestDDLSummaryParts_ParsesForASetOnlyWhenTheChangeCanHoldOne(t *testing.T) {
+	const set = "CREATE TYPE order_status AS ENUM ('new'); " +
+		"CREATE TABLE orders (id bigint, status order_status); CREATE TABLE refunds (id bigint)"
+	for dialect, want := range map[schema.Dialect][]string{
+		schema.DialectMySQL:    {"1 table to create"},
+		schema.DialectPostgres: {"2 tables to create", "1 type to create"},
+		"":                     {"2 tables to create", "1 type to create"},
+	} {
+		changes := []DDLChange{{ChangeType: "CREATE", Namespace: "public", TableName: "orders", DDL: set, Dialect: dialect}}
+		assert.Equal(t, want, ddlSummaryParts(changes, 0), "dialect %q", dialect)
+	}
+}
+
 // A PostgreSQL set of new objects, stored as one create under its first
 // table, counts each type and each table it creates on both surfaces (UX-6):
 // the CLI reads the set from the change record, and the PR comment from the

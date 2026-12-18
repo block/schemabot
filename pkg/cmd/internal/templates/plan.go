@@ -124,6 +124,11 @@ type DDLChange struct {
 	// Refused marks a change an engine refuses. The summary counts it as
 	// refused rather than as work, so it never reads as a table to alter.
 	Refused bool
+	// Dialect is the SQL dialect of the database the change runs on, when the
+	// caller knows it. The summary checks a MySQL-family change for a set of
+	// new objects without parsing it, since only PostgreSQL plans hold one.
+	// Empty means the caller does not know, and the summary parses the change.
+	Dialect schema.Dialect
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -526,6 +531,11 @@ func newObjectSetOperation(op string) bool {
 // emits one, and no MySQL or Vitess change parses as one, so every other
 // change is counted as the single table it names.
 func newObjectSetIn(c DDLChange) (ddl.NewObjectSet, bool) {
+	if c.Dialect == schema.DialectMySQL {
+		slog.Debug("plan summary counts a MySQL-family change as one table: only PostgreSQL plans hold a set of new objects",
+			"namespace", c.Namespace, "table", c.TableName)
+		return ddl.NewObjectSet{}, false
+	}
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {
 		slog.Warn("plan summary cannot read a set of new objects; it is counted as one table to create",

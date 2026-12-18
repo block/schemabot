@@ -223,16 +223,12 @@ func (s *mergeGateRequestStore) PendingForTarget(ctx context.Context, claimed *s
 	}
 	defer utils.CloseAndLog(rows)
 
-	var reqs []*storage.MergeGateRequest
-	for rows.Next() {
-		req, err := scanMergeGateRequestInto(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan pending merge gate request for %s/%s in %s: %w",
-				databaseType, databaseName, environment, err)
-		}
-		reqs = append(reqs, req)
+	reqs, err := scanRows(rows, scanMergeGateRequestInto)
+	if err != nil {
+		return nil, fmt.Errorf("read pending merge gate requests for %s/%s in %s: %w",
+			databaseType, databaseName, environment, err)
 	}
-	return reqs, rows.Err()
+	return reqs, nil
 }
 
 // Heartbeat extends the lease on a claimed request. Returns
@@ -406,15 +402,11 @@ func (s *mergeGateRequestStore) FindCompletedAppliesMissingRequest(ctx context.C
 	}
 	defer utils.CloseAndLog(rows)
 
-	var applies []*storage.Apply
-	for rows.Next() {
-		apply, err := scanApplyInto(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan completed apply missing merge gate request: %w", err)
-		}
-		applies = append(applies, apply)
+	applies, err := scanRows(rows, scanApplyInto)
+	if err != nil {
+		return nil, fmt.Errorf("read completed applies missing merge gate requests: %w", err)
 	}
-	return applies, rows.Err()
+	return applies, nil
 }
 
 // stuckProcessingPredicate matches a request whose driver stopped on its final
@@ -438,15 +430,11 @@ func (s *mergeGateRequestStore) ListStuckProcessing(ctx context.Context) ([]*sto
 	}
 	defer utils.CloseAndLog(rows)
 
-	var reqs []*storage.MergeGateRequest
-	for rows.Next() {
-		req, err := scanMergeGateRequestInto(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan stuck processing merge gate request: %w", err)
-		}
-		reqs = append(reqs, req)
+	reqs, err := scanRows(rows, scanMergeGateRequestInto)
+	if err != nil {
+		return nil, fmt.Errorf("read stuck processing merge gate requests: %w", err)
 	}
-	return reqs, rows.Err()
+	return reqs, nil
 }
 
 func (s *mergeGateRequestStore) TerminateStuck(ctx context.Context, id int64, reason string) (bool, error) {
