@@ -3787,29 +3787,8 @@ func finalizerKeyForScope(scope dispatchScope) string {
 func buildDispatchTasks(plan *storage.Plan, scope dispatchScope, environment, engineName string, optionsJSON []byte, now time.Time) []*storage.Task {
 	tasks := make([]*storage.Task, len(scope.ddlChanges))
 	for i, ddlChange := range scope.ddlChanges {
-		tasks[i] = &storage.Task{
-			TaskIdentifier: engine.NewTaskID(),
-			PlanID:         plan.ID,
-			Database:       plan.Database,
-			DatabaseType:   plan.DatabaseType,
-			Engine:         engineName,
-			Repository:     plan.Repository,
-			PullRequest:    plan.PullRequest,
-			Environment:    environment,
-			State:          state.Task.Pending,
-			Options:        optionsJSON,
-			TableName:      ddlChange.Table,
-			Namespace:      ddlChange.Namespace,
-			Shard:          scope.shard,
-			DDL:            ddlChange.DDL,
-			DDLAction:      ddlChange.Operation,
-			ExecutionMode:  ddlChange.ExecutionMode,
-			ModeReason:     ddlChange.ModeReason,
-			EstimatedBytes: ddlChange.TaskEstimatedBytes(scope.shard),
-			EstimatedRows:  ddlChange.TaskEstimatedRows(scope.shard),
-			CreatedAt:      now,
-			UpdatedAt:      now,
-		}
+		tasks[i] = storage.NewPlanTask(plan, ddlChange, scope.shard, now)
+		tasks[i].Environment, tasks[i].Engine, tasks[i].Options = environment, engineName, optionsJSON
 	}
 	storage.AssignPlanChangeOrdinals(plan, tasks)
 	return tasks

@@ -5,11 +5,9 @@ package webhook
 import (
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -152,13 +150,7 @@ func TestReconcileStaleChecks_CancelledOwnedFailureReleasesOnce(t *testing.T) {
 	apply := createCancelledCheckApply(t, svc, database, false)
 	storeCancelledOwnedCheck(t, svc, apply, checkStatusCompleted, checkConclusionFailure)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 	setupFakeGitHubForPlan(t, mux, nil, "", database)
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
@@ -223,13 +215,7 @@ func TestE2EPlanCancelledApplyWithEarlierFailedApplyCompletedTaskStaysBlocked(t 
 	require.Greater(t, apply.ID, priorID)
 	storeCancelledOwnedCheck(t, svc, apply, checkStatusInProgress, "")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", database)
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
@@ -354,13 +340,7 @@ func TestE2EPlanCancelledApplyWithNoManagedFilesConvergesPassing(t *testing.T) {
 	apply := createCancelledCheckApply(t, svc, database, false)
 	storeCancelledOwnedCheck(t, svc, apply, checkStatusCompleted, checkConclusionFailure)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", database)
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
@@ -412,13 +392,7 @@ func TestE2EPlanAfterRollbackWithNoManagedFilesConvergesPassing(t *testing.T) {
 		ErrorMessage:   rollbackCompletedBlock.message,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", database)
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
@@ -475,13 +449,7 @@ func TestE2EShownRemedyAfterRollbackWithNoManagedFilesConvergesPassing(t *testin
 	command := checkstate.PlanEnvironmentCommand(cancelledCheckEnv, "")
 	require.Contains(t, shown.Remedy, "`"+command+"`", "the test comments the command the block shows")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", database)
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())

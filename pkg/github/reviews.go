@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/metrics"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/hmarr/codeowners"
 
 	"github.com/block/schemabot/pkg/panicsafe"

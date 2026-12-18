@@ -170,8 +170,10 @@ See [Check Runs](../../docs/check-runs.md) for the current lifecycle, `apply_id`
 ## Command Syntax
 
 ```text
-schemabot <command> [args] [-e <environment>] [-d <database>] [--defer-cutover] [--allow-unsafe] [--skip-revert] [--enable-revert] [--override "<reason>"]
+schemabot <command> [args] [-e <environment>] [-d <database>] [-t <tenant>] [--target <target>] [--shard <shards>] [--defer-cutover] [--allow-unsafe] [--skip-revert] [--force] [--override "<reason>"]
 ```
+
+Each command accepts the flags its entry in `commandSpecs` (`commands.go`) declares, plus the shared `--tenant`/`-t` routing flag, which every command accepts. `CommandFlags()` lists every flag the parser recognizes. On a deployment configured with a tenant, a work command that omits `--tenant` is ignored unless the deployment fans unscoped commands out across the repos it shares.
 
 | Command | `-e` required | Description |
 |---|---|---|
@@ -179,19 +181,21 @@ schemabot <command> [args] [-e <environment>] [-d <database>] [--defer-cutover] 
 | `apply` | Yes | Lock and apply after safety rechecks |
 | `apply-confirm` | Yes | Confirm a downgraded locked plan |
 | `unlock` | No | Discard locked plans |
-| `cancel` | Yes | Cancel in-progress apply |
-| `cutover` | Yes | Complete deferred cutover |
-| `revert` | Yes | Revert (within revert window) |
-| `skip-revert` | Yes | Make changes permanent |
+| `stop [apply-id]` | Yes | Pause an apply, keeping the work done so far |
+| `start [apply-id]` | Yes | Resume a stopped apply |
+| `cancel [apply-id]` | Yes | Cancel in-progress apply |
+| `cutover [apply-id]` | Yes | Complete deferred cutover |
+| `release [apply-id]` | Yes | Let a multi-deployment rollout continue after it paused on a failure |
+| `revert [apply-id]` | Yes | Revert (within revert window) |
+| `skip-revert [apply-id]` | Yes | Make changes permanent |
 | `rollback <apply-id>` | Yes | Generate rollback plan |
 | `rollback-confirm` | Yes | Execute rollback |
 | `freeze approve <ovr-id>` | No (the request names it) | Approve a freeze override request from the pull request it was made on |
 | `fix-lint` | No | Auto-fix lint warnings |
 | `help` | No | Show command reference |
 
-PR comments for `stop`, `cutover`, `revert`, and `skip-revert` are parsed so
-SchemaBot can return a clear "not yet available" response. Use the CLI for
-those operator controls today.
+The control commands (`stop`, `start`, `cancel`, `cutover`, `release`, `revert`,
+and `skip-revert`) are handled from a PR comment too, not only from the CLI.
 
 ### Freeze override
 

@@ -1283,7 +1283,52 @@ type PlanResponse struct {
 	// renames each copy back before it runs anything else. Empty on every
 	// other plan.
 	RollbackRestores []*RollbackRestore `json:"rollback_restores,omitempty"`
+	// RollbackEmptyTables lists, on a rollback plan only, the tables the apply
+	// being rolled back dropped that the rollback creates again without their
+	// rows, because no copy of them can be restored, each with the reason.
+	// The plan's CREATE TABLE statements bring them back. Empty on every other
+	// plan.
+	RollbackEmptyTables []*RollbackEmptyTable `json:"rollback_empty_tables,omitempty"`
 }
+
+// RollbackEmptyTable is a dropped table a rollback creates again without its
+// rows (PlanResponse.RollbackEmptyTables).
+type RollbackEmptyTable struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	// Reason says why no copy can be restored: one of the RollbackEmpty
+	// reasons.
+	Reason string `json:"reason"`
+}
+
+// Reasons a rollback creates a dropped table again without its rows
+// (RollbackEmptyTable.Reason).
+const (
+	// RollbackEmptyNoCopy means no copy of the table is recorded for the
+	// apply, such as when it dropped the table while the quarantine was off.
+	// A copy a release that does not record copies made may still sit in the
+	// quarantine, unrecorded.
+	RollbackEmptyNoCopy = "no_copy"
+	// RollbackEmptyCopyDropped means the copy was dropped from the quarantine,
+	// past its retention or otherwise.
+	RollbackEmptyCopyDropped = "copy_dropped"
+	// RollbackEmptyCopyMissing means the copy is no longer in the quarantine,
+	// and neither a restore nor a drop of it is recorded.
+	RollbackEmptyCopyMissing = "copy_missing"
+	// RollbackEmptyCopyRestored means the copy was already restored.
+	RollbackEmptyCopyRestored = "copy_restored"
+	// RollbackEmptyCopyNeverMoved means the drop never moved the table into
+	// quarantine, so no copy of it exists and none will.
+	RollbackEmptyCopyNeverMoved = "copy_never_moved"
+	// RollbackEmptyCopyUnconfirmed means the copy is not yet confirmed in
+	// quarantine. Planning the rollback again once it is restores the rows. It
+	// is given only when no other reason keeps the table out.
+	RollbackEmptyCopyUnconfirmed = "copy_unconfirmed"
+	// RollbackEmptyNameShared means the rollback also changes a table of the
+	// same name in another namespace, and restoring this one would hold that
+	// change back.
+	RollbackEmptyNameShared = "name_shared"
+)
 
 // RollbackRestore is a table a rollback restores from quarantine
 // (PlanResponse.RollbackRestores, ApplyResponse.Restored).
@@ -1357,6 +1402,11 @@ type PlanRolloutResponse struct {
 	// some of the members with changes did. Empty for a mirrored rollout,
 	// whose lint is the response's own.
 	LintResults []*LintViolationResponse `json:"lint_results,omitempty"`
+	// LintInSeveralNamespaces is set when one member raised LintResults
+	// findings in more than one namespace, so each finding's line names the
+	// namespaces it holds in. LintResults cannot say this on its own, since a
+	// finding names its namespaces and its members without pairing them.
+	LintInSeveralNamespaces bool `json:"lint_in_several_namespaces,omitempty"`
 }
 
 // PlanMemberTableSizeResponse is one rollout member's plan-time size estimate
@@ -1855,6 +1905,17 @@ type UnsafeChange struct {
 	Reasons    []string `json:",omitempty"`
 	DDL        string
 	ChangeType string
+	// Namespace is the namespace whose table the change alters, set when the
+	// change was read from a plan. Empty for a VSchema change, whose Table
+	// already names its namespace.
+	Namespace string `json:",omitempty"`
+	// PlanNamespaces is how many namespaces the plan the change was read from
+	// changes a table in, so a renderer can say a change it lists once runs in
+	// "all 8 schemas". Zero when the change was not read from a plan.
+	PlanNamespaces int `json:",omitempty"`
+	// PlanDatabaseType is the database type of the plan the change was read
+	// from, which decides whether its namespaces are schemas or keyspaces.
+	PlanDatabaseType string `json:",omitempty"`
 }
 
 // UnsafeChanges returns all changes marked as unsafe across all namespaces:
@@ -1905,6 +1966,7 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 	}
 	type statement struct{ namespace, table, ddl string }
 	seen := make(map[statement]struct{})
+	planNamespaces := r.NamespacesWithTableChanges()
 	add := func(namespace string, t *TableChangeResponse) {
 		unsafeChange, ok := view(t)
 		if !ok {
@@ -1915,6 +1977,9 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 			return
 		}
 		seen[key] = struct{}{}
+		unsafeChange.Namespace = namespace
+		unsafeChange.PlanNamespaces = planNamespaces
+		unsafeChange.PlanDatabaseType = r.DatabaseType
 		fn(namespace, unsafeChange)
 	}
 	for _, sc := range r.Changes {
@@ -1936,6 +2001,23 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 			add(sp.Namespace, t)
 		}
 	}
+}
+
+// NamespacesWithTableChanges counts the namespaces the plan changes a table
+// in, from either the namespace or the per-shard view.
+func (r *PlanResponse) NamespacesWithTableChanges() int {
+	namespaces := make(map[string]bool)
+	for _, sc := range r.Changes {
+		if sc != nil && len(sc.TableChanges) > 0 {
+			namespaces[sc.Namespace] = true
+		}
+	}
+	for _, sp := range r.Shards {
+		if sp != nil && len(sp.Changes) > 0 {
+			namespaces[sp.Namespace] = true
+		}
+	}
+	return len(namespaces)
 }
 
 // HasBlockedChanges reports whether any planned change carries the blocked
@@ -2688,6 +2770,10 @@ type LintViolationResponse struct {
 	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
 	// finding was raised in, set when the plan covers more than one.
 	Namespace string `json:"namespace,omitempty"`
+	// Namespaces names every namespace that raised the finding, set only in a
+	// rollout's lint results, which list a finding raised in several
+	// namespaces once. Namespace is then the first of them.
+	Namespaces []string `json:"namespaces,omitempty"`
 	// Targets names the rollout members that raised the finding, set only in
 	// a rollout's lint results when some members with changes did not.
 	Targets []string `json:"targets,omitempty"`
@@ -2703,9 +2789,11 @@ type ApplyResponse struct {
 	// the freezes holding its environment. Empty when no freeze held it.
 	FreezeOverride string `json:"freeze_override,omitempty"`
 	// Restored lists the tables a rollback restored from quarantine before its
-	// apply was stored. A rollback that only restores tables stores no apply,
-	// so it is accepted with an empty ApplyID.
+	// apply was stored.
 	Restored []*RollbackRestore `json:"restored,omitempty"`
+	// RestoredOnly says restoring the tables was all the rollback had to do.
+	// Its apply, ApplyID, is stored already completed, with nothing to watch.
+	RestoredOnly bool `json:"restored_only,omitempty"`
 }
 
 // ControlResponse is the HTTP response for simple control operations
