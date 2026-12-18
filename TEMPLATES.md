@@ -3520,6 +3520,10 @@ schemabot apply -e production
 
 ### All 3 targets
 
+- `us/testapp_1`
+- `us/testapp_2`
+- `us/testapp_3`
+
 ```sql
 ALTER TABLE `users`
     ADD COLUMN `email` varchar(255) NULL;

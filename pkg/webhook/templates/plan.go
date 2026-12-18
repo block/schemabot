@@ -3538,11 +3538,6 @@ func writeTargetGroupHeading(sb *strings.Builder, level string, members []string
 		writeTargetSchemaNames(sb, members, namespaces)
 		return
 	}
-	if len(members) == total {
-		// Every target runs it in the same schemas: the plan summary names
-		// the targets, so the heading does not list them again.
-		return
-	}
 	if len(members) <= shardNamesInlineLimit {
 		for _, name := range inlineCodeList(members) {
 			fmt.Fprintf(sb, "- %s\n", name)
