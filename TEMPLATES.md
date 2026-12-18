@@ -4261,6 +4261,65 @@ ALTER TABLE `estimates`
 </details>
 
 <details>
+<summary><a name="rollout-plans-groups-that-share-most-statements"></a><strong>Rollout Plans (Groups That Share Most Statements)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `rewards` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+### All 5 targets
+
+- `us/rewards-001`
+- `us/rewards-002`
+- `us/rewards-003`
+- `us/rewards-004`
+- `us/rewards-005`
+
+```sql
+ALTER TABLE `members`
+    ADD COLUMN `tier` varchar(32) NULL;
+```
+
+```sql
+CREATE TABLE `reward_tiers` (
+    `id` bigint NOT NULL AUTO_INCREMENT,
+    `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
+    `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
+    PRIMARY KEY(`id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+### 2 of 5 targets
+
+- `us/rewards-004`
+- `us/rewards-005`
+
+```sql
+ALTER TABLE `ledger_entries`
+    ADD INDEX `idx_member_id`(`member_id`);
+```
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `reward_tiers`: Character set `utf8mb3` given for column `user_agent` is not allowed
+
+📋 **Plan**: **1** table to create, **2** tables to alter · rolling out to all 5 targets
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production
+```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-copy-discarded-on-another-target-paused"></a><strong>Rollout Plans (Copy Discarded On Another Target, Paused)</strong></summary>
 
 

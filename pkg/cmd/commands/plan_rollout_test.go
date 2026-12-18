@@ -260,8 +260,10 @@ func TestWritePlanBody_RolloutSummaryCountsATableEveryGroupAltersOnce(t *testing
 	}
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
-	assert.Contains(t, out, "▸ targets primary/testapp_1, primary/testapp_2\n", "%s", out)
-	assert.Contains(t, out, "▸ target primary/testapp_3\n", "%s", out)
+	assert.Equal(t, 1, strings.Count(out, addEmail), "the statement every target runs is listed once:\n%s", out)
+	assertBefore(t, out, "▸ targets primary/testapp_1, primary/testapp_2, primary/testapp_3\n", addEmail)
+	assertBefore(t, out, addEmail, "▸ target primary/testapp_3\n")
+	assertBefore(t, out, "▸ target primary/testapp_3\n", indexEmail)
 	assert.True(t, strings.HasSuffix(out, "\n📋 Plan: 1 table to alter\n\n"), "the one summary closes the plan as the comment's does:\n%s", out)
 }
 
@@ -476,12 +478,35 @@ func TestWritePlanBody_RolloutDisclosesDirectExecutionUnderTheTargetThatRunsIt(t
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	const notice = "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:"
-	assert.Equal(t, 1, strings.Count(out, notice), "only the target that runs it natively discloses it:\n%s", out)
-	assertBefore(t, out, "▸ target prod/payments-002", notice)
-	assert.Contains(t, out, "1. orders: table is 12 MiB, within the direct execution bound", "%s", out)
-	first, _, found := strings.Cut(out, "▸ target prod/payments-002")
-	require.True(t, found)
-	assert.NotContains(t, first, notice, "the target running it through Spirit carries no disclosure")
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "both targets run the statement, so it is listed once:\n%s", out)
+	assert.Equal(t, 1, strings.Count(out, notice), "%s", out)
+	assert.Contains(t, out, "1. orders on target prod/payments-002: table is 12 MiB, within the direct execution bound", "the notice names the only target that runs it natively:\n%s", out)
+}
+
+// Three targets run the same ALTER, and only one of them flags it unsafe:
+// its own table holds data the change would lose. The statement is listed
+// once, and the unsafe change names the one target that flags it.
+func TestWritePlanBody_RolloutNamesTheTargetThatFlagsASharedStatementUnsafe(t *testing.T) {
+	unsafe := addColumnTo("region")
+	unsafe[0].TableChanges[0].IsUnsafe = true
+	unsafe[0].TableChanges[0].UnsafeReason = "narrows a column that holds longer values"
+	plan := &apitypes.PlanResponse{
+		Database: "orders",
+		Engine:   "spirit",
+		Changes:  addColumnTo("region"),
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members:     3,
+			Independent: true,
+			Groups: []*apitypes.PlanMemberGroupResponse{
+				{Members: []string{"prod/payments-001", "prod/payments-002"}, Primary: true, Changes: addColumnTo("region")},
+				{Members: []string{"prod/payments-003"}, Changes: unsafe},
+			},
+		},
+	}
+
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "every target runs the statement, so it is listed once:\n%s", out)
+	assertBefore(t, out, "Unsafe Changes Detected", "orders on target prod/payments-003: narrows a column that holds longer values")
 }
 
 // The primary plan that reported errors is the only plan the server makes, so
