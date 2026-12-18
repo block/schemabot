@@ -145,15 +145,15 @@ of check states.
 
 1. Push a commit that removes the change from the schema files.
 2. Comment `schemabot plan -e <environment>`. What it does depends on what the
-   pull request still changes:
-   - **Other schema files.** The plan compares them with the database. It
-     clears the block once they match, and otherwise lists what still differs.
-   - **No schema files.** The plan says so and refreshes the check as passing.
-     That check confirms only that the pull request no longer changes the
-     schema files. It compares nothing with the database. To confirm the
-     database matches the files, add a
-     [nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)
-     and plan again: an empty plan means they match.
+    pull request still changes:
+    - **Other schema files.** The plan compares them with the database. It
+      clears the block once they match, and otherwise lists what still differs.
+    - **No schema files.** The plan says so and refreshes the check as passing.
+      That check confirms only that the pull request no longer changes the
+      schema files. It compares nothing with the database. To confirm the
+      database matches the files, add a
+      [nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)
+      and plan again: an empty plan means they match.
 
 Name the environment but not the database: a plan for one named database looks
 for that database's files in the pull request, and finds none once the change

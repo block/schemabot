@@ -29,8 +29,8 @@ If you already ran [`schemabot init`](init.md), you can try the PR workflow from
 
 1. **Put your schema directory on GitHub.** SchemaBot reads `schemabot.yaml` and the schema files from the PR branch, so the directory `init` wrote (`schema/` by default) must be in a GitHub repository you can install an App on.
 2. **Decide how GitHub's events reach SchemaBot.**
-   - **On a laptop**, there is nothing to set up. GitHub cannot reach a laptop, so `schemabot serve --poll` reads the App's events from its delivery log on GitHub instead, about once a second. It only makes requests to GitHub, so it works on any network that can reach GitHub, with nothing in between. A comment gets its 👀 reaction within a few seconds.
-   - **On a deployed server**, GitHub sends events to its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
+    - **On a laptop**, there is nothing to set up. GitHub cannot reach a laptop, so `schemabot serve --poll` reads the App's events from its delivery log on GitHub instead, about once a second. It only makes requests to GitHub, so it works on any network that can reach GitHub, with nothing in between. A comment gets its 👀 reaction within a few seconds.
+    - **On a deployed server**, GitHub sends events to its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
 
 ## Create the App from the CLI
 
