@@ -585,7 +585,7 @@ func formatDDLForDialect(dialect schema.Dialect, parser StatementParser, stmt st
 	canonical := parser.Canonicalize(raw)
 	formatted := layoutDDL(canonical, mode)
 	if dialect == schema.DialectMySQL {
-		formatted = lowercaseTypes(formatted)
+		formatted = spaceColumnLists(lowercaseTypes(formatted))
 	}
 	formatted = strings.TrimRight(formatted, "; ") + ";"
 	return formatted, canonical == parser.Canonicalize(formatted)
@@ -731,15 +731,8 @@ func formatCreateTableWithOptions(ddl string, mode layoutMode) string {
 		}
 		sb.WriteString("\n")
 	}
-	if multiline {
-		// Source files need all table options, including those the display
-		// formatter does not recognize. Keep the canonical suffix intact.
-		sb.WriteString(footer)
-	} else {
-		sb.WriteString(")")
-		sb.WriteString(formatFooter(options, partition))
-	}
-
+	sb.WriteString(")")
+	sb.WriteString(formatFooter(options, partition))
 	return sb.String()
 }
 
@@ -798,13 +791,13 @@ func splitPartitionClause(options string) (opts, partition string) {
 }
 
 // formatFooter renders what follows the column list's closing parenthesis:
-// table options each on their own line (2-space indent, PlanetScale style),
-// then the PARTITION BY clause on its own line.
+// the table options on the same line, written as MySQL's SHOW CREATE TABLE
+// writes them, then the PARTITION BY clause on a line of its own.
 func formatFooter(options, partition string) string {
 	var sb strings.Builder
 	if options != "" {
 		sb.WriteString(" ")
-		sb.WriteString(formatTableOptions(options))
+		sb.WriteString(writtenTableOptions(options))
 	}
 	if partition != "" {
 		if options != "" {
@@ -817,52 +810,72 @@ func formatFooter(options, partition string) string {
 	return sb.String()
 }
 
-// tableOptionPattern matches individual table options in the options string.
-// TiDB restores options as: ENGINE = InnoDB DEFAULT CHARACTER SET = UTF8MB4 DEFAULT COLLATE = UTF8MB4_0900_AI_CI COMMENT = '...'
-// A quoted value runs to its closing quote, with a doubled quote staying inside.
-var tableOptionPattern = regexp.MustCompile(
-	`(?:DEFAULT\s+)?(?:ENGINE|CHARACTER SET|CHARSET|COLLATE|COMMENT|AUTO_INCREMENT|ROW_FORMAT|COMPRESSION|KEY_BLOCK_SIZE|STATS_PERSISTENT|STATS_AUTO_RECALC|PACK_KEYS)\s*=?\s*(?:'(?:[^']|'')*'|\S+)`)
-
-// formatTableOptions splits table options onto separate indented lines.
-// Input: "ENGINE = InnoDB DEFAULT CHARACTER SET = UTF8MB4 DEFAULT COLLATE = UTF8MB4_0900_AI_CI"
-// Output: "ENGINE InnoDB,\n  CHARSET utf8mb4,\n  COLLATE utf8mb4_0900_ai_ci"
-func formatTableOptions(options string) string {
-	matches := tableOptionPattern.FindAllString(options, -1)
-	if len(matches) == 0 {
-		return options
-	}
-
-	// Normalize each option: strip "DEFAULT ", strip " = " → " "
-	var normalized []string
-	for _, m := range matches {
-		m = strings.TrimSpace(m)
-		// Remove leading "DEFAULT " prefix
-		upper := strings.ToUpper(m)
-		if strings.HasPrefix(upper, "DEFAULT ") {
-			m = m[8:]
-		}
-		// Shorten "CHARACTER SET" to "CHARSET"
-		if strings.HasPrefix(strings.ToUpper(m), "CHARACTER SET") {
-			m = "CHARSET" + m[13:]
-		}
-		// Remove " = " → " "
-		m = strings.Replace(m, " = ", " ", 1)
-		normalized = append(normalized, m)
-	}
-
-	if len(normalized) == 1 {
-		return normalized[0]
-	}
-
-	// First option on same line as ")", rest indented (2 spaces, PlanetScale style)
+// writtenTableOptions rewrites a canonical CREATE TABLE's table options the
+// way MySQL's SHOW CREATE TABLE and hand-written schema files spell them:
+// name=value, with CHARSET for CHARACTER SET and no DEFAULT before COLLATE.
+//
+//	ENGINE = InnoDB DEFAULT CHARACTER SET = UTF8MB4 DEFAULT COLLATE = UTF8MB4_0900_AI_CI
+//	ENGINE=InnoDB DEFAULT CHARSET=UTF8MB4 COLLATE=UTF8MB4_0900_AI_CI
+//
+// Every option keeps its value, including ones this function does not know
+// by name. Quoted values are never changed, and the MySQL lowercasing pass
+// lowercases the charset and collation values afterwards.
+func writtenTableOptions(options string) string {
 	var sb strings.Builder
-	sb.WriteString(normalized[0])
-	for i := 1; i < len(normalized); i++ {
-		sb.WriteString(",\n  ")
-		sb.WriteString(normalized[i])
+	start := 0
+	for i := 0; i < len(options); i++ {
+		if !isQuote(options[i]) {
+			continue
+		}
+		end, _ := quotedEnd(options, i)
+		sb.WriteString(tableOptionWords.Replace(options[start:i]))
+		sb.WriteString(options[i:end])
+		start = end
+		i = end - 1
 	}
+	sb.WriteString(tableOptionWords.Replace(options[start:]))
 	return sb.String()
 }
+
+// tableOptionWords maps the canonical spelling of table option words outside
+// quoted values to the written one.
+var tableOptionWords = strings.NewReplacer(
+	"DEFAULT CHARACTER SET = ", "DEFAULT CHARSET=",
+	"CHARACTER SET = ", "CHARSET=",
+	"DEFAULT COLLATE = ", "COLLATE=",
+	" = ", "=",
+)
+
+// spaceColumnLists puts a space before the column list of a key, index or
+// foreign key reference, where the canonical form runs the name into it, as
+// MySQL's SHOW CREATE TABLE and hand-written schema files do:
+//
+//	PRIMARY KEY(`id`), INDEX `idx_email`(`email`), REFERENCES `users`(`id`)
+//	PRIMARY KEY (`id`), INDEX `idx_email` (`email`), REFERENCES `users` (`id`)
+//
+// Only a list that directly follows one of these keywords, or a name that
+// follows one, is spaced. A column type's, a function's or an index part's
+// prefix length parenthesis follows something else and is left as it is, so
+// `name`(10) inside a key stays whole. Quoted regions are never changed.
+func spaceColumnLists(ddl string) string {
+	return columnListPattern.ReplaceAllStringFunc(ddl, func(m string) string {
+		if !strings.HasSuffix(m, "(") {
+			return m // a quoted region
+		}
+		return m[:len(m)-1] + " ("
+	})
+}
+
+// columnListPattern matches a quoted region, which spaceColumnLists leaves as
+// it is, or a key, index or reference keyword, the name after it if any, and
+// the column list's opening parenthesis.
+var columnListPattern = regexp.MustCompile(
+	`'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|` + quotedName +
+		`|(?i:\b(?:KEY|INDEX|UNIQUE|FULLTEXT|SPATIAL|REFERENCES))(?:\s+` + quotedName + `(?:\.` + quotedName + `)?)?\(`)
+
+// quotedName matches a backtick-quoted identifier, with a doubled backtick
+// inside it.
+const quotedName = "`(?:[^`]|``)*`"
 
 // isQuote reports whether c opens a quoted literal or identifier. The CREATE
 // and ALTER layout scanners and the case pass step over quoted regions via

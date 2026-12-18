@@ -17,7 +17,9 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
@@ -1245,12 +1247,15 @@ func logfmtNeedsQuoting(s string) bool {
 	return ui.TerminalSafeLine(s) != s
 }
 
-// collapseDDL collapses a multi-line DDL statement into a single line for log output.
-func collapseDDL(ddl string) string {
+// collapseDDL renders a statement through the shared display formatter for
+// the dialect and collapses it onto one line, for output that has room for
+// only one line, so it reads as it does on every other surface.
+func collapseDDL(dialect schema.Dialect, stmt string) string {
+	formatted := ddl.FormatDDLForDialect(dialect, stmt)
 	var b strings.Builder
-	b.Grow(len(ddl))
+	b.Grow(len(formatted))
 	prevSpace := false
-	for _, c := range ddl {
+	for _, c := range formatted {
 		if c == '\n' || c == '\r' || c == '\t' {
 			c = ' '
 		}
@@ -1416,7 +1421,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				ts.lastEmit = time.Now()
 				kvs := tableKVs("Table started", tbl, ts)
 				if tbl.DDL != "" {
-					kvs = append(kvs, "ddl", collapseDDL(tbl.DDL))
+					kvs = append(kvs, "ddl", collapseDDL(schema.DialectForDatabaseType(result.DatabaseType), tbl.DDL))
 				}
 				log.emitAt(recorded(tbl.StartedAt), kvs...)
 

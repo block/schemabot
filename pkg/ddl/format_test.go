@@ -194,8 +194,8 @@ func TestFormatSchemaFileForDialectPreservesMySQLTableOptions(t *testing.T) {
 			got, err := FormatSchemaFileForDialect(schema.DialectMySQL, input)
 			require.NoError(t, err)
 			assert.Contains(t, got, "\n    `id` int\n)")
-			assert.Contains(t, got, option)
-			assert.Contains(t, got, "COMMENT = 'Keep INT, comma'")
+			assert.Contains(t, got, strings.ReplaceAll(option, " = ", "="))
+			assert.Contains(t, got, "COMMENT='Keep INT, comma'")
 			assert.Contains(t, got, "PARTITION BY HASH")
 			assert.Equal(t, Canonicalize(input), Canonicalize(got))
 		})
@@ -257,21 +257,21 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:     "single ADD INDEX canonicalized",
 			input:    "ALTER TABLE `orders` ADD INDEX `idx_user` (`user_id`)",
-			expected: "ALTER TABLE `orders`\n    ADD INDEX `idx_user`(`user_id`);",
+			expected: "ALTER TABLE `orders`\n    ADD INDEX `idx_user` (`user_id`);",
 		},
 		{
 			name:  "multiple ADD INDEX formatted",
 			input: "ALTER TABLE `orders` ADD INDEX `idx_user` (`user_id`), ADD INDEX `idx_status` (`status`)",
 			expected: "ALTER TABLE `orders`\n" +
-				"    ADD INDEX `idx_user`(`user_id`),\n" +
-				"    ADD INDEX `idx_status`(`status`);",
+				"    ADD INDEX `idx_user` (`user_id`),\n" +
+				"    ADD INDEX `idx_status` (`status`);",
 		},
 		{
 			name:  "multiple ADD INDEX with compound keys",
 			input: "ALTER TABLE `orders` ADD INDEX `idx_user_status` (`user_id`, `status`), ADD INDEX `idx_created` (`created_at`)",
 			expected: "ALTER TABLE `orders`\n" +
-				"    ADD INDEX `idx_user_status`(`user_id`, `status`),\n" +
-				"    ADD INDEX `idx_created`(`created_at`);",
+				"    ADD INDEX `idx_user_status` (`user_id`, `status`),\n" +
+				"    ADD INDEX `idx_created` (`created_at`);",
 		},
 		{
 			name:  "mixed ADD and DROP",
@@ -284,9 +284,9 @@ func TestFormatDDL(t *testing.T) {
 			name:  "three clauses",
 			input: "ALTER TABLE `t` ADD INDEX `a` (`a`), ADD INDEX `b` (`b`), ADD INDEX `c` (`c`)",
 			expected: "ALTER TABLE `t`\n" +
-				"    ADD INDEX `a`(`a`),\n" +
-				"    ADD INDEX `b`(`b`),\n" +
-				"    ADD INDEX `c`(`c`);",
+				"    ADD INDEX `a` (`a`),\n" +
+				"    ADD INDEX `b` (`b`),\n" +
+				"    ADD INDEX `c` (`c`);",
 		},
 		{
 			name: "table options each on their own line",
@@ -355,8 +355,8 @@ func TestFormatDDL(t *testing.T) {
 			expected: "CREATE TABLE `users` (\n" +
 				"    `id` int,\n" +
 				"    `name` varchar(255),\n" +
-				"    INDEX `idx_name`(`name`)\n" +
-				") ENGINE InnoDB;",
+				"    INDEX `idx_name` (`name`)\n" +
+				") ENGINE=InnoDB;",
 		},
 		{
 			name:     "DROP TABLE canonicalized",
@@ -367,8 +367,8 @@ func TestFormatDDL(t *testing.T) {
 			name:  "unquoted table name canonicalized",
 			input: "ALTER TABLE orders ADD INDEX idx_user (user_id), ADD INDEX idx_status (status)",
 			expected: "ALTER TABLE `orders`\n" +
-				"    ADD INDEX `idx_user`(`user_id`),\n" +
-				"    ADD INDEX `idx_status`(`status`);",
+				"    ADD INDEX `idx_user` (`user_id`),\n" +
+				"    ADD INDEX `idx_status` (`status`);",
 		},
 		{
 			name:  "MODIFY and CHANGE clauses",
@@ -380,7 +380,7 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:     "input with semicolon not doubled",
 			input:    "ALTER TABLE `t` ADD INDEX `idx`(`col`);",
-			expected: "ALTER TABLE `t`\n    ADD INDEX `idx`(`col`);",
+			expected: "ALTER TABLE `t`\n    ADD INDEX `idx` (`col`);",
 		},
 		{
 			name: "CREATE TABLE with options and PARTITION BY LIST",
@@ -391,11 +391,9 @@ func TestFormatDDL(t *testing.T) {
 			expected: "CREATE TABLE `t` (\n" +
 				"    `id` bigint NOT NULL AUTO_INCREMENT,\n" +
 				"    `run_partition_id` bigint NOT NULL,\n" +
-				"    PRIMARY KEY(`run_partition_id`, `id`),\n" +
-				"    INDEX `idx_id`(`id`)\n" +
-				") ENGINE InnoDB,\n" +
-				"  CHARSET utf8mb4,\n" +
-				"  COLLATE utf8mb4_0900_ai_ci\n" +
+				"    PRIMARY KEY (`run_partition_id`, `id`),\n" +
+				"    INDEX `idx_id` (`id`)\n" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n" +
 				"  PARTITION BY LIST (`run_partition_id`) (PARTITION `p_seed` VALUES IN (0));",
 		},
 		{
@@ -409,19 +407,18 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:  "single column CREATE TABLE with PARTITION BY",
 			input: "CREATE TABLE `t3` (`id` BIGINT NOT NULL) ENGINE=InnoDB PARTITION BY HASH (`id`) PARTITIONS 4",
-			expected: "CREATE TABLE `t3` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB\n" +
+			expected: "CREATE TABLE `t3` (\n    `id` bigint NOT NULL\n) ENGINE=InnoDB\n" +
 				"  PARTITION BY HASH (`id`) PARTITIONS 4;",
 		},
 		{
 			name:     "COMMENT containing PARTITION BY is not split",
 			input:    "CREATE TABLE `t4` (`id` BIGINT NOT NULL) ENGINE=InnoDB COMMENT='do not PARTITION BY hand'",
-			expected: "CREATE TABLE `t4` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB,\n  COMMENT 'do not PARTITION BY hand';",
+			expected: "CREATE TABLE `t4` (\n    `id` bigint NOT NULL\n) ENGINE=InnoDB COMMENT='do not PARTITION BY hand';",
 		},
 		{
 			name:  "COMMENT with doubled quote and PARTITION BY before the clause",
 			input: "CREATE TABLE `t4` (`id` BIGINT NOT NULL) ENGINE=InnoDB COMMENT='don''t PARTITION BY hand' PARTITION BY HASH (`id`) PARTITIONS 2",
-			expected: "CREATE TABLE `t4` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB,\n" +
-				"  COMMENT 'don''t PARTITION BY hand'\n" +
+			expected: "CREATE TABLE `t4` (\n    `id` bigint NOT NULL\n) ENGINE=InnoDB COMMENT='don''t PARTITION BY hand'\n" +
 				"  PARTITION BY HASH (`id`) PARTITIONS 2;",
 		},
 		{
@@ -443,7 +440,7 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:     "table COMMENT with doubled quote and a type word",
 			input:    "CREATE TABLE `t` (`id` BIGINT NOT NULL) ENGINE=InnoDB COMMENT='it''s a VARCHAR(255) thing'",
-			expected: "CREATE TABLE `t` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB,\n  COMMENT 'it''s a VARCHAR(255) thing';",
+			expected: "CREATE TABLE `t` (\n    `id` bigint NOT NULL\n) ENGINE=InnoDB COMMENT='it''s a VARCHAR(255) thing';",
 		},
 		{
 			name:  "ALTER clauses with type words in identifier and literal",
@@ -455,8 +452,7 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:  "non-ASCII COMMENT before PARTITION BY",
 			input: "CREATE TABLE `t5` (`id` BIGINT NOT NULL) ENGINE=InnoDB COMMENT='ılık ıslak' PARTITION BY HASH (`id`) PARTITIONS 2",
-			expected: "CREATE TABLE `t5` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB,\n" +
-				"  COMMENT 'ılık ıslak'\n" +
+			expected: "CREATE TABLE `t5` (\n    `id` bigint NOT NULL\n) ENGINE=InnoDB COMMENT='ılık ıslak'\n" +
 				"  PARTITION BY HASH (`id`) PARTITIONS 2;",
 		},
 		{
@@ -471,10 +467,9 @@ func TestFormatDDL(t *testing.T) {
 			expected: "CREATE TABLE `events` (\n" +
 				"    `id` bigint NOT NULL AUTO_INCREMENT,\n" +
 				"    `created_at` datetime(3) NOT NULL,\n" +
-				"    PRIMARY KEY(`created_at`, `id`),\n" +
-				"    INDEX `idx_id`(`id`)\n" +
-				") ENGINE InnoDB,\n" +
-				"  CHARSET utf8mb4\n" +
+				"    PRIMARY KEY (`created_at`, `id`),\n" +
+				"    INDEX `idx_id` (`id`)\n" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n" +
 				"  PARTITION BY RANGE (TO_DAYS(`created_at`)) (\n" +
 				"      PARTITION `p2026_01` VALUES LESS THAN (TO_DAYS('2026-02-01')),\n" +
 				"      PARTITION `p2026_02` VALUES LESS THAN (TO_DAYS('2026-03-01')),\n" +
@@ -611,12 +606,10 @@ func TestFormatDDL_LowercaseTypes(t *testing.T) {
 			},
 		},
 		{
-			name:  "charset and collate lowercased on separate lines",
+			name:  "charset and collate lowercased",
 			input: "CREATE TABLE `t` (`id` INT) ENGINE = InnoDB DEFAULT CHARACTER SET = UTF8MB4 DEFAULT COLLATE = UTF8MB4_0900_AI_CI",
 			contains: []string{
-				"ENGINE InnoDB",
-				"CHARSET utf8mb4",
-				"COLLATE utf8mb4_0900_ai_ci",
+				"ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
 			},
 		},
 		{
@@ -636,10 +629,10 @@ func TestFormatDDL_LowercaseTypes(t *testing.T) {
 			},
 		},
 		{
-			name:  "table options on separate lines",
+			name:  "table options written as MySQL writes them",
 			input: "CREATE TABLE `t` (`id` BIGINT NOT NULL) ENGINE = InnoDB DEFAULT CHARACTER SET = UTF8MB4 DEFAULT COLLATE = UTF8MB4_0900_AI_CI",
 			contains: []string{
-				") ENGINE InnoDB,\n  CHARSET utf8mb4,\n  COLLATE utf8mb4_0900_ai_ci;",
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
 			},
 		},
 		{
@@ -1047,7 +1040,7 @@ func TestFormatDDLForDialectWrapsLongValueLists(t *testing.T) {
 				"        'STATUS_00_VALUE', 'STATUS_01_VALUE', 'STATUS_02_VALUE', 'STATUS_03_VALUE',\n" +
 				"        'STATUS_04_VALUE', 'STATUS_05_VALUE'\n" +
 				"    ) NOT NULL COMMENT 'enum(a,b)',\n" +
-				"    PRIMARY KEY(`id`)\n" +
+				"    PRIMARY KEY (`id`)\n" +
 				");",
 		},
 		{
@@ -1202,10 +1195,8 @@ func TestFormatDDLWrapsPartitionDefinitions(t *testing.T) {
 			expected: "CREATE TABLE `ledger_entries` (\n" +
 				"    `id` bigint NOT NULL AUTO_INCREMENT,\n" +
 				"    `settlement_date` date NOT NULL,\n" +
-				"    PRIMARY KEY(`id`, `settlement_date`)\n" +
-				") ENGINE InnoDB,\n" +
-				"  CHARSET utf8mb4,\n" +
-				"  COLLATE utf8mb4_0900_ai_ci\n" +
+				"    PRIMARY KEY (`id`, `settlement_date`)\n" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n" +
 				"  PARTITION BY RANGE COLUMNS (`settlement_date`) (\n" +
 				"      PARTITION `p20240101` VALUES LESS THAN ('2024-01-01') ENGINE = InnoDB,\n" +
 				"      PARTITION `p20240201` VALUES LESS THAN ('2024-02-01') ENGINE = InnoDB,\n" +
@@ -1225,10 +1216,8 @@ func TestFormatDDLWrapsPartitionDefinitions(t *testing.T) {
 			expected: "CREATE TABLE `ledger_entries` (\n" +
 				"    `id` bigint NOT NULL AUTO_INCREMENT,\n" +
 				"    `settlement_date` date NOT NULL,\n" +
-				"    PRIMARY KEY(`id`, `settlement_date`)\n" +
-				") ENGINE InnoDB,\n" +
-				"  CHARSET utf8mb4,\n" +
-				"  COLLATE utf8mb4_0900_ai_ci\n" +
+				"    PRIMARY KEY (`id`, `settlement_date`)\n" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n" +
 				"  PARTITION BY RANGE COLUMNS (`settlement_date`) (\n" +
 				"      PARTITION `p20240101` VALUES LESS THAN ('2024-01-01') ENGINE = InnoDB,\n" +
 				"      PARTITION `future` VALUES LESS THAN (MAXVALUE) ENGINE = InnoDB\n" +
@@ -1299,7 +1288,7 @@ func TestFormatDDLWrapsPartitionDefinitions(t *testing.T) {
 			expected: "CREATE TABLE `sessions` (\n" +
 				"    `id` bigint NOT NULL,\n" +
 				"    `k` bigint NOT NULL\n" +
-				") ENGINE InnoDB\n" +
+				") ENGINE=InnoDB\n" +
 				"  PARTITION BY KEY (`k`) PARTITIONS 4;",
 		},
 		{
@@ -1368,7 +1357,7 @@ func TestFormatDDLWrapsPartitionDefinitions(t *testing.T) {
 				"PARTITION BY KEY(`id`) PARTITIONS 4",
 			expected: "ALTER TABLE `events`\n" +
 				"    ADD COLUMN `note` varchar(64),\n" +
-				"    ADD INDEX `idx_note`(`note`),\n" +
+				"    ADD INDEX `idx_note` (`note`),\n" +
 				"    ALGORITHM = INPLACE\n" +
 				"    PARTITION BY KEY (`id`) PARTITIONS 4;",
 		},
@@ -1645,6 +1634,31 @@ func TestDisplayLayoutIsTheSameForEveryLength(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, FormatDDLForDialect(tc.dialect, tc.in))
+		})
+	}
+}
+
+// A key's, an index's or a referenced table's column list is set off from
+// what names it, and nothing else changes: a prefix length, a CHECK and
+// anything quoted keep the text the parser wrote.
+func TestSpaceColumnLists(t *testing.T) {
+	cases := map[string]struct{ in, want string }{
+		"primary key":        {"PRIMARY KEY(`id`)", "PRIMARY KEY (`id`)"},
+		"named index":        {"INDEX `idx_name`(`name`(10))", "INDEX `idx_name` (`name`(10))"},
+		"unique key":         {"UNIQUE KEY `uk`(`a`, `b`)", "UNIQUE KEY `uk` (`a`, `b`)"},
+		"qualified table":    {"REFERENCES `app`.`orgs`(`id`)", "REFERENCES `app`.`orgs` (`id`)"},
+		"lower case keyword": {"key `k`(`a`)", "key `k` (`a`)"},
+		"check is not a key": {"CHECK(`id`>0)", "CHECK(`id`>0)"},
+		"keyword in a string": {
+			"`a` int COMMENT 'KEY(`x`) and INDEX `y`(z)'",
+			"`a` int COMMENT 'KEY(`x`) and INDEX `y`(z)'",
+		},
+		"keyword in a name":  {"`KEY(x` int, KEY(`KEY(x`)", "`KEY(x` int, KEY (`KEY(x`)"},
+		"name ending a word": {"`monkey`(`a`)", "`monkey`(`a`)"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, spaceColumnLists(tc.in))
 		})
 	}
 }

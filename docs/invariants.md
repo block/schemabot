@@ -2147,6 +2147,17 @@ and the list reads each copy's expiry (`pkg/api/pending_drops_handlers.go`), `ui
 which both surfaces print it with, and `TestPendingDropExpiryReadsTheSameOnEverySurface` in
 `pkg/cmd/internal/templates`.
 
+### UX-14: A statement reads the same on every surface
+
+Every statement SchemaBot shows a person, in a PR comment, a check summary or the CLI, is rendered
+by the one display formatter for its database's dialect, so the same statement reads the same
+wherever it appears. A surface never prints a parser's canonical text or the plan's raw SQL in its
+place. Output with room for one line only, such as a log line, collapses the formatted statement
+onto it, and a schema file SchemaBot formats is laid out by the same formatter. *Enforced:*
+`FormatDDLForDialect` in `pkg/ddl/format.go`, whose layout `FormatSchemaFileForDialect` shares, and
+`TestPreviewedStatementsReadAsTheSharedFormatterRendersThem` in `pkg/webhook/templates`, over every
+statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned

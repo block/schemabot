@@ -937,7 +937,7 @@ func describeOnboardChanges(plan *apitypes.PlanResponse) []string {
 		// carry its DDL, as the plan shows them.
 		namespacePlan := &apitypes.PlanResponse{Changes: []*apitypes.SchemaChangeResponse{change}, Shards: plan.Shards}
 		for _, tableChange := range namespacePlan.RenderedTables() {
-			lines = append(lines, fmt.Sprintf("%s/%s (%s): %s", change.Namespace, tableChange.TableName, strings.ToLower(tableChange.ChangeType), onboardDDLPreview(tableChange.DDL)))
+			lines = append(lines, fmt.Sprintf("%s/%s (%s): %s", change.Namespace, tableChange.TableName, strings.ToLower(tableChange.ChangeType), onboardDDLPreview(schema.DialectForDatabaseType(plan.DatabaseType), tableChange.DDL)))
 		}
 		switch {
 		case change.ShowsVSchemaChange():
@@ -949,13 +949,12 @@ func describeOnboardChanges(plan *apitypes.PlanResponse) []string {
 	return lines
 }
 
-func onboardDDLPreview(ddl string) string {
-	collapsed := strings.Join(strings.Fields(ddl), " ")
-	runes := []rune(collapsed)
+func onboardDDLPreview(dialect schema.Dialect, stmt string) string {
+	runes := []rune(collapseDDL(dialect, stmt))
 	if len(runes) > onboardVerifyDDLPreviewLimit {
 		return string(runes[:onboardVerifyDDLPreviewLimit]) + "…"
 	}
-	return collapsed
+	return string(runes)
 }
 
 func outputSchemaPullRequestError(operation, database, environment string, err error) bool {
