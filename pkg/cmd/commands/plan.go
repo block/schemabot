@@ -694,6 +694,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 		}
 	}
 	// Collect DDL changes, grouped by namespace
+	dialect := schema.DialectForDatabaseType(result.DatabaseType)
 	for _, tbl := range tables {
 		ns := renderedNamespace(tbl.Namespace, result.Database)
 		w.namespaceMap[ns] = append(w.namespaceMap[ns], templates.DDLChange{
@@ -704,6 +705,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 			CatalogOnly: tbl.LabeledCatalogOnly(),
 			Notes:       tbl.Notes,
 			Refused:     refused[[2]string{ns, tbl.DDL}],
+			Dialect:     dialect,
 		})
 	}
 	for _, c := range w.namespaceMap {
