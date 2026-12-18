@@ -706,7 +706,11 @@ func (e *Engine) fetchVtgateSchema(ctx context.Context, dsn string, keyspaces []
 	return result, nil
 }
 
-func (e *Engine) createBranch(ctx context.Context, client psclient.PSClient, org, database, branchName, parentBranch string) (*ps.DatabaseBranch, error) {
+// createBranch creates branchName off parentBranch, or reads the branch back
+// when PlanetScale reports the name taken. The boolean result is true in the
+// second case: the branch was made by an earlier attempt, so it may already
+// carry a deploy request.
+func (e *Engine) createBranch(ctx context.Context, client psclient.PSClient, org, database, branchName, parentBranch string) (*ps.DatabaseBranch, bool, error) {
 	getCtx, getCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer getCancel()
 
@@ -716,17 +720,17 @@ func (e *Engine) createBranch(ctx context.Context, client psclient.PSClient, org
 		Branch:       parentBranch,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("get parent branch: %w", err)
+		return nil, false, fmt.Errorf("get parent branch: %w", err)
 	}
 
 	if !parent.SafeMigrations {
-		return nil, fmt.Errorf("safe schema changes not enabled on branch %q of database %q — enable it in the PlanetScale console before running schema changes", parentBranch, database)
+		return nil, false, fmt.Errorf("safe schema changes not enabled on branch %q of database %q — enable it in the PlanetScale console before running schema changes", parentBranch, database)
 	}
 
 	createCtx, createCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer createCancel()
 
-	branch, err := client.CreateBranch(createCtx, &ps.CreateDatabaseBranchRequest{
+	created, err := client.CreateBranch(createCtx, &ps.CreateDatabaseBranchRequest{
 		Organization: org,
 		Database:     database,
 		Name:         branchName,
@@ -743,13 +747,13 @@ func (e *Engine) createBranch(ctx context.Context, client psclient.PSClient, org
 				Branch:       branchName,
 			})
 			if err != nil {
-				return nil, fmt.Errorf("read branch %s of database %s to reuse it after its name was reported taken: %w", branchName, database, err)
+				return nil, false, fmt.Errorf("read branch %s of database %s to reuse it after its name was reported taken: %w", branchName, database, err)
 			}
-			return existing, nil
+			return existing, true, nil
 		}
-		return nil, fmt.Errorf("create branch %s: %w", branchName, err)
+		return nil, false, fmt.Errorf("create branch %s: %w", branchName, err)
 	}
-	return branch, nil
+	return created, false, nil
 }
 
 // branchReadyPollInterval paces the readiness polls while a branch is being
