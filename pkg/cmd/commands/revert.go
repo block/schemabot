@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
@@ -18,51 +19,83 @@ type RevertCmd struct {
 
 // Run executes the revert command.
 func (cmd *RevertCmd) Run(g *Globals) error {
-	if err := cmd.RequireApplyID(); err != nil {
+	return runRevertWindowCommand(g, &cmd.ControlFlags, cmd.JSON, revertWindowCommand{
+		name: "revert", verb: "revert", loading: "Requesting revert...", call: client.CallRevertAPI,
+		effect: "SchemaBot will undo this schema change",
+	})
+}
+
+// SkipRevertCmd skips the revert window, finalizing a completed schema change.
+type SkipRevertCmd struct {
+	ControlFlags
+	JSON bool `help:"Print one JSON acknowledgement of the request instead of text"`
+}
+
+// Run executes the skip-revert command.
+func (cmd *SkipRevertCmd) Run(g *Globals) error {
+	return runRevertWindowCommand(g, &cmd.ControlFlags, cmd.JSON, revertWindowCommand{
+		name: "skip-revert", verb: "skip revert", loading: "Skipping revert window...", call: client.CallSkipRevertAPI,
+		effect: "SchemaBot will close the revert window and make this schema change permanent",
+	})
+}
+
+// revertWindowCommand is a control command that acts on an apply in its
+// revert window: name is how the request and the JSON acknowledgement name
+// it, verb how a refusal does, and effect what SchemaBot does once asked.
+type revertWindowCommand struct {
+	name, verb, loading, effect string
+	call                        func(endpoint, environment, applyID string) (*apitypes.ControlResponse, error)
+}
+
+// runRevertWindowCommand refuses an apply that is not in its revert window,
+// sends the request, and acknowledges it. When the apply's state cannot be
+// read, the request goes ahead and the server decides.
+func runRevertWindowCommand(g *Globals, flags *ControlFlags, jsonOut bool, c revertWindowCommand) error {
+	if err := flags.RequireApplyID(); err != nil {
 		return err
 	}
-	ep, err := cmd.Resolve(g)
+	ep, err := flags.Resolve(g)
 	if err != nil {
 		return err
 	}
 
-	// Check current state
-	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
+	result, err := loadApplyProgress(ep, flags.ApplyID, !jsonOut)
 	if notFound, ok := errors.AsType[*NotFoundError](err); ok {
 		return notFound
 	}
 	if err == nil {
-		populateControlDisplayFields(&cmd.Database, result)
+		populateControlDisplayFields(&flags.Database, result)
 		if !state.IsState(result.State, state.Apply.RevertWindow) {
-			return fmt.Errorf("cannot revert: apply is in state %q (expected revert_window)", result.State)
+			return fmt.Errorf("cannot %s: apply is in state %q (expected revert_window)", c.verb, result.State)
 		}
 	} else {
-		slog.Warn("could not verify apply state before revert, proceeding anyway",
-			"apply_id", cmd.ApplyID, "environment", cmd.Environment, "error", err)
+		slog.Warn("could not verify apply state before "+c.name+", proceeding anyway",
+			"apply_id", flags.ApplyID, "environment", flags.Environment, "error", err)
 	}
 
 	var resp *apitypes.ControlResponse
-	err = withLoading("Requesting revert...", !cmd.JSON, func() error {
-		var revertErr error
-		resp, revertErr = client.CallRevertAPI(ep, cmd.Environment, cmd.ApplyID)
-		return revertErr
+	err = withLoading(c.loading, !jsonOut, func() error {
+		var callErr error
+		resp, callErr = c.call(ep, flags.Environment, flags.ApplyID)
+		return callErr
 	})
 	if err != nil {
-		return fmt.Errorf("revert failed: %w", err)
+		return fmt.Errorf("%s failed: %w", c.name, err)
 	}
 
-	if err := checkAccepted(controlResponseWrapper{resp}, "revert"); err != nil {
+	if err := checkAccepted(controlResponseWrapper{resp}, c.name); err != nil {
 		return err
 	}
-	if cmd.JSON {
-		return writeControlAck("revert", cmd.ControlFlags, controlOutcomeFor(resp.Status), progressState(result))
+	if jsonOut {
+		return writeControlAck(c.name, *flags, controlOutcomeFor(resp.Status), progressState(result))
 	}
-	target := formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment)
+	target := formatControlTarget(flags.ApplyID, flags.Database, flags.Environment)
+	title := strings.ToUpper(c.name[:1]) + c.name[1:]
 	if resp.Status == apitypes.ControlStatusAlreadyRequested {
-		fmt.Printf("Revert already requested for %s — SchemaBot will finish the existing request\n", target)
+		fmt.Printf("%s already requested for %s — SchemaBot will finish the existing request\n", title, target)
 	} else {
-		fmt.Printf("Revert requested for %s — SchemaBot will undo this schema change\n", target)
+		fmt.Printf("%s requested for %s — %s\n", title, target, c.effect)
 	}
-	printWatchInstructions(cmd.ApplyID, cmd.Database, cmd.Environment)
+	printWatchInstructions(flags.ApplyID, flags.Database, flags.Environment)
 	return nil
 }

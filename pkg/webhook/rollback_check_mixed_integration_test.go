@@ -9,11 +9,9 @@ package webhook
 import (
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -38,13 +36,7 @@ func newMixedRollbackFixture(t *testing.T, name string) *mixedRollbackFixture {
 	f := &mixedRollbackFixture{databaseA: name + "_a", databaseB: name + "_b"}
 	f.svc = setupE2EService(t, f.databaseB)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, "database: "+f.databaseB+"\ntype: mysql\n", f.databaseB)
 	f.comments = result.comments
 	f.handler = newE2EHandler(t, f.svc, client)
