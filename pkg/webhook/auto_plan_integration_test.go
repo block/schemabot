@@ -48,23 +48,10 @@ func TestE2EAutoPlan(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	// Send a pull_request "opened" webhook instead of an issue_comment
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	// Auto-plan runs in a background goroutine — wait for the plan comment
@@ -125,11 +112,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeSkipsComment(t *testing.T) {
 		GitHubNodeID:     "IC_98",
 	}))
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:    "synchronize",
@@ -196,9 +179,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeRefreshesStalePlan(t *testin
 		GitHubNodeID:     "IC_97",
 	}))
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:    "synchronize",
@@ -251,9 +232,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeWithoutTrackedPlanPostsComme
 		Status:   new("modified"),
 	}})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:    "synchronize",
@@ -308,15 +287,7 @@ func TestE2EAutoPlanNoticesUnmanagedConfigOnNonAggregateRepo(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
+	servePROpened(t, h)
 
 	select {
 	case body := <-result.comments:
@@ -379,15 +350,7 @@ func TestE2EAutoPlanNamesUnmanagedSchemaOnEnvironmentScopedPlanComment(t *testin
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
+	servePROpened(t, h)
 
 	select {
 	case body := <-result.comments:
@@ -439,15 +402,7 @@ func TestE2EAutoPlanStaysSilentOnUnmanagedConfigOnAggregateRepo(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
+	servePROpened(t, h)
 
 	// A participant posts neither a comment nor a check run here: the config
 	// belongs to another deployment and the leader owns the aggregate check.
@@ -482,16 +437,7 @@ func TestE2EAutoPlanSourcePolicyBlocksWithFailingAggregate(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	select {
@@ -557,16 +503,7 @@ func TestE2EAutoPlanEmptySchemaRootNamesDatabase(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	select {
@@ -722,15 +659,7 @@ func TestE2EAutoPlanIgnoresSchemaFilesTheDefaultBranchAlreadyHolds(t *testing.T)
 	result.baseHolds("schema/" + dbName + "/users.sql")
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	select {
@@ -854,15 +783,7 @@ func TestE2EAutoPlanDiscardsAPlanWhoseHeadMovedDuringDiscovery(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	select {
@@ -935,23 +856,10 @@ func TestE2EAutoPlanWithLintViolations(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	// Send a pull_request "opened" webhook to trigger auto-plan
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	// Wait for the plan comment — should include lint violations from LintSchema
@@ -1019,9 +927,7 @@ func setupAutoPlanCommentFixture(t *testing.T, dbName string, upToDate bool) *au
 		w.WriteHeader(http.StatusInternalServerError)
 	})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	return &autoPlanCommentFixture{svc: svc, mux: mux, result: result, h: h, deleted: deleted, upToDate: upToDate}
 }
@@ -1311,22 +1217,9 @@ func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
 	comments := make(chan string, 1)
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
+	h := newSluglessE2EHandler(t, svc, client)
 
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
-
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 	select {
 	case <-filesFetched:
@@ -1436,27 +1329,11 @@ func TestE2EGitHubUnavailableDuringConfigDiscoveryPublishesFailingAggregates(t *
 		w.WriteHeader(http.StatusInternalServerError)
 	})
 
-	checkRuns := make(chan checkRunCapture, 10)
-	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-		var body checkRunCapture
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		checkRuns <- body
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
+	checkRuns := captureCheckRuns(mux)
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	seen := map[string]bool{}
@@ -1536,27 +1413,11 @@ func TestE2EPRFileCapPublishesFailingAggregatesNamingTheCap(t *testing.T) {
 			var filePages atomic.Int64
 			servePRFileListPastCap(t, mux, 1, &filePages, tc.schemaFile)
 
-			checkRuns := make(chan checkRunCapture, 10)
-			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-				var body checkRunCapture
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				checkRuns <- body
-				w.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-			})
+			checkRuns := captureCheckRuns(mux)
 
 			h := newE2EHandler(t, svc, client)
 
-			req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-				action:  "opened",
-				headSHA: "abc123",
-				headRef: "feature-branch",
-			}, nil)
-
-			rr := httptest.NewRecorder()
-			h.ServeHTTP(rr, req)
-
-			require.Equal(t, http.StatusOK, rr.Code)
+			servePROpened(t, h)
 
 			seen := map[string]bool{}
 			for i := range 2 {
@@ -1649,16 +1510,7 @@ func TestE2EGitHubUnavailableDuringAutoPlanDoesNotPublishCheckRun(t *testing.T) 
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 	select {
 	case <-prFetchAttempted:
@@ -1706,16 +1558,7 @@ func TestE2EAutoPlanFailureCommentAttributesAutomaticTrigger(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	select {
@@ -2104,16 +1947,7 @@ func TestE2EAutoPlanManagedDirMissingConfigBlocks(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	var aggregateCheck checkRunCapture
@@ -2181,16 +2015,7 @@ func TestE2EAutoPlanSchemaDirMoveNotBlocked(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
+	rr := servePROpened(t, h)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
 	// A normal plan-with-changes check, not a fail-closed failure, proves the
@@ -2232,14 +2057,7 @@ func TestE2EAutoPlanFailsClosedWhenTheBaseBranchCannotBeRead(t *testing.T) {
 	result.FailFirstPRRead.Store(true)
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
+	servePROpened(t, h)
 
 	select {
 	case cr := <-result.checkRuns:
@@ -2294,15 +2112,7 @@ func TestE2EAutoPlanScopesItsCommandWhenABareOneReachesMore(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
+	servePROpened(t, h)
 
 	select {
 	case body := <-result.comments:
