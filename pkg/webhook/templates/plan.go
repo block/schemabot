@@ -444,6 +444,9 @@ type PlanCommentData struct {
 	// rollback restores from quarantine, rows included, before it runs
 	// anything else.
 	RollbackRestores []*apitypes.RollbackRestore
+	// RollbackEmptyTables lists, on a rollback plan comment only, the dropped
+	// tables the rollback creates again without their rows, and why.
+	RollbackEmptyTables []*apitypes.RollbackEmptyTable
 
 	// ApplyAuthorization lists who may run the apply the comment offers. Nil
 	// when PR command authorization is off or the reader may run the apply.

@@ -10270,6 +10270,48 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="rollback-plan-a-dropped-table-comes-back-empty"></a><strong>Rollback Plan (A Dropped Table Comes Back Empty)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+**Rolling back `apply-8c2f4e1a` restores these tables from quarantine with their rows, before it runs anything else:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB · kept until 2026-03-22 09:30 UTC
+
+⚠️ **These dropped tables come back empty, without their rows:**
+
+- `testapp.audit_log`: its copy in quarantine was dropped
+
+```sql
+CREATE TABLE `audit_log` (
+    `id` bigint NOT NULL,
+    `event` varchar(64) NOT NULL,
+    PRIMARY KEY(`id`)
+);
+```
+
+📋 **Plan**: **1** table to create
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="rollback-confirm-tables-restored"></a><strong>Rollback Confirm: Tables Restored</strong></summary>
 
 

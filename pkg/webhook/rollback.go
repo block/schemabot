@@ -776,6 +776,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes, planResp.Shards)
 	commentData.RollbackKeeps = rollbackKept(planResp)
 	commentData.RollbackRestores = planResp.RollbackRestores
+	commentData.RollbackEmptyTables = planResp.RollbackEmptyTables
 	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true
