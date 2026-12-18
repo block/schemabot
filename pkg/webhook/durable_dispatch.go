@@ -26,6 +26,8 @@ const (
 	// durableWebhookRetryBaseDelay is the wait before the first retry of a
 	// failed delivery. Each later retry doubles the wait, up to
 	// durableWebhookRetryMaxDelay (see durableWebhookRetryDelay).
+	//
+	// Documented in docs/webhook-recovery.md (Retries and the dead letter); update it in the same change.
 	durableWebhookRetryBaseDelay = time.Minute
 
 	// durableWebhookRetryMaxDelay caps the doubling, so a larger attempt
@@ -62,6 +64,8 @@ const (
 	// delivery shares the recovery GUID form and is reopened once per retry
 	// of its request, so storage.MaxMergeGateAttempts must stay below this
 	// bound or the bound would end a catch-up the merge gate still needs.
+	//
+	// Documented in docs/webhook-recovery.md (Recovery budget); update it in the same change.
 	maxSynthesizedRecoveryReopens = 8
 
 	// quotaReserveRetryFloor is the soonest a delivery the GitHub quota
@@ -82,6 +86,8 @@ const (
 	// that cannot read the live PR because GitHub is unavailable, or because
 	// GitHub answered 404 for the PR, waits without spending an attempt for
 	// the same window.
+	//
+	// Documented in docs/webhook-recovery.md (Retries and the dead letter); update it in the same change.
 	unchargedRefusalWindow = 3 * time.Hour
 
 	// primaryRateLimitRetryJitter is the most a delivery that waited out a

@@ -2245,34 +2245,10 @@ func (c *LocalClient) writeShardProgress(ctx context.Context, logger *slog.Logge
 	}
 	for _, sh := range tp.Shards {
 		c.unrecognizedStatuses.observeShardStatus(ctx, logger, table, sh.Shard, sh.State)
-		// The store assigns the shard row's identifier from its key.
-		shardTask := &storage.Task{
-			ApplyID:           table.ApplyID,
-			ApplyOperationID:  table.ApplyOperationID,
-			PlanID:            table.PlanID,
-			Database:          table.Database,
-			DatabaseType:      table.DatabaseType,
-			Engine:            table.Engine,
-			Repository:        table.Repository,
-			PullRequest:       table.PullRequest,
-			Environment:       table.Environment,
-			Namespace:         table.Namespace,
-			TableName:         table.TableName,
-			Shard:             sh.Shard,
-			DDL:               table.DDL,
-			DDLAction:         table.DDLAction,
-			PlanChangeOrdinal: table.PlanChangeOrdinal,
-			ExecutionMode:     table.ExecutionMode,
-			ModeReason:        table.ModeReason,
-			State:             state.NormalizeShardStatus(sh.State),
-			RowsCopied:        sh.RowsCopied,
-			RowsTotal:         sh.RowsTotal,
-			ProgressPercent:   sh.Progress,
-			ETASeconds:        int(sh.ETASeconds),
-			CutoverAttempts:   sh.CutoverAttempts,
-			CreatedAt:         now,
-			UpdatedAt:         now,
-		}
+		shardTask := table.ShardTask(sh.Shard, now)
+		shardTask.State, shardTask.ProgressPercent = state.NormalizeShardStatus(sh.State), sh.Progress
+		shardTask.RowsCopied, shardTask.RowsTotal = sh.RowsCopied, sh.RowsTotal
+		shardTask.ETASeconds, shardTask.CutoverAttempts = int(sh.ETASeconds), sh.CutoverAttempts
 		err := c.storage.Tasks().UpsertShardProgress(ctx, shardTask)
 		if err == nil {
 			continue

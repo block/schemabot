@@ -579,21 +579,11 @@ func (e *Engine) releaseDrained(rm *runningSchemaChange, exited runExit, raceWin
 	return runExit{}, false
 }
 
-// installRunningSchemaChange publishes rm as the engine's tracked schema
-// change. Accepting new work releases the previous change's drained outcome in
-// the same critical section, so no poll can ever observe the new change's
-// tracked state alongside an older change's result — one schema change's
-// outcome never bleeds into the next one's progress.
-func (e *Engine) installRunningSchemaChange(rm *runningSchemaChange) {
-	e.mu.Lock()
-	e.runningSchemaChange = rm
-	e.drainedOutcome = nil
-	e.mu.Unlock()
-}
-
-// installAndRun publishes rm like installRunningSchemaChange and starts its
-// run in the same critical section, so no halt, drain, or progress poll can
-// find the change published without the run that executes it.
+// installAndRun publishes rm as the engine's tracked schema change and starts
+// its run in the same critical section, so no halt, drain, or progress poll can
+// find the change published without the run that executes it. Accepting new
+// work releases the previous change's drained outcome under the same lock, so
+// one schema change's outcome never bleeds into the next one's progress.
 func (e *Engine) installAndRun(rm *runningSchemaChange, run func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

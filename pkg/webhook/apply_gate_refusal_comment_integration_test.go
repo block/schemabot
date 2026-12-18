@@ -9,12 +9,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -224,13 +222,7 @@ func TestE2EApplyConfirmRefusedByAFreezeEditsNoComment(t *testing.T) {
 	seedPendingConfirmation(t, svc, dbName, "plan-pending-"+dbName, "staging")
 	freezeDatabase(t, svc, dbName, "staging", "incident 47")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client := gh.NewClient(nil)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": confirmEnvironmentUsersSQL},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	edits := recordCommentEdits(mux, result, http.StatusOK)
