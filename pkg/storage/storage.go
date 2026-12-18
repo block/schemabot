@@ -2053,6 +2053,8 @@ type TaskStore interface {
 	// fails closed with ErrApplyLeaseLost. On conflict the row is rewritten
 	// through Update: identity is preserved, and the statement text follows
 	// the caller's task like every other mutable column.
+	// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+	// update it in the same change.
 	UpsertShardProgress(ctx context.Context, task *Task) error
 
 	// GetByApplyID returns all tasks for an apply, in creation order — the
