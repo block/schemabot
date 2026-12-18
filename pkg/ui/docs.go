@@ -50,10 +50,10 @@ const (
 	// refuses statements in PostgreSQL schema files.
 	PostgresSchemaFileDocURL = DocsBaseURL + "postgresql.md#what-a-schema-file-holds"
 
-	// AWSRunForRealDocURL is how to run SchemaBot on AWS for real once
-	// someone has tried it: their own network, storage, databases and GitHub
-	// App. Rendered at the end of aws create, next to export and destroy.
-	AWSRunForRealDocURL = DocsBaseURL + "aws.md#run-it-for-real"
+	// AWSRunForRealDocURL is the guide to running SchemaBot on AWS for real
+	// once someone has tried it: their own network, storage, databases and
+	// GitHub App. Rendered at the end of aws create and by aws export.
+	AWSRunForRealDocURL = DocsBaseURL + "deploy-aws.md"
 )
 
 // DocLinks is every documentation link rendered on a user-facing surface. The

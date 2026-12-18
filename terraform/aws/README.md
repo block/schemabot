@@ -40,11 +40,11 @@ To try SchemaBot first, [`schemabot aws create`](../../docs/aws.md) runs this mo
 
 | Piece | Details |
 |---|---|
-| Service | The SchemaBot image as an ECS Express service: one task, ARM, 0.25 vCPU and 512 MiB by default, with `/health` as its health check |
+| Service | The SchemaBot image as an ECS Express service: one task (`task_count`), ARM, 0.25 vCPU and 512 MiB by default, with `/health` as its health check |
 | Config | One Secrets Manager secret holding the whole server config, passed to the container as `SCHEMABOT_CONFIG`. Changing it rolls out a new revision |
 | Database (optional) | With `database` set: an encrypted RDS server with no public address, MySQL 8.4 or PostgreSQL 17, whose `schemabot` database holds SchemaBot's state. MySQL gets the binary log settings Spirit needs |
 | API tokens (optional) | With `api_tokens` set: a random token for each name, token auth in the config, and a secret holding the values as JSON |
-| IAM | The execution role, the infrastructure role ECS Express needs, and a task role that can read `secret_arns` |
+| IAM | The execution role, the infrastructure role ECS Express needs, and a task role that can read `secret_arns` and decrypt with `kms_key_arns` |
 
 ## Inputs
 
@@ -60,11 +60,14 @@ To try SchemaBot first, [`schemabot aws create`](../../docs/aws.md) runs this mo
 | `api_tokens` | `{}` | Token names mapped to `read` or `write` ([named tokens](../../docs/auth.md#use-named-api-tokens)) |
 | `github_app` | `null` | `{ app_id, private_key, webhook_secret }` for the App SchemaBot runs as |
 | `secret_arns` | `[]` | Secrets the server reads at runtime through `secretsmanager:` references in `config` |
+| `kms_key_arns` | `[]` | KMS keys the task role may decrypt with, for a secret in another account |
 | `log_retention_days` | `30` | How long CloudWatch keeps the logs |
+| `task_count` | `1` | How many tasks run, held by Application Auto Scaling. They share the work through SchemaBot's storage; `0` stops SchemaBot, such as while you move its storage |
+| `otlp` | `null` | `{ endpoint }`, plus optional `protocol` (`http/protobuf` or `grpc`) and `headers_secret_arn`, to send metrics and traces over OpenTelemetry |
 
 ## Outputs
 
-`url`, `webhook_url`, `service_name`, `cluster`, `log_group`, `execution_role_arn`, `vpc_id`, `subnet_ids`, `config_secret_arn`, `api_tokens_secret_arn`, `database` (engine, host, port, username, password secret, security group) and `database_password` (sensitive).
+`url`, `webhook_url`, `service_name`, `cluster`, `log_group`, `execution_role_arn`, `task_role_arn`, `vpc_id`, `subnet_ids`, `config_secret_arn`, `api_tokens_secret_arn`, `database` (engine, host, port, username, password secret, security group) and `database_password` (sensitive).
 
 ## Notes
 
