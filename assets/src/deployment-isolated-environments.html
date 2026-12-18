@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Separate staging and production deployments</title>
+<style>html,body{margin:0;background:#fff}svg{display:block;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}text{font-variant-numeric:tabular-nums}.mono{font-family:SFMono-Regular,Menlo,Consolas,monospace}</style>
+<svg id="art" width="1100" height="690" viewBox="0 0 1100 690" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two SchemaBot deployments, each with its own GitHub App, storage and database credentials, serve one pull request: staging applies first, and production applies only after it reads a passing staging check created by the trusted staging App."></svg>
+<script>
+const C={ink:'#1f2328',muted:'#59636e',line:'#d1d9e0',soft:'#f6f8fa',blue:'#0969da',blueBg:'#ddf4ff',green:'#1a7f37',greenBg:'#dafbe1',amber:'#9a6700',amberBg:'#fff8c5',purple:'#8250df',purpleBg:'#fbefff'};
+const clamp=x=>Math.max(0,Math.min(1,x));
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const rect=(x,y,w,h,fill=C.soft,stroke='none',r=8,dash='')=>`<rect x="${x}" y="${y}" width="${Math.max(0,w)}" height="${h}" rx="${r}" fill="${fill}" stroke="${stroke}"${dash?` stroke-dasharray="${dash}"`:''}/>`;
+const txt=(x,y,s,size=16,color=C.ink,weight=400,cls='',anchor='start')=>`<text x="${x}" y="${y}" font-size="${size}" fill="${color}" font-weight="${weight}" class="${cls}" text-anchor="${anchor}">${esc(s)}</text>`;
+const path=(d,color=C.line,w=2)=>`<path d="${d}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+const dot=(x,y,c=C.blue)=>`<circle cx="${x}" cy="${y}" r="5" fill="${c}"/>`;
+const harrow=(x1,x2,y,c)=>{const d=x2>x1?-1:1;return path(`M${x1} ${y} H${x2}`,c)+path(`M${x2+d*7} ${y-5} L${x2} ${y} L${x2+d*7} ${y+5}`,c);};
+const travel=(t,t0,t1,a,b,c=C.blue)=>{if(t<t0||t>t1)return '';const u=(t-t0)/(t1-t0);return dot(a[0]+(b[0]-a[0])*u,a[1]+(b[1]-a[1])*u,c);};
+const loop=(t,from,to,period,a,b,c=C.blue)=>{if(t<from||t>=to)return '';const u=((t-from)%period)/period;if(u>.6)return '';const v=u/.6;return dot(a[0]+(b[0]-a[0])*v,a[1]+(b[1]-a[1])*v,c);};
+const fade=(t,t0,s)=>t<t0?'':`<g opacity="${clamp((t-t0)/.4)}">${s}</g>`;
+// A check run row: state is one of wait, run, pass.
+function check(x,y,name,state,note){
+ const c=state==='pass'?C.green:state==='run'?C.blue:C.amber,bg=state==='pass'?C.greenBg:state==='run'?C.blueBg:C.amberBg;
+ return rect(x,y,256,46,bg)+`<circle cx="${x+18}" cy="${y+23}" r="8" fill="#fff" stroke="${c}" stroke-width="2"/>`+(state==='pass'?path(`M${x+14} ${y+23} L${x+17} ${y+26} L${x+23} ${y+19}`,C.green,2):'')
+  +txt(x+34,y+20,name,13,C.ink,600)+txt(x+34,y+37,note,12,c,600);
+}
+// One isolated deployment: its App, its storage, its credentials and its database.
+function deployment(y,env,state,copy,note,active){
+ let s=rect(400,y,664,182,'#fff',C.muted,14,'6 5')+txt(418,y+22,env+' deployment',13,C.muted,650);
+ s+=rect(416,y+34,330,134,'#fff',active?C.blue:C.line,12)+txt(432,y+62,'SchemaBot',19,C.ink,650)+txt(730,y+62,'App: schemabot-'+env.toLowerCase(),12,C.purple,600,'mono','end');
+ s+=rect(432,y+76,298,34,active?C.blueBg:C.soft)+txt(446,y+98,note,13,active?C.blue:C.muted,600);
+ s+=txt(432,y+132,'allowed_environments: ['+env.toLowerCase()+']',12,C.ink,400,'mono');
+ s+=txt(432,y+154,'Own storage · '+env.toLowerCase()+' credentials only',12,C.muted);
+ s+=rect(790,y+34,258,134,'#fff',state==='run'?C.blue:C.line,12)+txt(808,y+62,'shop',17,C.ink,650)+txt(1032,y+62,env.toLowerCase(),12,C.muted,500,'','end');
+ s+=txt(808,y+94,'customers',13,C.ink,400,'mono')+txt(1032,y+94,state==='pass'?'nickname added':'live table',12,state==='pass'?C.green:C.muted,500,'','end');
+ s+=rect(808,y+106,224,8,state==='pass'?C.greenBg:C.soft,'none',4)+rect(808,y+106,224*copy,8,state==='pass'?C.green:C.blue,'none',4);
+ s+=txt(808,y+140,state==='pass'?'Applied':state==='run'?Math.floor(copy*100)+'% copied':'Planned, not applied',12,state==='pass'?C.green:state==='run'?C.blue:C.muted,600);
+ s+=harrow(746,790,y+101,state==='run'?C.blue:C.line);
+ return s;
+}
+function renderFrame(t){
+ t=Math.max(0,Math.min(t,25.9));
+ const phase=t<5?0:t<11?1:t<15.5?2:t<21?3:4;
+ const sCopy=t<6.5?0:t<10?(t-6.5)/3.5:1,pCopy=t<16.5?0:t<20?(t-16.5)/3.5:1;
+ const sState=t>=10?'pass':t>=6.5?'run':'wait',pState=t>=20?'pass':t>=16.5?'run':'wait';
+ const labels=['Both plan','Staging applies','Production checks staging','Production applies','What they share'];
+ const captions=[
+  'Both Apps are installed on the repository. Each deployment plans only its own environment and posts its own check.',
+  'The staging deployment runs apply -e staging. The production deployment sees the command and leaves it alone.',
+  'Before it applies, production reads the staging check and accepts it only from the trusted staging App.',
+  'Production runs the change with its own credentials, then passes its own check.',
+  'They share only the repository and its check runs. Nothing in staging can reach production.'
+ ];
+ let s=rect(0,0,1100,690,'#fff','none',0)+txt(36,37,'SCHEMABOT / DEPLOYMENT TOPOLOGIES',13,C.muted,650)+txt(36,92,'Staging and production, each with its own GitHub App.',30,C.ink,650);
+ for(let i=0;i<5;i++){const x=36+i*208;s+=rect(x,116,196,3,i<phase?C.green:i===phase?C.blue:C.line)+txt(x,144,labels[i],15,i===phase?C.blue:C.muted,i===phase?650:500);}
+
+ // The pull request both Apps are installed on.
+ s+=rect(36,172,300,384,'#fff',phase===4?C.green:C.line,12)+txt(54,204,'GitHub',22,C.ink,650)+txt(54,227,'Pull request #42 · two Apps installed',13,C.muted);
+ s+=txt(54,256,'Add nickname to customers',14,C.ink,550);
+ const cmd=phase>=2?'schemabot apply -e production':phase>=1?'schemabot apply -e staging':'';
+ if(cmd)s+=fade(t,phase>=2?11.2:5.2,rect(52,270,268,52,C.soft)+txt(66,290,'reviewer',12,C.ink,600)+txt(66,310,cmd,12,C.ink,400,'mono'));
+ s+=check(52,338,'SchemaBot (staging)',sState==='pass'?'pass':sState==='run'?'run':'wait',sState==='pass'?'Success':sState==='run'?'Applying':'Plan ready · waiting for apply');
+ const pNote=pState==='pass'?'Success':pState==='run'?'Applying':t>=13?'Staging passed · ready to apply':'Waiting for staging';
+ s+=check(52,394,'SchemaBot (production)',pState==='pass'?'pass':pState==='run'?'run':'wait',pNote);
+ if(phase>=2){
+  const ok=t>=13;
+  s+=fade(t,11.8,rect(52,454,268,86,ok?C.greenBg:'#fff',ok?C.green:C.line,8)+txt(66,476,'Production reads the staging check',12,C.ink,600)
+   +txt(66,498,'created by schemabot-staging',12,C.purple,600,'mono')+txt(66,522,ok?'In trusted-check-app-slugs · gate passes':'Checking the App that created it…',12,ok?C.green:C.muted,600));
+ }
+
+ const sNote=t<2.4?'Waiting for webhooks':phase===0?'Planned staging':sState==='run'?'Applying staging':sState==='pass'&&phase===1?'Applied staging':'Done with staging';
+ let pDeployNote=t<2.4?'Waiting for webhooks':phase===0?'Planned production':phase===1?'Not its environment · skips':phase===2?(t<13?'Reading the staging check':'Staging passed'):pState==='run'?'Applying production':'Applied production';
+ s+=deployment(172,'Staging',sState,sCopy,sNote,phase===0||phase===1);
+ s+=deployment(374,'Production',pState,pCopy,pDeployNote,phase===0||phase>=2&&phase<=3);
+
+ // Webhooks fan out to both Apps; production reads the staging check back from GitHub.
+ s+=harrow(336,416,262,phase<=1?C.blue:C.line)+harrow(336,416,464,phase===0||phase===2||phase===3?C.blue:C.line);
+ s+=txt(346,252,'webhook',11,C.muted,550)+txt(346,454,'webhook',11,C.muted,550);
+ s+=travel(t,.8,2.2,[336,262],[416,262])+travel(t,.8,2.2,[336,464],[416,464]);
+ s+=travel(t,5.4,6.4,[336,262],[416,262])+travel(t,5.4,6.4,[336,464],[416,464]);
+ s+=travel(t,11.4,12.2,[336,464],[416,464]);
+ s+=travel(t,12.2,13,[416,500],[336,500],C.purple);
+ if(phase===2)s+=harrow(416,336,500,C.purple)+txt(344,516,'Checks API',11,C.purple,600);
+ s+=loop(t,6.5,10,.9,[746,273],[790,273])+loop(t,16.5,20,.9,[746,475],[790,475]);
+
+ s+=rect(36,580,1028,54,C.soft)+txt(55,613,captions[phase],17,C.ink,500);
+ s+=txt(36,659,'Illustrative timing. Branch protection requires both checks, so the PR merges only when both environments are done.',12,C.muted);
+ s+=txt(36,678,'Each deployment can be one server or a control plane with data planes.',12,C.muted);
+ document.getElementById('art').innerHTML=s;return {phase};
+}
+window.renderFrame=renderFrame;renderFrame(0);
+</script></html>
