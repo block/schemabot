@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -44,11 +45,14 @@ func signInAWS(ctx context.Context, region string, in *os.File, out io.Writer) (
 		return identity, nil
 	}
 	var signIn *awsSignInNeeded
-	if !errors.As(err, &signIn) || !awsCanAsk(in, out) {
+	if !errors.As(err, &signIn) {
 		return awsIdentity{}, err
 	}
-	command := awsSignInCommand(ctx)
-	if command == nil {
+	command, cliErr := awsSignInCommand(ctx)
+	if cliErr != nil {
+		return awsIdentity{}, signIn.blockedBy(cliErr)
+	}
+	if !awsCanAsk(in, out) {
 		return awsIdentity{}, err
 	}
 	style := newAWSStyles(out)
@@ -193,24 +197,119 @@ func awsProfile() string {
 }
 
 // awsSignInCommand is the AWS CLI command that signs the profile in: SSO
-// for a profile set up for it, and console sign-in for any other. It is nil
-// when the AWS CLI is not installed.
-func awsSignInCommand(ctx context.Context) []string {
-	if _, err := exec.LookPath("aws"); err != nil {
-		return nil
+// for a profile set up for it, and console sign-in for any other. It fails
+// with an *awsCLIUnusable, saying how to fix it, when the AWS CLI is not
+// installed or is too old for that command.
+func awsSignInCommand(ctx context.Context) ([]string, error) {
+	path, err := exec.LookPath("aws")
+	if err != nil {
+		slog.Debug("the AWS CLI is not on PATH", "error", err)
+		return nil, &awsCLIUnusable{problem: "is not installed", fix: awsCLIFix("install")}
 	}
 	profile := awsProfile()
+	shared, err := awsSharedProfile(ctx, profile)
+	if err != nil {
+		slog.Debug("read the AWS profile to pick its sign-in; using console sign-in", "profile", profile, "error", err)
+	}
+	sso := err == nil && (shared.SSOSessionName != "" || shared.SSOStartURL != "")
 	var command []string
-	shared, err := awsconfig.LoadSharedConfigProfile(ctx, profile)
-	if err == nil && (shared.SSOSessionName != "" || shared.SSOStartURL != "") {
+	if sso {
 		command = []string{"aws", "sso", "login"}
 	} else {
 		command = []string{"aws", "login"}
 	}
+	if err := checkAWSCLIVersion(awsCLIVersion(ctx, path), sso); err != nil {
+		return nil, err
+	}
 	if os.Getenv("AWS_PROFILE") != "" {
 		command = append(command, "--profile", profile)
 	}
-	return command
+	return command, nil
+}
+
+// awsLoginMinor is the first AWS CLI 2 minor version with `aws login`.
+const awsLoginMinor = 32
+
+// awsCLIVersion is the AWS CLI's version, such as 2.32.3, read from
+// `aws --version`. It is empty when the output does not say, which lets
+// the sign-in run and report its own error.
+func awsCLIVersion(ctx context.Context, path string) string {
+	output, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
+	if err != nil {
+		slog.Debug("read the AWS CLI's version", "error", err, "output", string(output))
+		return ""
+	}
+	// The output starts aws-cli/2.32.3, then the Python and platform.
+	fields := strings.Fields(string(output))
+	if len(fields) == 0 || !strings.HasPrefix(fields[0], "aws-cli/") {
+		slog.Debug("the AWS CLI's version output has an unknown shape", "output", string(output))
+		return ""
+	}
+	return strings.TrimPrefix(fields[0], "aws-cli/")
+}
+
+// checkAWSCLIVersion fails when the AWS CLI is too old to sign in: SSO
+// sign-in needs version 2, and console sign-in, `aws login`, needs 2.32.
+// An unknown version passes.
+func checkAWSCLIVersion(version string, sso bool) error {
+	if version == "" {
+		return nil
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
+		slog.Debug("parse the AWS CLI's version", "version", version, "error", err)
+		return nil
+	}
+	switch {
+	case major < 2 && sso:
+		return &awsCLIUnusable{problem: "is version " + version + ", and `aws sso login` needs version 2", fix: awsCLIFix("update")}
+	case !sso && (major < 2 || major == 2 && minor < awsLoginMinor):
+		return &awsCLIUnusable{problem: fmt.Sprintf("is version %s, and `aws login` needs 2.%d or newer", version, awsLoginMinor), fix: awsCLIFix("update")}
+	}
+	return nil
+}
+
+// awsCLIUnusable means the AWS CLI cannot sign in: it is not installed, or
+// it is too old for the sign-in the profile needs.
+type awsCLIUnusable struct {
+	// problem finishes "the AWS CLI ...", and fix says what to do about it.
+	problem, fix string
+}
+
+func (e *awsCLIUnusable) Error() string {
+	return "the AWS CLI " + e.problem + ". " + e.fix
+}
+
+// awsCLIFix says how to install or update the AWS CLI: with Homebrew on a
+// Mac, and from the AWS guide anywhere else.
+func awsCLIFix(verb string) string {
+	const guide = "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+	if runtime.GOOS == "darwin" {
+		brew := "install"
+		if verb == "update" {
+			brew = "upgrade"
+		}
+		return fmt.Sprintf("%s it with `brew %s awscli`, or see %s", capitalize(verb), brew, guide)
+	}
+	return fmt.Sprintf("%s it as %s says", capitalize(verb), guide)
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// blockedBy is the error for credentials that need a sign-in the AWS CLI
+// cannot run: what is wrong with each, and both ways out.
+func (e *awsSignInNeeded) blockedBy(cliErr error) error {
+	slog.Debug("AWS credentials need a sign-in", "error", e.err)
+	var unusable *awsCLIUnusable
+	if !errors.As(cliErr, &unusable) {
+		return fmt.Errorf("sign in to AWS: %w", cliErr)
+	}
+	return fmt.Errorf("you are not signed in to AWS (%s), and the AWS CLI that signs you in %s. %s, then run this again. Or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY", e.reason(), unusable.problem, unusable.fix)
 }
 
 // shortARN drops the partition and account from an ARN, which the account
