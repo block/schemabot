@@ -257,14 +257,14 @@ func TestDurableIssueCommentIsAcknowledgedOnlyOnceStored(t *testing.T) {
 // or deliberately handled in process, never neither: a command added to the
 // parser without a route in either place fails here rather than in review.
 func TestEveryCommentCommandHasOneDispatchRoute(t *testing.T) {
-	inProcess := []string{action.Plan, action.Help, action.Stop, action.Cancel, action.FixLint}
+	inProcess := append([]string{action.Plan, action.Help, action.FixLint}, slices.Collect(maps.Keys(requestPathIssueCommentCores))...)
 	for _, name := range CommandNames() {
 		_, durable := durableIssueCommentCores[name]
 		assert.NotEqual(t, durable, slices.Contains(inProcess, name),
 			"command %q must be in exactly one of durableIssueCommentCores and the in-process list", name)
 	}
-	for name := range durableIssueCommentCores {
-		assert.Contains(t, CommandNames(), name, "durableIssueCommentCores routes %q, which the parser does not know", name)
+	for _, name := range slices.Concat(slices.Collect(maps.Keys(durableIssueCommentCores)), inProcess) {
+		assert.Contains(t, CommandNames(), name, "%q has a dispatch route, but the parser does not know it", name)
 	}
 }
 

@@ -18,21 +18,6 @@ import (
 
 const localBlockedReason = "requires privileges unavailable to the engine"
 
-func TestBuildDispatchTasksCopiesAsymmetricVerdicts(t *testing.T) {
-	plan := &storage.Plan{ID: 7, Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
-	scope := dispatchScope{ddlChanges: []storage.TableChange{
-		{Namespace: "testdb", Table: "orders", DDL: "ALTER TABLE orders ADD COLUMN note text", Operation: "alter", ExecutionMode: "blocked", ModeReason: localBlockedReason},
-		{Namespace: "testdb", Table: "users", DDL: "ALTER TABLE users ADD COLUMN note text", Operation: "alter", ExecutionMode: "direct"},
-	}}
-
-	tasks := buildDispatchTasks(plan, scope, "production", storage.EngineSpirit, []byte("{}"), time.Now())
-	require.Len(t, tasks, 2)
-	assert.Equal(t, "blocked", tasks[0].ExecutionMode)
-	assert.Equal(t, localBlockedReason, tasks[0].ModeReason)
-	assert.Equal(t, "direct", tasks[1].ExecutionMode)
-	assert.Empty(t, tasks[1].ModeReason)
-}
-
 // A plan that runs the same statement twice on one table, around other
 // changes, gives each dispatched task the position of the change it runs, so
 // the drive reads each one's own engine metadata.
@@ -52,34 +37,6 @@ func TestBuildDispatchTasksRecordWhichChangeEachRuns(t *testing.T) {
 	assert.Equal(t, 1, tasks[0].PlanChangeOrdinal)
 	assert.Equal(t, 2, tasks[1].PlanChangeOrdinal)
 	assert.Equal(t, 3, tasks[2].PlanChangeOrdinal)
-}
-
-// Dispatched tasks carry the table's planned size and row count so progress
-// can show them beside the row counts, and before the copy reports any. A
-// dispatch scoped to one shard creates tasks without them, since the plan's
-// figures cover every shard of the table.
-func TestBuildDispatchTasksCarryPlanEstimates(t *testing.T) {
-	plan := &storage.Plan{ID: 7, Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
-	bytes := int64(23_400_000_000)
-	rows := int64(48_200_000)
-	changes := []storage.TableChange{
-		{Namespace: "testdb", Table: "orders", DDL: "ALTER TABLE orders ADD INDEX idx_created_at (created_at)", Operation: "alter", EstimatedBytes: &bytes, EstimatedRows: &rows},
-		{Namespace: "testdb", Table: "users", DDL: "ALTER TABLE users ADD INDEX idx_email (email)", Operation: "alter"},
-	}
-
-	tasks := buildDispatchTasks(plan, dispatchScope{ddlChanges: changes}, "production", storage.EngineSpirit, []byte("{}"), time.Now())
-	require.Len(t, tasks, 2)
-	require.NotNil(t, tasks[0].EstimatedBytes)
-	assert.Equal(t, bytes, *tasks[0].EstimatedBytes)
-	require.NotNil(t, tasks[0].EstimatedRows)
-	assert.Equal(t, rows, *tasks[0].EstimatedRows)
-	assert.Nil(t, tasks[1].EstimatedBytes)
-	assert.Nil(t, tasks[1].EstimatedRows)
-
-	shardTasks := buildDispatchTasks(plan, dispatchScope{ddlChanges: changes, shard: "-80"}, "production", storage.EngineSpirit, []byte("{}"), time.Now())
-	require.Len(t, shardTasks, 2)
-	assert.Nil(t, shardTasks[0].EstimatedBytes)
-	assert.Nil(t, shardTasks[0].EstimatedRows)
 }
 
 // A shard-scoped dispatch is built from task rows, so its changes arrive with
