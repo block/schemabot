@@ -181,3 +181,27 @@ func TestRenderPlanComment_DirectChangeInOneOfSeveralSchemasKeepsItsGroup(t *tes
 	)
 	assert.NotContains(t, out, "### All 3 targets")
 }
+
+// Every target drops the column in schemas `s1` and `s2`. The primary
+// target's group finds the drop unsafe in `s1`, and `primary/testapp_4` finds
+// it unsafe in `s2`. The shared section lists one finding line per schema
+// scope, each naming the targets that carry it.
+func TestRenderPlanComment_SameFindingInDifferentSchemasKeepsEachScope(t *testing.T) {
+	both := []KeyspaceChangeData{usersKeyspace("s1", sectionDrop), usersKeyspace("s2", sectionDrop)}
+	data := sectionRollout(both, both)
+	scoped := func(schema string) UnsafeChangeData {
+		finding := sectionDropFinding
+		finding.Namespace, finding.Namespaces, finding.TotalNamespaces, finding.NamespaceNoun = schema, []string{schema}, 2, presentation.SchemaNoun
+		return finding
+	}
+	data.HasUnsafeChanges, data.UnsafeChanges = true, []UnsafeChangeData{scoped("s1")}
+	data.DeploymentDrift.Plans[1].UnsafeChanges = []UnsafeChangeData{scoped("s2")}
+	out := RenderPlanComment(data)
+
+	requireInOrder(t, out,
+		"### All 3 targets",
+		"DROP COLUMN `legacy`",
+		"1. `users` in schema `s1` on target `primary/testapp_1`: drops column `legacy`",
+		"2. `users` in schema `s2` on target `primary/testapp_4`: drops column `legacy`",
+	)
+}

@@ -72,6 +72,11 @@ func groupStatements(data PlanCommentData, plans []DeploymentPlanGroup) ([]prese
 		if !g.showsPlan() {
 			continue
 		}
+		if len(g.Members) == 0 {
+			// A section names the targets that run it, so a group with none
+			// keeps the comment in its per-group layout.
+			return nil, false
+		}
 		if len(g.BlockedChanges) > 0 {
 			return nil, false
 		}
@@ -135,7 +140,7 @@ func (sec targetSection) nameDirectTargets(carriers carrierTargets) {
 // targets that carry it when fewer than all of the section's do.
 func (sec targetSection) nameUnsafeTargets(carriers carrierTargets) {
 	for ui, uc := range sec.unsafe {
-		sec.unsafe[ui].Targets, sec.unsafe[ui].TotalTargets = carriers.coverage(unsafeKey(uc), sec.targets)
+		sec.unsafe[ui].Targets, sec.unsafe[ui].TotalTargets = carriers.coverage(placedUnsafeKey(uc), sec.targets)
 	}
 }
 
@@ -283,7 +288,7 @@ func (sec targetSection) runsOn(targets []string) bool {
 // every target of the section names none.
 func (c carrierTargets) coverage(key string, targets []string) ([]string, int) {
 	on := c[key]
-	if len(on) >= len(targets) {
+	if !slices.ContainsFunc(targets, func(target string) bool { return !slices.Contains(on, target) }) {
 		return nil, 0
 	}
 	ordered := slices.Clone(on)
@@ -398,9 +403,18 @@ func (g DeploymentPlanGroup) primaryFindingScope(uc UnsafeChangeData) UnsafeChan
 	return uc
 }
 
-// unsafeKey identifies an unsafe finding placed in a section.
+// unsafeKey identifies an unsafe finding by what it is about, whatever
+// schemas it holds in.
 func unsafeKey(uc UnsafeChangeData) string {
 	return uc.Table + "\x00" + uc.Reason + "\x00" + uc.DDL
+}
+
+// placedUnsafeKey identifies an unsafe finding as a section lists it, schemas
+// included, so groups whose findings hold in different schemas each keep
+// their own line.
+func placedUnsafeKey(uc UnsafeChangeData) string {
+	namespaces := strings.Join(slices.Sorted(slices.Values(uc.Namespaces)), ",")
+	return unsafeKey(uc) + "\x00" + uc.Namespace + "\x00" + namespaces
 }
 
 // placeUnsafeChanges moves each group's unsafe findings into the section that
@@ -437,8 +451,9 @@ func placeGroupUnsafeChanges(unsafe []UnsafeChangeData, members []string, sectio
 			leftover = append(leftover, uc)
 			continue
 		}
-		if carriers[si].add(unsafeKey(uc), uc.Targets, members) {
-			sections[si].unsafe = append(sections[si].unsafe, sections[si].placedUnsafeChange(uc))
+		placed := sections[si].placedUnsafeChange(uc)
+		if carriers[si].add(placedUnsafeKey(placed), uc.Targets, members) {
+			sections[si].unsafe = append(sections[si].unsafe, placed)
 		}
 	}
 	return leftover
