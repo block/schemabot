@@ -765,6 +765,9 @@ func proxiedProgressPoller(t *testing.T, responses ...proxyResponse) (*progressP
 const (
 	proxyRateLimitPage = `<html><body><h1>429 Too Many Requests</h1></body></html>`
 	proxyUnavailable   = `<html><body><h1>503 Service Unavailable</h1></body></html>`
+	// proxyUnavailableError is how the CLI describes proxyUnavailable: the
+	// page's text without its markup.
+	proxyUnavailableError = `HTTP 503: the server answered with an HTML page instead of SchemaBot's JSON. The page said: "503 Service Unavailable".`
 )
 
 func runningProgressBody() string {
@@ -865,7 +868,7 @@ func TestProgressPoller_RetryLineNamesTheCappedRetryAfterHeader(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, []time.Duration{tc.wait}, *waits)
-			assert.Equal(t, tc.want+"HTTP 503: "+proxyUnavailable+"\n", stderr)
+			assert.Equal(t, tc.want+proxyUnavailableError+"\n", stderr)
 		})
 	}
 }
@@ -898,7 +901,7 @@ func TestPrintProgressRetry_MultiLineServerPageStaysOnOneLine(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: HTTP 503: <html><body> <h1>503[2J Service Unavailable</h1> </body></html>\n", stderr)
+	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: HTTP 503: the server answered with an HTML page instead of SchemaBot's JSON. The page said: \"503[2J Service Unavailable\".\n", stderr)
 }
 
 // The log watch reports a capped Retry-After header as its own field, names a
