@@ -363,14 +363,6 @@ func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *aw
 	return nil, imageNote, nil
 }
 
-// imageTag is the tag of an image reference.
-func imageTag(image string) string {
-	if i := strings.LastIndex(image, ":"); i >= 0 && !strings.Contains(image[i:], "/") {
-		return image[i+1:]
-	}
-	return image
-}
-
 // rerunCommand is the create command that picks this setup up again, with
 // the name and region it was given, so following it never starts another.
 func (cmd *AWSCreateCmd) rerunCommand() string {
