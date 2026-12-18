@@ -127,12 +127,19 @@ the steps below.
    problem travels with the operation, not the pod, and more restarts will
    not help. A stuck control plane already passes the apply between pods,
    so restarting it does not help either: go to step 3.
-3. **If it is still stuck, collect the evidence and open an issue.** No
-   command ends an apply without a driver, and SchemaBot's storage is written
-   only by its drivers and reapers
-   ([OW-8](invariants.md#ow-8-only-drivers-elected-reapers-and-the-bounded-conflict-check-write-apply-and-task-rows)). Include the apply
-   ID, `schemabot logs <apply-id>`, the `reason` values on
-   `resume_failures_total`, and the server log lines above.
+3. **If it is still stuck, report a bug.** An apply that a cancel and a
+   restart cannot move is a bug in SchemaBot, and no command ends it without
+   a driver. Do not end it by editing SchemaBot's storage: apply and task
+   rows are meant to change only through drivers and reapers
+   ([OW-8](invariants.md#ow-8-only-drivers-elected-reapers-and-the-bounded-conflict-check-write-apply-and-task-rows)),
+   and a hand edit can leave the apply, its operations and its pending
+   requests disagreeing. [Open a bug report](https://github.com/block/schemabot/issues/new?template=bug-report.md)
+   with your SchemaBot version, the engine, the output of
+   `schemabot status <apply-id>` and `schemabot logs <apply-id>`, the
+   `reason` values on `schemabot.operator.resume_failures_total`, and the
+   server log lines from [Which part is stuck](#which-part-is-stuck). Remove
+   hostnames, credentials and anything else you cannot share before you
+   post them.
 
 ### Clear the PR check afterwards
 
