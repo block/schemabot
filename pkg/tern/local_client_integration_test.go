@@ -196,6 +196,17 @@ func createStorage(t *testing.T, dsn string, opts ...storage.Option) storage.Sto
 	return mysqlstore.New(db, opts...)
 }
 
+// newTestDBClient returns a LocalClient for testdb on the test container,
+// keeping its state in stor. The client closes when the test ends.
+func newTestDBClient(t *testing.T, dsn string, stor storage.Storage) *LocalClient {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	client, err := NewLocalClient(LocalConfig{Database: "testdb", Type: "mysql", TargetDSN: dsn}, stor, logger)
+	require.NoError(t, err, "failed to create client")
+	t.Cleanup(func() { utils.CloseAndLog(client) })
+	return client
+}
+
 // buildSchemaWithAllTables builds schema files including ALL existing tables in the database.
 // This is necessary because the differ will see tables not in schema files as "extra" and
 // propose to DROP them. By including storage tables, we ensure only the intended changes
@@ -500,8 +511,7 @@ func TestLocalClient_NewLocalClient(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
@@ -526,19 +536,12 @@ func TestLocalClient_Close(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
+	client := newTestDBClient(t, dsn, stor)
 
 	assert.NoError(t, client.Close(), "Close() returned error")
 }
@@ -548,20 +551,12 @@ func TestLocalClient_Health(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ctx := t.Context()
 	assert.NoError(t, client.Health(ctx), "Health() returned error")
@@ -617,14 +612,7 @@ func TestLocalClient_PullSchemaLoadsLiveMySQLSchema(t *testing.T) {
 		"show create table")
 	require.Contains(t, liveDDL, "AUTO_INCREMENT=", "the fixture must carry a counter for stripping to be exercised")
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, nil, logger)
-	require.NoError(t, err, "create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, nil)
 
 	resp, err := client.PullSchema(t.Context(), &ternv1.PullSchemaRequest{
 		Type:          storage.DatabaseTypeMySQL,
@@ -753,14 +741,7 @@ func TestLocalClient_PullSchemaCatalogForeignKeysAndGeneratedColumns(t *testing.
 	_, err = db.ExecContext(t.Context(), "ANALYZE TABLE `pull_cat_users`, `pull_cat_orders`")
 	require.NoError(t, err, "analyze tables")
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, nil, logger)
-	require.NoError(t, err, "create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, nil)
 
 	resp, err := client.PullSchema(t.Context(), &ternv1.PullSchemaRequest{
 		Type:          storage.DatabaseTypeMySQL,
@@ -1067,8 +1048,7 @@ func TestLocalClient_ApplySchemaOverridesTargetPhysicalSchema(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 
 	ctx := t.Context()
@@ -1164,8 +1144,7 @@ func TestLocalClient_Plan(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 
 	ctx := t.Context()
@@ -1178,16 +1157,9 @@ func TestLocalClient_Plan(t *testing.T) {
 	_, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY)")
 	require.NoError(t, err, "failed to create table")
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 	resp, err := client.Plan(ctx, &ternv1.PlanRequest{
 		Type:     "mysql",
 		Database: "testdb",
@@ -1221,8 +1193,7 @@ func TestLocalClient_PlanAttributesDropToNamespaceThatHoldsTable(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 
 	ctx := t.Context()
@@ -1300,22 +1271,14 @@ func TestLocalClient_Plan_UsesConfigDatabase(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 	cleanupTestTables(t, dsn)  // ensure no leftover tables from prior tests
 	cleanupTasks(t, dsn)       // ensure no stale tasks
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ctx := t.Context()
 	// Even with empty database in request, LocalClient uses config.Database
@@ -1339,20 +1302,12 @@ func TestLocalClient_Apply_PlanNotFound(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ctx := t.Context()
 	resp, err := client.Apply(ctx, &ternv1.ApplyRequest{
@@ -1368,8 +1323,7 @@ func TestLocalClient_Apply(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 	cleanupTestTables(t, dsn)  // ensure clean state
 
@@ -1383,16 +1337,9 @@ func TestLocalClient_Apply(t *testing.T) {
 	_, err = db.ExecContext(ctx, "CREATE TABLE users (id INT PRIMARY KEY)")
 	require.NoError(t, err, "failed to create table")
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	// Build schema files including all storage tables to avoid DROP TABLE for them
 	schemaFiles := buildSchemaWithAllTables(t, dsn, map[string]string{
@@ -1459,16 +1406,9 @@ func TestLocalClient_Apply_IdempotentDispatch(t *testing.T) {
 	_, err = db.ExecContext(ctx, "CREATE TABLE users (id INT PRIMARY KEY)")
 	require.NoError(t, err, "failed to create table")
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	schemaFiles := buildSchemaWithAllTables(t, dsn, map[string]string{
 		"users": "CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(255))",
@@ -1564,17 +1504,10 @@ func TestLocalClient_Apply_WritesApplyOperationRow(t *testing.T) {
 	_, err = db.ExecContext(ctx, "CREATE TABLE users (id INT PRIMARY KEY)")
 	require.NoError(t, err, "failed to create table")
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	schemaFiles := buildSchemaWithAllTables(t, dsn, map[string]string{
 		"users": "CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(255))",
@@ -1645,17 +1578,10 @@ func TestLocalClient_Progress(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	now := time.Now()
 	apply := &storage.Apply{
@@ -1721,17 +1647,10 @@ func TestLocalClient_GroupedApplyKeepsClaimLeaseRunning(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	plan := &storage.Plan{
 		PlanIdentifier: fmt.Sprintf("plan-lease-%d", time.Now().UnixNano()),
@@ -1828,17 +1747,10 @@ func TestLocalClient_ResumeApplyOperationDrivesOperationTasks(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	plan := &storage.Plan{
 		PlanIdentifier: fmt.Sprintf("plan-op-%d", time.Now().UnixNano()),
@@ -1944,17 +1856,10 @@ func TestLocalClient_ResumeApplyOperationFailsClosedOnNoTasks(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	now := time.Now()
 	apply := &storage.Apply{
@@ -2009,17 +1914,10 @@ func TestLocalClient_ResumeApplyOperationCutoverFailsClosedOnNoTasks(t *testing.
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	now := time.Now()
 	apply := &storage.Apply{
@@ -2071,17 +1969,10 @@ func TestLocalClient_ResumeApplyOperationCutoverFailsClosedOnApplyMismatch(t *te
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ownerApplyID, operationID := seedCutoverOperationWithTask(ctx, t, stor, state.ApplyOperation.WaitingForCutover)
 
@@ -2133,17 +2024,10 @@ func TestLocalClient_ResumeApplyOperationCutoverFailsClosedOnWrongState(t *testi
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	applyID, operationID := seedCutoverOperationWithTask(ctx, t, stor, state.ApplyOperation.Running)
 
@@ -2244,17 +2128,10 @@ func TestLocalClient_ResumeApplyGroupedFinalSchemaCheckCompletesWithoutReapply(t
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ddl := "ALTER TABLE `users` ADD COLUMN email varchar(255)"
 	plan := &storage.Plan{
@@ -2398,7 +2275,6 @@ func TestLocalClient_ResumeApplyDeferredCutoverRecoveryPreservesCutoverReadyStor
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
@@ -2419,13 +2295,7 @@ func TestLocalClient_ResumeApplyDeferredCutoverRecoveryPreservesCutoverReadyStor
 		assert.NoError(t, cleanupErr)
 	})
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ddl := "ALTER TABLE `users` ADD COLUMN `recovery_note` varchar(255)"
 	plan := &storage.Plan{
@@ -2633,7 +2503,6 @@ func TestLocalClient_ResumeApplyDeferredCutoverFailureMarksApplyRetryable(t *tes
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
@@ -2654,13 +2523,7 @@ func TestLocalClient_ResumeApplyDeferredCutoverFailureMarksApplyRetryable(t *tes
 		assert.NoError(t, cleanupErr)
 	})
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ddl := "ALTER TABLE `users` ADD COLUMN `recovery_failure_note` varchar(255)"
 	plan := &storage.Plan{
@@ -2761,7 +2624,6 @@ func TestLocalClient_ResumeApplyDeferredCutoverAbsentSentinelReconcilesCompleted
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
@@ -2772,13 +2634,7 @@ func TestLocalClient_ResumeApplyDeferredCutoverAbsentSentinelReconcilesCompleted
 	_, err = db.ExecContext(ctx, "CREATE TABLE `users` (`id` INT PRIMARY KEY, `recovery_note` varchar(255))")
 	require.NoError(t, err)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ddl := "ALTER TABLE `users` ADD COLUMN `recovery_note` varchar(255)"
 	plan := &storage.Plan{
@@ -2872,7 +2728,6 @@ func TestLocalClient_ResumeApplyDeferredCutoverAbsentSentinelFailsWhenWorkRemain
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
@@ -2883,13 +2738,7 @@ func TestLocalClient_ResumeApplyDeferredCutoverAbsentSentinelFailsWhenWorkRemain
 	_, err = db.ExecContext(ctx, "CREATE TABLE `users` (`id` INT PRIMARY KEY)")
 	require.NoError(t, err)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ddl := "ALTER TABLE `users` ADD COLUMN `recovery_note` varchar(255)"
 	plan := &storage.Plan{
@@ -2996,17 +2845,10 @@ func TestLocalClient_ResumeApplyGroupedStartRequestFailsWhenEngineRejects(t *tes
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ddl := "ALTER TABLE `users` ADD COLUMN phone varchar(32)"
 	plan := &storage.Plan{
@@ -3155,17 +2997,10 @@ func TestLocalClient_ResumeApplyStartRequestFailsWhenTaskRowIsBlocked(t *testing
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	reason := "requires privileges unavailable to the engine"
 	_, apply, task := seedSingleTaskApply(t, stor, "blocked-row-start-fails", state.Apply.Stopped, state.Task.Stopped, engine.ExecutionModeBlocked, reason)
@@ -3251,17 +3086,10 @@ func TestLocalClient_ResumeApplyStartRefusedOverAFailedTask(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	failure := "Existing rows hold duplicate values for a unique key. Resolve the duplicates before applying a change that adds or narrows that key."
 	plan, apply, stoppedTask := seedSingleTaskApply(t, stor, "start-refused-failed-task", state.Apply.Stopped, state.Task.Stopped, "", "")
@@ -3285,6 +3113,7 @@ func TestLocalClient_ResumeApplyStartRefusedOverAFailedTask(t *testing.T) {
 		UpdatedAt:      now,
 		CompletedAt:    &now,
 	}
+	var err error
 	failedTask.ID, err = stor.Tasks().Create(ctx, failedTask)
 	require.NoError(t, err)
 
@@ -3427,17 +3256,10 @@ func TestLocalClient_ResumeApplyRefusesTableTheRePlanNowBlocks(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	_, apply, task := seedSingleTaskApply(t, stor, "replan-now-blocks", state.Apply.Stopped, state.Task.Stopped, "direct", "fit the direct-execution bound at admission")
 
@@ -3520,17 +3342,10 @@ func TestLocalClient_RunApplyExecutionRefusesBlockedTaskRow(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	reason := "requires privileges unavailable to the engine"
 	plan, apply, task := seedSingleTaskApply(t, stor, "fresh-drive-blocked-row", state.Apply.Running, state.Task.Pending, engine.ExecutionModeBlocked, reason)
@@ -3769,17 +3584,10 @@ func TestLocalClient_ResumeApplyGroupedRebuildsChangesFromTasks(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	ddl := "ALTER TABLE `users` ADD COLUMN `resume_note` varchar(255)"
 	plan := &storage.Plan{
@@ -3885,155 +3693,35 @@ func TestLocalClient_ResumeApplyGroupedRebuildsChangesFromTasks(t *testing.T) {
 	assert.Equal(t, 100, storedTask.ProgressPercent)
 }
 
-func TestLocalClient_Cutover_NoActiveMigration(t *testing.T) {
+// A control command with no schema change to act on returns an error that
+// says why, and acts on nothing.
+func TestLocalClient_ControlWithNothingToActOn(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
-	setupStorageSchema(t, dsn) // need storage tables
-
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	stor := createStorage(t, dsn)
-
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
-
-	ctx := t.Context()
-	// Cutover without an active schema change should return an error
-	_, err = client.Cutover(ctx, &ternv1.CutoverRequest{
-		Environment: localClientTestEnvironment,
-	})
-	assert.Error(t, err, "expected error for cutover without active schema change")
-}
-
-func TestLocalClient_Stop_NoMigration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 	cleanupTasks(t, dsn)       // ensure no leftover tasks from other tests
-
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	stor := createStorage(t, dsn)
-
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
-
+	client := newTestDBClient(t, dsn, createStorage(t, dsn))
 	ctx := t.Context()
-	// Stop with no active schema change returns error from Spirit engine
-	_, err = client.Stop(ctx, &ternv1.StopRequest{
-		Environment: localClientTestEnvironment,
-	})
-	require.Error(t, err, "expected Stop() to return error when no active schema change")
-	// Error should mention no active schema change
-	assert.Contains(t, err.Error(), "no active schema change")
-}
 
-func TestLocalClient_Start_NoStoppedMigration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
+	_, err := client.Cutover(ctx, &ternv1.CutoverRequest{Environment: localClientTestEnvironment})
+	assert.Error(t, err, "cutover without an active schema change")
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
-	setupStorageSchema(t, dsn) // need storage tables
+	_, err = client.Stop(ctx, &ternv1.StopRequest{Environment: localClientTestEnvironment})
+	assert.ErrorContains(t, err, "no active schema change")
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	stor := createStorage(t, dsn)
+	_, err = client.Start(ctx, &ternv1.StartRequest{Environment: localClientTestEnvironment})
+	assert.ErrorContains(t, err, "no stopped schema change")
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
-
-	ctx := t.Context()
-	// Start requires a stopped schema change to resume - returns error when none exists
-	_, err = client.Start(ctx, &ternv1.StartRequest{
-		Environment: localClientTestEnvironment,
-	})
-	require.Error(t, err, "expected Start() to return error when no stopped schema change")
-	// Error should mention no stopped schema change
-	assert.Contains(t, err.Error(), "no stopped schema change")
-}
-
-func TestLocalClient_Revert_NoActiveMigration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
-	setupStorageSchema(t, dsn) // need storage tables
-
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	stor := createStorage(t, dsn)
-
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
-
-	ctx := t.Context()
-	// Revert acts on the apply it names - returns error when that apply does not exist
-	_, err = client.Revert(ctx, &ternv1.RevertRequest{
-		ApplyId:     "apply-missing",
-		Environment: localClientTestEnvironment,
-	})
-	require.Error(t, err, "expected Revert() to return error when the apply does not exist")
+	_, err = client.Revert(ctx, &ternv1.RevertRequest{ApplyId: "apply-missing", Environment: localClientTestEnvironment})
 	assert.ErrorIs(t, err, storage.ErrApplyNotFound)
-	assert.Contains(t, err.Error(), "apply-missing")
-}
+	assert.ErrorContains(t, err, "apply-missing")
 
-func TestLocalClient_SkipRevert_NoActiveMigration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
-	setupStorageSchema(t, dsn) // need storage tables
-
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	stor := createStorage(t, dsn)
-
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err, "failed to create client")
-	defer utils.CloseAndLog(client)
-
-	ctx := t.Context()
-	// SkipRevert acts on the apply it names - returns error when that apply does not exist
-	_, err = client.SkipRevert(ctx, &ternv1.SkipRevertRequest{
-		ApplyId:     "apply-missing",
-		Environment: localClientTestEnvironment,
-	})
-	require.Error(t, err, "expected SkipRevert() to return error when the apply does not exist")
+	_, err = client.SkipRevert(ctx, &ternv1.SkipRevertRequest{ApplyId: "apply-missing", Environment: localClientTestEnvironment})
 	assert.ErrorIs(t, err, storage.ErrApplyNotFound)
-	assert.Contains(t, err.Error(), "apply-missing")
+	assert.ErrorContains(t, err, "apply-missing")
 }
 
 // TestLocalClient_Apply_MultiTableSequential tests applying changes to multiple
@@ -4044,8 +3732,7 @@ func TestLocalClient_Apply_MultiTableSequential(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
-	container, dsn := setupMySQLContainer(t)
-	_ = container              // container is managed by TestMain
+	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn) // need storage tables
 	cleanupTestTables(t, dsn)  // ensure clean state
 
@@ -4373,16 +4060,9 @@ func TestLocalClient_Apply_AtomicRejectsMultiNamespace(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	// Create a plan with two namespaces directly in storage
 	plan := &storage.Plan{
@@ -4403,7 +4083,7 @@ func TestLocalClient_Apply_AtomicRejectsMultiNamespace(t *testing.T) {
 			},
 		},
 	}
-	_, err = stor.Plans().Create(ctx, plan)
+	_, err := stor.Plans().Create(ctx, plan)
 	require.NoError(t, err)
 
 	// Apply with defer_cutover (atomic mode) — should fail because of 2 namespaces
@@ -4534,16 +4214,9 @@ func TestLocalClient_Apply_FailedAtomicHasErrorMessage(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	// Create a plan with an ALTER on a table that doesn't exist
 	plan := &storage.Plan{
@@ -4559,7 +4232,7 @@ func TestLocalClient_Apply_FailedAtomicHasErrorMessage(t *testing.T) {
 			},
 		},
 	}
-	_, err = stor.Plans().Create(ctx, plan)
+	_, err := stor.Plans().Create(ctx, plan)
 	require.NoError(t, err)
 
 	applyResp, err := client.Apply(ctx, &ternv1.ApplyRequest{
@@ -4616,16 +4289,9 @@ func TestLocalClient_ResumeApply_TasklessQueuedApplyCompletesNoOp(t *testing.T) 
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      "mysql",
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 
 	// A plan with DDL work but a dispatch that scoped to no tasks — the
 	// sharded no-op shape (this shard's schema already matches).
@@ -4695,17 +4361,10 @@ func TestLocalClient_AtomicRetryableFailureQueuesOperatorRetry(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 	client.spiritEngine = &retryableFailureEngine{}
 
 	plan := &storage.Plan{
@@ -4859,17 +4518,10 @@ func TestLocalClient_ApplyPersistsBranchOptionForQueuedDrive(t *testing.T) {
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	stor := createStorage(t, dsn)
 	defer utils.CloseAndLog(stor)
 
-	client, err := NewLocalClient(LocalConfig{
-		Database:  "testdb",
-		Type:      storage.DatabaseTypeMySQL,
-		TargetDSN: dsn,
-	}, stor, logger)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(client)
+	client := newTestDBClient(t, dsn, stor)
 	eng := &stagedGroupedResumeEngine{}
 	client.spiritEngine = eng
 

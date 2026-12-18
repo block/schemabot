@@ -3630,8 +3630,8 @@ ALTER TABLE `orders`
 
 On targets `us/testapp_001`, `us/testapp_002`, `us/testapp_003`, `us/testapp_004`:
 
-3. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
-4. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+3. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+4. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to all 32 targets
 
@@ -3764,8 +3764,8 @@ ALTER TABLE `orders`
 
 On targets `us/testapp_001`, `us/testapp_002`, `us/testapp_003`, `us/testapp_004`:
 
-3. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
-4. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+3. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+4. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to all 128 targets
 
@@ -10254,6 +10254,48 @@ ALTER TABLE `users`
 ```
 
 📋 **Plan**: **1** table to alter
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
+<summary><a name="rollback-plan-a-dropped-table-comes-back-empty"></a><strong>Rollback Plan (A Dropped Table Comes Back Empty)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+**Rolling back `apply-8c2f4e1a` restores these tables from quarantine with their rows, before it runs anything else:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB · kept until 2026-03-22 09:30 UTC
+
+⚠️ **These dropped tables come back empty, without their rows:**
+
+- `testapp.audit_log`: its copy in quarantine was dropped
+
+```sql
+CREATE TABLE `audit_log` (
+    `id` bigint NOT NULL,
+    `event` varchar(64) NOT NULL,
+    PRIMARY KEY(`id`)
+);
+```
+
+📋 **Plan**: **1** table to create
 
 ---
 

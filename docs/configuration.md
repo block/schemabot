@@ -1948,7 +1948,8 @@ the first post was lost. A shorter window is refused at startup.
 
 ### Webhook inbox window
 
-The inbox is also how SchemaBot tells whether it has already planned a pull
+See [Webhook recovery](webhook-recovery.md) for how the inbox and the reconciler
+work. The inbox is also how SchemaBot tells whether it has already planned a pull
 request's latest commit. For each pull request the pass keeps the newest
 finished delivery that planned a commit, however old. Retention never makes a
 commit that was not planned read as planned. At worst the webhook reconciler

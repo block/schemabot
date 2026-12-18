@@ -120,11 +120,7 @@ func runCommandWithNoCurrentSchemaFilesAndApplyOwnedCheck(t *testing.T, comment,
 		Conclusion:   checkConclusion,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{

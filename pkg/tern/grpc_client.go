@@ -242,8 +242,8 @@ type Config struct {
 // Raising it is a SchemaBot change, weighed against the API server's write
 // timeout, which becomes the real limit well before memory does.
 //
-// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
-// update it in the same change.
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway)
+// and docs/embedding.md (Lifecycle rules); update both in the same change.
 const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 
 // retryServiceConfig enables client-side retries for idempotent RPCs.

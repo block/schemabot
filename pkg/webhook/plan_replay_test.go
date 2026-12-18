@@ -3,6 +3,7 @@ package webhook
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -58,6 +59,7 @@ func replayRoundTrip(t *testing.T, diffs []api.DeploymentPlanDiff, planning api.
 		PlanID:                   "plan-replay",
 		Changes:                  rollout.Groups[0].Changes,
 		Shards:                   rollout.Groups[0].Shards,
+		LintResults:              lintResponses(diffs[0].LintViolations),
 		UnmatchedDropTables:      diffs[0].UnmatchedDropTables,
 		IgnoredManagedNamespaces: diffs[0].IgnoredManagedNamespaces,
 		Rollout:                  rollout,
@@ -248,6 +250,40 @@ func TestReplayMatchesWebhook_LintFindingsNameTheirTargets(t *testing.T) {
 	}
 }
 
+// Three targets each hold schemas `a` and `b` and run the same change in both.
+// One finding is raised by `ledger-002` only in `a` and by `ledger-003` only
+// in `b`. The rollout lists it once, naming both targets and both schemas, and
+// the replay hands each target the finding in one schema, so neither looks
+// like it raised findings in two schemas, as in the live plans.
+func TestReplayMatchesWebhook_FindingRaisedInOneSchemaPerTarget(t *testing.T) {
+	ddl := "ALTER TABLE `entries` ADD COLUMN `memo` varchar(255)"
+	finding := func(namespace string) *ternv1.LintViolation {
+		return &ternv1.LintViolation{Linter: "has_index", Table: "entries", Message: "Column `memo` has no index", Severity: "warning", Namespace: namespace}
+	}
+	var diffs []api.DeploymentPlanDiff
+	for i := 1; i <= 3; i++ {
+		diffs = append(diffs, replayMember(fmt.Sprintf("ledger-%03d", i), replayAlter("a", "entries", ddl), replayAlter("b", "entries", ddl)))
+	}
+	diffs[1].LintViolations = []*ternv1.LintViolation{finding("a")}
+	diffs[2].LintViolations = []*ternv1.LintViolation{finding("b")}
+
+	webhook, plan, replay := replayRoundTrip(t, diffs, api.PlanIndependent)
+	require.Len(t, plan.Rollout.LintResults, 1)
+	assert.Equal(t, []string{"a", "b"}, plan.Rollout.LintResults[0].Namespaces)
+	assert.False(t, plan.Rollout.LintInSeveralNamespaces)
+	assert.Equal(t, webhook, replay)
+
+	memberDiffs, _, err := ReplayMemberDiffs(plan)
+	require.NoError(t, err)
+	raisedIn := make(map[string][]string)
+	for _, d := range memberDiffs {
+		for _, v := range d.LintViolations {
+			raisedIn[d.Target] = append(raisedIn[d.Target], v.Namespace)
+		}
+	}
+	assert.Equal(t, map[string][]string{"ledger-002": {"a"}, "ledger-003": {"b"}}, raisedIn)
+}
+
 // The comment SchemaBot posts for a PR lists the environments the deployment
 // serves in the order the repository's config names them, and a bare command
 // on a PR that changes several databases has to name the one the comment is
@@ -342,4 +378,24 @@ func TestReplayPlanComment_ListsIgnoredNamespacesFromTheOptions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, body, "ledger_archive")
+}
+
+// lintResponses is a member's findings as its plan reports them, the inverse
+// of lintViolationsToProto.
+func lintResponses(findings []*ternv1.LintViolation) []*apitypes.LintViolationResponse {
+	out := make([]*apitypes.LintViolationResponse, 0, len(findings))
+	for _, v := range findings {
+		out = append(out, &apitypes.LintViolationResponse{
+			Message:    v.GetMessage(),
+			Table:      v.GetTable(),
+			Column:     v.GetColumn(),
+			Linter:     v.GetLinter(),
+			Severity:   v.GetSeverity(),
+			FixType:    v.GetFixType(),
+			Suggestion: v.GetSuggestion(),
+			Context:    maps.Clone(v.GetContext()),
+			Namespace:  v.GetNamespace(),
+		})
+	}
+	return out
 }

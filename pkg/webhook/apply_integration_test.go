@@ -1864,7 +1864,7 @@ func TestE2EApplyAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	assert.Contains(t, rejection, "newsha456", "rejection must show current SHA")
 	assert.Contains(t, rejection, "schemabot apply -e staging", "retry hint must reference the env")
 
-	// Lock acquired earlier in handleApplyCommand must be released so the user
+	// Lock acquired earlier in applyCommandCore must be released so the user
 	// can re-run `schemabot apply` cleanly. The release runs in the handler
 	// goroutine after postComment returns, so poll briefly.
 	require.Eventually(t, func() bool {
@@ -2509,7 +2509,7 @@ func TestE2EApplyDefaultAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	assert.Contains(t, rejection, "newsha456", "rejection must show current SHA")
 	assert.Contains(t, rejection, "schemabot apply -e staging", "retry hint must reference the env")
 
-	// Lock acquired earlier in handleApplyCommand must be released so the
+	// Lock acquired earlier in applyCommandCore must be released so the
 	// user can re-run cleanly. Release runs after postComment; poll briefly.
 	require.Eventually(t, func() bool {
 		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")

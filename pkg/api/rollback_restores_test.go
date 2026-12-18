@@ -70,6 +70,16 @@ func ordersDrop(state storage.PendingDropTargetState) *applyDropRecords {
 	}
 }
 
+// shardedOrdersDrop is ordersDrop with one copy on each of two shards, in
+// the given states.
+func shardedOrdersDrop(first, second storage.PendingDropTargetState) *applyDropRecords {
+	drop := ordersDrop(first)
+	copied := *drop.targets[5][0]
+	copied.Target, copied.State = "payments-staging-target-2", second
+	drop.targets[5] = append(drop.targets[5], &copied)
+	return drop
+}
+
 // ordersDropSourcePlan is a source plan of a dbType database whose apply
 // dropped orders and added a column to users.
 func ordersDropSourcePlan(dbType string) *storage.Plan {
@@ -154,6 +164,7 @@ func testRollbackRestoresAQuarantinedDrop(t *testing.T, dbType string) {
 	assert.Equal(t, []*apitypes.RollbackRestore{{
 		Namespace: "payments", Table: "orders", DropID: ordersDropID, EstimatedRows: &rows, ExpiresAt: &expires,
 	}}, resp.RollbackRestores)
+	assert.Empty(t, resp.RollbackEmptyTables, "a restored table does not come back empty")
 	assert.True(t, resp.HasChanges())
 	require.Len(t, resp.Changes, 1)
 	require.Len(t, resp.Changes[0].TableChanges, 1)
@@ -219,74 +230,109 @@ func TestRollbackPlanShowsRestoresReadsTheQuery(t *testing.T) {
 // An apply dropped payments.orders, whose copy is still in quarantine, and
 // added a column to archive.orders. The rollback withholds a restored table by
 // its name alone, which would also withhold the archive.orders reversal, so it
-// keeps the CREATE of payments.orders and plans no restore. Both tables are
-// rolled back, payments.orders without its rows.
+// keeps the CREATE of payments.orders, plans no restore, and names it as
+// coming back empty for that reason. Both tables are rolled back,
+// payments.orders without its rows. When the copy was already dropped, the
+// plan names that instead, since no copy is left that sharing the name holds
+// back. When the copy is not yet confirmed in quarantine, the plan names the
+// shared name, since planning again once it is confirmed would still create
+// the table empty.
 func TestExecuteRollbackPlanCreatesADropWhoseNameChangesInAnotherNamespace(t *testing.T) {
-	source := ordersDropSourcePlan(storage.DatabaseTypeMySQL)
-	source.Namespaces["archive"] = &storage.NamespacePlanData{
-		Tables: []storage.TableChange{
-			{Namespace: "archive", Table: "orders", Operation: "alter", DDL: "ALTER TABLE `orders` ADD COLUMN `note` text"},
-		},
-		OriginalFiles:         map[string]string{"orders.sql": "CREATE TABLE orders (id bigint primary key)"},
-		OriginalFilesCaptured: true,
-	}
-	plans := &rollbackSourcePlanStore{source: source}
-	client := ordersRollbackClient()
-	client.full.Changes = append(client.full.Changes, &ternv1.SchemaChange{
-		Namespace: "archive",
-		TableChanges: []*ternv1.TableChange{{
-			TableName: "orders", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
-			Ddl: "ALTER TABLE `orders` DROP COLUMN `note`",
-		}},
-	})
-	svc, apply := newRollbackServiceWithStorage(&rollbackDropStorage{
-		mockStorageWithPlanLookup: mockStorageWithPlanLookup{plans: plans},
-		drops:                     ordersDrop(storage.PendingDropTargetQuarantined),
-	}, client, storage.DatabaseTypeMySQL)
-
-	resp, err := svc.ExecuteRollbackPlanRestoringDrops(t.Context(), apply)
-	require.NoError(t, err)
-
-	require.Len(t, client.requests, 1, "nothing is withheld, so the full diff is the plan")
-	assert.Empty(t, resp.RollbackRestores)
-	require.NotNil(t, plans.created)
-	assert.Empty(t, plans.created.Restores())
-	var tables []string
-	for _, change := range plans.created.FlatDDLChanges() {
-		tables = append(tables, change.Namespace+"."+change.Table+":"+change.Operation)
-	}
-	assert.ElementsMatch(t, []string{"payments.orders:create", "payments.users:alter", "archive.orders:alter"}, tables)
-}
-
-// A dropped table comes back empty when its copy cannot be restored: the
-// copy was dropped for good, the table was dropped with no copy kept, or the
-// apply recorded no copy at all. The rollback keeps the CREATE TABLE and
-// plans no restore.
-func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
-	tests := []struct {
-		name  string
-		drops *applyDropRecords
+	for _, tc := range []struct {
+		name   string
+		copy   storage.PendingDropTargetState
+		reason string
 	}{
-		{name: "copy dropped for good", drops: ordersDrop(storage.PendingDropTargetDropped)},
-		{name: "no copy kept", drops: ordersDrop(storage.PendingDropTargetNeverMoved)},
-		{name: "copy already restored", drops: ordersDrop(storage.PendingDropTargetRestored)},
-		{name: "no copy recorded", drops: &applyDropRecords{drops: ordersDrop(storage.PendingDropTargetQuarantined).drops}},
-		{name: "no drop recorded", drops: &applyDropRecords{}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			plans := &rollbackSourcePlanStore{source: ordersDropSourcePlan(storage.DatabaseTypeMySQL)}
+		{name: "copy quarantined", copy: storage.PendingDropTargetQuarantined, reason: apitypes.RollbackEmptyNameShared},
+		{name: "copy dropped", copy: storage.PendingDropTargetDropped, reason: apitypes.RollbackEmptyCopyDropped},
+		{name: "copy not yet quarantined", copy: storage.PendingDropTargetExpected, reason: apitypes.RollbackEmptyNameShared},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := ordersDropSourcePlan(storage.DatabaseTypeMySQL)
+			source.Namespaces["archive"] = &storage.NamespacePlanData{
+				Tables: []storage.TableChange{
+					{Namespace: "archive", Table: "orders", Operation: "alter", DDL: "ALTER TABLE `orders` ADD COLUMN `note` text"},
+				},
+				OriginalFiles:         map[string]string{"orders.sql": "CREATE TABLE orders (id bigint primary key)"},
+				OriginalFilesCaptured: true,
+			}
+			plans := &rollbackSourcePlanStore{source: source}
 			client := ordersRollbackClient()
+			client.full.Changes = append(client.full.Changes, &ternv1.SchemaChange{
+				Namespace: "archive",
+				TableChanges: []*ternv1.TableChange{{
+					TableName: "orders", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+					Ddl: "ALTER TABLE `orders` DROP COLUMN `note`",
+				}},
+			})
 			svc, apply := newRollbackServiceWithStorage(&rollbackDropStorage{
 				mockStorageWithPlanLookup: mockStorageWithPlanLookup{plans: plans},
-				drops:                     tt.drops,
+				drops:                     ordersDrop(tc.copy),
 			}, client, storage.DatabaseTypeMySQL)
 
 			resp, err := svc.ExecuteRollbackPlanRestoringDrops(t.Context(), apply)
 			require.NoError(t, err)
 
-			assertRollbackCreatesOrders(t, client, plans, resp)
+			require.Len(t, client.requests, 1, "nothing is withheld, so the full diff is the plan")
+			assert.Empty(t, resp.RollbackRestores)
+			require.NotNil(t, plans.created)
+			assert.Empty(t, plans.created.Restores())
+			var tables []string
+			for _, change := range plans.created.FlatDDLChanges() {
+				tables = append(tables, change.Namespace+"."+change.Table+":"+change.Operation)
+			}
+			assert.ElementsMatch(t, []string{"payments.orders:create", "payments.users:alter", "archive.orders:alter"}, tables)
+			assert.Equal(t, []*apitypes.RollbackEmptyTable{{Namespace: "payments", Table: "orders", Reason: tc.reason}}, resp.RollbackEmptyTables,
+				"the plan names payments.orders as coming back empty, and why")
 		})
+	}
+}
+
+// A dropped table comes back empty when its copy cannot be restored: the
+// copy was dropped for good, the table was dropped with no copy kept, or the
+// apply recorded no copy at all. When one shard's copy is gone and another's
+// is not yet confirmed, the plan names the copy that is gone, since waiting
+// for the other one restores nothing. The rollback keeps the CREATE TABLE, plans no
+// restore, and names the table as coming back empty with the reason, on MySQL
+// and PostgreSQL alike. The stored plan records it too, so a comment rebuilt
+// from storage after a restart still says the rows are lost.
+func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
+	tests := []struct {
+		name   string
+		drops  *applyDropRecords
+		reason string
+	}{
+		{name: "copy dropped for good", drops: ordersDrop(storage.PendingDropTargetDropped), reason: apitypes.RollbackEmptyCopyDropped},
+		{name: "copy missing", drops: ordersDrop(storage.PendingDropTargetMissing), reason: apitypes.RollbackEmptyCopyMissing},
+		{name: "copy never moved", drops: ordersDrop(storage.PendingDropTargetNeverMoved), reason: apitypes.RollbackEmptyCopyNeverMoved},
+		{name: "copy not yet quarantined", drops: ordersDrop(storage.PendingDropTargetExpected), reason: apitypes.RollbackEmptyCopyUnconfirmed},
+		{name: "copy already restored", drops: ordersDrop(storage.PendingDropTargetRestored), reason: apitypes.RollbackEmptyCopyRestored},
+		{name: "one copy not yet quarantined and another never moved", drops: shardedOrdersDrop(storage.PendingDropTargetExpected, storage.PendingDropTargetNeverMoved), reason: apitypes.RollbackEmptyCopyNeverMoved},
+		{name: "no copy recorded", drops: &applyDropRecords{drops: ordersDrop(storage.PendingDropTargetQuarantined).drops}, reason: apitypes.RollbackEmptyNoCopy},
+		{name: "no drop recorded", drops: &applyDropRecords{}, reason: apitypes.RollbackEmptyNoCopy},
+	}
+	for _, dbType := range []string{storage.DatabaseTypeMySQL, storage.DatabaseTypePostgres} {
+		for _, tt := range tests {
+			t.Run(dbType+"/"+tt.name, func(t *testing.T) {
+				plans := &rollbackSourcePlanStore{source: ordersDropSourcePlan(dbType)}
+				client := ordersRollbackClient()
+				svc, apply := newRollbackServiceWithStorage(&rollbackDropStorage{
+					mockStorageWithPlanLookup: mockStorageWithPlanLookup{plans: plans},
+					drops:                     tt.drops,
+				}, client, dbType)
+
+				resp, err := svc.ExecuteRollbackPlanRestoringDrops(t.Context(), apply)
+				require.NoError(t, err)
+
+				assertRollbackCreatesOrders(t, client, plans, resp)
+				want := []*apitypes.RollbackEmptyTable{{Namespace: "payments", Table: "orders", Reason: tt.reason}}
+				assert.Equal(t, want, resp.RollbackEmptyTables)
+				assert.Equal(t, map[string][]storage.PlanEmptyTable{"payments": {{Table: "orders", Reason: tt.reason}}}, plans.created.EmptyTables(),
+					"the stored plan records the table as coming back empty")
+				assert.Equal(t, want, PlanContentFromStorage(plans.created).RollbackEmptyTables,
+					"the stored plan reads back the table as coming back empty")
+			})
+		}
 	}
 }
 
