@@ -116,6 +116,56 @@ func TestAggregateRefoldsWhenAnApplyStopsOrStartsWhilePublishing(t *testing.T) {
 	}
 }
 
+// A fold reads every row passing and publishes a pass. While it publishes, a
+// plan command marks the database's row pending, so the row now blocks merge.
+// The fold reads the stored check state again after its pass lands and folds
+// once more, so the Check Run and the stored aggregate row end blocking rather
+// than on the pass the fold read from the older rows.
+func TestAggregateRefoldsWhenARowBlocksWhileAPassPublishes(t *testing.T) {
+	ctx := t.Context()
+	f := newStoppedApplyCheckFixture(t, "octocat/passing-fold-refold", 40, "headsha1", "headsha1")
+	f.setStoredState(t, state.Apply.Completed)
+	require.NoError(t, f.store.Checks().Upsert(ctx, &storage.Check{
+		Repository:   f.apply.Repository,
+		PullRequest:  f.apply.PullRequest,
+		HeadSHA:      f.headSHA,
+		Environment:  f.apply.Environment,
+		DatabaseType: f.apply.DatabaseType,
+		DatabaseName: f.apply.Database,
+		Status:       checkStatusCompleted,
+		Conclusion:   checkConclusionSuccess,
+	}))
+	f.onPublish = func(n int) {
+		if n == 1 {
+			require.NoError(t, f.store.Checks().MarkPlanPending(context.WithoutCancel(ctx), &storage.Check{
+				Repository:   f.apply.Repository,
+				PullRequest:  f.apply.PullRequest,
+				HeadSHA:      f.headSHA,
+				Environment:  f.apply.Environment,
+				DatabaseType: f.apply.DatabaseType,
+				DatabaseName: f.apply.Database,
+			}))
+		}
+	}
+	client, err := f.handler.clientForRepo(f.apply.Repository, f.apply.InstallationID)
+	require.NoError(t, err)
+
+	f.handler.updateAggregateCheck(ctx, client, f.apply.Repository, f.apply.PullRequest, f.headSHA)
+
+	first := f.requirePublished(t, "the fold that read every row passing")
+	assert.Equal(t, checkStatusCompleted, first.Status)
+	assert.Equal(t, checkConclusionSuccess, first.Conclusion)
+	got := f.requirePublished(t, "the re-fold over the row that turned blocking")
+	assert.Equal(t, checkStatusCompleted, got.Status)
+	assert.Equal(t, checkConclusionActionRequired, got.Conclusion, "a pending plan blocks merge")
+	assert.Empty(t, f.published, "the fold re-folds once")
+
+	stored, err := f.store.Checks().Get(ctx, f.apply.Repository, f.apply.PullRequest, aggregateSentinel, aggregateSentinel, aggregateSentinel)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, checkConclusionActionRequired, stored.Conclusion, "the stored aggregate row ends blocking")
+}
+
 // An apply started on one commit is stopped after the PR moves to another. The
 // Check Run on the commit the PR is gated on still says the apply is stopped
 // and concludes action_required, rather than waiting on results for the new
