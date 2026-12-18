@@ -12,14 +12,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -74,11 +73,7 @@ func newListenOnlyTestClient(t *testing.T, recorder *recordingGitHubServer) *Ins
 	t.Cleanup(server.Close)
 
 	transport := newListenOnlyTransport(newGitHubMetricsTransport(http.DefaultTransport, 42, nil), listenOnlyRepoSet{listenOnlyTestRepo: true}, 42, nil)
-	client := gh.NewClient(&http.Client{Transport: transport})
-	client.DisableRateLimitCheck = true
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL, gh.WithTransport(transport), gh.WithDisableRateLimitCheck())
 	return NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
@@ -287,11 +282,7 @@ func TestListenOnlyInstallationClientExchangesTokenForRead(t *testing.T) {
 	require.True(t, ok)
 	tokenTransport.BaseURL = server.URL
 
-	client := gh.NewClient(&http.Client{Transport: transport})
-	client.DisableRateLimitCheck = true
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL, gh.WithTransport(transport), gh.WithDisableRateLimitCheck())
 	ic := NewInstallationClientWithSlug(client, slog.New(slog.NewTextHandler(io.Discard, nil)), "acme-schemabot")
 
 	// FindCheckRunByName names its repository in the request context, which

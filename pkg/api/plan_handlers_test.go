@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -13,47 +12,7 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/schema"
-	"github.com/block/schemabot/pkg/storage"
 )
-
-func TestBuildApplyTaskCopiesExecutionVerdict(t *testing.T) {
-	change := storage.TableChange{
-		Namespace: "testdb", Table: "orders", Operation: "alter",
-		ExecutionMode: "blocked", ModeReason: "requires privileges unavailable to the engine",
-	}
-	task := buildApplyTask(&storage.Plan{ID: 7, DatabaseType: storage.DatabaseTypeMySQL}, change, "production", storage.ApplyOptions{}, "", time.Now())
-
-	assert.Equal(t, "blocked", task.ExecutionMode)
-	assert.Equal(t, "requires privileges unavailable to the engine", task.ModeReason)
-}
-
-// Apply tasks carry the table's planned size and row count so progress can
-// show them beside the row counts, and before the copy reports any. A task
-// created for one shard of a table carries neither, and a drop carries the
-// table's size but no rows, since it copies none.
-func TestBuildApplyTaskCarriesPlanEstimates(t *testing.T) {
-	bytes := int64(23_400_000_000)
-	rows := int64(48_200_000)
-	change := storage.TableChange{Namespace: "testdb", Table: "orders", Operation: "alter", EstimatedBytes: &bytes, EstimatedRows: &rows}
-	plan := &storage.Plan{ID: 7, DatabaseType: storage.DatabaseTypeMySQL}
-
-	task := buildApplyTask(plan, change, "production", storage.ApplyOptions{}, "", time.Now())
-	require.NotNil(t, task.EstimatedBytes)
-	assert.Equal(t, bytes, *task.EstimatedBytes)
-	require.NotNil(t, task.EstimatedRows)
-	assert.Equal(t, rows, *task.EstimatedRows)
-
-	shardTask := buildApplyTask(plan, change, "production", storage.ApplyOptions{}, "-80", time.Now())
-	assert.Nil(t, shardTask.EstimatedBytes)
-	assert.Nil(t, shardTask.EstimatedRows)
-
-	drop := change
-	drop.Operation = "drop"
-	dropTask := buildApplyTask(plan, drop, "production", storage.ApplyOptions{}, "", time.Now())
-	require.NotNil(t, dropTask.EstimatedBytes)
-	assert.Equal(t, bytes, *dropTask.EstimatedBytes)
-	assert.Nil(t, dropTask.EstimatedRows, "a drop copies no rows")
-}
 
 // TestPullNamespaces exercises the API-boundary pull gate: requested
 // namespaces must be well-formed, concrete, unique, and not reserved for the

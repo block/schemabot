@@ -141,7 +141,6 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 
 	// Build PlanRequest in the format expected by the API service
-	prNumber := int32(pr)
 	deployment := ""
 	if resolvedTarget, err := h.service.Config().ResolvePrimaryDatabaseTarget(schemaResult.Database, environment); err != nil {
 		h.logger.Warn("plan logs carry no deployment because target resolution failed",
@@ -153,23 +152,9 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	} else {
 		deployment = resolvedTarget.Deployment
 	}
-	planReq := api.PlanRequest{
-		Database:          schemaResult.Database,
-		Environment:       environment,
-		Type:              schemaResult.Type,
-		SchemaFiles:       schemaResult.SchemaFiles,
-		Repository:        repo,
-		PullRequest:       &prNumber,
-		HeadSHA:           &schemaResult.HeadSHA,
-		SchemaPath:        schemaResult.SchemaPath,
-		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-		IgnoreTables:      schemaResult.IgnoreTables,
-		DropTables:        schemaResult.DropTables,
-		SourceTrusted:     true,
-		Target:            target,
-		Shards:            shards,
-	}
+	planReq := prPlanRequest(repo, pr, environment, schemaResult)
+	planReq.Target = target
+	planReq.Shards = shards
 
 	// The databases sharing this one's schema must agree on who owns each
 	// table before it plans. A disagreement is in the schema files, not in any
@@ -901,22 +886,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			}
 		}
 
-		prNumber := int32(pr)
-		planReq := api.PlanRequest{
-			Database:          schemaResult.Database,
-			Environment:       env,
-			Type:              schemaResult.Type,
-			SchemaFiles:       schemaResult.SchemaFiles,
-			Repository:        repo,
-			PullRequest:       &prNumber,
-			HeadSHA:           &schemaResult.HeadSHA,
-			SchemaPath:        schemaResult.SchemaPath,
-			IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-			IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-			IgnoreTables:      schemaResult.IgnoreTables,
-			DropTables:        schemaResult.DropTables,
-			SourceTrusted:     true,
-		}
+		planReq := prPlanRequest(repo, pr, env, schemaResult)
 
 		if _, err := h.verifySharedSchemaIgnoreLists(ctx, client, repo, pr, env, action.Plan, schemaResult, sharedSchemaPeers); err != nil {
 			h.logger.Error("shared schema ignore_tables check failed; the environment's plan fails", "repo", repo, "pr", pr, "env", env, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA, "error", err)

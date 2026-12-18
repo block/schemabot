@@ -639,14 +639,6 @@ type observerPoll struct {
 	handoff        *terminalHandoff
 }
 
-// getObserver returns the observer for an apply, or nil.
-func (c *GRPCClient) getObserver(applyID int64) ProgressObserver {
-	if reg := c.currentRegistration(applyID); reg != nil {
-		return reg.observer
-	}
-	return nil
-}
-
 // currentRegistration returns the apply's observer registration, or nil.
 func (c *GRPCClient) currentRegistration(applyID int64) *observerRegistration {
 	c.observerMu.RLock()
@@ -5583,34 +5575,10 @@ func (c *GRPCClient) syncShardProgressFromRemote(ctx context.Context, storedAppl
 		if state.IsState(shardState, state.Task.Completed) {
 			pct = 100
 		}
-		// The store assigns the shard row's identifier from its key.
-		shardTask := &storage.Task{
-			ApplyID:           storedTask.ApplyID,
-			ApplyOperationID:  storedTask.ApplyOperationID,
-			PlanID:            storedTask.PlanID,
-			Database:          storedTask.Database,
-			DatabaseType:      storedTask.DatabaseType,
-			Engine:            storedTask.Engine,
-			Repository:        storedTask.Repository,
-			PullRequest:       storedTask.PullRequest,
-			Environment:       storedTask.Environment,
-			Namespace:         storedTask.Namespace,
-			TableName:         storedTask.TableName,
-			Shard:             sh.Shard,
-			DDL:               storedTask.DDL,
-			DDLAction:         storedTask.DDLAction,
-			PlanChangeOrdinal: storedTask.PlanChangeOrdinal,
-			ExecutionMode:     storedTask.ExecutionMode,
-			ModeReason:        storedTask.ModeReason,
-			State:             shardState,
-			RowsCopied:        sh.RowsCopied,
-			RowsTotal:         sh.RowsTotal,
-			ProgressPercent:   pct,
-			ETASeconds:        int(sh.EtaSeconds),
-			CutoverAttempts:   int(sh.CutoverAttempts),
-			CreatedAt:         now,
-			UpdatedAt:         now,
-		}
+		shardTask := storedTask.ShardTask(sh.Shard, now)
+		shardTask.State, shardTask.ProgressPercent = shardState, pct
+		shardTask.RowsCopied, shardTask.RowsTotal = sh.RowsCopied, sh.RowsTotal
+		shardTask.ETASeconds, shardTask.CutoverAttempts = int(sh.EtaSeconds), int(sh.CutoverAttempts)
 		if err := c.storage.Tasks().UpsertShardProgress(ctx, shardTask); err != nil {
 			if errors.Is(err, storage.ErrApplyLeaseLost) {
 				// A peer claimed the work; this driver is displaced. Stop — every

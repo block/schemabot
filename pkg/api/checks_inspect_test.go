@@ -95,26 +95,26 @@ func TestExecuteChecksInspectValidation(t *testing.T) {
 	cfg := inspectTestConfig()
 	store := &inspectStorage{checks: &inspectCheckStore{}, applies: &inspectApplyStore{}}
 
-	_, err := executeChecksInspect(t.Context(), cfg, store, ChecksInspectRequest{PullRequest: 1}, discardLogger())
+	_, err := executeChecksInspectWith(t.Context(), cfg, store, ChecksInspectRequest{PullRequest: 1}, discardLogger(), installationChecksInspectClient)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "repo is required")
 
-	_, err = executeChecksInspect(t.Context(), cfg, store, ChecksInspectRequest{Repo: "octo/repo"}, discardLogger())
+	_, err = executeChecksInspectWith(t.Context(), cfg, store, ChecksInspectRequest{Repo: "octo/repo"}, discardLogger(), installationChecksInspectClient)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "pull_request must be positive")
 
-	_, err = executeChecksInspect(t.Context(), cfg, store, ChecksInspectRequest{Repo: "octo/repo", PullRequest: 7, Environment: "prod"}, discardLogger())
+	_, err = executeChecksInspectWith(t.Context(), cfg, store, ChecksInspectRequest{Repo: "octo/repo", PullRequest: 7, Environment: "prod"}, discardLogger(), installationChecksInspectClient)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `environment "prod" is not one this instance handles`)
 
-	_, err = executeChecksInspect(t.Context(), cfg, nil, ChecksInspectRequest{Repo: "octo/repo", PullRequest: 7}, discardLogger())
+	_, err = executeChecksInspectWith(t.Context(), cfg, nil, ChecksInspectRequest{Repo: "octo/repo", PullRequest: 7}, discardLogger(), installationChecksInspectClient)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "storage is not configured")
 
 	// A repository that is not an owner/name pair is the caller's mistake, and
 	// it has to read as one: left to the installation lookup it would surface
 	// as a server error for a request that was never answerable.
-	_, err = executeChecksInspect(t.Context(), cfg, store, ChecksInspectRequest{Repo: "acme", PullRequest: 7}, discardLogger())
+	_, err = executeChecksInspectWith(t.Context(), cfg, store, ChecksInspectRequest{Repo: "acme", PullRequest: 7}, discardLogger(), installationChecksInspectClient)
 	require.Error(t, err)
 	var shapeErr *webhookOpsRequestError
 	require.ErrorAs(t, err, &shapeErr, "a malformed repository is a 400, not a 500")

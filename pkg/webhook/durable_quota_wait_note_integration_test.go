@@ -9,12 +9,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -54,9 +52,7 @@ func TestDurableCommandQuotaWaitNoteIsPostedOnceAcrossPods(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 99}))
 	})
-	client := gh.NewClient(nil)
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newFakeGitHubClient(t, server.URL)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(client, logger)}
 
