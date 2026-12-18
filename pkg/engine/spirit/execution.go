@@ -349,20 +349,23 @@ func requirePrivileges(ctx context.Context, logger *slog.Logger, target *lazyTar
 }
 
 // privilegeFailure turns a privilege check's result into the apply's error. A
-// refusal is permanent and carries the engine's reason. A failure to read the
-// privileges is not a refusal, so it is returned as it is and never marked
-// permanent.
-func privilegeFailure(reason string, refused bool, err error) error {
+// refusal is permanent: the operator reads the reason the plan gives, after
+// the table's name, and the log keeps the engine's refusal as the cause. A
+// failure to read the privileges is not a refusal, so it is returned as it is
+// and never marked permanent.
+func privilegeFailure(refusal, err error) error {
 	if err != nil {
 		return err
 	}
-	if !refused {
+	if refusal == nil {
 		return nil
 	}
-	return &engine.PermanentError{Err: &engine.OperatorMessage{
-		Message: reason,
-		Err:     fmt.Errorf("%s: %w", reason, check.ErrRefused),
-	}}
+	message := refusal.Error()
+	var missing *check.MissingReferencesError
+	if errors.As(refusal, &missing) {
+		message = fmt.Sprintf("`%s`: %s", missing.Table, refusalReason(refusal))
+	}
+	return &engine.PermanentError{Err: &engine.OperatorMessage{Message: message, Err: refusal}}
 }
 
 // executeAlterPhase routes each ALTER between the Spirit runner and direct

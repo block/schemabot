@@ -1050,6 +1050,28 @@ func PreviewCommentPlanCopyRunning() string {
 	})
 }
 
+// PreviewCommentPlanBlockedPrivilege renders a sample plan whose new table has
+// a foreign key to a table the target's user holds no REFERENCES privilege on.
+// The reason matches the wording in pkg/engine/spirit (TestRefusalReason).
+func PreviewCommentPlanBlockedPrivilege() string {
+	ddl := "CREATE TABLE `orders` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, `customer_id` bigint unsigned NOT NULL, PRIMARY KEY (`id`), " +
+		"KEY `customer_id` (`customer_id`), CONSTRAINT `fk_orders_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`))"
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes:      []KeyspaceChangeData{{Keyspace: "testapp", Statements: []string{ddl}, Refused: map[string]bool{ddl: true}}},
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("orders", ddl,
+			"to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`. "+
+				"Ask whoever runs SchemaBot to grant it, then plan again.")),
+	})
+}
+
 // PreviewCommentApplyBlockedRejected renders a sample apply rejection for a
 // plan containing statements the engine refuses. The table carries two
 // independent causes — a planner refusal and the native-safe size ceiling —

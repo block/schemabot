@@ -23,7 +23,7 @@ const (
 	refPrivChild    = "CREATE TABLE `refpriv_child` (`id` int NOT NULL, `parent_id` int NOT NULL, " +
 		"PRIMARY KEY (`id`), KEY `parent_id` (`parent_id`), " +
 		"CONSTRAINT `refpriv_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `refpriv_parent` (`id`))"
-	refPrivReason = "REFERENCES on `testdb`.`refpriv_parent`"
+	refPrivReason = "`REFERENCES` privilege on `testdb`.`refpriv_parent`"
 )
 
 // setupReferencesPrivilegeTarget creates refpriv_parent and a user that holds
@@ -89,8 +89,8 @@ func TestEngine_Plan_BlocksCreateTableWithoutReferencesPrivilege(t *testing.T) {
 
 	change := planReferencesPrivilege(t, dsn)
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
+	assert.Equal(t, "refpriv_child", change.Table)
 	assert.Contains(t, change.ModeReason, refPrivReason)
-	assert.Contains(t, change.ModeReason, "refpriv_child")
 
 	_, err := db.ExecContext(t.Context(), "GRANT REFERENCES ON `testdb`.`refpriv_parent` TO '"+refPrivUser+"'@'%'")
 	require.NoError(t, err, "grant REFERENCES on refpriv_parent")
@@ -150,8 +150,8 @@ func TestEngine_Apply_FailsCreateTableWithoutReferencesPrivilege(t *testing.T) {
 	defer eng.Drain()
 
 	progress := waitForTerminalOutcome(t, eng, engine.StateFailed)
+	assert.Contains(t, progress.ErrorMessage, "`refpriv_child`: ")
 	assert.Contains(t, progress.ErrorMessage, refPrivReason)
-	assert.Contains(t, progress.ErrorMessage, "refpriv_child")
 	assert.False(t, progress.Retryable, "a retry fails the same way until the privilege is granted")
 	assert.False(t, tableExists(t, db, "refpriv_plain"), "no table is created before the privilege check passes")
 	assert.False(t, tableExists(t, db, "refpriv_child"))

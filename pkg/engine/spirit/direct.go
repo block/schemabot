@@ -547,33 +547,62 @@ func (v *ExecutionVerdicts) Close() {
 // whatever the direct execution policy says, and the verdict is blocked under
 // every policy. The reason names the table and the grant to add.
 func (v *ExecutionVerdicts) recordPrivileges(ctx context.Context, change *engine.TableChange) error {
-	reason, refused, err := privilegeRefusal(ctx, v.engine.logger, v.target, v.database, change.DDL)
+	refusal, err := privilegeRefusal(ctx, v.engine.logger, v.target, v.database, change.DDL)
 	if err != nil {
 		return fmt.Errorf("execution verdict for table %q in database %q: %w", change.Table, v.database, err)
 	}
-	if !refused {
+	if refusal == nil {
 		return nil
 	}
 	change.ExecutionMode = engine.ExecutionModeBlocked
-	change.ModeReason = engine.SanitizeBlockedCause(reason)
+	change.ModeReason = engine.SanitizeBlockedCause(refusalReason(refusal))
 	v.engine.logger.Info("plan contains a statement the target's user lacks a privilege for; the apply will fail on it",
-		"database", v.database, "table", change.Table, "reason", reason)
+		"database", v.database, "table", change.Table, "reason", refusal)
 	return nil
 }
 
-// privilegeRefusal reports whether the target's user lacks a privilege stmt
-// needs (check.PrivilegeRefusal). An error says the privileges could not be
-// read and is never a refusal.
-func privilegeRefusal(ctx context.Context, logger *slog.Logger, target *lazyTargetDB, database, stmt string) (string, bool, error) {
+// privilegeRefusal returns the engine's refusal when the target's user lacks a
+// privilege stmt needs (check.PrivilegeRefusal), and nil when it holds them.
+// An error says the privileges could not be read and is never a refusal.
+func privilegeRefusal(ctx context.Context, logger *slog.Logger, target *lazyTargetDB, database, stmt string) (refusal error, err error) {
 	db, err := target.get(ctx)
 	if err != nil {
-		return "", false, fmt.Errorf("connect to the target to read the user's privileges: %w", err)
+		return nil, fmt.Errorf("connect to the target to read the user's privileges: %w", err)
 	}
-	reason, refused, err := check.PrivilegeRefusal(ctx, db, database, stmt, logger)
+	refusal, err = check.PrivilegeRefusal(ctx, db, database, stmt, logger)
 	if err != nil {
-		return "", false, fmt.Errorf("read the privileges the statement needs: %w", err)
+		return nil, fmt.Errorf("read the privileges the statement needs: %w", err)
 	}
-	return reason, refused, nil
+	return refusal, nil
+}
+
+// refusalReason words a privilege refusal for a plan, where it follows the
+// table's name. A missing REFERENCES grant gets a sentence that says who can
+// grant it and ends in planning again, the next step in SchemaBot. Any other
+// refusal keeps the engine's own text.
+func refusalReason(refusal error) string {
+	var missing *check.MissingReferencesError
+	if !errors.As(refusal, &missing) {
+		return refusal.Error()
+	}
+	parents := make([]string, len(missing.Parents))
+	for i, parent := range missing.Parents {
+		parents[i] = fmt.Sprintf("`%s`.`%s`", parent.Schema, parent.Table)
+	}
+	foreignKeys := "its foreign key"
+	if len(parents) > 1 {
+		foreignKeys = "its foreign keys"
+	}
+	return fmt.Sprintf("to create %s, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on %s. "+
+		"Ask whoever runs SchemaBot to grant it, then plan again.", foreignKeys, joinWithAnd(parents))
+}
+
+// joinWithAnd joins items as an English list: "a", "a and b", "a, b and c".
+func joinWithAnd(items []string) string {
+	if len(items) <= 1 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 }
 
 // verdictApplies reports whether a statement of stmtType can carry an

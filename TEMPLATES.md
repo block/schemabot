@@ -1248,6 +1248,41 @@ schemabot plan -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-missing-privilege"></a><strong>MySQL Plan (Missing Privilege)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `customer_id` bigint unsigned NOT NULL,
+    PRIMARY KEY(`id`),
+    INDEX `customer_id`(`customer_id`),
+    CONSTRAINT `fk_orders_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers`(`id`)
+);
+```
+
+⛔ **Cannot apply**: 1 change the engine refuses to execute
+- `orders`: to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`. Ask whoever runs SchemaBot to grant it, then plan again.
+
+📋 **Plan**: **1** change refused
+
+
+---
+
+The engine refuses a change in this plan (see **Cannot apply** above), so its apply fails whatever its flags. After fixing it, re-plan:
+```
+schemabot plan -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-engineblocked-change-two-causes"></a><strong>Postgres Plan (Engine-blocked Change, Two Causes)</strong></summary>
 
 
