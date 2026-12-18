@@ -2846,16 +2846,19 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 			// must leave attempt untouched so the count records only deliberate
 			// retries. The dispatch idempotency key does not read it. The parent-state
 			// gate mirrors the budget bump below; the join lets one statement both
-			// test the parent state and write the child row. Unlike the budget
-			// bump this is not gated on the drive mode: attempt is
-			// operation-local and a sibling's retry must never advance it.
+			// test the parent state and write the child row. The state test goes
+			// through JoinedStateFence so a parent transition that is still
+			// uncommitted, such as an expiry sweep, settles first on every
+			// dialect. Unlike the budget bump this is not gated on the drive
+			// mode: attempt is operation-local and a sibling's retry must never
+			// advance it.
 			attemptBump := s.dialect.JoinedUpdate(
 				"apply_operations", "o", "applies", "a", "a.id = o.apply_id",
 				[]JoinedUpdateAssignment{
 					{Column: "attempt", Expr: "o.attempt + 1"},
 					{Column: "updated_at", Expr: "NOW()"},
 				},
-				"o.id = ? AND a.state IN ("+redispatchParentPlaceholders+")",
+				"o.id = ? AND "+s.dialect.JoinedStateFence("applies", "a", "state", redispatchParentPlaceholders),
 			)
 			res, err := tx.ExecContext(ctx, attemptBump, append([]any{ad.ID}, stringArgs(redispatchParents)...)...)
 			if err != nil {
