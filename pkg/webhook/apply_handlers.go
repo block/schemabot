@@ -360,33 +360,18 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	}
 
 	// Generate plan
-	prNumber := int32(pr)
-	planReq := api.PlanRequest{
-		Database:          schemaResult.Database,
-		Environment:       environment,
-		Type:              schemaResult.Type,
-		SchemaFiles:       schemaResult.SchemaFiles,
-		Repository:        repo,
-		PullRequest:       &prNumber,
-		HeadSHA:           &schemaResult.HeadSHA,
-		SchemaPath:        schemaResult.SchemaPath,
-		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-		IgnoreTables:      schemaResult.IgnoreTables,
-		DropTables:        schemaResult.DropTables,
-		SourceTrusted:     true,
-		// The copy disclosure in the comment this plan becomes is what the
-		// operator confirms, and the apply re-checks its own re-plan against
-		// that consent, so both have to predict the same apply. The command
-		// carrying the decision is already parsed here.
-		GroupedExecution: storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover),
-		// A --target apply plans, and then applies, only the rollout member it
-		// names; the other targets are neither planned nor ordered against it.
-		Target: result.Target,
-		// A --shard apply plans every shard but applies only those it names;
-		// the plan records them, and apply creation reads them from there.
-		Shards: result.Shards,
-	}
+	planReq := prPlanRequest(repo, pr, environment, schemaResult)
+	// The copy disclosure in the comment this plan becomes is what the
+	// operator confirms, and the apply re-checks its own re-plan against
+	// that consent, so both have to predict the same apply. The command
+	// carrying the decision is already parsed here.
+	planReq.GroupedExecution = storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover)
+	// A --target apply plans, and then applies, only the rollout member it
+	// names; the other targets are neither planned nor ordered against it.
+	planReq.Target = result.Target
+	// A --shard apply plans every shard but applies only those it names;
+	// the plan records them, and apply creation reads them from there.
+	planReq.Shards = result.Shards
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if isPRSchemaRefusal(err) {

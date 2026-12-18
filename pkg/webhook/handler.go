@@ -72,7 +72,17 @@ const (
 	hookTargetTypeRepo   = "repository"
 	maxWebhookBodyBytes  = 10 << 20
 
-	defaultDurableWebhookPollInterval  = 1 * time.Second
+	// defaultDurableWebhookPollInterval is how often a driver polls for a
+	// claimable row.
+	//
+	// Documented in docs/webhook-recovery.md (How a delivery moves through the inbox); update it in the same change.
+	defaultDurableWebhookPollInterval = 1 * time.Second
+
+	// defaultDurableWebhookLeaseDuration is how long a driver's claim on a
+	// row lasts before another driver may take it. A driver renews it every
+	// third of that time.
+	//
+	// Documented in docs/webhook-recovery.md (How a delivery moves through the inbox); update it in the same change.
 	defaultDurableWebhookLeaseDuration = 1 * time.Minute
 )
 

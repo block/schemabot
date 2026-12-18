@@ -185,10 +185,7 @@ func newApplyRedriveFixture(t *testing.T, dbName string) *applyRedriveFixture {
 		_ = f.svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	f.result = setupFakeGitHubForPlan(t, mux, map[string]string{"events.sql": indexAddSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	f.h = newE2EHandler(t, f.svc, client)

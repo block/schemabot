@@ -157,16 +157,10 @@ func publicationUnrecorded(plan *storage.Plan) bool {
 	return plan.ShownAt == nil
 }
 
-// showsTheSameChangeAs reports whether plan is an earlier plan of the change
-// current plans, whose comment began posting: made for the same head of the
+// showsTheSameChangeAtHead reports whether plan is an earlier plan of the
+// change current plans, whose comment began posting: made for headSHA on the
 // same PR, against the same database, environment and rollout member, and
 // covering the shards current runs (see showsTheShardsOf).
-func showsTheSameChangeAs(plan, current *storage.Plan) bool {
-	return showsTheSameChangeAtHead(plan, current, current.HeadSHA)
-}
-
-// showsTheSameChangeAtHead is showsTheSameChangeAs for a plan made for
-// headSHA rather than current's own head.
 func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
 		plan.PostingAt != nil &&

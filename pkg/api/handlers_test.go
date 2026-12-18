@@ -5914,6 +5914,42 @@ func TestProgressFromLocalStorageReportsActiveTaskUnderTerminalApplyVerbatim(t *
 	}
 }
 
+// A multi-target apply is served from storage, so each target's copy carries
+// the ETA its driver stored on the task. The CLI rolls those up into the
+// table's ETA the same way the PR comment does, so the two read the same.
+func TestProgressFromLocalStorageCarriesEachTargetsETA(t *testing.T) {
+	opAID, opBID := int64(41), int64(42)
+	startedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	apply := &storage.Apply{ID: 40, ApplyIdentifier: "apply_rollout", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "production", Engine: storage.EngineSpirit, State: state.Apply.Running}
+	copying := func(opID *int64, identifier string, copied, total int64, percent, eta int) *storage.Task {
+		return &storage.Task{
+			ApplyID: apply.ID, ApplyOperationID: opID, TaskIdentifier: identifier, TableName: "orders", Namespace: "orders",
+			DDLAction: "alter", DDL: "ALTER TABLE orders ADD COLUMN shipped_at timestamp NULL", State: state.Task.Running,
+			RowsCopied: copied, RowsTotal: total, ProgressPercent: percent, ETASeconds: eta,
+			Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit, Environment: "production",
+		}
+	}
+	svc := New(&mockStorageWithApplyStores{
+		tasks: &capturingTaskStore{tasks: []*storage.Task{
+			copying(&opAID, "task_orders_a", 30_000, 100_000, 30, 840),
+			copying(&opBID, "task_orders_b", 60_000, 100_000, 60, 360),
+		}},
+		operations: &staticApplyOperationStore{operations: []*storage.ApplyOperation{
+			{ID: opAID, ApplyID: apply.ID, Deployment: "orders", Target: "orders-001", OperationKind: storage.ApplyOperationKindWork, State: state.ApplyOperation.Running, StartedAt: &startedAt},
+			{ID: opBID, ApplyID: apply.ID, Deployment: "orders", Target: "orders-002", OperationKind: storage.ApplyOperationKindWork, State: state.ApplyOperation.Running, StartedAt: &startedAt},
+		}},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+
+	resp, err := svc.progressFromLocalStorage(t.Context(), apply)
+
+	require.NoError(t, err)
+	require.Len(t, resp.Tables, 2)
+	assert.Equal(t, "orders-001", resp.Tables[0].Target)
+	assert.Equal(t, int64(840), resp.Tables[0].ETASeconds)
+	assert.Equal(t, "orders-002", resp.Tables[1].Target)
+	assert.Equal(t, int64(360), resp.Tables[1].ETASeconds)
+}
+
 func TestProgressFromLocalStorageSingleDeploymentOmitsOperationFields(t *testing.T) {
 	apply := &storage.Apply{ID: 20, ApplyIdentifier: "apply_single", Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", Engine: storage.EngineSpirit, State: state.Apply.Completed}
 	svc := New(&mockStorageWithApplyStores{

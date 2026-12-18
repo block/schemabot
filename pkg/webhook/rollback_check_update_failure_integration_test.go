@@ -74,10 +74,7 @@ func rollbackConfirmWithCheckStartFailure(t *testing.T, dbName string, failing *
 
 	applyID := seedCompletedIndexApply(t, svc, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
 		"users.sql": rollbackTestSchemaWithIndex,
 	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
@@ -122,10 +119,7 @@ func TestE2EDurableRollbackConfirmCheckClaimFailureIsHealedByTheReDrive(t *testi
 	})
 	applyID := seedCompletedIndexApply(t, svc, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
 		"users.sql": rollbackTestSchemaWithIndex,
 	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)

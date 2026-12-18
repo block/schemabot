@@ -228,11 +228,7 @@ func TestE2EPlanCommandOnNoSchemaChangesPRRecreatesPassingCheck(t *testing.T) {
 	dbName := "webhook_truncated_repo_converge"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlanOnTruncatedRepo(t, mux, nil, schemabotConfig, dbName)
@@ -276,11 +272,7 @@ func TestE2EPlanCommandOnClosedPRRefusesToRecreateChecks(t *testing.T) {
 	dbName := "webhook_truncated_repo_closed_pr"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlanOnTruncatedRepoWithPRState(t, mux, nil, schemabotConfig, dbName, "closed")
@@ -327,11 +319,7 @@ func TestE2EPlanCommandOnTruncatedRepoDiscoversConfigViaConfiguredDirs(t *testin
 	dbConfig.AllowedDirs = []string{"schema"}
 	serverConfig.Databases[dbName] = dbConfig
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -370,11 +358,7 @@ func TestE2EPlanCommandOnTruncatedRepoWithoutConfiguredDirsFailsClosed(t *testin
 	dbName := "webhook_truncated_repo_no_dirs"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlanOnTruncatedRepo(t, mux, nil, schemabotConfig, dbName)

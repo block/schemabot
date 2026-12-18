@@ -119,6 +119,11 @@ type PlanRequest struct {
 	// Restores are the tables a rollback plan restores from quarantine,
 	// recorded on its stored plan. Only the rollback planner sets them.
 	Restores rollbackRestores `json:"-"`
+
+	// EmptyTables are the dropped tables a rollback plan creates again
+	// without their rows, recorded on its stored plan so the plan keeps
+	// saying so. Only the rollback planner sets them.
+	EmptyTables map[string][]storage.PlanEmptyTable `json:"-"`
 }
 
 type unsupportedPullSchemaError struct {
@@ -1671,6 +1676,7 @@ func planRow(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaCha
 		CreatedAt:             time.Now(),
 	}
 	storedPlan.RecordRestores(req.Restores)
+	storedPlan.RecordEmptyTables(req.EmptyTables)
 	storedPlan.RecordIgnoreTables(req.IgnoreTables)
 	storedPlan.RecordDropTables(req.DropTables)
 	return storedPlan, nil
@@ -4296,37 +4302,12 @@ func buildApplyTasks(
 	return tasks
 }
 
-func buildApplyTask(
-	plan *storage.Plan,
-	ddlChange storage.TableChange,
-	environment string,
-	applyOpts storage.ApplyOptions,
-	shard string,
-	now time.Time,
-) *storage.Task {
-	return &storage.Task{
-		TaskIdentifier: engine.NewTaskID(),
-		PlanID:         plan.ID,
-		Database:       plan.Database,
-		DatabaseType:   plan.DatabaseType,
-		Engine:         storage.EngineForType(plan.DatabaseType),
-		Repository:     plan.Repository,
-		PullRequest:    plan.PullRequest,
-		Environment:    environment,
-		State:          state.Task.Pending,
-		Options:        storage.MarshalApplyOptions(applyOpts),
-		Namespace:      ddlChange.Namespace,
-		TableName:      ddlChange.Table,
-		Shard:          shard,
-		DDL:            ddlChange.DDL,
-		DDLAction:      ddlChange.Operation,
-		ExecutionMode:  ddlChange.ExecutionMode,
-		ModeReason:     ddlChange.ModeReason,
-		EstimatedBytes: ddlChange.TaskEstimatedBytes(shard),
-		EstimatedRows:  ddlChange.TaskEstimatedRows(shard),
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
+// buildApplyTask is the pending task row for one of plan's changes, with the
+// engine the plan's database type runs on and the apply's options.
+func buildApplyTask(plan *storage.Plan, ddlChange storage.TableChange, environment string, applyOpts storage.ApplyOptions, shard string, now time.Time) *storage.Task {
+	task := storage.NewPlanTask(plan, ddlChange, shard, now)
+	task.Environment, task.Engine, task.Options = environment, storage.EngineForType(plan.DatabaseType), storage.MarshalApplyOptions(applyOpts)
+	return task
 }
 
 // rollbackDrops says what a rollback plan does with a table the apply dropped.
@@ -4356,7 +4337,7 @@ func (s *Service) ExecuteRollbackPlanRestoringDrops(ctx context.Context, apply *
 	return s.executeRollbackPlan(ctx, apply, rollbackRestoresDrops)
 }
 
-func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply, drops rollbackDrops) (*apitypes.PlanResponse, error) {
+func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply, dropsMode rollbackDrops) (*apitypes.PlanResponse, error) {
 	// Every caller resolves the apply through the rollback source guardrails
 	// first, so a nil apply is a programmer invariant violation: an internal
 	// failure that retrying the same request cannot repair.
@@ -4461,10 +4442,11 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	// A table the apply dropped comes back from its quarantined copy, rows
 	// included, while every copy is still there. The rollback withholds it
 	// like a table it leaves alone, so the plan does not create it empty.
-	restores, err := s.rollbackRestoresFor(ctx, drops, apply, plan, full)
+	drops, err := s.rollbackRestoresFor(ctx, dropsMode, apply, plan, full)
 	if err != nil {
 		return nil, err
 	}
+	restores := drops.restores
 	checked := full
 	leftAlone := rollbackTablesOutsideSource(full, plan)
 	if withheld := rollbackWithheldTableNames(leftAlone, restores); len(withheld) > 0 {
@@ -4525,6 +4507,7 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	if err != nil {
 		return nil, fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
 	}
+	req.EmptyTables = drops.empty.stored()
 	if err := s.storePlanResponse(ctx, req, resp, route); err != nil {
 		return nil, err
 	}
@@ -4536,6 +4519,7 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	}
 	out.RollbackLeavesAlone = leftAlone
 	out.RollbackRestores = restores.response()
+	out.RollbackEmptyTables = drops.empty
 	return out, nil
 }
 

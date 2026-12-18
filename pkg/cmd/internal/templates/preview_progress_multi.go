@@ -74,6 +74,7 @@ func previewCLIMultiDeployAllOutput() {
 		{"MULTI-TARGET ROLLOUT WAITING FOR CUTOVER", previewCLIMultiTargetRolloutWaitingForCutover},
 		{"MULTI-TARGET ROLLOUT CREATING A TABLE SOME TARGETS LACK", previewCLIMultiTargetRolloutMixedStatements},
 		{"MULTI-TARGET ROLLOUT STOPPED", previewCLIMultiTargetRolloutStopped},
+		{"MULTI-TARGET ROLLOUT COPYING A LARGE TABLE", previewCLIMultiTargetRolloutLargeCopy},
 		{"SHARDED APPLY ON A KEYSPACE'S ONLY SHARD", previewCLISingleShardApplyCompleted},
 		{"SHARDED APPLY COPYING ACROSS FOUR SHARDS", previewCLIShardedApplyRunning},
 		{"SHARDED APPLY WITH A FAILED SHARD", previewCLIShardedApplyFailed},

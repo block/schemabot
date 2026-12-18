@@ -3630,8 +3630,8 @@ ALTER TABLE `orders`
 
 On targets `us/testapp_001`, `us/testapp_002`, `us/testapp_003`, `us/testapp_004`:
 
-3. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
-4. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+3. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+4. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to all 32 targets
 
@@ -3764,8 +3764,8 @@ ALTER TABLE `orders`
 
 On targets `us/testapp_001`, `us/testapp_002`, `us/testapp_003`, `us/testapp_004`:
 
-3. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
-4. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+3. `orders`: AUTO_INCREMENT value 1932735283 is above 85% of the capacity (2147483647) of the auto-inc column's `int` data type
+4. `orders`: Index `idx_user` on column `user_id` is redundant - covered by index `idx_user_status` on columns (`user_id`, `status`)
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to all 128 targets
 
@@ -10270,6 +10270,48 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="rollback-plan-a-dropped-table-comes-back-empty"></a><strong>Rollback Plan (A Dropped Table Comes Back Empty)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+**Rolling back `apply-8c2f4e1a` restores these tables from quarantine with their rows, before it runs anything else:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB · kept until 2026-03-22 09:30 UTC
+
+⚠️ **These dropped tables come back empty, without their rows:**
+
+- `testapp.audit_log`: its copy in quarantine was dropped
+
+```sql
+CREATE TABLE `audit_log` (
+    `id` bigint NOT NULL,
+    `event` varchar(64) NOT NULL,
+    PRIMARY KEY(`id`)
+);
+```
+
+📋 **Plan**: **1** table to create
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="rollback-confirm-tables-restored"></a><strong>Rollback Confirm: Tables Restored</strong></summary>
 
 
@@ -14651,6 +14693,37 @@ To stop this schema change:
 
 To resume from where it stopped:
   schemabot start apply-multi-a1b2c3d4 -e production
+
+```
+</details>
+
+<details>
+<summary><a name="multitarget-rollout-copying-a-large-table"></a><strong>Multi-target Rollout Copying A Large Table</strong></summary>
+
+```
+
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-example-75     │
+│  Environment:  production           │
+│  State:        running              │
+│  Started:      Jan 12 14:30:00 UTC  │
+│  Duration:     3d                   │
+│  Targets:      2 running            │
+└─────────────────────────────────────┘
+
+
+  ── shop ──
+
+     ~ orders: 🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 3.33%
+       ALTER TABLE `orders`
+           ADD COLUMN `gift_message` varchar(255) DEFAULT NULL;
+       • Rows: 2,000,000,000 / 60,000,000,000 · ~110 TB · ETA: 1w 2d
+       • Targets: 2 (2 copying)
+           ◉ shop-001: 4.17% · 1,250,000,000 / 30,000,000,000 rows · ETA: 1w 2d
+           ◉ shop-002: 2.50% · 750,000,000 / 30,000,000,000 rows · ETA: 6d
+
+To stop this schema change:
+  schemabot stop apply-example-75 -e production
 
 ```
 </details>

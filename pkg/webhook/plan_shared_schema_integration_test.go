@@ -101,10 +101,7 @@ func newSharedSchemaHarness(t *testing.T, unshardedConfig string, extraFiles map
 	}, logger)
 	t.Cleanup(func() { _ = svc.Close() })
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	configs := map[string]string{
 		"schema/shop/schemabot.yaml":         unshardedConfig,

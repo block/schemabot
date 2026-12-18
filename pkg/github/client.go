@@ -296,6 +296,9 @@ func (c *Client) jwtClient() (*gh.Client, error) {
 // fetchAppSlug fetches the app slug from GitHub via GET /app, bounded by ctx
 // and the App client's own timeout. On failure, logs an error and leaves
 // appSlug empty.
+// Documented in docs/github-app-setup.md (Rotating the Private Key);
+// update it in the same change.
+// Its log messages are quoted there and checked by TestKeyRotationLogLinesAreDocumented.
 func (c *Client) fetchAppSlug(ctx context.Context) {
 	c.slugFetchMu.Lock()
 	c.lastSlugAttempt = time.Now()
@@ -952,6 +955,9 @@ func isGitHubUnavailable(err error) bool {
 		return true
 	}
 	if isTruncatedJSONBody(err) {
+		return true
+	}
+	if isAbortedHTTP2Answer(err) {
 		return true
 	}
 
