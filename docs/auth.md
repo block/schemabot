@@ -866,6 +866,10 @@ PR can also apply there. The CLI and API path does, so a team can be allowed to
 control its database's changes without being allowed to plan or apply. See
 [Let a team control its own changes](#per-database-control).
 
+Locks are not control commands. Releasing a lock decides whose change goes
+next, so it stays with the people who can apply; see
+[Lock through the interface that owns the change](locks.md#lock-through-the-interface-that-owns-the-change).
+
 Configure the path your teams use, and both if they use both. A GitHub team
 in `operator_teams` grants nothing through the CLI, and a proxy group in
 `control_groups` grants nothing on a PR.
