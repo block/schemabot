@@ -1321,11 +1321,7 @@ func TestE2EApplyProductionBlockedByStagingFirst(t *testing.T) {
 	// Seed a staging check that is NOT success (action_required — unapplied changes)
 	seedCheck(t, svc, dbName, "staging", "action_required")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	// Server config owns both environment availability and promotion order.
 	// Production must be gated by staging.
@@ -2986,11 +2982,7 @@ func TestE2EApplyThreeEnvEnforcement(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	svc.Config().EnvironmentOrder = []string{"sandbox", "staging", "production"}
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	// Capture comments
 	comments := make(chan string, 10)
@@ -3067,11 +3059,7 @@ func TestE2EApplyStoresServerSideTarget(t *testing.T) {
 	dbName := "webhook_apply_target"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
