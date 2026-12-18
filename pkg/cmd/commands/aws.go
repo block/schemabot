@@ -190,7 +190,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		}
 	}
 	previous := liveAWSSetup(recorded)
-	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, error) {
+	prepare := func(identity awsIdentity, engine string, github awsGitHubChoice) (awsCreatePlan, error) {
 		if previous != nil {
 			if err := previous.refuseMove(identity.Account, identity.Config.Region); err != nil {
 				return awsCreatePlan{}, err
@@ -200,7 +200,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return awsCreatePlan{}, err
 		}
-		return cmd.plan(ctx, g, dir, terraform, recorded, previous, identity, engine)
+		return cmd.plan(ctx, g, dir, terraform, recorded, previous, identity, engine, github)
 	}
 
 	var plan awsCreatePlan
@@ -218,12 +218,20 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return err
 		}
+		savedApp, err := cmd.offeredGitHubApp(ctx, recorded, previous)
+		if err != nil {
+			return err
+		}
 		plan, err = runAWSCreateWizard(ctx, awsWizardInput{
 			whoAmI:        func() (awsIdentity, error) { return awsWhoAmI(ctx, cmd.Region) },
 			prepare:       prepare,
 			engine:        engine,
 			engineSource:  engineSource,
 			chooseProfile: choose,
+			savedApp:      savedApp,
+			checkApp: func(saved githubmanifest.Saved, engine string) (awsAppCheck, error) {
+				return checkSavedApp(ctx, githubAPIURL, runGH, saved, engine)
+			},
 		})
 		if errors.Is(err, errAWSCreateCancelled) {
 			slog.Debug("create cancelled in the wizard; nothing was created")
@@ -241,7 +249,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return err
 		}
-		plan, err = prepare(identity, engine)
+		plan, err = prepare(identity, engine, awsGitHubChoice{})
 		if err != nil {
 			return err
 		}
@@ -281,6 +289,14 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			return fmt.Errorf("create the GitHub App; nothing was created in AWS: %w", err)
 		}
 		newApp = &saved
+	case plan.NewTestRepo != nil:
+		// The demo pull request for an App the operator reused goes in a
+		// new test repository, made before anything in AWS like a new App.
+		repo, err := createTestRepoForApp(ctx, runGH, githubAPIURL, *plan.NewTestRepo, setup.Engine, out)
+		if err != nil {
+			return fmt.Errorf("create the test repository; nothing was created in AWS: %w", err)
+		}
+		setup.Demo = &awsDemo{Repo: repo, AppSlug: plan.NewTestRepo.App.Slug}
 	case setup.Demo != nil:
 		// An earlier create connected the App but stopped before SchemaBot
 		// planned the demo pull request.
@@ -579,7 +595,7 @@ func newestMainNote(image string) string {
 // plan works out what create will do in the account it signed in to, with
 // the database chosen: the setup's settings, where the server's image comes
 // from, and what the plan box shows.
-func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform string, recorded, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, error) {
+func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform string, recorded, previous *awsSetup, identity awsIdentity, engine string, github awsGitHubChoice) (awsCreatePlan, error) {
 	cfg := identity.Config
 	setup := awsSetup{Settings: awsdeploy.Settings{
 		Name: cmd.Name, Region: cfg.Region, Engine: engine,
@@ -603,6 +619,18 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform st
 		setup.Demo = nil
 	}
 	setup.GitHub = app
+	var newTestRepo *githubmanifest.Saved
+	if github.App != nil {
+		// The operator chose, in the wizard, to run SchemaBot as an App
+		// saved on this computer.
+		setup.GitHub = savedGitHubApp(*github.App)
+		switch {
+		case github.NewRepo:
+			newTestRepo = github.App
+		case github.Repo != "":
+			setup.Demo = &awsDemo{Repo: github.Repo, AppSlug: github.App.App.Slug}
+		}
+	}
 	if setup.Profile == "" {
 		setup.Profile = awsProfileName
 	}
@@ -641,6 +669,7 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform st
 		ConnectsGitHub:   cmd.connectsGitHub(setup),
 		GitHubApp:        gitHubAppSlug(setup.GitHub),
 		GitHubAppChanges: changes,
+		NewTestRepo:      newTestRepo,
 		Undo:             awsUndoCommand(cmd.awsSetupFlags),
 	}
 	return plan, nil
@@ -733,6 +762,33 @@ func (cmd *AWSCreateCmd) rerunCommand() string {
 		command += " --image " + shellQuoteArg(cmd.Image)
 	}
 	return command
+}
+
+// offeredGitHubApp is the App saved on this computer that the wizard offers
+// to run SchemaBot as: the newest one, when create would otherwise make a
+// new App and gh can check it. nil when there is none to offer.
+func (cmd *AWSCreateCmd) offeredGitHubApp(ctx context.Context, recorded, previous *awsSetup) (*githubmanifest.Saved, error) {
+	switch {
+	case cmd.GitHubApp != "", cmd.NoGitHub:
+		return nil, nil
+	case previous != nil && previous.GitHub != nil:
+		return nil, nil
+	case recorded != nil && recorded.GitHub != nil:
+		return nil, nil
+	}
+	root, err := githubmanifest.DefaultCredentialsDir()
+	if err != nil {
+		return nil, err
+	}
+	saved, err := newestSavedApp(root)
+	if err != nil || saved == nil {
+		return nil, err
+	}
+	if ready, missing := githubReady(ctx, exec.LookPath); !ready {
+		slog.Info("aws create does not offer a saved GitHub App: gh cannot check it", "app", saved.App.Slug, "missing", missing)
+		return nil, nil
+	}
+	return saved, nil
 }
 
 // githubApp is the App the setup runs as: the one --github-app names, or

@@ -65,6 +65,8 @@ func (g *fakeGH) run(_ context.Context, stdin []byte, args ...string) ([]byte, e
 		return []byte(`{}`), nil
 	case call == "api --method PATCH repos/acme-corp/schemabot-test-2 --input -":
 		return []byte(`{}`), nil
+	case call == "api --method PUT user/installations/42/repositories/777":
+		return nil, nil
 	}
 	return nil, errors.New("unexpected gh call: " + call)
 }

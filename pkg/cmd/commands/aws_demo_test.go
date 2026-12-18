@@ -41,7 +41,7 @@ func TestAWSCreateDemo(t *testing.T) {
 			RegionSource: "from AWS profile default",
 		}, nil
 	}
-	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, error) {
+	prepare := func(identity awsIdentity, engine string, _ awsGitHubChoice) (awsCreatePlan, error) {
 		time.Sleep(600 * time.Millisecond)
 		return awsCreatePlan{
 			Identity: identity,

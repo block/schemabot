@@ -89,6 +89,8 @@ Pass `--type mysql` or `--type postgres` and `--yes` to run it without questions
 
 - **GitHub.** In the browser, create the App, tick **Also create a private test repository**, and install the App on it. The repository, `schemabot-test`, starts with the `shop` sample's schema files. `create` passes the App to SchemaBot, then opens a pull request there that adds a `note` column to `orders`, and waits for SchemaBot's plan. It also requires SchemaBot's check to merge in that repository. GitHub enforces that on a private repository only with GitHub Pro or Team, so on a free plan `create` says how to make the test repository public instead; it holds only sample files. The App's credentials stay in `~/.schemabot/credentials`; Terraform reads them from there and keeps them in Secrets Manager. The GitHub step needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
 
+  If a GitHub App is already saved in `~/.schemabot/credentials`, `create` asks whether to use it instead of making another. It checks the App on GitHub first and lists anything SchemaBot needs that it lacks (an event, a permission, an installation), with the page to fix it on. It then offers the newest test repository that still holds the `shop` sample, or makes a new one and adds it to the App's installation.
+
 Running `create` again updates the setup to the CLI's release, and keeps the App it connected, pointed at the server's webhook URL. It never changes the database type, since that would replace the database.
 
 ## Check on it

@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
+	"github.com/block/schemabot/pkg/githubmanifest"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -94,7 +95,11 @@ type awsCreatePlan struct {
 	// GitHubAppChanges is true when --github-app names another App than
 	// the one the setup runs as.
 	GitHubAppChanges bool
-	Undo             string
+	// NewTestRepo is the saved App a new test repository is made for, with
+	// the shop sample, before anything in AWS; nil when create makes none
+	// for an App it reuses.
+	NewTestRepo *githubmanifest.Saved
+	Undo        string
 }
 
 // awsExisting is what a setup that exists already has, as create finds it
@@ -215,6 +220,12 @@ func (p awsCreatePlan) rows() []awsPlanRow {
 		rows = append(rows, awsPlanRow{state: awsRowThere, name: "GitHub App", detail: p.GitHubApp + ", connected"})
 	default:
 		rows = append(rows, awsPlanRow{state: awsRowAdds, name: "GitHub App", detail: p.GitHubApp + ", saved on this computer", cost: "free"})
+	}
+	switch {
+	case p.NewTestRepo != nil:
+		rows = append(rows, awsPlanRow{state: awsRowAdds, name: "Test repository", detail: "a new one with the shop sample", cost: "free"})
+	case p.Existing == nil && p.Setup.Demo != nil:
+		rows = append(rows, awsPlanRow{state: awsRowThere, name: "Test repository", detail: p.Setup.Demo.Repo})
 	}
 	return rows
 }
