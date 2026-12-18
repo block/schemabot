@@ -1425,7 +1425,8 @@ refused with a retry delay rather than spending the quota the merge gate needs.
 
 ### Recover missing GitHub checks
 
-SchemaBot has automatic reconciliation for missing checks. When you need an
+SchemaBot has [automatic reconciliation](webhook-recovery.md) for missing checks.
+When you need an
 explicit recovery sweep, `checks backfill` finds missing checks and recreates
 them through the normal server flow. Start with a bounded dry run once GitHub
 is reachable; it cannot repair a GitHub outage while the API is unavailable.
