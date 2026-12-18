@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/filelock"
+	"github.com/block/schemabot/pkg/githubmanifest"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -49,7 +51,10 @@ type AWSCreateCmd struct {
 	Type string `help:"Database for SchemaBot's state and the shop sample: mysql or postgres" enum:",mysql,postgres" default:""`
 	Yes  bool   `short:"y" help:"Create without asking to confirm"`
 	// NoGitHub skips connecting a GitHub App, which needs a browser.
-	NoGitHub bool `name:"no-github" help:"Skip creating a GitHub App and the demo pull request"`
+	NoGitHub bool `name:"no-github" help:"Skip creating a GitHub App and the demo pull request" xor:"github"`
+	// GitHubApp runs SchemaBot as an App create-app saved before, instead
+	// of creating one in the browser.
+	GitHubApp string `name:"github-app" help:"Run SchemaBot as a GitHub App you created before: its slug, or the folder holding its credentials" xor:"github"`
 
 	// ModuleSource and Image replace the release's module and image, for
 	// testing a build of SchemaBot itself.
@@ -80,6 +85,29 @@ type awsSetup struct {
 	// Destroyed is true once a destroy deleted everything the setup had, so
 	// the name can be created again anywhere and with either database.
 	Destroyed bool `json:"destroyed,omitempty"`
+	// Unfinished is a create that failed or was stopped before its steps
+	// finished. The next create finishes it from the same sources and skips
+	// what already ran, instead of starting over.
+	Unfinished *awsUnfinished `json:"unfinished,omitempty"`
+}
+
+// awsUnfinished is what an unfinished create got done.
+type awsUnfinished struct {
+	// Applied is true once Terraform applied the setup's settings, so a
+	// create that finishes it reads the outputs instead of applying again.
+	Applied bool `json:"applied,omitempty"`
+}
+
+// resumes reports whether create finishes the unfinished create previous
+// recorded: one was recorded, and no flag asks for other sources.
+func (cmd *AWSCreateCmd) resumes(previous *awsSetup) bool {
+	return previous != nil && previous.Unfinished != nil && cmd.Image == "" && cmd.ModuleSource == ""
+}
+
+// appliedBefore reports whether an unfinished create already applied
+// exactly these settings, so finishing it does not need Terraform again.
+func appliedBefore(previous *awsSetup, settings awsdeploy.Settings) bool {
+	return previous != nil && previous.Unfinished != nil && previous.Unfinished.Applied && reflect.DeepEqual(previous.Settings, settings)
 }
 
 // refuseExported stops a command that would change a setup someone now runs
@@ -162,20 +190,20 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		}
 	}
 	previous := liveAWSSetup(recorded)
-	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, error) {
 		if previous != nil {
 			if err := previous.refuseMove(identity.Account, identity.Config.Region); err != nil {
-				return awsCreatePlan{}, nil, err
+				return awsCreatePlan{}, err
 			}
 		}
-		if _, err := findTerraform(); err != nil {
-			return awsCreatePlan{}, nil, err
+		terraform, err := findTerraform()
+		if err != nil {
+			return awsCreatePlan{}, err
 		}
-		return cmd.plan(ctx, g, dir, previous, identity, engine)
+		return cmd.plan(ctx, g, dir, terraform, recorded, previous, identity, engine)
 	}
 
 	var plan awsCreatePlan
-	var checkout *awsCheckout
 	asks := awsCanAsk(os.Stdin, out) && !cmd.Yes
 	var recordedProfile string
 	if recorded != nil {
@@ -190,7 +218,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return err
 		}
-		plan, checkout, err = runAWSCreateWizard(ctx, awsWizardInput{
+		plan, err = runAWSCreateWizard(ctx, awsWizardInput{
 			whoAmI:        func() (awsIdentity, error) { return awsWhoAmI(ctx, cmd.Region) },
 			prepare:       prepare,
 			engine:        engine,
@@ -213,7 +241,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return err
 		}
-		plan, checkout, err = prepare(identity, engine)
+		plan, err = prepare(identity, engine)
 		if err != nil {
 			return err
 		}
@@ -232,6 +260,36 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	setup := plan.Setup
 	cfg := plan.Identity.Config
 
+	// The GitHub App comes first, before anything in AWS: the one apply then
+	// starts SchemaBot with it, and the rest runs without anyone at the
+	// browser.
+	var newApp *githubmanifest.Saved
+	// githubLater says what to do before a later create connects GitHub or
+	// finishes the demo pull request; empty when nothing waits on it.
+	var githubLater string
+	switch {
+	case plan.ConnectsGitHub:
+		ready, missing := githubReady(ctx, exec.LookPath)
+		if !ready {
+			slog.Info("aws create leaves GitHub for later", "name", setup.Name, "region", setup.Region, "missing", missing)
+			githubLater = "To connect GitHub, " + missing
+			break
+		}
+		printAWSConnectGitHubNext(out, style)
+		saved, err := createGitHubApp(ctx, out, style, &setup)
+		if err != nil {
+			return fmt.Errorf("create the GitHub App; nothing was created in AWS: %w", err)
+		}
+		newApp = &saved
+	case setup.Demo != nil:
+		// An earlier create connected the App but stopped before SchemaBot
+		// planned the demo pull request.
+		if ready, missing := githubReady(ctx, exec.LookPath); !ready {
+			slog.Info("aws create leaves the demo pull request for later", "name", setup.Name, "region", setup.Region, "missing", missing)
+			githubLater = "To finish the demo pull request, " + missing
+		}
+	}
+
 	logPath := filepath.Join(dir, "create.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -247,25 +305,14 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	var outputs awsdeploy.Outputs
 	var madeDefault bool
 	var steps []awsStep
-	if checkout != nil {
-		steps = append(steps, awsStep{
-			Title: "Build SchemaBot from this checkout",
-			Hint:  "the first build takes a few minutes",
-			Run: func(ctx context.Context, r awsStepReport) error {
-				image, err := checkout.buildImage(ctx, setup.Region, logFile)
-				if err != nil {
-					return err
-				}
-				setup.Image = image
-				r.Note(imageTag(image))
-				return nil
-			},
-		})
+	skipApply := appliedBefore(previous, setup.Settings)
+	// Creating the database is the long wait; a setup that has one only
+	// updates SchemaBot around it.
+	applyTitle, applyHint := "Create SchemaBot and its database", "the database takes about ten minutes"
+	if plan.Existing != nil && plan.Existing.has("aws_db_instance") {
+		applyTitle, applyHint = "Update SchemaBot", ""
 	}
-	applyTitle := "Create SchemaBot and its database"
-	if previous != nil {
-		applyTitle = "Update SchemaBot and its database"
-	}
+	setup.Unfinished = &awsUnfinished{Applied: skipApply}
 	steps = append(steps,
 		awsStep{
 			Title: "Prepare Terraform",
@@ -287,10 +334,14 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			},
 		},
 		awsStep{
-			Title: applyTitle,
-			Hint:  "the database takes about ten minutes",
+			Title:  applyTitle,
+			Hint:   applyHint,
+			Tracks: !skipApply,
 			Run: func(ctx context.Context, r awsStepReport) error {
-				if err := tf.ApplyJSON(ctx, newAWSApplyTracker(setup.Engine, r).on); err != nil {
+				if skipApply {
+					slog.Info("aws create skips the apply an unfinished create already ran", "name", setup.Name, "region", setup.Region, "account", plan.Identity.Account)
+					r.Note("done before")
+				} else if err := tf.ApplyJSON(ctx, newAWSApplyTracker(setup.Engine, r).on); err != nil {
 					return err
 				}
 				created, err := tf.Outputs(ctx)
@@ -298,7 +349,8 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 					return err
 				}
 				outputs = created
-				return nil
+				setup.Unfinished.Applied = true
+				return writeAWSSetup(dir, setup)
 			},
 		},
 		awsStep{
@@ -345,50 +397,74 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			},
 		},
 	)
-	_, _ = fmt.Fprintln(out)
+	if setup.GitHub != nil {
+		steps = append(steps, pointGitHubAppStep(&setup, &outputs))
+	}
+	var demo demoResult
+	runsDemo := setup.Demo != nil && githubLater == ""
+	if runsDemo {
+		steps = append(steps, demoSteps(runGH, &setup, dir, &demo)...)
+	}
 	if err := runAWSSteps(ctx, out, logPath, steps); err != nil {
-		_, _ = fmt.Fprintf(out, "\n  %s %s\n", style.faint.Render("The full log is in"), logPath)
+		if errors.Is(err, errAWSStepsStopped) {
+			slog.Info("aws create stopped with ctrl+c", "name", setup.Name, "region", setup.Region, "account", plan.Identity.Account, "error", err)
+			printAWSStopped(out, style, cmd.rerunCommand(), plan.Undo, logPath)
+			return nil
+		}
+		printAWSFailed(out, style, cmd.rerunCommand(), plan.Undo, logPath)
+		return err
+	}
+	setup.Unfinished = nil
+	if err := writeAWSSetup(dir, setup); err != nil {
 		return err
 	}
 
-	printAWSRunning(out, style, outputs.URL, setup.Profile, madeDefault)
-
-	// Connecting GitHub prints as it goes, so Terraform's output goes to the
-	// terminal there.
-	tf.Stdout, tf.Stderr = out, os.Stderr
+	// With a demo pull request, create ends on it alone: the pull request,
+	// how to apply it, and the guide, which covers the server and the CLI
+	// too.
+	showsDemo := demo.URL != ""
+	if !showsDemo {
+		printAWSRunning(out, style, outputs.URL, setup.Profile, madeDefault)
+	}
 	switch {
-	case cmd.connectsGitHub(setup):
-		if ready, missing := githubReady(ctx, exec.LookPath); ready {
-			_, _ = fmt.Fprintln(out, "\nConnecting GitHub.")
-			if err := connectGitHub(ctx, out, &setup, dir, tf, outputs); err != nil {
-				return err
-			}
-		} else {
-			_, _ = fmt.Fprintf(out, "\nTo connect GitHub, %s and run `%s` again.\n", missing, cmd.rerunCommand())
-		}
+	case newApp != nil:
+		printNewGitHubApp(out, style, *newApp, demo, outputs.LogGroup)
+	case runsDemo:
+		printDemoResult(out, style, demo, outputs.LogGroup)
+	case githubLater != "":
+		_, _ = fmt.Fprintf(out, "\n%s and run `%s` again.\n", githubLater, cmd.rerunCommand())
 	case setup.GitHub != nil:
-		// The server's URL can change, for one when create runs after a
-		// destroy, and the App only reaches the URL it was given.
-		if err := pointGitHubApp(ctx, out, githubAPIURL, setup.GitHub, outputs.WebhookURL); err != nil {
-			return err
-		}
+		printGitHubConnected(out, style, plan.GitHubApp)
 	default:
 		_, _ = fmt.Fprintf(out, "\n  %s\n    %s\n", "Webhook URL for a GitHub App", style.blue.Render(outputs.WebhookURL))
 	}
-	if setup.Demo != nil {
-		// An earlier create connected the App but stopped before SchemaBot
-		// planned the demo pull request.
-		if ready, missing := githubReady(ctx, exec.LookPath); ready {
-			_, _ = fmt.Fprintln(out, "\nFinishing the demo pull request.")
-			if err := runDemo(ctx, out, runGH, &setup, dir, outputs.LogGroup); err != nil {
-				return err
-			}
-		} else {
-			_, _ = fmt.Fprintf(out, "\nTo finish the demo pull request, %s and run `%s` again.\n", missing, cmd.rerunCommand())
-		}
+	printAWSWaysOn(out, style, awsExportCommand(cmd.awsSetupFlags), plan.Undo)
+	if !showsDemo {
+		_, _ = fmt.Fprintf(out, "  %s\n", style.faint.Render("Terraform folder: "+dir))
 	}
-	_, _ = fmt.Fprintf(out, "\n  %s\n", style.faint.Render("Terraform folder: "+dir))
 	return nil
+}
+
+// printAWSWaysOn ends create with the two ways on from a setup someone
+// tried: export it to run for real, or destroy it so nothing keeps billing,
+// and the guide to running it for real.
+func printAWSWaysOn(out io.Writer, style awsStyles, export, destroy string) {
+	width := max(len(export), len(destroy))
+	line := func(label, command, does string) {
+		_, _ = fmt.Fprintf(out, "  %s  %s  %s\n", style.faint.Render(fmt.Sprintf("%-15s", label)), style.pink.Render(fmt.Sprintf("%-*s", width, command)), style.faint.Render(does))
+	}
+	_, _ = fmt.Fprintln(out)
+	line("Keep it?", export, "hands you its Terraform to run for real")
+	line("Done trying it?", destroy, "removes what create made, so nothing keeps billing")
+	_, _ = fmt.Fprintf(out, "  %s  %s\n", style.faint.Render(fmt.Sprintf("%-15s", "Guide")), style.blue.Render(ui.AWSRunForRealDocURL))
+}
+
+// printAWSConnectGitHubNext says what connecting GitHub does before the
+// browser opens for it, and that nothing after it needs the browser.
+func printAWSConnectGitHubNext(out io.Writer, style awsStyles) {
+	_, _ = fmt.Fprintf(out, "\n  %s\n    %s\n    %s\n\n", style.bold.Render("First: create the GitHub App"),
+		style.faint.Render("Your browser opens to create the App SchemaBot comments as."),
+		style.faint.Render("Then create builds SchemaBot and opens a demo pull request on its own."))
 }
 
 // printAWSRunning says where SchemaBot runs, which CLI profile reaches it,
@@ -406,77 +482,104 @@ func printAWSRunning(out io.Writer, style awsStyles, url, profile string, madeDe
 	_, _ = fmt.Fprintf(out, "    %s\n\n  Try it\n    %s\n", style.faint.Render(profileNote+"."), style.pink.Render(cliname.Name()+" databases"+profileFlag))
 }
 
-// sources picks the module and image the setup runs. A release uses its own
-// tag for both. Any other build run inside a SchemaBot checkout builds the
-// server from that checkout and uses the module beside it, so trying a
-// change is one command; outside a checkout it uses the newest build of
-// main. --module-source and --image each replace their own default and
-// leave the other as it is. It returns the checkout to build the image
-// from, if any, and the image as the plan describes it.
-func (cmd *AWSCreateCmd) sources(ctx context.Context, version, dir string, setup *awsSetup) (*awsCheckout, string, error) {
+// printAWSStopped tells the operator who stopped create with ctrl+c what
+// is left and the two ways on: run create again to finish, or destroy to
+// remove what it made.
+func printAWSStopped(out io.Writer, style awsStyles, rerun, undo, logPath string) {
+	_, _ = fmt.Fprintf(out, "\n  %s %s\n", style.strong(style.amber).Render("Stopped."), "Anything create made so far stays in your AWS account.")
+	printAWSResume(out, style, rerun, undo, logPath)
+}
+
+// printAWSFailed says how to finish a create whose step failed: the error
+// itself follows, from the command's caller.
+func printAWSFailed(out io.Writer, style awsStyles, rerun, undo, logPath string) {
+	_, _ = fmt.Fprintln(out)
+	printAWSResume(out, style, rerun, undo, logPath)
+}
+
+// printAWSResume says that running create again finishes from where it
+// stopped, and how to remove what it made instead.
+func printAWSResume(out io.Writer, style awsStyles, rerun, undo, logPath string) {
+	_, _ = fmt.Fprintf(out, "  %s %s %s %s\n", style.faint.Render("Run"), style.pink.Render(rerun), style.faint.Render("again to finish from where it stopped, or"), style.pink.Render(undo)+style.faint.Render(" to remove it."))
+	_, _ = fmt.Fprintf(out, "  %s %s\n", style.faint.Render("The full log is in"), logPath)
+}
+
+// sources picks the module and image the setup runs, and never builds
+// either. A release uses its own tag for both, and any other build runs the
+// newest image of main, pinned by its digest so that each create rolls the
+// service to the build that is newest then. Run inside a SchemaBot
+// checkout, a build that is not a release uses the module beside it, which
+// Terraform reads from disk, so trying a change to the module is one
+// command. --module-source and --image each replace their own default. It
+// returns the image as the plan describes it.
+func (cmd *AWSCreateCmd) sources(ctx context.Context, version, dir string, setup *awsSetup) (string, error) {
 	var release bool
 	setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(version)
+	if !release && cmd.Image == "" {
+		newest, err := awsdeploy.NewestMainImage(ctx, http.DefaultClient)
+		if err != nil {
+			return "", fmt.Errorf("find the newest SchemaBot image of main, or pass --image: %w", err)
+		}
+		setup.Image = newest
+	}
 	var checkout *awsCheckout
-	if !release && (cmd.Image == "" || cmd.ModuleSource == "") {
+	if !release && cmd.ModuleSource == "" {
 		found, err := findSchemaBotCheckout(ctx)
 		if err != nil {
-			return nil, "", err
+			return "", err
 		}
 		checkout = found
 	}
-	build, imageNote, err := cmd.pickSources(setup, release, checkout, dir)
-	if err != nil {
-		return nil, "", err
-	}
-	if build != nil {
-		if err := checkBuildTools(exec.LookPath); err != nil {
-			return nil, "", err
-		}
-	}
-	return build, imageNote, nil
+	return cmd.pickSources(setup, release, checkout, dir)
 }
 
 // pickSources settles the module and the image from the release defaults
-// already in setup, the checkout create runs in, if any, and the flags. The
-// checkout supplies whichever of the two no flag names. It returns the
-// checkout when the image is built from it.
-func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *awsCheckout, dir string) (*awsCheckout, string, error) {
-	imageNote := setup.Image
-	if !release {
-		imageNote = setup.Image + " (newest build of main)"
-	}
+// already in setup, the checkout create runs in, if any, and the flags. It
+// returns the image as the plan describes it.
+func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *awsCheckout, dir string) (string, error) {
 	switch {
 	case cmd.ModuleSource != "":
 		setup.ModuleSource = cmd.ModuleSource
 	case checkout != nil:
 		moduleSource, err := checkout.moduleSource(dir)
 		if err != nil {
-			return nil, "", err
+			return "", err
 		}
 		setup.ModuleSource = moduleSource
 	}
 	switch {
 	case cmd.Image != "":
 		setup.Image = cmd.Image
-		return nil, cmd.Image, nil
-	case checkout != nil:
-		return checkout, "built from this checkout at " + checkout.Commit, nil
+		return cmd.Image, nil
+	case release:
+		return setup.Image, nil
 	}
-	return nil, imageNote, nil
+	return newestMainNote(setup.Image), nil
 }
 
-// imageTag is the tag of an image reference.
-func imageTag(image string) string {
-	if i := strings.LastIndex(image, ":"); i >= 0 && !strings.Contains(image[i:], "/") {
-		return image[i+1:]
+// imageNoteFor describes an image an earlier create picked: a pinned build
+// of main as newestMainNote does, any other image by its name.
+func imageNoteFor(image string) string {
+	if strings.Contains(image, "@") {
+		return newestMainNote(image)
 	}
 	return image
+}
+
+// newestMainNote describes a pinned build of main for the plan: the tag it
+// was resolved from, and the start of its digest.
+func newestMainNote(image string) string {
+	repository, digest, pinned := strings.Cut(image, "@")
+	if !pinned {
+		return image + " (newest build of main)"
+	}
+	return fmt.Sprintf("%s:latest (main, %.19s)", repository, digest)
 }
 
 // plan works out what create will do in the account it signed in to, with
 // the database chosen: the setup's settings, where the server's image comes
 // from, and what the plan box shows.
-func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform string, recorded, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, error) {
 	cfg := identity.Config
 	setup := awsSetup{Settings: awsdeploy.Settings{
 		Name: cmd.Name, Region: cfg.Region, Engine: engine,
@@ -486,29 +589,92 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 		// A connected App stays connected when create runs again.
 		setup.GitHub = previous.GitHub
 		setup.Demo = previous.Demo
+	} else if recorded != nil && recorded.GitHub != nil {
+		// A destroy leaves the App on GitHub, so create connects it again
+		// rather than making another. Its demo pull request went to the old
+		// server, so it is not picked up.
+		setup.GitHub = recorded.GitHub
 	}
+	app, changes, err := cmd.githubApp(setup.GitHub)
+	if err != nil {
+		return awsCreatePlan{}, err
+	}
+	if changes {
+		setup.Demo = nil
+	}
+	setup.GitHub = app
 	if setup.Profile == "" {
 		setup.Profile = awsProfileName
 	}
-	checkout, imageNote, err := cmd.sources(ctx, g.Version, dir, &setup)
-	if err != nil {
-		return awsCreatePlan{}, nil, err
+	resuming := cmd.resumes(previous)
+	var imageNote string
+	if resuming {
+		// Finishing an unfinished create keeps the module and image it
+		// started with: a newer build of main would turn the finish into an
+		// update, and the apply it already ran would run again.
+		setup.ModuleSource, setup.Image = previous.ModuleSource, previous.Image
+		imageNote = imageNoteFor(previous.Image)
+	} else {
+		note, err := cmd.sources(ctx, g.Version, dir, &setup)
+		if err != nil {
+			return awsCreatePlan{}, err
+		}
+		imageNote = note
 	}
 	if err := setup.Validate(); err != nil {
-		return awsCreatePlan{}, nil, err
+		return awsCreatePlan{}, err
+	}
+	var existing *awsExisting
+	if previous != nil {
+		found, err := findAWSExisting(ctx, awsdeploy.Terraform{Binary: terraform, Dir: dir}, s3.NewFromConfig(cfg), previous)
+		if err != nil {
+			return awsCreatePlan{}, err
+		}
+		existing = found
 	}
 	plan := awsCreatePlan{
-		Identity:       identity,
-		Setup:          setup,
-		Updating:       previous != nil,
-		Image:          imageNote,
-		ConnectsGitHub: cmd.connectsGitHub(setup),
-		Undo:           awsUndoCommand(cmd.awsSetupFlags),
+		Identity:         identity,
+		Setup:            setup,
+		Existing:         existing,
+		Resuming:         resuming,
+		Image:            imageNote,
+		ConnectsGitHub:   cmd.connectsGitHub(setup),
+		GitHubApp:        gitHubAppSlug(setup.GitHub),
+		GitHubAppChanges: changes,
+		Undo:             awsUndoCommand(cmd.awsSetupFlags),
 	}
-	if checkout != nil {
-		plan.BuildRepository = awsDevRepository()
+	return plan, nil
+}
+
+// findAWSExisting finds what a setup that exists already has: the
+// resources in its Terraform state, the shop sample, this CLI's profile for
+// it, and its GitHub App. It reads the state and one S3 marker, and changes
+// nothing.
+func findAWSExisting(ctx context.Context, tf awsdeploy.Terraform, s3Client *s3.Client, previous *awsSetup) (*awsExisting, error) {
+	resources, err := tf.ResourceTypes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("find what setup %s already has: %w", previous.Name, err)
 	}
-	return plan, checkout, nil
+	seeded, err := awsdeploy.Seeded(ctx, s3Client, previous.Bucket, previous.Name)
+	if err != nil {
+		return nil, fmt.Errorf("find what setup %s already has: %w", previous.Name, err)
+	}
+	config, err := client.LoadConfig()
+	if err != nil {
+		return nil, fmt.Errorf("find what setup %s already has: %w", previous.Name, err)
+	}
+	_, hasProfile := config.Profiles[previous.Profile]
+	existing := &awsExisting{
+		Resources:    resources,
+		Image:        previous.Image,
+		ModuleSource: previous.ModuleSource,
+		Seeded:       seeded,
+		CLIProfile:   hasProfile,
+		GitHubApp:    previous.GitHub != nil,
+	}
+	slog.Info("aws create found an existing setup", "name", previous.Name, "region", previous.Region,
+		"resources", len(resources), "seeded", seeded, "cli_profile", hasProfile, "github_app", existing.GitHubApp)
+	return existing, nil
 }
 
 // settleProfile picks the AWS profile create signs in with when nobody
@@ -553,13 +719,53 @@ func (cmd *AWSCreateCmd) fixedEngine(previous *awsSetup) (engine, source string,
 }
 
 // rerunCommand is the create command that picks this setup up again, with
-// the name and region it was given, so following it never starts another.
+// the name, region, module and image it was given, so following it never
+// starts another or finishes this one from different sources.
 func (cmd *AWSCreateCmd) rerunCommand() string {
 	command := cliname.Name() + " aws create" + cmd.nameFlag()
 	if cmd.Region != "" {
 		command += " --region " + shellQuoteArg(cmd.Region)
 	}
+	if cmd.ModuleSource != "" {
+		command += " --module-source " + shellQuoteArg(cmd.ModuleSource)
+	}
+	if cmd.Image != "" {
+		command += " --image " + shellQuoteArg(cmd.Image)
+	}
 	return command
+}
+
+// githubApp is the App the setup runs as: the one --github-app names, or
+// current. changes is true when --github-app names another App than
+// current.
+func (cmd *AWSCreateCmd) githubApp(current *awsdeploy.GitHubApp) (app *awsdeploy.GitHubApp, changes bool, err error) {
+	if cmd.GitHubApp == "" {
+		return current, false, nil
+	}
+	root, err := githubmanifest.DefaultCredentialsDir()
+	if err != nil {
+		return nil, false, err
+	}
+	saved, err := findGitHubApp(cmd.GitHubApp, root)
+	if err != nil {
+		return nil, false, fmt.Errorf("--github-app %s: %w", cmd.GitHubApp, err)
+	}
+	slog.Info("aws create runs SchemaBot as a saved GitHub App", "app", saved.App.Slug, "app_id", saved.App.ID, "dir", saved.Dir)
+	return savedGitHubApp(saved), current != nil && current.AppID != saved.App.ID, nil
+}
+
+// gitHubAppSlug names app by its slug, or by its ID when its saved
+// credentials cannot be read; empty when there is no App.
+func gitHubAppSlug(app *awsdeploy.GitHubApp) string {
+	if app == nil {
+		return ""
+	}
+	saved, err := githubmanifest.ReadSaved(filepath.Dir(app.PrivateKeyFile))
+	if err != nil {
+		slog.Warn("could not read the setup's GitHub App", "app_id", app.AppID, "error", err)
+		return fmt.Sprintf("App %d", app.AppID)
+	}
+	return saved.App.Slug
 }
 
 // connectsGitHub reports whether create connects a GitHub App this run: the
@@ -655,96 +861,6 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 	}
 	_, _ = fmt.Fprintf(out, "Terraform folder: %s (state in s3://%s)\n", dir, setup.Bucket)
 	_, _ = fmt.Fprintf(out, "\nTo run it for real, `%s aws export%s` hands you the Terraform and a checklist for production.\n", cliname.Name(), cmd.nameFlag())
-	return nil
-}
-
-// AWSDestroyCmd deletes a setup.
-type AWSDestroyCmd struct {
-	awsSetupFlags
-	awsProfileFlags
-	Yes bool `short:"y" help:"Delete without asking to type the name"`
-}
-
-func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
-	out := os.Stdout
-	dir, setup, release, err := loadLockedAWSSetup(cmd.Name)
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := setup.refuseExported("destroy"); err != nil {
-		return err
-	}
-	terraform, err := awsdeploy.FindTerraform(ctx)
-	if err != nil {
-		return err
-	}
-	if err := applyAWSProfile(cmd.AWSProfile, setup.AWSProfile); err != nil {
-		return err
-	}
-	identity, err := loadAWS(ctx, setup.Region, out)
-	if err != nil {
-		return err
-	}
-	if err := setup.refuseOtherAccount(identity.Account); err != nil {
-		return err
-	}
-	cfg := identity.Config
-	_, _ = fmt.Fprintf(out, "This deletes %s in %s: the service, its secrets and roles, and the %s server with SchemaBot's state and the shop database.\n", setup.Name, setup.Region, engineTitle(setup.Engine))
-	_, _ = fmt.Fprintf(out, "RDS keeps a final snapshot of the server, named %s-final-<suffix>.\n", setup.Name)
-	if !cmd.Yes {
-		if !ui.IsTerminal(os.Stdin) {
-			return fmt.Errorf("pass --yes to delete %s without a terminal", setup.Name)
-		}
-		_, _ = fmt.Fprintf(out, "Type %s to delete it: ", setup.Name)
-		answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil && answer == "" {
-			return fmt.Errorf("read the confirmation: %w", err)
-		}
-		if strings.TrimSpace(answer) != setup.Name {
-			return fmt.Errorf("nothing was deleted")
-		}
-	}
-
-	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: out, Stderr: os.Stderr}
-	outputs, outputsErr := tf.Outputs(ctx)
-	if outputsErr != nil && !errors.Is(outputsErr, awsdeploy.ErrNoOutputs) {
-		return outputsErr
-	}
-	// Deletion protection comes off the server in an apply of the server
-	// alone, so the destroy that follows can delete it.
-	setup.DeletionProtection = false
-	if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
-		return err
-	}
-	if err := writeAWSSetup(dir, setup); err != nil {
-		return err
-	}
-	if err := tf.Init(ctx); err != nil {
-		return err
-	}
-	if _, err := tf.UnprotectDatabase(ctx); err != nil {
-		return err
-	}
-	if err := tf.Destroy(ctx); err != nil {
-		return err
-	}
-	if err := awsdeploy.ClearSeeded(ctx, s3.NewFromConfig(cfg), setup.Bucket, setup.Name); err != nil {
-		return err
-	}
-	if outputsErr == nil {
-		if err := removeAWSProfile(ctx, setup.Profile, outputs.URL); err != nil {
-			return err
-		}
-	}
-	setup.Destroyed = true
-	if err := writeAWSSetup(dir, setup); err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintf(out, "\nDeleted %s. The state bucket %s stays, with the history of every change.\n", setup.Name, setup.Bucket)
-	if setup.GitHub != nil {
-		_, _ = fmt.Fprintf(out, "The GitHub App %s stays on GitHub, with its test repository: a later `%s aws create` points it at the new server. Delete them on GitHub when you no longer need them.\n", gitHubAppLabel(setup.GitHub), cliname.Name())
-	}
 	return nil
 }
 

@@ -49,6 +49,11 @@ const (
 	// and the fix for each statement it may not. Rendered under a plan that
 	// refuses statements in PostgreSQL schema files.
 	PostgresSchemaFileDocURL = DocsBaseURL + "postgresql.md#what-a-schema-file-holds"
+
+	// AWSRunForRealDocURL is how to run SchemaBot on AWS for real once
+	// someone has tried it: their own network, storage, databases and GitHub
+	// App. Rendered at the end of aws create, next to export and destroy.
+	AWSRunForRealDocURL = DocsBaseURL + "aws.md#run-it-for-real"
 )
 
 // DocLinks is every documentation link rendered on a user-facing surface. The
@@ -61,6 +66,7 @@ var DocLinks = []string{
 	PrimaryKeyDocURL,
 	RenameDocURL,
 	PostgresSchemaFileDocURL,
+	AWSRunForRealDocURL,
 }
 
 // DocRef is the short form a documentation link is displayed as on a terminal:

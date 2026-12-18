@@ -78,16 +78,181 @@ func (s awsStyles) strong(st lipgloss.Style) lipgloss.Style {
 type awsCreatePlan struct {
 	Identity awsIdentity
 	Setup    awsSetup
-	// Updating is true when the setup exists already, so the run changes
-	// what is there instead of creating it.
-	Updating bool
+	// Existing is what the setup already has when it exists, so the plan
+	// shows what is there, what is missing, and what changes; nil for a new
+	// setup.
+	Existing *awsExisting
+	// Resuming is true when the run finishes a create that failed or was
+	// stopped, from the sources it started with.
+	Resuming bool
 	// Image says where the server's image comes from, for a person.
-	Image string
-	// BuildRepository is the ECR repository a build from this checkout is
-	// pushed to, when create builds one.
-	BuildRepository string
-	ConnectsGitHub  bool
-	Undo            string
+	Image          string
+	ConnectsGitHub bool
+	// GitHubApp names the App the setup runs as, by its slug, when it has
+	// one already: from an earlier create, or from --github-app.
+	GitHubApp string
+	// GitHubAppChanges is true when --github-app names another App than
+	// the one the setup runs as.
+	GitHubAppChanges bool
+	Undo             string
+}
+
+// awsExisting is what a setup that exists already has, as create finds it
+// before it asks.
+type awsExisting struct {
+	// Resources are the types of the resources in the setup's Terraform
+	// state, such as aws_db_instance.
+	Resources map[string]bool
+	// Image and ModuleSource are what the setup was last applied with.
+	Image, ModuleSource string
+	// Seeded is true once the shop sample was created.
+	Seeded bool
+	// CLIProfile is true when this CLI has the setup's profile.
+	CLIProfile bool
+	// GitHubApp is true when a GitHub App is connected.
+	GitHubApp bool
+}
+
+// has reports whether the setup's state holds a resource of every type.
+func (e *awsExisting) has(types ...string) bool {
+	for _, t := range types {
+		if !e.Resources[t] {
+			return false
+		}
+	}
+	return true
+}
+
+// awsPlanAction is what create does to the setup, in the word the plan box
+// and the question use.
+type awsPlanAction string
+
+const (
+	awsCreates awsPlanAction = "create"
+	// awsFinishes makes what an existing setup is missing.
+	awsFinishes awsPlanAction = "finish"
+	// awsUpdates changes an existing setup that has everything.
+	awsUpdates awsPlanAction = "update"
+	// awsChecks runs over a setup that has everything and changes nothing.
+	awsChecks awsPlanAction = "check"
+)
+
+// awsRowState is what create does to one row of the plan box.
+type awsRowState int
+
+const (
+	// awsRowAdds makes it: in a new setup, or one that is missing it.
+	awsRowAdds awsRowState = iota
+	// awsRowThere is already set up and stays as it is.
+	awsRowThere
+	// awsRowChanges is set up and changes.
+	awsRowChanges
+	// awsRowNext happens in the browser after the apply.
+	awsRowNext
+)
+
+// awsPlanRow is one line of the plan box.
+type awsPlanRow struct {
+	state              awsRowState
+	name, detail, cost string
+}
+
+// rows are the plan box's lines: what the setup is made of, and for a setup
+// that exists, the steps after the apply that it has or still needs.
+func (p awsCreatePlan) rows() []awsPlanRow {
+	costs := awsdeploy.EstimateCost()
+	cost := map[string]float64{}
+	for _, line := range costs {
+		cost[line.Name] = line.Monthly()
+	}
+	e := p.Existing
+	// The module and image a setup was last applied with tell what an
+	// apply would change in it.
+	moduleChanges := e != nil && e.ModuleSource != p.Setup.ModuleSource
+	imageChanges := e != nil && e.Image != p.Setup.Image
+	resource := func(name, detail, cost string, types ...string) awsPlanRow {
+		row := awsPlanRow{state: awsRowAdds, name: name, detail: detail, cost: cost}
+		switch {
+		case e == nil || !e.has(types...):
+		case moduleChanges:
+			row.state = awsRowChanges
+		default:
+			row.state = awsRowThere
+		}
+		return row
+	}
+	const service = "aws_ecs_express_gateway_service"
+	server := resource("SchemaBot server", "ECS Express, 0.25 vCPU, 512 MiB", monthly(cost["server"]), service)
+	if server.state == awsRowThere && imageChanges {
+		server.state, server.detail = awsRowChanges, "new image "+shortImage(p.Setup.Image)
+	}
+	rows := []awsPlanRow{
+		server,
+		resource("Load balancer", "the server's public HTTPS URL", monthly(cost["load balancer"]), service),
+		resource(engineTitle(p.Setup.Engine)+" database", "RDS db.t4g.micro, 20 GB", monthly(cost["database"]), "aws_db_instance"),
+		resource("Secrets, IAM roles", "config, database password, API token", monthly(cost["secrets"]), "aws_secretsmanager_secret", "aws_iam_role"),
+		resource("Logs and state", "CloudWatch logs, an S3 state bucket", monthly(cost["logs and state"]), "aws_cloudwatch_log_group"),
+	}
+	if e != nil {
+		step := func(done bool, name, detail string) awsPlanRow {
+			if done {
+				return awsPlanRow{state: awsRowThere, name: name, detail: detail}
+			}
+			return awsPlanRow{state: awsRowAdds, name: name, detail: detail}
+		}
+		rows = append(rows,
+			step(e.Seeded, "Shop sample", "customers and orders to try it on"),
+			step(e.CLIProfile, "CLI profile", "profile "+p.Setup.Profile+" for this CLI"),
+		)
+	}
+	switch {
+	case p.ConnectsGitHub:
+		rows = append(rows, awsPlanRow{state: awsRowNext, name: "GitHub App", detail: "you create it in your browser first", cost: "free"})
+	case p.GitHubApp == "":
+	case p.GitHubAppChanges:
+		rows = append(rows, awsPlanRow{state: awsRowChanges, name: "GitHub App", detail: p.GitHubApp + " takes over"})
+	case e != nil && e.GitHubApp:
+		rows = append(rows, awsPlanRow{state: awsRowThere, name: "GitHub App", detail: p.GitHubApp + ", connected"})
+	default:
+		rows = append(rows, awsPlanRow{state: awsRowAdds, name: "GitHub App", detail: p.GitHubApp + ", saved on this computer", cost: "free"})
+	}
+	return rows
+}
+
+// action is what create does to the setup: create it, finish what it is
+// missing, update it, or check it when nothing changes.
+func (p awsCreatePlan) action() awsPlanAction {
+	if p.Existing == nil {
+		return awsCreates
+	}
+	if p.Resuming {
+		return awsFinishes
+	}
+	changes := false
+	for _, row := range p.rows() {
+		switch row.state {
+		case awsRowAdds:
+			return awsFinishes
+		case awsRowChanges:
+			changes = true
+		case awsRowThere, awsRowNext:
+		}
+	}
+	if changes {
+		return awsUpdates
+	}
+	return awsChecks
+}
+
+// shortImage names an image by its tag, or by the start of its digest.
+func shortImage(image string) string {
+	if _, digest, ok := strings.Cut(image, "@"); ok {
+		return fmt.Sprintf("%.19s", digest)
+	}
+	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
+		return image[i+1:]
+	}
+	return image
 }
 
 // awsPlanWidth is the plan box's width inside its border, which fits an
@@ -125,38 +290,45 @@ func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 }
 
 // renderAWSPlanBox draws the box of what create makes and what it costs.
+// For a setup that exists, each row says whether it is already set up (✓),
+// missing (+), or changes (~).
 func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
-	sign, verb := s.green.Render("+"), "Creates"
-	if p.Updating {
-		sign, verb = s.amber.Render("~"), "Updates "+p.Setup.Name
+	action := p.action()
+	title := map[awsPlanAction]string{
+		awsCreates:  "Creates",
+		awsFinishes: "Finishes " + p.Setup.Name,
+		awsUpdates:  "Updates " + p.Setup.Name,
+		awsChecks:   "Checks " + p.Setup.Name,
+	}[action]
+	rows := p.rows()
+	signs := map[awsRowState]string{
+		awsRowAdds:    s.green.Render("+"),
+		awsRowThere:   s.green.Render("✓"),
+		awsRowChanges: s.amber.Render("~"),
+		awsRowNext:    s.blue.Render("→"),
 	}
-	costs := awsdeploy.EstimateCost()
-	cost := map[string]float64{}
-	for _, line := range costs {
-		cost[line.Name] = line.Monthly()
-	}
-	type row struct{ sign, name, detail, cost string }
-	rows := []row{
-		{sign, "SchemaBot server", "ECS Express, 0.25 vCPU, 512 MiB", monthly(cost["server"])},
-		{sign, "Load balancer", "the server's public HTTPS URL", monthly(cost["load balancer"])},
-		{sign, engineTitle(p.Setup.Engine) + " database", "RDS db.t4g.micro, 20 GB", monthly(cost["database"])},
-		{sign, "Secrets, IAM roles", "config, database password, API token", monthly(cost["secrets"])},
-		{sign, "Logs and state", "CloudWatch logs, an S3 state bucket", monthly(cost["logs and state"])},
-	}
-	if p.BuildRepository != "" {
-		rows = append(rows, row{s.green.Render("+"), "Image repository", "ECR " + p.BuildRepository + ", kept on destroy", "<$1"})
-	}
-	if p.ConnectsGitHub {
-		rows = append(rows, row{s.blue.Render("→"), "GitHub App", "you create it in your browser next", "free"})
-	}
-
 	var body []string
 	body = append(body, "")
+	seen := map[awsRowState]bool{}
 	for _, r := range rows {
-		left := fmt.Sprintf("%s %s %s", r.sign, s.strong(s.sky).Render(padRight(r.name, 20)), s.faint.Render(r.detail))
+		seen[r.state] = true
+		left := fmt.Sprintf("%s %s %s", signs[r.state], s.strong(s.sky).Render(padRight(r.name, 20)), s.faint.Render(r.detail))
 		body = append(body, joinEnds(left, s.amber.Render(r.cost), awsPlanWidth-4))
 	}
+	if p.Existing != nil {
+		var legend []string
+		for _, key := range []struct {
+			state awsRowState
+			words string
+		}{{awsRowThere, "set up"}, {awsRowAdds, "missing"}, {awsRowChanges, "changes"}} {
+			if seen[key.state] {
+				legend = append(legend, signs[key.state]+" "+s.faint.Render(key.words))
+			}
+		}
+		body = append(body, "", strings.Join(legend, s.faint.Render("  ·  ")))
+	}
 	body = append(body, "")
+	costs := awsdeploy.EstimateCost()
 	total := awsdeploy.TotalHourly(costs)
 	body = append(body, fmt.Sprintf("%s %s %s %s", s.faint.Render(padRight("Cost", 7)),
 		s.strong(s.amber).Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
@@ -165,7 +337,7 @@ func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
 	body = append(body, s.faint.Render(padRight("Image", 7))+" "+p.Image)
 	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.pink.Render(p.Undo))
 	body = append(body, "")
-	return drawBox(s, verb, body, awsPlanWidth)
+	return drawBox(s, title, body, awsPlanWidth)
 }
 
 // monthly writes a monthly cost the way the plan shows it.
@@ -204,18 +376,15 @@ func padLeft(text string, width int) string {
 	return strings.Repeat(" ", max(0, width-lipgloss.Width(text))) + text
 }
 
-// awsConsentQuestion names the account and region, so the yes is to this
-// account and not just to the plan.
+// awsConsentQuestion names the setup, the account and the region, so the
+// yes is to this setup in this account and not just to the plan.
 func awsConsentQuestion(s awsStyles, p awsCreatePlan) string {
-	verb := "Create it"
-	if p.Updating {
-		verb = "Update it"
-	}
+	verb := map[awsPlanAction]string{awsCreates: "Create", awsFinishes: "Finish", awsUpdates: "Update", awsChecks: "Check"}[p.action()]
 	account := formatAWSAccount(p.Identity.Account)
 	if p.Identity.Alias != "" {
 		account += " (" + p.Identity.Alias + ")"
 	}
-	return fmt.Sprintf("\n  %s in %s, %s?", s.bold.Render(verb), s.bold.Render(account), s.bold.Render(p.Setup.Region))
+	return fmt.Sprintf("\n  %s in AWS account %s, %s?", s.bold.Render(verb+" "+p.Setup.Name), s.bold.Render(account), s.bold.Render(p.Setup.Region))
 }
 
 // confirmDefaultYes asks a yes-or-no question whose answer defaults to yes.
@@ -268,4 +437,9 @@ func withSpinner[T any](out io.Writer, label string, fn func() (T, error)) (T, e
 // awsUndoCommand is the destroy command for this setup.
 func awsUndoCommand(f awsSetupFlags) string {
 	return cliname.Name() + " aws destroy" + f.nameFlag()
+}
+
+// awsExportCommand is the command that hands over the setup's Terraform.
+func awsExportCommand(f awsSetupFlags) string {
+	return cliname.Name() + " aws export" + f.nameFlag()
 }
