@@ -257,6 +257,10 @@ type ServerConfig struct {
 	// this server-level value.
 	Spirit SpiritConfig `yaml:"spirit,omitempty"`
 
+	// retiredServerKeys holds the top-level keys earlier releases accepted and
+	// this one ignores with a startup warning.
+	retiredServerKeys `yaml:",inline"`
+
 	// DirectExecution is the server-wide direct execution policy. It applies
 	// to every MySQL database this server plans and applies, including the
 	// ones a data plane resolves through its target resolver, which carry no
@@ -1859,6 +1863,12 @@ type EnvironmentConfig struct {
 	// APIURL is the PlanetScale API base URL (e.g., "http://localscale:8080").
 	// DSN is the vtgate MySQL endpoint for schema queries and SHOW VITESS_MIGRATIONS.
 	APIURL string `yaml:"api_url,omitempty"`
+
+	// TLS is retired. It held the certificate paths for this environment's
+	// PlanetScale connections, and planetscale.mtls replaced it. A config that
+	// still sets it fails startup, since ignoring it would connect without the
+	// certificates the operator chose. Nothing reads its contents.
+	TLS map[string]any `yaml:"tls,omitempty"`
 }
 
 // DirectExecutionConfig configures direct execution of engine-refused ALTER
@@ -2261,6 +2271,12 @@ type RepoConfig struct {
 	// this repository. Stored check state is still maintained for SchemaBot's
 	// own safety gates. Defaults to true when not configured.
 	EnableChecks *bool `yaml:"enable_checks,omitempty"`
+
+	// RequireUpToDateWithBase is retired. It once opted a repository in to
+	// rejecting an apply whose branch lacks schema changes that landed on its
+	// base branch. That check is now always on, so the key is ignored with a
+	// warning.
+	RequireUpToDateWithBase *bool `yaml:"require_up_to_date_with_base,omitempty"`
 
 	// ListenOnly makes SchemaBot read from this repository without ever
 	// writing to it: webhooks are processed and GitHub is read as for any
@@ -2865,6 +2881,9 @@ func (c *ServerConfig) Validate() error {
 	if c.retiredCleanupKeepsCopies() {
 		return errors.New("pending_drops.cleanup_enabled is false, but nothing reads that key now, so expired copies would be dropped. " +
 			"To keep them, set pending_drops.dry_run to true, or set pending_drops.enabled to false to turn the quarantine off. Then delete cleanup_enabled")
+	}
+	if err := c.validateRetiredKeys(); err != nil {
+		return err
 	}
 	if c.BranchReconcile.Enabled {
 		if _, err := c.BranchReconcileGrace(); err != nil {
