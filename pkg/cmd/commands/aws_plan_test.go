@@ -36,6 +36,7 @@ func TestRenderAWSPlan_ShowsTheAccountEveryResourceAndTheCost(t *testing.T) {
 	text := renderAWSPlan(newAWSStyles(&bytes.Buffer{}), plan)
 
 	for _, want := range []string{
+		"SchemaBot  /  create on AWS",
 		"Account   1234-5678-9012  acme-dev",
 		"as assumed-role/Admin/alex",
 		"Region    us-west-2  from AWS_REGION · --region changes it",

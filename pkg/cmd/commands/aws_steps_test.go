@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 )
 
 // The step list shows finished steps with their time and note, the running
@@ -20,7 +22,7 @@ func TestAWSStepList_View(t *testing.T) {
 	start := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	now := start
 	steps := []awsStep{{Title: "Prepare Terraform"}, {Title: "Create SchemaBot and its database", Hint: "the database takes about ten minutes"}, {Title: "Load the shop sample"}}
-	m := newAWSStepList(newAWSStyles(&bytes.Buffer{}), steps, "/tmp/create.log", func() {})
+	m := newAWSStepList(termui.New(io.Discard, false), steps, "/tmp/create.log", func() {})
 	m.now = func() time.Time { return now }
 
 	m.Update(awsStepStartMsg{index: 0})
@@ -34,17 +36,17 @@ func TestAWSStepList_View(t *testing.T) {
 	}})
 	now = now.Add(2*time.Minute + 40*time.Second)
 
-	view := m.render()
-	assert.Contains(t, view, "✓ Prepare Terraform                      8s  created the state bucket")
-	assert.Contains(t, view, "8s")
-	assert.Contains(t, view, "Create SchemaBot and its database")
-	assert.Contains(t, view, "2m40s")
-	assert.Contains(t, view, "14 of 31")
-	assert.Contains(t, view, "creating the PostgreSQL database · 2m40s  +1 more")
-	assert.Contains(t, view, "the database takes about ten minutes")
-	assert.Contains(t, view, "○ Load the shop sample")
-	assert.Contains(t, view, "log  /tmp/create.log")
-	assert.Contains(t, view, "ctrl+c stops safely")
+	assert.Equal(t, `
+  ✓ Prepare Terraform                     8.0s  created the state bucket
+  › Create SchemaBot and its database   2m 40s
+    │ ━━━━━━━━━━━───────────── 14 of 31 resources
+    │ creating the PostgreSQL database · 2m 40s · 1 more
+    └ the database takes about ten minutes
+  · Load the shop sample
+
+  log /tmp/create.log
+  ctrl+c stop safely
+`, m.render())
 
 	m.Update(awsStepEndMsg{index: 1, err: errors.New("quota exceeded")})
 	assert.Contains(t, m.render(), "✗ Create SchemaBot and its database")
@@ -54,7 +56,7 @@ func TestAWSStepList_View(t *testing.T) {
 // instead of killing it, and the list says Terraform is finishing up.
 func TestAWSStepList_CtrlCStopsSafely(t *testing.T) {
 	cancelled := false
-	m := newAWSStepList(newAWSStyles(&bytes.Buffer{}), []awsStep{{Title: "Create SchemaBot and its database"}}, "/tmp/create.log", func() { cancelled = true })
+	m := newAWSStepList(termui.New(io.Discard, false), []awsStep{{Title: "Create SchemaBot and its database"}}, "/tmp/create.log", func() { cancelled = true })
 	m.Update(awsStepStartMsg{index: 0})
 	m.Update(ctrlCKey())
 	assert.True(t, cancelled)

@@ -13,7 +13,7 @@ It signs you in to AWS if you are not (with `aws sso login`, or `aws login` for 
 The animation uses a fictional account, and its steps are shortened from minutes to seconds. The text below shows the same screens.
 
 ```
-  SchemaBot  ›  aws create
+  SchemaBot  /  create on AWS
 
   ✓ Account   1234-5678-9012  acme-dev
               as assumed-role/Admin/alex
@@ -60,6 +60,8 @@ Comment `schemabot apply -e staging` on the pull request to apply it.
 
   Terraform folder: /Users/alex/.schemabot/aws/schemabot
 ```
+
+![The step list while the database is created: each step with its time, and how many of the resources Terraform has made](../assets/aws-create-steps.png)
 
 While it runs, each step shows how long it has taken, and the Terraform step shows how many resources are done and which one it is waiting on. Terraform's own output goes to `create.log` in the Terraform folder. `ctrl+c` stops safely: Terraform finishes the calls it started and releases its state lock, and `create` picks up from there the next time.
 
