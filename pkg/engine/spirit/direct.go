@@ -503,7 +503,9 @@ func (e *Engine) NewExecutionVerdicts(creds *engine.Credentials) (*ExecutionVerd
 // definition is read from the target, as the apply's routing reads it. A
 // statement the engine runs on its default path is left with an empty verdict,
 // and so is DROP TABLE, which the engine never refuses. A CREATE TABLE is
-// judged only for the privileges it needs (recordPrivileges). A table the
+// judged only for the privileges it needs (recordPrivileges), which reads the
+// target user's grants, so recording any CREATE TABLE needs a reachable
+// target, as recording an ALTER does. A table the
 // target cannot describe is an error rather than a verdict, as it is for the
 // apply's routing, which fails the apply on it.
 //
@@ -575,9 +577,11 @@ func privilegeRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarg
 }
 
 // verdictApplies reports whether a statement of stmtType can carry an
-// execution-mode verdict. The apply runs every statement other than CREATE
-// TABLE and DROP TABLE in its ALTER phase (see classifyDDLPhases), where each
-// one passes the engine's refusal check, so each of those can be refused.
+// execution-mode verdict from the engine's refusal check. The apply runs every
+// statement other than CREATE TABLE and DROP TABLE in its ALTER phase (see
+// classifyDDLPhases), where each one passes that check, so each of those can
+// be refused. A CREATE TABLE skips the refusal check but can still be blocked
+// for a missing privilege, which Record judges separately (recordPrivileges).
 func verdictApplies(stmtType ddl.StatementType) bool {
 	return stmtType != ddl.StatementCreateTable && stmtType != ddl.StatementDropTable
 }

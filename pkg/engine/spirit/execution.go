@@ -345,7 +345,14 @@ func (e *Engine) executeCreateStatements(ctx context.Context, host, username, pa
 // names the table and the grant to add. The failure is permanent: a retry
 // fails the same way until someone grants the privilege.
 func requirePrivileges(ctx context.Context, logger *slog.Logger, target *lazyTargetDB, database, stmt string) error {
-	reason, refused, err := privilegeRefusal(ctx, logger, target, database, stmt)
+	return privilegeFailure(privilegeRefusal(ctx, logger, target, database, stmt))
+}
+
+// privilegeFailure turns a privilege check's result into the apply's error. A
+// refusal is permanent and carries the engine's reason. A failure to read the
+// privileges is not a refusal, so it is returned as it is and never marked
+// permanent.
+func privilegeFailure(reason string, refused bool, err error) error {
 	if err != nil {
 		return err
 	}
