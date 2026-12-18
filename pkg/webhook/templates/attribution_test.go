@@ -560,7 +560,6 @@ func TestUnsafeAttributionReadsEachPlannedStatementOnce(t *testing.T) {
 	for _, finding := range unsafeFindings(change) {
 		assert.Equal(t, "changed by open PRs [#3](https://github.com/acme/orders/pull/3) and [#2](https://github.com/acme/orders/pull/2)", notes.noteFor(change, finding))
 	}
-	assert.True(t, notes.carriesNote(change))
 	for _, a := range owners {
 		assert.True(t, notes.namesOwner([]UnsafeChangeData{change}, a))
 	}

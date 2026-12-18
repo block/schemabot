@@ -306,7 +306,7 @@ func TestHandleRollbackCommandStorageUnavailablePostsError(t *testing.T) {
 		logger:                            testLogger(),
 	}
 
-	h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", CommandResult{
+	_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", CommandResult{
 		Action:      action.Rollback,
 		ApplyID:     "apply_abc123",
 		Environment: "staging",
@@ -720,7 +720,7 @@ func TestHandleRollbackConfirmAlreadyRolledBackReleasesLock(t *testing.T) {
 	locks := &actorAuthLockStore{locks: []*storage.Lock{prOwnedRollbackLock()}}
 	h, comments := newRollbackConfirmNoopHandler(t, locks, testLogger())
 
-	h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
+	_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
 
 	body := requireComment(t, comments, "already-rolled-back comment")
 	assert.Contains(t, body, "Already Rolled Back")
@@ -745,7 +745,7 @@ func TestHandleRollbackConfirmAlreadyRolledBackLockReleaseFails(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	h, comments := newRollbackConfirmNoopHandler(t, locks, logger)
 
-	h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
+	_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
 
 	body := requireComment(t, comments, "already-rolled-back lock-held comment")
 	assert.Contains(t, body, "Already Rolled Back")

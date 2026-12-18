@@ -83,7 +83,7 @@ import (
 	"time"
 
 	mysql "github.com/block/mysql"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 
@@ -180,6 +180,21 @@ type e2eServiceOpts struct {
 	// restart fixtures' crash/recovery seam. Only the first instance of a
 	// test may clean; a recovering instance must see the queued rows.
 	preserveDurableState bool
+	// pendingDrops turns the quarantine on, so a DROP TABLE moves the table
+	// aside and records its copy instead of dropping it.
+	pendingDrops bool
+}
+
+// localEngineMetadata is the metadata the local engine is built with: the
+// scenario's own, plus the quarantine switch when the scenario turns it on.
+func (o e2eServiceOpts) localEngineMetadata() map[string]string {
+	if !o.pendingDrops {
+		return o.engineMetadata
+	}
+	metadata := map[string]string{}
+	maps.Copy(metadata, o.engineMetadata)
+	metadata["pending_drops"] = "true"
+	return metadata
 }
 
 // namespaceFreeTargetDSN returns the shared MySQL target's DSN with no
@@ -266,7 +281,7 @@ func setupE2EServiceOpts(t *testing.T, appDBName string, opts e2eServiceOpts) *a
 		Database:  appDBName,
 		Type:      databaseType,
 		TargetDSN: appDSN,
-		Metadata:  opts.engineMetadata,
+		Metadata:  opts.localEngineMetadata(),
 	}, st, logger)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = localClient.Close() })
@@ -281,6 +296,7 @@ func setupE2EServiceOpts(t *testing.T, appDBName string, opts e2eServiceOpts) *a
 				},
 			},
 		},
+		PendingDrops: api.PendingDropsConfig{Enabled: &opts.pendingDrops},
 	}
 
 	svc := api.New(st, serverConfig, map[string]tern.Client{

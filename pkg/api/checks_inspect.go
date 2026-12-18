@@ -130,10 +130,6 @@ func installationChecksInspectClient(ctx context.Context, cfg *ServerConfig, rep
 	return client, nil
 }
 
-func executeChecksInspect(ctx context.Context, cfg *ServerConfig, store storage.Storage, req ChecksInspectRequest, logger *slog.Logger) (*ChecksInspectResponse, error) {
-	return executeChecksInspectWith(ctx, cfg, store, req, logger, installationChecksInspectClient)
-}
-
 func executeChecksInspectWith(ctx context.Context, cfg *ServerConfig, store storage.Storage, req ChecksInspectRequest, logger *slog.Logger, resolve checksInspectClientResolver) (*ChecksInspectResponse, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("server config is nil")

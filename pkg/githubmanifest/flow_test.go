@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -56,10 +56,8 @@ func fakeGitHubWithHook(t *testing.T, code string, hook func()) (*github.Client,
 		assert.NoError(t, json.NewEncoder(w).Encode(testAppConfig()))
 	}))
 	t.Cleanup(srv.Close)
-	client := github.NewClient(srv.Client())
-	base, err := url.Parse(srv.URL + "/")
+	client, err := github.NewClient(github.WithHTTPClient(srv.Client()), github.WithURLs(new(srv.URL+"/"), nil))
 	require.NoError(t, err)
-	client.BaseURL = base
 	return client, &calls
 }
 
@@ -508,10 +506,8 @@ func TestRunConfirmsTheInstallWithGitHub(t *testing.T) {
 		api(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	client := github.NewClient(srv.Client())
-	base, err := url.Parse(srv.URL + "/")
+	client, err := github.NewClient(github.WithHTTPClient(srv.Client()), github.WithURLs(new(srv.URL+"/"), nil))
 	require.NoError(t, err)
-	client.BaseURL = base
 
 	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
 	defer cancel()
