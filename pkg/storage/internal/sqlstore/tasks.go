@@ -453,15 +453,7 @@ func (s *taskStore) UpsertShardProgress(ctx context.Context, task *storage.Task)
 		// twice, and its existing row is updated instead.
 		task.TaskIdentifier = shardTaskIdentifier(*task.ApplyOperationID, task.Namespace, task.TableName, task.Shard)
 		// Insert gated on the held lease so a displaced operator fails closed.
-		// A single-operation drive holds the apply lease rather than an
-		// operation lease, and that lease is its single-writer guarantee.
-		fence := shardTaskFence{table: "applies", alias: "a", holder: fmt.Sprintf("apply %d", applyLease.ApplyID), id: applyLease.ApplyID, token: applyLease.Token,
-			stillOwned: func() error { return ensureApplyLeaseStillOwned(ctx, s.db, applyLease) }}
-		if hasOpLease {
-			fence = shardTaskFence{table: "apply_operations", alias: "ao", holder: fmt.Sprintf("operation %d", opLease.OperationID), id: opLease.OperationID, token: opLease.Token,
-				stillOwned: func() error { return ensureOperationLeaseStillOwned(ctx, s.db, opLease) }}
-		}
-		insertErr := s.insertShardTaskGuarded(ctx, task, fence)
+		insertErr := s.insertShardTaskGuarded(ctx, task, s.newShardTaskFence(ctx, opLease, hasOpLease, applyLease))
 		if insertErr == nil || !s.classifier.IsDuplicateKey(insertErr) {
 			return insertErr
 		}
@@ -596,6 +588,19 @@ type shardTaskFence struct {
 	id                   int64
 	token                string
 	stillOwned           func() error
+}
+
+// newShardTaskFence picks the lease a shard task insert is gated on. An
+// operation lease takes precedence over the apply lease. A single-operation
+// drive holds the apply lease rather than an operation lease, and that lease is
+// its single-writer guarantee.
+func (s *taskStore) newShardTaskFence(ctx context.Context, opLease storage.OperationLease, hasOpLease bool, applyLease storage.ApplyLease) shardTaskFence {
+	if hasOpLease {
+		return shardTaskFence{table: "apply_operations", alias: "ao", holder: fmt.Sprintf("operation %d", opLease.OperationID), id: opLease.OperationID, token: opLease.Token,
+			stillOwned: func() error { return ensureOperationLeaseStillOwned(ctx, s.db, opLease) }}
+	}
+	return shardTaskFence{table: "applies", alias: "a", holder: fmt.Sprintf("apply %d", applyLease.ApplyID), id: applyLease.ApplyID, token: applyLease.Token,
+		stillOwned: func() error { return ensureApplyLeaseStillOwned(ctx, s.db, applyLease) }}
 }
 
 // insertShardTaskGuarded inserts a new per-shard task row only while the

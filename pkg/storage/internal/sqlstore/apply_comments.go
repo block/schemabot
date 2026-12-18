@@ -198,7 +198,9 @@ func (s *applyCommentStore) ClearPendingFreeze(ctx context.Context, applyID int6
 }
 
 // commentMarker is an update of one apply comment column: set column to expr
-// on a row where unchanged still holds. operation names it in errors.
+// on a row where unchanged still holds. operation names it in errors. column,
+// expr and unchanged are concatenated into the SQL, so they must be
+// compile-time constants, never caller input.
 type commentMarker struct {
 	column, expr, unchanged, operation string
 }
