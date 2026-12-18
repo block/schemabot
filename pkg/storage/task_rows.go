@@ -11,6 +11,8 @@ import (
 // mapping every apply path uses. The caller sets the apply's environment,
 // engine and options, and assigns the plan change ordinal once it holds every
 // task of the apply.
+// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+// update it in the same change.
 func NewPlanTask(plan *Plan, change TableChange, shard string, now time.Time) *Task {
 	return &Task{
 		TaskIdentifier: engine.NewTaskID(),
