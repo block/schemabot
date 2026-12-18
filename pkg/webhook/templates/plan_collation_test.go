@@ -133,8 +133,8 @@ func TestRenderPlanComment_CollationChangeUnknown(t *testing.T) {
 }
 
 // Columns of one table making the same move share a line, which lists a
-// bounded number of them so a converted wide table stays readable; tables
-// carry their keyspace when more than one keyspace changes collations.
+// bounded number of them so a converted wide table stays readable. A table
+// names its schema when more than one schema changes collations.
 func TestRenderPlanComment_CollationChangesGroupAndQualify(t *testing.T) {
 	var wide []CollationChangeData
 	for _, column := range []string{"c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"} {
@@ -153,8 +153,29 @@ func TestRenderPlanComment_CollationChangesGroupAndQualify(t *testing.T) {
 	))
 
 	section := collationSection(t, out)
-	assert.Contains(t, section, "- `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`, `c8` and 2 more on `commerce.notes`: `latin1_swedish_ci` → `utf8mb4_0900_ai_ci`\n")
-	assert.Contains(t, section, "- `memo` on `billing.notes`: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+	assert.Contains(t, section, "- `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`, `c8` and 2 more on `notes` in schema `commerce`: `latin1_swedish_ci` → `utf8mb4_0900_ai_ci`\n")
+	assert.Contains(t, section, "- `memo` on `notes` in schema `billing`: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+}
+
+// The same collation move on the same table in several schemas is one line
+// naming them, and every schema of the plan making it reads as all of them.
+func TestRenderPlanComment_CollationChangesFoldAcrossSchemas(t *testing.T) {
+	move := CollationChangeData{
+		Table: "notes", Column: "memo", From: "utf8mb4_general_ci", To: "utf8mb4_bin",
+		Case: engine.ComparisonBecomesSensitive, TrailingSpaces: engine.ComparisonUnchanged,
+	}
+	other := move
+	other.To = "utf8mb4_0900_ai_ci"
+	other.Case = engine.ComparisonUnchanged
+
+	everywhere := collationSection(t, RenderPlanComment(collationPlanData(
+		collationKeyspace("app_1", move), collationKeyspace("app_2", move), collationKeyspace("app_3", move))))
+	assert.Contains(t, everywhere, "- `memo` on `notes` in all 3 schemas: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+
+	split := collationSection(t, RenderPlanComment(collationPlanData(
+		collationKeyspace("app_1", move), collationKeyspace("app_2", other), collationKeyspace("app_3", move))))
+	assert.Contains(t, split, "- `memo` on `notes` in schemas `app_1`, `app_3`: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+	assert.Contains(t, split, "- `memo` on `notes` in schema `app_2`: `utf8mb4_general_ci` → `utf8mb4_0900_ai_ci`\n")
 }
 
 // A table that converts many unique columns at once lists a bounded number of

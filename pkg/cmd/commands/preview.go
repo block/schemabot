@@ -108,7 +108,7 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentApplyBlockedRejected,
 		templates.PreviewCommentPlanTenant,
 		templates.PreviewCommentPlanColumnOnlyAlter, templates.PreviewCommentPlanManyTables,
-		templates.PreviewCommentPlanCollationChanges,
+		templates.PreviewCommentPlanCollationChanges, templates.PreviewCommentPlanAcrossSchemas,
 		templates.PreviewCommentPlanEmpty,
 		templates.PreviewCommentNoManagedSchema,
 		templates.PreviewCommentReconcileInProgress,

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -41,7 +42,15 @@ const (
 // collationGroup is the columns of one table that make the same collation
 // move, rendered as one line.
 type collationGroup struct {
-	table          string
+	table string
+	// namespace is the namespace the group was read from.
+	namespace string
+	// namespaces names every namespace that makes the same move on the same
+	// table, once the plan's groups are folded, and scope says how the line
+	// counts them. Both are empty when the plan's collation changes are in
+	// one namespace, whose name the line leaves out.
+	namespaces     []string
+	scope          presentation.NamespaceScope
 	from, to       string
 	caseChange     engine.ComparisonChange
 	trailingSpaces engine.ComparisonChange
@@ -57,10 +66,11 @@ type uniqueColumn struct {
 	indexes []string
 }
 
-// makesSameMove reports whether column change c, on table, moves between the
-// same collations with the same effect on comparisons as the group.
-func (g collationGroup) makesSameMove(table string, c CollationChangeData) bool {
-	return g.table == table && g.from == c.From && g.to == c.To &&
+// makesSameMove reports whether column change c, on table in namespace, moves
+// between the same collations with the same effect on comparisons as the
+// group.
+func (g collationGroup) makesSameMove(namespace, table string, c CollationChangeData) bool {
+	return g.namespace == namespace && g.table == table && g.from == c.From && g.to == c.To &&
 		g.caseChange == c.Case && g.trailingSpaces == c.TrailingSpaces &&
 		g.canMergeValues == c.CanMergeValues
 }
@@ -80,7 +90,7 @@ func writeCollationChangesSection(sb *strings.Builder, data PlanCommentData) {
 	if data.applyingWithoutConfirmation() {
 		return
 	}
-	groups := collationGroups(data.Changes)
+	groups := collationGroups(data.Changes, changesNamespaceScope(data))
 	if len(groups) == 0 {
 		return
 	}
@@ -136,14 +146,32 @@ func (g collationGroup) listingRank() int {
 }
 
 // collationTotals counts the columns the groups move and the distinct tables
-// they are on.
+// they are on, a table in each namespace counted as a table of its own, since
+// each namespace's copy is moved.
 func collationTotals(groups []collationGroup) (columns, tables int) {
-	seen := make(map[string]struct{})
+	type namespacedTable struct{ namespace, table string }
+	seen := make(map[namespacedTable]struct{})
 	for _, g := range groups {
-		columns += len(g.columns)
-		seen[g.table] = struct{}{}
+		namespaces := g.namespaces
+		if len(namespaces) == 0 {
+			namespaces = []string{g.namespace}
+		}
+		columns += len(g.columns) * len(namespaces)
+		for _, ns := range namespaces {
+			seen[namespacedTable{ns, g.table}] = struct{}{}
+		}
 	}
 	return columns, len(seen)
+}
+
+// tableLabel names the group's table, with the namespaces it holds in when
+// the plan's collation changes span several.
+func (g collationGroup) tableLabel() string {
+	table := ui.CodeSpan(g.table)
+	if len(g.namespaces) == 0 {
+		return table
+	}
+	return table + " in " + presentation.NamespacesPhrase(g.scope.Noun, g.namespaces, g.scope.Total, ui.CodeSpan)
 }
 
 func writeCollationGroup(sb *strings.Builder, g collationGroup) {
@@ -151,7 +179,7 @@ func writeCollationGroup(sb *strings.Builder, g collationGroup) {
 	if g.to != "" {
 		to = ui.CodeSpan(g.to)
 	}
-	fmt.Fprintf(sb, "- %s on %s: %s → %s\n", collationColumnList(g.columns), ui.CodeSpan(g.table), ui.CodeSpan(g.from), to)
+	fmt.Fprintf(sb, "- %s on %s: %s → %s\n", collationColumnList(g.columns), g.tableLabel(), ui.CodeSpan(g.from), to)
 	if g.to == "" {
 		sb.WriteString("  - The statement leaves the collation to the server's default, which the plan could not read, so it cannot say how values will compare.\n")
 	} else {
@@ -235,9 +263,11 @@ func collationColumnList(columns []string) string {
 }
 
 // collationGroups merges the columns of each table that make the same move,
-// in plan order. A table is qualified with its keyspace when more than one
-// keyspace has collation changes.
-func collationGroups(changes []KeyspaceChangeData) []collationGroup {
+// in plan order. When more than one keyspace has collation changes, the
+// groups that differ only in their keyspace are folded into one that names
+// each keyspace, counted against scope, so a move every schema makes is
+// listed once.
+func collationGroups(changes []KeyspaceChangeData, scope presentation.NamespaceScope) []collationGroup {
 	keyspaces := 0
 	for _, ks := range changes {
 		if len(ks.CollationChanges) > 0 {
@@ -247,14 +277,10 @@ func collationGroups(changes []KeyspaceChangeData) []collationGroup {
 	var groups []collationGroup
 	for _, ks := range changes {
 		for _, c := range ks.CollationChanges {
-			table := c.Table
-			if keyspaces > 1 {
-				table = ks.Keyspace + "." + c.Table
-			}
-			i := slices.IndexFunc(groups, func(g collationGroup) bool { return g.makesSameMove(table, c) })
+			i := slices.IndexFunc(groups, func(g collationGroup) bool { return g.makesSameMove(ks.Keyspace, c.Table, c) })
 			if i < 0 {
 				groups = append(groups, collationGroup{
-					table: table, from: c.From, to: c.To,
+					table: c.Table, namespace: ks.Keyspace, from: c.From, to: c.To,
 					caseChange: c.Case, trailingSpaces: c.TrailingSpaces, canMergeValues: c.CanMergeValues,
 				})
 				i = len(groups) - 1
@@ -265,5 +291,38 @@ func collationGroups(changes []KeyspaceChangeData) []collationGroup {
 			}
 		}
 	}
-	return groups
+	if keyspaces <= 1 {
+		return groups
+	}
+	return foldCollationNamespaces(groups, scope, keyspaces)
+}
+
+// foldCollationNamespaces merges the groups that make the same move on the
+// same columns of the same table in different namespaces. A line counts its
+// namespaces against scope.Total, or against the namespaces with collation
+// changes when the plan's count is smaller.
+func foldCollationNamespaces(groups []collationGroup, scope presentation.NamespaceScope, keyspaces int) []collationGroup {
+	scope.Total = max(scope.Total, keyspaces)
+	folds := presentation.FoldNamespaces(groups,
+		func(g collationGroup) string { return g.namespace },
+		func(g collationGroup) string {
+			return fmt.Sprintf("%q %q %q %v %v %t %q %v", g.table, g.from, g.to, g.caseChange, g.trailingSpaces, g.canMergeValues, g.columns, g.unique)
+		})
+	folded := make([]collationGroup, 0, len(folds))
+	for _, fold := range folds {
+		g := fold.Item
+		g.namespaces = fold.Namespaces
+		g.scope = scope
+		folded = append(folded, g)
+	}
+	return folded
+}
+
+// changesNamespaceScope is how a line about the plan's own changes counts the
+// namespaces it holds in: against every namespace the plan has work in, named
+// with the plan's word for them.
+func changesNamespaceScope(data PlanCommentData) presentation.NamespaceScope {
+	namespaces := make(map[string]bool)
+	countKeyspacesWithWork(data.Changes, namespaces)
+	return presentation.NamespaceScope{Noun: NamespaceNounFor(data.IsMySQL, data.DatabaseType), Total: len(namespaces)}
 }

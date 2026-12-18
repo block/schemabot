@@ -166,6 +166,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentPlanManyTables())
 	case PreviewCommentPlanCollationChanges:
 		fmt.Print(webhooktemplates.PreviewCommentPlanCollationChanges())
+	case PreviewCommentPlanAcrossSchemas:
+		fmt.Print(webhooktemplates.PreviewCommentPlanAcrossSchemas())
 	case PreviewCommentPlanBlocked:
 		fmt.Print(webhooktemplates.PreviewCommentPlanBlocked())
 	case PreviewCommentPlanBlockedPostgres:
