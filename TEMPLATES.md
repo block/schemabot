@@ -4164,8 +4164,9 @@ CREATE TABLE `write_audit_events` (
   COLLATE utf8mb4_0900_ai_ci;
 ```
 
-💡 **Lint Warnings**: 1 advisory finding
+💡 **Lint Warnings**: 2 advisory findings
 1. `audit_events` in all 8 schemas: Character set `utf8mb3` given for column `user_agent` is not allowed
+2. `write_audit_events` in all 8 schemas: Character set `utf8mb3` given for column `user_agent` is not allowed
 
 📋 **Plan**: **10** tables to create · rolling out to all 5 targets
 
@@ -4200,7 +4201,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `carts`
-    ADD COLUMN `gift_note` varchar(255) NULL;
+    ADD COLUMN `gift_note` varchar(255) CHARACTER SET utf8 NULL;
 ```
 
 ### 2 of 6 targets
@@ -4212,7 +4213,7 @@ ALTER TABLE `carts`
 
 ```sql
 ALTER TABLE `carts`
-    ADD COLUMN `gift_note` varchar(255) NULL;
+    ADD COLUMN `gift_note` varchar(255) CHARACTER SET utf8 NULL;
 ```
 
 ```sql
@@ -4256,6 +4257,7 @@ schemabot apply -e production
 #### Schema Names: `quotes_1`, `quotes_2`, `quotes_3`, `quotes_4`
 ```sql
 ALTER TABLE `estimates`
+    DROP INDEX `estimates_series`,
     DROP COLUMN `held_version`,
     ADD COLUMN `series_id` varchar(64) NULL;
 ```
@@ -4268,6 +4270,7 @@ ALTER TABLE `estimates`
 #### Schema Names: `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`
 ```sql
 ALTER TABLE `estimates`
+    DROP INDEX `estimates_series`,
     DROP COLUMN `held_version`,
     ADD COLUMN `series_id` varchar(64) NULL;
 ```
@@ -4280,6 +4283,7 @@ ALTER TABLE `estimates`
 #### Schema Names: `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12`
 ```sql
 ALTER TABLE `estimates`
+    DROP INDEX `estimates_series`,
     DROP COLUMN `held_version`,
     ADD COLUMN `series_id` varchar(64) NULL;
 ```
@@ -4297,7 +4301,8 @@ ALTER TABLE `estimates`
 
 ▶️ **To apply**:
 1. Deploy application code that no longer reads from or writes to any dropped columns.
-2. Add `--allow-unsafe` to confirm 3 unsafe changes on `estimates`:
+2. Make any dropped indexes invisible, then verify application queries no longer rely on them for safe performance.
+3. Add `--allow-unsafe` to confirm 3 unsafe changes on `estimates`:
    ```
    schemabot apply -e production
    ```

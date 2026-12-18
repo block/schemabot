@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -16,20 +17,19 @@ import (
 // schemas that raised it: every schema of every target when all of them did,
 // and only those of the targets that raised it otherwise.
 func TestPlanShapes_ReplayMatchesWebhookAndListsEachFindingOnce(t *testing.T) {
-	findings := map[string]struct{ line, message string }{
+	// charset is the line a utf8mb3 column's finding gets, where scope names
+	// the schemas that raised it.
+	charset := func(n int, table, scope, column string) string {
+		return fmt.Sprintf("%d. `%s`%s: Character set `utf8mb3` given for column `%s` is not allowed\n", n, table, scope, column)
+	}
+	findings := map[string][]string{
 		"ledger": {
-			line:    "1. `audit_events` in all 8 schemas: Character set `utf8mb3` given for column `user_agent` is not allowed\n",
-			message: "given for column `user_agent`",
+			charset(1, "audit_events", " in all 8 schemas", "user_agent"),
+			charset(2, "write_audit_events", " in all 8 schemas", "user_agent"),
 		},
-		"storefront": {
-			line:    "1. `carts`: Character set `utf8mb3` given for column `gift_note` is not allowed\n",
-			message: "given for column `gift_note`",
-		},
-		"quotes": {
-			line: "1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` " +
-				"on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` should be made invisible",
-			message: "should be made invisible",
-		},
+		"storefront": {charset(1, "carts", "", "gift_note")},
+		"quotes": {"1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` " +
+			"on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` should be made invisible"},
 	}
 	shapes := PlanShapes()
 	require.Len(t, shapes, len(findings))
@@ -39,8 +39,9 @@ func TestPlanShapes_ReplayMatchesWebhookAndListsEachFindingOnce(t *testing.T) {
 			require.True(t, ok, "no expected finding for shape %s", shape.Database)
 			webhook, _, replay := replayRoundTrip(t, shape.diffs, api.PlanIndependent)
 			assert.Equal(t, webhook, replay)
-			assert.Contains(t, webhook, want.line)
-			assert.Equal(t, 1, strings.Count(webhook, want.message), "the finding is listed once:\n%s", webhook)
+			for _, line := range want {
+				assert.Equal(t, 1, strings.Count(webhook, line), "%q is listed once:\n%s", line, webhook)
+			}
 		})
 	}
 }
