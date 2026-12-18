@@ -154,3 +154,36 @@ func TestDirectChangeInOneOfSeveralSchemasKeepsItsGroupOnBothSurfaces(t *testing
 	assertBefore(t, comment, "### Target `c`", "- `s1.users`: "+reason)
 	assertBefore(t, cli, "▸ target c\n", "1. s1.users: "+reason)
 }
+
+// Every target drops a column and adds an index. On targets a and b the drop
+// is unsafe and runs through Spirit. On target c it runs natively. One
+// section could show only one copy's notice, so the CLI keeps each group's
+// plan, and both the unsafe drop and the direct drop stay under their targets.
+func TestCLIKeepsGroupsWhenCopiesOfAStatementDiscloseDifferently(t *testing.T) {
+	const drop = "ALTER TABLE `users` DROP COLUMN `legacy`"
+	const index = "ALTER TABLE `users` ADD INDEX `idx_email` (`email`)"
+	const direct = "table is 12 MiB, within the direct execution bound"
+	const unsafe = "drops column `legacy`"
+	changes := func(dropCopy apitypes.TableChangeResponse) []*apitypes.SchemaChangeResponse {
+		return []*apitypes.SchemaChangeResponse{{Namespace: "testapp", TableChanges: []*apitypes.TableChangeResponse{
+			&dropCopy,
+			{TableName: "users", Namespace: "testapp", DDL: index, ChangeType: "alter"},
+		}}}
+	}
+	spiritDrop := apitypes.TableChangeResponse{TableName: "users", Namespace: "testapp", DDL: drop, ChangeType: "alter", IsUnsafe: true, UnsafeReason: unsafe}
+	directDrop := apitypes.TableChangeResponse{TableName: "users", Namespace: "testapp", DDL: drop, ChangeType: "alter", ExecutionMode: "direct", ModeReason: direct}
+	primary := changes(spiritDrop)
+	plan := &apitypes.PlanResponse{
+		Database: "testapp", Engine: "spirit", Changes: primary,
+		Rollout: &apitypes.PlanRolloutResponse{Members: 3, Independent: true, Groups: []*apitypes.PlanMemberGroupResponse{
+			{Members: []string{"a", "b"}, Primary: true, Changes: primary},
+			{Members: []string{"c"}, Changes: changes(directDrop)},
+		}},
+	}
+	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
+
+	assert.Equal(t, 2, strings.Count(cli, "DROP COLUMN `legacy`"), "each group lists its own drop:\n%s", cli)
+	assertBefore(t, cli, "▸ targets a, b\n", unsafe)
+	assertBefore(t, cli, unsafe, "▸ target c\n")
+	assertBefore(t, cli, "▸ target c\n", "1. users: "+direct)
+}

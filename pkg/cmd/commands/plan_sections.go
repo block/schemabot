@@ -74,7 +74,7 @@ func rolloutStatementSections(noun presentation.Noun, rollout *apitypes.PlanRoll
 			})
 		}
 	}
-	if !presentation.SectionsListFewerStatements(statements) {
+	if !presentation.SectionsListFewerStatements(statements) || copiesDiscloseDifferently(plans, statements) {
 		return nil, false
 	}
 	split, ok := presentation.SectionStatements(statements, order)
@@ -95,6 +95,47 @@ func rolloutStatementSections(noun presentation.Noun, rollout *apitypes.PlanRoll
 func planSectionable(plan *apitypes.PlanResponse, w planWork) bool {
 	return len(plan.Shards) == 0 && len(w.vschemaChanges) == 0 && len(w.finalize) == 0 &&
 		w.refused == 0 && len(w.withoutStatement) == 0 && !disclosesInSomeNamespaces(plan)
+}
+
+// copiesDiscloseDifferently reports whether two groups' copies of one
+// statement both carry a notice but not the same one: one runs directly and
+// the other is unsafe, or they give different reasons. A section shows one
+// copy's notices under every target that carries one, so it would drop the
+// other's or state it with the wrong reason.
+func copiesDiscloseDifferently(plans []*apitypes.PlanResponse, statements []presentation.GroupStatement) bool {
+	notices := make(map[string]string)
+	for _, st := range statements {
+		notice := copyNotice(plans[st.Group], st)
+		if notice == "" {
+			continue
+		}
+		key := st.Statement + "\x00" + st.Label
+		if seen, ok := notices[key]; ok && seen != notice {
+			return true
+		}
+		notices[key] = notice
+	}
+	return false
+}
+
+// copyNotice is what a group's copy of a statement discloses in the namespace
+// it runs in: whether it runs directly and why, and whether it is unsafe and
+// why. Empty when it discloses nothing.
+func copyNotice(plan *apitypes.PlanResponse, st presentation.GroupStatement) string {
+	for _, tbl := range plan.RenderedTables() {
+		if tbl.Namespace != st.Namespace || tbl.DDL != st.Statement {
+			continue
+		}
+		var notice []string
+		if tbl.DirectExecution() {
+			notice = append(notice, "direct: "+tbl.ModeReason)
+		}
+		if uc, ok := tbl.DisclosedUnsafeChange(); ok {
+			notice = append(notice, "unsafe: "+uc.Reason)
+		}
+		return strings.Join(notice, "\x00")
+	}
+	return ""
 }
 
 // disclosesInSomeNamespaces reports whether the plan runs a statement in
