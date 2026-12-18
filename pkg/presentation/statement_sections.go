@@ -1,6 +1,7 @@
 package presentation
 
 import (
+	"maps"
 	"slices"
 	"strings"
 )
@@ -121,9 +122,14 @@ func memberSchema(memberNamespaces []string, i int, namespace string) (string, b
 // SectionStatements splits a rollout's statements into sections, one for
 // each set of places that statements run in, so a statement that every
 // target runs is listed once for all of them rather than once under each
-// group of targets whose plans differ elsewhere. A section's statements keep
-// the order the plans list them in, and the section that runs in the most
-// targets comes first: it is what most of the rollout runs.
+// group of targets whose plans differ elsewhere. The section that runs in the
+// most targets comes first, since it is what most of the rollout runs.
+//
+// Every place must read its statements in the order its plan runs them: an
+// index the rollout shares cannot come before the column only some targets
+// add first. When the largest-first order breaks that, the sections follow
+// the order the plans first list them in, and when that breaks it too, it
+// reports false and the rollout keeps its groups.
 //
 // Two statements are the same when their text and label are: the text names
 // no namespace, so the same statement in two namespaces reads the same. Every
@@ -132,7 +138,7 @@ func memberSchema(memberNamespaces []string, i int, namespace string) (string, b
 //
 // targets is the rollout's targets in rollout order, which each section's
 // places follow.
-func SectionStatements(statements []GroupStatement, targets []string) []StatementSection {
+func SectionStatements(statements []GroupStatement, targets []string) ([]StatementSection, bool) {
 	bySet := make(map[string]int)
 	var sections []StatementSection
 	for _, s := range spreadStatements(statements) {
@@ -145,10 +151,36 @@ func SectionStatements(statements []GroupStatement, targets []string) []Statemen
 		}
 		sections[i].Statements = append(sections[i].Statements, s.first)
 	}
-	slices.SortStableFunc(sections, func(a, b StatementSection) int {
+	largestFirst := slices.Clone(sections)
+	slices.SortStableFunc(largestFirst, func(a, b StatementSection) int {
 		return len(b.Targets()) - len(a.Targets())
 	})
-	return sections
+	for _, order := range [][]StatementSection{largestFirst, sections} {
+		if keepsPlanOrder(statements, order) {
+			return order, true
+		}
+	}
+	return nil, false
+}
+
+// keepsPlanOrder reports whether every place reads its statements, listed
+// section by section, in the order its plan runs them.
+func keepsPlanOrder(statements []GroupStatement, sections []StatementSection) bool {
+	planned := make(map[StatementPlace][]string)
+	for _, s := range statements {
+		for _, p := range s.Places {
+			planned[p] = append(planned[p], s.identity())
+		}
+	}
+	listed := make(map[StatementPlace][]string)
+	for _, sec := range sections {
+		for _, s := range sec.Statements {
+			for _, p := range sec.Places {
+				listed[p] = append(listed[p], s.identity())
+			}
+		}
+	}
+	return maps.EqualFunc(planned, listed, slices.Equal[[]string])
 }
 
 // statementSpread is a statement and every place any group runs it.

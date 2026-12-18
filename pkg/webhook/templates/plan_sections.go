@@ -34,17 +34,27 @@ type targetSection struct {
 // themselves.
 //
 // A plan the sections cannot carry whole keeps the plans as they are: one
-// with changes the engine refuses, or a direct change on a table no section
-// lists a statement for, which are disclosed per target, and one of a sharded
-// keyspace or a VSchema change, which are listed per keyspace.
+// with changes the engine refuses, or a direct change on a table no single
+// section lists a statement for, which are disclosed per target, one of a
+// sharded keyspace or a VSchema change, which are listed per keyspace, and one
+// no section order lists in the order each target runs it. So does a plan
+// whose destructive changes undo another pull request's work: its warning
+// names that pull request and what to do before applying, and only the
+// primary target's group says so.
 func targetStatementSections(data PlanCommentData, plans []DeploymentPlanGroup) ([]targetSection, bool) {
+	if len(data.AttributedChanges) > 0 {
+		return nil, false
+	}
 	statements, ok := groupStatements(data, plans)
 	if !ok || !presentation.SectionsListFewerStatements(statements) {
 		return nil, false
 	}
-	order := driftMemberNames(data.DeploymentDrift.Deployments)
+	split, ok := presentation.SectionStatements(statements, driftMemberNames(data.DeploymentDrift.Deployments))
+	if !ok {
+		return nil, false
+	}
 	var sections []targetSection
-	for _, s := range presentation.SectionStatements(statements, order) {
+	for _, s := range split {
 		sections = append(sections, newTargetSection(data, plans, s))
 	}
 	if !placeDirectChanges(data, plans, sections) {
@@ -130,13 +140,16 @@ func (sec targetSection) nameUnsafeTargets(carriers carrierTargets) {
 }
 
 // placeGroupDirectChanges moves one group's direct changes into their
-// sections, and reports false when one has no section.
+// sections, and reports false when one has no section, when more than one
+// section lists its statement, or when its section would drop the schema that
+// tells the reader which table blocks writes.
 func placeGroupDirectChanges(data PlanCommentData, g DeploymentPlanGroup, sections []targetSection, carriers []carrierTargets) bool {
 	for _, dc := range g.DirectChanges {
-		si := slices.IndexFunc(sections, func(s targetSection) bool {
-			return slices.ContainsFunc(s.statements, func(stmt string) bool { return groupPlansOn(data, g, dc, stmt) })
+		si, ok := onlySection(sections, func(s targetSection) bool {
+			return s.runsOn(targetsOrMembers(dc.Targets, g.Members)) &&
+				slices.ContainsFunc(s.statements, func(stmt string) bool { return groupPlansOn(data, g, dc, stmt) })
 		})
-		if si < 0 {
+		if !ok || (dc.Namespace != "" && sections[si].dropsSchemaOfSeveral()) {
 			return false
 		}
 		placed := sections[si].placedDirectChange(dc)
@@ -145,6 +158,33 @@ func placeGroupDirectChanges(data PlanCommentData, g DeploymentPlanGroup, sectio
 		}
 	}
 	return true
+}
+
+// onlySection is the index of the one section that matches, and false when
+// none or several do: a change read from one group's plan belongs under that
+// group when it cannot be told which section lists it. Identical SQL can sit
+// in two sections when the targets that run it label it differently, so a
+// match also needs the section to run on a target that carries the change.
+func onlySection(sections []targetSection, matches func(targetSection) bool) (int, bool) {
+	found := -1
+	for si, s := range sections {
+		if !matches(s) {
+			continue
+		}
+		if found >= 0 {
+			return -1, false
+		}
+		found = si
+	}
+	return found, found >= 0
+}
+
+// dropsSchemaOfSeveral reports whether the section names its schemas only in
+// its heading while some target runs it in more than one: a line about one
+// schema's table would then lose the schema and read as though it held in
+// all of them.
+func (sec targetSection) dropsSchemaOfSeveral() bool {
+	return slices.ContainsFunc(sec.schemas, func(schemas []string) bool { return len(schemas) > 1 })
 }
 
 // placedDirectChange is a group's direct change as the section lists it: with
@@ -216,15 +256,26 @@ func newSectionCarriers(n int) []carrierTargets {
 // of the group, and reports whether key is new.
 func (c carrierTargets) add(key string, targets, members []string) bool {
 	_, seen := c[key]
-	if len(targets) == 0 {
-		targets = members
-	}
-	for _, target := range targets {
+	for _, target := range targetsOrMembers(targets, members) {
 		if !slices.Contains(c[key], target) {
 			c[key] = append(c[key], target)
 		}
 	}
 	return !seen
+}
+
+// targetsOrMembers is the targets a change names, where none named means
+// every member of its group.
+func targetsOrMembers(targets, members []string) []string {
+	if len(targets) == 0 {
+		return members
+	}
+	return targets
+}
+
+// runsOn reports whether the section runs on any of targets.
+func (sec targetSection) runsOn(targets []string) bool {
+	return slices.ContainsFunc(targets, func(target string) bool { return slices.Contains(sec.targets, target) })
 }
 
 // coverage is the targets carrying key in the section's order, and how many
@@ -322,9 +373,29 @@ func groupUnsafeChanges(data PlanCommentData, g DeploymentPlanGroup) []UnsafeCha
 	}
 	var unsafe []UnsafeChangeData
 	if data.HasUnsafeChanges {
-		unsafe = append(unsafe, data.UnsafeChanges...)
+		for _, uc := range data.UnsafeChanges {
+			unsafe = append(unsafe, g.primaryFindingScope(uc))
+		}
 	}
 	return append(unsafe, g.unsafeBeyondPrimaryPlan()...)
+}
+
+// primaryFindingScope is a finding of the primary plan named with the targets
+// of the primary's group that carry it, as the group's own verdicts say. The
+// primary plan is read from the primary target alone, so a finding the
+// group's verdicts do not list holds on the primary target only.
+func (g DeploymentPlanGroup) primaryFindingScope(uc UnsafeChangeData) UnsafeChangeData {
+	if len(g.Members) == 0 {
+		return uc
+	}
+	targets := g.Members[:1]
+	if i := slices.IndexFunc(g.UnsafeChanges, func(c UnsafeChangeData) bool { return unsafeKey(c) == unsafeKey(uc) }); i >= 0 {
+		targets = g.UnsafeChanges[i].Targets
+	}
+	if len(targets) > 0 && len(targets) < len(g.Members) {
+		uc.Targets, uc.TotalTargets = slices.Clone(targets), len(g.Members)
+	}
+	return uc
 }
 
 // unsafeKey identifies an unsafe finding placed in a section.
@@ -353,12 +424,16 @@ func placeUnsafeChanges(data PlanCommentData, plans []DeploymentPlanGroup, secti
 }
 
 // placeGroupUnsafeChanges moves one group's unsafe findings into the sections
-// that list their statements, and returns those no section lists.
+// that list their statements, and returns those it leaves with the group: a
+// finding no single section lists, and one about only some of the schemas a
+// section names in its heading alone.
 func placeGroupUnsafeChanges(unsafe []UnsafeChangeData, members []string, sections []targetSection, carriers []carrierTargets) []UnsafeChangeData {
 	var leftover []UnsafeChangeData
 	for _, uc := range unsafe {
-		si := slices.IndexFunc(sections, func(s targetSection) bool { return uc.DDL != "" && slices.Contains(s.statements, uc.DDL) })
-		if si < 0 {
+		si, ok := onlySection(sections, func(s targetSection) bool {
+			return uc.DDL != "" && s.runsOn(targetsOrMembers(uc.Targets, members)) && slices.Contains(s.statements, uc.DDL)
+		})
+		if !ok || (namesSomeNamespaces(uc) && sections[si].dropsSchemaOfSeveral()) {
 			leftover = append(leftover, uc)
 			continue
 		}
@@ -367,6 +442,15 @@ func placeGroupUnsafeChanges(unsafe []UnsafeChangeData, members []string, sectio
 		}
 	}
 	return leftover
+}
+
+// namesSomeNamespaces reports whether a finding holds in only some of the
+// namespaces its plan changes.
+func namesSomeNamespaces(uc UnsafeChangeData) bool {
+	if len(uc.Namespaces) > 0 {
+		return len(uc.Namespaces) < uc.TotalNamespaces
+	}
+	return uc.Namespace != "" && uc.TotalNamespaces > 1
 }
 
 // writeTargetStatementSections renders the rollout's target plans as
