@@ -264,7 +264,7 @@ func TestRepoTakingEndpointsRefuseAMalformedRepository(t *testing.T) {
 	}{
 		{"inspect", func(ctx context.Context, repo string) error {
 			store := &inspectStorage{checks: &inspectCheckStore{}, applies: &inspectApplyStore{}}
-			_, err := executeChecksInspect(ctx, cfg, store, ChecksInspectRequest{Repo: repo, PullRequest: 7}, discardLogger())
+			_, err := executeChecksInspectWith(ctx, cfg, store, ChecksInspectRequest{Repo: repo, PullRequest: 7}, discardLogger(), installationChecksInspectClient)
 			return err
 		}},
 		{"scan", func(ctx context.Context, repo string) error {
@@ -369,7 +369,7 @@ func checksEnvironmentTakingEndpoints(t *testing.T, cfg *ServerConfig) []checksE
 			})
 			require.NoError(t, err)
 			store := &inspectStorage{checks: &inspectCheckStore{}, applies: &inspectApplyStore{}}
-			_, err = executeChecksInspect(ctx, cfg, store, req, discardLogger())
+			_, err = executeChecksInspectWith(ctx, cfg, store, req, discardLogger(), installationChecksInspectClient)
 			return err
 		}},
 	}

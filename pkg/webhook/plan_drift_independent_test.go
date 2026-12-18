@@ -348,8 +348,8 @@ func TestReviewDriftComment_LintNamesTheTargetsThatRaisedIt(t *testing.T) {
 
 	assert.Contains(t, body, "💡 **Lint Warnings**: 3 advisory findings\n"+
 		"1. `orders` on target `commerce/orders-001`: column `email` should not be nullable\n"+
-		"2. `orders` on targets `commerce/orders-002`, `commerce/orders-003`: table has no index on `phone`\n"+
-		"3. `orders` on target `commerce/orders-003`: table `orders` has no primary key\n",
+		"2. `orders` on target `commerce/orders-003`: table `orders` has no primary key\n"+
+		"3. `orders` on targets `commerce/orders-002`, `commerce/orders-003`: table has no index on `phone`\n",
 		"each finding renders once, naming the targets that raised it")
 	assert.NotContains(t, body, "is unsafe", "an error-severity finding is an unsafe change, not advisory lint")
 	assertLintFollowsTargetPlans(t, body)
@@ -375,8 +375,8 @@ func TestReviewDriftComment_LintEveryTargetRaisesNamesNoTargets(t *testing.T) {
 	body := renderLintComment(t, primary, second, third, converged)
 
 	assert.Contains(t, body, "💡 **Lint Warnings**: 2 advisory findings\n"+
-		"1. `orders`: "+shared+"\n"+
-		"2. `orders` on target `commerce/orders-003`: "+counter+"\n",
+		"1. `orders` on target `commerce/orders-003`: "+counter+"\n"+
+		"2. `orders`: "+shared+"\n",
 		"the shared finding names no target; the counter finding names the one target that raised it")
 	assertLintFollowsTargetPlans(t, body)
 }

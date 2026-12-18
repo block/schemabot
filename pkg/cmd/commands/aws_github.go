@@ -15,8 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/go-github/v86/github"
-
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/githubmanifest"
 )
@@ -410,7 +408,7 @@ func planConclusion(ctx context.Context, gh ghCLI, fullName string, number int, 
 }
 
 // githubAPIURL is GitHub's API, through which the App's webhook is set.
-var githubAPIURL = github.NewClient(nil).BaseURL
+var githubAPIURL = &url.URL{Scheme: "https", Host: "api.github.com", Path: "/"}
 
 // githubWebURL is GitHub's web origin, where an App's settings page lives.
 const githubWebURL = "https://github.com"

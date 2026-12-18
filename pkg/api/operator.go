@@ -2911,6 +2911,16 @@ func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID i
 		return
 	}
 
+	s.recordMergeGateRequest(ctx, apply, metrics.MergeGateSourceDriveTail, "driver", driverID)
+}
+
+// recordMergeGateRequest records the merge gate request of apply, which has
+// completed, and wakes the processor to drain it. source is the recording
+// source the metric counts, and attrs name the caller in its logs. Recording is idempotent (one request per apply) and never fails the
+// caller: errors are logged and counted, and the merge gate sweep backfills a
+// completed apply left without a request. The caller has checked that this
+// server has a merge gate consumer.
+func (s *Service) recordMergeGateRequest(ctx context.Context, apply *storage.Apply, source string, attrs ...any) {
 	recorded, err := s.storage.MergeGateRequests().Record(ctx, &storage.MergeGateRequest{
 		ApplyID:         apply.ID,
 		ApplyIdentifier: apply.ApplyIdentifier,
@@ -2923,19 +2933,19 @@ func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID i
 	})
 	if err != nil {
 		s.logger.Error("operator: failed to record merge gate request for completed apply; sibling PR checks against the target are not re-planned",
-			append(apply.LogAttrs(), "driver", driverID, "error", err)...)
+			append(append(apply.LogAttrs(), attrs...), "error", err)...)
 		metrics.RecordMergeGateRecordFailure(ctx, apply.Database, apply.Environment)
 		return
 	}
 	if !recorded {
 		s.logger.Debug("operator: merge gate request already recorded for completed apply",
-			append(apply.LogAttrs(), "driver", driverID)...)
+			append(apply.LogAttrs(), attrs...)...)
 		return
 	}
 	s.logger.Info("operator: recorded merge gate request for completed apply; sibling PR checks against the target will be re-planned",
-		append(apply.LogAttrs(), "driver", driverID)...)
-	metrics.RecordMergeGateRecorded(ctx, apply.Database, apply.Environment, metrics.MergeGateSourceDriveTail)
-	// Non-nil by the consumer gate above; wake the processor to drain now.
+		append(apply.LogAttrs(), attrs...)...)
+	metrics.RecordMergeGateRecorded(ctx, apply.Database, apply.Environment, source)
+	// Non-nil by the caller's consumer check; wake the processor to drain now.
 	s.OnMergeGateRecorded()
 }
 

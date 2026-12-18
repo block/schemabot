@@ -9,12 +9,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"sync/atomic"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -92,9 +91,7 @@ func TestRefreshChecksForTerminalApplyPublishesOnPRHead(t *testing.T) {
 		"the publish must reach the head without a re-fold, which only a leader arms")
 	svc := api.New(st, cfg, nil, logger)
 
-	ghc := gh.NewClient(nil)
-	ghc.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	ghc := newFakeGitHubClient(t, server.URL)
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}
 	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 

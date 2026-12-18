@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 )
 
 // Installation is where the user installed the App.
@@ -99,8 +99,10 @@ func VerifyInstallation(ctx context.Context, apiURL *url.URL, saved Saved, id in
 
 	installTransport := ghinstallation.NewFromAppsTransport(appTransport, id)
 	installTransport.BaseURL = appTransport.BaseURL
-	installClient := github.NewClient(&http.Client{Transport: installTransport})
-	installClient.BaseURL = apiURL
+	installClient, err := github.NewClient(github.WithTransport(installTransport), github.WithURLs(new(apiURL.String()), nil))
+	if err != nil {
+		return Installation{}, fmt.Errorf("create the API client of installation %d of app %s: %w", id, saved.App.Slug, err)
+	}
 	repos, _, err := installClient.Apps.ListRepos(ctx, &github.ListOptions{PerPage: maxListedRepos})
 	if err != nil {
 		return Installation{}, fmt.Errorf("list the repositories of installation %d of app %s: %w", id, saved.App.Slug, err)
@@ -124,7 +126,9 @@ func clientAsApp(apiURL *url.URL, saved Saved) (*github.Client, *ghinstallation.
 		return nil, nil, fmt.Errorf("sign as app %s: %w", saved.App.Slug, err)
 	}
 	appTransport.BaseURL = strings.TrimSuffix(apiURL.String(), "/")
-	client := github.NewClient(&http.Client{Transport: appTransport})
-	client.BaseURL = apiURL
+	client, err := github.NewClient(github.WithTransport(appTransport), github.WithURLs(new(apiURL.String()), nil))
+	if err != nil {
+		return nil, nil, fmt.Errorf("create the API client of app %s: %w", saved.App.Slug, err)
+	}
 	return client, appTransport, nil
 }

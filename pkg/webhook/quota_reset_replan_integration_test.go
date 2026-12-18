@@ -7,14 +7,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	mysql "github.com/block/mysql"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -93,9 +92,7 @@ func testQuotaReserveBlockIsReplannedAfterTheReset(t *testing.T, dbName string, 
 	t.Cleanup(server.Close)
 	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
 	reserve := &refuseSchemaReadsOutsidePublication{resetAt: resetAt}
-	client := gh.NewClient(&http.Client{Transport: reserve})
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithTransport(reserve), gh.WithURLs(new(server.URL+"/"), nil))
 	setupFakeGitHubForPlanWithPRFiles(t, mux, map[string]string{"users.sql": schemaSQL}, "database: "+dbName+"\ntype: mysql\n", dbName,
 		[]*gh.CommitFile{{Filename: new("schema/schemabot.yaml"), Status: new("modified")}})
 
