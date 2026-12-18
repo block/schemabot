@@ -73,7 +73,7 @@ func TestControlCommandApplyLookupFailureKeepsStorageErrorOutOfComment(t *testin
 	var logs bytes.Buffer
 	h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
-	h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+	_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "apply lookup failure comment")
 	assert.Contains(t, body, "SchemaBot could not look up apply `apply-123`, so the stop command did not run. "+planControlRetryLine)
