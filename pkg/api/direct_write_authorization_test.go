@@ -612,11 +612,11 @@ func TestHandlersEnforceControlGrants(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "orders")
 	})
 
-	t.Run("revert stays a write", func(t *testing.T) {
+	t.Run("revert on their database is allowed", func(t *testing.T) {
 		svc := New(storeFor("payments"), controlConfig(), nil, logger)
 		rec := scopedDenialRequest(t, svc.handleRevert, controller, http.MethodPost, "/api/revert", stopRequest)
-		assert.Equal(t, http.StatusForbidden, rec.Code)
-		assert.NotContains(t, rec.Body.String(), "payments-control", "control groups do not grant revert")
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Contains(t, rec.Body.String(), "no deployment recorded for it")
 	})
 
 	t.Run("plan stays refused", func(t *testing.T) {

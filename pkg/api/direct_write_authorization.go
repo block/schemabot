@@ -104,7 +104,8 @@ func (c *ServerConfig) AuthorizeDirectWrite(user *auth.User, database, environme
 }
 
 // AuthorizeDirectControl decides whether the caller may run a control
-// command (stop, start, cutover, cancel) against an apply on the given
+// command (stop, start, cutover, cancel, release, revert, skip-revert)
+// against an apply on the given
 // database and environment. Everyone AuthorizeDirectWrite allows is allowed.
 // A member of the database's control groups is allowed too, in any of the
 // database's environments, but only with a verified identity: an unverified

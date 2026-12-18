@@ -797,9 +797,8 @@ func (s *Service) rejectStartSentBeforeLatestStop(ctx context.Context, apply *st
 }
 
 // authorizeControlRequest runs the per-database authorization for a control
-// request against the apply it names. Requests in the control tier (stop,
-// start, cutover, cancel) also admit the database's control groups; the other
-// control operations need a write grant.
+// request against the apply it names. Requests in the control tier also
+// admit the database's control groups; any other request needs a write grant.
 func (s *Service) authorizeControlRequest(w http.ResponseWriter, r *http.Request, operation string, apply *storage.Apply) bool {
 	if auth.TierForRequest(r.Method, r.URL.Path) == auth.TierControl {
 		return s.authorizeDirectControl(w, r, operation, apply.Database, apply.Environment)
@@ -807,7 +806,8 @@ func (s *Service) authorizeControlRequest(w http.ResponseWriter, r *http.Request
 	return s.authorizeDirectWrite(w, r, operation, apply.Database, apply.Environment)
 }
 
-// decodeControlRequest decodes a control request (stop/start/cutover),
+// decodeControlRequest decodes a control request (stop, start, cutover,
+// cancel, release, revert, skip-revert),
 // loads the apply record, authorizes the caller against the apply's database,
 // and returns a Tern client using the deployment stored on that apply. Control
 // operations are scoped by apply_id + environment; the database is derived

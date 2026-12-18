@@ -68,11 +68,11 @@ func TestMutatingRoutesDenyFreezeOnlyCallerByDefault(t *testing.T) {
 	})
 }
 
-// A control group lets its members run stop, start, cutover and cancel on their own
+// A control group lets its members run the control commands on their own
 // database's applies, and nothing else. The sweep, driven as a verified caller
 // in the orders database's control group and no other group, requires a 403
 // from every other write route, including routes added later, and no 403 from
-// the four control routes.
+// the control routes.
 func TestMutatingRoutesDenyControlOnlyCallerByDefault(t *testing.T) {
 	cfg := scopedWriteConfig()
 	db := cfg.Databases["orders"]
@@ -80,10 +80,13 @@ func TestMutatingRoutesDenyControlOnlyCallerByDefault(t *testing.T) {
 	cfg.Databases["orders"] = db
 	controller := &auth.User{Subject: "carol", Groups: []string{"orders-control"}}
 	runMutatingRouteSweep(t, cfg, controller, true, map[string]bool{
-		"POST /api/stop":    true,
-		"POST /api/start":   true,
-		"POST /api/cutover": true,
-		"POST /api/cancel":  true,
+		"POST /api/stop":        true,
+		"POST /api/start":       true,
+		"POST /api/cutover":     true,
+		"POST /api/cancel":      true,
+		"POST /api/release":     true,
+		"POST /api/revert":      true,
+		"POST /api/skip-revert": true,
 	})
 }
 

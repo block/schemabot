@@ -27,8 +27,8 @@ const (
 	// schema (pull) stay in TierRead.
 	TierWrite
 	// TierControl covers the commands that act on an apply someone already
-	// reviewed and approved: stop, start, cutover and cancel. They bring in no
-	// DDL, so a database's control groups may run them without being able to
+	// reviewed and approved: stop, start, cutover, cancel, release, revert and
+	// skip-revert. They bring in no new DDL, so a database's control groups may run them without being able to
 	// plan or apply. Write groups and operator groups still reach them. Every
 	// check that asks whether a request mutates uses Mutates, so this tier is
 	// treated as a write everywhere a control group is not configured.
@@ -64,10 +64,13 @@ var readPaths = map[string]bool{
 // controlPaths are the POST endpoints in the control tier. Each acts on an
 // existing apply named in the request, never on new DDL.
 var controlPaths = map[string]bool{
-	"/api/stop":    true,
-	"/api/start":   true,
-	"/api/cutover": true,
-	"/api/cancel":  true,
+	"/api/stop":        true,
+	"/api/start":       true,
+	"/api/cutover":     true,
+	"/api/cancel":      true,
+	"/api/release":     true,
+	"/api/revert":      true,
+	"/api/skip-revert": true,
 }
 
 // TierForRequest classifies an API request into the access tier it requires.

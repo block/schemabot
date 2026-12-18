@@ -57,7 +57,8 @@ type ForwardAuthConfig struct {
 
 	// ControlGroups are the per-database control groups (the union across
 	// every configured database's control_groups). Members are admitted to
-	// control-tier endpoints only: stop, start, cutover and cancel. As with
+	// control-tier endpoints only: stop, start, cutover, cancel, release,
+	// revert and skip-revert. As with
 	// OperatorGroups, the handler enforces the per-database scope once the
 	// apply resolves. Control members also get the read tier, so they can
 	// watch the change they control.

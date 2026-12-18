@@ -670,8 +670,8 @@ func TestForwardAuth_OperatorGroupsGetReadTier(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 }
 
-// A database's control group lets its members run stop, start, cutover and
-// cancel from the CLI, and watch the result, without being able to plan or
+// A database's control group lets its members run the control commands from
+// the CLI, and watch the result, without being able to plan or
 // apply. The handler then decides which databases the grant covers.
 func TestForwardAuth_ControlGroups(t *testing.T) {
 	cfg := auth.ForwardAuthConfig{
@@ -692,7 +692,10 @@ func TestForwardAuth_ControlGroups(t *testing.T) {
 		{"control member reads", http.MethodGet, "/api/status", "payments-control", http.StatusOK},
 		{"control member cannot plan", http.MethodPost, "/api/plan", "payments-control", http.StatusForbidden},
 		{"control member cannot apply", http.MethodPost, "/api/apply", "payments-control", http.StatusForbidden},
-		{"control member cannot revert", http.MethodPost, "/api/revert", "payments-control", http.StatusForbidden},
+		{"control member releases", http.MethodPost, "/api/release", "payments-control", http.StatusOK},
+		{"control member reverts", http.MethodPost, "/api/revert", "payments-control", http.StatusOK},
+		{"control member skips the revert", http.MethodPost, "/api/skip-revert", "payments-control", http.StatusOK},
+		{"control member cannot plan a rollback", http.MethodPost, "/api/rollback/plan", "payments-control", http.StatusForbidden},
 		{"operator member stops", http.MethodPost, "/api/stop", "payments-team", http.StatusOK},
 		{"write member stops", http.MethodPost, "/api/stop", "ops", http.StatusOK},
 		{"reader cannot stop", http.MethodPost, "/api/stop", "users", http.StatusForbidden},

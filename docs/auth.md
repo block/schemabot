@@ -229,7 +229,9 @@ databases:
 ```
 
 This enables command permissions: `myorg/db-admins` can operate any database,
-and `myorg/payments-operators` can operate `payments`.
+and `myorg/payments-operators` can operate `payments`. The control commands use
+the same check as apply; [Who can run control commands](#control-commands)
+compares this with the CLI and API.
 
 You can configure two separate checks:
 
@@ -729,8 +731,8 @@ permission levels, called **tiers** in configuration and logs:
 | Access | Operations |
 |---|---|
 | Read | List databases, pull live schemas, view stored plans, status, progress, logs, history, locks, and environment freezes |
-| Control | Stop or resume work, run a cutover, and cancel, all on a change that was already applied |
-| Write | Create plans, apply changes, everything in Control, revert, skip revert, roll back, acquire or release locks, set or lift environment freezes, change settings, run check or webhook maintenance, and inspect or converge SchemaBot's own storage schema |
+| Control | Stop or resume work, run a cutover, cancel, release a paused rollout, revert, and skip the revert, all on a change that was already applied |
+| Write | Create plans, apply changes, everything in Control, roll back, acquire or release locks, set or lift environment freezes, change settings, run check or webhook maintenance, and inspect or converge SchemaBot's own storage schema |
 
 Each level includes the ones above it.
 
@@ -746,8 +748,8 @@ restricted to one database. Per-database and per-environment permissions apply
 to writes under `forward_auth`.
 
 In the route rules, `GET` and `HEAD` requests are reads, as is `POST /api/pull`.
-`POST` to `/api/stop`, `/api/start`, `/api/cutover`, and `/api/cancel` is
-control. Other requests require write access by default.
+`POST` to `/api/stop`, `/api/start`, `/api/cutover`, `/api/cancel`,
+`/api/release`, `/api/revert`, and `/api/skip-revert` is control. Other requests require write access by default.
 
 `POST /api/storage/schema/plan` reads without changing anything, and still
 requires write access under that default. It reports the internal shape of
@@ -804,7 +806,7 @@ There are two details to account for:
 
 <a id="per-database-control"></a>
 
-### Let a team stop and start its own changes
+### Let a team control its own changes
 
 A team that cannot apply from the CLI may still need to stop its own schema
 change when it strains the database, or start it again later. Add the team's
@@ -817,15 +819,15 @@ databases:
     control_groups: [myorg/payments-oncall]
 ```
 
-Members can run `stop`, `start`, `cutover`, and `cancel` on `payments` changes in every
-environment the database has, and can read everything other readers can. They
-cannot plan, apply, revert, or roll back, and they cannot control another
-database's changes. Every change they control was already reviewed and
+Members can run every [control command](#control-commands) on `payments`
+changes in every environment the database has, and can read everything other
+readers can. They cannot plan, apply, or roll back, and they cannot control
+another database's changes. Every change they control was already reviewed and
 applied, so the grant needs no `operator_environments` entry.
 
 A group can be in both `operator_groups` and `control_groups`. It then plans
-and applies only in the `operator_environments`, and stops and starts the
-database's changes in every environment:
+and applies only in the `operator_environments`, and runs the control commands
+on the database's changes in every environment:
 
 ```yaml
 databases:
@@ -838,6 +840,35 @@ databases:
 The grant needs an identity the proxy verified. A request with
 caller-supplied identity headers, such as one through a port-forward, cannot
 use it. Configuring `control_groups` with another auth type is a startup error.
+
+<a id="control-commands"></a>
+
+### Who can run control commands
+
+The control commands act on a schema change that was already reviewed and
+applied: `stop`, `start`, `cutover`, `cancel`, `release` (let a rollout paused
+by a failed deployment go on), `revert`, and `skip-revert`. None of them brings
+in a change that was not reviewed. `rollback` plans a new change, so it is not
+a control command: it needs the same access as plan and apply.
+
+A control command reaches SchemaBot through a PR comment or through the CLI
+and API, and each path has its own check:
+
+| | PR comment | CLI and API |
+|---|---|---|
+| Identity checked | The comment author's GitHub account | The caller's identity from the server's `auth` settings |
+| Who may run it | Whoever may apply on the PR: `pr_command_authorization` admin teams and users, the repository's admins, and the database's `operator_teams` and `operator_users`. An App runs it only when the database lists it in `command_apps`. | Anyone with write access (`write_groups`, an OIDC admin group, a write token); a database's `operator_groups` in its `operator_environments`; a database's `control_groups` in every environment |
+| Which apply | One recorded on that PR, named by its apply ID | Any apply, named by its apply ID, checked against the database and environment it ran in |
+| With no check configured | With `pr_command_authorization` off, anyone who can comment on the PR | With `auth.type: none`, anyone who can reach the server |
+
+The PR path has no separate control level: a team that can stop a change on a
+PR can also apply there. The CLI and API path does, so a team can be allowed to
+control its database's changes without being allowed to plan or apply. See
+[Let a team control its own changes](#per-database-control).
+
+Configure the path your teams use, and both if they use both. A GitHub team
+in `operator_teams` grants nothing through the CLI, and a proxy group in
+`control_groups` grants nothing on a PR.
 
 <a id="calling-schemabot-as-a-service"></a>
 

@@ -1651,8 +1651,8 @@ type DatabaseConfig struct {
 	OperatorGroups []string `yaml:"operator_groups,omitempty"`
 
 	// ControlGroups are forwarded identity groups (see auth.forward_auth)
-	// whose members may run the control commands (stop, start, cutover and
-	// cancel) from the direct API/CLI against this database only, in every
+	// whose members may run the control commands (stop, start, cutover,
+	// cancel, release, revert and skip-revert) from the direct API/CLI against this database only, in every
 	// environment the database has. These commands act on an apply that was
 	// already reviewed and approved, so the grant carries no plan or apply
 	// access and needs no auth.forward_auth.operator_environments entry.
