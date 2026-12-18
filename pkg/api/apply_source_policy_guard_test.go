@@ -159,15 +159,19 @@ type packageScan struct {
 	// store.
 	applyCreators []string
 	functions     map[string]*ast.FuncDecl
+	// declarations counts the functions, methods, and interface methods
+	// declared under each name.
+	declarations map[string]int
 }
 
 func scanAPIPackage(t *testing.T) packageScan {
 	t.Helper()
-	scan := packageScan{references: map[string]map[string]bool{}, functions: map[string]*ast.FuncDecl{}}
+	scan := packageScan{references: map[string]map[string]bool{}, functions: map[string]*ast.FuncDecl{}, declarations: map[string]int{}}
 	for _, file := range parseNonTestGoFiles(t, ".") {
 		for _, fn := range functionsOf(file) {
 			scan.functions[fn.Name.Name] = fn
 		}
+		countDeclarations(scan.declarations, file)
 		for name, body := range bodiesOf(file) {
 			scan.record(name, body)
 		}
@@ -195,6 +199,24 @@ func (scan *packageScan) record(name string, body ast.Node) {
 	}
 }
 
+// countDeclarations adds to counts, by name, each function, method, and
+// interface method that file declares.
+func countDeclarations(counts map[string]int, file *ast.File) {
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.FuncDecl:
+			counts[n.Name.Name]++
+		case *ast.InterfaceType:
+			for _, field := range n.Methods.List {
+				for _, name := range field.Names {
+					counts[name.Name]++
+				}
+			}
+		}
+		return true
+	})
+}
+
 // mentionedName is the identifier node names, or the member it selects, and
 // empty for any other node.
 func mentionedName(node ast.Node) string {
@@ -211,11 +233,16 @@ func mentionedName(node ast.Node) string {
 // Source policy is evaluated in ExecuteApply, so a route handler that reaches
 // the code that stores an apply by any path that does not pass through
 // ExecuteApply would queue an apply for a plan whose source the server's config
-// no longer allows. The check follows calls by name inside this package, which
-// over-approximates, so it can fail on a path that does not exist but never
-// misses one that does.
+// no longer allows. The check follows calls by name inside this package. That
+// over-approximates, so it can fail on a path that does not exist. A name
+// collision can also make it under-approximate: another function or interface
+// method called ExecuteApply would be blocked like the real one, so the test
+// requires this package to declare exactly one. A method of that name declared
+// in another package and called from here is not caught.
 func TestNoRouteQueuesAnApplyWithoutSourcePolicy(t *testing.T) {
 	scan := scanAPIPackage(t)
+	require.Equal(t, 1, scan.declarations["ExecuteApply"],
+		"pkg/api must declare exactly one ExecuteApply: the scan blocks the name, so a second declaration would hide any path through it (AZ-14)")
 	require.NotEmpty(t, scan.handlers, "no route handlers found in apiRoutes; the table's shape changed")
 	require.Contains(t, scan.handlers, "handleApply", "POST /api/apply is no longer in the route table")
 
@@ -287,8 +314,79 @@ func routeHandlerNames(apiRoutes ast.Node) []string {
 	return names
 }
 
-// mayCreateApplyRow reports whether body calls a Create method on the apply
-// store, either on Applies() itself or on a variable assigned from it. Any other
+// applyStoreCreators classifies every ApplyStore method by whether it may insert
+// an apply row. TestApplyStoreMethodsAreClassified fails when the interface
+// gains a method this map does not list, so a new inserter under another name,
+// such as Upsert, cannot slip past mayCreateApplyRow.
+var applyStoreCreators = map[string]bool{
+	"Create": true, "CreateWithTasks": true, "CreateWithTasksAndOperations": true, "CreateWithGroupedOperations": true,
+	// AttachOperationWithTasks adds rows to an apply that already exists.
+	"AttachOperationWithTasks": false,
+	// These only read.
+	"Get": false, "GetByApplyIdentifier": false, "GetByIdempotencyKey": false, "GetByPlan": false,
+	"GetByLock": false, "GetByLockAndPendingPlan": false, "GetByDatabase": false, "GetLatestByDatabase": false,
+	"GetNextOnDeployment": false, "GetRecent": false, "CountRecentByState": false, "GetInProgress": false,
+	"GetUnsettled": false, "GetSupersededBy": false, "GetByPR": false, "ExistsForDatabaseHead": false,
+	"FindStuckPendingApplies": false, "FindNextApplyForStopReconciliation": false,
+	"FindNextApplyForOperationProjection": false, "FindMissingSummaryComment": false,
+	"FindTerminalWithInProgressCheck": false, "FindTerminalWithUnpublishedCheck": false,
+	"ListAppliesHeldByEndedOperation": false, "UnsettledWorkOnTarget": false, "CheckLease": false,
+	// These change an apply that already exists.
+	"Update": false, "UpdateDerivedState": false, "ClaimApplyByID": false, "Heartbeat": false, "ReleaseClaim": false,
+	"MarkStaleApplyRetryable": false, "SetRevertSkipped": false, "MarkSuperseded": false, "ExpireRetryable": false,
+	"SettleAppliesStoppedForEndedOperation": false, "ExpireRetryableOperations": false,
+	// These run a callback under a lock or election. A Create call inside the
+	// callback is in the caller's body, where the scan sees it.
+	"WithExclusiveTarget": false, "WithTargetHeld": false, "WithBranchReconcileElection": false,
+	"WithStorageRetentionElection": false,
+}
+
+// TestApplyStoreMethodsAreClassified keeps applyStoreCreators in step with the
+// ApplyStore interface.
+func TestApplyStoreMethodsAreClassified(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join("..", "storage", "storage.go"), nil, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	methods := interfaceMethods(file, "ApplyStore")
+	require.NotEmpty(t, methods, "ApplyStore not found in pkg/storage/storage.go")
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(applyStoreCreators)), methods,
+		"ApplyStore's methods changed. List each new method in applyStoreCreators, true if it may insert an apply row (AZ-14)")
+}
+
+// interfaceMethods returns the method names of the interface type called name
+// in file. An embedded interface is returned as "(embedded)", so a test that
+// compares the list fails instead of missing its methods.
+func interfaceMethods(file *ast.File, name string) []string {
+	var methods []string
+	ast.Inspect(file, func(node ast.Node) bool {
+		spec, ok := node.(*ast.TypeSpec)
+		if !ok || spec.Name.Name != name {
+			return true
+		}
+		if iface, ok := spec.Type.(*ast.InterfaceType); ok {
+			for _, field := range iface.Methods.List {
+				methods = append(methods, fieldNames(field)...)
+			}
+		}
+		return false
+	})
+	return methods
+}
+
+// fieldNames is the names a field declares, or "(embedded)" for an unnamed one.
+func fieldNames(field *ast.Field) []string {
+	if len(field.Names) == 0 {
+		return []string{"(embedded)"}
+	}
+	var names []string
+	for _, n := range field.Names {
+		names = append(names, n.Name)
+	}
+	return names
+}
+
+// mayCreateApplyRow reports whether body calls an ApplyStore method that may
+// insert an apply row (see applyStoreCreators), either on Applies() itself or
+// on a variable assigned from it. Any other
 // use of the store, such as passing it to a call or storing it in a field,
 // fails closed, because the scan cannot follow the store from there.
 func mayCreateApplyRow(body ast.Node) bool {
@@ -300,7 +398,7 @@ func mayCreateApplyRow(body ast.Node) bool {
 // applyStoreUses counts how a body uses the apply store.
 type applyStoreUses struct {
 	aliases map[string]bool // variables assigned from Applies()
-	creates bool            // a Create method is called on the store
+	creates bool            // a method that may insert an apply row is called on the store
 	escapes int             // Applies() calls neither called on nor assigned
 }
 
@@ -344,8 +442,8 @@ func (u *applyStoreUses) recordAliases(assign *ast.AssignStmt) {
 }
 
 // recordCall counts an Applies() call as an escape, and undoes that when the
-// call is the receiver of a method; a Create method on the store, or on an
-// alias of it, marks the body as a creator.
+// call is the receiver of a method; a method that may insert an apply row, on
+// the store or an alias of it, marks the body as a creator.
 func (u *applyStoreUses) recordCall(call *ast.CallExpr) {
 	if isAppliesCall(call) {
 		u.escapes++
@@ -359,7 +457,7 @@ func (u *applyStoreUses) recordCall(call *ast.CallExpr) {
 		u.escapes--
 	}
 	if onStore || u.isAlias(method.X) {
-		u.creates = u.creates || strings.HasPrefix(method.Sel.Name, "Create")
+		u.creates = u.creates || applyStoreCreators[method.Sel.Name]
 	}
 }
 
