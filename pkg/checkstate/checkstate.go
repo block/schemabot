@@ -322,7 +322,7 @@ func Diagnose(check *storage.Check, headSHA string, apply *storage.Apply, planEn
 			return Disposition{
 				Reason:   ReasonApplyOwnerUnknown,
 				Summary:  "An apply owns this check, but that apply could not be read from storage.",
-				Remedy:   "Find the apply for this database and environment with `sq schemabot status`. Until it is known, treat this row as blocking.",
+				Remedy:   "Find the apply for this database and environment with `schemabot status`. Until it is known, treat this row as blocking.",
 				Blocking: true,
 			}
 		}
@@ -564,7 +564,7 @@ func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead b
 		return Disposition{
 			Reason:         ReasonApplyRunning,
 			Summary:        "An apply is running against the commit the pull request is gated on.",
-			Remedy:         "Follow it with `sq schemabot status`. The gate clears when the apply settles.",
+			Remedy:         "Follow it with `schemabot status`. The gate clears when the apply settles.",
 			Blocking:       true,
 			SelfConverging: true,
 		}

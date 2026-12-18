@@ -1556,19 +1556,6 @@ func plannedShardCounts(shards []*apitypes.ShardPlanResponse) map[string]int {
 	return totals
 }
 
-// plannedShardCount counts the shards the plan actually covers, so a shard
-// list rendered against it states coverage over what was planned rather than
-// over slots that carried no plan.
-func plannedShardCount(shards []*apitypes.ShardPlanResponse) int {
-	total := 0
-	for _, sp := range shards {
-		if sp != nil {
-			total++
-		}
-	}
-	return total
-}
-
 // msgDeferCutoverAllDirect rejects --defer-cutover on a plan whose every
 // change the policy routes to direct execution: a direct statement has no
 // cutover to defer, so the flag is refused instead of silently ignored.
@@ -1619,24 +1606,31 @@ func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChange
 				continue
 			}
 			direct = append(direct, templates.DirectChangeData{
-				Table:  t.TableName,
-				Reason: t.ModeReason,
+				Namespace: sc.Namespace,
+				Table:     t.TableName,
+				Reason:    t.ModeReason,
 			})
 		}
 	}
+	// A plan whose direct changes span several namespaces names each table
+	// with its namespace, as its blocked changes do, so two tables that share
+	// a name read apart.
+	qualifyModeTables(direct)
 	return direct
 }
 
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by
-// (table, reason) so a change present on several shards lists them together
-// rather than repeating. Returns nil when the plan carries no per-shard
-// changes (the non-sharded path uses the namespace-level view instead).
+// (namespace, table, reason) so a change present on several shards of one
+// namespace lists them together rather than repeating, and counts each
+// group's shards against its own namespace's, as the unsafe disclosure does.
+// Returns nil when the plan carries no per-shard changes (the non-sharded
+// path uses the namespace-level view instead).
 func shardedDirectChanges(shards []*apitypes.ShardPlanResponse) []templates.DirectChangeData {
 	if len(shards) == 0 {
 		return nil
 	}
-	total := plannedShardCount(shards)
-	type key struct{ table, reason string }
+	totals := plannedShardCounts(shards)
+	type key struct{ namespace, table, reason string }
 	var order []key
 	byKey := make(map[key]*templates.DirectChangeData)
 	for _, sp := range shards {
@@ -1647,10 +1641,10 @@ func shardedDirectChanges(shards []*apitypes.ShardPlanResponse) []templates.Dire
 			if !t.DirectExecution() {
 				continue
 			}
-			k := key{table: t.TableName, reason: t.ModeReason}
+			k := key{namespace: sp.Namespace, table: t.TableName, reason: t.ModeReason}
 			dc := byKey[k]
 			if dc == nil {
-				dc = &templates.DirectChangeData{Table: t.TableName, Reason: t.ModeReason, TotalShards: total}
+				dc = &templates.DirectChangeData{Namespace: sp.Namespace, Table: t.TableName, Reason: t.ModeReason, TotalShards: totals[sp.Namespace]}
 				byKey[k] = dc
 				order = append(order, k)
 			}

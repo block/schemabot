@@ -222,10 +222,7 @@ func TestE2EApplyConfirmRefusedByAFreezeEditsNoComment(t *testing.T) {
 	seedPendingConfirmation(t, svc, dbName, "plan-pending-"+dbName, "staging")
 	freezeDatabase(t, svc, dbName, "staging", "incident 47")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": confirmEnvironmentUsersSQL},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	edits := recordCommentEdits(mux, result, http.StatusOK)

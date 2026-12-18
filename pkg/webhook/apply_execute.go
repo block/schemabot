@@ -31,7 +31,7 @@ type autoApplyComment struct {
 }
 
 // executeApply re-plans for drift detection and executes the apply. This is the shared
-// execution core used by both handleApplyConfirmCommand and handleApplyCommand.
+// execution core used by both applyConfirmCommandCore and applyCommandCore.
 //
 // When storedPlan is non-nil (auto-confirm path), the re-plan DDL is compared against it.
 // If the DDL differs, execution is downgraded to manual confirmation — a plan comment is

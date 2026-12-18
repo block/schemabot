@@ -4139,8 +4139,9 @@ CREATE TABLE `write_audit_events` (
   COLLATE utf8mb4_0900_ai_ci;
 ```
 
-💡 **Lint Warnings**: 1 advisory finding
+💡 **Lint Warnings**: 2 advisory findings
 1. `audit_events` in all 8 schemas: Character set `utf8mb3` given for column `user_agent` is not allowed
+2. `write_audit_events` in all 8 schemas: Character set `utf8mb3` given for column `user_agent` is not allowed
 
 📋 **Plan**: **10** tables to create · rolling out to all 5 targets
 
@@ -4177,7 +4178,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `carts`
-    ADD COLUMN `gift_note` varchar(255) NULL;
+    ADD COLUMN `gift_note` varchar(255) CHARACTER SET utf8 NULL;
 ```
 
 ### 2 of 6 targets
@@ -4233,6 +4234,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `estimates`
+    DROP INDEX `estimates_series`,
     DROP COLUMN `held_version`,
     ADD COLUMN `series_id` varchar(64) NULL;
 ```
@@ -4250,7 +4252,8 @@ ALTER TABLE `estimates`
 
 ▶️ **To apply**:
 1. Deploy application code that no longer reads from or writes to any dropped columns.
-2. Add `--allow-unsafe` to confirm 3 unsafe changes on `estimates`:
+2. Make any dropped indexes invisible, then verify application queries no longer rely on them for safe performance.
+3. Add `--allow-unsafe` to confirm 3 unsafe changes on `estimates`:
    ```
    schemabot apply -e production
    ```
@@ -10488,6 +10491,48 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="rollback-plan-a-dropped-table-comes-back-empty"></a><strong>Rollback Plan (A Dropped Table Comes Back Empty)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+**Rolling back `apply-8c2f4e1a` restores these tables from quarantine with their rows, before it runs anything else:**
+
+- `testapp.refunds` (`drop-7d3e9f`) · ~48.2k rows · ~9.4 MB · kept until 2026-03-22 09:30 UTC
+
+⚠️ **These dropped tables come back empty, without their rows:**
+
+- `testapp.audit_log`: its copy in quarantine was dropped
+
+```sql
+CREATE TABLE `audit_log` (
+    `id` bigint NOT NULL,
+    `event` varchar(64) NOT NULL,
+    PRIMARY KEY(`id`)
+);
+```
+
+📋 **Plan**: **1** table to create
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="rollback-confirm-tables-restored"></a><strong>Rollback Confirm: Tables Restored</strong></summary>
 
 
@@ -10602,12 +10647,12 @@ DROP TABLE `audit_log`;
 
 **🚨 To proceed with these destructive changes**:
 1. Deploy application code that no longer reads from or writes to the dropped table.
-2. Add `--allow-unsafe` to confirm 1 unsafe change on `audit_log`:
+2. Post this command to confirm 1 unsafe change on `audit_log`:
    ```
-   schemabot rollback-confirm -e staging
+   schemabot rollback-confirm -e staging --allow-unsafe
    ```
 
-The lock still pins this rollback plan, so the command above, with `--allow-unsafe`, confirms it.
+The lock still pins this rollback plan, so the command above confirms the plan shown here.
 
 To cancel, comment:
 ```
@@ -12896,6 +12941,40 @@ schemabot stop apply-a1b2c3d4e5f6 -e production
 ```
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
+
+</details>
+
+<details>
+<summary><a name="multitarget-rollout-stopped-one-deployment"></a><strong>Multi-target Rollout Stopped (One Deployment)</strong></summary>
+
+
+## Schema Change Status — Production
+
+**Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @aparajon at 2026-03-15 14:10:00 UTC*
+
+⏹️ Rolling out: 1 of 3 targets done, 2 stopped
+
+**`orders`**: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 55.00%
+
+```sql
+ALTER TABLE `orders`
+    ADD COLUMN `source` varchar(32) DEFAULT NULL;
+```
+- Rows: 132,000 / 240,000
+- Targets: 3 (2 stopped, 1 complete)
+  - ✓ `payments-001`: 80,000 rows
+  - ○ `payments-002`: stopped at 40.00% · 32,000 / 80,000 rows
+  - ○ `payments-003`: stopped at 25.00% · 20,000 / 80,000 rows
+
+
+---
+
+Paused — to resume from where it stopped:
+```
+schemabot start apply-a1b2c3d4e5f6 -e production
+```
 
 </details>
 

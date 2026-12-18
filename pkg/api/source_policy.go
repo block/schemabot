@@ -52,6 +52,9 @@ type PlanSourcePolicyRequest struct {
 // AuthorizePlanSource verifies that a trusted GitHub PR source is allowed to
 // manage the requested database. Direct operator/API paths skip this helper at
 // the caller because they do not have SchemaBot-discovered source metadata.
+//
+// Keep in sync with AZ-14 in docs/invariants.md: every request that queues an
+// apply reaches this check through Service.ExecuteApply.
 func (c *ServerConfig) AuthorizePlanSource(req PlanSourcePolicyRequest) error {
 	if c == nil {
 		return &SourcePolicyError{

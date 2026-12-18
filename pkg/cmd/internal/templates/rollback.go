@@ -70,6 +70,19 @@ func WriteRollbackRestores(plan *apitypes.PlanResponse, sourceApplyID string) {
 	writeRollbackRestoreItems(plan.RollbackRestores)
 }
 
+// WriteRollbackEmptyTables names the dropped tables a rollback plan creates
+// again without their rows (apitypes.PlanResponse.RollbackEmptyTables), and
+// why, or prints nothing when there are none.
+func WriteRollbackEmptyTables(plan *apitypes.PlanResponse) {
+	if len(plan.RollbackEmptyTables) == 0 {
+		return
+	}
+	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackEmptyTables)
+	for _, table := range plan.RollbackEmptyTables {
+		fmt.Printf("  - %s\n", presentation.RollbackEmptyTableItem(ui.StripControlText(table.Namespace+"."+table.Table), table))
+	}
+}
+
 // WriteStoredRollbackRestores lists the tables a stored rollback plan
 // restores from quarantine, or prints nothing when there are none. A stored
 // plan does not name the apply it rolls back, so the heading names the plan.

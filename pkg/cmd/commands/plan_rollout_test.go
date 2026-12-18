@@ -1272,3 +1272,50 @@ func TestPlanResponse_RolloutUnsafeChangesCountEverySchemaTheRolloutChanges(t *t
 	out := stripAnsi(captureStdout(func() { templates.WriteUnsafeChangesBlocked(unsafe, nil) }))
 	assert.Contains(t, out, "legacy in all 12 schemas: drops a table", "%s", out)
 }
+
+// A Vitess rollout drops a table in two keyspaces and removes a VSchema entry
+// in one. The table drops name their keyspace, but the VSchema finding names
+// its keyspace through its file, so it carries no namespace of its own and
+// its line names the keyspace once.
+func TestPlanResponse_RolloutUnsafeChangesLeaveVSchemaFindingsUnscoped(t *testing.T) {
+	dropIn := func(namespace string) *apitypes.SchemaChangeResponse {
+		return &apitypes.SchemaChangeResponse{
+			Namespace: namespace,
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "legacy", Namespace: namespace, DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true, UnsafeReason: "drops a table",
+			}},
+		}
+	}
+	commerce := dropIn("commerce")
+	commerce.Metadata = map[string]string{
+		apitypes.VSchemaChangedMetadataKey:   "true",
+		apitypes.VSchemaDeletionsMetadataKey: "{corrupt",
+	}
+	changes := []*apitypes.SchemaChangeResponse{commerce, dropIn("customer")}
+	plan := &apitypes.PlanResponse{
+		DatabaseType: "vitess",
+		Changes:      changes,
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members: 1,
+			Groups:  []*apitypes.PlanMemberGroupResponse{{Members: paymentsTargets(1, 1), Primary: true, Changes: changes}},
+		},
+	}
+
+	unsafe := plan.RolloutUnsafeChanges()
+	require.Len(t, unsafe, 3)
+	var vschema []apitypes.UnsafeChange
+	for _, c := range unsafe {
+		if c.ChangeType == apitypes.VSchemaChangeType {
+			vschema = append(vschema, c)
+			continue
+		}
+		assert.Equal(t, 2, c.PlanNamespaces, "the drop in %s counts both keyspaces", c.Namespace)
+	}
+	require.Len(t, vschema, 1)
+	assert.Equal(t, "commerce/vschema.json", vschema[0].Table)
+	assert.Empty(t, vschema[0].Namespace, "the VSchema file already names its keyspace")
+	assert.Zero(t, vschema[0].PlanNamespaces)
+	out := stripAnsi(captureStdout(func() { templates.WriteUnsafeChangesBlocked(unsafe, nil) }))
+	assert.Contains(t, out, "commerce/vschema.json: VSchema deletions", "%s", out)
+	assert.NotContains(t, out, "commerce/vschema.json in", "%s", out)
+}
