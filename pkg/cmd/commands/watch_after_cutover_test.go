@@ -38,7 +38,7 @@ func TestWatchAfterCutover_RefusedCutoverReportsWhyItDidNotRun(t *testing.T) {
 	require.Error(t, err)
 	message, ok := usermsg.Of(err)
 	require.True(t, ok, "the failure must carry its own operator message")
-	assert.Equal(t, "cutover did not run: the cutover was refused: a replica is lagging. To try again, run 'schemabot cutover "+scriptedApplyID+" -e staging'.", message)
+	assert.Equal(t, "cutover request failed: the cutover was refused: a replica is lagging. To try again, run 'schemabot cutover "+scriptedApplyID+" -e staging'.", message)
 	assert.NotContains(t, out, "To run the cutover for")
 }
 
@@ -104,4 +104,45 @@ func TestWatchAfterCutover_AnotherOperatorsRefusalIsNotThisCutovers(t *testing.T
 
 	require.NoError(t, err)
 	assert.Len(t, *waits, 3, "the watch keeps following its own cutover past the other refusal")
+}
+
+// A failed request already stored before this cutover was asked for belongs
+// to an earlier cutover, even when the first poll reads it before the new
+// request is armed. The watch keeps following its own cutover.
+func TestWatchAfterCutover_RefusalStoredBeforeTheRequestIsNotThisCutovers(t *testing.T) {
+	waiting, cutting := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.CuttingOver
+	earlier := func() *apitypes.ProgressResponse {
+		return withFailedCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting), 1, "a replica is lagging")
+	}
+	poller, waits := scriptedPoller(t,
+		pollStep{progress: earlier()},
+		pollStep{progress: twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting)},
+		pollStep{state: state.Apply.Completed},
+	)
+
+	var err error
+	captureOutput(t, func() {
+		err = watchAfterCutover(poller, earlier())
+	})
+
+	require.NoError(t, err)
+	assert.Len(t, *waits, 2, "the watch follows its cutover past the earlier refusal")
+}
+
+// A failed request is a refusal only once the apply is back to waiting for
+// cutover. While the apply is still cutting over, the watch keeps following.
+func TestWatchAfterCutover_FailedRequestWhileCuttingOverIsNotARefusal(t *testing.T) {
+	waiting, cutting := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.CuttingOver
+	poller, waits := scriptedPoller(t,
+		pollStep{progress: withFailedCutoverRequest(twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting), 1, "a replica is lagging")},
+		pollStep{state: state.Apply.Completed},
+	)
+
+	var err error
+	captureOutput(t, func() {
+		err = watchAfterCutover(poller, nil)
+	})
+
+	require.NoError(t, err)
+	assert.Len(t, *waits, 1, "the watch keeps following the cutover in progress")
 }

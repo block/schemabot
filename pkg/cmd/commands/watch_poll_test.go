@@ -255,6 +255,18 @@ func withCutoverRequest(progress *apitypes.ProgressResponse, status storage.Cont
 	return progress
 }
 
+// withFailedCutoverRequest records the apply's latest cutover request on
+// progress as failed at revision, with the server's reason.
+func withFailedCutoverRequest(progress *apitypes.ProgressResponse, revision int64, reason string) *apitypes.ProgressResponse {
+	progress.ControlRequests = []apitypes.ControlRequestOutcome{{
+		Operation:    string(storage.ControlOperationCutover),
+		Status:       string(storage.ControlRequestFailed),
+		Revision:     revision,
+		ErrorMessage: reason,
+	}}
+	return progress
+}
+
 // deferredApply is an apply started with --defer-cutover in applyState whose
 // progress names no deployment.
 func deferredApply(applyState string) *apitypes.ProgressResponse {
