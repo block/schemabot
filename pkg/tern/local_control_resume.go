@@ -952,7 +952,10 @@ type replanResult struct {
 // the drive to read as the apply's verdict. A task whose change landed but
 // whose engine accepted work the resume must reattach to
 // (taskReattachesToAcceptedWork) is not settled either: it stays active as
-// stored, and engine progress decides its outcome. Used by the resume paths that pick
+// stored, and engine progress decides its outcome. A task whose table the
+// re-plan finds drifted from its reviewed DDL is refused, unless that same
+// accepted work exists for it: then it stays active with its reviewed DDL
+// (keepRefusedTaskForAcceptedWork). Used by the resume paths that pick
 // up an apply whose tables may have completed before a stop or crash.
 func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, plan *storage.Plan) (*replanResult, error) {
 	replanOut, err := c.planWithEngine(ctx, &ternv1.PlanRequest{
@@ -1078,7 +1081,15 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 			// that overwriting task.DDL would silently apply.
 			ddl, landed, err := c.verifyReplannedTaskDDL(task, replanned, tasks)
 			if err != nil {
-				return nil, err
+				keep, keepErr := c.keepRefusedTaskForAcceptedWork(ctx, task, err)
+				if keepErr != nil {
+					return nil, keepErr
+				}
+				if !keep {
+					return nil, err
+				}
+				activeTasks = append(activeTasks, task)
+				continue
 			}
 			if landed && !replanKeyedByTaskShard(task, replanKey) {
 				// The unit's statements are the namespace's, not the shard's:
@@ -1205,6 +1216,33 @@ func (c *LocalClient) taskReattachesToAcceptedWork(ctx context.Context, task *st
 func (c *LocalClient) keepAcceptedWorkTaskActive(task *storage.Task) {
 	c.logger.Info("keeping task active through resume re-plan although the re-plan finds its change landed: its stored resume state records a deploy request, so the resume reattaches to it and engine progress decides its terminal state",
 		task.LogAttrs()...)
+}
+
+// keepRefusedTaskForAcceptedWork decides whether a task the resume re-plan
+// verification refused permanently, because the live schema no longer matches
+// what the task was reviewed with, stays active instead of failing the resume.
+// It does when taskReattachesToAcceptedWork holds for it: the engine accepted
+// the reviewed DDL and the work keeps running outside SchemaBot, so refusing
+// would fail the apply and abandon it with nothing tracking it. The task keeps
+// its reviewed DDL, so the resume reattaches to the stored work and never runs
+// the re-planned statement, and engine progress decides the task's outcome.
+// A refusal that is not permanent is left to the caller, which pauses the
+// apply for retry. A resume state that cannot be read is an error, as in the
+// settlement decisions.
+func (c *LocalClient) keepRefusedTaskForAcceptedWork(ctx context.Context, task *storage.Task, refusal error) (bool, error) {
+	if engine.IsRetryable(refusal) {
+		return false, nil
+	}
+	reattach, err := c.taskReattachesToAcceptedWork(ctx, task)
+	if err != nil {
+		return false, err
+	}
+	if !reattach {
+		return false, nil
+	}
+	c.logger.Warn("keeping task active through resume re-plan although the re-plan refuses it: its stored resume state records a deploy request, so the resume reattaches to it with the reviewed DDL and engine progress decides its terminal state",
+		append(task.LogAttrs(), "refusal", refusal.Error())...)
+	return true, nil
 }
 
 // applyInRevertPhase reports whether the apply dwells in an engine-monitored
