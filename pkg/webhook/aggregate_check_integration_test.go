@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path"
 	"strconv"
@@ -21,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -40,12 +39,7 @@ func TestE2EAggregateCheck(t *testing.T) {
 	dbName := "webhook_aggregate_check"
 	svc := setupE2EServiceMultiEnv(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -140,8 +134,7 @@ func TestE2EAggregateCheckStaleCleanup(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	// PR info with new HEAD SHA
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
@@ -325,12 +318,7 @@ func TestE2ENewHeadPlanPreservesInProgressApplyOwnership(t *testing.T) {
 	// Fake GitHub now serves the newer PR commit and schema files. Auto-plan
 	// produces a plan result for the new commit, but the running apply keeps
 	// ownership of the stored check state.
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -432,12 +420,7 @@ func TestE2EAggregateCheckStaleCleanupBlocksStartedApply(t *testing.T) {
 		Conclusion:   "",
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
@@ -591,12 +574,7 @@ func TestE2EPassingAggregateOnNonSchemaPR(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging", "production"})
 
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 
 			// PR info
 			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
@@ -661,7 +639,7 @@ func TestE2EPassingAggregateOnNonSchemaPR(t *testing.T) {
 				}, Truncated: new(false)})
 			})
 			mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/claude-link-blob", func(w http.ResponseWriter, _ *http.Request) {
-				_ = json.NewEncoder(w).Encode(gh.Blob{Content: new("AGENTS.md"), Encoding: new("utf-8")})
+				_ = json.NewEncoder(w).Encode(gh.Blob{Content: "AGENTS.md", Encoding: new("utf-8")})
 			})
 
 			// Capture check runs
@@ -722,12 +700,7 @@ func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 		},
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
@@ -800,12 +773,7 @@ func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 func TestE2ECheckRunRerequestReplansCurrentPR(t *testing.T) {
 	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging"})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
@@ -866,12 +834,7 @@ func TestE2ECheckRunRerequestReplansCurrentPR(t *testing.T) {
 func TestE2ECheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging"})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	var fileListCalls atomic.Int64
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
@@ -924,12 +887,7 @@ func TestE2ECheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 func TestE2EPassingAggregateSynchronizeUpdatesNewSHA(t *testing.T) {
 	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging"})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	var currentHead atomic.Value
 	currentHead.Store("sha1aaa")
@@ -1038,12 +996,7 @@ func TestE2EAggregateUpdateSkipsStaleHeadSHA(t *testing.T) {
 		Conclusion:   checkConclusionActionRequired,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	// GitHub reports that the PR is now on a newer commit.
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
@@ -1126,8 +1079,7 @@ func TestE2EDisabledRepoChecksSkipAggregatePublishing(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	})
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	h := newE2EHandler(t, svc, client)
 	installClient := ghclient.NewInstallationClient(client, h.logger)
 
@@ -1155,12 +1107,7 @@ func TestE2EPassingAggregateRequiresGitHubHeadVerification(t *testing.T) {
 	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging"})
 	ctx := t.Context()
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	// The helper cannot verify the PR head because GitHub is unavailable.
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
@@ -1199,12 +1146,7 @@ func TestE2EPassingAggregateRequiresGitHubHeadVerification(t *testing.T) {
 func TestE2EPassingAggregateOnSQLWithoutSchemabotYAML(t *testing.T) {
 	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging"})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	// PR info
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
@@ -1282,12 +1224,7 @@ func TestE2EPassingAggregateWithoutAllowedEnvs(t *testing.T) {
 	dbName := "webhook_no_aggregate"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	// PR info
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
@@ -1365,8 +1302,7 @@ func TestE2EFailingAggregateOnPlanError(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	// schemabot.yaml references a database not configured on the server
 	schemabotConfig := "database: unconfigured-db\ntype: mysql\n"
@@ -1422,12 +1358,7 @@ func TestE2EFailingAggregateSanitizesErrorSummary(t *testing.T) {
 	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging"})
 	ctx := t.Context()
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "abc123")
 
 	h := newE2EHandler(t, svc, client)
@@ -1520,11 +1451,7 @@ func TestE2EAggregateBlockedStateSurvivesRecompute(t *testing.T) {
 		Conclusion:   checkConclusionSuccess,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "abc123")
 
 	h := newE2EHandler(t, svc, client)
@@ -1588,11 +1515,7 @@ func TestE2EAggregateReportsFailedApplyFromEarlierCommit(t *testing.T) {
 		Status:       checkStatusInProgress,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 
 	h := newE2EHandler(t, svc, client)
@@ -1646,11 +1569,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 	dbName := "webhook_manual_plan_after_failed_apply"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 
 	h := newE2EHandler(t, svc, client)
@@ -1795,11 +1714,7 @@ func TestE2EAggregateStaleCommitRowsHoldAggregateOpen(t *testing.T) {
 		Conclusion:   checkConclusionSuccess,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
 
 	h := newE2EHandler(t, svc, client)
@@ -1865,11 +1780,7 @@ func TestE2EAggregateBlockClearedByReplan(t *testing.T) {
 
 	// The new commit restores the config: discovery now finds schema files and
 	// a valid schemabot.yaml at the PR HEAD ("abc123").
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{

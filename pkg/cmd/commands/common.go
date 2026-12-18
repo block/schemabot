@@ -941,7 +941,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 	}
 
 	applyID := applyResult.ApplyID
-	if applyID == "" && len(applyResult.Restored) > 0 {
+	if applyResult.RestoredOnly {
 		return "", writeRestoredOnly(applyResult, database, environment, format)
 	}
 
@@ -1000,11 +1000,12 @@ func stoppedBeforeSubmit(ctx context.Context, operation string) error {
 type notSubmittedError struct{ err error }
 
 // writeRestoredOnly reports a rollback that restored its tables from
-// quarantine and had nothing else to run, so the server stored no apply to
-// watch.
+// quarantine and had nothing else to run, so the server stored its apply
+// already completed, with nothing to watch.
 func writeRestoredOnly(applyResult *apitypes.ApplyResponse, database, environment string, format OutputFormat) error {
 	if format == OutputFormatJSON {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"apply_id":    applyResult.ApplyID,
 			"database":    database,
 			"environment": environment,
 			"restored":    applyResult.Restored,
