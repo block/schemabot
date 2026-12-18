@@ -6,25 +6,44 @@
 schemabot aws create
 ```
 
-It asks which database to use, MySQL or PostgreSQL, shows what it is about to create, and takes about fifteen minutes. Then it connects GitHub: your browser opens to create a GitHub App, and SchemaBot plans a demo pull request.
+It signs you in to AWS if you are not (with `aws sso login`, or `aws login` for a profile without SSO), asks which database to use, MySQL or PostgreSQL, and shows the account, the region and everything it is about to create with what it costs. Nothing happens until you say yes. It takes about fifteen minutes. Then it connects GitHub: your browser opens to create a GitHub App, and SchemaBot plans a demo pull request.
 
 ```
-AWS account 123456789012 as arn:aws:iam::123456789012:user/alex, region us-west-2
+  SchemaBot  ›  aws create
 
-schemabot creates, in us-west-2:
-  - SchemaBot (ghcr.io/block/schemabot:v0.1.92) on ECS Express Mode, with an HTTPS URL
-  - a PostgreSQL server on RDS (db.t4g.micro) for SchemaBot's state and the shop sample
-  - secrets, IAM roles and logs, and the S3 bucket schemabot-tfstate-123456789012-us-west-2 for the Terraform state
-Then it connects a GitHub App: your browser opens to create and install it, and it opens a demo pull request.
-It costs about $50 a month. `schemabot aws destroy` deletes it.
+  ✓ Account   1234-5678-9012  acme-dev
+              as assumed-role/Admin/alex
+  ✓ Region    us-west-2  from AWS profile default · --region changes it
 
-Create it? [y/N]: y
-...
-SchemaBot is running at https://sc-0a1b2c3d.ecs.us-west-2.on.aws
-The CLI profile "aws" holds its URL and an API token, and is your default profile.
+  ╭─ Creates ────────────────────────────────────────────────────────────╮
+  │                                                                      │
+  │  + SchemaBot server     ECS Express, 0.25 vCPU, 512 MiB       $7/mo  │
+  │  + Load balancer        the server's public HTTPS URL        $27/mo  │
+  │  + PostgreSQL database  RDS db.t4g.micro, 20 GB              $14/mo  │
+  │  + Secrets, IAM roles   config, database password, API token  $1/mo  │
+  │  + Logs and state       CloudWatch logs, an S3 state bucket     <$1  │
+  │  → GitHub App           you create it in your browser next     free  │
+  │                                                                      │
+  │  Cost    ≈ $0.07 an hour · ≈ $50 a month                             │
+  │          on-demand prices, billed to this account                    │
+  │  Image   ghcr.io/block/schemabot:v0.1.92                             │
+  │  Undo    schemabot aws destroy                                       │
+  │                                                                      │
+  ╰──────────────────────────────────────────────────────────────────────╯
 
-Try it:
-  schemabot databases
+  Create it in 1234-5678-9012 (acme-dev), us-west-2? [y/N]: y
+
+  ✓ Prepare Terraform                      9s  created the state bucket
+  ✓ Create SchemaBot and its database  11m42s
+  ✓ Load the shop sample                  48s
+  ✓ Connect this CLI                       1s  profile aws
+  ✓ Wait for SchemaBot to answer          20s
+
+  ✓ SchemaBot is running  https://sc-0a1b2c3d.ecs.us-west-2.on.aws
+    The CLI profile "aws" holds its URL and an API token, and is your default profile.
+
+  Try it
+    schemabot databases
 
 Connecting GitHub.
 Creating GitHub App schemabot-alex. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.
@@ -34,8 +53,13 @@ Created GitHub App schemabot-alex. Passing it to SchemaBot...
 Opened https://github.com/alex/schemabot-test/pull/1, which adds a note column to orders. Waiting for SchemaBot's plan...
 SchemaBot planned the change: https://github.com/alex/schemabot-test/pull/1
 Comment `schemabot apply -e staging` on the pull request to apply it.
-Terraform folder: /Users/alex/.schemabot/aws/schemabot
+
+  Terraform folder: /Users/alex/.schemabot/aws/schemabot
 ```
+
+While it runs, each step shows how long it has taken, and the Terraform step shows how many resources are done and which one it is waiting on. Terraform's own output goes to `create.log` in the Terraform folder. `ctrl+c` stops safely: Terraform finishes the calls it started and releases its state lock, and `create` picks up from there the next time.
+
+The cost is an estimate at on-demand prices for the defaults; traffic adds a little, and AWS bills your account directly.
 
 Pass `--type mysql` or `--type postgres` and `--yes` to run it without questions, and `--region` to pick a region other than your AWS config's. `--no-github` skips the GitHub step and prints the webhook URL instead; a later `create` connects GitHub then.
 
