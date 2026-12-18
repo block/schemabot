@@ -49,6 +49,30 @@ func cancelledBeforeStart(f apitypes.Freeze) bool {
 	return f.LiftedAt != nil && f.LiftedAt.Before(f.StartsAt)
 }
 
+// endedOnSchedule reports a freeze whose window closed at its planned end
+// with no one lifting it. Before its start it reads the same way from the
+// server, so only the clock tells the two apart.
+func endedOnSchedule(f apitypes.Freeze) bool {
+	return !f.InEffect && f.LiftedAt == nil && f.EndsAt != nil && !f.EndsAt.After(ui.NowFunc())
+}
+
+// freezeState is the word after a freeze's kind that says where it stands:
+// cancelled, lifted, in effect or ended. A freeze that has not started yet
+// has none.
+func freezeState(f apitypes.Freeze) string {
+	switch {
+	case cancelledBeforeStart(f):
+		return ", cancelled"
+	case f.LiftedAt != nil:
+		return ", lifted"
+	case f.InEffect:
+		return ", in effect"
+	case endedOnSchedule(f):
+		return ", ended"
+	}
+	return ""
+}
+
 // freezeWindowEnd is where a freeze's window actually ended: when it was
 // lifted before its planned end, the lift; otherwise its planned end. A
 // freeze cancelled before it started keeps its planned window and says so.
@@ -172,16 +196,7 @@ func WriteFreezeOverrideUsed(overrideID, environment string) {
 // writeFreezeRows prints one freeze under a heading. detail adds the fields
 // a listing leaves out.
 func writeFreezeRows(f apitypes.Freeze, heading string, detail bool) {
-	status := ""
-	switch {
-	case cancelledBeforeStart(f):
-		status = ", cancelled"
-	case f.LiftedAt != nil:
-		status = ", lifted"
-	case f.InEffect:
-		status = ", in effect"
-	}
-	fmt.Printf("%s%s  %s (%s%s)\n", heading, ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Environment), freezeKind(f.Kind), status)
+	fmt.Printf("%s%s  %s (%s%s)\n", heading, ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Environment), freezeKind(f.Kind), freezeState(f))
 	row := func(label, value string) { fmt.Printf("     %-10s %s\n", label+":", value) }
 	row("Scope", freezeScope(f))
 	row("Window", freezeTime(f.StartsAt)+" "+freezeWindowEnd(f))
