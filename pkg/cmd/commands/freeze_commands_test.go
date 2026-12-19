@@ -71,7 +71,7 @@ func TestFreezeCreateCmdPrintsTheFreezeAndSendsItsFlags(t *testing.T) {
 	f.Deployments, f.Databases, f.Running = []string{"payments"}, []string{"orders", "games"}, "stop"
 	f.StopSweep = &apitypes.FreezeStopSweep{
 		Stopped:    []string{"apply-111", "apply-222"},
-		NotStopped: []apitypes.FreezeUnstoppedApply{{ApplyID: "apply-333", Reason: "stop is not supported for this schema change; use cancel to permanently cancel it"}},
+		NotStopped: []apitypes.FreezeUnstoppedApply{{ApplyID: "apply-333", Reason: "stop is not supported for this schema change. Use cancel to permanently cancel it"}},
 	}
 	api := &freezeAPI{status: http.StatusCreated, reply: f}
 	endpoint := api.start(t)
@@ -94,7 +94,7 @@ func TestFreezeCreateCmdPrintsTheFreezeAndSendsItsFlags(t *testing.T) {
 	assert.Contains(t, out, "Running applies: stop\n")
 	assert.Contains(t, out, "Stop requested:  apply-111, apply-222\n")
 	assert.Contains(t, out, "Confirm each one has stopped with 'schemabot status <apply-id>'.\n")
-	assert.Contains(t, out, "Not stopped:     apply-333 keeps running: stop is not supported for this schema change; use cancel to permanently cancel it\n")
+	assert.Contains(t, out, "Not stopped:     apply-333 keeps running: stop is not supported for this schema change. Use cancel to permanently cancel it\n")
 	assert.NotContains(t, out, "schemabot stop")
 	assert.Equal(t, http.MethodPost, api.method)
 	assert.Equal(t, "/api/freezes", api.path)
@@ -153,7 +153,7 @@ func TestFreezeCreateCmdReportsOnlyUnstoppedApplies(t *testing.T) {
 	f := freezeFixture()
 	f.Running, f.InEffect = "stop", true
 	f.StopSweep = &apitypes.FreezeStopSweep{Stopped: []string{}, NotStopped: []apitypes.FreezeUnstoppedApply{
-		{ApplyID: "apply-333", Reason: "stop is not supported for this schema change; use cancel to permanently cancel it"},
+		{ApplyID: "apply-333", Reason: "stop is not supported for this schema change. Use cancel to permanently cancel it"},
 	}}
 	api := &freezeAPI{status: http.StatusCreated, reply: f}
 	endpoint := api.start(t)
@@ -286,6 +286,28 @@ func TestFreezeShowCmdPrintsDetail(t *testing.T) {
 	assert.Contains(t, out, "Running:   continue (applies already running in scope)\n")
 	assert.Contains(t, out, "Source:    manual\n")
 	assert.Contains(t, out, "External:  INC-42\n")
+}
+
+// An on-call engineer checks whether a planned freeze is over before applying
+// a hotfix. The heading says so in words, so they need not compare the window
+// against the clock: the same freeze reads (planned) before its window and
+// (planned, ended) once the server says its window has passed.
+func TestFreezeShowCmdSaysWhenAPlannedFreezeHasEnded(t *testing.T) {
+	f := freezeFixture()
+	f.Kind, f.InEffect, f.EndsAt = "planned", false, &freezeEnd
+	show := func(ended bool) string {
+		f.Ended = ended
+		api := &freezeAPI{status: http.StatusOK, reply: f}
+		out, err := runFreezeCmd(api.start(t), (&FreezeShowCmd{ID: "freeze-abc"}).Run)
+		require.NoError(t, err)
+		return out
+	}
+
+	before, after := show(false), show(true)
+
+	assert.Contains(t, before, "Freeze freeze-abc  production (planned)\n")
+	assert.Contains(t, after, "Freeze freeze-abc  production (planned, ended)\n")
+	assert.Contains(t, after, "Window:    2026-11-21T10:00:00Z until 2026-11-22T10:00:00Z\n")
 }
 
 func TestFreezeApproveCmdPrintsTheApproval(t *testing.T) {

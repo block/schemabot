@@ -13,7 +13,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -22,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -38,7 +37,7 @@ func TestReviewGateErrorDetailTeamMembership(t *testing.T) {
 
 	detail := reviewGateErrorDetail(err)
 
-	assert.Contains(t, detail, "Review gate check failed; see server logs for details")
+	assert.Contains(t, detail, "Review gate check failed. See the server logs for details")
 	assert.Contains(t, detail, "GitHub App can read organization members")
 	assert.NotContains(t, detail, "expand team @octocat/schema-admins",
 		"raw error text must never render in PR markdown")
@@ -47,7 +46,7 @@ func TestReviewGateErrorDetailTeamMembership(t *testing.T) {
 func TestReviewGateErrorDetailGeneric(t *testing.T) {
 	detail := reviewGateErrorDetail(assert.AnError)
 
-	assert.Contains(t, detail, "Review gate check failed; see server logs for details")
+	assert.Contains(t, detail, "Review gate check failed. See the server logs for details")
 	assert.NotContains(t, detail, assert.AnError.Error(),
 		"raw error text must never render in PR markdown")
 	assert.NotContains(t, detail, "GitHub App can read organization members")
@@ -75,10 +74,7 @@ func setupReviewGateHandler(t *testing.T, config *api.ServerConfig) (*Handler, *
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 
@@ -1334,7 +1330,7 @@ func registerReviewGateGitObjects(t *testing.T, mux *http.ServeMux, commits map[
 		}
 		encoded := base64.StdEncoding.EncodeToString([]byte(content))
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(&gh.Blob{Content: &encoded, Encoding: new("base64")})
+		_ = json.NewEncoder(w).Encode(&gh.Blob{Content: encoded, Encoding: new("base64")})
 	})
 	return blobReads
 }
@@ -2552,7 +2548,7 @@ func TestEnforceReviewGate(t *testing.T) {
 
 		select {
 		case body := <-comments:
-			assert.Contains(t, body, "Review gate check failed; see server logs")
+			assert.Contains(t, body, "Review gate check failed. See the server logs")
 			assert.NotContains(t, body, "Resource not accessible", "raw GitHub error text must never render in PR markdown")
 		case <-time.After(2 * time.Second):
 			require.Fail(t, "timed out waiting for evaluation-failure comment")

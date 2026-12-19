@@ -3,6 +3,7 @@ package webhook
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,38 @@ func TestRollbackPlanCommentRelatedGuidance(t *testing.T) {
 			} else {
 				assert.NotContains(t, out, "docs/mysql.md#choosing-a-primary-key")
 				assert.NotContains(t, out, "📖 **Related guidance:**")
+			}
+		})
+	}
+}
+
+// A rollback plan comment that never reached the PR completes the command only
+// when the pin was kept for an apply rollback-confirm already started. Every
+// other outcome stays retryable and carries the comment's failure, joined with
+// a withdrawal that failed so the error never claims a withdrawal that did not
+// happen.
+func TestRollbackPlanNotShownOutcome(t *testing.T) {
+	cause := errors.New("post plan comment: 502")
+	withdrawFailed := errors.New("withdraw pin: storage unavailable")
+	for _, tc := range []struct {
+		name        string
+		withdrawErr error
+		wantRetry   bool
+		wantErrs    []error
+	}{
+		{name: "pin withdrawn", withdrawErr: nil, wantRetry: true, wantErrs: []error{cause}},
+		{name: "withdrawal failed", withdrawErr: withdrawFailed, wantRetry: true, wantErrs: []error{cause, withdrawFailed}},
+		{name: "pin kept for a running rollback", withdrawErr: fmt.Errorf("withdraw pin: %w", storage.ErrRollbackPlanAlreadyApplied), wantRetry: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retry, err := rollbackPlanNotShownOutcome(cause, tc.withdrawErr)
+			assert.Equal(t, tc.wantRetry, retry)
+			if len(tc.wantErrs) == 0 {
+				assert.NoError(t, err)
+				return
+			}
+			for _, want := range tc.wantErrs {
+				assert.ErrorIs(t, err, want)
 			}
 		})
 	}
@@ -273,7 +306,7 @@ func TestHandleRollbackCommandStorageUnavailablePostsError(t *testing.T) {
 		logger:                            testLogger(),
 	}
 
-	h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", CommandResult{
+	_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", CommandResult{
 		Action:      action.Rollback,
 		ApplyID:     "apply_abc123",
 		Environment: "staging",
@@ -385,7 +418,7 @@ func TestHandleRollbackConfirmBlocksUnsafeChangesWithoutAllowUnsafe(t *testing.T
 	assert.Contains(t, body, "**⛔ Rollback rejected**: 1 unsafe change detected")
 	assert.Contains(t, body, "1. `audit_log`: DROP TABLE removes all data")
 	assert.Contains(t, body, "DROP TABLE `audit_log`")
-	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --allow-unsafe")
 	assert.NotContains(t, body, "schemabot apply")
 	assertRollbackLockPinKept(t, locks)
 }
@@ -407,7 +440,7 @@ func TestHandleRollbackConfirmBlockKeepsDeferCutoverInTheRetry(t *testing.T) {
 	assert.False(t, retry)
 
 	body := requireComment(t, comments, "rollback unsafe-changes refusal")
-	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --defer-cutover")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --defer-cutover --allow-unsafe")
 	assertRollbackLockPinKept(t, locks)
 }
 
@@ -457,7 +490,7 @@ func TestHandleRollbackConfirmUnsafeRetryDropsDeferCutoverOnAllDirectPlan(t *tes
 
 	body := requireComment(t, comments, "rollback unsafe-changes refusal")
 	assert.Contains(t, body, "**⛔ Rollback rejected**: 1 unsafe change detected")
-	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --allow-unsafe")
 	assert.NotContains(t, body, "--defer-cutover")
 	assertRollbackLockPinKept(t, locks)
 }
@@ -510,7 +543,7 @@ func TestHandleRollbackConfirmBlocksShardOnlyUnsafeChange(t *testing.T) {
 	assert.Contains(t, body, "**⛔ Rollback rejected**: 1 unsafe change detected")
 	assert.Contains(t, body, "1. `orders` (shard `80-`)")
 	assert.Contains(t, body, "`legacy`")
-	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging --allow-unsafe")
 	assertRollbackLockPinKept(t, locks)
 }
 
@@ -633,11 +666,41 @@ func TestPlanDirectChangesListsEveryNamespaceOfAMixedPlan(t *testing.T) {
 
 	direct := planDirectChanges(planResp)
 	require.Len(t, direct, 2)
-	assert.Equal(t, "events", direct[0].Table)
+	assert.Equal(t, "commerce.events", direct[0].Table, "a plan with direct changes in two namespaces names each one's")
 	assert.Equal(t, []string{"-80"}, direct[0].Shards)
-	assert.Equal(t, "codes", direct[1].Table)
+	assert.Equal(t, 2, direct[0].TotalShards)
+	assert.Equal(t, "lookup.codes", direct[1].Table)
 	assert.Equal(t, "the table has ~300 rows", direct[1].Reason)
 	assert.Empty(t, direct[1].Shards)
+}
+
+// Two keyspaces each run `users` directly: commerce on one of its two shards,
+// customer on all four of its own. Each keyspace's change is listed apart,
+// named with its keyspace, and counted against that keyspace's shards, so
+// customer's reads as every shard rather than four of six.
+func TestPlanDirectChangesCountEachKeyspacesOwnShards(t *testing.T) {
+	users := func(namespace string) *apitypes.TableChangeResponse {
+		return &apitypes.TableChangeResponse{TableName: "users", Namespace: namespace, ChangeType: "alter",
+			ExecutionMode: "direct", ModeReason: "the table has ~500 rows"}
+	}
+	shard := func(namespace, name string, changed bool) *apitypes.ShardPlanResponse {
+		sp := &apitypes.ShardPlanResponse{Namespace: namespace, Shard: name}
+		if changed {
+			sp.Changes = []*apitypes.TableChangeResponse{users(namespace)}
+		}
+		return sp
+	}
+	planResp := &apitypes.PlanResponse{
+		Shards: []*apitypes.ShardPlanResponse{
+			shard("commerce", "-80", true), shard("commerce", "80-", false),
+			shard("customer", "-40", true), shard("customer", "40-80", true), shard("customer", "80-c0", true), shard("customer", "c0-", true),
+		},
+	}
+
+	direct := planDirectChanges(planResp)
+	require.Len(t, direct, 2)
+	assert.Equal(t, templates.DirectChangeData{Namespace: "commerce", Table: "commerce.users", Reason: "the table has ~500 rows", Shards: []string{"-80"}, TotalShards: 2}, direct[0])
+	assert.Equal(t, templates.DirectChangeData{Namespace: "customer", Table: "customer.users", Reason: "the table has ~500 rows", Shards: []string{"-40", "40-80", "80-c0", "c0-"}, TotalShards: 4}, direct[1])
 }
 
 // A rollback whose stored plan removes a vindex is refused without
@@ -687,7 +750,7 @@ func TestHandleRollbackConfirmAlreadyRolledBackReleasesLock(t *testing.T) {
 	locks := &actorAuthLockStore{locks: []*storage.Lock{prOwnedRollbackLock()}}
 	h, comments := newRollbackConfirmNoopHandler(t, locks, testLogger())
 
-	h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
+	_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
 
 	body := requireComment(t, comments, "already-rolled-back comment")
 	assert.Contains(t, body, "Already Rolled Back")
@@ -712,7 +775,7 @@ func TestHandleRollbackConfirmAlreadyRolledBackLockReleaseFails(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	h, comments := newRollbackConfirmNoopHandler(t, locks, logger)
 
-	h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
+	_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
 
 	body := requireComment(t, comments, "already-rolled-back lock-held comment")
 	assert.Contains(t, body, "Already Rolled Back")

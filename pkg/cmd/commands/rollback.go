@@ -91,6 +91,8 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	// A rollback the engine refuses does not run, so what it would leave in
 	// place is not listed; the refusal below names what no PR can undo.
 	if !planResult.HasBlockedChanges() {
+		templates.WriteRollbackRestores(planResult, cmd.ApplyID)
+		templates.WriteRollbackEmptyTables(planResult)
 		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
 		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
 	}
@@ -194,9 +196,36 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	// a rollout-wide rollback where members are planned on their own, since
 	// none of them has a rollback plan. So showing this plan shows what runs
 	// on every member, though not which members those are.
-	_, err = applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", lockID, cmd.DeferCutover, deferDeploy, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	applyID, err := applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", lockID, cmd.DeferCutover, deferDeploy, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil && lockCreated && neverSubmitted(err) {
 		return releaseUnsubmittedLock(ep, database, dbType, owner, lockID, err)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// A rollback that only restores tables is stored already completed, so no
+	// drive releases the lock when it finishes, and the lock this command took
+	// is released here. applyAndWatch returns no apply ID for it.
+	if applyID == "" && lockCreated {
+		return releaseRestoreOnlyRollbackLock(ep, database, dbType, owner, lockID)
+	}
+	return nil
+}
+
+// releaseRestoreOnlyRollbackLock releases the lock this command took for a
+// rollback that only restored tables. A lock already gone needs no release.
+func releaseRestoreOnlyRollbackLock(ep, database, dbType, owner string, lockID int64) error {
+	if lockID == 0 {
+		templates.WriteLockKeptWithoutID(database, dbType)
+		return nil
+	}
+	err := client.ReleaseLockIfUnused(ep, database, dbType, owner, lockID)
+	if errors.Is(err, client.ErrLockNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("the rollback restored its tables, but releasing the lock on %s failed: %w", database, err)
+	}
+	templates.WriteLockReleased(database, dbType)
+	return nil
 }

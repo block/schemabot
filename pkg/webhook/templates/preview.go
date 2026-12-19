@@ -185,7 +185,7 @@ func PreviewCommentPlanCatalogOnly() string {
 			Keyspace:    "app",
 			Statements:  []string{add, index},
 			CatalogOnly: map[string]bool{add: true},
-			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue; the table is not rewritten."}},
+			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue. The table is not rewritten."}},
 		}},
 	})
 }
@@ -208,7 +208,7 @@ func PreviewCommentPlanSetNotNull() string {
 			Keyspace:    "app",
 			Statements:  []string{add, validate, setNotNull, drop},
 			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
-			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }
@@ -286,6 +286,32 @@ func PreviewCommentPlanIgnoreTables() string {
 			Tables:    []string{"_orders_old", "_users_old"},
 			Reason:    engine.ExemptReasonLeadingUnderscore,
 		}},
+	})
+}
+
+// PreviewCommentPlanIgnoreTablesSharded renders a clean plan for a sharded
+// database whose shard schemas each hold the table the config ignores. The
+// shards share one disclosure line that names the first three, and the full
+// list of shards follows it, collapsed.
+func PreviewCommentPlanIgnoreTablesSharded() string {
+	var exempt []ExemptTablesData
+	for i := 1; i <= 8; i++ {
+		exempt = append(exempt, ExemptTablesData{
+			Namespace: fmt.Sprintf("testapp_%02d", i),
+			Tables:    []string{"flyway_schema_history"},
+			Reason:    engine.ExemptReasonIgnoreTables,
+		})
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ExemptTables: exempt,
 	})
 }
 
@@ -620,7 +646,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 				"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
 				"Commit, then plan again.",
 			}),
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -1051,7 +1077,7 @@ func PreviewCommentApplyBlockedRejected() string {
 		},
 		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ADD COLUMN order_ref text UNIQUE", engine.JoinBlockedCauses([]string{
 			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change`,
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -1307,7 +1333,7 @@ func PreviewCommentPlanDriftDetected() string {
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "eu", Primary: true, Class: "match"},
 				{Deployment: "au", Class: "diverged", Detail: "1 unexpected, 2 missing change(s) vs this plan"},
-				{Deployment: "us", Class: "errored", Detail: "diff failed; see server logs"},
+				{Deployment: "us", Class: "errored", Detail: "diff failed (see the server logs)"},
 			},
 		},
 	})
@@ -1416,6 +1442,16 @@ func PreviewCommentPlanRolloutCopyDiscardedPaused() string {
 	})
 }
 
+// PreviewCommentPlanNarrowedToShards renders a plan of production narrowed to
+// shard -80 with --shard: the metadata line names the shard, and the apply it
+// offers carries the same --shard.
+func PreviewCommentPlanNarrowedToShards() string {
+	data := previewPlanData()
+	data.Environment = "production"
+	data.Shards = []string{"-80"}
+	return RenderPlanComment(data)
+}
+
 // PreviewCommentPlanRolloutWide renders a plan comment for a 32-target rollout
 // where 4 targets already hold the tables and 28 new targets are about to
 // create them. The 28 targets' names sit in a collapsed grid. Lint names the
@@ -1482,6 +1518,125 @@ func previewPlanRolloutWide(total int) string {
 					{Message: sharedTimestamp, Table: "orders", LinterName: "has_timestamp"},
 					{Message: `Column "last_login_at" uses "TIMESTAMP" which overflows on 2038-01-19. Consider using "DATETIME" instead.`, Table: "users", LinterName: "has_timestamp"},
 				}},
+			},
+		},
+	})
+}
+
+// PreviewCommentPlanRolloutTargetRows renders a plan comment for a rollout of
+// 200 targets that each carry a leftover index of their own to drop, so no two
+// targets share a plan. A section per target would not fit in
+// one comment, so each target is a row naming its schema, what its plan
+// changes, and the stored plan to print, and the copy applying discards on one
+// target is still disclosed under that target's heading.
+func PreviewCommentPlanRolloutTargetRows() string {
+	return previewPlanRolloutTargetRows(200)
+}
+
+// previewPlanRolloutTargetRows renders a rollout of total targets where
+// target n holds the database as schema shop_n and runs its own plan: a new
+// table and a drop of its leftover index idx_legacy_n, which is unsafe.
+func previewPlanRolloutTargetRows(total int) string {
+	return RenderPlanComment(planRolloutTargetRowsData(total))
+}
+
+// planRolloutTargetRowsData is the plan previewPlanRolloutTargetRows renders.
+func planRolloutTargetRowsData(total int) PlanCommentData {
+	changes := func(n int) []KeyspaceChangeData {
+		return []KeyspaceChangeData{{
+			Keyspace: fmt.Sprintf("shop_%03d", n),
+			Statements: []string{
+				// Each target's statements differ, so no statement is shared
+				// across targets and the rollout keeps a plan per target.
+				fmt.Sprintf("CREATE TABLE `refunds` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `order_id` bigint unsigned NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='refunds for shop %03d';", n),
+				fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`;", n),
+			},
+		}}
+	}
+	unsafe := func(n int) []UnsafeChangeData {
+		return []UnsafeChangeData{{
+			Table:      "orders",
+			Reason:     fmt.Sprintf("Index `idx_legacy_%03d` should be made invisible before dropping", n),
+			DDL:        fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`", n),
+			ChangeType: "drop",
+		}}
+	}
+	var deployments []DeploymentDriftEntry
+	var plans []DeploymentPlanGroup
+	for n := 1; n <= total; n++ {
+		target := fmt.Sprintf("shop_%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		plans = append(plans, DeploymentPlanGroup{
+			Members:       []string{"us/" + target},
+			Primary:       n == 1,
+			Changes:       changes(n),
+			PlanID:        fmt.Sprintf("plan_%03d", n),
+			UnsafeChanges: unsafe(n),
+		})
+	}
+	return PlanCommentData{
+		Database:         "shop",
+		SchemaName:       "shop_001",
+		Environment:      "production",
+		HeadSHA:          previewHeadSHA,
+		Repository:       previewRepository,
+		RequestedBy:      previewRequestedBy,
+		IsMySQL:          true,
+		DatabaseType:     "mysql",
+		Changes:          changes(1),
+		PlanID:           "plan_001",
+		HasUnsafeChanges: true,
+		UnsafeChanges:    unsafe(1),
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans:       plans,
+			DiscardedCopies: []TargetExistingCopy{{
+				Target: "us/shop_007",
+				Copy: ExistingCopyData{
+					Namespace: "shop_007",
+					Tables:    []string{"orders"},
+					Reason:    "statement_differs",
+					Age:       "3h 12m",
+					Statement: "ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`)",
+				},
+			}},
+		},
+	}
+}
+
+// PreviewCommentPlanRolloutOwnSchemas renders a plan comment for a rollout of
+// 40 targets that each hold the database under a schema of their own and run
+// the same DDL. The DDL renders once, and a collapsed table names the schema
+// each target runs it under, the way every shard of a keyspace shares one plan.
+func PreviewCommentPlanRolloutOwnSchemas() string {
+	var deployments []DeploymentDriftEntry
+	var members, namespaces []string
+	for n := 1; n <= 40; n++ {
+		target := fmt.Sprintf("shop-%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		members = append(members, "us/"+target)
+		namespaces = append(namespaces, fmt.Sprintf("shop_%d_production", n))
+	}
+	alter := []KeyspaceChangeData{{
+		Keyspace:   namespaces[0],
+		Statements: []string{"ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;"},
+	}}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "shop",
+		SchemaName:   "shop",
+		Environment:  "production",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes:      alter,
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans: []DeploymentPlanGroup{
+				{Members: members, MemberNamespaces: namespaces, Primary: true, Changes: alter},
 			},
 		},
 	})
@@ -1555,7 +1710,7 @@ func PreviewCommentPlanRolloutTableSizes() string {
 func PreviewCommentPlanRolloutPrimaryTargetTableSizes() string {
 	members := previewRolloutMembers()
 	members[2].Class = "errored"
-	members[2].Detail = "diff failed; see server logs"
+	members[2].Detail = "diff failed (see the server logs)"
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
 		SchemaName:   "testapp",
@@ -1942,7 +2097,7 @@ func PreviewCommentStoppedAfterStartResumed() string {
 		Timestamp:   "2026-01-15 14:30:00",
 		Environment: "staging",
 		CommandName: action.Start,
-		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.",
+		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.",
 	})
 }
 
@@ -2109,6 +2264,20 @@ func PreviewCommentBaseSchemaFreshnessRejected() string {
 	})
 }
 
+// PreviewCommentBaseSchemaFreshnessRejectedLinkTarget renders a sample base
+// freshness rejection where the base branch changed a directory that the
+// schema directory reads through a symlink, so the schema directory's own
+// files are unchanged.
+func PreviewCommentBaseSchemaFreshnessRejectedLinkTarget() string {
+	return RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
+		RequestedBy: previewRequestedBy,
+		Database:    "testapp",
+		Environment: "staging",
+		SchemaPath:  "schema/staging",
+		LinkTarget:  "schema/shared/orders",
+	})
+}
+
 // PreviewCommentBaseSchemaFreshnessRejectedSharedSchemaPeer renders a sample
 // base freshness rejection where the base branch changed the schema of a
 // database that shares a schema with the one being applied.
@@ -2229,7 +2398,7 @@ func PreviewCommentReviewGateError() string {
 		RequestedBy: previewRequestedBy,
 		Environment: "staging",
 		CommandName: action.Apply,
-		ErrorDetail: "Review gate check failed; see server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.",
+		ErrorDetail: "Review gate check failed. See the server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.",
 	})
 }
 
@@ -2305,7 +2474,7 @@ func PreviewCommentApplyBlockedByPriorEnvFailed() string {
 
 // PreviewCommentApplyBlockedByPriorEnvInProgress renders a sample "production blocked by in-progress staging" comment.
 func PreviewCommentApplyBlockedByPriorEnvInProgress() string {
-	return RenderApplyBlockedByPriorEnvInProgress("testapp", "production", "staging")
+	return RenderApplyBlockedByPriorEnvInProgress("testapp", "production", "staging", ApplyRetry("production", "", ApplyCommandOptions{}))
 }
 
 // PreviewCommentApplyBlockedByCheckStatusError renders a sample fail-closed
@@ -2320,10 +2489,16 @@ func PreviewCommentApplyBlockedByCheckStatusError() string {
 		})
 }
 
+// PreviewCommentApplyBlockedByPriorEnvNotOnHead renders a sample "production
+// blocked until staging checks the latest commit" comment.
+func PreviewCommentApplyBlockedByPriorEnvNotOnHead() string {
+	return RenderApplyBlockedByPriorEnvNotOnHead("testapp", "production", "SchemaBot (staging)", previewStaleSHA, previewHeadSHA, ApplyRetry("production", "", ApplyCommandOptions{}))
+}
+
 // PreviewCommentApplyBlockedByStoppedPriorEnvApply renders a sample "production
 // blocked by a stopped staging apply" comment.
 func PreviewCommentApplyBlockedByStoppedPriorEnvApply() string {
-	return RenderApplyBlockedByStoppedPriorEnvApply("testapp", "production", "staging")
+	return RenderApplyBlockedByStoppedPriorEnvApply("testapp", "production", "staging", ApplyRetry("production", "", ApplyCommandOptions{}))
 }
 
 // PreviewCommentApplyBlockedByPriorEnvCheckError renders a sample fail-closed
@@ -4045,6 +4220,36 @@ func PreviewCommentMultiTargetApplyInProgressOneDeployment() string {
 	})
 }
 
+// PreviewCommentMultiTargetApplyStopped renders a rollout stopped part-way
+// across three targets, the PR comment's side of the CLI's stopped rollout
+// preview: one target had finished, the other two stopped mid-copy, so the
+// table's line says how far the copy got across all three.
+func PreviewCommentMultiTargetApplyStopped() string {
+	const addColumn = "ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL"
+	const rows = 80_000
+	var ops []presentation.Operation
+	var details []*ApplyStatusCommentData
+	for i, copied := range []int64{rows, 32_000, 20_000} {
+		target := fmt.Sprintf("payments-%03d", i+1)
+		opState, taskState := state.ApplyOperation.Stopped, state.Task.Stopped
+		if copied == rows {
+			opState, taskState = state.ApplyOperation.Completed, state.Task.Completed
+		}
+		ops = append(ops, presentation.Operation{Deployment: "prod", Target: target, State: opState, Parallel: true})
+		details = append(details, sampleDeploymentDetail(target, opState, []TableProgressData{
+			{TableName: "orders", DDL: addColumn, Status: taskState, RowsCopied: copied, RowsTotal: rows, PercentComplete: int(copied * 100 / rows)},
+		}))
+	}
+	return RenderMultiDeploymentApplyComment(MultiDeploymentApplyData{
+		Model:       presentation.Derive(ops),
+		ApplyID:     "apply-a1b2c3d4e5f6",
+		Environment: "production",
+		RequestedBy: "aparajon",
+		StartedAt:   sampleTime().Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+		Details:     details,
+	})
+}
+
 // PreviewCommentMultiDeploymentApplyDivergentPlans renders a rollout whose
 // members were planned independently and so run different plans: `eu` is
 // already at the desired schema bar one index, while `us` still needs all
@@ -4428,6 +4633,25 @@ func PreviewCommentSummaryCompleted() string {
 	return RenderApplySummaryComment(sampleSummaryData(state.Apply.Completed, tables))
 }
 
+// PreviewCommentSummaryCompletedDroppedTable renders a completed summary for
+// a schema change that dropped a table the pending drops quarantine kept.
+func PreviewCommentSummaryCompletedDroppedTable() string {
+	tables := sampleApplyTables()[:1]
+	tables = append(tables, TableProgressData{
+		Namespace:  "testapp",
+		TableName:  "legacy_sessions",
+		DDL:        "DROP TABLE `legacy_sessions`",
+		ChangeType: "drop",
+		Quarantine: &QuarantinedCopy{DropID: "drop-3e9b0c7d21a4f586", ExpiresAt: sampleTime().Add(7 * 24 * time.Hour)},
+	})
+	for i := range tables {
+		tables[i].Status = state.Task.Completed
+	}
+	data := sampleSummaryData(state.Apply.Completed, tables)
+	data.Tables[len(data.Tables)-1].Quarantine.Environment = data.Environment
+	return RenderApplySummaryComment(data)
+}
+
 // sampleRollbackTables returns reverse-DDL table rows for rollback previews.
 func sampleRollbackTables(status string) []TableProgressData {
 	return []TableProgressData{
@@ -4596,6 +4820,81 @@ func PreviewCommentRollbackPlanLeavesTablesAlone() string {
 			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
 		}},
 		RollbackKeeps: RollbackKeptData{LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}}},
+	})
+}
+
+// sampleRollbackRestore is the quarantined copy of a refunds table that a
+// rollback restores, as the rollback previews show it.
+func sampleRollbackRestore() *apitypes.RollbackRestore {
+	rows, bytes := int64(48_200), int64(9_437_184)
+	expires := time.Date(2026, time.March, 22, 9, 30, 0, 0, time.UTC)
+	return &apitypes.RollbackRestore{
+		Namespace: "testapp", Table: "refunds", DropID: "drop-7d3e9f",
+		EstimatedRows: &rows, EstimatedBytes: &bytes, ExpiresAt: &expires,
+	}
+}
+
+// PreviewCommentRollbackPlanRestores renders a rollback plan comment for an
+// apply that dropped refunds and added an index to users: the rollback
+// restores refunds from quarantine with its rows, then drops the index.
+func PreviewCommentRollbackPlanRestores() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply-8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
+		}},
+		RollbackRestores: []*apitypes.RollbackRestore{sampleRollbackRestore()},
+	})
+}
+
+// PreviewCommentRollbackPlanEmptyTables renders a rollback plan comment for
+// an apply that dropped refunds and audit_log: the copy of refunds is still
+// quarantined, so the rollback restores it, but audit_log's copy was already
+// dropped, so the rollback creates audit_log again without its rows.
+func PreviewCommentRollbackPlanEmptyTables() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply-8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"CREATE TABLE `audit_log` (\n  `id` bigint NOT NULL,\n  `event` varchar(64) NOT NULL,\n  PRIMARY KEY (`id`)\n)"},
+		}},
+		RollbackRestores: []*apitypes.RollbackRestore{sampleRollbackRestore()},
+		RollbackEmptyTables: []*apitypes.RollbackEmptyTable{{
+			Namespace: "testapp", Table: "audit_log", Reason: apitypes.RollbackEmptyCopyDropped,
+		}},
+	})
+}
+
+// PreviewCommentRollbackRestoredOnly renders the comment rollback-confirm
+// posts when restoring refunds was all the rollback had to do.
+func PreviewCommentRollbackRestoredOnly() string {
+	restore := sampleRollbackRestore()
+	restore.ExpiresAt = nil
+	return RenderRollbackRestored(RollbackRestoredData{
+		Database: "testapp", Environment: "staging",
+		Restored: []*apitypes.RollbackRestore{restore}, RestoredOnly: true,
+	})
+}
+
+// PreviewCommentRollbackTablesRestored renders the comment rollback-confirm
+// posts when it restored refunds and goes on to run the rest of the rollback.
+func PreviewCommentRollbackTablesRestored() string {
+	restore := sampleRollbackRestore()
+	restore.ExpiresAt = nil
+	return RenderRollbackRestored(RollbackRestoredData{
+		Database: "testapp", Environment: "staging",
+		Restored: []*apitypes.RollbackRestore{restore},
 	})
 }
 

@@ -7,13 +7,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -646,10 +646,11 @@ func TestSchemaPathsChangedSinceMergeBase(t *testing.T) {
 			registerEmptyTree(t, mux, "schema-tree")
 
 			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+			changed, linkTargets, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantChanged, changed)
+			assert.Nil(t, linkTargets, "a change to the path itself names no link target")
 			assert.Equal(t, "base-tip-sha", baseTipSHA)
 		})
 	}
@@ -679,7 +680,7 @@ func TestSchemaPathsChangedSinceMergeBaseKeepsChangedPathsBesideReadError(t *tes
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema", "links/staging"})
+	changed, _, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema", "links/staging"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resolve schema path links/staging")
@@ -695,7 +696,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWithoutMergeBase(t *testing.T) {
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "returned no merge base")
@@ -708,7 +709,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWhenBaseRefUnresolvable(t *testing
 	client, _ := setupRateLimitedTestGitHubServer(t)
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "get ref heads/main")
@@ -721,7 +722,7 @@ func TestSchemaPathsChangedSinceMergeBaseFailsWhenBaseRefHasNoCommit(t *testing.
 	})
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
+	_, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resolved to no commit")
@@ -772,10 +773,11 @@ func TestSchemaPathsChangedSinceMergeBaseDetectsSymlinkRetarget(t *testing.T) {
 	registerEmptyTree(t, mux, "resolved-schema-tree")
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema/base", "schema/production"})
+	changed, linkTargets, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema/base", "schema/production"})
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"schema/production"}, changed, "only the retargeted symlink changed")
+	assert.Nil(t, linkTargets, "the symlink itself changed, so no link target is named")
 	assert.Equal(t, "base-tip-sha", baseTipSHA)
 	assert.Equal(t, int32(1), mergeRootRequests.Load())
 	assert.Equal(t, int32(1), baseRootRequests.Load())
@@ -800,7 +802,7 @@ func TestSchemaPathsChangedSinceMergeBaseUsesRootTreeSHA(t *testing.T) {
 	registerEmptyTree(t, mux, "same-root-tree")
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	changed, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"."})
+	changed, _, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"."})
 
 	require.NoError(t, err)
 	assert.Empty(t, changed, "different commit SHAs with the same root tree are unchanged")
@@ -832,10 +834,14 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 		trees       map[string][]*gh.TreeEntry
 		links       map[string]string
 		wantChanged []string
-		wantErr     string
+		// wantLinkTargets is the changed target reported for each path that is
+		// changed only because a symlink's target changed.
+		wantLinkTargets map[string]string
+		wantErr         string
 	}{
 		{
-			name: "base edited a table behind the namespace symlink",
+			name:            "base edited a table behind the namespace symlink",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -860,8 +866,9 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			links: map[string]string{"namespace-link": "../tables"},
 		},
 		{
-			name:        "namespace symlink only the head adds, to a table directory the base edited",
-			schemaPaths: []string{"db/production"},
+			name:            "namespace symlink only the head adds, to a table directory the base edited",
+			wantLinkTargets: map[string]string{"db/production": "tables"},
+			schemaPaths:     []string{"db/production"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha":  {dirTreeEntry("db", "db-old"), dirTreeEntry("tables", "tables-old")},
 				"base-tip-sha":    {dirTreeEntry("db", "db-old"), dirTreeEntry("tables", "tables-new")},
@@ -888,7 +895,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			links: map[string]string{"head-link": "../../tables"},
 		},
 		{
-			name: "namespace symlink the head repoints at a table directory the base edited",
+			name:            "namespace symlink the head repoints at a table directory the base edited",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables_b"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -903,8 +911,9 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			wantChanged: []string{"db/staging"},
 		},
 		{
-			name:        "every schema path whose namespace symlink names the changed directory is reported",
-			schemaPaths: []string{"db/staging", "db/production"},
+			name:            "every schema path whose namespace symlink names the changed directory is reported",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables", "db/production": "db/tables"},
+			schemaPaths:     []string{"db/staging", "db/production"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -930,7 +939,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			links: map[string]string{"namespace-link": "../tables", "absolute-link": "/tmp/cache", "escaping-link": "../../../outside"},
 		},
 		{
-			name: "environment symlink whose schema directory the base edited",
+			name:            "environment symlink whose schema directory the base edited",
+			wantLinkTargets: map[string]string{"db/staging": "db/shared"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -944,7 +954,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			wantChanged: []string{"db/staging"},
 		},
 		{
-			name: "namespace symlink inside the directory an environment symlink names",
+			name:            "namespace symlink inside the directory an environment symlink names",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -957,7 +968,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			wantChanged: []string{"db/staging"},
 		},
 		{
-			name: "namespace symlink target the base added",
+			name:            "namespace symlink target the base added",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -970,7 +982,8 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			wantChanged: []string{"db/staging"},
 		},
 		{
-			name: "namespace symlink target the base removed",
+			name:            "namespace symlink target the base removed",
+			wantLinkTargets: map[string]string{"db/staging": "db/tables"},
 			trees: map[string][]*gh.TreeEntry{
 				"merge-base-sha": {dirTreeEntry("db", "db-old")},
 				"base-tip-sha":   {dirTreeEntry("db", "db-new")},
@@ -1016,7 +1029,7 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			}
 			for sha, target := range tt.links {
 				mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/"+sha, func(w http.ResponseWriter, _ *http.Request) {
-					require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: new(target), Encoding: new("utf-8")}))
+					require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: target, Encoding: new("utf-8")}))
 				})
 			}
 			schemaPaths := tt.schemaPaths
@@ -1025,7 +1038,7 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			}
 
 			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			changed, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", schemaPaths)
+			changed, linkTargets, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", schemaPaths)
 
 			if tt.wantErr != "" {
 				require.Error(t, err)
@@ -1035,6 +1048,7 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantChanged, changed)
+			assert.Equal(t, tt.wantLinkTargets, linkTargets)
 		})
 	}
 }
@@ -1085,11 +1099,7 @@ func setupRateLimitedTestGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux)
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(&http.Client{Transport: newGitHubRateLimitTransport(http.DefaultTransport)})
-	client.DisableRateLimitCheck = true
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newGitHubClient(t, gh.WithTransport(newGitHubRateLimitTransport(http.DefaultTransport)), gh.WithDisableRateLimitCheck(), gh.WithURLs(new(server.URL+"/"), nil))
 
 	return client, mux
 }
@@ -1312,6 +1322,55 @@ func TestOpenPullRequestHeadedAtMatchesOnlyAnOpenPRsHead(t *testing.T) {
 	pr, err = ic.OpenPullRequestHeadedAt(t.Context(), "octocat/hello-world", "group-418")
 	require.NoError(t, err)
 	assert.Zero(t, pr)
+}
+
+// GitHub lists a pull request's commits oldest first, a hundred to a page. The
+// newest commits come from the last page, topped up from the page before it
+// when the last page holds fewer than asked for, and pages in between are
+// never read.
+func TestRecentPullRequestCommitsReadsNewestFromTheLastPages(t *testing.T) {
+	t.Parallel()
+
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	pageOf := func(first, count int) []*gh.RepositoryCommit {
+		commits := make([]*gh.RepositoryCommit, count)
+		for i := range commits {
+			commits[i] = &gh.RepositoryCommit{SHA: new("c" + strconv.Itoa(first+i))}
+		}
+		return commits
+	}
+	var pagesRead []string
+	var mu sync.Mutex
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/commits", func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		mu.Lock()
+		pagesRead = append(pagesRead, page)
+		mu.Unlock()
+		w.Header().Set("Link", `<https://api.github.com/repos/octocat/hello-world/pulls/1/commits?page=4>; rel="last"`)
+		switch page {
+		case "1":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(1, 100)))
+		case "3":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(201, 100)))
+		case "4":
+			require.NoError(t, json.NewEncoder(w).Encode(pageOf(301, 2)))
+		default:
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+		}
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/2/commits", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(pageOf(1, 3)))
+	})
+
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	shas, err := ic.RecentPullRequestCommits(t.Context(), "octocat/hello-world", 1, 4)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c302", "c301", "c300", "c299"}, shas)
+	assert.Equal(t, []string{"1", "4", "3"}, pagesRead)
+
+	shas, err = ic.RecentPullRequestCommits(t.Context(), "octocat/hello-world", 2, 4)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c3", "c2", "c1"}, shas, "a short pull request returns every commit, newest first")
 }
 
 // A merge group branch whose name does not follow the pr-<n>-<sha> shape

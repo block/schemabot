@@ -427,3 +427,40 @@ func TestBuildGRPCTernClientCarriesTheEnvironmentsTableOwner(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "app_owner", local.TableOwner())
 }
+
+// A resolved target reports that this deployment does not reap it, because
+// the cleaner reaps only configured targets, so the list never promises a
+// drop that will not happen. A single-database data plane serves the target
+// its own cleaner reaps, and reports the cleaner's mode for it. Either way
+// the deployment's expiry, which a drop of a recorded copy is checked
+// against, is the same.
+func TestLocalClientsReportWhetherThisDeploymentReapsTheTarget(t *testing.T) {
+	enabled := true
+	config := &api.ServerConfig{PendingDrops: api.PendingDropsConfig{Enabled: &enabled}}
+	cleanup := func(t *testing.T, factory tern.LocalClientFactory) string {
+		t.Helper()
+		client, err := factory(tern.LocalConfig{Database: "orders", Type: storage.DatabaseTypeMySQL, TargetDSN: "root@tcp(127.0.0.1:3306)/orders"}, nil, slog.Default())
+		require.NoError(t, err)
+		local, ok := client.(*tern.LocalClient)
+		require.True(t, ok)
+		return local.Metadata()[tern.PendingDropsCleanupMetadataKey]
+	}
+	expiry := func(t *testing.T, factory tern.LocalClientFactory) string {
+		t.Helper()
+		client, err := factory(tern.LocalConfig{Database: "orders", Type: storage.DatabaseTypeMySQL, TargetDSN: "root@tcp(127.0.0.1:3306)/orders"}, nil, slog.Default())
+		require.NoError(t, err)
+		local, ok := client.(*tern.LocalClient)
+		require.True(t, ok)
+		return local.Metadata()[tern.PendingDropsExpiryMetadataKey]
+	}
+
+	assert.Equal(t, tern.PendingDropsCleanupOff, cleanup(t, grpcLocalClientFactory(config, nil, nil)), "a resolved target")
+	assert.Equal(t, tern.PendingDropsCleanupDrops, expiry(t, grpcLocalClientFactory(config, nil, nil)),
+		"a resolved target's recorded copies are still dropped through this data plane")
+
+	assert.Equal(t, tern.PendingDropsCleanupOff, cleanup(t, localClientFactory(config, nil, nil)), "the single database's own target")
+	assert.Equal(t, tern.PendingDropsCleanupDrops, expiry(t, localClientFactory(config, nil, nil)))
+
+	config.PendingDrops.DryRun = true
+	assert.Equal(t, tern.PendingDropsCleanupDryRun, expiry(t, localClientFactory(config, nil, nil)))
+}

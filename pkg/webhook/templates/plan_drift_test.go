@@ -83,7 +83,7 @@ func TestRenderPlanComment_DriftNotCleanListsDeployments(t *testing.T) {
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "eu", Primary: true, Class: "match"},
 				{Deployment: "au", Class: "diverged", Detail: "1 unexpected change(s) vs this plan"},
-				{Deployment: "us", Class: "errored", Detail: "diff failed; see server logs"},
+				{Deployment: "us", Class: "errored", Detail: "diff failed (see the server logs)"},
 			},
 		},
 	}
@@ -96,7 +96,7 @@ func TestRenderPlanComment_DriftNotCleanListsDeployments(t *testing.T) {
 	assert.Contains(t, out, "1 unexpected change(s) vs this plan")
 	assert.Contains(t, out, "`us`")
 	assert.Contains(t, out, "could not verify")
-	assert.Contains(t, out, "diff failed; see server logs")
+	assert.Contains(t, out, "diff failed (see the server logs)")
 }
 
 // A deployment that both diverged and will refuse changes shows both facts, with
@@ -115,14 +115,14 @@ func TestRenderPlanComment_DriftNotCleanShowsBlockedCounts(t *testing.T) {
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "eu", Primary: true, Class: "match"},
 				{Deployment: "au", Class: "diverged", Blocked: 2, Detail: "1 unexpected change(s) vs this plan"},
-				{Deployment: "us", Class: "errored", Blocked: 3, Detail: "diff failed; see server logs"},
+				{Deployment: "us", Class: "errored", Blocked: 3, Detail: "diff failed (see the server logs)"},
 			},
 		},
 	}
 
 	out := RenderPlanComment(data)
 	assert.Contains(t, out, "`au` ⚠️ diverged · blocked: 2 — 1 unexpected change(s) vs this plan\n")
-	assert.Contains(t, out, "`us` ❌ could not verify · blocked: 3 — diff failed; see server logs\n")
+	assert.Contains(t, out, "`us` ❌ could not verify · blocked: 3 — diff failed (see the server logs)\n")
 }
 
 // Drift on a non-primary deployment must surface even when the primary target
@@ -405,7 +405,7 @@ func TestRenderPlanComment_DriftNamesMultiTargetMembers(t *testing.T) {
 			Independent: true,
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "primary", Target: "testapp-001", Primary: true, Class: "planned"},
-				{Deployment: "primary", Target: "testapp-002", Class: "errored", Detail: "diff failed; see server logs"},
+				{Deployment: "primary", Target: "testapp-002", Class: "errored", Detail: "diff failed (see the server logs)"},
 				{Deployment: "eu-west", Target: "orders-eu", Class: "planned"},
 			},
 		},
@@ -487,8 +487,13 @@ func TestRenderPlanComment_DivergentTargetsReadLikeDivergentShards(t *testing.T)
 			},
 		})
 	}
+	// Each group alters tables of its own, so no statement is shared and
+	// every group keeps a section of its own.
+	tables := 0
 	group := func(statements int, members ...string) DeploymentPlanGroup {
-		return DeploymentPlanGroup{Members: members, Changes: planGroupChanges(statements)}
+		changes := planGroupChangesFrom(tables, statements)
+		tables += statements
+		return DeploymentPlanGroup{Members: members, Changes: changes}
 	}
 
 	t.Run("some targets are already there", func(t *testing.T) {
@@ -508,7 +513,7 @@ func TestRenderPlanComment_DivergentTargetsReadLikeDivergentShards(t *testing.T)
 			"the group most targets run leads, whichever group holds the primary")
 		assert.NotContains(t, out, "_Already applied")
 		assert.Equal(t, 1, strings.Count(out, "📋 **Plan**: "), "the plans are summarized once, together")
-		assert.Contains(t, out, "📋 **Plan**: **2** tables to alter · rolling out to all 3 targets")
+		assert.Contains(t, out, "📋 **Plan**: **3** tables to alter · rolling out to all 3 targets")
 	})
 	t.Run("a wide group collapses its names", func(t *testing.T) {
 		out := render(group(1, "a", "b", "c", "d", "e", "f", "g", "h", "i"), group(2, "j"))
@@ -516,10 +521,10 @@ func TestRenderPlanComment_DivergentTargetsReadLikeDivergentShards(t *testing.T)
 		assert.Contains(t, out, "### Target `j`\n\n```sql\n")
 	})
 	t.Run("a schema name sits one level under its targets' heading", func(t *testing.T) {
-		changes := planGroupChanges(1)
-		changes[0].Keyspace = "testapp_staging"
-		out := render(DeploymentPlanGroup{Members: []string{"a", "c"}, Changes: changes}, group(2, "b"))
-		assert.Contains(t, out, "### 2 of 3 targets\n\n- `a`\n- `c`\n\n#### Schema Name: `testapp_staging`\n```sql\nALTER TABLE `t0`",
+		g := group(1, "a", "c")
+		g.Changes[0].Keyspace = "testapp_staging"
+		out := render(g, group(2, "b"))
+		assert.Contains(t, out, "### 2 of 3 targets\n\n- `a`\n- `c`\n\n#### Schema Name: `testapp_staging`\n```sql\nALTER TABLE `t",
 			"each target group is a section with its schema heading under it")
 	})
 }
@@ -897,6 +902,7 @@ func TestRenderPlanComment_NothingToApplyIsSaidOnce(t *testing.T) {
 const (
 	targetPlanEmail = "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
 	targetPlanIndex = "ALTER TABLE `users` ADD INDEX `idx_email` (`email`)"
+	targetPlanName  = "ALTER TABLE `users` ADD COLUMN `name` varchar(255)"
 )
 
 // targetPlanRollout is a rollout of four independent targets in which the
@@ -915,7 +921,7 @@ func targetPlanRollout(reviewed []KeyspaceChangeData) *DeploymentDriftData {
 		},
 		Plans: []DeploymentPlanGroup{
 			{Members: []string{"primary/testapp_1", "primary/testapp_2"}, Primary: true, Changes: reviewed},
-			{Members: []string{"primary/testapp_4"}, Changes: []KeyspaceChangeData{{Keyspace: "testapp", Statements: []string{targetPlanEmail, targetPlanIndex}}}},
+			{Members: []string{"primary/testapp_4"}, Changes: []KeyspaceChangeData{{Keyspace: "testapp", Statements: []string{targetPlanName, targetPlanIndex}}}},
 			{Members: []string{"primary/testapp_3"}},
 		},
 	}
@@ -952,7 +958,7 @@ func TestRenderPlanComment_EachTargetPlanRendersUnderItsTargets(t *testing.T) {
 	assert.NotContains(t, out, "`primary/testapp_3`", "the target already there is not named")
 
 	assert.NotContains(t, out, "stand_in", "the primary target's group renders the primary target's plan")
-	assert.Equal(t, 2, strings.Count(out, "ADD COLUMN `email`"), "the primary target's plan renders once, under its targets, and not again below them")
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `email`"), "the primary target's plan renders once, under its targets, and not again below them")
 	assert.Equal(t, 1, strings.Count(out, "📋 **Plan**: "), "the plans are summarized once, together")
 }
 
@@ -1016,12 +1022,18 @@ func TestCountCommentDDLBlocks_CountsEveryTargetPlan(t *testing.T) {
 // planGroupChanges builds a group plan running the given number of statements.
 // A group running none is already at the desired schema.
 func planGroupChanges(statements int) []KeyspaceChangeData {
+	return planGroupChangesFrom(0, statements)
+}
+
+// planGroupChangesFrom builds one keyspace that alters tables t<first> onward,
+// so groups built from different first tables share no statement.
+func planGroupChangesFrom(first, statements int) []KeyspaceChangeData {
 	if statements == 0 {
 		return nil
 	}
 	ks := KeyspaceChangeData{Keyspace: "testapp"}
 	for i := range statements {
-		ks.Statements = append(ks.Statements, fmt.Sprintf("ALTER TABLE `t%d` ADD COLUMN `c` int", i))
+		ks.Statements = append(ks.Statements, fmt.Sprintf("ALTER TABLE `t%d` ADD COLUMN `c` int", first+i))
 	}
 	return []KeyspaceChangeData{ks}
 }

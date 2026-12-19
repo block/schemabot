@@ -8,6 +8,9 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -47,9 +50,10 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 				// The table names and DDL come from the schema files, so their
 				// control runes are removed; the DDL keeps its line breaks.
 				fmt.Println("Tables:")
+				dialect := schema.DialectForDatabaseType(result.DatabaseType)
 				for _, tbl := range tables {
 					if tbl.DDL != "" {
-						fmt.Printf("  %s: %s\n", ui.TerminalSafeLine(tbl.TableName), ui.TerminalSafe(tbl.DDL))
+						fmt.Printf("  %s:\n%s\n", ui.TerminalSafeLine(tbl.TableName), templates.IndentSQL(ui.TerminalSafe(ddl.FormatDDLForDialect(dialect, tbl.DDL)), "    "))
 					}
 				}
 			}
@@ -91,6 +95,8 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 		return nil
 	}
 
-	// Watch progress until completion - cutover already triggered, so skip waiting instructions
-	return WatchApplyProgressAfterCutover(ctx, ep, cmd.ApplyID, cmd.Environment)
+	// Watch progress until completion - cutover already triggered, so skip
+	// waiting instructions. The progress read before the request tells the
+	// watch whose cutover was requested.
+	return watchAfterCutover(newProgressPoller(ctx, ep, cmd.ApplyID, cmd.Environment), result)
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/block/schemabot/pkg/proto/ternconv"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -70,10 +71,10 @@ func plannedPrimaryMember(planResp *apitypes.PlanResponse) routing.ExecutionTarg
 // comparison is against exactly what was reviewed. primaryMember is the
 // deployment and target that plan was created against.
 func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, primaryPlan *ternv1.PlanResponse, planResp *apitypes.PlanResponse, repo string, pr int) (reviewDriftOutcome, *templates.DeploymentDriftData) {
-	if planResp.NarrowedTo != "" {
-		h.logger.Info("skipping review-time drift rollup: the plan was narrowed to one rollout member",
+	if planNarrowed(planResp) {
+		h.logger.Info("skipping review-time drift rollup: the plan was narrowed to one rollout member or to some shards",
 			"repo", repo, "pr", pr, "database", planReq.Database, "environment", planReq.Environment,
-			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		return reviewDriftOutcome{state: driftNotEvaluated}, nil
 	}
 	primaryMember := plannedPrimaryMember(planResp)
@@ -100,7 +101,7 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 		// check is failing closed.
 		return reviewDriftOutcome{
 			state:   driftBlocked,
-			summary: "drift check failed; see logs",
+			summary: "drift check failed (see the server logs)",
 		}, &templates.DeploymentDriftData{Computed: false}
 	}
 	if planResp.RunningApply != nil {
@@ -122,7 +123,7 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 // deployment whose diff could not be computed. The raw error is untrusted for
 // PR markdown (it can carry internal hostnames, IPs, or DSN fragments) and is
 // logged server-side instead.
-const erroredDriftDetail = "diff failed; see server logs"
+const erroredDriftDetail = "diff failed (see the server logs)"
 
 // reviewDriftPreview builds the PR-preview rendering data for a computed
 // rollup, carrying each target's table sizes when the rollup is clean so the
@@ -252,8 +253,9 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 // deploymentPlanGroups groups the rollout's members by the plan each would run,
 // one entry per distinct plan.
 //
-// Members are grouped on api.ChangeLabelsKey: the plan fingerprint, which two
-// members share exactly when their plans are the same work, together with the
+// Members are grouped on api.ChangeLabelsKey: the work fingerprint, which two
+// members share exactly when their plans are the same work, wherever each
+// member's schema name is its own, together with the
 // catalog-only label and the notes of each change, which each member derives
 // from its own catalog — so a group can be described once and attributed to all of its
 // members without comparing every pair. Groups come out
@@ -271,6 +273,9 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// establishes that, in a package of its own — a later caller that groups a
 	// rollup that did not pass has to key the members itself.
 	byPlan := make(map[string]int, len(rollup.Entries))
+	// groupFirst is each group's first member, whose plan the group's Changes
+	// show.
+	var groupFirst []api.DeploymentRollupEntry
 	for i, e := range rollup.Entries {
 		// A group renders its first member's catalog-only labels and notes, so
 		// members whose labels or notes differ are kept apart.
@@ -284,12 +289,24 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 			})
 			at = len(groups) - 1
 			byPlan[key] = at
-		} else {
+			groupFirst = append(groupFirst, e)
+		}
+		groups[at].MemberNamespaces = append(groups[at].MemberNamespaces, e.WorkNamespace)
+		// The merges below match a member's refusals, verdicts, and findings
+		// to the group's by namespace, table, and statement, and a member
+		// grouped under a schema of its own names that schema, in its DDL
+		// too, so it is read in the words of the group's first member.
+		e = e.InGroupOf(groupFirst[at])
+		changes := memberPlanChanges(e.ChangeSet)
+		if ok {
 			// The group renders its first member's DDL, and a later member
 			// can refuse a statement the first runs, so the summary counts
 			// it as refused for the whole group.
-			groups[at].Changes = templates.WithRefusals(groups[at].Changes, memberPlanChanges(e.ChangeSet))
+			groups[at].Changes = templates.WithRefusals(groups[at].Changes, changes)
 		}
+		// A line that describes this member alone, such as its row when the
+		// comment lists targets one row each, counts only its own refusals.
+		groups[at].MemberRefusals = append(groups[at].MemberRefusals, templates.RefusedByNamespace(changes))
 		groups[at].Members = append(groups[at].Members, names[i])
 		for _, bc := range memberBlockedChanges(e.ChangeSet) {
 			addModeTarget(&groups[at].BlockedChanges, bc, names[i])
@@ -308,13 +325,14 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 		groups[at].LintViolations = addMemberLint(groups[at].LintViolations, e.LintViolations, names[i])
 		// An unsafe change is disclosed under the targets that carry it too, so
 		// one --allow-unsafe consents to it on every target the apply runs.
-		for _, uc := range memberUnsafeChanges(e.ChangeSet) {
+		for _, uc := range memberUnsafeChanges(e.ChangeSet, e.DatabaseType) {
 			addUnsafeTarget(&groups[at].UnsafeChanges, uc, names[i])
 		}
 	}
 	// A change every target in the group carries needs no names beside it: the
 	// group heading already lists them.
 	for gi := range groups {
+		groups[gi].MemberNamespaces = api.GroupMemberNamespaces(groups[gi].MemberNamespaces)
 		qualifyModeTables(groups[gi].BlockedChanges)
 		qualifyModeTables(groups[gi].DirectChanges)
 		members := len(groups[gi].Members)
@@ -389,13 +407,15 @@ func trimModeTargets(targets *[]string, totalTargets *int, members int) {
 // names them.
 func memberModeChanges(cs tern.ChangeSet, mode string) []templates.BlockedChangeData {
 	if len(cs.Shards) > 0 {
-		total := 0
+		// Each entry lists one namespace's shards, so it counts them against
+		// that namespace's shards alone.
+		totals := make(map[string]int)
 		var out []templates.BlockedChangeData
 		for _, sp := range cs.Shards {
 			if sp == nil {
 				continue
 			}
-			total++
+			totals[sp.GetNamespace()]++
 			for _, tc := range sp.GetChanges() {
 				if !strings.EqualFold(tc.GetExecutionMode(), mode) {
 					continue
@@ -404,7 +424,7 @@ func memberModeChanges(cs tern.ChangeSet, mode string) []templates.BlockedChange
 			}
 		}
 		for i := range out {
-			out[i].TotalShards = total
+			out[i].TotalShards = totals[out[i].Namespace]
 		}
 		return out
 	}
@@ -553,8 +573,28 @@ func qualifyModeTables[T modeChange](list []T) {
 // Each namespace's unsafe VSchema change follows its table changes, read by
 // apitypes.SchemaChangeResponse.VSchemaUnsafeChanges as the primary plan's
 // are, so an undecodable record is listed as unsafe rather than dropped.
-func memberUnsafeChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
-	return append(memberUnsafeTableChanges(cs), memberUnsafeVSchemaChanges(cs)...)
+func memberUnsafeChanges(cs tern.ChangeSet, databaseType string) []templates.UnsafeChangeData {
+	noun := templates.NamespaceNounFor(databaseType == storage.DatabaseTypeMySQL, databaseType)
+	tables := templates.FoldUnsafeNamespaces(memberUnsafeTableChanges(cs), noun, memberNamespacesWithTableChanges(cs))
+	return append(tables, memberUnsafeVSchemaChanges(cs)...)
+}
+
+// memberNamespacesWithTableChanges counts the namespaces one member's plan
+// changes a table in, as PlanResponse.NamespacesWithTableChanges counts the
+// primary plan's.
+func memberNamespacesWithTableChanges(cs tern.ChangeSet) int {
+	namespaces := make(map[string]bool)
+	for _, sc := range cs.Changes {
+		if len(sc.GetTableChanges()) > 0 {
+			namespaces[sc.GetNamespace()] = true
+		}
+	}
+	for _, sp := range cs.Shards {
+		if sp != nil && len(sp.GetChanges()) > 0 {
+			namespaces[sp.GetNamespace()] = true
+		}
+	}
+	return len(namespaces)
 }
 
 // memberUnsafeVSchemaChanges lists each namespace's unsafe VSchema change in
@@ -589,12 +629,14 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 	}
 	var out []templates.UnsafeChangeData
 	if len(cs.Shards) > 0 {
-		total := 0
+		// Each entry lists one namespace's shards, so it counts them against
+		// that namespace's shards alone.
+		totals := make(map[string]int)
 		for _, sp := range cs.Shards {
 			if sp == nil {
 				continue
 			}
-			total++
+			totals[sp.GetNamespace()]++
 			for _, tc := range sp.GetChanges() {
 				uc, ok := unsafeOf(tc)
 				if !ok {
@@ -603,24 +645,24 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 				// Shards whose reasons name the same findings in any order share
 				// an entry, which keeps the first shard's reason text.
 				at := slices.IndexFunc(out, func(c templates.UnsafeChangeData) bool {
-					return c.Table == uc.Table && sameUnsafeReason(c.Reason, uc.Reason)
+					return c.Namespace == sp.GetNamespace() && c.Table == uc.Table && sameUnsafeReason(c.Reason, uc.Reason)
 				})
 				if at < 0 {
-					out = append(out, templates.UnsafeChangeData{Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
+					out = append(out, templates.UnsafeChangeData{Namespace: sp.GetNamespace(), Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
 					at = len(out) - 1
 				}
 				out[at].Shards = append(out[at].Shards, sp.GetShard())
 			}
 		}
 		for i := range out {
-			out[i].TotalShards = total
+			out[i].TotalShards = totals[out[i].Namespace]
 		}
 		return out
 	}
 	for _, sc := range cs.Changes {
 		for _, tc := range sc.GetTableChanges() {
 			if uc, ok := unsafeOf(tc); ok {
-				out = append(out, templates.UnsafeChangeData{Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
+				out = append(out, templates.UnsafeChangeData{Namespace: sc.GetNamespace(), Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
 			}
 		}
 	}
@@ -637,7 +679,7 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 func addUnsafeTarget(list *[]templates.UnsafeChangeData, change templates.UnsafeChangeData, target string) {
 	for i := range *list {
 		existing := &(*list)[i]
-		if existing.Table == change.Table && sameUnsafeReason(existing.Reason, change.Reason) && slices.Equal(existing.Shards, change.Shards) {
+		if sameUnsafeChange(*existing, change) {
 			if !slices.Contains(existing.Targets, target) {
 				existing.Targets = append(existing.Targets, target)
 			}
@@ -646,6 +688,16 @@ func addUnsafeTarget(list *[]templates.UnsafeChangeData, change templates.Unsafe
 	}
 	change.Targets = []string{target}
 	*list = append(*list, change)
+}
+
+// sameUnsafeChange reports whether two targets' unsafe changes are the same
+// change: on the same table, for the same findings, on the same shards and in
+// the same namespaces.
+func sameUnsafeChange(a, b templates.UnsafeChangeData) bool {
+	if a.Table != b.Table || !sameUnsafeReason(a.Reason, b.Reason) {
+		return false
+	}
+	return slices.Equal(a.Shards, b.Shards) && slices.Equal(a.Namespaces, b.Namespaces)
 }
 
 // memberPlanChanges renders one member's plan into the shape the comment renders

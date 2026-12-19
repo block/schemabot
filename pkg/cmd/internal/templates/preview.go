@@ -83,7 +83,7 @@ const (
 	PreviewStartCommand PreviewType = "start_command" // Output when user runs 'schemabot start'
 
 	// Status previews
-	PreviewStatusList         PreviewType = "status_list"          // List of active schema changes
+	PreviewStatusList         PreviewType = "status_list"          // List of active and recent applies
 	PreviewStatusDeployment   PreviewType = "status_deployment"    // Deployment-scoped schema change status
 	PreviewStatusHistory      PreviewType = "status_history"       // Database apply history
 	PreviewPlansList          PreviewType = "plans_list"           // List of recently generated plans
@@ -97,6 +97,9 @@ const (
 	PreviewPullRateLimitedTarget   PreviewType = "pull_rate_limited_target"   // CLI: the target database is absorbing every client's reads
 	PreviewPullRateLimitedResponse PreviewType = "pull_rate_limited_response" // API: the 429 a service caller reads off the wire
 	PreviewRateLimitAll            PreviewType = "rate_limit_all"             // Show all rate limit previews
+
+	// Pending drops previews
+	PreviewPendingDropsAll PreviewType = "pending_drops_all" // CLI: the tables a database's servers hold in quarantine, and restores from it
 
 	// Lint and unsafe previews
 	PreviewLintViolations PreviewType = "lint_violations" // Lint violations output
@@ -131,6 +134,7 @@ const (
 	PreviewCommentPlanEnumLabelKept            PreviewType = "comment_plan_enum_label_kept"            // PostgreSQL plan with nothing to run that keeps a dropped enum label
 	PreviewCommentPlanRollbackBlockers         PreviewType = "comment_plan_rollback_blockers"          // PostgreSQL plan whose apply cannot be rolled back, and why
 	PreviewCommentPlanIgnoreTables             PreviewType = "comment_plan_ignore_tables"              // Clean plan with a live table withheld by ignore_tables
+	PreviewCommentPlanIgnoreTablesSharded      PreviewType = "comment_plan_ignore_tables_sharded"      // Clean plan whose shard schemas share one ignore_tables line
 	PreviewCommentPlanDropTables               PreviewType = "comment_plan_drop_tables"                // Plan dropping a leftover "_" table named by drop_tables
 	PreviewCommentPlanDropTablesUnmatched      PreviewType = "comment_plan_drop_tables_unmatched"      // Clean plan whose drop_tables entry names no table
 	PreviewCommentPlanWhoCanApply              PreviewType = "comment_plan_who_can_apply"              // Plan listing who can run the apply under PR command authorization
@@ -218,6 +222,7 @@ const (
 	PreviewCommentSummaryFailed            PreviewType = "comment_summary_failed"              // Summary: failed
 	PreviewCommentSummaryStopped           PreviewType = "comment_summary_stopped"             // Summary: stopped
 	PreviewCommentSummaryCompletedLarge    PreviewType = "comment_summary_completed_large"     // Summary: completed (8 tables, rollup)
+	PreviewCommentSummaryDroppedTable      PreviewType = "comment_summary_dropped_table"       // Summary: completed, a dropped table kept in quarantine
 	PreviewCommentSummaryVitessVSchema     PreviewType = "comment_summary_vitess_vschema"      // Summary: completed Vitess DDL + VSchema
 	PreviewCommentSummaryVitessVSchemaOnly PreviewType = "comment_summary_vitess_vschema_only" // Summary: completed Vitess VSchema-only
 	PreviewCommentSummaryFailedLarge       PreviewType = "comment_summary_failed_large"        // Summary: failed (8 tables, rollup)

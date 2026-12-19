@@ -15,14 +15,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -60,15 +58,19 @@ func runRolloutCommandWithFiles(t *testing.T, svc *api.Service, dbName, command 
 // state of another pull request, or sets how the fake GitHub answers.
 func runRolloutWebhookWithFiles(t *testing.T, svc *api.Service, dbName string, req *http.Request, files map[string]string, register ...func(*http.ServeMux, *planFlowResult)) *planFlowResult {
 	t.Helper()
+	h, result := newRolloutHandler(t, svc, dbName, files, register...)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	return result
+}
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
+// newRolloutHandler is the handler runRolloutWebhookWithFiles sends its
+// request to, for a test that drives a command's core itself.
+func newRolloutHandler(t *testing.T, svc *api.Service, dbName string, files map[string]string, register ...func(*http.ServeMux, *planFlowResult)) (*Handler, *planFlowResult) {
+	t.Helper()
 
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, files, schemabotConfig, dbName)
@@ -78,11 +80,7 @@ func runRolloutWebhookWithFiles(t *testing.T, svc *api.Service, dbName string, r
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	h := NewHandler(svc, &fakeClientFactory{client: ghclient.NewInstallationClient(client, logger)}, nil, logger, WithInsecureSkipSignatureVerification())
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
-	return result
+	return h, result
 }
 
 // awaitRolloutApply waits for the command to create an apply on the rollout
@@ -1445,7 +1443,7 @@ func TestE2EApplyLockAcquireFailureHidesTheCause(t *testing.T) {
 
 	apply := runRolloutCommand(t, svc, dbName, "schemabot apply -e "+driftEnv)
 	body := awaitCommentContaining(t, apply,
-		"SchemaBot could not take the lock for `webhook_rollout_lock_fail`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+		"SchemaBot could not take the lock for `webhook_rollout_lock_fail`, so the apply did not start. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "dial tcp")
 	assert.NotContains(t, body, "connection refused")
 

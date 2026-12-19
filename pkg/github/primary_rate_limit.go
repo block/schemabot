@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 )
 
 // PrimaryRateLimitResetAt reports whether err is GitHub's primary rate limit
@@ -30,6 +30,18 @@ func PrimaryRateLimitResetAt(err error) (time.Time, bool) {
 		return reportedResetTime(limited.Rate.Reset.Time)
 	}
 	return time.Time{}, false
+}
+
+// IsPrimaryRateLimitError reports whether err is GitHub's primary rate limit
+// in either shape PrimaryRateLimitResetAt describes, whether or not GitHub
+// reported when it resets. A caller that only needs to know the limit will
+// clear uses this; one that waits for the reset uses PrimaryRateLimitResetAt.
+func IsPrimaryRateLimitError(err error) bool {
+	if _, ok := errors.AsType[*github_primary_ratelimit.RateLimitReachedError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*gh.RateLimitError](err)
+	return ok
 }
 
 // reportedResetTime reports whether resetAt is a reset time GitHub reported.

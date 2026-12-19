@@ -519,7 +519,7 @@ func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
 // also keeps the question, since the declined cancel stays pending and ends
 // the schema change before that step starts.
 func TestCancelCmdRefusesBeforeAskingWhenTheRunningStepCannotBeCancelled(t *testing.T) {
-	const reason = "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint NOT VALID if the scan runs out of time"
+	const reason = "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint `NOT VALID` if the scan runs out of time"
 	declining := map[string]string{apitypes.CancelDeclineMetadataKey: reason}
 
 	t.Run("refused before the prompt", func(t *testing.T) {
@@ -873,7 +873,7 @@ func TestCutoverCmdOnACompleteSchemaChangeDropsTerminalEscapes(t *testing.T) {
 	require.NoError(t, runErr)
 	assert.Empty(t, *requests, "a complete schema change is not sent a cutover")
 	assert.Equal(t, "✓ Schema change already complete\nTables:\n"+
-		"  orders"+cleaned+": ALTER TABLE `orders` ADD COLUMN `note` text COMMENT 'x"+cleaned+"'\n", out)
+		"  orders"+cleaned+":\n    ALTER TABLE `orders` ADD COLUMN `note` text COMMENT 'x"+cleaned+"';\n", out)
 }
 
 // Only a stopped schema change, or one waiting for its deploy, can be started.

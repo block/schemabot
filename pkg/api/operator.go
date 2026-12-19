@@ -90,6 +90,11 @@ func (s *Service) StartOperator(ctx context.Context) {
 	server := &storage.DriverPool{
 		ServerID: newDriverPoolServerID(),
 		Drivers:  driverCount,
+		// This release's drivers move a dropped table only under the server
+		// lock and rename nothing once a settle fenced its drop, so a data
+		// plane reports its moves honor the fence while every live operator
+		// says so.
+		MovesHonorPendingDropFence: true,
 	}
 	s.driverPoolServerID = server.ServerID
 	heartbeatEvery := s.operatorHeartbeatEvery
@@ -101,6 +106,12 @@ func (s *Service) StartOperator(ctx context.Context) {
 	// Register before any driver claims, so a deferred apply created as this
 	// server starts is admitted against drivers that are about to run.
 	s.heartbeatDriverPool(driverCtx, server)
+
+	// Read every remote deployment's cap before any driver claims, so the
+	// first claims after a restart already hold each deployment to it. The
+	// refresh has one overall timeout, so a deployment that does not answer
+	// delays startup by that bound at most, not by one per deployment.
+	s.refreshDataPlaneDriverCaps(driverCtx)
 
 	// Seed both occupancy gauges before any driver claims so the pool's
 	// capacity is visible from startup: pool size minus busy, summed across
@@ -133,6 +144,9 @@ func (s *Service) StartOperator(ctx context.Context) {
 	})
 	s.maintenanceWg.Go(func() {
 		s.operatorHeartbeatLoop(driverCtx, stop, heartbeatEvery, server)
+	})
+	s.maintenanceWg.Go(func() {
+		s.reaperLoop(driverCtx, stop, DataPlaneDriverCapInterval, "data plane driver caps", s.refreshDataPlaneDriverCaps)
 	})
 	if pass, ok := s.branchReconcilePass(); ok {
 		s.maintenanceWg.Go(func() {
@@ -586,6 +600,8 @@ func (s *Service) haltEnginesForShutdown() engineHaltOutcome {
 
 	s.ternMu.Lock()
 	clients := maps.Clone(s.ternClients)
+	// A replaced client may still run an engine for work that holds it.
+	retired := s.retiredTernClientsLocked()
 	defaultClient := s.defaultTernClient
 	s.ternMu.Unlock()
 
@@ -593,6 +609,11 @@ func (s *Service) haltEnginesForShutdown() engineHaltOutcome {
 	for key, client := range clients {
 		if err := s.haltEngine(ctx, client); err != nil {
 			outcome.failedDeployments[deploymentFromTernClientKey(key)] = true
+		}
+	}
+	for _, entry := range retired {
+		if err := s.haltEngine(ctx, entry.client); err != nil {
+			outcome.failedDeployments[deploymentFromTernClientKey(entry.key)] = true
 		}
 	}
 	if defaultClient != nil {
@@ -1161,6 +1182,7 @@ func (s *Service) operationClaimOptions(driverID int) []storage.OperationClaimOp
 	if held := s.heldOperationIDs(); len(held) > 0 {
 		opts = append(opts, storage.SkipOperations(held...))
 	}
+	opts = append(opts, s.dataPlaneDriverCapClaimOptions()...)
 	return opts
 }
 
@@ -1241,9 +1263,10 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	// lease, and the parent applies.state is moved solely by the projection CAS.
 	ops, err := s.storage.ApplyOperations().ListByApply(ctx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to list operations for claimed apply; operation will not be driven", "operation_set_list_error",
+		s.logClaimFailure(ctx, "operator: failed to list operations for claimed apply; operation will not be driven and its claim is handed back for the next poll", "operation_set_list_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
+		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
 		return claimSpent
 	}
 	if !operationSetContainsID(ops, op.ID) {
@@ -1255,9 +1278,10 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	}
 	apply, err := s.storage.Applies().Get(ctx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to load parent apply for the drive-mode decision; operation will not be driven", "operation_parent_load_error",
+		s.logClaimFailure(ctx, "operator: failed to load parent apply for the drive-mode decision; operation will not be driven and its claim is handed back for the next poll", "operation_parent_load_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
+		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
 		return claimSpent
 	}
 	if apply == nil {
@@ -1272,18 +1296,20 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	if s.holdClaimForStopFreeze(ctx, driverID, apply, op, opLease) {
 		return claimSpent
 	}
-	// Peers are woken only for a start the checkpoint admitted: a held
-	// operation goes back claimable, and waking a peer for it would only hand
-	// it the same claim to return.
-	if claimStartsOperation(op) {
-		s.wakeIdleDriver(driverID, op)
-	}
 	mode, err := tern.DecideApplyDriveMode(ctx, s.storage, apply, ops)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to inspect claimed operation tasks; operation will not be driven", "operation_task_inspect_error",
+		s.logClaimFailure(ctx, "operator: failed to inspect claimed operation tasks; operation will not be driven and its claim is handed back for the next poll", "operation_task_inspect_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
+		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
 		return claimSpent
+	}
+	// Peers are woken only for a start this drive will carry out: the
+	// checkpoint admitted it and its mode is decided. A claim handed back
+	// before that goes back claimable, and waking a peer for it would only
+	// hand the peer the same claim to return.
+	if claimStartsOperation(op) {
+		s.wakeIdleDriver(driverID, op)
 	}
 	switch mode {
 	case tern.ApplyDriveOperationSet:
@@ -1488,14 +1514,7 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 	// would never be durably recorded. The operation row is authoritative for
 	// its own deployment; the parent state is derived from the operation rows
 	// afterward via updateApplyStateFromOperations.
-	marked, err := s.markOperationFromOwnResult(operationLeaseCtx, driverID, op)
-	if err != nil {
-		s.logger.Error("operator: failed to update apply_operation from its tasks; derived apply state not updated",
-			append(apply.LogAttrs(),
-				"driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "error", err)...)
-		return claimSpent
-	}
-	if !marked {
+	if !s.recordOperationResult(operationLeaseCtx, driverID, apply, op) {
 		return claimSpent
 	}
 
@@ -1926,15 +1945,7 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 	//
 	// An operation its remote apply settled before reaching arrives the same
 	// way: the drive failed its tasks with that reason.
-	marked, err := s.markOperationFromOwnResult(operationLeaseCtx, driverID, op)
-	if err != nil {
-		s.logger.Error("operator: failed to update apply_operation from its tasks; derived apply state not updated",
-			append(apply.LogAttrs(),
-				"driver", driverID, "apply_operation_id", op.ID,
-				"operation_deployment", op.Deployment, "error", err)...)
-		return claimSpent
-	}
-	if !marked {
+	if !s.recordOperationResult(operationLeaseCtx, driverID, apply, op) {
 		return claimSpent
 	}
 
@@ -2070,7 +2081,7 @@ func (s *Service) settledOperationOutcome(ctx context.Context, driverID int, op 
 // is what makes the next operation's cutover claimable. It falls through only
 // when nothing is ready to cut over.
 func (s *Service) recoverApplyOperationCutover(ctx context.Context, driverID int, owner string) claimOutcome {
-	op, err := s.storage.ApplyOperations().FindNextApplyOperationCutover(ctx, owner)
+	op, err := s.storage.ApplyOperations().FindNextApplyOperationCutover(ctx, owner, s.dataPlaneDriverCapClaimOptions()...)
 	if err != nil {
 		s.logClaimFailure(ctx, "operator: failed to claim apply_operation cutover", "operation_cutover_storage_error",
 			"driver", driverID, "lease_owner", owner, "error", err)
@@ -2885,6 +2896,16 @@ func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID i
 		return
 	}
 
+	s.recordMergeGateRequest(ctx, apply, metrics.MergeGateSourceDriveTail, "driver", driverID)
+}
+
+// recordMergeGateRequest records the merge gate request of apply, which has
+// completed, and wakes the processor to drain it. source is the recording
+// source the metric counts, and attrs name the caller in its logs. Recording is idempotent (one request per apply) and never fails the
+// caller: errors are logged and counted, and the merge gate sweep backfills a
+// completed apply left without a request. The caller has checked that this
+// server has a merge gate consumer.
+func (s *Service) recordMergeGateRequest(ctx context.Context, apply *storage.Apply, source string, attrs ...any) {
 	recorded, err := s.storage.MergeGateRequests().Record(ctx, &storage.MergeGateRequest{
 		ApplyID:         apply.ID,
 		ApplyIdentifier: apply.ApplyIdentifier,
@@ -2897,19 +2918,19 @@ func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID i
 	})
 	if err != nil {
 		s.logger.Error("operator: failed to record merge gate request for completed apply; sibling PR checks against the target are not re-planned",
-			append(apply.LogAttrs(), "driver", driverID, "error", err)...)
+			append(append(apply.LogAttrs(), attrs...), "error", err)...)
 		metrics.RecordMergeGateRecordFailure(ctx, apply.Database, apply.Environment)
 		return
 	}
 	if !recorded {
 		s.logger.Debug("operator: merge gate request already recorded for completed apply",
-			append(apply.LogAttrs(), "driver", driverID)...)
+			append(apply.LogAttrs(), attrs...)...)
 		return
 	}
 	s.logger.Info("operator: recorded merge gate request for completed apply; sibling PR checks against the target will be re-planned",
-		append(apply.LogAttrs(), "driver", driverID)...)
-	metrics.RecordMergeGateRecorded(ctx, apply.Database, apply.Environment, metrics.MergeGateSourceDriveTail)
-	// Non-nil by the consumer gate above; wake the processor to drain now.
+		append(apply.LogAttrs(), attrs...)...)
+	metrics.RecordMergeGateRecorded(ctx, apply.Database, apply.Environment, source)
+	// Non-nil by the caller's consumer check; wake the processor to drain now.
 	s.OnMergeGateRecorded()
 }
 
@@ -3023,6 +3044,17 @@ func (s *Service) releaseOperationClaimBeforeDrive(ctx context.Context, driverID
 		}
 	}
 	s.releaseOperationClaim(ctx, driverID, op, opLease)
+}
+
+// handBackClaimBeforeDrive hands back the claim of an operation whose drive
+// ended before any work was dispatched because a storage read failed. The
+// release is detached from the driver context: the read can fail because the
+// driver is shutting down, and the claim still has to go back so the operation
+// is not held running under a fresh lease for a full staleness window.
+func (s *Service) handBackClaimBeforeDrive(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishedClaimReleaseTimeout)
+	defer cancel()
+	s.releaseOperationClaimBeforeDrive(releaseCtx, driverID, op, opLease)
 }
 
 func (s *Service) releaseOperationClaim(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
@@ -3286,6 +3318,27 @@ func (s *Service) failOperationWithoutTasks(opCtx, applyCtx context.Context, dri
 	// publishes the summary here; the gate on OperationCount keeps the single-op
 	// caller (which still publishes via its per-driver observer) unchanged.
 	s.publishTerminalSummaryIfWon(applyCtx, driverID, apply, result)
+}
+
+// recordOperationResult writes a finished drive's outcome to its
+// apply_operation row from the operation's own tasks, and reports whether the
+// row reached a terminal state the parent apply can be derived from. A row its
+// tasks leave running stays claimable for a later poll. Shutdown cancels the
+// driver context, which fails this write too; the claim is then handed back and
+// the next driver records the outcome, so the interrupted write logs at warn
+// rather than as a failure.
+func (s *Service) recordOperationResult(ctx context.Context, driverID int, apply *storage.Apply, op *storage.ApplyOperation) bool {
+	marked, err := s.markOperationFromOwnResult(ctx, driverID, op)
+	if err == nil {
+		return marked
+	}
+	attrs := append(apply.LogAttrs(), "driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "error", err)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		s.logger.Warn("operator: shutdown interrupted recording this apply_operation's result from its tasks; its claim is handed back and the next driver records it", attrs...)
+		return false
+	}
+	s.logger.Error("operator: failed to update apply_operation from its tasks; derived apply state not updated", attrs...)
+	return false
 }
 
 // settledDriveErrorAllowsOperationUpdate reports whether the drive proved the
@@ -4271,6 +4324,33 @@ func firstOperationMessageInState(ops []*storage.ApplyOperation, opState, outcom
 	return ""
 }
 
+// derivedStateLogMessage is the apply log line for a projected state
+// transition. A failed apply, or one paused for a retry, names its cause, so
+// an operator reading the apply's log learns why without server logs.
+func derivedStateLogMessage(operationCount int, derived, errorMessage string) string {
+	message := fmt.Sprintf("Apply state derived from its %d operation row(s): %s", operationCount, derived)
+	if errorMessage != "" && applyFailedOrRetrying(derived) {
+		message += ". Cause: " + errorMessage
+	}
+	return message
+}
+
+// applyFailedOrRetrying reports that an apply in s failed or paused for a
+// retry.
+func applyFailedOrRetrying(s string) bool {
+	return state.IsState(s, state.Apply.Failed, state.Apply.FailedRetryable)
+}
+
+// derivedStateLogLevel is the apply log level for a projected transition into
+// derived: warn for a failure or a pause for a retry, as the task's own entry
+// for that failure is, and info otherwise.
+func derivedStateLogLevel(derived string) string {
+	if applyFailedOrRetrying(derived) {
+		return storage.LogLevelWarn
+	}
+	return storage.LogLevelInfo
+}
+
 // Outcome words firstOperationMessageInState puts between the operation's
 // location and its own message when the projection names the parent's reason.
 const (
@@ -4715,10 +4795,10 @@ func (s *Service) updateApplyStateFromOperations(ctx context.Context, driverID i
 	} else {
 		s.appendApplyLog(ctx, s.logger, &storage.ApplyLog{
 			ApplyID:   apply.ID,
-			Level:     storage.LogLevelInfo,
+			Level:     derivedStateLogLevel(derived),
 			EventType: storage.LogEventStateTransition,
 			Source:    storage.LogSourceSchemaBot,
-			Message:   fmt.Sprintf("Apply state derived from its %d operation row(s): %s", len(ops), derived),
+			Message:   derivedStateLogMessage(len(ops), derived, errorMessage),
 			OldState:  apply.State,
 			NewState:  derived,
 			CreatedAt: s.clock.Now(),

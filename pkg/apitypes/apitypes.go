@@ -28,6 +28,11 @@ type LogEntry struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
+// MaxLogWindow is the most entries one log read returns, from the server's own
+// log and from each data-plane source alike. A larger limit is served as this
+// many entries.
+const MaxLogWindow = 999
+
 type LogsResponse struct {
 	ApplyID string `json:"apply_id,omitempty"`
 	// Target echoes the target the read was narrowed to, empty for a read of
@@ -116,7 +121,7 @@ const (
 	ErrCodeLockInUse               = "lock_in_use"               // Lock release pinned to a lock row refused: an apply that can still change records that row as its lock; lock_holder names it
 	ErrCodeLockReplaced            = "lock_replaced"             // Lock release pinned to a lock row refused: a different lock now holds the database; nothing was released
 	ErrCodeRateLimited             = "rate_limited"              // Caller or target exceeded its request budget; retry after the advertised delay
-	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change; retry with allow_unsafe=true to consent to it
+	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change. Retry with allow_unsafe=true to consent to it
 	ErrCodePlanBlocked             = "plan_blocked"              // Plan carries a change the engine refuses; no retry or option can apply it
 	ErrCodeSchemaRefused           = "schema_refused"            // Plan refused for the declared schema as written; follow the remedy the error names, then plan again, since an immediate retry gets the same answer
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
@@ -129,7 +134,10 @@ const (
 	ErrCodeChangeGateRefused       = "change_gate_refused"       // Apply, start or cutover refused by a change gate, such as a freeze; the blockers say why
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
 	ErrCodeRouteNotConfigured      = "route_not_configured"      // Plan or pull names a database or environment this server does not configure; the message says where the configured ones are
+	ErrCodePendingDropsUnsupported = "pending_drops_unsupported" // Pending drops request refused: the database's engine has no pending drops quarantine
+	ErrCodeDataPlaneOutdated       = "data_plane_outdated"       // Refused: the data plane runs a SchemaBot version without the request's RPC; upgrade it and try again
 	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
+	ErrCodePendingDropRefused      = "pending_drop_refused"      // Pending drop restore refused: the target or the copy is in a state that makes the rename unsafe; nothing changed, and the message says what to fix
 )
 
 var retryableErrorCodes = map[string]bool{
@@ -181,6 +189,8 @@ var authoredErrorCodes = map[string]bool{
 	ErrCodeChangeGateRefused:       true,
 	ErrCodeChangeGateUnavailable:   true,
 	ErrCodeRouteNotConfigured:      true,
+	ErrCodePendingDropsUnsupported: true,
+	ErrCodeDataPlaneOutdated:       true,
 }
 
 // IsAuthoredErrorCode reports whether the server writes the message sent under
@@ -315,7 +325,7 @@ const (
 	// once: a refused operator has not made the requests being counted, and a
 	// message blaming "this caller" would send them looking for a fault in
 	// their own tooling instead of at the server's auth configuration.
-	PullRateLimitSharedReason = "too many pull requests; this server does not authenticate callers, so every client shares one request budget"
+	PullRateLimitSharedReason = "too many pull requests. This server does not authenticate callers, so every client shares one request budget"
 )
 
 // The reasons a check inspection is refused for exceeding its request budget,
@@ -323,7 +333,7 @@ const (
 // per-caller one on a server that does not authenticate callers.
 const (
 	ChecksInspectRateLimitCallerReason = "too many check inspections from this caller"
-	ChecksInspectRateLimitSharedReason = "too many check inspections; this server does not authenticate callers, so every client shares one request budget"
+	ChecksInspectRateLimitSharedReason = "too many check inspections. This server does not authenticate callers, so every client shares one request budget"
 )
 
 // NewRateLimitedResponse builds the body of a 429 refusal from the budget that
@@ -337,7 +347,7 @@ const (
 func NewRateLimitedResponse(reason string, retryAfter time.Duration) ErrorResponse {
 	seconds := max(int(math.Ceil(retryAfter.Seconds())), 1)
 	return ErrorResponse{
-		Error:             fmt.Sprintf("%s; retry in %ds", reason, seconds),
+		Error:             fmt.Sprintf("%s. Retry in %ds", reason, seconds),
 		ErrorCode:         ErrCodeRateLimited,
 		RetryAfterSeconds: seconds,
 	}
@@ -1069,6 +1079,10 @@ type PlanRequest struct {
 	// Target narrows the plan to one rollout member of the environment, named
 	// by its target or by deployment/target. Empty plans the rollout primary.
 	Target string `json:"target,omitempty"`
+	// Shards narrows the plan of a sharded target to the shards it names, so
+	// its apply runs on them before the rest. The engine must apply a plan to
+	// some shards first, and the database must have one target.
+	Shards []string `json:"shards,omitempty"`
 	// RendersRollout is a client capability flag: it says this client reads
 	// the plan's rollout block, shows the operator what applies on every
 	// member, and refuses an apply for the members the rollout lists as
@@ -1100,6 +1114,14 @@ type ApplyRequest struct {
 	// rollout-wide apply of an environment with more than one member from a
 	// caller that does not set it.
 	RendersRollout bool `json:"renders_rollout,omitempty"`
+	// ShowsRestores is a client capability flag: it says this client showed
+	// the tables a rollback plan restores from quarantine
+	// (PlanResponse.RollbackRestores) before applying it. Like RendersRollout
+	// it is not operator consent. The server refuses an apply of a plan that
+	// restores tables from a caller that does not set it, and a client sets
+	// it only when the plan listed restores, so a server that predates them
+	// never receives it.
+	ShowsRestores bool `json:"shows_restores,omitempty"`
 	// Override is the reason to ask for a freeze override when a freeze
 	// refuses the apply. At most 500 characters after trimming.
 	Override string `json:"override,omitempty"`
@@ -1111,6 +1133,14 @@ type ApplyRequest struct {
 	// as absent.
 	LockID *int64 `json:"lock_id,omitempty"`
 }
+
+// RollbackPlanShowsRestoresParam is the query parameter a client sets on POST
+// /api/rollback/plan to say it shows the tables a rollback plan restores from
+// quarantine (PlanResponse.RollbackRestores). A server plans those restores
+// only for a client that sets it. It travels in the query rather than the
+// body because the body is decoded strictly, so a server that predates it
+// would refuse the plan instead of ignoring the flag.
+const RollbackPlanShowsRestoresParam = "shows_restores"
 
 // ControlRequest is the HTTP request body for control operations
 // (stop, start, cutover, revert, skip-revert).
@@ -1169,11 +1199,16 @@ type PlanResponse struct {
 	// a narrowed plan was made for. Empty for a plan of the whole rollout. A
 	// narrowed plan says nothing about the environment's other members, so it
 	// is applied to that member alone and never passes a check.
-	NarrowedTo  string                   `json:"narrowed_to,omitempty"`
-	Engine      string                   `json:"engine"`
-	Changes     []*SchemaChangeResponse  `json:"changes"`
-	LintResults []*LintViolationResponse `json:"lint_violations"`
-	Errors      []string                 `json:"errors"`
+	NarrowedTo string `json:"narrowed_to,omitempty"`
+	// NarrowedToShards names, sorted, the shards a plan narrowed to some of
+	// its shards was made for. Empty for a plan of every shard. A plan
+	// narrowed this way says nothing about the other shards, so it is applied
+	// to those shards alone and never passes a check.
+	NarrowedToShards []string                 `json:"narrowed_to_shards,omitempty"`
+	Engine           string                   `json:"engine"`
+	Changes          []*SchemaChangeResponse  `json:"changes"`
+	LintResults      []*LintViolationResponse `json:"lint_violations"`
+	Errors           []string                 `json:"errors"`
 	// Shards carries the per-shard plan for a sharded engine: each changing shard
 	// and the changes it needs. The namespace-level Changes above collapse a
 	// keyspace to one entry, so a keyspace whose shards diverge is represented
@@ -1242,6 +1277,72 @@ type PlanResponse struct {
 	// since. A rollback runs only the inverse of its apply, so it leaves these
 	// tables as they are and plans nothing for them. Empty on every other plan.
 	RollbackLeavesAlone []*RollbackLeftTable `json:"rollback_leaves_alone,omitempty"`
+	// RollbackRestores lists, on a rollback plan only, the tables the apply
+	// being rolled back dropped that the rollback restores from quarantine,
+	// rows included. The plan has no statement for them: an apply of the plan
+	// renames each copy back before it runs anything else. Empty on every
+	// other plan.
+	RollbackRestores []*RollbackRestore `json:"rollback_restores,omitempty"`
+	// RollbackEmptyTables lists, on a rollback plan only, the tables the apply
+	// being rolled back dropped that the rollback creates again without their
+	// rows, because no copy of them can be restored, each with the reason.
+	// The plan's CREATE TABLE statements bring them back. Empty on every other
+	// plan.
+	RollbackEmptyTables []*RollbackEmptyTable `json:"rollback_empty_tables,omitempty"`
+}
+
+// RollbackEmptyTable is a dropped table a rollback creates again without its
+// rows (PlanResponse.RollbackEmptyTables).
+type RollbackEmptyTable struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	// Reason says why no copy can be restored: one of the RollbackEmpty
+	// reasons.
+	Reason string `json:"reason"`
+}
+
+// Reasons a rollback creates a dropped table again without its rows
+// (RollbackEmptyTable.Reason).
+const (
+	// RollbackEmptyNoCopy means no copy of the table is recorded for the
+	// apply, such as when it dropped the table while the quarantine was off.
+	// A copy a release that does not record copies made may still sit in the
+	// quarantine, unrecorded.
+	RollbackEmptyNoCopy = "no_copy"
+	// RollbackEmptyCopyDropped means the copy was dropped from the quarantine,
+	// past its retention or otherwise.
+	RollbackEmptyCopyDropped = "copy_dropped"
+	// RollbackEmptyCopyMissing means the copy is no longer in the quarantine,
+	// and neither a restore nor a drop of it is recorded.
+	RollbackEmptyCopyMissing = "copy_missing"
+	// RollbackEmptyCopyRestored means the copy was already restored.
+	RollbackEmptyCopyRestored = "copy_restored"
+	// RollbackEmptyCopyNeverMoved means the drop never moved the table into
+	// quarantine, so no copy of it exists and none will.
+	RollbackEmptyCopyNeverMoved = "copy_never_moved"
+	// RollbackEmptyCopyUnconfirmed means the copy is not yet confirmed in
+	// quarantine. Planning the rollback again once it is restores the rows. It
+	// is given only when no other reason keeps the table out.
+	RollbackEmptyCopyUnconfirmed = "copy_unconfirmed"
+	// RollbackEmptyNameShared means the rollback also changes a table of the
+	// same name in another namespace, and restoring this one would hold that
+	// change back.
+	RollbackEmptyNameShared = "name_shared"
+)
+
+// RollbackRestore is a table a rollback restores from quarantine
+// (PlanResponse.RollbackRestores, ApplyResponse.Restored).
+type RollbackRestore struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	DropID    string `json:"drop_id"`
+	// EstimatedRows and EstimatedBytes are the table's size when the rolled
+	// back apply planned its drop, when the engine reported one.
+	EstimatedRows  *int64 `json:"estimated_rows,omitempty"`
+	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
+	// ExpiresAt is the earliest time a copy is due to be dropped for good,
+	// unset while a target has not reported its retention.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // RollbackLeftTable is a table a rollback leaves as it is
@@ -1301,6 +1402,11 @@ type PlanRolloutResponse struct {
 	// some of the members with changes did. Empty for a mirrored rollout,
 	// whose lint is the response's own.
 	LintResults []*LintViolationResponse `json:"lint_results,omitempty"`
+	// LintInSeveralNamespaces is set when one member raised LintResults
+	// findings in more than one namespace, so each finding's line names the
+	// namespaces it holds in. LintResults cannot say this on its own, since a
+	// finding names its namespaces and its members without pairing them.
+	LintInSeveralNamespaces bool `json:"lint_in_several_namespaces,omitempty"`
 }
 
 // PlanMemberTableSizeResponse is one rollout member's plan-time size estimate
@@ -1359,6 +1465,12 @@ type PlanMemberGroupResponse struct {
 	Primary bool                    `json:"primary,omitempty"`
 	Changes []*SchemaChangeResponse `json:"changes"`
 	Shards  []*ShardPlanResponse    `json:"shards,omitempty"`
+	// MemberNamespaces names, parallel to Members, the schema each member
+	// holds the database under, set when the members run the same DDL under
+	// schemas that are not all the same. Changes and Shards then name the
+	// first member's schema, so a reader names each member's own instead of
+	// that one.
+	MemberNamespaces []string `json:"member_namespaces,omitempty"`
 }
 
 // PlanMemberAttentionResponse is a rollout member an apply cannot run on as
@@ -1474,17 +1586,63 @@ func (r *PlanResponse) RolloutHasChanges() bool {
 func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 	var result []UnsafeChange
 	seen := make(map[string]bool)
-	for _, plan := range r.MemberPlans() {
+	// A change listed once across groups holds in namespaces of several
+	// groups' plans, so it is counted against every namespace the rollout
+	// changes a table in, not against one group's.
+	namespaces := make(map[string]bool)
+	rollout := r.WholeRollout()
+	for i, plan := range r.MemberPlans() {
+		var group *PlanMemberGroupResponse
+		if rollout != nil && i < len(rollout.Groups) {
+			group = rollout.Groups[i]
+		}
+		groupNamespaces := make(map[string]bool)
+		plan.addNamespacesWithTableChanges(groupNamespaces)
+		for namespace := range groupNamespaces {
+			for _, own := range group.membersOwnNamespaces(namespace) {
+				namespaces[own] = true
+			}
+		}
 		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
-			key := strings.Join([]string{namespace, c.Table, c.DDL, c.Reason}, "\x00")
-			if seen[key] {
+			if c.ChangeType == VSchemaChangeType {
+				// A VSchema change's Table already names its keyspace, so it
+				// carries no namespace of its own and no schema count.
+				key := strings.Join([]string{c.Table, c.DDL, c.Reason}, "\x00")
+				if !seen[key] {
+					seen[key] = true
+					result = append(result, c)
+				}
 				return
 			}
-			seen[key] = true
-			result = append(result, c)
+			for _, own := range group.membersOwnNamespaces(namespace) {
+				key := strings.Join([]string{own, c.Table, c.DDL, c.Reason}, "\x00")
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				c.Namespace = own
+				result = append(result, c)
+			}
 		})
 	}
+	for i := range result {
+		if result[i].ChangeType != VSchemaChangeType {
+			result[i].PlanNamespaces = len(namespaces)
+		}
+	}
 	return result
+}
+
+// membersOwnNamespaces is the namespaces a group's change in namespace holds
+// in on its members. A group whose members hold its plan under schemas of
+// their own names its changes in its first member's schema, so a change there
+// holds in each member's own schema. Any other namespace, or a group without
+// per-member schemas, is the namespace itself.
+func (g *PlanMemberGroupResponse) membersOwnNamespaces(namespace string) []string {
+	if g == nil || len(g.MemberNamespaces) != len(g.Members) || len(g.MemberNamespaces) == 0 || namespace != g.MemberNamespaces[0] {
+		return []string{namespace}
+	}
+	return slices.Compact(slices.Sorted(slices.Values(g.MemberNamespaces)))
 }
 
 // RollbackKeptChange is one change of a rolled-back apply that the rollback
@@ -1566,6 +1724,128 @@ type ExistingCopyResponse struct {
 	Running bool `json:"running,omitempty"`
 }
 
+// KeepNarrowedShards holds a plan narrowed to some of its shards to the work
+// its apply runs, so every surface that renders or gates on the plan sees only
+// that work: Shards keeps the named shards alone, and a sharded namespace's
+// Changes keep only the tables a named shard changes, each carrying every
+// statement that shard runs on it. A narrowed apply holds back each
+// namespace's finalizer, its VSchema change included, for the apply that
+// finishes every shard, so the narrowed plan carries no finalizer or VSchema
+// work either. A plan of every shard is left as it is. The stored plan keeps
+// every shard, so the checks that judge a narrowing still see the shards it
+// leaves for later.
+func (r *PlanResponse) KeepNarrowedShards() {
+	if r == nil || len(r.NarrowedToShards) == 0 {
+		return
+	}
+	named := make(map[string]bool, len(r.NarrowedToShards))
+	for _, shard := range r.NarrowedToShards {
+		named[shard] = true
+	}
+	sharded := make(map[string]bool)
+	runs := make(map[string]map[string][]*TableChangeResponse)
+	var kept []*ShardPlanResponse
+	for _, sp := range r.Shards {
+		if sp == nil {
+			continue
+		}
+		sharded[sp.Namespace] = true
+		if !named[sp.Shard] {
+			continue
+		}
+		kept = append(kept, sp)
+		if runs[sp.Namespace] == nil {
+			runs[sp.Namespace] = make(map[string][]*TableChangeResponse)
+		}
+		for table, statements := range tableStatements(sp.Changes) {
+			if _, seen := runs[sp.Namespace][table]; !seen {
+				runs[sp.Namespace][table] = statements
+			}
+		}
+	}
+	r.Shards = kept
+	changes := r.Changes[:0]
+	for _, sc := range r.Changes {
+		if sc == nil {
+			continue
+		}
+		dropHeldBackNamespaceWork(sc)
+		if sharded[sc.Namespace] {
+			sc.TableChanges = narrowedTableChanges(sc.TableChanges, runs[sc.Namespace])
+		}
+		if len(sc.TableChanges) == 0 && len(sc.Metadata) == 0 && len(sc.RollbackBlockers) == 0 {
+			continue
+		}
+		changes = append(changes, sc)
+	}
+	r.Changes = changes
+}
+
+// tableStatements groups a shard's changes by table, each table's statements
+// in the order the shard runs them.
+func tableStatements(changes []*TableChangeResponse) map[string][]*TableChangeResponse {
+	byTable := make(map[string][]*TableChangeResponse)
+	for _, tc := range changes {
+		if tc == nil {
+			continue
+		}
+		byTable[tc.TableName] = append(byTable[tc.TableName], tc)
+	}
+	return byTable
+}
+
+// dropHeldBackNamespaceWork removes the finalizer and VSchema work from a
+// namespace of a narrowed plan, since its apply holds that work back.
+func dropHeldBackNamespaceWork(sc *SchemaChangeResponse) {
+	for _, key := range []string{NeedsFinalizerMetadataKey, VSchemaChangedMetadataKey, VSchemaDiffMetadataKey, VSchemaGeneratedOnlyMetadataKey} {
+		delete(sc.Metadata, key)
+	}
+	if len(sc.Metadata) == 0 {
+		sc.Metadata = nil
+	}
+}
+
+// narrowedTableChanges is a sharded namespace's table list as a narrowed plan
+// shows it: each table a named shard changes, in the namespace's order, with
+// every statement that shard runs on it.
+func narrowedTableChanges(entries []*TableChangeResponse, runs map[string][]*TableChangeResponse) []*TableChangeResponse {
+	var tables []*TableChangeResponse
+	listed := make(map[string]bool)
+	for _, tc := range entries {
+		if tc == nil || listed[tc.TableName] {
+			continue
+		}
+		statements, ok := runs[tc.TableName]
+		if !ok {
+			continue
+		}
+		listed[tc.TableName] = true
+		for _, run := range statements {
+			tables = append(tables, narrowedTableChange(entries, tc, run))
+		}
+	}
+	return tables
+}
+
+// narrowedTableChange is a namespace's entry for one statement a named shard
+// runs: the namespace's own entry for that statement when it has one, and
+// otherwise the shard's change, carrying the table's sizes from first, the
+// namespace's first entry for the table.
+func narrowedTableChange(entries []*TableChangeResponse, first, run *TableChangeResponse) *TableChangeResponse {
+	for _, entry := range entries {
+		if entry != nil && entry.TableName == run.TableName && entry.DDL == run.DDL {
+			return entry
+		}
+	}
+	change := *run
+	change.Namespace = first.Namespace
+	change.EstimatedRows = first.EstimatedRows
+	change.ShardCount = first.ShardCount
+	change.LargestShardRows = first.LargestShardRows
+	change.EstimatedBytes = first.EstimatedBytes
+	return &change
+}
+
 // ShardPlanResponse is one changing shard's plan: the keyspace it belongs to and
 // the table changes that shard needs.
 type ShardPlanResponse struct {
@@ -1610,6 +1890,10 @@ type PlanSummaryResponse struct {
 	// work an apply runs, so a plan whose only work is a finalize is not a
 	// no-change plan.
 	FinalizeCount int `json:"finalize_count,omitempty"`
+	// RestoreCount is how many tables a rollback plan restores from
+	// quarantine (PlanResponse.RollbackRestores). A restore is work an apply
+	// runs, so a plan whose only work is restoring is not a no-change plan.
+	RestoreCount int `json:"restore_count,omitempty"`
 }
 
 // PlansResponse is the HTTP response for GET /api/plans.
@@ -1667,6 +1951,17 @@ type UnsafeChange struct {
 	Reasons    []string `json:",omitempty"`
 	DDL        string
 	ChangeType string
+	// Namespace is the namespace whose table the change alters, set when the
+	// change was read from a plan. Empty for a VSchema change, whose Table
+	// already names its namespace.
+	Namespace string `json:",omitempty"`
+	// PlanNamespaces is how many namespaces the plan the change was read from
+	// changes a table in, so a renderer can say a change it lists once runs in
+	// "all 8 schemas". Zero when the change was not read from a plan.
+	PlanNamespaces int `json:",omitempty"`
+	// PlanDatabaseType is the database type of the plan the change was read
+	// from, which decides whether its namespaces are schemas or keyspaces.
+	PlanDatabaseType string `json:",omitempty"`
 }
 
 // UnsafeChanges returns all changes marked as unsafe across all namespaces:
@@ -1717,6 +2012,7 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 	}
 	type statement struct{ namespace, table, ddl string }
 	seen := make(map[statement]struct{})
+	planNamespaces := r.NamespacesWithTableChanges()
 	add := func(namespace string, t *TableChangeResponse) {
 		unsafeChange, ok := view(t)
 		if !ok {
@@ -1727,6 +2023,9 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 			return
 		}
 		seen[key] = struct{}{}
+		unsafeChange.Namespace = namespace
+		unsafeChange.PlanNamespaces = planNamespaces
+		unsafeChange.PlanDatabaseType = r.DatabaseType
 		fn(namespace, unsafeChange)
 	}
 	for _, sc := range r.Changes {
@@ -1746,6 +2045,29 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 		}
 		for _, t := range sp.Changes {
 			add(sp.Namespace, t)
+		}
+	}
+}
+
+// NamespacesWithTableChanges counts the namespaces the plan changes a table
+// in, from either the namespace or the per-shard view.
+func (r *PlanResponse) NamespacesWithTableChanges() int {
+	namespaces := make(map[string]bool)
+	r.addNamespacesWithTableChanges(namespaces)
+	return len(namespaces)
+}
+
+// addNamespacesWithTableChanges adds to namespaces each namespace the plan
+// changes a table in.
+func (r *PlanResponse) addNamespacesWithTableChanges(namespaces map[string]bool) {
+	for _, sc := range r.Changes {
+		if sc != nil && len(sc.TableChanges) > 0 {
+			namespaces[sc.Namespace] = true
+		}
+	}
+	for _, sp := range r.Shards {
+		if sp != nil && len(sp.Changes) > 0 {
+			namespaces[sp.Namespace] = true
 		}
 	}
 }
@@ -2272,8 +2594,9 @@ func (r *PlanResponse) FinalizesOnly(sc *SchemaChangeResponse) bool {
 }
 
 // HasChanges reports whether the plan carries any work an apply would execute:
-// table DDL in any namespace or on any shard, a VSchema update, or a finalizer
-// the engine asked for. Gates that decide whether a plan is actionable must use
+// table DDL in any namespace or on any shard, a VSchema update, a finalizer
+// the engine asked for, or, on a rollback, a table to restore from quarantine.
+// Gates that decide whether a plan is actionable must use
 // this rather than counting table changes alone — a VSchema-only or
 // finalizer-only plan has zero table changes but still requires an apply. A
 // shard row's DDL is work even when the namespace view carries none, since the
@@ -2286,6 +2609,9 @@ func (r *PlanResponse) HasChanges() bool {
 		if len(sc.TableChanges) > 0 || sc.HasVSchemaChange() || sc.NeedsFinalizer() {
 			return true
 		}
+	}
+	if len(r.RollbackRestores) > 0 {
+		return true
 	}
 	return slices.ContainsFunc(r.Shards, func(sp *ShardPlanResponse) bool {
 		return sp != nil && len(sp.Changes) > 0
@@ -2496,6 +2822,10 @@ type LintViolationResponse struct {
 	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
 	// finding was raised in, set when the plan covers more than one.
 	Namespace string `json:"namespace,omitempty"`
+	// Namespaces names every namespace that raised the finding, set only in a
+	// rollout's lint results, which list a finding raised in several
+	// namespaces once. Namespace is then the first of them.
+	Namespaces []string `json:"namespaces,omitempty"`
 	// Targets names the rollout members that raised the finding, set only in
 	// a rollout's lint results when some members with changes did not.
 	Targets []string `json:"targets,omitempty"`
@@ -2510,6 +2840,12 @@ type ApplyResponse struct {
 	// FreezeOverride is the override request that let this apply through
 	// the freezes holding its environment. Empty when no freeze held it.
 	FreezeOverride string `json:"freeze_override,omitempty"`
+	// Restored lists the tables a rollback restored from quarantine before its
+	// apply was stored.
+	Restored []*RollbackRestore `json:"restored,omitempty"`
+	// RestoredOnly says restoring the tables was all the rollback had to do.
+	// Its apply, ApplyID, is stored already completed, with nothing to watch.
+	RestoredOnly bool `json:"restored_only,omitempty"`
 }
 
 // ControlResponse is the HTTP response for simple control operations
@@ -2583,12 +2919,9 @@ type StartResponse struct {
 	StartedCount int64  `json:"started_count"`
 }
 
-// ReleaseResponse is the HTTP response for POST /api/release.
-type ReleaseResponse struct {
-	Accepted     bool   `json:"accepted"`
-	ErrorMessage string `json:"error_message,omitempty"`
-	Status       string `json:"status,omitempty"`
-}
+// ReleaseResponse is the HTTP response for POST /api/release, which answers
+// like the other control endpoints.
+type ReleaseResponse = ControlResponse
 
 // ProgressResponse is the HTTP response for GET /api/progress/apply/{apply_id}.
 type ProgressResponse struct {
@@ -2860,6 +3193,12 @@ type ShardProgressResponse struct {
 	// copies no rows (a CREATE TABLE, a DROP TABLE, or an instant ALTER), so
 	// a running shard reads as applying rather than running a table copy.
 	CopiesNoRows bool `json:"copies_no_rows,omitempty"`
+	// Throttled reports that the engine's throttler is pausing this shard's
+	// work, and ThrottleReason names the signal. The table's own Throttled
+	// and ThrottleReason name only its first throttled shard, so these say
+	// which shards are held back.
+	Throttled      bool   `json:"throttled,omitempty"`
+	ThrottleReason string `json:"throttle_reason,omitempty"`
 }
 
 // ApplyHistoryResponse represents a single apply in the history.

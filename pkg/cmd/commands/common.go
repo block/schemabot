@@ -176,7 +176,11 @@ type CLIConfig struct {
 	// DropTables lists live tables no schema file declares that the plan
 	// should drop, each by its exact name.
 	DropTables []string `yaml:"drop_tables"`
-	SchemaDir  string   `yaml:"-"` // Set by LoadCLIConfig, not from YAML
+	// Agents is the database's agent policy. The CLI does not act on it; it
+	// is declared and validated so plan and apply read a file that carries
+	// it, and refuse one an agent could misread, as the server does.
+	Agents    *schema.Agents `yaml:"agents,omitempty"`
+	SchemaDir string         `yaml:"-"` // Set by LoadCLIConfig, not from YAML
 }
 
 // PlanExclusions returns the config's declared exclusions, and its drop_tables,
@@ -222,6 +226,9 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	if _, err := engine.NewDroppedTables(cfg.DropTables); err != nil {
+		return nil, fmt.Errorf("schemabot.yaml: %w", err)
+	}
+	if err := schema.ValidateAgents(cfg.Agents); err != nil {
 		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	// Schema files are in the same directory as schemabot.yaml
@@ -421,6 +428,15 @@ func writeToTerminal(divert bool, fn func() error) error {
 	return fn()
 }
 
+// notifyPromptInterrupt delivers the interrupt signal while a confirmation
+// prompt waits for its answer, and returns the function that stops delivery.
+// Tests replace it to interrupt a prompt without signalling the test process.
+var notifyPromptInterrupt = func() (<-chan os.Signal, func()) {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	return sigCh, func() { signal.Stop(sigCh) }
+}
+
 // confirmActionOn is confirmAction with the prompt written somewhere other than
 // stdout. A command asked for machine-readable output owes stdout to the
 // program reading it, and still has to ask a person before it converges, so the
@@ -438,24 +454,33 @@ func confirmActionOn(out io.Writer, prompt, cancelMsg string) (bool, error) {
 		return nil
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	defer signal.Stop(sigCh)
+	sigCh, stopInterrupts := notifyPromptInterrupt()
+	defer stopInterrupts()
 
 	type readResult struct {
 		response string
 		err      error
 	}
 	resultCh := make(chan readResult, 1)
+	// After an interrupt the read stays blocked past the prompt's return, so
+	// the goroutine takes stdin from here rather than reading os.Stdin later,
+	// when a caller may have set it to something else.
+	stdin := os.Stdin
 	go func() {
-		reader := bufio.NewReader(os.Stdin)
+		reader := bufio.NewReader(stdin)
 		response, err := reader.ReadString('\n')
 		resultCh <- readResult{response, err}
 	}()
 
 	select {
 	case <-sigCh:
-		return false, cancelled()
+		// A Ctrl-C at the prompt ends the command before it sent anything.
+		// It exits as an interrupt rather than as a declined prompt, so a
+		// script or agent waiting on the command never reads it as success.
+		if err := cancelled(); err != nil {
+			return false, err
+		}
+		return false, promptInterrupted()
 	case r := <-resultCh:
 		// EOF with data is valid (e.g., echo -n yes | schemabot apply)
 		if r.err != nil && !errors.Is(r.err, io.EOF) {
@@ -743,11 +768,6 @@ type startResponseWrapper struct{ r *apitypes.StartResponse }
 func (w startResponseWrapper) IsAccepted() bool        { return w.r.Accepted }
 func (w startResponseWrapper) GetErrorMessage() string { return w.r.ErrorMessage }
 
-type releaseResponseWrapper struct{ r *apitypes.ReleaseResponse }
-
-func (w releaseResponseWrapper) IsAccepted() bool        { return w.r.Accepted }
-func (w releaseResponseWrapper) GetErrorMessage() string { return w.r.ErrorMessage }
-
 // checkAccepted checks that an API response has accepted=true.
 // Returns a formatted error using the operation name if not accepted.
 func checkAccepted(result acceptedResponse, operation string) error {
@@ -797,13 +817,62 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 	return ep, nil
 }
 
+// normalizeShardNames trims the spaces around each --shard name, so
+// --shard="-80, 80-c0" names 80-c0, and refuses a list with an empty name in
+// it, such as --shard=-80,,80-c0 or a trailing comma, which names no shard.
+func normalizeShardNames(shards []string) ([]string, error) {
+	if len(shards) == 0 {
+		return shards, nil
+	}
+	out := make([]string, len(shards))
+	for i, shard := range shards {
+		out[i] = strings.TrimSpace(shard)
+		if out[i] == "" {
+			return nil, fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+		}
+	}
+	return out, nil
+}
+
+// refuseShardsOfPullRequest refuses --shard on a plan or apply tracked to a
+// pull request. The server refuses an HTTP apply of a pull request's plan
+// narrowed to shards, since only an apply from a pull request comment keeps the
+// pull request's check blocked until every shard has the change. Refusing here
+// stops the operator at the first step, before a plan that could never be
+// applied, a confirmation prompt, or an apply, and names the comment that runs
+// the same command on the pull request. command names the CLI command refused.
+func refuseShardsOfPullRequest(command, environment string, shards []string, repository string, pullRequest int) error {
+	if len(shards) == 0 || repository == "" || pullRequest <= 0 {
+		return nil
+	}
+	comment := fmt.Sprintf("schemabot %s -e %s --shard=%s", command, environment, strings.Join(shards, ","))
+	return fmt.Errorf("--shard cannot be used with --repository and --pull-request: only an apply from a comment on the pull request keeps its check blocked until every shard has the change. Comment %s on the pull request instead", comment)
+}
+
 // writeNarrowedTo tells the operator a plan covers one rollout member, so a
 // plan with no changes is not read as the whole environment being up to date.
 func writeNarrowedTo(planResult *apitypes.PlanResponse) {
-	if planResult == nil || planResult.NarrowedTo == "" {
+	if planResult == nil {
 		return
 	}
-	fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	if planResult.NarrowedTo != "" {
+		fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	}
+	if len(planResult.NarrowedToShards) > 0 {
+		shards := make([]string, len(planResult.NarrowedToShards))
+		for i, shard := range planResult.NarrowedToShards {
+			shards[i] = ui.TerminalSafeLine(shard)
+		}
+		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(shards, ", "))
+	}
+}
+
+// showsRollbackRestores reports whether the apply says the CLI showed the
+// tables the plan restores from quarantine (apitypes.ApplyRequest.ShowsRestores):
+// a rollback lists them above its prompt. It is set only when the plan lists
+// restores, so a server that predates them never receives it.
+func showsRollbackRestores(planResult *apitypes.PlanResponse, operation string) bool {
+	return operation == "rollback" && len(planResult.RollbackRestores) > 0
 }
 
 // applyAndWatch extracts a plan ID, calls the apply API, prints status, and
@@ -838,7 +907,20 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		var applyErr error
 		// A narrowed plan is applied to the member it was made for and nowhere
 		// else; the server refuses to run it rollout-wide.
-		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, lockID, options)
+		req := apitypes.ApplyRequest{
+			PlanID:         planResult.PlanID,
+			Environment:    environment,
+			Caller:         caller,
+			Options:        options,
+			Target:         planResult.NarrowedTo,
+			RendersRollout: rendersRollout,
+			ShowsRestores:  showsRollbackRestores(planResult, operation),
+			Override:       strings.TrimSpace(override),
+		}
+		if lockID != 0 {
+			req.LockID = &lockID
+		}
+		applyResult, applyErr = client.CallApply(ep, req)
 		return applyErr
 	})
 	err = reportChangeGate(err, environment, operation, strings.TrimSpace(override) != "", format == OutputFormatJSON)
@@ -854,6 +936,9 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 	}
 
 	applyID := applyResult.ApplyID
+	if applyResult.RestoredOnly {
+		return "", writeRestoredOnly(applyResult, database, environment, format)
+	}
 
 	if !watch && format == OutputFormatJSON {
 		result := map[string]string{
@@ -869,6 +954,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		return applyID, nil
 	}
 
+	templates.WriteRollbackRestored(applyResult.Restored)
 	label := strings.ToUpper(operation[:1]) + operation[1:]
 	if applyID != "" {
 		fmt.Printf("\n%s started: %s\n", label, ui.TerminalSafeLine(applyID))
@@ -907,6 +993,22 @@ func stoppedBeforeSubmit(ctx context.Context, operation string) error {
 // error, a lost connection, or an apply the server answered as not accepted,
 // leaves it unknown whether work started, so it is not one.
 type notSubmittedError struct{ err error }
+
+// writeRestoredOnly reports a rollback that restored its tables from
+// quarantine and had nothing else to run, so the server stored its apply
+// already completed, with nothing to watch.
+func writeRestoredOnly(applyResult *apitypes.ApplyResponse, database, environment string, format OutputFormat) error {
+	if format == OutputFormatJSON {
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"apply_id":    applyResult.ApplyID,
+			"database":    database,
+			"environment": environment,
+			"restored":    applyResult.Restored,
+		})
+	}
+	templates.WriteRollbackRestoredOnly(applyResult.Restored)
+	return nil
+}
 
 func (e *notSubmittedError) Error() string { return e.err.Error() }
 func (e *notSubmittedError) Unwrap() error { return e.err }

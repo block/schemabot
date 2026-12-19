@@ -892,7 +892,7 @@ Retry-After: 3
 
 ```json
 {
-  "error": "too many pull requests for this database and environment; retry in 3s",
+  "error": "too many pull requests for this database and environment. Retry in 3s",
   "error_code": "rate_limited",
   "retry_after_seconds": 3
 }
@@ -1149,7 +1149,7 @@ live view:
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders`
-      ADD INDEX `idx_status`(`status`);
+      ADD INDEX `idx_status` (`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1209,7 +1209,9 @@ several operations when a rollout goes table by table.
 A sharded apply lists one operation per shard and table it changes, plus each
 keyspace's finalizer, and the response sets `sharded: true`. An apply that
 runs more than one operation, sharded or across several targets, also carries
-`max_operations_at_once`: how many of its operations the server runs at once.
+`max_operations_at_once`: how many of its operations run at once. That is the
+server's `max_drivers_per_apply`, lowered where a deployment's data plane runs
+fewer of one apply's operations at once.
 While the apply runs, the CLI and the PR comment state it beside the counts
 while more operations are running or queued for a slot than that, as "3
 queued (1 at a time)", so the queued operations read as waiting their turn.
@@ -1232,7 +1234,16 @@ CLI and the PR comment name the coverage, as in the example below. A shard
 that failed or stopped before it reported adds nothing. A shard sets `copies_no_rows: true` when every
 change it runs on the table copies no rows (a `CREATE TABLE`, a `DROP TABLE`,
 or an instant `ALTER`), so a running shard reads as applying rather than as a
-table copy. `estimated_bytes` is the table's planned size
+table copy. A shard the engine's throttler is holding back sets
+`throttled: true` and its own `throttle_reason`. The table's `throttled` and
+`throttle_reason` name only its first throttled shard, so the shards say which
+ones are held back. The CLI and the PR comment count them on the shards line
+(`· 31 throttled`), end each listed shard's line with `throttled`, and add one
+note per signal under the table with the reading of its slowest shard
+(`Throttled on 28 shards: commit-latency 112.4ms >= 100ms`). When the
+held-back shards name different signals, each shard's line names its own
+(`throttled: commit-latency`).
+`estimated_bytes` is the table's planned size
 across all its shards, and `planned_shards` the number of shards the plan
 recorded it spanning. A shard whose wave has not started reports its
 operation's state and no rows. A table on its keyspace's only shard keeps its
@@ -1513,7 +1524,8 @@ Response excerpt (illustrative values):
       "rows_total": 8000000,
       "estimated_bytes": 2600000000,
       "estimated_rows": 7900000,
-      "percent_complete": 25
+      "percent_complete": 25,
+      "eta_seconds": 1800
     }
   ]
 }
@@ -1522,6 +1534,10 @@ Response excerpt (illustrative values):
 Both rows report the same table under the same deployment; `target` names
 which member owns each copy. Each row's `estimated_bytes` and `estimated_rows`
 are that target's own copy of the table.
+
+A rollout's progress is read from storage, so each row's `eta_seconds` is the
+last estimate that target's driver saved, not a fresh countdown. The CLI and
+the PR comment both show the table's ETA as the slowest running target's.
 
 `already_converged` marks an operation the apply recorded completed when it was
 created, because its target already had the change: nothing ran there, so it
@@ -1689,7 +1705,7 @@ change shows its diff:
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (1 of 4 shards)
        ALTER TABLE `orders`
-           ADD INDEX `idx_created_at`(`created_at`);
+           ADD INDEX `idx_created_at` (`created_at`);
        • Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.00% · 620 / 1,000 rows · ETA: 3m 15s
@@ -1780,8 +1796,9 @@ a queued one as 0, and stays below 100 until every target is done.
 The numbers come from the engine while the apply is active, so they are as
 fresh as the last poll. Once the apply is terminal, the same endpoint answers
 from storage: rows, throttle state, and checksum counts are preserved on the
-task record along with `estimated_bytes`, and `metadata` holds the last position the engine reported; ETA
-and per-shard rows are not persisted in this view. A new attempt can display
+task record along with `estimated_bytes`, and `metadata` holds the last position the engine reported.
+`eta_seconds` is the last estimate the driver saved, and per-shard rows are not
+persisted in this view. A new attempt can display
 the prior attempt's position until its first progress save.
 
 ## What’s running across the fleet?
@@ -1791,13 +1808,13 @@ schemabot status -e production
 ```
 
 ```text
-2 active schema changes
+2 active applies
 
   APPLY ID          DATABASE  ENV         STATE                STARTED         SOURCE
   apply-example-73  shop      production  Running              20 minutes ago  example/store#42
   apply-example-72  billing   production  Waiting for cutover  2 hours ago     example/billing#73
 
-Recent schema changes
+Recent applies
 1 total: 1 Completed
 
   APPLY ID          DATABASE  ENV         STATE      STARTED     SOURCE
@@ -1817,7 +1834,7 @@ Output excerpt:
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders`
-      ADD INDEX `idx_status`(`status`);
+      ADD INDEX `idx_status` (`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1852,7 +1869,7 @@ request set it; a server that predates `active=false` omits the echo.
 
 Without `--state` or `--failed`, `schemabot status` makes one request for each
 half. It lists every active apply first, newest first, then the finished ones a
-page at a time under **Recent schema changes**. `--limit` and `--after` page
+page at a time under **Recent applies**. `--limit` and `--after` page
 the finished applies; a page reached with `--after` lists only finished
 applies.
 
@@ -1883,12 +1900,12 @@ schemabot status -e staging -n 1000
 Output excerpt (illustrative values):
 
 ```text
-1 active schema change
+1 active apply
 
   APPLY ID            DATABASE  ENV      STATE    STARTED         SOURCE
   apply-example-1171  shop      staging  Running  20 minutes ago  example/store#42
 
-Recent schema changes
+Recent applies
 1170 total: 1150 Completed · 20 Failed
 
   APPLY ID            DATABASE  ENV      STATE      STARTED         SOURCE
@@ -1896,7 +1913,7 @@ Recent schema changes
   ...
   apply-example-172   billing   staging  Completed  9 days ago      example/billing#75
 
-Showing the 1000 most recent schema changes. Add --after apply-example-172 for the next 1000.
+Showing the 1000 most recent applies. Add --after apply-example-172 for the next 1000.
 Use 'schemabot status <apply_id>' to view details
 ```
 
@@ -1907,7 +1924,7 @@ schemabot status -e staging -n 1000 --after apply-example-172
 Output excerpt (illustrative values):
 
 ```text
-Recent schema changes
+Recent applies
 1170 total: 1150 Completed · 20 Failed
 
   APPLY ID           DATABASE  ENV      STATE      STARTED      SOURCE
@@ -2131,7 +2148,7 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 ```json
 {
-  "error": "starting_after apply apply-example-76 is in environment staging, not production; repeat the previous page's filters"
+  "error": "starting_after apply apply-example-76 is in environment staging, not production. Repeat the previous page's filters"
 }
 ```
 
@@ -2311,7 +2328,7 @@ carries it gets no size line. A change the engine refuses carries
      ~ orders
        ALTER TABLE public.orders
            ADD COLUMN note text;
-       ℹ️ Changes the catalog only; no table rewrite.
+       ℹ️ Changes the catalog only. The table is not rewritten.
 ```
 
 A table change can also carry `notes`: facts about running it that its DDL
@@ -2333,7 +2350,7 @@ build fails while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "Builds the index while reads and writes continue; the table is not rewritten.",
+    "Builds the index while reads and writes continue. The table is not rewritten.",
     "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
@@ -2342,7 +2359,7 @@ build fails while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
-       ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+       ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
        ℹ️ Rebuilds invalid index `public.events_name_key`:
           - Once no build is running on it, the apply drops the invalid copy and builds it again.
           - The build fails while rows repeat its key (`name`).
@@ -2361,7 +2378,10 @@ part of that work, so it is not counted, and a namespace whose VSchema change
 the engine generates entirely from the plan's DDL has nothing to review, so it
 is counted by its DDL alone. A plan with no changes omits every count; a plan
 whose only work is a finalize carries `finalize_count` alone, and
-`list-plans` renders it as `1 finalize` rather than `no changes`. The
+`list-plans` renders it as `1 finalize` rather than `no changes`. A rollback
+plan also carries `restore_count`, the number of tables it restores from
+quarantine, so a rollback that only restores tables renders as `2 restore`
+rather than `no changes`. The
 repository, PR, and
 head SHA it was planned from appear when the plan came from a PR (an ad-hoc
 CLI plan has none, and older plans may lack the SHA); `deployment` names the
@@ -2375,7 +2395,9 @@ together: one deployment can address several targets, so read the pair. A plan
 made for one member with a target selector (`schemabot plan --target`) carries
 that member's `deployment/target` as `narrowed_to`; it says nothing about the
 environment's other members and is applied to that member alone. A plan of the
-whole rollout omits the field. Because a plan is
+whole rollout omits the field. Likewise, a plan of a sharded target made for
+some of its shards first carries those shards, sorted, as `narrowed_to_shards`;
+it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. A rollback plan that brings dropped tables back from quarantine lists them as `rollback_restores`, each with its `namespace`, `table`, `drop_id`, and, when known, `estimated_rows`, `estimated_bytes`, and `expires_at`; the apply restores them, rows included, before it runs anything else. A dropped table the rollback creates again without its rows, because its copy cannot be restored, is listed in `rollback_empty_tables` with its `namespace`, `table`, and a `reason`: `no_copy` (no copy is recorded for the apply), `copy_dropped` (the copy was dropped from quarantine), `copy_missing` (the copy is no longer in quarantine, and no restore or drop of it is recorded), `copy_restored` (the copy was already restored once), `copy_never_moved` (the drop never moved the table into quarantine, so no copy exists), `copy_unconfirmed` (the copy is not yet confirmed in quarantine, and planning the rollback again once it is restores the rows), or `name_shared` (the rollback also changes a table of the same name in another namespace, and restoring this one would hold that change back). `copy_unconfirmed` is given only when no other reason keeps the table out, so waiting for the copy and planning again does restore the rows. Because a plan is
 stamped with the commit it was computed from, a caller can join it back to the
 repository to inspect the proposed change at that commit. To establish what
 actually ran, inspect the apply's task DDL and outcome through progress.
@@ -2943,10 +2965,12 @@ logged. Its state and history are unchanged. See
 
 The database-independent route, `GET /api/logs?apply_id=apply-example-73`,
 returns the same shape. The default window is the latest 50 entries, returned
-oldest first. Set `limit` to request a larger window. When `truncated` is true,
-older entries exist; increasing the limit reads further back. There is no
-pagination cursor. Remote deployment logs cap the window at 999 entries per
-source, so increasing the limit cannot always recover the whole lifecycle.
+oldest first. Set `limit` to request a larger window, up to 999 entries. A
+larger `limit` is served as 999, for SchemaBot's own log and for each remote
+deployment source alike. When `truncated` is true, older entries exist.
+Increasing the limit reads further back, up to 999 entries. There is no
+pagination cursor, so the whole lifecycle of an apply with more entries than
+that cannot be read through this endpoint.
 
 An `apply_id` the server never stored answers `404` with `error_code`
 `not_found` and a message that names the ID. `schemabot logs <apply_id>`
@@ -3005,7 +3029,7 @@ target that logged nothing:
 
 ```json
 {
-  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\"; its targets are shop-001, shop-002",
+  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\". Its targets are shop-001, shop-002",
   "error_code": ""
 }
 ```
@@ -3035,7 +3059,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&target=shop-002
     "operations": [{"operation_key": "shop-002", "target": "shop-002", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one target's logs; upgrade it or omit --target."
+    "message": "The selected data plane does not support reading one target's logs. Upgrade it or omit --target."
   }]
 }
 ```
@@ -3075,7 +3099,7 @@ unsharded target's, returns `400` too, rather than its whole log:
 
 ```json
 {
-  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\"; its shards are -80, 80-",
+  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\". Its shards are -80, 80-",
   "error_code": ""
 }
 ```
@@ -3105,7 +3129,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&shard=-80
     "operations": [{"operation_key": "main/-80/orders", "target": "shop-production", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard."
+    "message": "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard."
   }]
 }
 ```
@@ -3215,7 +3239,7 @@ The successful source below has no log entries yet:
     "operations": [{"target": "archive-production", "operation_kind": "work"}],
     "code": "RemoteLogReadFailed",
     "reason": "remote_log_read_failed",
-    "message": "Data-plane logs could not be read; check server logs and retry."
+    "message": "Data-plane logs could not be read. Check server logs and retry."
   }]
 }
 ```

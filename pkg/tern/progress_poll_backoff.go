@@ -13,7 +13,9 @@ import (
 // and storage calls a failing poll makes take their own time, and a provider
 // that takes about 30s to fail each call can reach the stall bound before the
 // budget is spent, which ends the drive in a stall cancel instead. The drive's lease is renewed by its own heartbeat goroutine, which
-// keeps running through every wait.
+// keeps running through every wait. The group_finalizer drive is the
+// exception to the budget: during a progress outage it keeps polling at this
+// cap until its outage allowance runs out (finalizerProgressOutageAllowance).
 const progressPollBackoffCapMultiple = 16
 
 // progressPollWait returns how long a progress drive waits before its next

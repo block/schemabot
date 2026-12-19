@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -32,6 +33,8 @@ var _ BatchProgressClient = (*LocalClient)(nil)
 type progressReads struct {
 	apply *storage.Apply
 	tasks []*storage.Task
+	// tasksReread reports that tasks were read again after a terminal verdict.
+	tasksReread bool
 
 	// operations holds the apply's operations read so far, by id.
 	operations map[int64]*storage.ApplyOperation
@@ -144,6 +147,70 @@ func (r *progressReads) recordedApply(ctx context.Context, c *LocalClient) (*sto
 	return r.recorded, r.recordedErr
 }
 
+// tasksNoOlderThanVerdict re-reads the apply's tasks, once, when the
+// recorded state an answer overlays on them is terminal. The verdict is read
+// after the tasks, and the drive writes a task's final row, the copies its
+// DROP moved included, before it records the verdict. Without the second
+// read, a task that finished between the two reads would be served as it was
+// before it finished under a terminal state, and a caller that stops polling
+// on that state would never see the task's final row.
+//
+// When the first read already found every task terminal there is nothing to
+// re-read: the drive writes a task's copies with its terminal row or before
+// it, never after, so a terminal row is already the final one. Resting states
+// such as stopped are not terminal and still take the second read.
+func (r *progressReads) tasksNoOlderThanVerdict(ctx context.Context, c *LocalClient, scopedOp *storage.ApplyOperation) error {
+	if r.tasksReread {
+		return nil
+	}
+	if everyTaskTerminal(r.tasks) {
+		c.logger.Debug("progress: every task was terminal when first read, so the tasks are not read again",
+			r.apply.LogAttrs()...)
+		return nil
+	}
+	if !r.verdictIsTerminal(ctx, c, scopedOp) {
+		return nil
+	}
+	tasks, err := c.storage.Tasks().GetByApplyID(ctx, r.apply.ID)
+	if err != nil {
+		return fmt.Errorf("re-read tasks for apply %s after its terminal verdict: %w", r.apply.ApplyIdentifier, err)
+	}
+	r.tasks = tasks
+	r.tasksReread = true
+	return nil
+}
+
+// everyTaskTerminal reports whether every task is in a terminal state.
+func everyTaskTerminal(tasks []*storage.Task) bool {
+	for _, task := range tasks {
+		if !state.IsTerminalTaskState(task.State) {
+			return false
+		}
+	}
+	return true
+}
+
+// verdictIsTerminal reports whether the recorded state an answer overlays on
+// its tasks is terminal: the scoped operation's state, or the apply's
+// re-read record for an answer about the whole apply.
+func (r *progressReads) verdictIsTerminal(ctx context.Context, c *LocalClient, scopedOp *storage.ApplyOperation) bool {
+	if scopedOp != nil {
+		return state.IsTerminalApplyState(scopedOp.State)
+	}
+	recorded, err := r.recordedApply(ctx, c)
+	if err != nil {
+		c.logger.Warn("progress: serving tasks as first read because the apply record could not be re-read",
+			append(r.apply.LogAttrs(), "error", err)...)
+		return false
+	}
+	if recorded == nil {
+		c.logger.Warn("progress: serving tasks as first read because the apply record is gone",
+			r.apply.LogAttrs()...)
+		return false
+	}
+	return state.IsTerminalApplyState(recorded.State)
+}
+
 // settledControlRequests returns the apply's settled control requests, read
 // once. See LocalClient.settledControlRequests for why callers degrade on an
 // error rather than fail the answer.
@@ -178,27 +245,42 @@ func (c *LocalClient) BatchProgress(ctx context.Context, req *ternv1.BatchProgre
 		Operations: make([]*ternv1.OperationProgress, 0, len(req.GetApplyOperationIds())),
 	}
 	for _, applyOperationID := range req.GetApplyOperationIds() {
-		entry := &ternv1.OperationProgress{ApplyOperationId: applyOperationID}
-		if applyOperationID == "" {
-			c.logger.Warn("batch progress: answering an entry with no apply_operation_id with INVALID_ARGUMENT instead of the whole apply's progress",
-				reads.apply.LogAttrs()...)
-			entry.ErrorCode = int32(codes.InvalidArgument)
-			entry.ErrorMessage = fmt.Sprintf("batch progress for apply %s: apply_operation_id is required for each entry; ask Progress without one for the whole apply", reads.apply.ApplyIdentifier)
-			resp.Operations = append(resp.Operations, entry)
-			continue
-		}
-		progress, err := c.progressFromReads(ctx, reads, applyOperationID)
+		entry, err := c.batchProgressEntry(ctx, reads, applyOperationID)
 		if err != nil {
-			c.logger.Warn("batch progress: answering one operation with the error its own progress request would fail with",
-				append(reads.apply.LogAttrs(), "apply_operation_id", applyOperationID, "error", err)...)
-			entry.ErrorCode = int32(progressErrorCode(err))
-			entry.ErrorMessage = err.Error()
-		} else {
-			entry.Progress = progress
+			return nil, err
 		}
 		resp.Operations = append(resp.Operations, entry)
 	}
 	return resp, nil
+}
+
+// batchProgressEntry answers one operation of a batch progress request: its
+// scoped progress, or the error that operation's own Progress request would
+// fail with. When the caller hung up, nobody will receive the batch, so the
+// error ends the whole call instead of answering the remaining operations.
+func (c *LocalClient) batchProgressEntry(ctx context.Context, reads *progressReads, applyOperationID string) (*ternv1.OperationProgress, error) {
+	entry := &ternv1.OperationProgress{ApplyOperationId: applyOperationID}
+	if applyOperationID == "" {
+		c.logger.Warn("batch progress: answering an entry with no apply_operation_id with INVALID_ARGUMENT instead of the whole apply's progress",
+			reads.apply.LogAttrs()...)
+		entry.ErrorCode = int32(codes.InvalidArgument)
+		entry.ErrorMessage = fmt.Sprintf("batch progress for apply %s: apply_operation_id is required for each entry; ask Progress without one for the whole apply", reads.apply.ApplyIdentifier)
+		return entry, nil
+	}
+	progress, err := c.progressFromReads(ctx, reads, applyOperationID)
+	if err == nil {
+		entry.Progress = progress
+		return entry, nil
+	}
+	attrs := append(reads.apply.LogAttrs(), "apply_operation_id", applyOperationID, "error", err)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		c.logger.Debug("batch progress: the caller hung up, so the remaining operations are not answered", attrs...)
+		return nil, fmt.Errorf("batch progress for apply %s: %w", reads.apply.ApplyIdentifier, err)
+	}
+	c.logger.Warn("batch progress: answering one operation with the error its own progress request would fail with", attrs...)
+	entry.ErrorCode = int32(progressErrorCode(err))
+	entry.ErrorMessage = err.Error()
+	return entry, nil
 }
 
 // progressErrorCode is the gRPC status code a failed progress read is

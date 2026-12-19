@@ -8,12 +8,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
 	mysql "github.com/block/mysql"
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -37,12 +35,7 @@ func TestE2EPlanEngineRefusalFailsCheckAndExplainsOnComment(t *testing.T) {
 	dbConfig.AllowedDirs = []string{"schema"}
 	svc.Config().Databases[dbName] = dbConfig
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	orders := "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"
 	ordersWithNote := "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `note` varchar(255) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"
@@ -64,9 +57,9 @@ func TestE2EPlanEngineRefusalFailsCheckAndExplainsOnComment(t *testing.T) {
 
 	// The PR comment shows the engine's refusal, not the fixed line an
 	// unrecognized failure gets, and no detail of the target. The comment
-	// escapes the refusal's quotes as HTML entities, which GitHub renders as
-	// quotes.
-	refusal := fmt.Sprintf("table \"orders\" is declared by both schema files \"%[1]s/orders.sql\" and \"%[1]s/orders_extras.sql\". Declare each table in exactly one schema file", dbName)
+	// shows the quoted table name as inline code and escapes the quotes
+	// around each file path as HTML entities, which GitHub renders as quotes.
+	refusal := fmt.Sprintf("table `orders` is declared by both schema files \"%[1]s/orders.sql\" and \"%[1]s/orders_extras.sql\". Declare each table in exactly one schema file", dbName)
 	comment := awaitCommentContaining(t, result, "> "+html.EscapeString(refusal))
 	assert.Contains(t, comment, "## ❌ Plan Failed")
 	assert.NotContains(t, comment, unexpectedFailureMessage)

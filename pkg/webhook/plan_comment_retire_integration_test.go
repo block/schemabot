@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -19,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -28,6 +27,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
+	"github.com/block/schemabot/pkg/storage/storagetest"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/spirit/pkg/utils"
 )
@@ -48,6 +48,9 @@ type planCommentFakeGitHub struct {
 	headSHA       string
 	baseRef       string
 	prFetches     int
+	// onDelete, when set before any request, runs as each comment delete
+	// arrives, before the fake records it.
+	onDelete func()
 }
 
 func (f *planCommentFakeGitHub) createComment() (int64, string) {
@@ -170,6 +173,9 @@ func setupFakeGitHubForPlanComments(t *testing.T) (*ghclient.InstallationClient,
 		segments := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		commentID, err := strconv.ParseInt(segments[len(segments)-1], 10, 64)
 		require.NoError(t, err, "comment delete path must end in the comment id")
+		if fake.onDelete != nil {
+			fake.onDelete()
+		}
 		if !fake.deleteComment(commentID) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
@@ -215,10 +221,7 @@ func setupFakeGitHubForPlanComments(t *testing.T) (*ghclient.InstallationClient,
 		})
 	})
 
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	return ghclient.NewInstallationClient(client, logger), fake
 }
@@ -928,6 +931,252 @@ func TestPlanCommentDeleteFailureRetriesOnNextSupersede(t *testing.T) {
 	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
 	assert.ElementsMatch(t, []int64{1001, 1002}, fake.deletedCommentIDs())
 	assert.Equal(t, []string{"shaC"}, unretiredHeads(t, st, repo, 42, "orders", "mysql"))
+}
+
+// planCommentApplyReadHookStorage runs afterRead once each read of the PR's
+// applies has returned its rows, numbering the reads from one. The read still
+// returns the rows it read, so afterRead can store an apply that the read
+// already missed, or fail the read, at an exact point in a sweep. Every other
+// read and write passes through, except that markErr and unmarkErr, when set,
+// are returned by MarkDeleted and UnmarkDeleted in place of the write.
+type planCommentApplyReadHookStorage struct {
+	storage.Storage
+	afterRead func(read int) error
+	reads     int
+	markErr   error
+	unmarkErr error
+}
+
+func (s *planCommentApplyReadHookStorage) Applies() storage.ApplyStore {
+	return &applyReadHookStore{ApplyStore: s.Storage.Applies(), owner: s}
+}
+
+func (s *planCommentApplyReadHookStorage) PlanComments() storage.PlanCommentStore {
+	return &planCommentMarkHookStore{PlanCommentStore: s.Storage.PlanComments(), owner: s}
+}
+
+type planCommentMarkHookStore struct {
+	storage.PlanCommentStore
+	owner *planCommentApplyReadHookStorage
+}
+
+func (s *planCommentMarkHookStore) MarkDeleted(ctx context.Context, id int64) (bool, error) {
+	if s.owner.markErr != nil {
+		return false, s.owner.markErr
+	}
+	return s.PlanCommentStore.MarkDeleted(ctx, id)
+}
+
+func (s *planCommentMarkHookStore) UnmarkDeleted(ctx context.Context, id int64) error {
+	if s.owner.unmarkErr != nil {
+		return s.owner.unmarkErr
+	}
+	return s.PlanCommentStore.UnmarkDeleted(ctx, id)
+}
+
+type applyReadHookStore struct {
+	storage.ApplyStore
+	owner *planCommentApplyReadHookStorage
+}
+
+func (s *applyReadHookStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storage.Apply, error) {
+	applies, err := s.ApplyStore.GetByPR(ctx, repo, pr)
+	if err != nil {
+		return nil, err
+	}
+	s.owner.reads++
+	if s.owner.afterRead != nil {
+		if hookErr := s.owner.afterRead(s.owner.reads); hookErr != nil {
+			return nil, hookErr
+		}
+	}
+	return applies, nil
+}
+
+// setupSupersededSweepOverApplyReads posts a staging plan comment at shaA, then
+// returns the slot of a shaB comment covering only production, which supersedes
+// the shaA comment by being for another head without being the plan the PR
+// shows for staging. Posting the shaB comment sweeps the shaA comment, and the
+// returned hook storage lets the test act between the sweep's reads.
+func setupSupersededSweepOverApplyReads(t *testing.T, repo, database string) (*Handler, storage.Storage, *planCommentFakeGitHub, *planCommentApplyReadHookStorage, planCommentSlot) {
+	t.Helper()
+	hooked := &planCommentApplyReadHookStorage{}
+	h, st, fake := setupPlanCommentHandlerOver(t, repo, true, func(st storage.Storage) storage.Storage {
+		hooked.Storage = st
+		return hooked
+	})
+	slot := planCommentSlot{Database: database, DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+	fake.setCurrentHead("shaA")
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+	require.Equal(t, 0, hooked.reads, "the first comment has nothing to supersede, so nothing has read the applies yet")
+
+	slot.HeadSHA = "shaB"
+	slot.Environments = []string{"production"}
+	fake.setCurrentHead("shaB")
+	return h, st, fake, hooked, slot
+}
+
+// A sweep reads the PR's applies once and then retires each superseded
+// comment, and an apply can be stored after that read. The apply is made while
+// the staging plan comment is still the plan the PR shows for staging, so it
+// relied on that comment. Marking the comment deleted and reading the applies
+// again finds the apply, so the comment is minimized and stays expandable
+// instead of being deleted.
+func TestPlanCommentAnApplyStoredAfterTheSweepReadTheAppliesIsNotDeleted(t *testing.T) {
+	const repo = "org/plan-retire-apply-after-read"
+	const database = "apply_after_read_orders"
+	h, st, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.afterRead = func(read int) error {
+		if read == 1 {
+			createRunningApplyForHead(t, st, repo, 42, database, "staging", "shaX")
+		}
+		return nil
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Equal(t, 2, hooked.reads, "the sweep reads the applies again after marking the comment deleted")
+	assert.Empty(t, fake.deletedCommentIDs(), "a comment an apply relied on must never be deleted")
+	assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes(), "the comment the apply relied on is minimized")
+	comments, err := st.PlanComments().ListForSlot(t.Context(), repo, 42, database, "mysql")
+	require.NoError(t, err)
+	require.Len(t, comments, 2)
+	assert.Equal(t, int64(1001), comments[0].GitHubCommentID)
+	assert.Nil(t, comments[0].DeletedAt, "the comment is still on the PR, so its row is not left marked deleted")
+	assert.NotNil(t, comments[0].MinimizedAt)
+}
+
+// The row is marked deleted before GitHub is asked to delete the comment, so
+// anything that lists the slot's unretired comments while the delete is in
+// flight, as the apply path does to find the plan the PR showed, no longer sees
+// it.
+func TestPlanCommentIsRetiredInStorageBeforeGitHubDeletesIt(t *testing.T) {
+	const repo = "org/plan-retire-mark-before-delete"
+	const database = "mark_before_delete_orders"
+	h, st, fake, _, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	var shownDuringDelete []string
+	fake.onDelete = func() {
+		comments, err := st.PlanComments().ListUnretiredForSlot(t.Context(), repo, 42, database, "mysql")
+		assert.NoError(t, err)
+		for _, c := range comments {
+			shownDuringDelete = append(shownDuringDelete, c.HeadSHA)
+		}
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Equal(t, []int64{1001}, fake.deletedCommentIDs())
+	assert.Equal(t, []string{"shaB"}, shownDuringDelete, "the comment being deleted is already retired in storage")
+}
+
+// When the second read of the applies fails, SchemaBot cannot tell whether an
+// apply relied on the comment. It leaves the comment on the PR, unmarked so a
+// later sweep decides again, and deletes nothing.
+func TestPlanCommentUnreadableSecondApplyReadLeavesTheCommentAndItsRow(t *testing.T) {
+	const repo = "org/plan-retire-second-read-fails"
+	const database = "second_read_fails_orders"
+	h, st, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.afterRead = func(read int) error {
+		if read == 2 {
+			return errors.New("list applies of the PR: injected failure")
+		}
+		return nil
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs(), "a comment whose apply record could not be read must not be deleted")
+	assert.Empty(t, fake.minimizedNodes())
+	assert.Equal(t, []string{"shaA", "shaB"}, unretiredHeads(t, st, repo, 42, database, "mysql"),
+		"the comment's row is unmarked, so the next sweep decides again")
+}
+
+// The second read of the applies fails and the deleted mark cannot be cleared
+// either. No later sweep lists a marked comment, so SchemaBot minimizes it
+// rather than leave a superseded plan expanded on the PR, and deletes nothing.
+func TestPlanCommentWhoseMarkCannotBeClearedIsMinimized(t *testing.T) {
+	const repo = "org/plan-retire-unmark-fails"
+	const database = "unmark_fails_orders"
+	h, _, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.unmarkErr = errors.New("clear the deleted mark: injected failure")
+	hooked.afterRead = func(read int) error {
+		if read == 2 {
+			return errors.New("list applies of the PR: injected failure")
+		}
+		return nil
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs())
+	assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes())
+}
+
+// An apply relied on the comment, so it is minimized, and clearing its
+// deleted mark fails. The comment is still minimized: the minimize does not
+// depend on the mark being cleared.
+func TestPlanCommentAnApplyReliedOnIsMinimizedWhenItsMarkCannotBeCleared(t *testing.T) {
+	const repo = "org/plan-retire-actioned-unmark-fails"
+	const database = "actioned_unmark_fails_orders"
+	h, st, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.unmarkErr = errors.New("clear the deleted mark: injected failure")
+	hooked.afterRead = func(read int) error {
+		if read == 1 {
+			createRunningApplyForHead(t, st, repo, 42, database, "staging", "shaX")
+		}
+		return nil
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs(), "a comment an apply relied on must never be deleted")
+	assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes())
+}
+
+// Recording the deletion fails, and the mark may have committed anyway, in
+// which case no later sweep lists the comment. SchemaBot deletes nothing and
+// minimizes the comment, so it does not stay expanded on the PR.
+func TestPlanCommentWhoseDeleteMarkFailsIsMinimizedNotDeleted(t *testing.T) {
+	const repo = "org/plan-retire-mark-fails"
+	const database = "mark_fails_orders"
+	h, _, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.markErr = errors.New("mark the comment deleted: injected failure")
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs(), "nothing is deleted without its storage mark")
+	assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes())
+	assert.Equal(t, 1, hooked.reads, "the sweep does not re-check a comment it never marked")
+}
+
+// Two sweeps of the slot list the same superseded comment, and the other one
+// marks it deleted first. This sweep's mark stamps nothing, so it leaves the
+// comment to the sweep that owns the mark: it deletes nothing, minimizes
+// nothing, and does not clear that sweep's mark.
+func TestPlanCommentMarkedByAnotherSweepIsLeftToThatSweep(t *testing.T) {
+	const repo = "org/plan-retire-other-sweep"
+	const database = "other_sweep_orders"
+	h, st, fake, hooked, slot := setupSupersededSweepOverApplyReads(t, repo, database)
+	hooked.afterRead = func(read int) error {
+		if read == 1 {
+			comments, err := st.PlanComments().ListUnretiredForSlot(t.Context(), repo, 42, database, "mysql")
+			require.NoError(t, err)
+			require.Len(t, comments, 2)
+			require.Equal(t, "shaA", comments[0].HeadSHA)
+			require.True(t, storagetest.MarkPlanCommentDeleted(t, st, comments[0].ID), "the other sweep owns the mark")
+		}
+		return nil
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+	assert.Empty(t, fake.deletedCommentIDs())
+	assert.Empty(t, fake.minimizedNodes())
+	assert.Equal(t, 1, hooked.reads, "the sweep does not re-check a comment another sweep owns")
+	comments, err := st.PlanComments().ListForSlot(t.Context(), repo, 42, database, "mysql")
+	require.NoError(t, err)
+	require.Len(t, comments, 2)
+	assert.NotNil(t, comments[0].DeletedAt, "the other sweep's mark stays")
 }
 
 // insertPlanCommentRow records an already-posted plan comment directly in

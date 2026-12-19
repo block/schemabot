@@ -168,9 +168,9 @@ func TestEnginePlanBlocksTablesThatReachNewObjectsInAMissingSchema(t *testing.T)
 
 	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, plannedStatements(result))
 	assert.Equal(t, map[string]string{
-		"par":    `the schema that would hold table "par" does not exist on the target; create the schema first`,
-		"ch1":    `the schema that would hold table "ch1" does not exist on the target; create the schema first`,
-		"status": `the schema that would hold enum type "status" does not exist on the target; create the schema first`,
-		"tasks":  `the schema that would hold table "tasks" does not exist on the target; create the schema first`,
+		"par":    `the schema that would hold table "par" does not exist on the target. Create the schema first`,
+		"ch1":    `the schema that would hold table "ch1" does not exist on the target. Create the schema first`,
+		"status": `the schema that would hold enum type "status" does not exist on the target. Create the schema first`,
+		"tasks":  `the schema that would hold table "tasks" does not exist on the target. Create the schema first`,
 	}, blockedReasons(t, result))
 }

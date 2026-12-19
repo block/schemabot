@@ -186,18 +186,21 @@ func protoIndexCatalogToAPI(indexes []*ternv1.IndexCatalog) []*apitypes.IndexCat
 	return result
 }
 
-func protoSchemaFilesToAPI(sf map[string]*ternv1.SchemaFiles) map[string]*apitypes.SchemaFiles {
-	result := make(map[string]*apitypes.SchemaFiles, len(sf))
-	for namespace, nsFiles := range sf {
-		if nsFiles == nil {
-			result[namespace] = &apitypes.SchemaFiles{Files: map[string]string{}}
-			continue
-		}
-		files := make(map[string]string, len(nsFiles.Files))
-		maps.Copy(files, nsFiles.Files)
-		result[namespace] = &apitypes.SchemaFiles{Files: files}
+// lintViolationResponseFromProto converts a plan's lint finding to its HTTP
+// form. Every plan response and the rollout's merged findings convert through
+// here, so a new field crosses the boundary with one edit.
+func lintViolationResponseFromProto(v *ternv1.LintViolation) *apitypes.LintViolationResponse {
+	return &apitypes.LintViolationResponse{
+		Message:    v.GetMessage(),
+		Table:      v.GetTable(),
+		Column:     v.GetColumn(),
+		Linter:     v.GetLinter(),
+		Severity:   v.GetSeverity(),
+		FixType:    v.GetFixType(),
+		Suggestion: v.GetSuggestion(),
+		Context:    v.GetContext(),
+		Namespace:  v.GetNamespace(),
 	}
-	return result
 }
 
 // tableChangeResponseFromProto converts a proto table change to its HTTP API
@@ -272,17 +275,7 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 	}
 
 	for _, w := range resp.LintViolations {
-		httpResp.LintResults = append(httpResp.LintResults, &apitypes.LintViolationResponse{
-			Message:    w.Message,
-			Table:      w.Table,
-			Column:     w.Column,
-			Linter:     w.Linter,
-			Severity:   w.Severity,
-			FixType:    w.FixType,
-			Suggestion: w.Suggestion,
-			Context:    w.Context,
-			Namespace:  w.Namespace,
-		})
+		httpResp.LintResults = append(httpResp.LintResults, lintViolationResponseFromProto(w))
 	}
 
 	// Carry per-shard changes so the plan comment can show what applies to which
@@ -542,6 +535,7 @@ func protoShardPlansToStorage(shards []*ternv1.ShardPlan) ([]storage.ShardPlan, 
 		sp := storage.ShardPlan{
 			Shard:     shardName,
 			Namespace: namespace,
+			Placement: strings.TrimSpace(shard.Placement),
 		}
 		// Carry the shard's own changes so the apply-create fan-out can build
 		// per-shard tasks from per-shard DDL. This is remote/untrusted data-plane

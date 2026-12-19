@@ -361,7 +361,7 @@ func (h *Handler) blockUnsafeWithoutOptIn(ctx context.Context, client *ghclient.
 	}
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	commentData.UnsafeChanges = append(commentData.UnsafeChanges, memberUnsafe...)
 	commentData.HasUnsafeChanges = true
 	if runsMemberWork {
@@ -388,6 +388,15 @@ func narrowedTarget(planResp *apitypes.PlanResponse, target string) string {
 		return ""
 	}
 	return target
+}
+
+// narrowPlanComment sets the target and shards a comment about this plan
+// names, so its metadata line and every command it offers carry the same
+// narrowing as the plan. The shards come from the plan, which records them
+// sorted, rather than from the command as typed.
+func narrowPlanComment(data *templates.PlanCommentData, planResp *apitypes.PlanResponse, target string) {
+	data.Target = narrowedTarget(planResp, target)
+	data.Shards = planResp.NarrowedToShards
 }
 
 // memberWorkRefusalMessage tells the operator why the other targets' work was
@@ -570,8 +579,7 @@ func objectsDifferenceReason(primary string, tables []string) string {
 }
 
 func primaryTargetChanged(pinned, current *storage.Plan) bool {
-	return (routing.ExecutionTarget{Deployment: pinned.Deployment, Target: pinned.Target}).MemberID() !=
-		(routing.ExecutionTarget{Deployment: current.Deployment, Target: current.Target}).MemberID()
+	return memberIDOf(pinned) != memberIDOf(current)
 }
 
 func (h *Handler) logConfirmedPrimaryTargetChanged(pinned, current *storage.Plan, environment string) {

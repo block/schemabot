@@ -753,7 +753,7 @@ func TestEngine_Plan_DropByEmptiedFileInMultiNamespaceFails(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "orders" cannot be placed: namespaces [billing testdb] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "orders" cannot be placed: namespaces [billing testdb] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
 	assert.Nil(t, result)
 }
 
@@ -783,7 +783,7 @@ func TestEngine_Plan_DropByDeletedFileInSharedDatabaseRefuses(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
 	assert.Nil(t, result)
 }
 
@@ -813,7 +813,7 @@ func TestEngine_Plan_UnplaceableDropNamesTheTargetDatabase(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask a SchemaBot operator to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
 	assert.Nil(t, result)
 }
 
@@ -1208,10 +1208,10 @@ func TestEngine_FetchCurrentSchema(t *testing.T) {
 }
 
 // A cancel that reaches a still-running schema change must clear the
-// resumability artifacts so a later apply starts cleanly, while preserving the
-// user's live base table. It disposes of them under the same policy as a cancel
-// that finds no runner alive: the copies are preserved in the quarantine, the
-// metadata describing them is dropped.
+// resumability artifacts so a later apply starts cleanly, while keeping the
+// user's live base table. It disposes of them the same way as a cancel that
+// finds no runner alive: a cancel is final, so the copies and the metadata
+// describing them are all dropped and nothing goes to the quarantine.
 func TestEngine_CancelledArtifactCleanup(t *testing.T) {
 	dsn, db := setupTestMySQL(t)
 	cleanupTables(t, db)
@@ -1252,8 +1252,79 @@ func TestEngine_CancelledArtifactCleanup(t *testing.T) {
 	for _, artifact := range append(copies, metadata...) {
 		assert.False(t, tableExists(t, db, artifact), "artifact should leave the target: %s", artifact)
 	}
-	assert.Len(t, listQuarantinedTables(t, db), len(copies),
-		"the copies must be preserved rather than dropped")
+	assert.Empty(t, listQuarantinedTables(t, db),
+		"a cancelled schema change's copies are dropped, not quarantined")
+}
+
+// blockedReleaseDeadline bounds how long a release blocked on a metadata lock
+// may take in a test whose release deadline is far shorter.
+const blockedReleaseDeadline = 30 * time.Second
+
+// A cancel that reaches a running schema change drops what it left within a
+// bounded time. When a transaction holds a metadata lock on the shadow table,
+// the DROP waits for it only until the release deadline: the cancel then fails
+// with an error naming that deadline, the waiting DROP is ended on the server,
+// and the shadow table stays where it was rather than vanish later.
+func TestEngine_CancelledArtifactCleanupEndsAtItsDeadline(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+
+	baseTable := "locked_customers"
+	shadow := utils.NewTableName(baseTable)
+	releaseTestCleanup(t, db, baseTable, shadow)
+	for _, name := range []string{baseTable, shadow} {
+		_, err := db.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", sqlescape.EscapeIdentifier(name)))
+		require.NoError(t, err, "create %s", name)
+	}
+
+	holder, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(holder)
+	_, err = holder.ExecContext(t.Context(), "BEGIN")
+	require.NoError(t, err)
+	_, err = holder.ExecContext(t.Context(), fmt.Sprintf("SELECT * FROM %s", sqlescape.EscapeIdentifier(shadow)))
+	require.NoError(t, err, "take a metadata lock on the shadow table")
+
+	host, username, password, database, err := parseDSN(dsn)
+	require.NoError(t, err)
+	eng := New(Config{})
+	eng.cancelledArtifactReleaseTimeout = 2 * time.Second
+	started := time.Now()
+	err = eng.dropCancelledArtifacts(t.Context(), &runningSchemaChange{
+		database: database,
+		tables:   []string{baseTable},
+		host:     host,
+		username: username,
+		password: password,
+	})
+	require.Error(t, err, "a drop blocked past the deadline must fail the release")
+	assert.Contains(t, err.Error(), "within 2s")
+	assert.Less(t, time.Since(started), blockedReleaseDeadline, "the release must end at its deadline")
+
+	// Release the lock before looking: a DROP still queued behind it would
+	// run now, so the shadow table surviving shows the DROP was killed.
+	_, err = holder.ExecContext(t.Context(), "ROLLBACK")
+	require.NoError(t, err, "release the metadata lock")
+	assert.True(t, tableExists(t, db, baseTable), "the live table is never touched")
+	assertTableStays(t, db, shadow, time.Second, "the killed DROP must not take effect once the lock is released")
+}
+
+// assertTableStays checks, on the test goroutine, that a table still exists at
+// every tick until the window ends. assert.Never would run the check on its own
+// goroutine, which can outlive the test and fail on its cancelled context.
+func assertTableStays(t *testing.T, db *sql.DB, table string, window time.Duration, msg string) {
+	t.Helper()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	end := time.After(window)
+	for {
+		require.True(t, tableExists(t, db, table), msg)
+		select {
+		case <-end:
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // Archive tables are maintained outside declarative schema files, so a plan

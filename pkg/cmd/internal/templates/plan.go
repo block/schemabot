@@ -124,6 +124,11 @@ type DDLChange struct {
 	// Refused marks a change an engine refuses. The summary counts it as
 	// refused rather than as work, so it never reads as a table to alter.
 	Refused bool
+	// Dialect is the SQL dialect of the database the change runs on, when the
+	// caller knows it. The summary checks a MySQL-family change for a set of
+	// new objects without parsing it, since only PostgreSQL plans hold one.
+	// Empty means the caller does not know, and the summary parses the change.
+	Dialect schema.Dialect
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -149,72 +154,73 @@ func WriteNamespaceChanges(namespaces []NamespaceChange, isMySQL bool, database 
 	singleNamespace := OmitsNamespaceHeader(names, isMySQL, database)
 
 	// Sort a copy so callers aren't affected by reordering. This keeps output
-	// stable and groups similarly named namespaces together, but collapsing
-	// still only applies to consecutive namespaces with identical changes.
-	sorted := make([]NamespaceChange, len(namespaces))
-	copy(sorted, namespaces)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Namespace < sorted[j].Namespace
-	})
-	namespaces = sorted
-
-	// Group consecutive keyspaces with identical DDL changes for collapsing.
-	type nsGroup struct {
-		namespaces []NamespaceChange
-	}
-	var groups []nsGroup
+	// stable whatever order the server listed the namespaces in.
+	sorted := make([]NamespaceChange, 0, len(namespaces))
 	for _, ns := range namespaces {
 		if len(ns.Changes) == 0 && !ns.VSchemaChanged && !ns.Finalize {
 			continue
 		}
-		// Try to merge with previous group if DDL is identical
-		if len(groups) > 0 && collapsible(ns) {
-			prev := &groups[len(groups)-1]
-			if collapsible(prev.namespaces[0]) && ddlChangesEqual(prev.namespaces[0].Changes, ns.Changes) {
-				prev.namespaces = append(prev.namespaces, ns)
-				continue
+		sorted = append(sorted, ns)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Namespace < sorted[j].Namespace
+	})
+
+	// Namespaces whose changes are identical print them once, under a header
+	// that names every one of them, the way the PR comment does.
+	folds := presentation.FoldNamespaces(sorted,
+		func(ns NamespaceChange) string { return ns.Namespace },
+		namespaceWorkKey)
+	noun := presentation.KeyspaceNoun
+	if isMySQL {
+		noun = presentation.SchemaNoun
+	}
+	for _, fold := range folds {
+		ns := fold.Item
+		if !singleNamespace {
+			fmt.Print(formatNamespacesHeader(noun, fold.Namespaces, len(sorted)))
+		}
+		if ns.VSchemaChanged {
+			fmt.Println(indentTable + "~ VSchema:")
+			if ns.VSchemaDiff != "" {
+				fmt.Print(FormatVSchemaDiff(ns.VSchemaDiff, indentContent))
+				fmt.Println()
 			}
 		}
-		groups = append(groups, nsGroup{namespaces: []NamespaceChange{ns}})
-	}
-
-	const collapseThreshold = 6
-	const maxShown = 3
-
-	for _, g := range groups {
-		if !singleNamespace && len(g.namespaces) >= collapseThreshold {
-			// Show first few keyspace headers, then collapse the rest
-			for i, ns := range g.namespaces {
-				if i >= maxShown {
-					fmt.Printf("\n  %s... and %d more keyspaces with identical changes%s\n",
-						ANSIDim(), len(g.namespaces)-maxShown, ANSIReset())
-					break
-				}
-				fmt.Print(FormatKeyspaceHeader(ns.Namespace))
-			}
-			// Show DDL once
-			WriteSQLChanges(g.namespaces[0].Changes, dialect)
-		} else {
-			for _, ns := range g.namespaces {
-				if !singleNamespace {
-					fmt.Print(FormatKeyspaceHeader(ns.Namespace))
-				}
-				if ns.VSchemaChanged {
-					fmt.Println(indentTable + "~ VSchema:")
-					if ns.VSchemaDiff != "" {
-						fmt.Print(FormatVSchemaDiff(ns.VSchemaDiff, indentContent))
-						fmt.Println()
-					}
-				}
-				if ns.Finalize && !ns.VSchemaChanged && len(ns.Changes) == 0 {
-					fmt.Println(indentTable + "~ Finalized by the engine once every shard's DDL has landed")
-				}
-				if len(ns.Changes) > 0 {
-					WriteSQLChanges(ns.Changes, dialect)
-				}
-			}
+		if ns.Finalize && !ns.VSchemaChanged && len(ns.Changes) == 0 {
+			fmt.Println(indentTable + "~ Finalized by the engine once every shard's DDL has landed")
+		}
+		if len(ns.Changes) > 0 {
+			WriteSQLChanges(ns.Changes, dialect)
 		}
 	}
+}
+
+// formatNamespacesHeader heads the changes a fold of namespaces shares: the
+// namespace's own header for one, and for several how many of the plan's
+// namespaces they are, with their names listed beneath.
+func formatNamespacesHeader(noun presentation.Noun, namespaces []string, total int) string {
+	if len(namespaces) == 1 {
+		return FormatKeyspaceHeader(namespaces[0])
+	}
+	count := noun.Count(len(namespaces))
+	if len(namespaces) < total {
+		count = presentation.CoveragePhrase(noun, len(namespaces), total)
+	}
+	header := strings.TrimSuffix(FormatKeyspaceHeader(count), "\n")
+	return header + fmt.Sprintf("  %s%s%s\n\n", ANSIDim(), ui.TerminalSafeLine(strings.Join(namespaces, ", ")), ANSIReset())
+}
+
+// namespaceWorkKey is everything WriteNamespaceChanges prints for a
+// namespace's changes except the namespace's name, so two namespaces with the
+// same key print the same lines.
+func namespaceWorkKey(ns NamespaceChange) string {
+	var b strings.Builder
+	for _, c := range ns.Changes {
+		fmt.Fprintf(&b, "%q %q %q %t %t %q\n", c.ChangeType, c.TableName, c.DDL, c.CatalogOnly, c.Refused, c.Notes)
+	}
+	fmt.Fprintf(&b, "vschema %t %q finalize %t\n", ns.VSchemaChanged, ns.VSchemaDiff, ns.Finalize)
+	return b.String()
 }
 
 // OmitsNamespaceHeader reports whether WriteNamespaceChanges writes the
@@ -223,27 +229,6 @@ func WriteNamespaceChanges(namespaces []NamespaceChange, isMySQL bool, database 
 // namespace header, which brings its own blank line above it.
 func OmitsNamespaceHeader(namespaces []string, isMySQL bool, database string) bool {
 	return len(namespaces) == 1 && isMySQL && namespaces[0] == database
-}
-
-// collapsible reports whether a namespace renders as its DDL alone, so it can
-// collapse with neighbours that have the same DDL. A VSchema change renders
-// its own section, and a finalize renders its own line when it is the
-// namespace's only work.
-func collapsible(ns NamespaceChange) bool {
-	return !ns.VSchemaChanged && (!ns.Finalize || len(ns.Changes) > 0)
-}
-
-// ddlChangesEqual returns true if two slices of DDL changes have identical content.
-func ddlChangesEqual(a, b []DDLChange) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].ChangeType != b[i].ChangeType || a[i].DDL != b[i].DDL || a[i].TableName != b[i].TableName {
-			return false
-		}
-	}
-	return true
 }
 
 // colorizeDiffLine applies ANSI colors to a diff line: green for additions,
@@ -273,7 +258,8 @@ func colorizeDiffLine(line string) string {
 // The table name and the DDL come from the schema files, which are written by
 // whoever opened the PR rather than the operator reading the plan, so their
 // control runes are removed; formatProgressDDLForDialect cleans the DDL after
-// formatting and before coloring.
+// formatting and before coloring. A change's notes can quote those names, so
+// theirs are removed too; a note keeps its line breaks, which list its steps.
 func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	combined := changes
 	if dialect == schema.DialectMySQL {
@@ -284,7 +270,7 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	for i, change := range grouped {
 		steps := make([]presentation.ChangeStep, len(change))
 		for j, statement := range change {
-			steps[j] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
+			steps[j] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: terminalSafeEach(statement.Notes, ui.TerminalSafe)}
 		}
 		sectionSteps[i] = steps
 	}
@@ -302,6 +288,21 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 		}
 		fmt.Println()
 	}
+}
+
+// terminalSafeEach is values with clean applied to each, for a list of names
+// or sentences from the server that the terminal prints, so each value reaches
+// it without the control runes ui.TerminalSafe describes. The input is not
+// modified.
+func terminalSafeEach(values []string, clean func(string) string) []string {
+	if values == nil {
+		return nil
+	}
+	cleaned := make([]string, len(values))
+	for i, v := range values {
+		cleaned[i] = clean(v)
+	}
+	return cleaned
 }
 
 // groupTableChanges splits changes into runs of consecutive statements on one
@@ -530,6 +531,11 @@ func newObjectSetOperation(op string) bool {
 // emits one, and no MySQL or Vitess change parses as one, so every other
 // change is counted as the single table it names.
 func newObjectSetIn(c DDLChange) (ddl.NewObjectSet, bool) {
+	if c.Dialect == schema.DialectMySQL {
+		slog.Debug("plan summary counts a MySQL-family change as one table: only PostgreSQL plans hold a set of new objects",
+			"namespace", c.Namespace, "table", c.TableName)
+		return ddl.NewObjectSet{}, false
+	}
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {
 		slog.Warn("plan summary cannot read a set of new objects; it is counted as one table to create",
@@ -561,8 +567,8 @@ func WriteOptions(deferCutover bool, skipRevert bool) {
 
 // WriteLintViolations writes advisory lint findings, mirroring the unsafe
 // changes list shape: a count in the header and "table: message" items.
-func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
-	WriteRolloutLintViolations(warnings, presentation.TargetNoun, 0)
+func WriteLintViolations(warnings []apitypes.LintViolationResponse, namespaces presentation.NamespaceScope) {
+	WriteRolloutLintViolations(warnings, presentation.TargetNoun, 0, namespaces)
 }
 
 // WriteRolloutLintViolations writes a rollout's advisory lint findings the
@@ -574,16 +580,20 @@ func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
 // whoever opened the PR rather than the operator reading the plan, so its
 // control runes are removed. Its label and its message stay on the line that
 // lists the finding.
-func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int) {
+//
+// A finding raised in several namespaces is listed once. When namespaces has
+// a Total, its line names the namespaces it holds in, out of that many, the
+// way the PR comment's does (see lintNamespaceScope in the plan command).
+func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int, namespaces presentation.NamespaceScope) {
 	if len(warnings) == 0 {
 		return
 	}
-	findings := foldLintTies(warnings)
+	findings := foldLintTies(foldLintNamespaces(warnings, namespaces))
 	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(findings))
 	for _, f := range findings {
 		w := f.LintViolationResponse
 		message := ui.TerminalSafeInline(w.Message)
-		if label := lintLabel(w, noun, total); label != "" {
+		if label := lintLabel(f, noun, total); label != "" {
 			fmt.Printf("  • %s: %s\n", ui.TerminalSafeLine(label), message)
 		} else {
 			fmt.Printf("  • %s\n", message)
@@ -598,6 +608,12 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 				fmt.Printf("    %s\n", line)
 			}
 		}
+		// A line that counts the namespaces rather than naming them lists them
+		// here, as the PR comment does beneath its line, so the plan the comment
+		// sends readers to names every namespace that raised the finding.
+		if presentation.NamesSomeOfMany(f.heldIn, f.namespaces.Total) {
+			fmt.Printf("    %s: %s\n", presentation.NamespaceListTitle(f.namespaces.Noun), ui.TerminalSafeLine(strings.Join(f.heldIn, ", ")))
+		}
 	}
 	fmt.Println()
 }
@@ -608,16 +624,37 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 type lintFinding struct {
 	apitypes.LintViolationResponse
 	tieValues []presentation.LintTieValue
+	// namespaces is how the line names the namespaces this finding holds in;
+	// a zero Total names none.
+	namespaces presentation.NamespaceScope
+	// heldIn is the namespaces that raised the finding.
+	heldIn []string
+}
+
+// foldLintNamespaces folds the copies of a finding that each namespace raised
+// into one finding that names them, the way the PR comment does. A rollout's
+// findings arrive folded, with the namespaces the server gathered.
+func foldLintNamespaces(warnings []apitypes.LintViolationResponse, namespaces presentation.NamespaceScope) []lintFinding {
+	folds := presentation.FoldNamespaces(warnings,
+		func(w apitypes.LintViolationResponse) string { return w.Namespace },
+		func(w apitypes.LintViolationResponse) string {
+			return fmt.Sprintf("%q %q %q %q %q", w.Table, w.Column, w.Message, w.Targets, w.Namespaces)
+		})
+	findings := make([]lintFinding, len(folds))
+	for i, fold := range folds {
+		heldIn := fold.Item.Namespaces
+		if len(heldIn) == 0 {
+			heldIn = fold.Namespaces
+		}
+		findings[i] = lintFinding{LintViolationResponse: fold.Item, namespaces: namespaces, heldIn: heldIn}
+	}
+	return findings
 }
 
 // foldLintTies folds each cross-table tie into its first finding, the way the
 // PR comment does, so both list a column split evenly between collations or
 // types as one finding that names every table.
-func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
-	findings := make([]lintFinding, len(warnings))
-	for i, w := range warnings {
-		findings[i] = lintFinding{LintViolationResponse: w}
-	}
+func foldLintTies(findings []lintFinding) []lintFinding {
 	return presentation.FoldLintTies(findings,
 		func(f lintFinding) presentation.LintTieFacts {
 			return presentation.LintTieFacts{
@@ -625,7 +662,7 @@ func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
 				Table:     f.Table,
 				Column:    f.Column,
 				Context:   f.Context,
-				Namespace: f.Namespace,
+				Namespace: strings.Join(f.heldIn, ","),
 				Scope:     strings.Join(f.Targets, ","),
 			}
 		},
@@ -637,15 +674,21 @@ func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
 
 // lintLabel is the label a lint finding's line leads with: its table, if
 // given, and the rollout members that raised it when not every member did.
-func lintLabel(w apitypes.LintViolationResponse, noun presentation.Noun, total int) string {
+func lintLabel(f lintFinding, noun presentation.Noun, total int) string {
+	w := f.LintViolationResponse
+	label := w.Table
+	if f.namespaces.Total > 0 && len(f.heldIn) > 0 {
+		phrase := presentation.NamespacesPhrase(f.namespaces.Noun, f.heldIn, f.namespaces.Total, func(s string) string { return s })
+		label = strings.TrimPrefix(label+" in "+phrase, " ")
+	}
 	if len(w.Targets) == 0 {
-		return w.Table
+		return label
 	}
 	targets := lintMembers(w.Targets, noun, total)
-	if w.Table == "" {
+	if label == "" {
 		return "on " + targets
 	}
-	return w.Table + " on " + targets
+	return label + " on " + targets
 }
 
 // lintMembers names the members that raised a finding: by name when few did,
@@ -661,9 +704,10 @@ func lintMembers(members []string, noun presentation.Noun, total int) string {
 	}
 }
 
-// WriteEnvironmentHeader writes an environment section header.
+// WriteEnvironmentHeader writes an environment section header. The name can
+// be one the server lists, so it is printed without its control runes.
 func WriteEnvironmentHeader(env string) {
-	fmt.Printf("%s%s%s\n", ANSIBold(), cases.Title(language.English).String(env), ANSIReset())
+	fmt.Printf("%s%s%s\n", ANSIBold(), cases.Title(language.English).String(ui.TerminalSafeLine(env)), ANSIReset())
 }
 
 // WriteNoChanges writes the no changes message.
@@ -691,7 +735,7 @@ func WriteErrors(errors []string) {
 // entry) — the namespaces they name are fully reconciled.
 func WriteIgnoredNamespaces(ignored, unmatched []string) {
 	if len(ignored) > 0 {
-		fmt.Printf(glyph.Info+"  Namespaces excluded by ignore_namespaces: %s\n", strings.Join(ignored, ", "))
+		fmt.Printf(glyph.Info+"  Namespaces excluded by ignore_namespaces: %s\n", ui.TerminalSafeLine(strings.Join(ignored, ", ")))
 	}
 	for _, entry := range unmatched {
 		fmt.Printf(glyph.Attention+"  ignore_namespaces entry %q matched no namespace and excluded nothing\n", entry)
@@ -701,26 +745,44 @@ func WriteIgnoredNamespaces(ignored, unmatched []string) {
 	}
 }
 
-// WriteExemptTables disclosure: one line per namespace holding live tables no
-// schema file declares that the plan leaves in place rather than dropping, so
-// a reader can tell an exempted table from a declared one. No-op when nothing
-// was exempted, which is the ordinary case. environment is the plan's, for the
-// wording that depends on it; empty when the caller has none.
+// WriteExemptTables disclosure: a line for the live tables no schema file
+// declares that the plan leaves in place rather than dropping, so a reader can
+// tell an exempted table from a declared one. Namespaces that exempt the same
+// tables for the same reason share one line, as on the PR comment. No-op when
+// nothing was exempted, which is the ordinary case. environment is the plan's,
+// for the wording that depends on it; empty when the caller has none. The
+// namespaces, the table names and an unrecognized reason are the server's, so
+// each is held to the line without its control runes.
 func WriteExemptTables(groups []*apitypes.ExemptTablesResponse, environment string) {
-	wrote := false
+	var present []*apitypes.ExemptTablesResponse
 	for _, group := range groups {
-		if group == nil || len(group.Tables) == 0 {
-			continue
+		if group != nil && len(group.Tables) > 0 {
+			present = append(present, group)
 		}
-		shown, more := presentation.ExemptTableNames(group.Tables)
+	}
+	runs := presentation.GroupExemptNamespaces(present, func(g *apitypes.ExemptTablesResponse) (string, []string) {
+		return g.Reason, g.Tables
+	})
+	plain := func(name string) string { return name }
+	wrote := false
+	for _, run := range runs {
+		group := run[0]
+		namespaces := make([]string, len(run))
+		for i, g := range run {
+			namespaces[i] = ui.TerminalSafeLine(g.Namespace)
+		}
+		shown, more := presentation.ExemptTableNames(terminalSafeEach(group.Tables, ui.TerminalSafeLine))
 		names := strings.Join(shown, ", ")
 		if more > 0 {
 			names += fmt.Sprintf(", and %d more", more)
 		}
 		cause := presentation.ExemptTablesCause(group.Reason)
-		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", group.Namespace, exemptCauseText(cause), names)
+		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", presentation.ExemptNamespacesLabel(namespaces, plain), exemptCauseText(cause), names)
 		if cause.UnmanagedNamespace {
 			fmt.Println("   " + presentation.UnmanagedNamespaceAction(group.Namespace, environment, strconv.Quote))
+		}
+		if presentation.ExemptNamespacesUnnamed(namespaces) {
+			fmt.Println("   Namespaces: " + strings.Join(namespaces, ", "))
 		}
 		wrote = true
 	}
@@ -736,7 +798,7 @@ func exemptCauseText(cause presentation.ExemptCause) string {
 		text += " " + cause.Setting
 	}
 	if cause.Unrecognized != "" {
-		text += " (" + cause.Unrecognized + ")"
+		text += " (" + ui.TerminalSafeInline(cause.Unrecognized) + ")"
 	}
 	return text
 }
@@ -765,16 +827,18 @@ func WriteUnmatchedDropTables(entries []string, rollout bool) {
 // cannot be rolled back and which tables are why, as the PR comment does.
 // No-op when every changed namespace's current schema was saved, which is the
 // ordinary case. applies is false when the plan has a change the engine
-// refuses (presentation.RollbackNotCaptured).
+// refuses (presentation.RollbackNotCaptured). The namespace, the tables and
+// their reasons are the server's, so each stays on its line without its
+// control runes.
 func WriteRollbackBlockers(changes []*apitypes.SchemaChangeResponse, applies bool) {
 	for _, change := range changes {
 		if change == nil || len(change.RollbackBlockers) == 0 {
 			continue
 		}
-		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(change.Namespace, applies))
+		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(ui.TerminalSafeLine(change.Namespace), applies))
 		shown, more := presentation.RollbackBlockersShown(len(change.RollbackBlockers))
 		for _, table := range change.RollbackBlockers[:shown] {
-			fmt.Printf("     - %s: %s\n", table.Table, table.Reason)
+			fmt.Printf("     - %s: %s\n", ui.TerminalSafeLine(table.Table), ui.TerminalSafeInline(table.Reason))
 		}
 		if more > 0 {
 			fmt.Printf("     - %s\n", presentation.RollbackBlockersMore(more))
@@ -811,7 +875,9 @@ func WriteUnsafeChangesWarning(changes []UnsafeChange) {
 // splitting it renders half of it as a finding of its own — "NOT NULL without a
 // DEFAULT" and "add it manually" as two separate things to fix, the second of
 // them the remedy for the first. A change carrying no reason is named by what it
-// would do, which keeps an entry a line rather than a block of DDL.
+// would do, which keeps an entry a line rather than a block of DDL. The table
+// and the reason are the server's, so both stay on that line without their
+// control runes.
 func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 	if len(changes) == 0 {
 		return
@@ -822,7 +888,7 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 		if reason == "" {
 			reason = c.ChangeType
 		}
-		fmt.Printf("  %d. %s: %s\n", i+1, c.Table, reason)
+		fmt.Printf("  %d. %s: %s\n", i+1, ui.TerminalSafeLine(c.Table), ui.TerminalSafeInline(reason))
 	}
 	fmt.Println()
 }
@@ -849,14 +915,16 @@ type BlockedChange struct {
 
 // BlockedChangeNotices is the plan's blocked changes, each with its engine's
 // reason split into causes, from the same derivation the PR comment lists.
+// The table and the shards are the server's, so each is held to the line
+// that names it without its control runes.
 func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 	var notices []BlockedChange
 	for _, bc := range result.BlockedChanges() {
 		notices = append(notices, BlockedChange{
-			Table:       bc.Table,
+			Table:       ui.TerminalSafeLine(bc.Table),
 			Causes:      presentation.InlineBlockedCauses(bc.Reason),
 			Steps:       bc.Steps,
-			Shards:      bc.Shards,
+			Shards:      terminalSafeEach(bc.Shards, ui.TerminalSafeLine),
 			TotalShards: bc.TotalShards,
 			Statements:  bc.Statements,
 			Unrefused:   bc.Unrefused,
@@ -902,13 +970,15 @@ func BlockedChangeCount(changes []BlockedChange) string {
 
 // BlockedChangeLines lists changes one bullet per table, "- <table>: <cause>",
 // with each further cause on its own indented line, since each needs its
-// own fix. A cause's steps are numbered beneath the line that names it.
+// own fix. A cause's steps are numbered beneath the line that names it. A
+// statement is the schema file's, so its control and bidi runes are removed
+// before it is clamped to a line.
 func BlockedChangeLines(changes []BlockedChange) []string {
 	var lines []string
 	for _, c := range changes {
 		table := blockedChangeLabel(c)
 		if len(c.Statements) == 1 {
-			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(c.Statements[0]))
+			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(ui.TerminalSafeInline(c.Statements[0])))
 		}
 		if len(c.Causes) == 0 {
 			lines = append(lines, "- "+table)
@@ -924,7 +994,7 @@ func BlockedChangeLines(changes []BlockedChange) []string {
 		// line, so the reader can tell which of the table's are refused.
 		if len(c.Statements) > 1 {
 			for _, statement := range c.Statements {
-				lines = append(lines, "  - "+ui.ClampStatement(statement))
+				lines = append(lines, "  - "+ui.ClampStatement(ui.TerminalSafeInline(statement)))
 			}
 		}
 		if c.Unrefused > 0 {
@@ -1038,20 +1108,37 @@ func writeUnsafeChangesList(changes []UnsafeChange) {
 }
 
 // unsafeFindingLines is each unsafe finding as "table: finding", in the order
-// the list numbers them.
+// the list numbers them. The table and the finding are the server's, so both
+// stay on the finding's line without their control runes.
 func unsafeFindingLines(changes []UnsafeChange) []string {
 	var lines []string
-	for _, c := range changes {
+	for _, fold := range foldUnsafeNamespaces(changes) {
+		c := fold.Item
+		table := ui.TerminalSafeLine(c.Table)
+		if c.PlanNamespaces > 1 && len(fold.Namespaces) > 0 {
+			table += " in " + presentation.NamespacesPhrase(presentation.NamespaceNounFor(c.PlanDatabaseType), fold.Namespaces, c.PlanNamespaces, ui.TerminalSafeLine)
+		}
 		reasons := unsafeChangeFindings(c)
 		if len(reasons) == 0 {
-			lines = append(lines, c.Table+": "+c.ChangeType)
+			lines = append(lines, table+": "+ui.TerminalSafeLine(c.ChangeType))
 			continue
 		}
 		for _, r := range reasons {
-			lines = append(lines, c.Table+": "+r)
+			lines = append(lines, table+": "+ui.TerminalSafeInline(r))
 		}
 	}
 	return lines
+}
+
+// foldUnsafeNamespaces merges the unsafe changes that differ only in their
+// namespace, so a change a database runs in each of its schemas is listed
+// once, the way the PR comment lists it.
+func foldUnsafeNamespaces(changes []UnsafeChange) []presentation.NamespaceFold[UnsafeChange] {
+	return presentation.FoldNamespaces(changes,
+		func(c UnsafeChange) string { return c.Namespace },
+		func(c UnsafeChange) string {
+			return fmt.Sprintf("%q %q %q %q %q %d %q", c.Table, c.Reason, c.Reasons, c.DDL, c.ChangeType, c.PlanNamespaces, c.PlanDatabaseType)
+		})
 }
 
 // countUnsafeFindings sums the individual findings across changes so the
@@ -1061,7 +1148,8 @@ func unsafeFindingLines(changes []UnsafeChange) []string {
 // agree so the CLI and PR comment report the same count for the same plan.
 func countUnsafeFindings(changes []UnsafeChange) int {
 	n := 0
-	for _, c := range changes {
+	for _, fold := range foldUnsafeNamespaces(changes) {
+		c := fold.Item
 		if reasons := unsafeChangeFindings(c); len(reasons) > 0 {
 			n += len(reasons)
 		} else {

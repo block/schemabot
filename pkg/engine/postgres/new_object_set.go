@@ -42,7 +42,7 @@ type newObjectSetMember struct {
 // refused with the step that fixes it instead.
 func newObjectSetMemberFor(table string, changes []engine.TableChange, types, references []string) (newObjectSetMember, error) {
 	if len(changes) != 1 {
-		return newObjectSetMember{}, fmt.Errorf("table %q plans %d changes; only a new table that plans as one create joins a set of new objects", table, len(changes))
+		return newObjectSetMember{}, fmt.Errorf("table %q plans %d changes. Only a new table that plans as one create joins a set of new objects", table, len(changes))
 	}
 	change := changes[0]
 	switch {

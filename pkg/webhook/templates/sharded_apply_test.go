@@ -167,7 +167,7 @@ func TestRenderShardedApplyComment_ShowsEachTablesDDLOnce(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, 1, strings.Count(out, "```sql"), "a uniform table's DDL renders once:\n%s", out)
-			assert.Contains(t, out, "**`mutes`**: ⏳ Queued\n\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at`(`created_at`)",
+			assert.Contains(t, out, "**`mutes`**: ⏳ Queued\n\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at` (`created_at`)",
 				"the DDL follows the table's rollup line")
 		})
 	}
@@ -234,9 +234,9 @@ func TestRenderShardedApplyComment_DivergentGroupsByVariant(t *testing.T) {
 	assert.Contains(t, out, "**shards `-40`, `80-c0`**", "shards sharing the standard change are one group")
 	assert.Contains(t, out, "**shard `40-80`**", "the drifted shard is its own group")
 	assert.Equal(t, 2, strings.Count(out, "```sql"), "each distinct statement renders once:\n%s", out)
-	assert.Contains(t, out, "**shards `-40`, `80-c0`**\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at`(`created_at`)",
+	assert.Contains(t, out, "**shards `-40`, `80-c0`**\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at` (`created_at`)",
 		"the standard statement is headed by the shards that run it")
-	assert.Contains(t, out, "**shard `40-80`**\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at`(`created_at`),\n    ADD COLUMN `reason` varchar(255);\n```",
+	assert.Contains(t, out, "**shard `40-80`**\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at` (`created_at`),\n    ADD COLUMN `reason` varchar(255);\n```",
 		"the drifted statement is headed by its shard")
 }
 
@@ -298,7 +298,7 @@ func TestRenderShardedApplyComment_UniformMultiTableIsOneGroup(t *testing.T) {
 		}, []ShardCell{mutesCell("-40"), blocks("-40"), mutesCell("80-"), blocks("80-")}), "mutes", "blocks"),
 	})
 	assert.Equal(t, 2, strings.Count(withRollups, "```sql"), "one DDL block per table:\n%s", withRollups)
-	assert.Less(t, strings.Index(withRollups, "ADD INDEX `created_at`(`created_at`)"), strings.Index(withRollups, "**`blocks`**"),
+	assert.Less(t, strings.Index(withRollups, "ADD INDEX `created_at` (`created_at`)"), strings.Index(withRollups, "**`blocks`**"),
 		"the mutes DDL renders under the mutes line, before the blocks line")
 	assert.Contains(t, withRollups, "**`blocks`**: ⏳ Queued\n\n```sql\nALTER TABLE `blocks`\n    ADD INDEX", "the blocks DDL renders under its line")
 }
@@ -1483,7 +1483,7 @@ func TestRenderShardedApplySummary_FirstFailureSkipsShardsStoppedAtCutover(t *te
 		State: state.Apply.Failed, Environment: "production", Database: "shop",
 		Keyspaces: []ShardedKeyspace{
 			{Keyspace: "shop_a", Shards: []ShardStatus{
-				{Shard: "-", Emoji: "⏹️", Label: "stopped at cutover — shop_b/-80 failed; copy saved", State: state.ApplyOperation.Failed, StoppedAtCutover: true, EndedBy: "shop_b/-80"},
+				{Shard: "-", Emoji: "⏹️", Label: "stopped at cutover — copy saved after shop_b/-80 failed", State: state.ApplyOperation.Failed, StoppedAtCutover: true, EndedBy: "shop_b/-80"},
 			}},
 			{Keyspace: "shop_b", Shards: []ShardStatus{
 				{Shard: "-80", Emoji: "❌", Label: "failed", State: state.ApplyOperation.Failed, Error: "duplicate key name"},
@@ -1528,4 +1528,22 @@ func TestRenderShardedApplyComment_ChangeThatCopiesNoRowsReadsAsApplying(t *test
 
 	alter := RenderShardedApplyComment(data(false))
 	assert.Contains(t, alter, "**`mutes`**: 🔄 Row copy in progress\n")
+}
+
+// An apply across two unsharded keyspaces renders the sharded comment when it
+// carries a VSchema change, but it has no ranged shard to count, so a retrying
+// apply keeps its own status word, as the CLI reads it.
+func TestShardedStatusLine_FullRangeKeyspacesKeepRetrying(t *testing.T) {
+	data := ShardedApplyData{
+		State: state.Apply.FailedRetryable, Environment: "staging", Database: "shop", ApplyID: "apply-a1b2c3d4e5f6",
+		Keyspaces: []ShardedKeyspace{
+			{Keyspace: "shop", Shards: []ShardStatus{{Shard: state.FullKeyRangeShard, State: state.ApplyOperation.FailedRetryable, Presentation: presentation.StateRetrying}},
+				Tables: []ShardedTableStatus{{Table: "orders", Status: state.Task.FailedRetryable}}},
+			{Keyspace: "shop_lookup", Shards: []ShardStatus{{Shard: state.FullKeyRangeShard, State: state.ApplyOperation.Running, Presentation: presentation.StateRunningCopy}},
+				Tables: []ShardedTableStatus{{Table: "orders_lookup", Status: state.Task.Running}}},
+		},
+	}
+	out := RenderShardedApplyComment(data)
+	assert.Contains(t, out, "**Status**: Retrying — ")
+	assert.NotContains(t, out, "waiting to retry")
 }

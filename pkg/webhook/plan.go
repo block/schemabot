@@ -28,7 +28,7 @@ import (
 
 // handlePlanCommand handles the "schemabot plan -e <env>" command. A non-empty
 // target narrows the plan to that one rollout member of the environment.
-func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
+func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target string, shards []string, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
 	ctx, cancel, client, err := h.commandBootstrap(context.Background(), repo, installationID)
 	if err != nil {
 		h.logger.Error("plan: failed to bootstrap command", "error", err)
@@ -141,7 +141,6 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 
 	// Build PlanRequest in the format expected by the API service
-	prNumber := int32(pr)
 	deployment := ""
 	if resolvedTarget, err := h.service.Config().ResolvePrimaryDatabaseTarget(schemaResult.Database, environment); err != nil {
 		h.logger.Warn("plan logs carry no deployment because target resolution failed",
@@ -153,22 +152,9 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	} else {
 		deployment = resolvedTarget.Deployment
 	}
-	planReq := api.PlanRequest{
-		Database:          schemaResult.Database,
-		Environment:       environment,
-		Type:              schemaResult.Type,
-		SchemaFiles:       schemaResult.SchemaFiles,
-		Repository:        repo,
-		PullRequest:       &prNumber,
-		HeadSHA:           &schemaResult.HeadSHA,
-		SchemaPath:        schemaResult.SchemaPath,
-		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-		IgnoreTables:      schemaResult.IgnoreTables,
-		DropTables:        schemaResult.DropTables,
-		SourceTrusted:     true,
-		Target:            target,
-	}
+	planReq := prPlanRequest(repo, pr, environment, schemaResult)
+	planReq.Target = target
+	planReq.Shards = shards
 
 	// The databases sharing this one's schema must agree on who owns each
 	// table before it plans. A disagreement is in the schema files, not in any
@@ -198,13 +184,14 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan refused by namespace placement"})
 		return
 	}
-	if narrowedPlanFailureLeavesEnvironmentCheck(err, target) {
-		// A plan narrowed to one target speaks for that target only, so its
-		// failure (an unknown target included) answers on the comment and leaves
-		// the environment's check as its last plan of every target recorded it.
-		api.PlanFailureLog(h.logger, err)("plan narrowed to one target failed; leaving the environment's check unchanged",
+	if narrowedPlanFailureLeavesEnvironmentCheck(err, target, shards) {
+		// A plan narrowed to one target or to some shards speaks for those
+		// alone, so its failure (an unknown target or a refused narrowing
+		// included) answers on the comment and leaves the environment's check
+		// as its last plan of everything recorded it.
+		api.PlanFailureLog(h.logger, err)("narrowed plan failed; leaving the environment's check unchanged",
 			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
-			"deployment", deployment, "environment", environment, "target", target, "error", err)
+			"deployment", deployment, "environment", environment, "target", target, "shards", shards, "error", err)
 		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, schemaResult.Type, err)
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan failed"})
 		return
@@ -231,7 +218,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 
 	h.annotatePlanRunningApply(ctx, planReq, planResp)
-	if planResp.NarrowedTo != "" {
+	if planNarrowed(planResp) {
 		h.postNarrowedPlan(ctx, client, w, repo, pr, installationID, schemaResult, planResp, environment, databaseName, target, tenant, requestedBy)
 		return
 	}
@@ -310,22 +297,24 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 }
 
 // postNarrowedPlan posts the comment for a plan narrowed to one rollout member
-// with --target. The plan covers that member alone, so it says nothing about
+// with --target, or to some shards with --shard. The plan covers that member
+// or those shards alone, so it says nothing about
 // whether the environment as a whole matches the PR: it records no stored
 // check state and does not recompute the aggregate, leaving the check exactly
 // where the last rollout-wide plan or apply put it (MG-12). Review-time drift
 // is not rolled up either, because the rollup compares every deployment to the
 // rollout's primary member and this plan is not of the primary.
 func (h *Handler) postNarrowedPlan(ctx context.Context, client *ghclient.InstallationClient, w http.ResponseWriter, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, databaseName, target, tenant, requestedBy string) {
-	h.logger.Info("plan narrowed to one target; stored check state and the aggregate check are left unchanged",
+	h.logger.Info("narrowed plan posted; stored check state and the aggregate check are left unchanged",
 		"repo", repo, "pr", pr, "database", schemaResult.Database, "environment", environment,
-		"target", target, "narrowed_to", planResp.NarrowedTo, "plan_id", planResp.PlanID, "head_sha", schemaResult.HeadSHA)
+		"target", target, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards,
+		"plan_id", planResp.PlanID, "head_sha", schemaResult.HeadSHA)
 	commentData := h.planCommentData(schemaResult, planResp, nil, environment, tenant, requestedBy)
 	commentData.BaseSchema = h.planBaseSchema(ctx, client, repo, pr, schemaResult, environment)
 	commentData.ScopedDatabase = databaseName
-	commentData.Target = target
+	narrowPlanComment(&commentData, planResp, target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, nil, repo, pr, environment)
-	h.annotatePlanFreezes(ctx, &commentData, planResp, schemaResult.Database, environment, true, repo, pr)
+	h.annotatePlanFreezes(ctx, &commentData, planResp, schemaResult.Database, environment, planResp.NarrowedTo != "", repo, pr)
 	if commentData.OffersApply() {
 		commentData.ApplyAuthorization = h.applyAuthorizationForPlanComment(ctx, client, repo, pr, schemaResult.Database, requestedBy)
 	}
@@ -397,12 +386,13 @@ func planRefusedBySourcePolicy(err error) bool {
 }
 
 // narrowedPlanFailureLeavesEnvironmentCheck reports whether a failed plan was
-// narrowed to one target and failed for that target alone, so the
-// environment's check stays as its last plan of every target recorded it. A
+// narrowed to one target or to some shards and failed for those alone, so the
+// environment's check stays as its last plan of everything recorded it. A
 // source policy refusal is not such a failure: the policy refuses the pull
-// request's source for the database, whichever target the plan named.
-func narrowedPlanFailureLeavesEnvironmentCheck(err error, target string) bool {
-	if err == nil || target == "" {
+// request's source for the database, whichever target or shards the plan
+// named.
+func narrowedPlanFailureLeavesEnvironmentCheck(err error, target string, shards []string) bool {
+	if err == nil || (target == "" && len(shards) == 0) {
 		return false
 	}
 	return !planRefusedBySourcePolicy(err)
@@ -896,22 +886,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			}
 		}
 
-		prNumber := int32(pr)
-		planReq := api.PlanRequest{
-			Database:          schemaResult.Database,
-			Environment:       env,
-			Type:              schemaResult.Type,
-			SchemaFiles:       schemaResult.SchemaFiles,
-			Repository:        repo,
-			PullRequest:       &prNumber,
-			HeadSHA:           &schemaResult.HeadSHA,
-			SchemaPath:        schemaResult.SchemaPath,
-			IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-			IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-			IgnoreTables:      schemaResult.IgnoreTables,
-			DropTables:        schemaResult.DropTables,
-			SourceTrusted:     true,
-		}
+		planReq := prPlanRequest(repo, pr, env, schemaResult)
 
 		if _, err := h.verifySharedSchemaIgnoreLists(ctx, client, repo, pr, env, action.Plan, schemaResult, sharedSchemaPeers); err != nil {
 			h.logger.Error("shared schema ignore_tables check failed; the environment's plan fails", "repo", repo, "pr", pr, "env", env, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA, "error", err)
@@ -1173,12 +1148,20 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 
 	// Who can apply is read only once the comment is certain to post, so a
 	// refresh that keeps the visible comment makes no team lookups.
+	authorizationStart := time.Now()
 	if multiEnvData.OffersApply() {
 		multiEnvData.ApplyAuthorization = h.applyAuthorizationForPlanComment(ctx, client, repo, pr, multiEnvData.Database, h.planCommentReader(ctx, client, repo, pr, requestedBy))
 	}
+	authorizationMS := time.Since(authorizationStart).Milliseconds()
 
 	// Post a single combined comment
-	h.postTrackedPlanComment(repo, pr, installationID, slot, templates.RenderMultiEnvPlanComment(multiEnvData))
+	renderStart := time.Now()
+	body := templates.RenderMultiEnvPlanComment(multiEnvData)
+	h.logger.Info("plan comment rendered",
+		"repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType,
+		"head_sha", slot.HeadSHA, "environments", len(slot.Environments), "rendered_bytes", len(body),
+		"authorization_ms", authorizationMS, "render_ms", time.Since(renderStart).Milliseconds())
+	h.postTrackedPlanComment(repo, pr, installationID, slot, body)
 }
 
 // planCommentUpToDate reports whether the plan shows nothing to act on: no
@@ -1403,8 +1386,8 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 	if len(shards) == 0 {
 		return nil
 	}
-	total := plannedShardCount(shards)
-	type key struct{ table, reason string }
+	totals := plannedShardCounts(shards)
+	type key struct{ namespace, table, reason string }
 	var order []key
 	byKey := make(map[key]*templates.UnsafeChangeData)
 	for _, sp := range shards {
@@ -1416,10 +1399,10 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 			if !ok {
 				continue
 			}
-			k := key{table: unsafeChange.Table, reason: unsafeChange.Reason}
+			k := key{namespace: sp.Namespace, table: unsafeChange.Table, reason: unsafeChange.Reason}
 			uc := byKey[k]
 			if uc == nil {
-				uc = &templates.UnsafeChangeData{Table: unsafeChange.Table, Reason: unsafeChange.Reason, DDL: unsafeChange.DDL, ChangeType: unsafeChange.ChangeType, TotalShards: total}
+				uc = &templates.UnsafeChangeData{Namespace: sp.Namespace, Table: unsafeChange.Table, Reason: unsafeChange.Reason, DDL: unsafeChange.DDL, ChangeType: unsafeChange.ChangeType, TotalShards: totals[sp.Namespace]}
 				byKey[k] = uc
 				order = append(order, k)
 			}
@@ -1481,6 +1464,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 		for _, t := range sc.TableChanges {
 			if uc, ok := t.DisclosedUnsafeChange(); ok {
 				unsafe = append(unsafe, templates.UnsafeChangeData{
+					Namespace:  sc.Namespace,
 					Table:      uc.Table,
 					Reason:     uc.Reason,
 					DDL:        uc.DDL,
@@ -1493,6 +1477,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 	for i := range unsafe {
 		unsafe[i].FindingColumns = columns[unsafe[i].Table]
 	}
+	unsafe = templates.FoldUnsafeNamespaces(unsafe, templates.NamespaceNounFor(planResp.DatabaseType == storage.DatabaseTypeMySQL, planResp.DatabaseType), planResp.NamespacesWithTableChanges())
 	for _, sc := range planResp.Changes {
 		if sc == nil {
 			continue
@@ -1557,17 +1542,18 @@ func unsafeFindingColumns(planResp *apitypes.PlanResponse) map[string]map[string
 	return columns
 }
 
-// plannedShardCount counts the shards the plan actually covers, so a shard
-// list rendered against it states coverage over what was planned rather than
-// over slots that carried no plan.
-func plannedShardCount(shards []*apitypes.ShardPlanResponse) int {
-	total := 0
+// plannedShardCounts counts, per namespace, the shards the plan covers. An
+// entry that lists the shards one namespace changes counts them against that
+// namespace's shards, so a change on every shard of two keyspaces reads as
+// every shard rather than as half of both keyspaces' shards together.
+func plannedShardCounts(shards []*apitypes.ShardPlanResponse) map[string]int {
+	totals := make(map[string]int)
 	for _, sp := range shards {
 		if sp != nil {
-			total++
+			totals[sp.Namespace]++
 		}
 	}
-	return total
+	return totals
 }
 
 // msgDeferCutoverAllDirect rejects --defer-cutover on a plan whose every
@@ -1620,24 +1606,31 @@ func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChange
 				continue
 			}
 			direct = append(direct, templates.DirectChangeData{
-				Table:  t.TableName,
-				Reason: t.ModeReason,
+				Namespace: sc.Namespace,
+				Table:     t.TableName,
+				Reason:    t.ModeReason,
 			})
 		}
 	}
+	// A plan whose direct changes span several namespaces names each table
+	// with its namespace, as its blocked changes do, so two tables that share
+	// a name read apart.
+	qualifyModeTables(direct)
 	return direct
 }
 
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by
-// (table, reason) so a change present on several shards lists them together
-// rather than repeating. Returns nil when the plan carries no per-shard
-// changes (the non-sharded path uses the namespace-level view instead).
+// (namespace, table, reason) so a change present on several shards of one
+// namespace lists them together rather than repeating, and counts each
+// group's shards against its own namespace's, as the unsafe disclosure does.
+// Returns nil when the plan carries no per-shard changes (the non-sharded
+// path uses the namespace-level view instead).
 func shardedDirectChanges(shards []*apitypes.ShardPlanResponse) []templates.DirectChangeData {
 	if len(shards) == 0 {
 		return nil
 	}
-	total := plannedShardCount(shards)
-	type key struct{ table, reason string }
+	totals := plannedShardCounts(shards)
+	type key struct{ namespace, table, reason string }
 	var order []key
 	byKey := make(map[key]*templates.DirectChangeData)
 	for _, sp := range shards {
@@ -1648,10 +1641,10 @@ func shardedDirectChanges(shards []*apitypes.ShardPlanResponse) []templates.Dire
 			if !t.DirectExecution() {
 				continue
 			}
-			k := key{table: t.TableName, reason: t.ModeReason}
+			k := key{namespace: sp.Namespace, table: t.TableName, reason: t.ModeReason}
 			dc := byKey[k]
 			if dc == nil {
-				dc = &templates.DirectChangeData{Table: t.TableName, Reason: t.ModeReason, TotalShards: total}
+				dc = &templates.DirectChangeData{Namespace: sp.Namespace, Table: t.TableName, Reason: t.ModeReason, TotalShards: totals[sp.Namespace]}
 				byKey[k] = dc
 				order = append(order, k)
 			}
@@ -1969,7 +1962,7 @@ func (h *Handler) commandPlanCommentData(schemaResult *ghclient.SchemaRequestRes
 // the comment renders the other targets' plans.
 func (h *Handler) planCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData, environment, tenant, requestedBy string) templates.PlanCommentData {
 	data := buildPlanCommentData(schemaResult, planResp, environment, tenant, requestedBy, h.agentHint(), h.cliName())
-	data.OperationsAtOnce = h.operationsAtOnce()
+	data.OperationsAtOnce = h.plannedOperationsAtOnce(environment, plannedDeployments(planResp, rollout)...)
 	data.IgnoredNamespaces = excludedNamespaces(schemaResult, planResp, rollout)
 	h.warnUnmatchedIgnoreNamespaces(schemaResult, environment, data.IgnoredNamespaces)
 	return data
@@ -2000,14 +1993,31 @@ func (h *Handler) warnUnmatchedIgnoreNamespaces(schemaResult *ghclient.SchemaReq
 		"environment", environment, "schema_root", schemaResult.SchemaPath, "unmatched_entries", unmatched)
 }
 
-// operationsAtOnce is how many of an apply's operations this server's drivers
-// run at once. The drivers that run an apply are this server's and its peers',
-// which share its config and so its per-apply limit.
-func (h *Handler) operationsAtOnce() int {
+// plannedOperationsAtOnce is how many of a planned apply's operations could run
+// at once in environment across deployments. The drivers that claim an apply
+// are this server's and its peers', which share its config and so its
+// per-apply limit, and a remote deployment that runs fewer of its operations
+// at once holds its share lower. A plan does not yet say how many operations
+// each deployment runs, so each is counted as able to fill the server's limit.
+func (h *Handler) plannedOperationsAtOnce(environment string, deployments ...string) int {
 	if h.service == nil {
 		return 0
 	}
-	return h.service.Config().OperationsAtOnce()
+	serverCap := h.service.Config().OperationsAtOnce()
+	operationsByDeployment := make(map[string]int, len(deployments))
+	for _, deployment := range deployments {
+		operationsByDeployment[deployment] = serverCap
+	}
+	return h.service.OperationsAtOnceFor(environment, operationsByDeployment)
+}
+
+// operationsAtOnceForApply is operationsAtOnce over a running apply's own
+// operation rows.
+func (h *Handler) operationsAtOnceForApply(apply *storage.Apply, ops []*storage.ApplyOperation) int {
+	if h.service == nil {
+		return 0
+	}
+	return h.service.OperationsAtOnceForApply(apply, ops)
 }
 
 // buildPlanCommentData converts plan results into template data.
@@ -2218,4 +2228,19 @@ func multiEnvPlanIDs(data templates.MultiEnvPlanCommentData) []string {
 		}
 	}
 	return ids
+}
+
+// plannedDeployments names the deployments a plan's apply would run on: the
+// plan's own and, for a rollout, every member's.
+func plannedDeployments(planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData) []string {
+	var deployments []string
+	if planResp != nil {
+		deployments = append(deployments, planResp.Deployment)
+	}
+	if rollout != nil {
+		for _, member := range rollout.Deployments {
+			deployments = append(deployments, member.Deployment)
+		}
+	}
+	return deployments
 }

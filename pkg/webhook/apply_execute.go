@@ -31,7 +31,7 @@ type autoApplyComment struct {
 }
 
 // executeApply re-plans for drift detection and executes the apply. This is the shared
-// execution core used by both handleApplyConfirmCommand and handleApplyCommand.
+// execution core used by both applyConfirmCommandCore and applyCommandCore.
 //
 // When storedPlan is non-nil (auto-confirm path), the re-plan DDL is compared against it.
 // If the DDL differs, execution is downgraded to manual confirmation — a plan comment is
@@ -53,22 +53,30 @@ type autoApplyComment struct {
 // autoComment is the comment the automatic path posted announcing the apply,
 // nil on apply-confirm, whose comment never promised one, and when that post
 // did not land.
+//
+// interrupted reports that the command's run was cancelled before the apply
+// was dispatched, and executeApply stopped without answering the PR and left
+// the pin on the lock, so the durable driver's re-drive gives the answer.
 func (h *Handler) executeApply(
 	ctx context.Context, client *ghclient.InstallationClient,
 	repo string, pr int, schemaResult *ghclient.SchemaRequestResult, sharedSchemaPeers []sharedSchemaPeerInputs,
 	environment string, installationID int64, requestedBy string,
 	result CommandResult, storedPlan, disclosedPlan *storage.Plan, expectedPendingPlanID string,
 	disclosedCopies []storage.DisclosedCopy, autoComment *autoApplyComment,
-) {
+) (interrupted bool) {
 	database := schemaResult.Database
 	dbType := schemaResult.Type
 	actionName := action.ApplyConfirm
 	// The plan the apply's --allow-unsafe was given against is disclosedPlan,
 	// as a stop for confirmation words it.
 	consentGivenOn := templates.UnsafeConsentGivenOnConfirmedPlan
+	// automaticDelivery is the durable delivery an automatic apply records a
+	// stop for confirmation on, so a re-drive resumes the confirmation.
+	var automaticDelivery *storage.WebhookEvent
 	if storedPlan != nil {
 		actionName = action.Apply
 		consentGivenOn = templates.UnsafeConsentGivenOnStartedPlan
+		automaticDelivery = result.Delivery
 	}
 
 	// A refused automatic apply has no pending confirmation to resume.
@@ -88,39 +96,44 @@ func (h *Handler) executeApply(
 		return true
 	}
 
-	// apply-confirm names no target: it confirms the plan its apply posted, so
-	// a plan narrowed to one rollout member narrows the re-plan and the apply
-	// to that same member.
-	if result.Target == "" && disclosedPlan != nil && disclosedPlan.NarrowedTo != "" {
-		result.Target = disclosedPlan.NarrowedTo
-		h.logger.Info("apply narrowed to the rollout member its confirmed plan was made for",
+	// stoppedByCancelledRun reports whether a failure before the dispatch came
+	// from the command's run being cancelled, by shutdown or lease loss. The
+	// durable driver re-drives a cancelled run, and the re-drive gives the
+	// command's answer, so a failure comment here would tell the PR the apply
+	// failed ahead of that answer. The pin stays on the lock for the re-drive
+	// to read. The synchronous handler's run is never cancelled.
+	stoppedByCancelledRun := func(site string, err error) bool {
+		run, cancelled := runCancelled(ctx)
+		if !cancelled {
+			return false
+		}
+		h.logger.Warn("apply stopped before dispatch because the command's run was cancelled; posting no failure comment, because the durable driver re-drives the command",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", disclosedPlan.NarrowedTo)
-	}
-	// Re-plan for drift detection
-	prNumber := int32(pr)
-	planReq := api.PlanRequest{
-		Database:          schemaResult.Database,
-		Environment:       environment,
-		Type:              schemaResult.Type,
-		SchemaFiles:       schemaResult.SchemaFiles,
-		Repository:        repo,
-		PullRequest:       &prNumber,
-		HeadSHA:           &schemaResult.HeadSHA,
-		SchemaPath:        schemaResult.SchemaPath,
-		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-		IgnoreTables:      schemaResult.IgnoreTables,
-		DropTables:        schemaResult.DropTables,
-		SourceTrusted:     true,
-		// This re-plan is what the copy-discard gate below reads, so it has to
-		// predict the apply that is about to run, not the default shape. The
-		// command carrying that decision is already resolved here.
-		GroupedExecution: storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover),
-		Target:           result.Target,
+			"command", actionName, "plan_id", expectedPendingPlanID, "delivery_id", result.DeliveryID,
+			"site", site, "cause", context.Cause(run), "error", err)
+		interrupted = true
+		return true
 	}
 
+	if narrowed := narrowedLikeConfirmedPlan(result, disclosedPlan); narrowed.Target != result.Target || !slices.Equal(narrowed.Shards, result.Shards) {
+		h.logger.Info("apply narrowed to the rollout member and shards its confirmed plan was made for",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", narrowed.Target, "narrowed_to_shards", narrowed.Shards)
+		result = narrowed
+	}
+	// Re-plan for drift detection
+	planReq := prPlanRequest(repo, pr, environment, schemaResult)
+	// This re-plan is what the copy-discard gate below reads, so it has to
+	// predict the apply that is about to run, not the default shape. The
+	// command carrying that decision is already resolved here.
+	planReq.GroupedExecution = storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover)
+	planReq.Target = result.Target
+	planReq.Shards = result.Shards
+
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+	if err != nil && stoppedByCancelledRun("re-plan", err) {
+		return
+	}
 	if handleAdmissionError(err) {
 		return
 	}
@@ -146,15 +159,22 @@ func (h *Handler) executeApply(
 
 	freshPRInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
+		if stoppedByCancelledRun("final PR freshness fetch", err) {
+			return
+		}
 		h.logger.Error("apply rejected: failed final PR freshness fetch",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "action", actionName, "error", err)
 		h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-			"SchemaBot could not verify the current PR state. The apply was rejected; retry the command.")
+			"SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final PR freshness fetch failure")
 		return
 	}
-	if blocked, gateErr := h.enforcePRTargetSnapshot(ctx, client, repo, pr, installationID, freshPRInfo, actionName, environment, requestedBy, false, false); gateErr != nil {
+	targetDecision, targetErr := h.evaluatePRTarget(ctx, client, repo, freshPRInfo)
+	if targetErr != nil && stoppedByCancelledRun("PR target check", targetErr) {
+		return
+	}
+	if blocked, gateErr := h.enforcePRTargetDecision(repo, pr, installationID, freshPRInfo, actionName, environment, requestedBy, false, false, targetDecision, targetErr); gateErr != nil {
 		return
 	} else if blocked {
 		return
@@ -170,6 +190,9 @@ func (h *Handler) executeApply(
 	// command.
 	rejected, freshnessErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, freshPRInfo, environment, requestedBy, actionName)
 	if freshnessErr != nil {
+		if stoppedByCancelledRun("base schema freshness check", freshnessErr) {
+			return
+		}
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final base-schema freshness verification failure")
 		return
 	}
@@ -189,6 +212,9 @@ func (h *Handler) executeApply(
 	if storedPlan == nil && planResp.HasChanges() {
 		refusal, primary, roundErr := h.confirmedConvergedTargetRound(ctx, expectedPendingPlanID, planResp.PlanID, environment)
 		if roundErr != nil {
+			if stoppedByCancelledRun("confirmed plan round read", roundErr) {
+				return
+			}
 			h.logger.Error("apply-confirm rejected: could not load the confirmed plan, its review round, or the re-plan to compare with the primary target's changes; the pending confirmation is preserved",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "error", roundErr)
@@ -308,7 +334,8 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"posted_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				cause, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
+				cause, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn,
+				automaticDelivery, expectedPendingPlanID); err != nil {
 				h.logger.Error("failed to post the comment showing the targets' changed plans, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -352,10 +379,10 @@ func (h *Handler) executeApply(
 		// the schema check reflects that the target is up to date, the same as the
 		// no-change plan path. A narrowed re-plan speaks for one target only, so
 		// it records nothing.
-		if planResp.NarrowedTo != "" {
-			h.logger.Info("narrowed target already has the change; stored check state is left unchanged",
+		if planNarrowed(planResp) {
+			h.logger.Info("narrowed re-plan has no changes; stored check state is left unchanged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
 			h.logger.Info("no-changes check after apply not stored because the PR is closed; the aggregate check is left alone",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
@@ -441,13 +468,14 @@ func (h *Handler) executeApply(
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, unverifiedReplan)
 			return
 		}
-		changedTables := objectsChangedSinceReview(storedPlan, current)
-		if !ddlMatchesStoredPlan(planResp, storedPlan) {
+		changedTables := objectsChangedSinceReview(narrowedApplyWork(storedPlan, current))
+		if !replanMatchesPostedStatements(planResp, storedPlan, current) {
 			h.logger.Info("automatic apply downgraded: DDL drift detected",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables_with_changed_objects", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				planDriftCause(planResp, storedPlan, changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
+				replanDriftCause(planResp, storedPlan, current, changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn,
+				automaticDelivery, expectedPendingPlanID); err != nil {
 				h.logger.Error("failed to post the DDL-drift downgrade comment, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "error", err)
@@ -463,7 +491,8 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
+				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn,
+				automaticDelivery, expectedPendingPlanID); err != nil {
 				h.logger.Error("failed to post the comment showing the changed objects, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -497,7 +526,8 @@ func (h *Handler) executeApply(
 				"environment", environment, "action", actionName,
 				"plan_id", planResp.PlanID, "disclosed_plan_id", disclosedPlan.PlanIdentifier, "newly_direct", len(newlyDirect))
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
+				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn,
+				automaticDelivery, expectedPendingPlanID); err != nil {
 				h.logger.Error("failed to post the comment disclosing the newly-direct changes, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -534,7 +564,8 @@ func (h *Handler) executeApply(
 		// lands must leave no consent behind: the next attempt stops and asks
 		// again rather than dispatching over a disclosure nobody read.
 		if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-			nil, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
+			nil, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn,
+			automaticDelivery, expectedPendingPlanID); err != nil {
 			h.logger.Error("failed to post the comment disclosing the discard, so no consent was recorded",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -675,6 +706,11 @@ func (h *Handler) executeApply(
 	applyResp, applyID, err := h.service.ExecuteApply(ctx, applyReq)
 	if err != nil {
 		h.service.ClearPendingObserver(pendingObserver)
+		// The error says nothing about whether the apply was stored, and the
+		// re-drive reads the pin to find out.
+		if stoppedByCancelledRun("apply dispatch", err) {
+			return
+		}
 		if handleAdmissionError(err) {
 			return
 		}
@@ -758,6 +794,19 @@ func (h *Handler) executeApply(
 		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyCheckUpdateFailedMessage(database, environment, err))
 		return
 	}
+	return
+}
+
+// runCancelled reports whether the run that started this command has ended,
+// as a durable delivery's run does on lease loss or shutdown, and returns that
+// run. The command's own work deadline does not count: a command that ran out
+// of time answers like any other failure, since nothing re-drives it for that.
+func runCancelled(ctx context.Context) (context.Context, bool) {
+	run, ok := runParent(ctx)
+	if !ok || run.Err() == nil {
+		return nil, false
+	}
+	return run, true
 }
 
 // rolloutPlansChangedCause heads the comment an automatic apply posts when a
@@ -931,7 +980,7 @@ func (h *Handler) rejectBlockedChanges(
 	database, dbType := schemaResult.Database, schemaResult.Type
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.logger.Info("apply rejected: re-plan contains engine-blocked changes",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 		"action", actionName, "plan_id", planResp.PlanID)
@@ -1186,16 +1235,23 @@ func deploymentDeferredCutoverCapacityMessage(refused *api.DeferredCutoverCapaci
 // It reports whether the comment landed, so a caller that records what the
 // comment disclosed can decline to record it when the operator was shown
 // nothing.
+//
+// delivery is the durable delivery of an automatic apply, nil on apply-confirm
+// and on a delivery that is not durable. On it the re-plan is recorded, with
+// postedPlanID as the pin it replaces, and the post is marked before it is
+// made, so a re-drive after the re-pin resumes this comment as a pending
+// confirmation, and an attempt another driver displaced posts nothing.
 func (h *Handler) postAutoConfirmDowngrade(
 	ctx context.Context, client *ghclient.InstallationClient,
 	repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
 	planResp *apitypes.PlanResponse, environment string, result CommandResult, requestedBy string,
 	cause *templates.PausedApplyCauseData, rolloutPreview *templates.DeploymentDriftData, runsMemberWork bool,
 	consentPlan *storage.Plan, consentGivenOn string,
+	delivery *storage.WebhookEvent, postedPlanID string,
 ) error {
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)
 	commentData.IsLocked = true
 	commentData.LockOwner = fmt.Sprintf("%s#%d", repo, pr)
@@ -1211,15 +1267,52 @@ func (h *Handler) postAutoConfirmDowngrade(
 	// A confirmation of this comment covers the other targets' work only if
 	// the comment renders their plans.
 	commentData.DeploymentDrift = rolloutPreview
-	return h.postCommentReportingError(repo, pr, installationID, templates.RenderPlanComment(commentData))
+	body := templates.RenderPlanComment(commentData)
+	if delivery == nil {
+		return h.postCommentReportingError(repo, pr, installationID, body)
+	}
+	if err := h.recordDowngradedConfirmation(ctx, repo, pr, delivery, postedPlanID, planResp.PlanID); err != nil {
+		// The PR shows the comment announcing this apply, and the delivery
+		// completes after this attempt, so a displaced attempt leaves the
+		// answer to the driver that holds the delivery, and any other failure
+		// answers here that nothing ran.
+		if !isWebhookEventLeaseGone(err) {
+			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
+				"The plan changed before this automatic apply could start, so SchemaBot stopped it, but could not record the new plan's confirmation. Nothing was applied; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review the new plan.")
+		}
+		return err
+	}
+	commentID, err := h.postCommentReportingID(repo, pr, installationID, body)
+	if err != nil {
+		return err
+	}
+	if err := h.webhookEventStore().MarkCommandCommentPosted(ctx, delivery.ID, delivery.LeaseToken, commentID); err != nil {
+		if isWebhookEventLeaseGone(err) {
+			// The driver that holds the delivery reads the recorded re-plan
+			// while the lock still pins the old one, so moving the pin now
+			// would contradict its answer.
+			h.logger.Warn("downgrade comment posted, but another driver owns the delivery now; the pin stays",
+				"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment,
+				"plan_id", planResp.PlanID, "posted_plan_id", postedPlanID, "delivery_id", delivery.DeliveryID, "comment_id", commentID, "error", err)
+			return fmt.Errorf("record downgrade comment %d on delivery %s: %w", commentID, delivery.DeliveryID, err)
+		}
+		// The comment is on the PR and asks for apply-confirm, so the pin
+		// still moves onto its plan. A re-drive reads the post as unconfirmed
+		// and posts the confirmation again.
+		h.logger.Error("downgrade comment posted, but recording it on the delivery failed; a re-drive of this delivery posts the confirmation again",
+			"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment,
+			"plan_id", planResp.PlanID, "posted_plan_id", postedPlanID, "delivery_id", delivery.DeliveryID, "comment_id", commentID, "error", err)
+	}
+	return nil
 }
 
 // compareUnsafeConsent compares the unsafe changes of the re-plan a stop for
 // confirmation shows with those of consentPlan, the plan the apply's
 // --allow-unsafe was given against, and records the result on the comment, so
-// its apply-confirm carries the flag only when the re-plan has no unsafe
-// change consentPlan lacked. When the comparison cannot be made the comment
-// records none, and its apply-confirm leaves the flag out.
+// its apply-confirm carries the flag only when no target of the re-plan's round
+// has an unsafe change that target lacked in consentPlan's round. When the
+// comparison cannot be made the comment records none, and its apply-confirm
+// leaves the flag out.
 func (h *Handler) compareUnsafeConsent(ctx context.Context, commentData *templates.PlanCommentData, repo string, pr int,
 	planResp *apitypes.PlanResponse, environment string, consentPlan *storage.Plan, consentGivenOn string,
 ) {
@@ -1247,8 +1340,16 @@ func (h *Handler) compareUnsafeConsent(ctx context.Context, commentData *templat
 			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier)
 		return
 	}
+	notShown, err := h.roundUnsafeChangesNotShown(ctx, consentPlan, current, environment)
+	if err != nil {
+		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: could not compare every target's unsafe changes in the re-plan's round with the round the flag was given against",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier, "error", err)
+		commentData.UnsafeConsentUnplannedTargets = unsafeConsentUnplannedTargets(err)
+		return
+	}
 	commentData.UnsafeConsentComparedWith = consentGivenOn
-	commentData.UnsafeChangesNotShown = unsafeChangesNotShown(consentPlan, current)
+	commentData.UnsafeChangesNotShown = notShown
 	h.logger.Info("stop for confirmation compared the re-plan's unsafe changes with the plan --allow-unsafe was given against",
 		"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
 		"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier,
@@ -1448,10 +1549,14 @@ func planDriftCause(planResp *apitypes.PlanResponse, storedPlan *storage.Plan, c
 
 	entries := append(planDriftEntries(now, started, ""), changedObjectEntries(changedTables, "")...)
 	return &templates.PausedApplyCauseData{
-		Heading: "Schema changes differ from the plan this apply was started from",
+		Heading: planDriftHeading,
 		Entries: capPlanDriftEntries(entries),
 	}
 }
+
+// planDriftHeading heads the cause of an automatic apply stopped because its
+// re-plan's statements differ from the posted plan's.
+const planDriftHeading = "Schema changes differ from the plan this apply was started from"
 
 // changedObjectEntries names, among the entries of a statement drift, each
 // table with an unchanged statement that now acts on an object the posted plan
@@ -1678,6 +1783,36 @@ func planDriftPhrase(now, started map[string]int) (string, bool) {
 	}
 }
 
+// replanMatchesPostedStatements reports whether the re-plan runs the
+// statements the posted plan showed. A re-plan narrowed to some shards leaves
+// every other shard out of its response, and its apply runs only those shards'
+// own changes, so it is compared with the posted plan by those shards alone: a
+// change on a shard the apply leaves for later is not drift in this apply. A
+// re-plan of every shard is compared change by change.
+func replanMatchesPostedStatements(planResp *apitypes.PlanResponse, posted, current *storage.Plan) bool {
+	if len(current.NarrowedToShards) == 0 {
+		return ddlMatchesStoredPlan(planResp, posted)
+	}
+	shown, work := narrowedApplyWork(posted, current)
+	return sameShardChanges(shown.Shards, work.Shards, sameStatement)
+}
+
+// replanDriftCause names how the re-plan's statements differ from the posted
+// plan's, by the same scope replanMatchesPostedStatements compared them on: the
+// named shards' own statements for a re-plan narrowed to some shards, and
+// every change otherwise.
+func replanDriftCause(planResp *apitypes.PlanResponse, posted, current *storage.Plan, changedTables []string) *templates.PausedApplyCauseData {
+	if len(current.NarrowedToShards) == 0 {
+		return planDriftCause(planResp, posted, changedTables)
+	}
+	shown, work := narrowedApplyWork(posted, current)
+	entries := append(shardStatementEntries(shown, work), changedObjectEntries(changedTables, "")...)
+	return &templates.PausedApplyCauseData{
+		Heading: planDriftHeading,
+		Entries: capPlanDriftEntries(entries),
+	}
+}
+
 // ddlMatchesStoredPlan reports whether the re-plan describes the same set of
 // table changes the operator reviewed in storedPlan. Comparison is
 // order-independent (the flattening helpers may emit changes in different order)
@@ -1777,4 +1912,22 @@ func (h *Handler) markAutoApplyCommentRefused(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "comment_id", comment.ID, "error", err)
 	}
+}
+
+// narrowedLikeConfirmedPlan returns result narrowed the way disclosedPlan, the
+// plan an apply-confirm confirms, was narrowed. apply-confirm names no target
+// or shard: it confirms the plan its apply posted, so a plan narrowed to one
+// rollout member narrows the re-plan and the apply to that same member, and a
+// plan narrowed to some shards applies those shards and no others.
+func narrowedLikeConfirmedPlan(result CommandResult, disclosedPlan *storage.Plan) CommandResult {
+	if disclosedPlan == nil {
+		return result
+	}
+	if result.Target == "" && disclosedPlan.NarrowedTo != "" {
+		result.Target = disclosedPlan.NarrowedTo
+	}
+	if len(result.Shards) == 0 && len(disclosedPlan.NarrowedToShards) > 0 {
+		result.Shards = slices.Clone(disclosedPlan.NarrowedToShards)
+	}
+	return result
 }

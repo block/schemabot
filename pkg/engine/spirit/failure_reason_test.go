@@ -106,6 +106,14 @@ func TestFailureReason(t *testing.T) {
 		assert.NotContains(t, got, "10.4.2.19")
 		assert.Contains(t, err.Error(), "10.4.2.19", "the cause stays on the error for the server log")
 	})
+
+	// A table name is the PR author's text, so the reason keeps it on one
+	// line in one code span whatever it holds.
+	t.Run("a table name with a line break stays on one line", func(t *testing.T) {
+		got := failureReason(tableCheckReadError("orders\n# injected", errors.New("connect: connection refused")))
+
+		assert.Equal(t, "SchemaBot could not read the foreign keys and triggers of table `orders # injected` on the target, so nothing ran. See the server logs for the cause.", got)
+	})
 }
 
 // The state a progress poll reports has to carry the rendered reason, not the

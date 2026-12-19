@@ -60,6 +60,7 @@ const (
 	issueCommentGateDeferCutover        issueCommentGateBlockReason = "defer-cutover flag unsupported for command"
 	issueCommentGateDatabase            issueCommentGateBlockReason = "database flag unsupported for command"
 	issueCommentGateTarget              issueCommentGateBlockReason = "target flag unsupported for command"
+	issueCommentGateShard               issueCommentGateBlockReason = "shard flag unsupported for command"
 	issueCommentGateOverride            issueCommentGateBlockReason = "override flag unsupported for command"
 	issueCommentGateOverrideReason      issueCommentGateBlockReason = "override reason invalid"
 )
@@ -108,6 +109,9 @@ func (h *Handler) issueCommentGateBlock(repo string, result CommandResult, parse
 	}
 	if !commandSupportsTargetFlag(result.Action) && parser.HasTargetFlag(commentBody) {
 		return issueCommentGateTarget
+	}
+	if !commandSupportsShardFlag(result.Action) && parser.HasShardFlag(commentBody) {
+		return issueCommentGateShard
 	}
 	if !commandSupportsOverrideFlag(result.Action) && parser.HasOverrideFlag(commentBody) {
 		return issueCommentGateOverride
@@ -314,7 +318,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 	// exactly one deployment: participants defer to the leader on an aggregate
 	// repo, and the respond_to_unscoped policy picks one responder otherwise.
 	if gateReason == issueCommentGateMissingEnvironment {
-		if result.Action == action.Plan && result.Target == "" {
+		if result.Action == action.Plan && result.Target == "" && len(result.Shards) == 0 {
 			// Plan without -e: run for all configured environments. The same
 			// acknowledgment split as scoped commands applies: repos without an
 			// aggregate role and -t-scoped plans acknowledge at dispatch, while
@@ -368,6 +372,13 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			// A target is a member of one environment's rollout, so a
 			// narrowed command never fans out across environments.
 			h.postComment(repo, pr, installationID, templates.RenderTargetMissingEnv(result.Action, result.Target))
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing environment flag"})
+			return
+		}
+		if len(result.Shards) > 0 {
+			// Shards belong to one environment's target, so a command
+			// narrowed to them never fans out across environments.
+			h.postComment(repo, pr, installationID, templates.RenderShardMissingEnv(result.Action, result.Shards))
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing environment flag"})
 			return
 		}
@@ -492,6 +503,19 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		return
 	}
 
+	if gateReason == issueCommentGateShard {
+		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
+			h.logger.Info("skipping unsupported shard flag reply for unscoped fan-out; the leader posts it once",
+				"repo", repo, "pr", pr, "action", result.Action)
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
+			return
+		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
+		h.postComment(repo, pr, installationID, templates.RenderUnsupportedShardFlag(result.Action))
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
+		return
+	}
+
 	if gateReason == issueCommentGateOverride || gateReason == issueCommentGateOverrideReason {
 		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
 			h.logger.Info("skipping override flag reply for unscoped fan-out; the leader posts it once",
@@ -539,7 +563,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 
 	// A durably dispatched command is queued for the driver, which runs the
 	// core durableIssueCommentCores names for it. The switch below runs the
-	// same commands in a goroutine when durable dispatch is off. A durable
+	// same cores in a goroutine when durable dispatch is off. A durable
 	// command is acknowledged only once the inbox holds it, so a failed write
 	// leaves no reaction on a command SchemaBot never stored, and GitHub's
 	// redelivery of it is acknowledged when its write succeeds.
@@ -555,79 +579,31 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 
 	switch result.Action {
 	case action.Plan:
-		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
+		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Shards, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
 	case action.Help:
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})
-	case action.Apply:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleApplyCommand(repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "apply started"})
-	case action.ApplyConfirm:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleApplyConfirmCommand(repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "apply-confirm started"})
-	case action.Unlock:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleUnlockCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unlock started"})
-	case action.Rollback:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleRollbackCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "rollback started"})
-	case action.RollbackConfirm:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleRollbackConfirmCommand(repo, pr, result.Environment, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "rollback-confirm started"})
-	case action.Stop:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleStopCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "stop started"})
-	case action.Cancel:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleCancelCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "cancel started"})
-	case action.Start:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleStartCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "start started"})
-	case action.Release:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleReleaseCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "release started"})
-	case action.Cutover:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleCutoverCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "cutover started"})
-	case action.Freeze:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleFreezeApproveCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "freeze approve started"})
-	case action.SkipRevert:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleSkipRevertCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "skip-revert started"})
-	case action.Revert:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleRevertCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "revert started"})
 	default:
-		h.postComment(repo, pr, installationID, templates.RenderInvalidCommand())
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "invalid command"})
+		h.runCommandInBackground(w, deliveryID, durableCommand{receivedAt: time.Now(), repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy, result: result})
 	}
+}
+
+// runCommandInBackground runs the command's core in a goroutine on the request
+// path and answers the webhook at once, or answers an unknown command with the
+// invalid command comment.
+func (h *Handler) runCommandInBackground(w http.ResponseWriter, deliveryID string, c durableCommand) {
+	core, ok := issueCommentCommandCoreFor(c.result.Action)
+	if !ok {
+		h.postComment(c.repo, c.pr, c.installationID, templates.RenderInvalidCommand())
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "invalid command"})
+		return
+	}
+	h.goSafe(c.repo, c.pr, c.installationID, deliveryID, func() {
+		// The disposition only tells a durable driver whether to retry; a
+		// command run on the request path has no delivery to retry.
+		_, _ = core(context.Background(), h, c)
+	})
+	h.writeJSON(w, http.StatusOK, map[string]string{"message": c.result.Action + " started"})
 }
 
 func commandRequiresTenantTarget(result CommandResult) bool {
@@ -741,6 +717,85 @@ func (h *Handler) postCommentReportingID(repo string, pr int, installationID int
 // counts it as suppressed.
 func (h *Handler) postComment(repo string, pr int, installationID int64, body string) {
 	h.postCommentBestEffortID(repo, pr, installationID, body)
+}
+
+// errAnswerNotPosted marks a durable command whose answer, a refusal or a
+// failure no retry could fix, did not reach the PR because GitHub refused the
+// post in a way a later request may clear. The command itself produced nothing
+// to redo, so the driver's re-drive exists only to post the answer again.
+var errAnswerNotPosted = errors.New("the command's answer was not posted to the pull request")
+
+// postTerminalAnswer posts the answer that ends a command and returns the
+// disposition the command core hands its caller. It is for an answer the
+// command has nothing to add to: a refusal or a failure that re-running the
+// command would only reproduce. A core's "(false, nil)" tells the durable
+// driver the delivery is done, so a post GitHub failed to take would otherwise
+// finish the delivery with no answer on the PR (AV-7).
+//
+//   - The post landed, or the repository is listen-only and SchemaBot never
+//     writes to it: terminal, no retry.
+//   - Run synchronously, nothing re-drives the command, so a failed post is
+//     logged and the command still ends.
+//   - Run by the durable driver, a post failure GitHub may clear (a 5xx, a
+//     rate limit, a timeout, a dropped connection) is returned as a retryable
+//     error, and the re-drive runs the command again to reach the same answer.
+//   - Any other failure (the comment is rejected, the PR is gone, the App may
+//     not write) would be rejected the same way on every attempt, so the
+//     delivery ends and the log carries the identifiers to triage it.
+//
+// The re-drive delivers the answer at least once, not exactly once. GitHub can
+// store a comment and still fail to answer (a gateway timeout, a dropped
+// connection, the post's own deadline), and a pod whose lease expires during
+// the post can finish it while another pod re-drives; either way the PR shows
+// the answer twice. The re-drive also runs the command again rather than
+// replaying the first answer, so it answers with what the command decides on
+// that attempt.
+func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, result CommandResult, body string) (retry bool, err error) {
+	postErr := h.postCommentReportingError(repo, pr, installationID, body)
+	if postErr == nil {
+		return false, nil
+	}
+	attrs := []any{
+		"repo", repo, "pr", pr, "installation_id", installationID, "command", result.Action,
+		"delivery_id", result.DeliveryID, "command_comment_id", result.CommentID,
+	}
+	switch {
+	case errors.Is(postErr, ghclient.ErrListenOnlyRepository):
+		h.logger.Info("answer not posted: repository is listen-only", attrs...)
+		return false, nil
+	case !result.SuppressRetryComments:
+		h.logger.Error("failed to post the command's answer; nothing retries a command run synchronously",
+			append(attrs, "error", postErr)...)
+		return false, nil
+	case answerPostMayClear(postErr):
+		h.logger.Warn("the command's answer was not posted and will be posted again when the delivery is re-driven",
+			append(attrs, "error", postErr)...)
+		return true, fmt.Errorf("%w: %w", errAnswerNotPosted, postErr)
+	default:
+		h.logger.Error("GitHub rejected the command's answer and would reject it again; the delivery completes with no answer on the PR",
+			append(attrs, "error", postErr)...)
+		return false, nil
+	}
+}
+
+// answerPostMayClear reports whether GitHub refused a comment post for a
+// reason that a later attempt may not repeat: GitHub being unavailable, the
+// installation's primary rate limit, or GitHub failing to mint the
+// installation token for one of those reasons. A rejection of the request
+// itself is not one.
+func answerPostMayClear(err error) bool {
+	if ghclient.IsUnavailableError(err) {
+		return true
+	}
+	if ghclient.IsPrimaryRateLimitError(err) {
+		// A limit with no reported reset still clears; the driver waits for
+		// its normal backoff instead of the reset.
+		return true
+	}
+	if status, ok := ghclient.InstallationTokenStatus(err); ok {
+		return status >= http.StatusInternalServerError || status == http.StatusTooManyRequests
+	}
+	return false
 }
 
 // postCommentBestEffortID is postComment for a caller that may edit the comment
@@ -1270,13 +1325,40 @@ type durableCommand struct {
 	result         CommandResult
 }
 
+// issueCommentCommandCore runs one PR comment command. retry reports whether
+// a durable driver should retry the delivery.
+type issueCommentCommandCore func(ctx context.Context, h *Handler, c durableCommand) (retry bool, err error)
+
+// issueCommentCommandCoreFor returns the core that runs a PR comment command
+// on the request path: the durable core when there is one, else the core of a
+// command that always runs on the request path.
+func issueCommentCommandCoreFor(name string) (issueCommentCommandCore, bool) {
+	if core, ok := durableIssueCommentCores[name]; ok {
+		return core, true
+	}
+	core, ok := requestPathIssueCommentCores[name]
+	return core, ok
+}
+
+// requestPathIssueCommentCores maps the control commands that are never
+// queued for a driver to their cores. Each core records the operator's intent
+// durably in storage before it acknowledges it (CO-1).
+var requestPathIssueCommentCores = map[string]issueCommentCommandCore{
+	action.Stop: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.stopCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Cancel: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.cancelCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+}
+
 // durableIssueCommentCores maps each durably dispatched command to the core
 // the driver runs for it. It is the one list of that command set: the request
 // path enqueues a command when it is here, the driver drives it when it is
 // here, and terminal notification answers it when it is here. A command added
 // to the table is enqueued and driven together, so the request path can never
 // queue a command the driver of the same release would complete unrun.
-var durableIssueCommentCores = map[string]func(ctx context.Context, h *Handler, c durableCommand) (retry bool, err error){
+var durableIssueCommentCores = map[string]issueCommentCommandCore{
 	action.Apply: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
 		return h.applyCommandCore(ctx, c.repo, c.pr, c.result.Environment, c.result.Database, c.installationID, c.requestedBy, c.result)
 	},
@@ -1325,7 +1407,7 @@ var errDurableCommandNotDriven = errors.New("this release does not drive the com
 func gateBlocksAFlagThisReleaseDoesNotSupport(reason issueCommentGateBlockReason) bool {
 	switch reason {
 	case issueCommentGateAutoConfirm, issueCommentGateDeferCutover, issueCommentGateDatabase,
-		issueCommentGateTarget, issueCommentGateOverride:
+		issueCommentGateTarget, issueCommentGateShard, issueCommentGateOverride:
 		return true
 	default:
 		return false

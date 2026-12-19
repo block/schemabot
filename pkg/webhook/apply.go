@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
@@ -404,32 +405,16 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 	shownStatuses := presentation.ShardedTableStatuses(commentShardedRows(tasks, shardsByTable))
 	out := make([]templates.TableProgressData, 0, len(tasks))
 	for i, t := range tasks {
-		ns := t.Namespace
-		if ns == "" {
-			ns = databaseFallback
+		// The comment reads the task through the same row the progress API
+		// serves, so the CLI and the comment cannot disagree on a progress fact.
+		row := templates.TableProgressFromResponse(api.StoredTableProgress(t, nil))
+		if row.Namespace == "" {
+			row.Namespace = databaseFallback
 		}
-		row := templates.TableProgressData{
-			Namespace:           ns,
-			TableName:           t.TableName,
-			DDL:                 t.DDL,
-			Status:              shownStatuses[i],
-			RowsCopied:          t.RowsCopied,
-			RowsTotal:           t.RowsTotal,
-			EstimatedBytes:      t.EstimatedBytes,
-			EstimatedRows:       t.EstimatedRows,
-			PercentComplete:     t.ProgressPercent,
-			ETASeconds:          int64(t.ETASeconds),
-			ChecksumRowsChecked: t.ChecksumRowsChecked,
-			ChecksumRowsTotal:   t.ChecksumRowsTotal,
-			Throttled:           t.Throttled,
-			ThrottleReason:      t.ThrottleReason,
-			IsInstant:           t.IsInstant,
-			ConstraintsRemoved:  t.ConstraintsRemoved,
-			ChangeType:          t.DDLAction,
-			Started:             t.StartedAt != nil,
-			ErrorMessage:        t.ErrorMessage,
-			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
-		}
+		row.Status = shownStatuses[i]
+		row.ErrorMessage = t.ErrorMessage
+		row.Shards = shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName)
+		row.Quarantine = quarantinedCopyOf(t, shardsByTable[shardCommentTableKey(t.ApplyOperationID, t.Namespace, t.TableName)])
 		out = append(out, rowsPerStatement(t, row)...)
 	}
 	return out
@@ -472,6 +457,8 @@ func shardProgressForTable(shardsByTable map[string][]*storage.Task, applyOperat
 
 			ChecksumRowsChecked: r.ChecksumRowsChecked,
 			ChecksumRowsTotal:   r.ChecksumRowsTotal,
+			Throttled:           r.Throttled,
+			ThrottleReason:      r.ThrottleReason,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Shard < out[j].Shard })

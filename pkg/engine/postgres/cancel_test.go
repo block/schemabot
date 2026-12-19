@@ -793,7 +793,7 @@ func TestCancelDuringCommitFailsClosedOnTheUnknownOutcome(t *testing.T) {
 			assert.Equal(t, engine.StateFailed, terminal.State)
 			assert.NotEqual(t, stepCancelledDetail, terminal.ErrorMessage)
 			assert.Contains(t, terminal.ErrorMessage, "committed is unknown")
-			assert.Contains(t, terminal.ErrorMessage, "inspect the target catalog before re-running")
+			assert.Contains(t, terminal.ErrorMessage, "Inspect the target catalog before re-running")
 		})
 	}
 }
@@ -849,7 +849,7 @@ func TestPublishCancelDeclineMatchesTheCancelDecision(t *testing.T) {
 		{name: "running statement", single: true,
 			want: "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"},
 		{name: "running constraint validation", bound: 24 * time.Hour,
-			want: "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint NOT VALID if the scan runs out of time"},
+			want: "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint `NOT VALID` if the scan runs out of time"},
 		{name: "multi-transaction step waiting for its lock", waiting: true,
 			want: "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"},
 	}

@@ -7,7 +7,9 @@ to see what is changing across your fleet.
 | What would you like to do? | Start here |
 |---|---|
 | Try SchemaBot for the first time | [Initialize your database](#initialize-your-database) or [try the demo](../README.md#quick-start) |
+| Plan every pull request | [Connect GitHub](#connect-github) |
 | See what is in a database | [Read the live schema](#read-the-live-schema) |
+| Recover a dropped table | [List quarantined tables](#list-quarantined-tables) |
 | Make a schema change | [Plan and apply a change](#plan-and-apply-a-change) |
 | Check an ongoing change | [Follow progress and control the apply](#follow-and-control-a-change) |
 | Manage a PlanetScale deploy request | [Deploy, follow shards, and control cutover](#manage-planetscale-deploy-requests) |
@@ -50,6 +52,13 @@ own `--dsn`, naming the same host and port. Every database's connection
 variable then has to be set wherever the runtime starts. To keep a database's
 state somewhere else, choose a new `--runtime` and `--profile`.
 Use a local filesystem that supports exclusive directory rename for `--schema-dir`.
+
+## Connect GitHub
+
+To have SchemaBot plan every pull request, follow the
+[GitHub App setup guide](github-app-setup.md#create-the-app-from-the-cli).
+It starts with `schemabot github create-app`, which creates and installs the
+App for you.
 
 ## Manage a local runtime
 
@@ -286,12 +295,12 @@ findings, each with output examples.
 
 ```console
 $ schemabot status -e staging
-1 active schema change
+1 active apply
 
   APPLY ID          DATABASE  ENV      STATE    STARTED         SOURCE
   apply-example-73  shop      staging  Running  10 minutes ago  https://github.com/acme/store/pull/42
 
-Recent schema changes
+Recent applies
 3 total: 2 Completed · 1 Failed
 
   APPLY ID          DATABASE  ENV      STATE      STARTED      SOURCE
@@ -325,6 +334,61 @@ Recent plans
 Read [a stored plan](schema-intelligence.md#inspect-a-stored-plan) to see
 its DDL, or [change history](schema-intelligence.md#what-changed-in-this-database)
 to follow what actually ran. A plan and an apply have separate identifiers.
+
+### List quarantined tables
+
+When [pending drops](pending-drops.md) is on, a `DROP TABLE` moves the table
+into the `_pending_drops` database instead of dropping it. List what the
+quarantine holds for a database in one environment:
+
+```console
+$ schemabot pending-drops -d orders -e staging
+Pending drops on the server that hosts orders (staging): 2 quarantined tables
+
+  20261208143022123_refunds
+    ID:          drop-3e9b0c7d21a4f586
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 22h (2026-12-15 14:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+  20261201090000000__line_items_new
+    Source:      not recorded
+    Quarantined: 7 days ago
+    Expires:     due now (2026-12-08 09:00 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.
+    Size:        ~0 rows, ~16.4 KB
+```
+
+`Source` and `Apply` come from the quarantine log. A copy with no log row, such
+as a cancelled apply's shadow table that a release from before cancels dropped
+their copies quarantined, shows `not recorded`. Once a copy is
+past retention, `Expires` says whether the control plane drops it or keeps it
+in dry-run mode. A copy no control plane recorded is one SchemaBot never
+drops, so `Expires` says to drop it by hand. The quarantine belongs to the
+server, so the list shows every database's copies there, and targets that
+share a server list the same copies under each target's own count. Pass `--json` for the same
+list in a script. The list covers databases whose engine quarantines dropped tables, which today is MySQL.
+
+### Restore a quarantined table
+
+Restore a dropped table by its ID. The command renames every copy of the drop
+back, on every target of the database whose apply dropped it:
+
+```console
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
+Restored orders.refunds.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+```
+
+You name only the ID and the environment. SchemaBot finds the database from the
+apply that dropped the table and checks that you may change it. It checks every
+target before it renames on any, so a problem it can see in advance, such as a
+new `orders.refunds` already in place, restores nothing and says what to fix. A
+rename that fails after the checks leaves that target holding its copy. The
+output names it, the command exits non-zero, and running it again restores the
+rest. While an apply of the database can still run, the restore is refused,
+because the apply could drop the table again.
 
 ## Plan and apply a change
 
@@ -479,7 +543,7 @@ $ schemabot plan -s ./schema -e staging
 Staging
      ~ orders
        ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
+           ADD INDEX `idx_status` (`status`);
 
 📋 Plan: 1 table to alter
 ```
@@ -624,10 +688,55 @@ mirrored deployments, or removing all but the first, does not let the rollback
 through. An apply that ran one plan on every target is refused only if its
 targets are now each planned against their own schema.
 
+### Apply to some shards first
+
+A sharded target applies a schema change to every shard by default. When its
+engine can apply a plan to some shards before the rest, pass `--shard` to try
+the change on those shards first, then apply again without it to finish:
+
+```console
+$ schemabot apply -s ./schema -e production --shard=-80
+...
+Shards: -80 (an apply of this plan runs on these shards alone; apply again without --shard to finish)
+
+Do you want to apply these changes? Only 'yes' will be accepted: yes
+```
+
+`--shard` takes a comma-separated list, as in `--shard=-80,80-c0`, and can
+also be repeated. A shard name that starts with `-` is joined to the flag with
+`=`. `plan` takes the same flag and needs `-e` with it. A shard name selects
+that shard in every namespace the plan changes it in. The PR comment commands
+take it the same way: `schemabot apply -e production --shard=-80,80-c0`.
+
+The apply runs on the named shards alone and holds back the work that has to
+wait until every shard has the change. The apply without `--shard` plans again,
+finds the first shards already done, and runs the rest of the shards and the
+held work. Like a narrowed target, a plan or apply narrowed to shards never
+records a passing GitHub check result.
+
+The server refuses `--shard` when the engine applies every shard together, when
+the environment has more than one target, together with `--target`, for a
+shard the plan does not change, and when the shards named are every shard the
+plan changes, since then nothing is left for a second apply. The CLI refuses
+`plan --shard` and `apply --shard` together with `--repository` and
+`--pull-request` before anything is sent, and names the PR comment to use
+instead, since only an apply from the comment keeps the pull request's check
+blocked until every shard has the change. A space after a comma in the list is
+not part of a
+shard name.
+
+An apply narrowed to shards cannot be rolled back. To undo it, take the change
+out of the schema files and apply that without `--shard`: only the shards the
+narrowed apply changed differ from those files, so that apply changes only
+them.
+
 ### Understand a refusal
 
 Changes classified as unsafe require an explicit `--allow-unsafe` opt-in.
-Review the exact DDL and its consequences before providing it. Some changes
+Review the exact DDL and its consequences before providing it. On Vitess, a
+column drop approved this way runs as instant DDL, so it takes effect at once
+and has no revert window. Apply with `--defer-cutover` to keep one; see
+[The revert window](vitess.md#the-revert-window). Some changes
 are unsupported or blocked by the engine; the flag does not make them valid.
 `apply` and `rollback` refuse a blocked plan before they check or take a lock
 or ask for confirmation, for a single target, the whole rollout, or `--target`
@@ -788,7 +897,7 @@ $ schemabot progress apply-example-73
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
        ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
+           ADD INDEX `idx_status` (`status`);
        • Rows: 6,000,000 / 10,000,000 · ETA: 8m
        • ℹ️ Throttled: commit-latency 120ms >= 100ms · backing off while database writes commit slowly
 
@@ -805,7 +914,10 @@ Press **Esc** to detach while copying; the apply keeps running and the
 command exits 130, the status that tells a script the watch ended without an
 outcome. **s** requests a stop for this MySQL example. At deferred cutover,
 **Enter** requests the swap. During cutover, the watcher asks you to wait and
-disables Esc/stop.
+disables Esc/stop. When a rollout then waits for its next cutover, the keys
+work again and **Enter** requests it, even when the cutover ran between two
+refreshes. If the apply refuses the cutover, the watcher says why and
+**Enter** asks again.
 
 For progress bar colors, phase labels, and keyboard controls, see the
 [progress display reference](#progress-display-reference).
@@ -854,6 +966,26 @@ $ schemabot cutover apply-example-73 -e staging
 
 Keep watching until the state is `Completed`; acceptance alone does not mean
 the swap has finished.
+
+On an apply started with `--defer-cutover` under `cutover_policy: barrier` or
+`parallel`, each `schemabot cutover` runs the cutover of every deployment whose
+turn it is. Once those have all run and the next deployment waits, the command
+stops watching and prints the command for the next cutover:
+
+```console
+To run the cutover for eu:
+  schemabot cutover apply-example-73 -e staging
+```
+
+It does the same when the next deployment's deploy request is ready for
+review. Without `--defer-cutover`, SchemaBot runs the next cutover itself and
+the command keeps watching.
+
+When the cutover opens a revert window, the command prints the `revert` and
+`skip-revert` commands once and keeps watching until the window closes. When a
+deployment fails under `on_failure: pause`, the command prints the `release`
+command and exits with an error. If the apply refused the cutover, the command
+fails, says why the cutover did not run, and names the command to try again.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
@@ -913,7 +1045,7 @@ $ schemabot progress apply-example-84
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 72.50%
        ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
+           ADD INDEX `idx_status` (`status`);
        • Rows: 2,900,000 / 4,000,000 · ETA: 2m 45s
        • Shards: 4 (3 copying, 1 complete)
            ✓ -40: 1,000,000 rows
@@ -1007,7 +1139,7 @@ $ schemabot status apply-example-73
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
+           ADD INDEX `idx_status` (`status`);
 ```
 
 ### Review a rollback before running it
@@ -1095,7 +1227,7 @@ The following changes will be applied to rollback:
 
   orders (alter):
     ALTER TABLE `orders`
-        ADD INDEX `idx_status`(`status`);
+        ADD INDEX `idx_status` (`status`);
 
 Do you want to apply this rollback? Only 'yes' will be accepted: yes
 🔒 Lock acquired for shop (mysql)
@@ -1213,7 +1345,7 @@ schemabot checks show acme/store 412
 $ schemabot checks show acme/store 412
 acme/store#412 is open at 43da12bb.
 Check Run "SchemaBot (staging)" on 43da12bb: in_progress (started 2026-09-10T05:16:44Z).
-Missing on 43da12bb: SchemaBot (production). `sq schemabot checks backfill acme/store` will not recreate it while "SchemaBot (staging)" (in_progress) has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.
+Missing on 43da12bb: SchemaBot (production). `schemabot checks backfill acme/store` will not recreate it while "SchemaBot (staging)" (in_progress) has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.
 
 ENVIRONMENT  DATABASE    COMMIT            STATUS       CONCLUSION       DISPOSITION
 staging      _aggregate  43da12bb          in_progress  -                aggregate_rollup
@@ -1301,7 +1433,8 @@ refused with a retry delay rather than spending the quota the merge gate needs.
 
 ### Recover missing GitHub checks
 
-SchemaBot has automatic reconciliation for missing checks. When you need an
+SchemaBot has [automatic reconciliation](webhook-recovery.md) for missing checks.
+When you need an
 explicit recovery sweep, `checks backfill` finds missing checks and recreates
 them through the normal server flow. Start with a bounded dry run once GitHub
 is reachable; it cannot repair a GitHub outage while the API is unavailable.
@@ -1394,6 +1527,13 @@ since an unchecked queue may still be blocked. A request to post merge queue
 checks that fails does not stop the sweep either: the PRs' checks are still
 recreated, the groups in that request are reported as failed, and the run
 exits nonzero.
+
+A request to recreate a batch of PRs' checks that fails does not stop the
+sweep. The remaining batches are still sent, and the report lists every PR in
+the failed batch as failed, because the server may have recreated some of
+their Check Runs before the request failed. The run prints the full report and
+then exits nonzero. Run the command again to recreate the Check Runs still
+missing.
 
 `--skip-repo` leaves repositories out of an `--all-repos` sweep, for example
 one you have already backfilled by hand. Separate names with commas or repeat
@@ -1496,7 +1636,7 @@ https://github.com/acme/ledger/pull/88  SchemaBot (production)  in_progress  31h
 https://github.com/acme/ledger/pull/91  SchemaBot (production)  queued       unknown  -           -
 https://github.com/acme/store/pull/412  SchemaBot (staging)     in_progress  5h12m0s  schemabot   awaiting_replan_after_apply
 
-A run waiting on an operator will not clear on its own. Read the stored rows behind one with `sq schemabot checks show <owner/repo> <pr>`.
+A run waiting on an operator will not clear on its own. Read the stored rows behind one with `schemabot checks show <owner/repo> <pr>`.
 
 No missing SchemaBot Check Runs found.
 ```
@@ -1848,7 +1988,10 @@ and exits 130, the status a shell reports for an interrupted process, so a
 script can tell an interrupted watch from an apply that failed. The apply
 itself runs on unaffected. A Ctrl-C that lands before the apply or rollback
 has been submitted ends the command before anything is started, with a notice
-saying so, and the same exit status.
+saying so, and the same exit status. A Ctrl-C at any confirmation prompt also
+exits 130, after the prompt's own cancellation line. Answering anything other
+than `yes`, or closing stdin without an answer, declines the prompt and exits 0,
+except for `cancel`, which exits 1 because the schema change was not cancelled.
 
 A Ctrl-C or SIGTERM during the convergence of `storage apply`, during the `init`
 wizard, during the connection checks `init` runs before it registers its

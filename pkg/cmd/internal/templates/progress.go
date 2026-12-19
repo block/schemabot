@@ -3,6 +3,7 @@ package templates
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -65,9 +66,11 @@ var indentContent = strings.Repeat(" ", 7)
 // indentDetail is the prefix for Rows/Shards detail lines (one level deeper than DDL, with bullet).
 const indentDetail = "       • " // 7 spaces + bullet + space
 
-// FormatKeyspaceHeader returns a keyspace divider line.
+// FormatKeyspaceHeader returns a keyspace divider line. The keyspace is named
+// by the schema files or the server, so it is held to the divider's line
+// without its control runes.
 func FormatKeyspaceHeader(ns string) string {
-	return fmt.Sprintf("\n  %s── %s ──%s\n\n", ANSIBold(), ns, ANSIReset())
+	return fmt.Sprintf("\n  %s── %s ──%s\n\n", ANSIBold(), ui.TerminalSafeLine(ns), ANSIReset())
 }
 
 // nowFunc returns the current time. Overridden in previews for deterministic output.
@@ -102,6 +105,14 @@ func WriteProgress(data ProgressData) {
 		}
 	}
 	colorFn := stateColorFunc(data.State)
+	// One shard waiting to retry does not stop the others, so a sharded apply
+	// with work still under way reads as running, with the retries beside it.
+	if data.Sharded {
+		if label := PartlyRetryingState(data.State, data.Operations, data.Tables, data.Released); label != "" {
+			displayState = label
+			colorFn = stateColorFunc(state.Apply.Running)
+		}
+	}
 
 	var rows []BoxRow
 
@@ -647,6 +658,12 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Task.WaitingForCutover:
 		bar := ui.ProgressBarWaitingCutover()
 		writeTableLine(&b, t, "%s Waiting for cutover", bar)
+		if t.StatementOmitted {
+			// The shard count follows the table's line directly: the blank
+			// line below sets a statement apart, and there is none.
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
 		}
@@ -831,15 +848,20 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 // Table-specific throttle reasons remain beside each affected table.
 func FormatThrottleReference(tables []TableProgress) string {
 	for _, table := range tables {
-		if !table.Throttled || ui.ThrottleTip(table.ThrottleReason) == "" {
+		if !state.IsState(table.Status, state.Task.Running, state.Task.Checksumming) {
 			continue
 		}
-		if !state.IsState(table.Status, state.Task.Running, state.Task.Checksumming) {
+		if !notesNameDocs(presentation.ThrottleNotes(tableFacts(table))) {
 			continue
 		}
 		return "  " + DocsLine(ui.MySQLThrottleDocURL) + "\n\n"
 	}
 	return ""
+}
+
+// notesNameDocs reports whether any of a table's notes points at a docs page.
+func notesNameDocs(notes []presentation.TableDetail) bool {
+	return slices.ContainsFunc(notes, func(d presentation.TableDetail) bool { return d.DocsURL != "" })
 }
 
 // DocsLine points a terminal surface at one documentation page, the way a PR
@@ -897,6 +919,7 @@ func tableFacts(t TableProgress) presentation.TableFacts {
 	if t.AcrossTargets {
 		return f
 	}
+	f.ThrottleGroups = shardThrottleGroups(t.Shards)
 	return f.WithShardCoverage(len(t.Shards), shardsReporting(t))
 }
 
@@ -912,9 +935,9 @@ func writeTableDetail(b *strings.Builder, d presentation.TableDetail) {
 }
 
 // writeThrottleTooltip explains the header's "(throttled)" annotation with the
-// engine's reason (presentation.ThrottleNote).
+// engine's reasons (presentation.ThrottleNotes).
 func writeThrottleTooltip(b *strings.Builder, t TableProgress) {
-	if note, ok := presentation.ThrottleNote(tableFacts(t)); ok {
+	for _, note := range presentation.ThrottleNotes(tableFacts(t)) {
 		writeTableDetail(b, note)
 	}
 }
@@ -1250,6 +1273,28 @@ type ActiveApplyData struct {
 	StartedAt           string
 	CompletedAt         string
 	UpdatedAt           string
+	// StateLabel replaces the stored state in the STATE column when the apply
+	// reads differently from it, such as a sharded apply that is retrying while
+	// other shards still work ("Running · 3 shards waiting to retry"). Empty
+	// means the stored state's own label stands.
+	StateLabel string
+}
+
+// stateCell is what the STATE column shows for a.
+func (a ActiveApplyData) stateCell() string {
+	if a.StateLabel != "" {
+		return a.StateLabel
+	}
+	return state.Label(a.State)
+}
+
+// displayState is the state a's row is colored by: running for an apply that
+// reads as running, otherwise its stored state.
+func (a ActiveApplyData) displayState() string {
+	if a.StateLabel != "" {
+		return state.Apply.Running
+	}
+	return a.State
 }
 
 // StatusListData contains data for rendering the status list.
@@ -1305,7 +1350,10 @@ func statusFilterPhrases(data StatusListData) []string {
 // request's filters by state. The counts come from the server unbounded by
 // limit, so the line stays truthful when the table below it is a truncated
 // page. Ordered by count descending (ties by state name) so the dominant
-// outcome reads first.
+// outcome reads first. The counts are of stored states, so a partly retrying
+// sharded apply counts as retrying here even where its row reads as running:
+// relabelling a row takes a progress read, and the counts cover applies that
+// are not on the page.
 func writeStatusStateSummary(counts map[string]int) {
 	if len(counts) == 0 {
 		return
@@ -1348,12 +1396,12 @@ func WriteStatusList(data StatusListData) {
 	if data.ActiveCount > 0 {
 		writeActiveStatusHeader(data, data.ActiveCount)
 	} else {
-		fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
+		fmt.Printf("%sRecent applies%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	}
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
 
-	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.displayState() })
 
 	writeStatusListFooter(data)
 }
@@ -1370,36 +1418,36 @@ func writeSectionedStatusList(data StatusListData) {
 	}
 	if data.After == "" {
 		if len(data.Active) == 0 {
-			fmt.Printf("%sNo active schema changes%s%s\n", ANSIDim(), ANSIReset(), statusWindowSuffix(data))
+			fmt.Printf("%sNo active applies%s%s\n", ANSIDim(), ANSIReset(), statusWindowSuffix(data))
 		} else {
 			writeActiveStatusHeader(data, len(data.Active))
 			fmt.Println()
-			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.State })
+			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.displayState() })
 			if data.ActiveHasMore {
-				fmt.Printf("\n%sShowing the %d most recent active schema changes.%s\n", ANSIDim(), len(data.Active), ANSIReset())
+				fmt.Printf("\n%sShowing the %d most recent active applies.%s\n", ANSIDim(), len(data.Active), ANSIReset())
 			}
 		}
 		fmt.Println()
 	}
 
 	if len(data.Applies) == 0 {
-		fmt.Printf("%sNo recent finished schema changes%s%s\n", ANSIDim(), ANSIReset(), statusWindowSuffix(data))
+		fmt.Printf("%sNo recent finished applies%s%s\n", ANSIDim(), ANSIReset(), statusWindowSuffix(data))
 		writeStatusListFooter(data)
 		return
 	}
-	fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
+	fmt.Printf("%sRecent applies%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
-	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.displayState() })
 	writeStatusListFooter(data)
 }
 
 func writeActiveStatusHeader(data StatusListData, count int) {
 	if count == 1 {
-		fmt.Printf("%s1 active schema change%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
+		fmt.Printf("%s1 active apply%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 		return
 	}
-	fmt.Printf("%s%d active schema changes%s%s\n", ANSIBold(), count, ANSIReset(), statusWindowSuffix(data))
+	fmt.Printf("%s%d active applies%s%s\n", ANSIBold(), count, ANSIReset(), statusWindowSuffix(data))
 }
 
 func writeEmptyStatusList(data StatusListData) {
@@ -1408,17 +1456,17 @@ func writeEmptyStatusList(data StatusListData) {
 		filters = " " + strings.Join(parts, ", ")
 	}
 	if data.After != "" {
-		item := "schema changes"
+		item := "applies"
 		if data.FailuresOnly {
-			item = "failed schema changes"
+			item = "failed applies"
 		}
 		fmt.Printf("%sNo %s older than %s%s%s\n", ANSIDim(), item, data.After, filters, ANSIReset())
 		return
 	}
 	if data.FailuresOnly {
-		fmt.Printf("%sNo recent failed schema changes%s%s\n", ANSIDim(), filters, ANSIReset())
+		fmt.Printf("%sNo recent failed applies%s%s\n", ANSIDim(), filters, ANSIReset())
 	} else {
-		fmt.Printf("%sNo recent schema changes%s%s\n", ANSIDim(), filters, ANSIReset())
+		fmt.Printf("%sNo recent applies%s%s\n", ANSIDim(), filters, ANSIReset())
 	}
 }
 
@@ -1426,7 +1474,7 @@ func writeEmptyStatusList(data StatusListData) {
 // and how to see more of it. Below the server's cap a larger --limit shows
 // more; once the page is at the cap, or the operator is already paging, the
 // next page starts --after the last apply this one shows.
-func writeStatusListTruncation(data StatusListData, item string) {
+func writeStatusListTruncation(data StatusListData, failedOnly bool) {
 	atCap := data.MaxLimit > 0 && data.Limit >= data.MaxLimit
 	last := ""
 	if len(data.Applies) > 0 {
@@ -1434,30 +1482,39 @@ func writeStatusListTruncation(data StatusListData, item string) {
 	}
 	switch {
 	case data.After != "" && last != "":
-		fmt.Printf("%sShowing %d more %s. Add --after %s for the next %d.%s\n", ANSIDim(), len(data.Applies), item, last, data.Limit, ANSIReset())
+		fmt.Printf("%sShowing %d more %s. Add --after %s for the next %d.%s\n", ANSIDim(), len(data.Applies), statusListNoun(len(data.Applies), failedOnly), last, data.Limit, ANSIReset())
 	case atCap && last != "":
-		fmt.Printf("%sShowing the %d most recent %s. Add --after %s for the next %d.%s\n", ANSIDim(), data.Limit, item, last, data.Limit, ANSIReset())
+		fmt.Printf("%sShowing the %d most recent %s. Add --after %s for the next %d.%s\n", ANSIDim(), data.Limit, statusListNoun(data.Limit, failedOnly), last, data.Limit, ANSIReset())
 	case atCap:
-		fmt.Printf("%sShowing the %d most recent %s. This server caps status history at %d.%s\n", ANSIDim(), data.Limit, item, data.MaxLimit, ANSIReset())
+		fmt.Printf("%sShowing the %d most recent %s. This server caps status history at %d.%s\n", ANSIDim(), data.Limit, statusListNoun(data.Limit, failedOnly), data.MaxLimit, ANSIReset())
 	default:
-		fmt.Printf("%sShowing the %d most recent %s. Use --limit N to show more.%s\n", ANSIDim(), data.Limit, item, ANSIReset())
+		fmt.Printf("%sShowing the %d most recent %s. Use --limit N to show more.%s\n", ANSIDim(), data.Limit, statusListNoun(data.Limit, failedOnly), ANSIReset())
 	}
+}
+
+// statusListNoun names count applies, failed ones when failedOnly is set, so
+// a page of one reads "1 more apply" rather than "1 more applies".
+func statusListNoun(count int, failedOnly bool) string {
+	noun := "applies"
+	if count == 1 {
+		noun = "apply"
+	}
+	if failedOnly {
+		return "failed " + noun
+	}
+	return noun
 }
 
 func writeStatusListFooter(data StatusListData) {
 	fmt.Println()
 	if data.HasMore && data.Limit > 0 {
-		item := "schema changes"
-		if data.FailuresOnly {
-			item = "failed schema changes"
-		}
-		writeStatusListTruncation(data, item)
+		writeStatusListTruncation(data, data.FailuresOnly)
 	}
 	fmt.Printf("%sUse '%s' to view details%s\n", ANSIDim(), cliname.Command("status", "<apply_id>"), ANSIReset())
 }
 
 func writeFailedStatusList(data StatusListData) {
-	fmt.Printf("%sRecent failed schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
+	fmt.Printf("%sRecent failed applies%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
 
@@ -1477,7 +1534,7 @@ func writeFailedStatusList(data StatusListData) {
 
 	if data.HasMore && data.Limit > 0 {
 		fmt.Println()
-		writeStatusListTruncation(data, "failed schema changes")
+		writeStatusListTruncation(data, true)
 	}
 }
 
@@ -1563,7 +1620,7 @@ func statusListColumns(data StatusListData, rows []ActiveApplyData) []statusColu
 		)
 	}
 	columns = append(columns,
-		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return state.Label(a.State) }},
+		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return a.stateCell() }},
 		statusColumn[ActiveApplyData]{header: "STARTED", value: func(a ActiveApplyData) string { return formatStartedAt(a.StartedAt) }},
 	)
 	columns = append(columns,

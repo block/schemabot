@@ -75,6 +75,7 @@ nav:
       - strata-engine.md
   - Run SchemaBot:
       - configuration.md
+      - embedding.md
       - github-app-setup.md
       - auth.md
       - namespaces.md
@@ -91,6 +92,7 @@ nav:
       - storage-outage-behavior.md
   - How it works:
       - architecture.md
+      - webhook-recovery.md
       - invariants.md
       - inspiration.md
       - release.md
@@ -127,6 +129,12 @@ extra:
     building-blocks.md: >-
       Use Spirit for MySQL and pg-sprite for PostgreSQL on their own, as a CLI
       or a Go library, and add SchemaBot when you want the workflow around them.
+    embedding.md: >-
+      Run SchemaBot as a Go library inside your own service, from the same
+      code that ships as the binary and the container image.
+    webhook-recovery.md: >-
+      How SchemaBot recovers a GitHub webhook that never arrived or failed, so
+      no pull request goes unplanned.
     mysql.md: >-
       Online MySQL schema changes with Spirit: instant DDL where possible,
       online table copies otherwise, throttling, cutover, and primary key

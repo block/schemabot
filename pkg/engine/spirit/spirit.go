@@ -55,6 +55,11 @@ const DefaultLockWaitTimeout = 10 * time.Second
 
 // Engine implements the engine.Engine interface for MySQL using Spirit.
 type Engine struct {
+	// ServerQuarantine lists, restores and expires the copies in the pending
+	// drops database of the server behind a target. New must set it: an
+	// Engine without one cannot answer any pending drops call.
+	*pendingdrops.ServerQuarantine
+
 	logger       *slog.Logger
 	spiritLogger *slog.Logger // Logger for Spirit (may filter debug logs)
 	linter       *lint.Linter
@@ -127,6 +132,11 @@ type Engine struct {
 	// for the runner it interrupted to return. New sets it to
 	// interruptedRunnerSettleCeiling; it is a field so tests can shorten it.
 	interruptedRunnerSettleTimeout time.Duration
+
+	// cancelledArtifactReleaseTimeout bounds how long a cancel that reached a
+	// running schema change spends dropping what it left. New sets it to
+	// cancelledArtifactReleaseCeiling; it is a field so tests can shorten it.
+	cancelledArtifactReleaseTimeout time.Duration
 }
 
 // runningSchemaChange tracks the state of an in-progress schema change.
@@ -176,11 +186,28 @@ type runningSchemaChange struct {
 	// durably for a schema change that names its apply (applyIdentifier).
 	quarantinedDrops map[dropTarget][]pendingdrops.QuarantinedTable
 
+	// movedCopies lists the copies confirmed to hold a dropped table's data,
+	// oldest first: each destination a RENAME of this attempt landed at, and
+	// each copy an earlier attempt moved that this one found in place.
+	// Unlike quarantinedDrops it holds only copies known to exist, since
+	// Progress reports it as the tables SchemaBot holds the data of.
+	movedCopies []engine.MovedCopy
+
 	// applyIdentifier names the apply this schema change belongs to
 	// (engine.ApplyRequest.ApplyIdentifier), or is empty when it belongs to
 	// none. It keys the target's quarantine log, so an attempt in another
 	// process recognizes the tables this apply quarantined.
 	applyIdentifier string
+
+	// originApplyIdentifier names the apply as the control plane that
+	// admitted it names it (engine.ApplyRequest.OriginApplyIdentifier), or is
+	// empty when applyIdentifier is itself the origin. canonicalSchemas maps
+	// each physical schema to the schema repository's name for it
+	// (engine.ApplyRequest.CanonicalSchemas). A quarantined table's drop ID
+	// derives from both (engine.DropIdentity), so one ID names the copy on every
+	// target.
+	originApplyIdentifier string
+	canonicalSchemas      map[string]string
 
 	// owner is the drive the run belongs to (engine.WithWorkOwner), set when
 	// Apply starts the run and again when Start resumes it, under Engine.mu.
@@ -328,6 +355,7 @@ func New(cfg Config) *Engine {
 	}
 
 	eng := &Engine{
+		ServerQuarantine:    pendingdrops.NewMySQLServerQuarantine(mysqlServer{}, logger),
 		logger:              logger,
 		linter:              lint.New(),
 		threads:             threads,
@@ -335,8 +363,9 @@ func New(cfg Config) *Engine {
 		disablePendingDrops: cfg.DisablePendingDrops,
 		checkpointMaxAge:    checkpointMaxAge,
 
-		dropTablesQuietPeriod:          defaultDropTablesQuietPeriod,
-		interruptedRunnerSettleTimeout: interruptedRunnerSettleCeiling,
+		dropTablesQuietPeriod:           defaultDropTablesQuietPeriod,
+		interruptedRunnerSettleTimeout:  interruptedRunnerSettleCeiling,
+		cancelledArtifactReleaseTimeout: cancelledArtifactReleaseCeiling,
 	}
 	eng.debugLogs.Store(cfg.DebugLogs)
 
@@ -550,21 +579,11 @@ func (e *Engine) releaseDrained(rm *runningSchemaChange, exited runExit, raceWin
 	return runExit{}, false
 }
 
-// installRunningSchemaChange publishes rm as the engine's tracked schema
-// change. Accepting new work releases the previous change's drained outcome in
-// the same critical section, so no poll can ever observe the new change's
-// tracked state alongside an older change's result — one schema change's
-// outcome never bleeds into the next one's progress.
-func (e *Engine) installRunningSchemaChange(rm *runningSchemaChange) {
-	e.mu.Lock()
-	e.runningSchemaChange = rm
-	e.drainedOutcome = nil
-	e.mu.Unlock()
-}
-
-// installAndRun publishes rm like installRunningSchemaChange and starts its
-// run in the same critical section, so no halt, drain, or progress poll can
-// find the change published without the run that executes it.
+// installAndRun publishes rm as the engine's tracked schema change and starts
+// its run in the same critical section, so no halt, drain, or progress poll can
+// find the change published without the run that executes it. Accepting new
+// work releases the previous change's drained outcome under the same lock, so
+// one schema change's outcome never bleeds into the next one's progress.
 func (e *Engine) installAndRun(rm *runningSchemaChange, run func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -586,6 +605,7 @@ type drainedOutcome struct {
 	permanent    bool   // The failure reproduces on every retry
 	targetHeld   bool   // The run was refused the table because another run holds it
 	tables       []engine.TableProgress
+	movedCopies  []engine.MovedCopy
 }
 
 // failureIsRetryable reports whether a progress result in state s offers the
@@ -647,6 +667,7 @@ func newDrainedOutcome(rm *runningSchemaChange) *drainedOutcome {
 		permanent:    rm.permanentFailure,
 		targetHeld:   rm.targetHeld,
 		tables:       tables,
+		movedCopies:  slices.Clone(rm.movedCopies),
 	}
 }
 
@@ -760,15 +781,16 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	}
 
 	// Extract database name from DSN (DSN is the source of truth for actual database)
-	_, _, _, database, err := parseDSN(req.Credentials.DSN)
+	host, _, _, database, err := parseDSN(req.Credentials.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("parse DSN: %w", err)
 	}
 
-	e.logger.Info("computing plan",
-		"database", database,
-		"schema_files", len(req.SchemaFiles),
-	)
+	// Every line of this plan names the target and the server it read, so a
+	// slow plan in an environment with many targets can be traced to its
+	// target and its server's region from the log alone.
+	planLogAttrs := []any{"database", database, "target", req.Target, "target_addr", host}
+	e.logger.Info("computing plan", append(slices.Clone(planLogAttrs), "schema_files", len(req.SchemaFiles))...)
 	timings := planTimings{start: time.Now()}
 
 	// Fetch current schema from database (use database from DSN, not req.Database)
@@ -883,7 +905,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	timings.diff = time.Since(diffStart)
 
 	if !plan.HasChanges() {
-		e.logger.Info("plan computed", append([]any{"database", database, "table_changes", 0}, timings.noChangesLogAttrs()...)...)
+		e.logger.Info("plan computed", slices.Concat(planLogAttrs, []any{"table_changes", 0}, timings.noChangesLogAttrs())...)
 		// The exemption travels on a no-changes plan too: this is exactly where
 		// a reviewer needs to tell a withheld live table from an unchanged one.
 		// A plan with nothing to apply meets no copy, so it is checked by
@@ -984,8 +1006,13 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		// refuses so the operator learns at plan time how the apply will
 		// behave — routed to direct execution when the policy permits, or
 		// guaranteed to fail when it doesn't. The diff emits only CREATE,
-		// ALTER, and DROP, so every statement that can be refused here is an
-		// ALTER.
+		// ALTER, and DROP. An ALTER can be refused here for its shape or its
+		// table, and a CREATE TABLE for a privilege the target's user lacks.
+		if stmtType == ddl.StatementCreateTable {
+			if err := verdicts.recordPrivileges(ctx, &change); err != nil {
+				return nil, err
+			}
+		}
 		if verdictApplies(stmtType) {
 			currentCreateTable, ok := currentByTable[pc.TableName]
 			if !ok {
@@ -1027,7 +1054,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	copiesStart := time.Now()
 	existingCopies, copiesChecked := e.plannedExistingCopies(ctx, target, database, changes, req.GroupedExecution)
 	timings.existingCopies = time.Since(copiesStart)
-	e.logger.Info("plan computed", append([]any{"database", database, "table_changes", len(changes)}, timings.logAttrs()...)...)
+	e.logger.Info("plan computed", slices.Concat(planLogAttrs, []any{"table_changes", len(changes)}, timings.logAttrs())...)
 	return &engine.PlanResult{
 		PlanID:                engine.NewPlanID(),
 		Changes:               schemaChanges,
@@ -1178,22 +1205,24 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 	// reaches it.
 	bgCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	rm := &runningSchemaChange{
-		logger:          logger,
-		spiritLogger:    spiritLogger,
-		database:        database,
-		tableNamespace:  tableNamespace,
-		tables:          nil, // Tables will be populated by executeSchemaChange
-		originalDDLs:    req.FlatDDL(),
-		state:           engine.StateRunning,
-		started:         time.Now(),
-		deferCutover:    deferCutover,
-		directPolicy:    directExecPolicy,
-		host:            host,
-		username:        username,
-		password:        password,
-		cancelFunc:      cancel,
-		owner:           engine.WorkOwnerFromContext(ctx),
-		applyIdentifier: req.ApplyIdentifier,
+		logger:                logger,
+		spiritLogger:          spiritLogger,
+		database:              database,
+		tableNamespace:        tableNamespace,
+		tables:                nil, // Tables will be populated by executeSchemaChange
+		originalDDLs:          req.FlatDDL(),
+		state:                 engine.StateRunning,
+		started:               time.Now(),
+		deferCutover:          deferCutover,
+		directPolicy:          directExecPolicy,
+		host:                  host,
+		username:              username,
+		password:              password,
+		cancelFunc:            cancel,
+		owner:                 engine.WorkOwnerFromContext(ctx),
+		applyIdentifier:       req.ApplyIdentifier,
+		originApplyIdentifier: req.OriginApplyIdentifier,
+		canonicalSchemas:      maps.Clone(req.CanonicalSchemas),
 	}
 	e.installAndRun(rm, func() {
 		defer cancel()
@@ -1228,6 +1257,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 				TargetHeld:   d.state == engine.StateFailed && d.targetHeld,
 				Tables:       slices.Clone(d.tables),
 				ResumeState:  req.ResumeState,
+				MovedCopies:  slices.Clone(d.movedCopies),
 			}, nil
 		}
 		return &engine.ProgressResult{
@@ -1303,6 +1333,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 		Tables:                tableProgress,
 		ResumeState:           req.ResumeState,
 		ResumedFromCheckpoint: spiritProgress.Resume,
+		MovedCopies:           slices.Clone(rm.movedCopies),
 	}, nil
 }
 
@@ -1616,9 +1647,9 @@ type liveSchema struct {
 // and archive tables that are maintained outside declarative schema files.
 //
 // ignored withholds the tables the repository's ignore_tables config names.
-// drops names tables the repository's drop_tables config asks to drop: one the
-// naming conventions would exclude is read back into the live schema, so the
-// diff proposes DROP TABLE for it like any other undeclared table.
+// drops names tables the repository's drop_tables config asks to drop: the
+// loader keeps one the naming conventions would exclude, so the diff proposes
+// DROP TABLE for it like any other undeclared table.
 //
 // It reads through the plan's target connection, opening it if no step has
 // yet, so the lookups that follow the diff reuse the connections it dialled.
@@ -1642,16 +1673,24 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, d
 		return nil, fmt.Errorf("read lower_case_table_names: %w", err)
 	}
 
-	tables, excluded, err := table.LoadSchemaAndExcludedTablesFromDB(ctx, db, liveSchemaFilterOptions(ignored)...)
+	// The loader keeps the drop_tables entries its naming filters would hide,
+	// so the diff proposes DROP TABLE for them like any other undeclared table.
+	tables, excluded, err := table.LoadSchemaKeepingTablesFromDB(ctx, db, drops.Entries(), liveSchemaFilterOptions(ignored)...)
 	if err != nil {
 		return nil, fmt.Errorf("load schema: %w", err)
 	}
 	var underscore, archive, reclaimed []string
-	for _, ex := range excluded {
-		if drops.Names(ex.Name) {
-			reclaimed = append(reclaimed, ex.Name)
-			continue
+	for _, ts := range tables {
+		// A kept entry the leading-underscore filter would have hidden. The
+		// archive pass below records the archive-named ones. This repeats
+		// the loader's underscore rule because the loader does not report
+		// which filter a kept table would have tripped; once it does, read
+		// reclaimed from that report instead.
+		if drops.Names(ts.Name) && strings.HasPrefix(ts.Name, "_") {
+			reclaimed = append(reclaimed, ts.Name)
 		}
+	}
+	for _, ex := range excluded {
 		switch ex.Filter {
 		case table.WithoutUnderscoreTables:
 			underscore = append(underscore, ex.Name)
@@ -1661,17 +1700,10 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, d
 			return nil, fmt.Errorf("load schema: the loader excluded table %q under filter option %d, which the plan cannot disclose", ex.Name, ex.Filter)
 		}
 	}
-	for _, name := range reclaimed {
-		ts, err := loadTableSchema(ctx, db, name)
-		if err != nil {
-			return nil, fmt.Errorf("load schema of drop_tables entry %q: %w", name, err)
-		}
-		tables = append(tables, ts)
-	}
 	var unmatched []string
 	if !drops.Empty() {
-		// Every listed table that exists is in tables by now: the loader
-		// returned it, or it was read back in above.
+		// Every listed table that exists is in tables: the loader keeps it
+		// whatever its name.
 		liveNames := make([]string, 0, len(tables))
 		for _, ts := range tables {
 			liveNames = append(liveNames, ts.Name)
@@ -1687,8 +1719,9 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, d
 	// target's catalog first. An entry naming a table the archive convention
 	// also excludes is then disclosed as withheld, the same as on every other
 	// engine, instead of counting as an entry that withheld nothing because
-	// another exclusion reached it first. When the loader did apply it
-	// this pass finds nothing, since it is the same predicate.
+	// another exclusion reached it first. When the loader did apply it, the
+	// only archive-named tables left here are drop_tables entries the loader
+	// kept, and this pass is where they are recorded as reclaimed.
 	kept := make([]table.TableSchema, 0, len(tables))
 	var withheld []string
 	for _, ts := range tables {

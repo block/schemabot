@@ -72,7 +72,7 @@ func TestRenderChecksInspectionSeparatesReconciliationFromWaiting(t *testing.T) 
 				RecordedSHA: "43da12bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", CoversHead: true,
 				Status: checkstate.StatusInProgress, ApplyIdentifier: "apply-running",
 				Reason: checkstate.ReasonApplyRunning, Summary: "An apply is running.",
-				Remedy: "Follow it with `sq schemabot status`.", Blocking: true, SelfConverging: true,
+				Remedy: "Follow it with `schemabot status`.", Blocking: true, SelfConverging: true,
 			},
 			{
 				Environment: "production", Database: "widgets",
@@ -118,7 +118,7 @@ func TestRenderChecksInspectionReportsAMissingCheckRun(t *testing.T) {
 
 	rendered := out.String()
 	assert.Contains(t, rendered, "Missing on 43da12bb: SchemaBot.")
-	assert.Contains(t, rendered, "sq schemabot checks backfill octo/repo")
+	assert.Contains(t, rendered, "schemabot checks backfill octo/repo")
 	assert.Contains(t, rendered, "a missing Check Run is: branch protection cannot pass without SchemaBot",
 		"a settled stored row does not make a gate pass that has no run to pass")
 	assert.NotContains(t, rendered, "\nNothing is holding the merge gate open.")
@@ -609,7 +609,7 @@ func TestChecksShowTargetRefusesAnAmbiguousOrIncompletePullRequest(t *testing.T)
 		cmd := ChecksShowCmd{PullRequest: "acme/store"}
 		_, _, err := cmd.target()
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "add the number")
+		assert.Contains(t, err.Error(), "Add the number")
 	})
 
 	t.Run("a bare number names no repository", func(t *testing.T) {

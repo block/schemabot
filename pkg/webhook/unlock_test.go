@@ -138,14 +138,14 @@ func TestUnlockRefusedWhenActiveApplyLookupFails(t *testing.T) {
 	st := &unlockTestStorage{locks: lockStore, applies: &failingApplyLookupStore{}}
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	h.handleUnlockCommand("octocat/hello-world", 1, 12345, "testuser", CommandResult{Action: action.Unlock})
+	_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "testuser", CommandResult{Action: action.Unlock})
 
 	assert.Equal(t, 0, lockStore.releaseCalls, "unlock must not release any lock when apply state is unknown")
 
 	select {
 	case body := <-comments:
 		assert.Contains(t, body, "Failed to verify active applies for database `orders`")
-		assert.Contains(t, body, "No locks were released; retry the command.")
+		assert.Contains(t, body, "No locks were released. Retry the command.")
 		assert.NotContains(t, body, "storage read failed",
 			"the raw storage error stays in the server log, out of the PR comment")
 	case <-time.After(2 * time.Second):
@@ -172,7 +172,7 @@ func TestUnlockReleasesLockWhenNoActiveApplies(t *testing.T) {
 	st := &unlockTestStorage{locks: lockStore, applies: &noActiveAppliesStore{}}
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	h.handleUnlockCommand("octocat/hello-world", 1, 12345, "testuser", CommandResult{Action: action.Unlock})
+	_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "testuser", CommandResult{Action: action.Unlock})
 
 	assert.Equal(t, 1, lockStore.releaseCalls, "exactly one owned-lock release expected")
 

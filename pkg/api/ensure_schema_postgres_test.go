@@ -88,7 +88,7 @@ func TestPostgresCreateTableColumns_EmbeddedFiles(t *testing.T) {
 		"repository", "pull_request", "environment", "deployment", "caller", "installation_id",
 		"external_id", "idempotency_key", "expected_operation_keys", "engine", "state", "error_message", "options", "attempt",
 		"lease_owner", "lease_token", "lease_acquired_at", "started_at", "completed_at",
-		"revert_skipped_at", "superseded_by", "resumed_at", "created_at", "updated_at",
+		"revert_skipped_at", "superseded_by", "resumed_at", "expected_pending_plan_id", "created_at", "updated_at",
 	}, applies)
 
 	for table, content := range files {
@@ -228,7 +228,7 @@ func TestPostgresStorageConvergenceRefusal(t *testing.T) {
 		{Table: "settings", Operation: ddl.StatementCreateTable, DDL: "CREATE TABLE public.settings (id bigint)"},
 		{
 			Table: "applies", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.applies ADD COLUMN lock_id bigint NOT NULL",
-			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: `statement for table "applies" is refused: it adds NOT NULL column "lock_id" with no default`,
+			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "statement for table \"applies\" is refused: it adds `NOT NULL` column \"lock_id\" with no default",
 		},
 		{Table: "locks", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: `schema file "locks.sql" declares a trigger`},
 		{
@@ -253,7 +253,7 @@ func TestPostgresStorageConvergenceRefusal(t *testing.T) {
 	err = plan.refusal(postgresStorageTarget{database: "schemabot", schema: "public"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `storage schema on database "schemabot" cannot converge without an operator`)
-	assert.Contains(t, err.Error(), `adds NOT NULL column "lock_id" with no default`)
+	assert.Contains(t, err.Error(), "adds `NOT NULL` column \"lock_id\" with no default")
 	assert.Contains(t, err.Error(), `schema file "locks.sql" declares a trigger`)
 	assert.NotContains(t, err.Error(), "the table holds rows")
 

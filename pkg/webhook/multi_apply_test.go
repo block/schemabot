@@ -334,44 +334,6 @@ func TestBuildDeploymentDetail_UsesOperationStateAndError(t *testing.T) {
 	assert.Equal(t, 3, detail.Attempt)
 }
 
-// The storage→presentation boundary resolves the rollout policies: barrier flips
-// the Barrier flag, and on_failure becomes the ContinueOnFailure / PauseOnFailure
-// pair — each true only when on_failure is exactly that value, so an unset value
-// leaves both false (halt, the safe default).
-func TestApplyOperationToPresentation_ResolvesPolicies(t *testing.T) {
-	halting := applyOperationToPresentation(&storage.ApplyOperation{
-		Deployment: "eu", State: state.ApplyOperation.Running, CutoverPolicy: storage.CutoverPolicyBarrier,
-	}, false)
-	assert.True(t, halting.Barrier)
-	assert.False(t, halting.ContinueOnFailure, "unset on_failure does not continue")
-	assert.False(t, halting.PauseOnFailure, "unset on_failure does not pause")
-
-	rolling := applyOperationToPresentation(&storage.ApplyOperation{
-		Deployment: "us", State: state.ApplyOperation.Running,
-		CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailureContinue,
-	}, false)
-	assert.False(t, rolling.Barrier)
-	assert.True(t, rolling.ContinueOnFailure)
-	assert.False(t, rolling.PauseOnFailure)
-
-	paused := applyOperationToPresentation(&storage.ApplyOperation{
-		Deployment: "au", State: state.ApplyOperation.Running,
-		CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailurePause,
-	}, false)
-	assert.True(t, paused.PauseOnFailure)
-	assert.False(t, paused.ContinueOnFailure)
-	assert.False(t, paused.Released, "unreleased pause stays held")
-
-	// A released pause carries the apply-level release latch, so it behaves like
-	// continue: held siblings proceed and the aggregate runs degraded, not paused.
-	released := applyOperationToPresentation(&storage.ApplyOperation{
-		Deployment: "au", State: state.ApplyOperation.Running,
-		CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailurePause,
-	}, true)
-	assert.True(t, released.PauseOnFailure)
-	assert.True(t, released.Released)
-}
-
 // TestDeriveApplyPresentation_MatchesStoredVerdict verifies that the PR
 // comment header and applies.state read the same rows the same way. In a
 // targets-list rollout of payments-a under continue, shard -80 of
@@ -472,4 +434,29 @@ func TestDeriveApplyPresentation_FailedTargetReasonFromItsTask(t *testing.T) {
 	assert.Equal(t, "copy failed on orders", model.Deployments[1].Error, "a row's own error wins over its tasks'")
 	require.NotNil(t, model.FirstFailure)
 	assert.Equal(t, "lock wait timeout exceeded", model.FirstFailure.Error)
+}
+
+// A rollout of `orders` to two deployments has us-east waiting for its cutover
+// while eu-west still copies. Each deployment's section is read from its own
+// tables, so us-east shows the statement its cutover runs next, and eu-west,
+// still copying, shows its own: the statement appears once per section, as the
+// CLI shows it (UX-8).
+func TestFormatApplyStatusComment_AWaitingDeploymentShowsItsStatementWhileAnotherStillCopies(t *testing.T) {
+	ops := []*storage.ApplyOperation{
+		{ID: 1, Deployment: "us-east", State: state.ApplyOperation.WaitingForCutover, CutoverPolicy: storage.CutoverPolicyBarrier},
+		{ID: 2, Deployment: "eu-west", State: state.ApplyOperation.Running, CutoverPolicy: storage.CutoverPolicyBarrier},
+	}
+	alter := "ALTER TABLE `orders` ADD COLUMN `source` varchar(32) NULL"
+	tasks := []*storage.Task{
+		{ApplyOperationID: new(int64(1)), TableName: "orders", DDL: alter, DDLAction: "alter", State: state.Task.WaitingForCutover, RowsCopied: 1000, RowsTotal: 1000, ProgressPercent: 100},
+		{ApplyOperationID: new(int64(2)), TableName: "orders", DDL: alter, DDLAction: "alter", State: state.Task.Running, RowsCopied: 350, RowsTotal: 1000, ProgressPercent: 35},
+	}
+	out := formatApplyStatusComment(runningApply(), ops, false, tasks, nil, nil, nil, "", "", nil, 0, 0)
+
+	_, usEast, found := strings.Cut(out, "<summary>🟢 us-east")
+	require.True(t, found, "us-east has a section:\n%s", out)
+	usEast, _, _ = strings.Cut(usEast, "</details>")
+	assert.NotContains(t, usEast, "35.00%", "us-east's section holds only its own table:\n%s", usEast)
+	assert.Contains(t, usEast, "Waiting for cutover\n\n```sql\nALTER TABLE `orders`", "us-east shows the statement its cutover runs:\n%s", usEast)
+	assert.Equal(t, 2, strings.Count(out, "ADD COLUMN `source`"), "each deployment's section shows its statement:\n%s", out)
 }

@@ -10,7 +10,7 @@ import (
 
 func TestStatementCalloutsPutTheCatalogOnlyLabelBeforeTheNotes(t *testing.T) {
 	assert.Equal(t, []string{
-		glyph.Info + " Changes the catalog only; no table rewrite.",
+		glyph.Info + " Changes the catalog only. The table is not rewritten.",
 		glyph.Info + " The build fails while rows repeat its key (`name`).",
 	}, StatementCallouts(true, []string{"The build fails while rows repeat its key (`name`)."}))
 	assert.Empty(t, StatementCallouts(false, nil))
@@ -61,7 +61,7 @@ func TestStatementCalloutsKeepEachLineOnOneLine(t *testing.T) {
 // with a step that does not is not labelled, and a note several steps report
 // shows once.
 func TestChangeCalloutsLabelAndNoteAChangeOnce(t *testing.T) {
-	assert.Equal(t, []string{glyph.Info + " Changes the catalog only; no table rewrite."},
+	assert.Equal(t, []string{glyph.Info + " Changes the catalog only. The table is not rewritten."},
 		ChangeCallouts([]ChangeStep{{CatalogOnly: true}, {CatalogOnly: true}}))
 
 	scan := "Scans the table to check its existing rows."
@@ -83,7 +83,7 @@ func TestSectionCalloutsShowARollbackRuleOnce(t *testing.T) {
 	assert.Equal(t, [][]string{
 		{glyph.Info + " " + kept},
 		nil,
-		{glyph.Info + " Changes the catalog only; no table rewrite."},
+		{glyph.Info + " Changes the catalog only. The table is not rewritten."},
 		{glyph.Info + " " + scan},
 		{glyph.Info + " " + scan},
 	}, SectionCallouts([][]ChangeStep{

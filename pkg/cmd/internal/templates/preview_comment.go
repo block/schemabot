@@ -65,6 +65,7 @@ func previewCommentAllOutput() {
 		{"PLAN COMMENT (EXEMPT TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables()) }},
 		{"PLAN COMMENT (NO ROLLBACK)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers()) }},
 		{"PLAN COMMENT (IGNORE TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables()) }},
+		{"PLAN COMMENT (IGNORE TABLES ACROSS SHARDS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTablesSharded()) }},
 		{"PLAN COMMENT (DROP TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTables()) }},
 		{"PLAN COMMENT (DROP TABLES ENTRY NAMES NO TABLE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTablesUnmatched()) }},
 		{"PLAN COMMENT (MANY LINT WARNINGS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanManyLintWarnings()) }},
@@ -127,11 +128,18 @@ func previewCommentAllOutput() {
 		{"PLAN OF A FROZEN CHANGE (APPROVAL POLICY)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanFrozenApproval()) }},
 		{"PLAN OF A FROZEN CHANGE WITH AN UNSAFE CHANGE", func() { fmt.Print(webhooktemplates.PreviewCommentPlanFrozenUnsafe()) }},
 		{"PLAN WHILE AN APPLY IS RUNNING", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRunningApply()) }},
+		{"PLAN NARROWED TO SOME SHARDS", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNarrowedToShards()) }},
 		{"ROLLOUT PLANS (CONVERGING)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutConverging()) }},
 		{"ROLLOUT PLANS (REVIEWED TARGET ALREADY THERE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutConvergedPrimary()) }},
 		{"ROLLOUT PLANS (DISTINCT PLANS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutDistinctPlans()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWide()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
+		{"ROLLOUT PLANS (200 TARGETS, ONE ROW EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutTargetRows()) }},
+		{"ROLLOUT PLANS (40 TARGETS, EACH UNDER ITS OWN SCHEMA)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutOwnSchemas()) }},
+		{"ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)", planShapePreview("ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)")},
+		{"ROLLOUT PLANS (ONE SCHEMA PER TARGET)", planShapePreview("ROLLOUT PLANS (ONE SCHEMA PER TARGET)")},
+		{"ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)", planShapePreview("ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)")},
+		{"ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)", planShapePreview("ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)")},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
 		}},
@@ -193,6 +201,7 @@ func previewCommentAllOutput() {
 		{"SUMMARY: FAILED ON A DATA PLANE (ENGINE LOGS)", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryFailedEngineLogs()) }},
 		{"SUMMARY: STOPPED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryStopped()) }},
 		{"SUMMARY: COMPLETED (LARGE)", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedLarge()) }},
+		{"SUMMARY: COMPLETED, DROPPED TABLE KEPT IN QUARANTINE", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedDroppedTable()) }},
 		{"SUMMARY: VITESS DDL + VSCHEMA", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessDDLWithVSchema()) }},
 		{"SUMMARY: VITESS VSCHEMA ONLY", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessVSchemaOnly()) }},
 		{"SUMMARY: FAILED (LARGE)", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryFailedLarge()) }},
@@ -201,6 +210,10 @@ func previewCommentAllOutput() {
 		{"ROLLBACK PLAN (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanUnsafe()) }},
 		{"ROLLBACK PLAN (DIRECT EXECUTION)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanDirect()) }},
 		{"ROLLBACK PLAN (LEAVES TABLES ALONE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanLeavesTablesAlone()) }},
+		{"ROLLBACK PLAN (RESTORES A DROPPED TABLE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanRestores()) }},
+		{"ROLLBACK PLAN (A DROPPED TABLE COMES BACK EMPTY)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanEmptyTables()) }},
+		{"ROLLBACK CONFIRM: TABLES RESTORED", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackTablesRestored()) }},
+		{"ROLLBACK CONFIRM: RESTORED ONLY", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackRestoredOnly()) }},
 		{"ROLLBACK REJECTED (ENGINE-BLOCKED CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejected()) }},
 		{"ROLLBACK REJECTED (KEPT ENUM LABEL)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejectedKeptLabel()) }},
 		{"ROLLBACK CONFIRM BLOCKED (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackUnsafeBlocked()) }},
@@ -253,6 +266,7 @@ func previewCommentPlanAllOutput() {
 		{"POSTGRES PLAN (INVALID INDEX REBUILD)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanInvalidIndexRebuild()) }},
 		{"POSTGRES PLAN (ENUM LABELS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanEnumLabels()) }},
 		{"MYSQL PLAN (IGNORE TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables()) }},
+		{"MYSQL PLAN (IGNORE TABLES ACROSS SHARDS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTablesSharded()) }},
 		{"MYSQL PLAN (DROP TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTables()) }},
 		{"MYSQL PLAN (DROP TABLES ENTRY NAMES NO TABLE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTablesUnmatched()) }},
 		{"MYSQL PLAN (MANY LINT WARNINGS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanManyLintWarnings()) }},
@@ -312,11 +326,18 @@ func previewCommentPlanAllOutput() {
 		{"PLAN OF A FROZEN CHANGE (APPROVAL POLICY)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanFrozenApproval()) }},
 		{"PLAN OF A FROZEN CHANGE WITH AN UNSAFE CHANGE", func() { fmt.Print(webhooktemplates.PreviewCommentPlanFrozenUnsafe()) }},
 		{"PLAN WHILE AN APPLY IS RUNNING", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRunningApply()) }},
+		{"PLAN NARROWED TO SOME SHARDS", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNarrowedToShards()) }},
 		{"ROLLOUT PLANS (CONVERGING)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutConverging()) }},
 		{"ROLLOUT PLANS (REVIEWED TARGET ALREADY THERE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutConvergedPrimary()) }},
 		{"ROLLOUT PLANS (DISTINCT PLANS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutDistinctPlans()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWide()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
+		{"ROLLOUT PLANS (200 TARGETS, ONE ROW EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutTargetRows()) }},
+		{"ROLLOUT PLANS (40 TARGETS, EACH UNDER ITS OWN SCHEMA)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutOwnSchemas()) }},
+		{"ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)", planShapePreview("ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)")},
+		{"ROLLOUT PLANS (ONE SCHEMA PER TARGET)", planShapePreview("ROLLOUT PLANS (ONE SCHEMA PER TARGET)")},
+		{"ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)", planShapePreview("ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)")},
+		{"ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)", planShapePreview("ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)")},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
 		}},
@@ -395,6 +416,9 @@ func previewCommentApplyFlowAllOutput() {
 		{"APPLY BLOCKED: PR CLOSED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedClosedPR()) }},
 		{"APPLY BLOCKED: PR MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedMergedPR()) }},
 		{"APPLY BLOCKED: BASE SCHEMA CHANGED SINCE PR DIVERGED", func() { fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejected()) }},
+		{"APPLY BLOCKED: SYMLINK TARGET CHANGED SINCE PR DIVERGED", func() {
+			fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejectedLinkTarget())
+		}},
 		{"APPLY BLOCKED: SHARED SCHEMA CHANGED SINCE PR DIVERGED", func() {
 			fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejectedSharedSchemaPeer())
 		}},
@@ -414,6 +438,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"APPLY BLOCKED BY PRIOR ENV (CHECK LINK)", func() { fmt.Print(webhooktemplates.PreviewCommentBlockedByPriorCheck()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (FAILED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvFailed()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (IN PROGRESS)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvInProgress()) }},
+		{"APPLY BLOCKED BY PRIOR ENV (NOT YET ON LATEST COMMIT)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvNotOnHead()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (STOPPED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByStoppedPriorEnvApply()) }},
 		{"APPLY BLOCKED: PRIOR ENV CHECK MISSING", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByMissingPriorEnvCheck()) }},
 		{"APPLY BLOCKED: PRIOR ENV CHECK ON ANOTHER COMMIT", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByStalePriorEnvCheck()) }},
@@ -510,6 +535,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"SUMMARY: POSTGRESQL MULTI-STATEMENT TABLE FAILED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryPostgresMultiStatementFailed()) }},
 		{"SUMMARY: POSTGRESQL SET NOT NULL FAILED, HELPER REMOVED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryPostgresSetNotNullFailed()) }},
 		{"SUMMARY: COMPLETED (LARGE)", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedLarge()) }},
+		{"SUMMARY: COMPLETED, DROPPED TABLE KEPT IN QUARANTINE", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedDroppedTable()) }},
 		{"SUMMARY: VITESS DDL + VSCHEMA", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessDDLWithVSchema()) }},
 		{"SUMMARY: VITESS VSCHEMA ONLY", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessVSchemaOnly()) }},
 		{"SUMMARY: FAILED (LARGE)", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryFailedLarge()) }},
@@ -518,6 +544,10 @@ func previewCommentApplyFlowAllOutput() {
 		{"ROLLBACK PLAN (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanUnsafe()) }},
 		{"ROLLBACK PLAN (DIRECT EXECUTION)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanDirect()) }},
 		{"ROLLBACK PLAN (LEAVES TABLES ALONE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanLeavesTablesAlone()) }},
+		{"ROLLBACK PLAN (RESTORES A DROPPED TABLE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanRestores()) }},
+		{"ROLLBACK PLAN (A DROPPED TABLE COMES BACK EMPTY)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanEmptyTables()) }},
+		{"ROLLBACK CONFIRM: TABLES RESTORED", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackTablesRestored()) }},
+		{"ROLLBACK CONFIRM: RESTORED ONLY", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackRestoredOnly()) }},
 		{"ROLLBACK REJECTED (ENGINE-BLOCKED CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejected()) }},
 		{"ROLLBACK REJECTED (KEPT ENUM LABEL)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejectedKeptLabel()) }},
 		{"ROLLBACK CONFIRM BLOCKED (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackUnsafeBlocked()) }},
@@ -544,6 +574,7 @@ func previewCommentMultiDeployAllOutput() {
 		{"ROLLOUT WHERE PLANS DIFFER", func() { fmt.Print(webhooktemplates.PreviewCommentMultiDeploymentApplyDivergentPlans()) }},
 		{"MULTI-TARGET ROLLOUT (TWO DEPLOYMENTS, 64 TARGETS EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentMultiTargetApplyInProgress()) }},
 		{"MULTI-TARGET ROLLOUT IN PROGRESS (ONE DEPLOYMENT)", func() { fmt.Print(webhooktemplates.PreviewCommentMultiTargetApplyInProgressOneDeployment()) }},
+		{"MULTI-TARGET ROLLOUT STOPPED (ONE DEPLOYMENT)", func() { fmt.Print(webhooktemplates.PreviewCommentMultiTargetApplyStopped()) }},
 		{"SUMMARY: MULTI-TARGET ROLLOUT WITH A TARGET THAT ALREADY HAD IT", func() { fmt.Print(webhooktemplates.PreviewCommentMultiTargetApplySummaryAlreadyHadIt()) }},
 		{"BARRIER ROLLOUT WITH DEFERRED CUTOVER", func() { fmt.Print(webhooktemplates.PreviewCommentMultiDeploymentApplyDeferredCutover()) }},
 		{"HALT ON FAILURE (ONE DEPLOYMENT FAILED)", func() { fmt.Print(webhooktemplates.PreviewCommentMultiDeploymentApplyFailed()) }},
@@ -571,6 +602,7 @@ func previewCommentShardedAllOutput() {
 		{"APPLY FAILED (ONE SHARD FAILED)", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyFailed()) }},
 		{"APPLY FAILED (MANY SHARDS FAILED)", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyFailedManyShards()) }},
 		{"APPLY RUNNING PAST A FAILED SHARD", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyRunningPastFailure()) }},
+		{"APPLY WITH SHARDS WAITING TO RETRY", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyPartlyRetrying()) }},
 		{"APPLY WITH DIVERGENT SHARDS", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyDivergent()) }},
 		{"APPLY ACROSS MULTIPLE KEYSPACES", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyMultiKeyspace()) }},
 		{"SUMMARY: ALL SHARDS COMPLETED", func() { fmt.Print(webhooktemplates.PreviewCommentShardedSummaryCompleted()) }},
@@ -709,5 +741,19 @@ func printSections(sections []struct {
 		fmt.Println("---", s.name, strings.Repeat("-", dashes))
 		fmt.Println()
 		s.fn()
+	}
+}
+
+// planShapePreview prints the PR comment for the plan shape with the given
+// title, rendered from a plan the server's own rollup built.
+func planShapePreview(title string) func() {
+	return func() {
+		for _, shape := range webhook.PlanShapes() {
+			if shape.Title == title {
+				fmt.Print(webhook.PreviewPlanShape(shape))
+				return
+			}
+		}
+		fmt.Printf("no plan shape is titled %q\n", title)
 	}
 }

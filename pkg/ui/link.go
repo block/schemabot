@@ -90,6 +90,14 @@ func TerminalSafeLine(s string) string {
 	}, s)
 }
 
+// PrintsAsSent reports whether s prints on one line exactly as it was sent:
+// TerminalSafeLine leaves it unchanged, so it holds no control or bidi rune and
+// no invalid UTF-8. A command that names a value that does not print as sent
+// would show the reader a different value from the one it passes.
+func PrintsAsSent(s string) bool {
+	return TerminalSafeLine(s) == s
+}
+
 // isControl reports whether a terminal acts on r instead of displaying it. That
 // is the C0 range, DEL, and the C1 range, which some terminals treat the way
 // they treat ESC, plus the bidirectional controls, which reorder the text

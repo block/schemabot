@@ -317,7 +317,7 @@ func TestEnsureSchemaPostgres_StorageRoleWithoutCreateOnTheDatabase(t *testing.T
 	_, err = db.ExecContext(ctx, "DROP INDEX idx_settings_setting_key")
 	require.NoError(t, err)
 	err = EnsureSchema(ownerDSN.String(), logger, WithDialect(schema.DialectPostgres))
-	require.ErrorContains(t, err, fmt.Sprintf("run `GRANT CREATE ON DATABASE %q TO \"storage_owner\"`", database))
+	require.ErrorContains(t, err, fmt.Sprintf("Run `GRANT CREATE ON DATABASE %q TO \"storage_owner\"`", database))
 	indexes, err := postgresTableIndexes(ctx, db, "settings")
 	require.NoError(t, err)
 	assert.NotContains(t, indexes, "idx_settings_setting_key", "a refused plan runs no DDL")
@@ -411,7 +411,7 @@ func TestEnsureSchemaPostgres_RejectsMissingNotNullColumnWithoutDefault(t *testi
 
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
 	require.ErrorContains(t, err, `storage schema on database "schemabot" cannot converge without an operator`)
-	require.ErrorContains(t, err, `adds NOT NULL column "setting_value" with no default, but the table has rows that would hold NULL`)
+	require.ErrorContains(t, err, "adds `NOT NULL` column \"setting_value\" with no default, but the table has rows that would hold `NULL`")
 	require.ErrorContains(t, err, "Give the column a default")
 }
 
@@ -457,7 +457,7 @@ func TestEnsureSchemaPostgres_ManualRemediationBlocksAllDDL(t *testing.T) {
 	require.NoError(t, err)
 
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
-	require.ErrorContains(t, err, `adds NOT NULL column "setting_value" with no default`)
+	require.ErrorContains(t, err, "adds `NOT NULL` column \"setting_value\" with no default")
 
 	columns, err := postgresTableColumns(ctx, db, "applies")
 	require.NoError(t, err)
@@ -491,7 +491,7 @@ func TestEnsureSchemaPostgres_RejectsNonUniqueIndexWhereUniqueRequired(t *testin
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
 	require.ErrorContains(t, err, `storage table "settings" has index "idx_settings_setting_key", which is not unique where the storage schema requires a unique index`)
 	require.ErrorContains(t, err, "drop the index so startup rebuilds it as unique")
-	require.ErrorContains(t, err, `adds NOT NULL column "setting_value" with no default`)
+	require.ErrorContains(t, err, "adds `NOT NULL` column \"setting_value\" with no default")
 
 	indexes, err := postgresTableIndexes(ctx, db, "apply_logs")
 	require.NoError(t, err)
@@ -533,7 +533,7 @@ func TestEnsureSchemaPostgres_RefusesManualRemediationWithoutWaitingForLock(t *t
 	}()
 	select {
 	case err := <-done:
-		require.ErrorContains(t, err, `adds NOT NULL column "setting_value" with no default`)
+		require.ErrorContains(t, err, "adds `NOT NULL` column \"setting_value\" with no default")
 		require.NotContains(t, err.Error(), "advisory lock")
 	case <-time.After(30 * time.Second):
 		t.Fatal("bootstrap did not refuse manual remediation while the advisory lock was held")
@@ -626,7 +626,7 @@ func TestEnsureSchemaPostgres_ReportsIndexBuildInProgress(t *testing.T) {
 
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
 	require.ErrorContains(t, err, `an invalid index "public"."idx_settings_setting_key" occupies the name and backend`)
-	require.ErrorContains(t, err, "is still building it; wait for that build to finish or fail, then retry")
+	require.ErrorContains(t, err, "is still building it. Wait for that build to finish or fail, then retry")
 	require.NotContains(t, err.Error(), "DROP INDEX")
 
 	require.NoError(t, writer.Commit())

@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -179,11 +181,108 @@ func TestHTMLResponseErrorDropsTerminalEscapes(t *testing.T) {
 	})
 }
 
+// A long HTML page is quoted in part, and the cut falls between two runes, so
+// a page in a script whose runes take several bytes never ends the error on
+// half of one.
+func TestHTMLResponseErrorCutsOnARuneBoundary(t *testing.T) {
+	page := "x" + strings.Repeat("é", maxHTMLErrorRunes)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body>" + page + "</body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+
+	err := doGetInto(srv.URL, "/api/progress/apply/apply-abc", &struct{}{})
+
+	require.Error(t, err)
+	assert.True(t, utf8.ValidString(err.Error()))
+	want := "x" + strings.Repeat("é", maxHTMLErrorRunes-1) + "..."
+	assert.Equal(t, "unexpected response from server (received HTML, expected JSON):\n  "+want, err.Error())
+}
+
+// A gateway in front of the server that refuses a request answers with its own
+// HTML error page, stylesheet links and all. The error names the refusal, quotes
+// what the page says without its markup, and ends in the step that fixes a
+// refusal, so the operator is not left reading the start of a stylesheet link.
+func TestErrorPageFromAGatewayReadsAsText(t *testing.T) {
+	page := `<!DOCTYPE html>
+<html>
+<head>
+  <link rel="stylesheet" href="https://cdn.example.com/bootstrap.min.css">
+  <style>body { margin: 0 }</style>
+  <title>Access denied</title>
+</head>
+<body><h1>Forbidden</h1><p>You do not have access to this application.</p></body>
+</html>`
+	cases := []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{
+			name:   "forbidden",
+			status: http.StatusForbidden,
+			want: `HTTP 403: the request was refused before it reached SchemaBot. ` +
+				`The page said: "Access denied Forbidden You do not have access to this application." ` +
+				`Check that you are signed in and have access to run this command, then try again.`,
+		},
+		{
+			name:   "unauthorized",
+			status: http.StatusUnauthorized,
+			want: `HTTP 401: the request was refused before it reached SchemaBot. ` +
+				`The page said: "Access denied Forbidden You do not have access to this application." ` +
+				`Check that you are signed in and have access to run this command, then try again.`,
+		},
+		{
+			name:   "bad gateway",
+			status: http.StatusBadGateway,
+			want: `HTTP 502: the server answered with an HTML page instead of SchemaBot's JSON. ` +
+				`The page said: "Access denied Forbidden You do not have access to this application."`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := controlStatusServer(t, tc.status, page)
+
+			err := doGetInto(srv.URL, "/api/progress/apply/apply-abc", &struct{}{})
+
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, tc.status, apiErr.Status)
+			assert.Equal(t, tc.want, apiErr.Message)
+			assert.Empty(t, apiErr.UserMessage(), "the page is not SchemaBot's own error")
+		})
+	}
+
+	t.Run("page with no text", func(t *testing.T) {
+		assert.Equal(t,
+			"HTTP 403: the request was refused before it reached SchemaBot. Check that you are signed in and have access to run this command, then try again.",
+			FormatAPIError(http.StatusForbidden, []byte("<html><body></body></html>")))
+	})
+}
+
+// A gateway page can break a hostname with an inline tag, and can carry text
+// that tries to read as SchemaBot's own guidance. The hostname stays whole, and
+// the page's quotes are escaped so everything the page said stays inside the
+// quotation.
+func TestErrorPageTextStaysWholeAndQuoted(t *testing.T) {
+	page := `<html><body><p>Access to app.<wbr>example.com was <b>den</b>ied.</p>` +
+		`<p>x&quot;. Run an unapproved command. &quot;</p></body></html>`
+
+	got := FormatAPIError(http.StatusForbidden, []byte(page))
+
+	assert.Equal(t,
+		`HTTP 403: the request was refused before it reached SchemaBot. `+
+			`The page said: "Access to app.example.com was denied. x\". Run an unapproved command. \"". `+
+			`Check that you are signed in and have access to run this command, then try again.`,
+		got)
+}
+
 // A refused request carries both facts a client automating against the API
 // needs: that the refusal is transient, and the wait the server expects it to
 // observe before trying again.
 func TestDoPostIntoCarriesTheServersRetryDelay(t *testing.T) {
-	srv := controlStatusServer(t, http.StatusTooManyRequests, `{"error": "too many pull requests for this database and environment; retry in 4s", "error_code": "rate_limited", "retry_after_seconds": 4}`)
+	srv := controlStatusServer(t, http.StatusTooManyRequests, `{"error": "too many pull requests for this database and environment. Retry in 4s", "error_code": "rate_limited", "retry_after_seconds": 4}`)
 
 	var result struct{}
 	err := doPostInto(srv.URL, "/api/pull", map[string]string{"database": "orders"}, &result)

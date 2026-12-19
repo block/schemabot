@@ -708,6 +708,32 @@ func TestInstantDDLEligibility(t *testing.T) {
 	require.NotNil(t, dr2.Deployment)
 	assert.False(t, dr2.Deployment.InstantDDLEligible,
 		"ADD INDEX should NOT be instant-eligible")
+
+	// Dropping a column no index covers only edits metadata, so it is
+	// instant-eligible and SchemaBot runs it as instant DDL.
+	branchName3 := createBranch(t, ctx, "instant-drop-check")
+	applyBranchSchemaHTTP(t, ctx, branchName3, map[string][]string{
+		"testapp_sharded": {"ALTER TABLE users DROP COLUMN full_name"},
+	})
+
+	dr3 := createDeploy(t, ctx, branchName3, true)
+	require.Equal(t, drState.Ready, dr3.DeploymentState)
+	require.NotNil(t, dr3.Deployment)
+	assert.True(t, dr3.Deployment.InstantDDLEligible,
+		"DROP COLUMN of an unindexed column should be instant-eligible")
+
+	// Dropping an indexed column rebuilds the index, so it is not eligible
+	// and the deploy takes a row copy with a revert window.
+	branchName4 := createBranch(t, ctx, "indexed-drop-check")
+	applyBranchSchemaHTTP(t, ctx, branchName4, map[string][]string{
+		"testapp_sharded": {"ALTER TABLE users DROP COLUMN created_at"},
+	})
+
+	dr4 := createDeploy(t, ctx, branchName4, true)
+	require.Equal(t, drState.Ready, dr4.DeploymentState)
+	require.NotNil(t, dr4.Deployment)
+	assert.False(t, dr4.Deployment.InstantDDLEligible,
+		"DROP COLUMN of an indexed column should NOT be instant-eligible")
 }
 
 // TestCancelInProgressToCompleteCancel verifies that cancelling an in-progress deploy

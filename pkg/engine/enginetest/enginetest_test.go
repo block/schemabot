@@ -14,6 +14,18 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 )
 
+// engineMethodExclusions documents the engine.Engine methods this suite
+// deliberately does not pin, keyed by method name with the reason. The suite
+// exists for the cross-engine error-typing contract the driver layer depends
+// on; behavior that is inherently engine-specific belongs to each engine's
+// own tests. A new engine.Engine method must either be pinned by a contract
+// case or carry a reason here — the completeness test fails it otherwise.
+var engineMethodExclusions = map[string]string{
+	"Name":  "identifier accessor with no backend behavior to pin",
+	"Plan":  "plan output is engine-specific; each engine's own tests pin it",
+	"Apply": "apply orchestration is engine-specific; each engine's own tests pin it",
+}
+
 // TestContractCaseCoverage holds the contract-case registry, the Harness
 // fixture fields, and the engine.Engine method set in lockstep. A new Harness
 // fixture must be consumed by exactly one registered case, and every
@@ -113,6 +125,8 @@ var optionalCapabilityDecisions = map[reflect.Type]string{
 	reflect.TypeFor[engine.FailedArtifactReleaser]():          "artifact naming and disposal are engine-specific",
 	reflect.TypeFor[engine.CancelledResumeStateReclaimer]():   "resume state contents and their disposal are engine-specific",
 	reflect.TypeFor[engine.ShardKeyedPlanning]():              "plan shape is judged by the resume re-plan tests",
+	reflect.TypeFor[engine.ShardSubsetApply]():                "shard narrowing is judged by the control plane's plan and apply tests",
+	reflect.TypeFor[engine.PendingDropQuarantine]():           "quarantine layout and restore checks are engine-specific",
 }
 
 func TestOptionalCapabilityCoverage(t *testing.T) {

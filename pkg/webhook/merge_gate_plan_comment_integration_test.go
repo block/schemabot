@@ -3,12 +3,13 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -99,8 +99,7 @@ func startReplanCommentScenario(t *testing.T, dbName, commenter string, configur
 		logged.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	s.result = setupFakeGitHubForPlan(t, s.mux, map[string]string{"users.sql": replanCommentUsersSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
@@ -409,11 +408,17 @@ func TestE2EMergeGateReplanThatChangesThePlanPostsAPlanComment(t *testing.T) {
 		}
 	}
 	deletedBefore := s.deleted.Load()
+	var logs bytes.Buffer
+	logger := s.h.logger
+	s.h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	s.onRequest.Store(&hook)
 	fenced := s.drain(t, 91000308)
 	s.onRequest.Store(nil)
+	s.h.logger = logger
 	require.NotNil(t, newer.Load(), "a newer plan began posting during the re-plan")
 	s.requireNoComment(t, fenced, deletedBefore)
+	assert.Contains(t, logs.String(), "not posting the plan comment: a plan of the environment stored after it has begun posting", "the refusal is logged as the expected outcome")
+	assert.NotContains(t, logs.String(), "failed to post plan comment", "a refused claim is not reported as a failed post")
 	visible := s.visible(t)
 	require.Len(t, visible, 1)
 	assert.NotContains(t, fenced, fmt.Sprintf("DELETE /repos/octocat/hello-world/issues/comments/%d", visible[0].GitHubCommentID))

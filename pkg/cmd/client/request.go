@@ -448,9 +448,10 @@ func (e *UnreadableAnswerError) Unwrap() error {
 // first: a gateway in front of the server can answer 502, 503 or 504 after the
 // server did the work, and the server answers 500 for a storage error that can
 // follow a write that committed. So when the request changes something, such
-// as taking a lock, the message carries the same warning a ResponseReadError
-// does. A 4xx is the server refusing the request before it changed anything,
-// and stays a plain APIError.
+// as taking a lock or a cutover, the message carries the same warning a
+// ResponseReadError does. A 4xx, or a 5xx carrying one of SchemaBot's authored
+// codes, is the server refusing the request before it changed anything, and
+// stays a plain APIError.
 type ServerFailureError struct {
 	Method string
 	Path   string
@@ -499,13 +500,29 @@ func doSendBody(endpoint, method, path string, body any) error {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return parseAPIError(resp, respBody)
+		return failedAnswerError(method, path, resp, respBody)
 	}
 	return nil
 }
 
+// failedAnswerError builds the error for a request the server answered with a
+// failure status. A server error that is not one of SchemaBot's own authored
+// refusals does not say whether the request changed anything before it failed,
+// so it is a ServerFailureError, whose message warns the operator when the
+// request changes something. A 4xx, or a 5xx carrying an authored code such as
+// change_gate_unavailable, is the server refusing the request before it
+// changed anything, and stays a plain APIError.
+func failedAnswerError(method, path string, resp *http.Response, body []byte) error {
+	apiErr := parseAPIError(resp, body)
+	if apiErr.Status < http.StatusInternalServerError || apiErr.Authored {
+		return apiErr
+	}
+	return &ServerFailureError{Method: method, Path: path, Err: apiErr}
+}
+
 // doPostInto sends a JSON POST to endpoint+path and unmarshals the JSON response into result.
-// Returns an *APIError for error responses (use IsNotFound to check for 404).
+// An error response yields an *APIError, wrapped in a ServerFailureError when
+// failedAnswerError says the outcome is unknown (use IsNotFound to check for 404).
 func doPostInto(endpoint, path string, body any, result any) error {
 	return doPostIntoWithClient(context.Background(), httpClient, endpoint, path, body, result)
 }
@@ -549,7 +566,7 @@ func doPostIntoWithClient(ctx context.Context, client *http.Client, endpoint, pa
 	// carries the same JSON shape as a 200 and is equally a success. Creating a
 	// freeze answers 201 Created with the new freeze in the body.
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusCreated {
-		return parseAPIError(resp, respBody)
+		return failedAnswerError(http.MethodPost, path, resp, respBody)
 	}
 
 	if err := json.Unmarshal(respBody, result); err != nil {
@@ -558,27 +575,42 @@ func doPostIntoWithClient(ctx context.Context, client *http.Client, endpoint, pa
 	return nil
 }
 
+// maxHTMLErrorRunes bounds how much of an HTML page's text an error quotes:
+// enough to recognize a sign-in or error page, short enough to stay readable.
+const maxHTMLErrorRunes = 200
+
 // checkNonJSONResponse provides a clear error when the server returns non-JSON
 // (e.g., an HTML auth page from a proxy). Falls back to the original parse error.
 func checkNonJSONResponse(resp *http.Response, body []byte, parseErr error) error {
-	ct := resp.Header.Get("Content-Type")
-	if strings.Contains(ct, "html") || (len(body) > 0 && body[0] == '<') {
-		// Extract visible text from HTML for context (strip tags).
-		text := stripHTMLTags(string(body))
-		text = strings.Join(strings.Fields(text), " ") // collapse whitespace
-		// The tokenizer decodes character references, so a control rune can
-		// arrive spelled out as one. They are removed before the text is cut to
-		// length.
-		text = ui.TerminalSafe(text)
-		if len(text) > 200 {
-			text = text[:200] + "..."
-		}
-		if text != "" {
+	if strings.Contains(resp.Header.Get("Content-Type"), "html") || looksLikeHTML(body) {
+		if text := htmlPageText(body); text != "" {
 			return fmt.Errorf("unexpected response from server (received HTML, expected JSON):\n  %s", text)
 		}
 		return fmt.Errorf("unexpected response from server (received HTML, expected JSON)")
 	}
 	return fmt.Errorf("parse response: %w", parseErr)
+}
+
+// looksLikeHTML reports whether body is a markup page rather than JSON or
+// plain text, such as the error page a proxy or sign-in gateway sends.
+func looksLikeHTML(body []byte) bool {
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	return len(trimmed) > 0 && trimmed[0] == '<'
+}
+
+// htmlPageText returns the visible text of an HTML page on one line, bounded
+// to maxHTMLErrorRunes, so an error can quote what the page said without its
+// markup.
+func htmlPageText(body []byte) string {
+	text := strings.Join(strings.Fields(stripHTMLTags(string(body))), " ")
+	// The tokenizer decodes character references, so a control rune can
+	// arrive spelled out as one. They are removed before the text is cut to
+	// length, which is counted in runes so the cut never splits one.
+	text = ui.TerminalSafe(text)
+	if runes := []rune(text); len(runes) > maxHTMLErrorRunes {
+		text = string(runes[:maxHTMLErrorRunes]) + "..."
+	}
+	return text
 }
 
 // stripHTMLTags extracts visible text from HTML using the x/net/html tokenizer.
@@ -592,17 +624,18 @@ func stripHTMLTags(s string) string {
 		switch tt {
 		case html.ErrorToken:
 			return strings.TrimSpace(b.String())
-		case html.StartTagToken:
+		case html.StartTagToken, html.EndTagToken, html.SelfClosingTagToken:
 			tn, _ := tokenizer.TagName()
 			tag := string(tn)
 			if tag == "style" || tag == "script" {
-				skip = true
+				skip = tt == html.StartTagToken
 			}
-		case html.EndTagToken:
-			tn, _ := tokenizer.TagName()
-			tag := string(tn)
-			if tag == "style" || tag == "script" {
-				skip = false
+			// A block boundary or line break separates words, so a heading
+			// and the paragraph after it do not run together. Inline tags
+			// add nothing, so a word split by markup, such as a hostname
+			// with a <wbr> inside it, stays whole.
+			if htmlSeparatorTags[tag] {
+				b.WriteByte(' ')
 			}
 		case html.TextToken:
 			if !skip {
@@ -610,6 +643,19 @@ func stripHTMLTags(s string) string {
 			}
 		}
 	}
+}
+
+// htmlSeparatorTags are the tags whose boundary starts a new line of visible
+// text on a rendered page.
+var htmlSeparatorTags = map[string]bool{
+	"address": true, "article": true, "aside": true, "blockquote": true,
+	"body": true, "br": true, "dd": true, "div": true, "dl": true, "dt": true,
+	"fieldset": true, "figcaption": true, "figure": true, "footer": true,
+	"form": true, "h1": true, "h2": true, "h3": true, "h4": true, "h5": true,
+	"h6": true, "head": true, "header": true, "hr": true, "html": true,
+	"li": true, "main": true, "nav": true, "ol": true, "p": true, "pre": true,
+	"section": true, "table": true, "td": true, "th": true, "title": true,
+	"tr": true, "ul": true,
 }
 
 // parseAPIError builds an APIError from a non-200 HTTP response, extracting
@@ -745,10 +791,10 @@ func (e *ConnectionError) effect() requestEffect {
 // changes something and that the server may have received: the connection
 // failed after some of the request could have been sent, the answer was cut
 // off, the server answered with success in a body the client could not decode,
-// or a lock acquire got a server error. These are the failures whose message
-// says the server may already have acted. It is false when the server answered
-// with a refusal or a readable success, when the request never reached it, and
-// when the request only reads.
+// or it answered with a server error that is not an authored refusal. These
+// are the failures whose message says the server may already have acted. It
+// is false when the server answered with a refusal or a readable success, when
+// the request never reached it, and when the request only reads.
 func ServerMayHaveActed(err error) bool {
 	return failureEffect(err).changes
 }
@@ -843,6 +889,9 @@ var requestEffects = map[string]requestEffect{
 	"/api/locks":         shownBy("locks"),
 	"/api/locks/acquire": shownBy("locks"),
 
+	// A restore moves the table out of the quarantine, which the list shows.
+	"/api/pending-drops/restore": shownBy("pending-drops"),
+
 	// Freeze routes carry an ID, so effectOf looks them up by these prefixes.
 	// Setting or lifting a freeze shows in the freeze list, and an override
 	// approval in the override request itself.
@@ -864,9 +913,13 @@ func effectOf(method, path string) requestEffect {
 	if !changesServerState(method) {
 		return readsOnly
 	}
-	// The endpoint may carry a path of its own ahead of the API path.
+	// The endpoint may carry a path of its own ahead of the API path, and the
+	// request may carry a query after it.
 	if i := strings.LastIndex(path, "/api/"); i >= 0 {
 		path = path[i:]
+	}
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
 	}
 	switch {
 	case strings.HasPrefix(path, "/api/freezes/overrides/"):
@@ -1010,14 +1063,47 @@ func apiErrorText(statusCode int, body []byte) string {
 		}
 	}
 
+	if looksLikeHTML(body) {
+		return htmlErrorText(statusCode, body)
+	}
 	bodyStr := string(body)
-	if len(bodyStr) > 100 {
-		bodyStr = bodyStr[:100] + "..."
+	if runes := []rune(bodyStr); len(runes) > 100 {
+		bodyStr = string(runes[:100]) + "..."
 	}
 	if bodyStr == "" {
 		return fmt.Sprintf("HTTP %d", statusCode)
 	}
 	return fmt.Sprintf("HTTP %d: %s", statusCode, bodyStr)
+}
+
+// htmlErrorText describes an error answered with an HTML page. SchemaBot's
+// API answers in JSON, so a page came from something in front of it, such as
+// a proxy or sign-in gateway, and its markup would bury what it says. A 401
+// or 403 page means the request was refused before SchemaBot saw it, which
+// is most often a sign-in or access problem the operator can fix.
+func htmlErrorText(statusCode int, body []byte) string {
+	var b strings.Builder
+	if refusedBeforeSchemaBot(statusCode) {
+		fmt.Fprintf(&b, "HTTP %d: the request was refused before it reached SchemaBot.", statusCode)
+	} else {
+		fmt.Fprintf(&b, "HTTP %d: the server answered with an HTML page instead of SchemaBot's JSON.", statusCode)
+	}
+	if text := htmlPageText(body); text != "" {
+		fmt.Fprintf(&b, " The page said: %q", text)
+		if !strings.ContainsAny(text[len(text)-1:], ".!?") {
+			b.WriteString(".")
+		}
+	}
+	if refusedBeforeSchemaBot(statusCode) {
+		b.WriteString(" Check that you are signed in and have access to run this command, then try again.")
+	}
+	return b.String()
+}
+
+// refusedBeforeSchemaBot reports whether an HTML answer's status is an
+// authentication or authorization refusal.
+func refusedBeforeSchemaBot(statusCode int) bool {
+	return statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden
 }
 
 // SetLocalAuth binds the private runtime credential to its verified endpoint.

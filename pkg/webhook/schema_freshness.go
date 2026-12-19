@@ -110,8 +110,17 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 	action string,
 ) (rejected bool, err error) {
 	paths, peerOfPath := baseFreshnessPaths(schema, sharedSchemaPeers)
-	changed, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, prInfo.HeadSHA, paths)
+	changed, changedLinkTargets, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, prInfo.HeadSHA, paths)
 	if err != nil && len(changed) == 0 {
+		if run, cancelled := runCancelled(ctx); cancelled {
+			// Every caller retries a gate error, and the durable driver
+			// re-drives a cancelled run, whose answer is the command's. A
+			// rejection posted here would precede that answer.
+			h.logger.Warn("base schema freshness check stopped because the command's run was cancelled; posting no rejection, because the durable driver re-drives the command",
+				"repo", repo, "pr", pr, "environment", environment, "database", schema.Database, "database_type", schema.Type,
+				"action", action, "cause", context.Cause(run), "error", err)
+			return false, fmt.Errorf("base schema freshness gate compare %s against %s tip for %s#%d: run cancelled: %w", schema.SchemaPath, prInfo.BaseRef, repo, pr, err)
+		}
 		h.logger.Error("apply stopped: could not verify base schema freshness",
 			"repo", repo,
 			"pr", pr,
@@ -148,7 +157,7 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 			"changed_paths", changed, "action", action, "error", err)
 	}
 
-	shownPath, shownPeer := stalePathToShow(schema, changed, peerOfPath)
+	shownPath, shownPeer, shownLinkTarget := stalePathToShow(schema, changed, peerOfPath, changedLinkTargets)
 	h.logger.Warn("apply rejected: schema path changed on base branch after PR divergence",
 		"repo", repo,
 		"pr", pr,
@@ -158,6 +167,7 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 		"schema_path", schema.SchemaPath,
 		"changed_paths", changed,
 		"shared_schema_peer", shownPeer,
+		"changed_link_target", shownLinkTarget,
 		"base_ref", prInfo.BaseRef,
 		"base_tip_sha", baseTipSHA,
 		"head_sha", prInfo.HeadSHA,
@@ -170,6 +180,7 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 		Database:         schema.Database,
 		Environment:      environment,
 		SchemaPath:       shownPath,
+		LinkTarget:       shownLinkTarget,
 		SharedSchemaPeer: shownPeer,
 	}))
 	return true, nil
@@ -204,13 +215,24 @@ func baseFreshnessPaths(schema *ghclient.SchemaRequestResult, sharedSchemaPeers 
 // stalePathToShow picks the changed path a stale rejection names. A change to
 // the database's own schema leads, since that is what its plan would revert;
 // otherwise the rejection names the first changed peer path and its database.
-func stalePathToShow(schema *ghclient.SchemaRequestResult, changed []string, peerOfPath map[string]string) (path, peer string) {
-	for _, p := range changed {
-		if _, isPeer := peerOfPath[p]; !isPeer {
-			return schema.SchemaPath, ""
+//
+// linkTarget is the changed target of a symlink the named path reads through,
+// and is empty when the path itself changed. The database's own change is
+// named by the first of its paths that changed, so a direct change to the
+// schema directory is never described as a link target change. A link target
+// change is named against the path whose symlink reads it: the environment's
+// link may point somewhere else at the head, so the resolved schema directory
+// would name a directory that never read the target.
+func stalePathToShow(schema *ghclient.SchemaRequestResult, changed []string, peerOfPath, changedLinkTargets map[string]string) (path, peer, linkTarget string) {
+	for _, p := range environmentSchemaPaths(schema) {
+		if slices.Contains(changed, p) {
+			if target := changedLinkTargets[p]; target != "" {
+				return p, "", target
+			}
+			return schema.SchemaPath, "", ""
 		}
 	}
-	return changed[0], peerOfPath[changed[0]]
+	return changed[0], peerOfPath[changed[0]], changedLinkTargets[changed[0]]
 }
 
 // environmentSchemaPaths are the paths whose content decides an environment's
@@ -284,7 +306,10 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 				}
 			}
 		}
-		changed, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, headSHA, paths)
+		// The plan comment names only the changed schema path. The changed
+		// link target is for the apply rejection, which has to say where the
+		// files to merge are.
+		changed, _, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, headSHA, paths)
 		if err != nil && len(changed) == 0 {
 			report("plan comment will say the base branch could not be checked for newer schema changes; apply checks again before it runs",
 				append(logAttrs, "error", err)...)

@@ -242,12 +242,20 @@ func (s *recordingWebhookEventStore) RecordCommandPlan(context.Context, int64, s
 	return errors.New("RecordCommandPlan not implemented by recordingWebhookEventStore")
 }
 
-func (s *recordingWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string) error {
+func (s *recordingWebhookEventStore) ClearCommandPlan(context.Context, int64, string) error {
+	return errors.New("ClearCommandPlan not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string, storage.WebhookCommandCommentKind) error {
 	return errors.New("MarkCommandCommentPosting not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) MarkCommandCommentPosted(context.Context, int64, string, int64) error {
 	return errors.New("MarkCommandCommentPosted not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) MarkCommandHandedOver(context.Context, int64, string) error {
+	return errors.New("MarkCommandHandedOver not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
@@ -1676,7 +1684,7 @@ func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal command answer")
 	require.Contains(t, body, "Apply Failed")
-	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	require.NotContains(t, body, "10.1.2.3")
 	require.NotContains(t, body, "connection refused")
 	require.Contains(t, logs.String(), "durable webhook delivery exhausted its retry budget and is now terminal")

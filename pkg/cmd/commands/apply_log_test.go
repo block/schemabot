@@ -16,6 +16,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
@@ -626,7 +627,7 @@ func TestWatchApplyProgressLogDropsTerminalEscapesFromServerText(t *testing.T) {
 		`target="shop-001` + quotedCleaned,
 		// The DDL is collapsed to one line first, so its carriage return
 		// becomes a space rather than disappearing.
-		"text]0;owned[2J 31m\"",
+		"text]0;owned[2J 31m;\"",
 		`error="copy failed` + quotedCleaned,
 	} {
 		assert.Contains(t, output, want)
@@ -777,7 +778,7 @@ func TestWatchShowsTheDropOfAnUnderscoreTable(t *testing.T) {
 		}
 		var err error
 		output := captureOutput(t, func() {
-			err = watchAfterCutover(poller)
+			err = watchAfterCutover(poller, nil)
 		})
 		require.NoError(t, err)
 		assert.Contains(t, stripANSI(output), "_orders_old: ", output)
@@ -803,16 +804,18 @@ func TestTableLogKey(t *testing.T) {
 	})
 }
 
+// A statement in a log line reads as the shared formatter renders it,
+// collapsed onto the one line the log has room for.
 func TestCollapseDDL(t *testing.T) {
-	t.Run("collapses multi-line CREATE TABLE", func(t *testing.T) {
-		ddl := "CREATE TABLE `orders_seq` (\n    `id` int unsigned NOT NULL DEFAULT '0',\n    `next_id` bigint unsigned,\n    PRIMARY KEY (`id`)\n) ENGINE InnoDB"
-		got := collapseDDL(ddl)
-		assert.Equal(t, "CREATE TABLE `orders_seq` ( `id` int unsigned NOT NULL DEFAULT '0', `next_id` bigint unsigned, PRIMARY KEY (`id`) ) ENGINE InnoDB", got)
+	t.Run("collapses a formatted CREATE TABLE", func(t *testing.T) {
+		stmt := "CREATE TABLE orders_seq (id int unsigned NOT NULL DEFAULT '0', next_id bigint unsigned, PRIMARY KEY (id)) ENGINE=InnoDB"
+		assert.Equal(t, "CREATE TABLE `orders_seq` ( `id` int unsigned NOT NULL DEFAULT '0', `next_id` bigint unsigned, PRIMARY KEY (`id`) ) ENGINE=InnoDB;",
+			collapseDDL(schema.DialectMySQL, stmt))
 	})
 
-	t.Run("single-line DDL unchanged", func(t *testing.T) {
-		ddl := "ALTER TABLE `users` ADD COLUMN email VARCHAR(255)"
-		assert.Equal(t, ddl, collapseDDL(ddl))
+	t.Run("collapses a formatted ALTER TABLE", func(t *testing.T) {
+		assert.Equal(t, "ALTER TABLE `users` ADD INDEX `idx_email` (`email`);",
+			collapseDDL(schema.DialectMySQL, "alter table users add index idx_email(email)"))
 	})
 }
 

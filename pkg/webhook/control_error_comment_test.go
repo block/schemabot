@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // controlOperationApplyStore serves the apply a control command loads. The
@@ -72,7 +74,7 @@ func TestControlCommandInternalFailureKeepsErrorOutOfComment(t *testing.T) {
 	var logs bytes.Buffer
 	h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
-	h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+	_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "control operation failure comment")
 	assert.Contains(t, body, controlFailureLine("stop"))
@@ -99,10 +101,10 @@ func TestControlCommandAuthoredRefusalShowsItsText(t *testing.T) {
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
 
-	h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+	_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "control operation refusal comment")
-	assert.Contains(t, body, "stop is not supported for this schema change; use cancel to permanently cancel it")
+	assert.Contains(t, body, "stop is not supported for this schema change. Use cancel to permanently cancel it")
 	assert.NotContains(t, body, "SchemaBot could not complete the stop command")
 }
 
@@ -139,24 +141,15 @@ func TestControlOperationFailureMessage(t *testing.T) {
 // operation failed inside SchemaBot on apply-123.
 func controlFailureLine(command string) string {
 	return "SchemaBot could not complete the " + command + " command for apply `apply-123`. " +
-		"It may already be recorded, so check the progress comment for this apply before running the command again; " +
-		"the SchemaBot server logs have the cause."
+		"It may already be recorded, so check the progress comment for this apply before running the command again. " +
+		"The SchemaBot server logs have the cause."
 }
 
 // Each control command whose operation fails inside SchemaBot names itself in
 // the fixed line and keeps the failure's own text out of the PR comment.
 func TestEveryControlCommandNamesItselfInFailureLine(t *testing.T) {
 	const repo, pr, installation, requester = "octocat/hello-world", 1, int64(12345), "testuser"
-	commands := map[string]func(h *Handler, r CommandResult){
-		"stop":        func(h *Handler, r CommandResult) { h.handleStopCommand(repo, pr, installation, requester, r) },
-		"cancel":      func(h *Handler, r CommandResult) { h.handleCancelCommand(repo, pr, installation, requester, r) },
-		"start":       func(h *Handler, r CommandResult) { h.handleStartCommand(repo, pr, installation, requester, r) },
-		"release":     func(h *Handler, r CommandResult) { h.handleReleaseCommand(repo, pr, installation, requester, r) },
-		"cutover":     func(h *Handler, r CommandResult) { h.handleCutoverCommand(repo, pr, installation, requester, r) },
-		"skip-revert": func(h *Handler, r CommandResult) { h.handleSkipRevertCommand(repo, pr, installation, requester, r) },
-		"revert":      func(h *Handler, r CommandResult) { h.handleRevertCommand(repo, pr, installation, requester, r) },
-	}
-	for name, run := range commands {
+	for _, name := range []string{action.Stop, action.Cancel, action.Start, action.Release, action.Cutover, action.SkipRevert, action.Revert} {
 		t.Run(name, func(t *testing.T) {
 			client, mux := setupGitHubServer(t)
 			comments := recordComments(t, mux)
@@ -166,7 +159,9 @@ func TestEveryControlCommandNamesItselfInFailureLine(t *testing.T) {
 			}}
 			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-			run(h, planControlCommandResult())
+			core, ok := issueCommentCommandCoreFor(name)
+			require.True(t, ok, "no core for %s", name)
+			_, _ = core(t.Context(), h, durableCommand{repo: repo, pr: pr, installationID: installation, requestedBy: requester, result: planControlCommandResult()})
 
 			body := requireComment(t, comments, name+" failure comment")
 			assert.Contains(t, body, controlFailureLine(name))
@@ -185,7 +180,7 @@ func TestControlCommandOnApplyWithoutDeploymentSaysRetryWillNotHelp(t *testing.T
 	st := &planControlStorage{applies: &controlOperationApplyStore{apply: apply}}
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	h.handleCutoverCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+	_, _ = h.cutoverCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "missing deployment comment")
 	assert.Contains(t, body, "The cutover was not attempted for apply")
@@ -234,7 +229,7 @@ func TestStopCommandOnPostgresNamesTheRemedyInCommentTerms(t *testing.T) {
 	}{
 		{
 			name: "a schema change that finishes on its own points at its progress comment",
-			want: "This schema change can't be paused, and it finishes on its own; the progress comment for apply `apply-123` follows it to the end.",
+			want: "This schema change can't be paused, and it finishes on its own. The progress comment for apply `apply-123` follows it to the end.",
 		},
 		{
 			name:    "an unreadable statement kind names both remedies",
@@ -256,7 +251,7 @@ func TestStopCommandOnPostgresNamesTheRemedyInCommentTerms(t *testing.T) {
 			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 			h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
 
-			h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+			_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 			body := requireComment(t, comments, "refused PostgreSQL stop comment")
 			assert.Contains(t, html.UnescapeString(body), tt.want)
@@ -313,15 +308,15 @@ func TestStoppedAfterStartReplyReadsTheApplyNow(t *testing.T) {
 		},
 		"resumed by a later start": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Running},
-			want:  refused + " Apply `apply-123` is now `running`; the PR progress comment shows where it is.",
+			want:  refused + " Apply `apply-123` is now `running`. The PR progress comment shows where it is.",
 		},
 		"finished": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Completed},
-			want:  refused + " Apply `apply-123` is now `completed`; the PR progress comment shows how it ended.",
+			want:  refused + " Apply `apply-123` is now `completed`. The PR progress comment shows how it ended.",
 		},
 		"superseded while stopped": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Stopped, SupersededBy: "apply-456"},
-			want:  refused + " Apply `apply-123` is now `stopped`; the PR progress comment shows where it is.",
+			want:  refused + " Apply `apply-123` is now `stopped`. The PR progress comment shows where it is.",
 		},
 		"unreadable": {
 			err:  errors.New(rawInfrastructureError),
@@ -358,7 +353,7 @@ func TestStopUnsupportedMessage(t *testing.T) {
 		},
 		{
 			code: apitypes.ErrCodeStopUnsupportedFinishes,
-			want: "This schema change can't be paused, and it finishes on its own; the progress comment for apply `apply-123` follows it to the end.",
+			want: "This schema change can't be paused, and it finishes on its own. The progress comment for apply `apply-123` follows it to the end.",
 		},
 		{
 			code: apitypes.ErrCodeStopUnsupported,

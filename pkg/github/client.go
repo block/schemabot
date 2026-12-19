@@ -27,7 +27,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
@@ -280,8 +280,14 @@ func (c *Client) jwtClient() (*gh.Client, error) {
 			c.appClientErr = fmt.Errorf("create GitHub App JWT transport for app %d: %w", c.appID, err)
 			return
 		}
-		client := gh.NewClient(&http.Client{Transport: appTransport, Timeout: appJWTRequestTimeout})
-		client.DisableRateLimitCheck = true
+		client, err := gh.NewClient(
+			gh.WithHTTPClient(&http.Client{Transport: appTransport, Timeout: appJWTRequestTimeout}),
+			gh.WithDisableRateLimitCheck(),
+		)
+		if err != nil {
+			c.appClientErr = fmt.Errorf("create GitHub App JWT client for app %d: %w", c.appID, err)
+			return
+		}
 		c.appClient = client
 	})
 	return c.appClient, c.appClientErr
@@ -290,6 +296,9 @@ func (c *Client) jwtClient() (*gh.Client, error) {
 // fetchAppSlug fetches the app slug from GitHub via GET /app, bounded by ctx
 // and the App client's own timeout. On failure, logs an error and leaves
 // appSlug empty.
+// Documented in docs/github-app-setup.md (Rotating the Private Key);
+// update it in the same change.
+// Its log messages are quoted there and checked by TestKeyRotationLogLinesAreDocumented.
 func (c *Client) fetchAppSlug(ctx context.Context) {
 	c.slugFetchMu.Lock()
 	c.lastSlugAttempt = time.Now()
@@ -394,8 +403,10 @@ func (c *Client) forInstallation(ctx context.Context, installationID int64) (*In
 		return nil, err
 	}
 	httpc := &http.Client{Transport: installationTransport, Timeout: 30 * time.Second}
-	ghClient := gh.NewClient(httpc)
-	ghClient.DisableRateLimitCheck = true
+	ghClient, err := gh.NewClient(gh.WithHTTPClient(httpc), gh.WithDisableRateLimitCheck())
+	if err != nil {
+		return nil, fmt.Errorf("create GitHub client for installation %d: %w", installationID, err)
+	}
 	ic := &InstallationClient{
 		client:                  ghClient,
 		logger:                  c.logger,
@@ -406,6 +417,7 @@ func (c *Client) forInstallation(ctx context.Context, installationID int64) (*In
 		treeLevels:              newTreeLevelCache(),
 		prETags:                 newPRETagCache(),
 		blobs:                   newBlobContentCache(),
+		configBlobs:             newConfigBlobIndex(),
 	}
 	ic.storeAppSlug(slug)
 	c.installations[installationID] = ic
@@ -514,7 +526,7 @@ func (c *Client) lookUpRepoInstallation(ctx context.Context, repo, owner, name s
 	if err != nil {
 		return failed, fmt.Errorf("resolve installation for %s: %w", repo, err)
 	}
-	installation, _, err := appClient.Apps.FindRepositoryInstallation(ctx, owner, name)
+	installation, _, err := appClient.Apps.GetRepositoryInstallation(ctx, owner, name)
 	if err != nil {
 		return failed, findInstallationError(repo, err)
 	}
@@ -582,6 +594,7 @@ func NewInstallationClientWithSlug(client *gh.Client, logger *slog.Logger, appSl
 		treeLevels:           newTreeLevelCache(),
 		prETags:              newPRETagCache(),
 		blobs:                newBlobContentCache(),
+		configBlobs:          newConfigBlobIndex(),
 	}
 	ic.storeAppSlug(appSlug)
 	return ic
@@ -643,6 +656,13 @@ type InstallationClient struct {
 	// between the callers that miss on the same blob at the same time.
 	blobs     *blobContentCache
 	blobReads singleflight.Group
+
+	// configBlobs records which blob each schemabot.yaml read at a commit
+	// held, so FetchConfig serves a repeat read of that path at that commit
+	// from blobs. configReads shares one read between the callers that miss
+	// on the same path at the same commit at the same time.
+	configBlobs *configBlobIndex
+	configReads singleflight.Group
 }
 
 // InstallationID returns the GitHub App installation this client is scoped
@@ -883,7 +903,11 @@ func responseBodyIsEmpty(resp *http.Response) bool {
 // GitHub reports both a primary rate limit and an unanswerable query there,
 // and neither clears within a read's retry window.
 func (ic *InstallationClient) readGraphQL(ctx context.Context, payload []byte, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+	endpoint, err := ic.graphQLURL()
+	if err != nil {
+		return fmt.Errorf("build query: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build query: %w", err)
 	}
@@ -930,6 +954,12 @@ func isGitHubUnavailable(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
+	if isTruncatedJSONBody(err) {
+		return true
+	}
+	if isAbortedHTTP2Answer(err) {
+		return true
+	}
 
 	var ghErr *gh.ErrorResponse
 	if errors.As(err, &ghErr) && ghErr.Response != nil {
@@ -943,6 +973,22 @@ func isGitHubUnavailable(err error) bool {
 	var opErr *net.OpError
 	return errors.As(err, &opErr)
 }
+
+// isTruncatedJSONBody reports whether decoding failed because the response body
+// ended partway through its JSON. An answer that declares no length ends
+// cleanly wherever it is cut off: an HTTP/1.1 body framed only by the
+// connection closing, or an HTTP/2 stream that ends early. go-github reads the
+// whole body before it decodes, so the cut surfaces as a decode error rather
+// than an unexpected end of file. A whole answer that is not JSON fails with a
+// different syntax error and stays final.
+func isTruncatedJSONBody(err error) bool {
+	var syntaxErr *json.SyntaxError
+	return errors.As(err, &syntaxErr) && syntaxErr.Error() == truncatedJSONMessage
+}
+
+// truncatedJSONMessage is the message encoding/json gives a body that ends
+// before its JSON does. encoding/json has no typed error for this case.
+const truncatedJSONMessage = "unexpected end of JSON input"
 
 // isGitHubSecondaryRateLimited reports whether the error is a GitHub
 // secondary (abuse) rate limit. Secondary limits clear within seconds, so
@@ -988,14 +1034,16 @@ func splitRepo(repo string) (owner, repoName string) {
 
 // CreateIssueComment posts a comment on a PR/issue. It returns the REST
 // comment ID (used for edits) and the GraphQL node ID (used to minimize the
-// comment when a newer one supersedes it).
+// comment when a newer one supersedes it). A failure that GitHub may clear on
+// a later request (a 5xx, a timeout, a dropped connection) satisfies
+// IsUnavailableError, so a caller that can retry the post knows to.
 func (ic *InstallationClient) CreateIssueComment(ctx context.Context, repo string, pr int, body string) (int64, string, error) {
 	owner, repoName := splitRepo(repo)
-	comment, _, err := ic.client.Issues.CreateComment(ctx, owner, repoName, pr, &gh.IssueComment{
-		Body: new(body),
+	comment, _, err := ic.client.Issues.CreateComment(ctx, owner, repoName, pr, gh.IssueCommentRequest{
+		Body: body,
 	})
 	if err != nil {
-		return 0, "", fmt.Errorf("create issue comment: %w", err)
+		return 0, "", fmt.Errorf("create issue comment: %w", classifyGitHubAPIError(err))
 	}
 	return comment.GetID(), comment.GetNodeID(), nil
 }
@@ -1021,8 +1069,8 @@ func (ic *InstallationClient) GetIssueComment(ctx context.Context, repo string, 
 // The time is zero when the response omits it.
 func (ic *InstallationClient) EditIssueComment(ctx context.Context, repo string, commentID int64, body string) (time.Time, error) {
 	owner, repoName := splitRepo(repo)
-	edited, _, err := ic.client.Issues.EditComment(ctx, owner, repoName, commentID, &gh.IssueComment{
-		Body: new(body),
+	edited, _, err := ic.client.Issues.UpdateComment(ctx, owner, repoName, commentID, gh.IssueCommentRequest{
+		Body: body,
 	})
 	if err != nil {
 		return time.Time{}, fmt.Errorf("edit issue comment: %w", err)
@@ -1063,7 +1111,11 @@ func (ic *InstallationClient) MinimizeComment(ctx context.Context, repo, nodeID 
 	}
 
 	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationGraphQLMinimizeComment, repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+	endpoint, err := ic.graphQLURL()
+	if err != nil {
+		return fmt.Errorf("minimize comment %s: %w", nodeID, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("minimize comment %s: build GraphQL request: %w", nodeID, err)
 	}
@@ -1108,13 +1160,16 @@ func (ic *InstallationClient) MinimizeComment(ctx context.Context, repo, nodeID 
 // github.com serves GraphQL at /graphql on the API host, while GitHub
 // Enterprise Server serves REST under /api/v3/ and GraphQL at /api/graphql on
 // the same host.
-func (ic *InstallationClient) graphQLURL() string {
-	base := ic.client.BaseURL
+func (ic *InstallationClient) graphQLURL() (string, error) {
+	base, err := url.Parse(ic.client.BaseURL())
+	if err != nil {
+		return "", fmt.Errorf("parse GitHub REST base URL %q: %w", ic.client.BaseURL(), err)
+	}
 	u := url.URL{Scheme: base.Scheme, Host: base.Host, Path: "/graphql"}
 	if strings.HasSuffix(base.Path, "/api/v3/") {
 		u.Path = strings.TrimSuffix(base.Path, "v3/") + "graphql"
 	}
-	return u.String()
+	return u.String(), nil
 }
 
 // AddReactionToComment adds a reaction emoji to a comment.
@@ -1200,13 +1255,13 @@ func (ic *InstallationClient) ListOpenPullRequestsPage(ctx context.Context, repo
 		},
 	}
 	var resp *gh.Response
-	ghPRs, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationListPullRequests, "list open pull requests", []any{"repo", repo, "page", page}, func(ctx context.Context) ([]*pullRequestWithStack, error) {
+	ghPRs, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationListPullRequests, "list open pull requests", []any{"repo", repo, "page", page}, func(ctx context.Context) ([]*gh.PullRequest, error) {
 		endpoint := fmt.Sprintf("repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d&page=%d", owner, repoName, opts.PerPage, opts.Page)
 		req, reqErr := ic.client.NewRequest(ctx, http.MethodGet, endpoint, nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		var list []*pullRequestWithStack
+		var list []*gh.PullRequest
 		listResp, listErr := ic.client.Do(req, &list)
 		if listErr != nil {
 			return nil, classifyGitHubAPIError(listErr)
@@ -1233,12 +1288,12 @@ func (ic *InstallationClient) ListOpenPullRequestsPage(ctx context.Context, repo
 // when the PR is closed or merged.
 func (ic *InstallationClient) FetchOpenPullRequest(ctx context.Context, repo string, number int) (pr OpenPullRequest, open bool, err error) {
 	owner, repoName := splitRepo(repo)
-	ghPR, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchPullRequest, "get pull request", []any{"repo", repo, "pr", number}, func(ctx context.Context) (*pullRequestWithStack, error) {
+	ghPR, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchPullRequest, "get pull request", []any{"repo", repo, "pr", number}, func(ctx context.Context) (*gh.PullRequest, error) {
 		req, reqErr := ic.client.NewRequest(ctx, http.MethodGet, fmt.Sprintf("repos/%s/%s/pulls/%d", owner, repoName, number), nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		var got pullRequestWithStack
+		var got gh.PullRequest
 		if _, getErr := ic.client.Do(req, &got); getErr != nil {
 			return nil, classifyGitHubAPIError(getErr)
 		}
@@ -1453,7 +1508,7 @@ func mergeQueueHeadFrom(ref, sha string) MergeQueueHead {
 	return head
 }
 
-func openPullRequestFrom(pr *pullRequestWithStack) OpenPullRequest {
+func openPullRequestFrom(pr *gh.PullRequest) OpenPullRequest {
 	info := OpenPullRequest{
 		DefaultBranch: pr.GetBase().GetRepo().GetDefaultBranch(),
 		Number:        pr.GetNumber(),
@@ -1464,9 +1519,9 @@ func openPullRequestFrom(pr *pullRequestWithStack) OpenPullRequest {
 		User:          pr.GetUser().GetLogin(),
 		UpdatedAt:     pr.GetUpdatedAt().Time,
 	}
-	if pr.Stack != nil {
+	if stack := pr.GetStack(); stack != nil {
 		info.NativeStack = true
-		info.StackBaseRef = pr.Stack.Base.Ref
+		info.StackBaseRef = stack.GetBase().GetRef()
 	}
 	return info
 }
@@ -1569,7 +1624,7 @@ func (ic *InstallationClient) fetchPullRequest(ctx context.Context, repo string,
 			req.Header.Set("If-None-Match", cached.etag)
 		}
 
-		ghPR := new(pullRequestWithStack)
+		ghPR := new(gh.PullRequest)
 		resp, err := ic.client.Do(req, ghPR)
 		if conditional && isNotModified(resp) {
 			info := cached.info
@@ -1588,7 +1643,7 @@ func (ic *InstallationClient) fetchPullRequest(ctx context.Context, repo string,
 // pullRequestInfoFromGitHub maps a full pull request read to the fields
 // SchemaBot keeps. The ETag cache stores its result, so every field it sets
 // must come from the pull request response itself, never from another read.
-func pullRequestInfoFromGitHub(ghPR *pullRequestWithStack) PullRequestInfo {
+func pullRequestInfoFromGitHub(ghPR *gh.PullRequest) PullRequestInfo {
 	info := PullRequestInfo{
 		HeadRef:       ghPR.GetHead().GetRef(),
 		HeadSHA:       ghPR.GetHead().GetSHA(),
@@ -1602,9 +1657,9 @@ func pullRequestInfoFromGitHub(ghPR *pullRequestWithStack) PullRequestInfo {
 	for _, label := range ghPR.Labels {
 		info.labels = append(info.labels, label.GetName())
 	}
-	if ghPR.Stack != nil {
+	if stack := ghPR.GetStack(); stack != nil {
 		info.NativeStack = true
-		info.StackBaseRef = ghPR.Stack.Base.Ref
+		info.StackBaseRef = stack.GetBase().GetRef()
 	}
 	return info
 }
@@ -1681,6 +1736,60 @@ func (ic *InstallationClient) FetchPRFiles(ctx context.Context, repo string, pr 
 	}
 	cache.setFiles(repo, pr, files)
 	return files, nil
+}
+
+// RecentPullRequestCommits returns the SHAs of up to limit of the newest
+// commits on a pull request, newest first. GitHub lists a pull request's
+// commits oldest first and stops at 250, so on a longer pull request the first
+// SHA returned is not the head: callers that need the commits before the head
+// compare it with the head they read.
+//
+// It reads at most three pages: the first, to learn the page count, then the
+// last and, when the last holds fewer than limit commits, the one before it.
+func (ic *InstallationClient) RecentPullRequestCommits(ctx context.Context, repo string, pr, limit int) ([]string, error) {
+	owner, repoName := splitRepo(repo)
+	type commitsPage struct {
+		commits []*gh.RepositoryCommit
+		resp    *gh.Response
+	}
+	listPage := func(page int) (commitsPage, error) {
+		return retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationListPullRequestCommits, "list pull request commits", []any{"repo", repo, "pr", pr, "page", page}, func(ctx context.Context) (commitsPage, error) {
+			commits, resp, err := ic.client.PullRequests.ListCommits(ctx, owner, repoName, pr, &gh.ListOptions{PerPage: 100, Page: page})
+			if err != nil {
+				return commitsPage{}, classifyGitHubAPIError(err)
+			}
+			return commitsPage{commits: commits, resp: resp}, nil
+		})
+	}
+
+	first, err := listPage(1)
+	if err != nil {
+		return nil, fmt.Errorf("list commits of %s#%d: %w", repo, pr, err)
+	}
+	commits := first.commits
+	if lastPage := first.resp.LastPage; lastPage > 1 {
+		last, err := listPage(lastPage)
+		if err != nil {
+			return nil, fmt.Errorf("list commits of %s#%d page %d: %w", repo, pr, lastPage, err)
+		}
+		commits = last.commits
+		if len(commits) < limit {
+			previous := first
+			if lastPage > 2 {
+				previous, err = listPage(lastPage - 1)
+				if err != nil {
+					return nil, fmt.Errorf("list commits of %s#%d page %d: %w", repo, pr, lastPage-1, err)
+				}
+			}
+			commits = append(previous.commits, commits...)
+		}
+	}
+
+	shas := make([]string, 0, limit)
+	for i := len(commits) - 1; i >= 0 && len(shas) < limit; i-- {
+		shas = append(shas, commits[i].GetSHA())
+	}
+	return shas, nil
 }
 
 func (ic *InstallationClient) fetchPRFiles(ctx context.Context, repo string, pr int) ([]PRFile, error) {
@@ -2178,6 +2287,11 @@ func (ic *InstallationClient) directoryLinkDeclaresNamespace(ctx context.Context
 // even when another path shares that target. Discovery skips the symlinks
 // inside a namespace directory, so they are not followed.
 //
+// changedLinkTargets names, for each path reported changed only because a link's
+// target changed, the repository-relative target that changed. A path whose
+// own object changed has no entry, since the path is where the change is. The
+// map is nil when no path has one.
+//
 // The base branch is identified by ref, never by the PR object's base SHA:
 // GitHub snapshots pull.base.sha when the PR is created and does not advance
 // it as the base branch moves, so the snapshot typically equals the merge base
@@ -2191,14 +2305,14 @@ func (ic *InstallationClient) directoryLinkDeclaresNamespace(ctx context.Context
 // whatever the paths after it would have shown. A path that runs through a
 // symlink, a link discovery reads that points outside the repository, and
 // more distinct links than maxSchemaSymlinkReads are errors too.
-func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Context, repo, baseRef, headSHA string, schemaPaths []string) (changed []string, baseTipSHA string, err error) {
+func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Context, repo, baseRef, headSHA string, schemaPaths []string) (changed []string, changedLinkTargets map[string]string, baseTipSHA string, err error) {
 	baseTipSHA, err = ic.branchTipSHA(ctx, repo, baseRef)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	mergeBaseSHA, err := ic.MergeBaseSHA(ctx, repo, baseTipSHA, headSHA)
 	if err != nil {
-		return nil, baseTipSHA, err
+		return nil, nil, baseTipSHA, err
 	}
 
 	follow := &schemaSymlinkFollower{
@@ -2208,25 +2322,29 @@ func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Conte
 	for _, schemaPath := range schemaPaths {
 		mergeBase, err := follow.sideAt(ctx, mergeBaseSHA, schemaPath)
 		if err != nil {
-			return changed, baseTipSHA, fmt.Errorf("resolve schema path %s at merge base %s: %w", schemaPath, mergeBaseSHA, err)
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("resolve schema path %s at merge base %s: %w", schemaPath, mergeBaseSHA, err)
 		}
 		baseTip, err := follow.sideAt(ctx, baseTipSHA, schemaPath)
 		if err != nil {
-			return changed, baseTipSHA, fmt.Errorf("resolve schema path %s at base tip %s: %w", schemaPath, baseTipSHA, err)
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("resolve schema path %s at base tip %s: %w", schemaPath, baseTipSHA, err)
 		}
 		if !sameGitObject(mergeBase, baseTip) {
 			changed = append(changed, schemaPath)
 			continue
 		}
-		targetChanged, err := follow.linkTargetsChanged(ctx, schemaPath, baseTip)
+		changedTarget, targetChanged, err := follow.linkTargetsChanged(ctx, schemaPath, baseTip)
 		if err != nil {
-			return changed, baseTipSHA, fmt.Errorf("follow symlinks of schema path %s: %w", schemaPath, err)
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("follow symlinks of schema path %s: %w", schemaPath, err)
 		}
 		if targetChanged {
 			changed = append(changed, schemaPath)
+			if changedLinkTargets == nil {
+				changedLinkTargets = make(map[string]string)
+			}
+			changedLinkTargets[schemaPath] = changedTarget
 		}
 	}
-	return changed, baseTipSHA, nil
+	return changed, changedLinkTargets, baseTipSHA, nil
 }
 
 // schemaSymlinkFollower compares the targets of the symlinks discovery reads
@@ -2255,14 +2373,15 @@ func (f *schemaSymlinkFollower) sideAt(ctx context.Context, ref, p string) (gitS
 	return gitSide{entry: entry, found: found}, nil
 }
 
-// linkTargetsChanged reports whether the target of any link discovery reads
-// for schemaPath, at the base tip or at the head, differs between the merge
-// base and the base tip. baseTip is schemaPath at the base tip, which the
-// caller has found identical at the merge base.
-func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPath string, baseTip gitSide) (bool, error) {
+// linkTargetsChanged reports whether a target of a link discovery reads for
+// schemaPath, at the base tip or at the head, differs between the merge base
+// and the base tip, and returns the first such target. The decision is the
+// boolean, never the target text. baseTip is schemaPath at the base tip,
+// which the caller has found identical at the merge base.
+func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPath string, baseTip gitSide) (string, bool, error) {
 	head, err := f.sideAt(ctx, f.headSHA, schemaPath)
 	if err != nil {
-		return false, fmt.Errorf("resolve at head %s: %w", f.headSHA, err)
+		return "", false, fmt.Errorf("resolve at head %s: %w", f.headSHA, err)
 	}
 	// Targets are compared once per schema path, so a path whose links share
 	// a target with another path's is still reported changed itself.
@@ -2278,12 +2397,12 @@ func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPa
 		}
 		links, err := f.discoveredLinks(ctx, side.ref, schemaPath, side.entry.entry)
 		if err != nil {
-			return false, fmt.Errorf("list symlinks at %s: %w", side.ref, err)
+			return "", false, fmt.Errorf("list symlinks at %s: %w", side.ref, err)
 		}
 		for _, link := range links {
 			target, err := f.symlinkTarget(ctx, link)
 			if err != nil {
-				return false, err
+				return "", false, err
 			}
 			if compared[target] {
 				continue
@@ -2291,17 +2410,17 @@ func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPa
 			compared[target] = true
 			targetChanged, err := f.targetChanged(ctx, link.Path, target)
 			if err != nil {
-				return false, err
+				return "", false, err
 			}
 			if targetChanged {
 				f.ic.logger.Info("base schema freshness: symlink target changed on base branch",
 					"repo", f.repo, "schema_path", schemaPath, "symlink", link.Path, "symlink_commit", side.ref,
 					"target", target, "merge_base_sha", f.mergeBaseSHA, "base_tip_sha", f.baseTipSHA, "head_sha", f.headSHA)
-				return true, nil
+				return target, true, nil
 			}
 		}
 	}
-	return false, nil
+	return "", false, nil
 }
 
 // discoveredLinks returns the symlinks schema discovery reads through for

@@ -9,13 +9,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -640,8 +639,7 @@ func (rt refuseContentReadTransport) RoundTrip(req *http.Request) (*http.Respons
 func TestFindAllConfigsReturnsQuotaReserveRefusalInsteadOfInvalidConfig(t *testing.T) {
 	plain, mux := setupConfigTestGitHubServer(t)
 	resetAt := time.Date(2026, 11, 22, 15, 4, 30, 0, time.UTC)
-	client := gh.NewClient(&http.Client{Transport: refuseContentReadTransport{path: "billing/schemabot.yaml", resetAt: resetAt}})
-	client.BaseURL = plain.BaseURL
+	client := newGitHubClient(t, gh.WithTransport(refuseContentReadTransport{path: "billing/schemabot.yaml", resetAt: resetAt}), gh.WithURLs(new(plain.BaseURL()), nil))
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": []any{
 			map[string]any{"path": "orders/schemabot.yaml", "type": "blob", "sha": "blob-orders"},
@@ -666,8 +664,7 @@ func TestFindAllConfigsReturnsQuotaReserveRefusalInsteadOfInvalidConfig(t *testi
 func newRefusingConfigTestClient(t *testing.T, refusedPath string, resetAt time.Time) (*InstallationClient, *http.ServeMux) {
 	t.Helper()
 	plain, mux := setupConfigTestGitHubServer(t)
-	client := gh.NewClient(&http.Client{Transport: refuseContentReadTransport{path: refusedPath, resetAt: resetAt}})
-	client.BaseURL = plain.BaseURL
+	client := newGitHubClient(t, gh.WithTransport(refuseContentReadTransport{path: refusedPath, resetAt: resetAt}), gh.WithURLs(new(plain.BaseURL()), nil))
 	return NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil))), mux
 }
 
@@ -1157,10 +1154,7 @@ func setupConfigTestGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL)
 
 	return client, mux
 }
@@ -1279,7 +1273,7 @@ func registerGitBlob(t *testing.T, mux *http.ServeMux, sha, content string) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/"+sha, func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{
-			Content:  new(base64.StdEncoding.EncodeToString([]byte(content))),
+			Content:  (base64.StdEncoding.EncodeToString([]byte(content))),
 			Encoding: new("base64"),
 		}))
 	})
@@ -1726,6 +1720,39 @@ func TestFetchConfigRejectsUnusableExclusionEntries(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.want)
 		})
 	}
+}
+
+// A schemabot.yaml can carry the database's agent policy. The server reads it
+// like any other key and does not act on it, and refuses one an agent could
+// misread at the commit that carries it, so the team sees the mistake on its
+// pull request instead of an agent guessing.
+func TestFetchConfigReadsAndValidatesTheAgentPolicy(t *testing.T) {
+	t.Run("accepts a policy", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml",
+			"database: orders\ntype: mysql\nagents:\n  apply:\n    environments:\n      - staging\n    when:\n      - approved\n      - checks_passed\n")
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		config, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
+
+		require.NoError(t, err)
+		require.NotNil(t, config.Agents)
+		require.NotNil(t, config.Agents.Apply)
+		assert.Equal(t, []string{"staging"}, config.Agents.Apply.Environments)
+		assert.Equal(t, []string{"approved", "checks_passed"}, config.Agents.Apply.When)
+	})
+
+	t.Run("refuses an unknown condition", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml",
+			"database: orders\ntype: mysql\nagents:\n  apply:\n    environments:\n      - production\n    when:\n      - reviewed\n")
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		_, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
+
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		assert.Contains(t, err.Error(), `invalid schemabot.yaml at schema/schemabot.yaml: agents.apply.when has unknown condition "reviewed"`)
+	})
 }
 
 // A schemabot.yaml that was read and is not a valid config is the answer for

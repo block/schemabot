@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -70,14 +68,7 @@ func seedConfirmationPlan(t *testing.T, svc *api.Service, dbName, planID, enviro
 // the comments the handler posts.
 func sendApplyConfirm(t *testing.T, svc *api.Service, dbName, comment string) *planFlowResult {
 	t.Helper()
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client := gh.NewClient(nil)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": confirmEnvironmentUsersSQL}, schemabotConfig, dbName)
@@ -128,7 +119,7 @@ func TestE2EApplyConfirmRejectsPendingConfirmationForOtherEnvironment(t *testing
 	case body := <-result.comments:
 		assert.Contains(t, body, "Apply-confirm Refused — Production")
 		assert.Contains(t, body, "**Database**: `"+dbName+"`")
-		assert.Contains(t, body, "The pending confirmation is for `staging`, not `production`; nothing was applied.")
+		assert.Contains(t, body, "The pending confirmation is for `staging`, not `production`. Nothing was applied.")
 		assert.Contains(t, body, "To apply the `staging` plan:\n\n```\nschemabot apply-confirm -e staging -d "+dbName+" --defer-cutover\n```")
 		assert.Contains(t, body, "To apply `production` instead, dropping the pending `staging` confirmation and planning and applying `production` in one step, subject to the environment ordering gate and pausing for `apply-confirm` only if its plan needs it:\n\n```\nschemabot apply -e production -d "+dbName+" --defer-cutover\n```")
 		assert.NotContains(t, body, "Schema Change Status", "apply must not have started")

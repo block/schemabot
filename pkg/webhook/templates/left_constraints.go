@@ -7,6 +7,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // RenderLeftConstraints renders the section of a PR summary that names each
@@ -18,7 +19,7 @@ import (
 // the change left nothing.
 func RenderLeftConstraints(left []apitypes.LeftConstraint, nameDeployment bool) string {
 	notices := presentation.ReadLeftConstraints(left, presentation.LeftConstraintView{
-		Code:           inlineCode,
+		Code:           ui.CodeSpan,
 		Text:           escapeProse,
 		NameDeployment: nameDeployment,
 		Snapshot:       true,

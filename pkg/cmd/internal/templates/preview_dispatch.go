@@ -123,6 +123,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		previewPullRateLimitedResponseOutput()
 	case PreviewRateLimitAll:
 		previewRateLimitAllOutput()
+	case PreviewPendingDropsAll:
+		previewPendingDropsAllOutput()
 	case PreviewLintViolations:
 		previewLintViolationsOutput()
 	case PreviewUnsafeBlocked:
@@ -152,6 +154,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers())
 	case PreviewCommentPlanIgnoreTables:
 		fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables())
+	case PreviewCommentPlanIgnoreTablesSharded:
+		fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTablesSharded())
 	case PreviewCommentPlanDropTables:
 		fmt.Print(webhooktemplates.PreviewCommentPlanDropTables())
 	case PreviewCommentPlanDropTablesUnmatched:
@@ -316,6 +320,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentSummaryStopped())
 	case PreviewCommentSummaryCompletedLarge:
 		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedLarge())
+	case PreviewCommentSummaryDroppedTable:
+		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedDroppedTable())
 	case PreviewCommentSummaryVitessVSchema:
 		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessDDLWithVSchema())
 	case PreviewCommentSummaryVitessVSchemaOnly:

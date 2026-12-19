@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strconv"
 	"sync"
@@ -18,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -212,6 +211,11 @@ func newStoppedApplyCheckFixture(t *testing.T, repo string, pr int, applySHA, he
 			Merged: &merged,
 		})
 	})
+	// A fold about to pass first lists the PR's files to confirm no expected
+	// result is missing; the PR changes none.
+	mux.HandleFunc(fmt.Sprintf("GET /repos/%s/pulls/%d/files", repo, pr), func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]any{})
+	})
 	var (
 		mu        sync.Mutex
 		newest    checkRunCapture
@@ -267,9 +271,7 @@ func newStoppedApplyCheckFixture(t *testing.T, repo string, pr int, applySHA, he
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := api.New(st, &api.ServerConfig{}, nil, logger)
 
-	ghc := gh.NewClient(nil)
-	ghc.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	ghc := newFakeGitHubClient(t, server.URL)
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClientWithSlug(ghc, logger, "schemabot")}
 
 	apply := &storage.Apply{

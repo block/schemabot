@@ -11,13 +11,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -338,6 +337,11 @@ func newTerminalRefreshTimeoutFixture(t *testing.T, repo, database string, wrap 
 			State: new("open"),
 		})
 	})
+	// A fold about to pass first lists the PR's files to confirm no expected
+	// result is missing; the PR changes none.
+	mux.HandleFunc(fmt.Sprintf("GET /repos/%s/pulls/%d/files", repo, terminalRefreshTimeoutPR), func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]any{})
+	})
 	mux.HandleFunc("POST /repos/"+repo+"/check-runs", func(w http.ResponseWriter, r *http.Request) {
 		f.publishes.Add(1)
 		if f.checkRunWritesFail.Load() {
@@ -363,9 +367,7 @@ func newTerminalRefreshTimeoutFixture(t *testing.T, repo, database string, wrap 
 	logger := slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	svc := api.New(handlerStore, &api.ServerConfig{}, nil, logger)
 
-	ghc := gh.NewClient(nil)
-	ghc.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	ghc := newFakeGitHubClient(t, server.URL)
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}
 	f.handler = NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 	f.handler.terminalCheckRefreshTimeoutOverride = terminalRefreshTestDeadline

@@ -336,28 +336,29 @@ func TestFailedReadOnlyPostCarriesNoWarning(t *testing.T) {
 // fails here, as does an entry for a path the client no longer sends.
 func TestEveryNonGetRequestPathIsClassified(t *testing.T) {
 	want := map[string]requestEffect{
-		"/api/plan":                 {},
-		"/api/pull":                 {},
-		"/api/rollback/plan":        {},
-		"/api/storage/schema/plan":  {},
-		"/api/checks/scan":          {},
-		"/api/checks/repos":         {},
-		"/api/apply":                {changes: true, check: "status"},
-		"/api/cutover":              {changes: true, check: "status"},
-		"/api/stop":                 {changes: true, check: "status"},
-		"/api/cancel":               {changes: true, check: "status"},
-		"/api/start":                {changes: true, check: "status"},
-		"/api/release":              {changes: true, check: "status"},
-		"/api/revert":               {changes: true, check: "status"},
-		"/api/skip-revert":          {changes: true, check: "status"},
-		"/api/settings":             {changes: true, check: "settings"},
-		"/api/locks":                {changes: true, check: "locks"},
-		"/api/locks/acquire":        {changes: true, check: "locks"},
-		"/api/freezes":              {changes: true, check: "freeze list"},
-		"/api/freezes/":             {changes: true, check: "freeze list"},
-		"/api/freezes/overrides/":   {changes: true, check: "freeze override <ovr-id>"},
-		"/api/checks/synthesize":    {changes: true},
-		"/api/storage/schema/apply": {changes: true},
+		"/api/plan":                  {},
+		"/api/pull":                  {},
+		"/api/rollback/plan":         {},
+		"/api/storage/schema/plan":   {},
+		"/api/checks/scan":           {},
+		"/api/checks/repos":          {},
+		"/api/apply":                 {changes: true, check: "status"},
+		"/api/cutover":               {changes: true, check: "status"},
+		"/api/stop":                  {changes: true, check: "status"},
+		"/api/cancel":                {changes: true, check: "status"},
+		"/api/start":                 {changes: true, check: "status"},
+		"/api/release":               {changes: true, check: "status"},
+		"/api/revert":                {changes: true, check: "status"},
+		"/api/skip-revert":           {changes: true, check: "status"},
+		"/api/settings":              {changes: true, check: "settings"},
+		"/api/locks":                 {changes: true, check: "locks"},
+		"/api/locks/acquire":         {changes: true, check: "locks"},
+		"/api/pending-drops/restore": {changes: true, check: "pending-drops"},
+		"/api/freezes":               {changes: true, check: "freeze list"},
+		"/api/freezes/":              {changes: true, check: "freeze list"},
+		"/api/freezes/overrides/":    {changes: true, check: "freeze override <ovr-id>"},
+		"/api/checks/synthesize":     {changes: true},
+		"/api/storage/schema/apply":  {changes: true},
 	}
 
 	assert.Equal(t, want, requestEffects)
@@ -382,7 +383,9 @@ func nonGetPathsTheClientSends(t *testing.T) []string {
 			value, err := strconv.Unquote(lit.Value)
 			require.NoError(t, err)
 			if strings.HasPrefix(value, "/api/") {
-				paths[value] = true
+				// A query is not part of the path effectOf classifies.
+				path, _, _ := strings.Cut(value, "?")
+				paths[path] = true
 			}
 			return true
 		})
@@ -489,13 +492,9 @@ func TestWarningDependsOnTheRequestAndWhenItFailed(t *testing.T) {
 
 // ServerMayHaveActed answers for real failures the way their messages do: yes
 // when a request that changes something got no complete answer, and no when
-// the server answered, the request never reached it, or it only reads.
+// the server refused it, the request never reached it, or it only reads.
 func TestServerMayHaveActedMatchesWhatTheFailureMessageSays(t *testing.T) {
 	release := map[string]string{"database": "orders", "database_type": "mysql", "owner": "cli:alice@laptop"}
-	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"error":"storage unavailable"}`, http.StatusInternalServerError)
-	}))
-	t.Cleanup(refusing.Close)
 
 	tests := []struct {
 		name string
@@ -516,11 +515,6 @@ func TestServerMayHaveActedMatchesWhatTheFailureMessageSays(t *testing.T) {
 			name: "a lock release wrapped by its caller",
 			err:  fmt.Errorf("release lock for orders: %w", doSendBody(droppingServer(t).URL, http.MethodDelete, "/api/locks", release)),
 			want: true,
-		},
-		{
-			name: "a lock release the server answered with an error",
-			err:  doSendBody(refusing.URL, http.MethodDelete, "/api/locks", release),
-			want: false,
 		},
 		{
 			name: "a lock release whose connection was refused",
@@ -575,6 +569,69 @@ func TestServerMayHaveActedMatchesWhatTheFailureMessageSays(t *testing.T) {
 		{
 			name: "an error that is not a failed request",
 			err:  ErrLockNotFound,
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, tc.err)
+			assert.Equal(t, tc.want, ServerMayHaveActed(tc.err), tc.err.Error())
+			assert.Equal(t, tc.want, strings.Contains(tc.err.Error(), mayHaveActed), tc.err.Error())
+		})
+	}
+}
+
+// A server error on a request that changes something, such as a cutover, does
+// not say whether the server acted before it failed: a gateway can answer 504
+// after the cutover was recorded. So the message warns and names the command
+// that shows what happened. A refusal, a 4xx or a 5xx carrying one of
+// SchemaBot's authored codes, says nothing changed and carries no warning, and
+// neither does a server error on a request that only reads.
+func TestServerMayHaveActedOnAServerErrorToARequestThatChangesSomething(t *testing.T) {
+	release := map[string]string{"database": "orders", "database_type": "mysql", "owner": "cli:alice@laptop"}
+	cutoverAgainst := func(status int, body string) error {
+		_, err := CallCutoverAPI(answering(t, status, body).URL, "staging", "apply-7f3c")
+		return err
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "a cutover a gateway answered with 504",
+			err:  cutoverAgainst(http.StatusGatewayTimeout, "<html>Gateway Timeout</html>"),
+			want: true,
+		},
+		{
+			name: "a cutover the server answered with a storage error",
+			err:  cutoverAgainst(http.StatusInternalServerError, `{"error":"failed to record the cutover request","error_code":"storage_error"}`),
+			want: true,
+		},
+		{
+			name: "a lock release the server answered with 500",
+			err:  doSendBody(answering(t, http.StatusInternalServerError, `{"error":"storage unavailable"}`).URL, http.MethodDelete, "/api/locks", release),
+			want: true,
+		},
+		{
+			name: "a cutover the server refused because it could not check the change gates",
+			err:  cutoverAgainst(http.StatusServiceUnavailable, `{"error":"SchemaBot could not check the change gates, so nothing ran. Try again.","error_code":"change_gate_unavailable"}`),
+			want: false,
+		},
+		{
+			name: "a cutover the server refused with 409",
+			err:  cutoverAgainst(http.StatusConflict, `{"error":"the apply is not waiting for cutover"}`),
+			want: false,
+		},
+		{
+			name: "a lock release the server refused with 403",
+			err:  doSendBody(answering(t, http.StatusForbidden, `{"error":"not allowed"}`).URL, http.MethodDelete, "/api/locks", release),
+			want: false,
+		},
+		{
+			name: "a plan the server answered with 500",
+			err:  doPostInto(answering(t, http.StatusInternalServerError, `{"error":"internal error"}`).URL, "/api/plan", struct{}{}, &map[string]any{}),
 			want: false,
 		},
 	}
@@ -769,4 +826,12 @@ func TestEffectOfClassifiesFreezeRoutesWithIDs(t *testing.T) {
 	assert.Equal(t, shownBy("freeze list"), effectOf(http.MethodPost, "/api/freezes/freeze-abc/lift"))
 	assert.Equal(t, shownBy("freeze override <ovr-id>"), effectOf(http.MethodPost, "/schemabot/api/freezes/overrides/ovr-1/approve"))
 	assert.Equal(t, readsOnly, effectOf(http.MethodGet, "/api/freezes/freeze-abc"))
+}
+
+// A request whose path carries a query is classified by its route, so the
+// rollback plan, which declares in its query that the client shows restores,
+// is still a read.
+func TestEffectOfIgnoresTheQuery(t *testing.T) {
+	assert.Equal(t, readsOnly, effectOf(http.MethodPost, "/api/rollback/plan?shows_restores=true"))
+	assert.Equal(t, shownBy("status"), effectOf(http.MethodPost, "/schemabot/api/apply?x=1"))
 }

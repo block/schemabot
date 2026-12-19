@@ -33,7 +33,7 @@ type LogsCmd struct {
 	Database    string `short:"d" help:"Database name (required unless apply_id provided)"`
 	Environment string `short:"e" help:"Target environment (required unless apply_id provided; an apply_id is found without it)"`
 	ApplyID     string `short:"a" help:"Apply ID (e.g., apply_abc123)" name:"apply-id"`
-	Limit       int    `short:"n" help:"Show the newest N log entries" default:"50"`
+	Limit       int    `short:"n" help:"Show the newest N log entries, up to 999" default:"50"`
 	Follow      bool   `short:"f" help:"Print the newest N entries, then poll for new ones until interrupted"`
 	Deployment  string `help:"Read logs from the selected data-plane deployment"`
 	Target      string `help:"Show only one target's entries, plus the entries about the whole apply"`
@@ -198,12 +198,21 @@ func showLogs(ctx context.Context, endpoint, database, environment, applyID stri
 // printLogTruncationNotice reports that the window shown starts partway through
 // the apply's history. Entries print oldest to newest, so the notice leads: an
 // operator reading a full window with no signal takes it for the whole
-// lifecycle, and during triage that is exactly the wrong conclusion.
+// lifecycle, and during triage that is exactly the wrong conclusion. A window
+// already at the server's maximum cannot be widened, so the notice then points
+// at a narrower read instead of a larger -n.
 func printLogTruncationNotice(truncated bool, shown int) {
 	if !truncated {
 		return
 	}
-	fmt.Printf("%sShowing the newest %d entries; older entries exist. Raise -n for a wider window.%s\n", templates.ANSIDim(), shown, templates.ANSIReset())
+	fmt.Printf("%s%s%s\n", templates.ANSIDim(), logTruncationNotice(shown), templates.ANSIReset())
+}
+
+func logTruncationNotice(shown int) string {
+	if shown >= apitypes.MaxLogWindow {
+		return fmt.Sprintf("Showing the newest %d entries; older entries exist. The server returns at most %d entries. Narrow the read with --target or --shard to see older entries for one target.", shown, apitypes.MaxLogWindow)
+	}
+	return fmt.Sprintf("Showing the newest %d entries; older entries exist. Raise -n for a wider window.", shown)
 }
 
 // printFollowGapNotice reports a tail that fell behind: a poll's window filled
@@ -629,8 +638,8 @@ func isRetryableFollowFailure(err error) bool {
 
 // printLogs formats and prints log entries. An entry's level, message and
 // states are relayed from the engine and the database, so control runes are
-// removed from them; the colors around the timestamp and the level are the
-// CLI's own and are added afterwards.
+// removed from them, and each entry stays on one line; the colors around
+// the timestamp and the level are the CLI's own and are added afterwards.
 func printLogs(logs []*client.LogEntry) {
 	for _, log := range logs {
 		ts := webhooktemplates.LogEntryTimestamp(log.CreatedAt)
@@ -643,11 +652,13 @@ func printLogs(logs []*client.LogEntry) {
 
 		// Add state transition info if present
 		if log.OldState != "" && log.NewState != "" {
-			msg = fmt.Sprintf("%s [%s -> %s]", msg, log.OldState, log.NewState)
+			msg = fmt.Sprintf("%s [%s -> %s]", msg, ui.TerminalSafeLine(log.OldState), ui.TerminalSafeLine(log.NewState))
 		}
 
-		// Print formatted log line
-		fmt.Printf("%s%s%s %s %s\n", templates.ANSIDim(), ts, templates.ANSIReset(), level, ui.TerminalSafe(msg))
+		// One row per entry, as the PR comment's log section prints it, so a
+		// line break in the message cannot start a row that looks like
+		// another entry.
+		fmt.Printf("%s%s%s %s %s\n", templates.ANSIDim(), ts, templates.ANSIReset(), level, ui.TerminalSafeInline(msg))
 	}
 }
 

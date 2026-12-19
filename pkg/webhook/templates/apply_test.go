@@ -921,11 +921,11 @@ func TestRenderApplyStatusComment_ShardSummary(t *testing.T) {
 		Tables: []TableProgressData{{TableName: "orders", Status: "running", PercentComplete: 70, Shards: many}},
 	})
 	// Past the inline limit only failures, the slowest copiers and the shards
-	// working past the copy are named; the heading counts the rest.
+	// working past the copy are named; the heading counts the rest, the shard
+	// waiting for the cutover among them.
 	assert.Contains(t, collapsed, "- Shards: 13 (2 copying, 1 waiting for cutover, 1 queued, 9 complete)\n"+
 		"  - ◉ `slow1`: 12%\n"+
-		"  - ◉ `fast1`: 80%\n"+
-		"  - ● `ready1`: waiting for cutover\n\n")
+		"  - ◉ `fast1`: 80%\n\n")
 
 	// A table waiting on its deploy request, or reverting, is still in flight,
 	// so it lists its shards too.
@@ -2292,7 +2292,7 @@ func TestRenderApplySummaryComment_Cancelled(t *testing.T) {
 		RequestedBy:  "aparajon",
 		State:        state.Apply.Cancelled,
 		Engine:       "PlanetScale",
-		ErrorMessage: "Concurrent index build cancelled; invalid index \"public\".\"orders_ref_idx\" was removed",
+		ErrorMessage: "Concurrent index build cancelled. Invalid index \"public\".\"orders_ref_idx\" was removed",
 		Tables: []TableProgressData{
 			{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_user_id` (`user_id`)", Status: "cancelled"},
 		},
@@ -2303,7 +2303,7 @@ func TestRenderApplySummaryComment_Cancelled(t *testing.T) {
 	assert.Contains(t, result, "## 🚫 Schema Change Cancelled")
 	assert.Contains(t, result, "cannot be resumed")
 	assert.Contains(t, result, "Open a new schema change")
-	assert.Contains(t, result, "Concurrent index build cancelled; invalid index &#34;public&#34;.&#34;orders_ref_idx&#34; was removed")
+	assert.Contains(t, result, "Concurrent index build cancelled. Invalid index `public`.`orders_ref_idx` was removed")
 	assert.NotContains(t, result, "schemabot start", "a cancelled change is permanent — no resume affordance")
 }
 
@@ -2520,7 +2520,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.NotContains(t, result, "500 Internal Server Error",
 			"raw error text must never render in PR markdown")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
@@ -2569,7 +2569,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
 			"retry command must be inside a fenced code block immediately after the retry copy")
 	})
@@ -2621,6 +2621,62 @@ func TestRenderApplyBlockedByStalePriorEnvCheck(t *testing.T) {
 	assert.Contains(t, result, "apply `staging`")
 	assert.NotContains(t, result, "could not find a completed")
 	assert.NotContains(t, result, "Retry the apply command")
+}
+
+func TestRenderApplyBlockedByPriorEnvNotOnHead(t *testing.T) {
+	result := RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
+		"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12",
+		ApplyRetry("production", "", ApplyCommandOptions{}))
+
+	assert.Contains(t, result, "⏳ Apply Blocked")
+	assert.Contains(t, result, "`orders`")
+	assert.Contains(t, result, "The `SchemaBot (staging)` check last ran on commit `0123456`. It has not run on the latest commit `abcdef1` yet.")
+	assert.Contains(t, result, "Wait for the `SchemaBot (staging)` check on `abcdef1` to finish. Then retry:")
+	assert.Contains(t, result, "schemabot apply -e production")
+	assert.NotContains(t, result, "schemabot plan",
+		"the check on the latest commit is already on its way, so a manual plan is not the next step")
+	assert.NotContains(t, result, "could not find a completed")
+}
+
+// A prior-environment block asks the operator to send their command again once
+// the prior environment is ready. On a PR that changes several databases an
+// unscoped retry is refused as ambiguous, and one without the operator's
+// options would run with defaults they did not choose, so every such block
+// retries the command scoped and optioned as it was sent. --allow-unsafe is
+// not copied: the consent clause asks the operator to type it again.
+func TestPriorEnvBlocksRetryTheCommandAsSent(t *testing.T) {
+	opts := ApplyCommandOptions{Target: "us-east-1", AllowUnsafe: true, DeferCutover: true}
+	renderers := map[string]func(RetryCommand) string{
+		"prior environment in progress": func(r RetryCommand) string {
+			return RenderApplyBlockedByPriorEnvInProgress("orders", "production", "staging", r)
+		},
+		"prior environment stopped": func(r RetryCommand) string {
+			return RenderApplyBlockedByStoppedPriorEnvApply("orders", "production", "staging", r)
+		},
+		"prior environment check not on the latest commit": func(r RetryCommand) string {
+			return RenderApplyBlockedByPriorEnvNotOnHead("orders", "production", "SchemaBot (staging)",
+				"0123456789abcdef0123456789abcdef01234567", "abcdef1234567890abcdef1234567890abcdef12", r)
+		},
+	}
+	for name, render := range renderers {
+		t.Run(name+": apply", func(t *testing.T) {
+			result := render(ApplyRetry("production", "orders", opts))
+			assert.Contains(t, result, "retry with `--allow-unsafe` to confirm unsafe changes:\n")
+			assert.Contains(t, result, "```\nschemabot apply -e production -d orders --target us-east-1 --defer-cutover\n```")
+			assert.NotContains(t, result, "schemabot apply -e production --allow-unsafe")
+		})
+		t.Run(name+": apply-confirm", func(t *testing.T) {
+			result := render(ApplyConfirmRetry("production", "orders", ApplyCommandOptions{Target: "us-east-1", Shards: []string{"-80"}, SkipRevert: true}))
+			assert.Contains(t, result, "retry:\n```\nschemabot apply-confirm -e production -d orders --skip-revert\n```")
+			assert.NotContains(t, result, "--allow-unsafe")
+			assert.NotContains(t, result, "--target", "apply-confirm refuses --target")
+			assert.NotContains(t, result, "--shard", "apply-confirm refuses --shard")
+		})
+		t.Run(name+": apply with a freeze override", func(t *testing.T) {
+			result := render(ApplyRetry("production", "orders", ApplyCommandOptions{Override: true}))
+			assert.Contains(t, result, "```\nschemabot apply -e production -d orders --override \"<why it can't wait>\"\n```")
+		})
+	}
 }
 
 func TestRenderApplyBlockedByUntrustedPriorEnvCheck(t *testing.T) {

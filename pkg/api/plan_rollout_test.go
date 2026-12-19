@@ -391,7 +391,7 @@ func TestPlanRollout_MirroredMemberBehindAConvergedPrimaryNamesTheNarrowedApply(
 	require.Len(t, rollout.Attention, 1)
 	assert.Equal(t, "us", rollout.Attention[0].Member)
 	assert.Equal(t, apitypes.PlanMemberDiverged, rollout.Attention[0].Reason)
-	assert.Contains(t, rollout.Attention[0].Detail, "apply each target on its own with --target until they match (this one is --target us/testapp)")
+	assert.Contains(t, rollout.Attention[0].Detail, "Apply each target on its own with --target until they match (this one is --target us/testapp)")
 
 	out := logs.String()
 	assert.Contains(t, out, `msg="rollout member diverged from the primary it mirrors; the plan lists it as needing attention, and the CLI refuses a rollout-wide apply until it matches"`)
@@ -442,7 +442,7 @@ func TestPlanRollout_ListsTheOtherMembersAsNotPlannedBesideAPrimaryPlanWithError
 	assert.Empty(t, rollout.Refused)
 	assert.Equal(t, []*apitypes.PlanMemberAttentionResponse{{
 		Member: "eu/testapp-002", Reason: apitypes.PlanMemberUnplanned,
-		Detail: "not planned, because the primary's plan reported errors; fix them, then plan again",
+		Detail: "not planned, because the primary's plan reported errors. Fix them, then plan again",
 	}}, rollout.Attention)
 }
 
@@ -498,8 +498,9 @@ func TestRolloutLintMergeNamesTheTargetsWhoseLiveSchemaRaisedAFinding(t *testing
 	invalid := &ternv1.LintViolation{Table: "events", Message: "Invalid index `public.events_name_key` is not in any schema file, so this plan leaves it in place.",
 		Linter: presentation.LinterInvalidIndexUndeclared, Severity: "warning", Namespace: "public"}
 	var unchanged rolloutLintMerge
-	unchanged.add("eu/app-001", DeploymentRollupEntry{})
-	unchanged.add("eu/app-002", DeploymentRollupEntry{LintViolations: []*ternv1.LintViolation{invalid}})
+	unchanged.add("eu/app-001", DeploymentRollupEntry{}, DeploymentRollupEntry{})
+	invalidOnly := DeploymentRollupEntry{LintViolations: []*ternv1.LintViolation{invalid}}
+	unchanged.add("eu/app-002", invalidOnly, invalidOnly)
 
 	results := unchanged.results()
 	require.Len(t, results, 1)
@@ -508,8 +509,9 @@ func TestRolloutLintMergeNamesTheTargetsWhoseLiveSchemaRaisedAFinding(t *testing
 	withWork := tern.ChangeSet{Changes: []*ternv1.SchemaChange{{Namespace: "public", TableChanges: []*ternv1.TableChange{{TableName: "users", Ddl: "ALTER TABLE users ADD COLUMN email text"}}}}}
 	planned := &ternv1.LintViolation{Table: "users", Message: "Column `email` has no index", Linter: "missing_index", Severity: "warning", Namespace: "public"}
 	var mixed rolloutLintMerge
-	mixed.add("eu/app-001", DeploymentRollupEntry{ChangeSet: withWork, LintViolations: []*ternv1.LintViolation{planned, invalid}})
-	mixed.add("eu/app-002", DeploymentRollupEntry{})
+	both := DeploymentRollupEntry{ChangeSet: withWork, LintViolations: []*ternv1.LintViolation{planned, invalid}}
+	mixed.add("eu/app-001", both, both)
+	mixed.add("eu/app-002", DeploymentRollupEntry{}, DeploymentRollupEntry{})
 
 	results = mixed.results()
 	require.Len(t, results, 2)
@@ -517,4 +519,31 @@ func TestRolloutLintMergeNamesTheTargetsWhoseLiveSchemaRaisedAFinding(t *testing
 	assert.Equal(t, []string{"eu/app-001"}, results[0].Targets, "a target with no work still checks its live schema, so the index is the first target's alone")
 	assert.Equal(t, planned.GetMessage(), results[1].Message)
 	assert.Empty(t, results[1].Targets, "the only target with work raised the finding about its change")
+}
+
+// Two targets raise the same finding, each in a schema of its own, so the
+// merged finding names both schemas and both targets without saying which
+// target raised it where. Only a target that raised findings in two schemas
+// sets the flag that tells each finding's line to name its schemas.
+func TestRolloutLintMergeReportsATargetThatRaisedFindingsInTwoNamespaces(t *testing.T) {
+	inSchema := func(namespace, table string) *ternv1.LintViolation {
+		return &ternv1.LintViolation{Table: table, Message: "Column `user_agent` uses utf8mb3", Linter: "type_pedantic", Severity: "warning", Namespace: namespace}
+	}
+	raised := func(findings ...*ternv1.LintViolation) DeploymentRollupEntry {
+		return DeploymentRollupEntry{LintViolations: findings}
+	}
+
+	var apart rolloutLintMerge
+	apart.add("eu/app-001", raised(inSchema("ledger_a", "audit")), raised(inSchema("ledger_a", "audit")))
+	apart.add("eu/app-002", raised(inSchema("ledger_b", "audit")), raised(inSchema("ledger_b", "audit")))
+	results := apart.results()
+	require.Len(t, results, 1)
+	assert.Equal(t, []string{"ledger_a", "ledger_b"}, results[0].Namespaces)
+	assert.False(t, apart.oneMemberRaisedSeveralNamespaces(), "each target raised its finding in one schema")
+
+	var together rolloutLintMerge
+	both := raised(inSchema("ledger_a", "audit"), inSchema("ledger_b", "events"))
+	together.add("eu/app-001", both, both)
+	together.add("eu/app-002", both, both)
+	assert.True(t, together.oneMemberRaisedSeveralNamespaces(), "each target raised findings in two schemas")
 }

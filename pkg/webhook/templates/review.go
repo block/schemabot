@@ -236,9 +236,9 @@ func writeChangedStatements(sb *strings.Builder, changes []ChangedStatements, bu
 		// path goes in a <code> tag and is escaped as HTML.
 		fmt.Fprintf(sb, "\n<details>\n<summary>How <code>%s</code> changed since the approval</summary>\n\n",
 			html.EscapeString(flattenIdentifier(change.Path)))
-		writeCommitStatements(sb, "Approved at "+inlineCode(shortSHA(change.ApprovedSHA)), change.Dialect, change.Approved, budget)
+		writeCommitStatements(sb, "Approved at "+ui.CodeSpan(shortSHA(change.ApprovedSHA)), change.Dialect, change.Approved, budget)
 		sb.WriteString("\n")
-		writeCommitStatements(sb, "Latest commit "+inlineCode(shortSHA(change.HeadSHA)), change.Dialect, change.Head, budget)
+		writeCommitStatements(sb, "Latest commit "+ui.CodeSpan(shortSHA(change.HeadSHA)), change.Dialect, change.Head, budget)
 		sb.WriteString("\n</details>\n")
 	}
 }

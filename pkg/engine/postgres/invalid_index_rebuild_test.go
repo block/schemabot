@@ -72,6 +72,17 @@ func TestTableChangesNotesAnInvalidIndexRebuild(t *testing.T) {
 			),
 		},
 		{
+			name:     "name with a run of spaces",
+			sql:      `CREATE UNIQUE INDEX CONCURRENTLY "events  key" ON public.events ("first  name")`,
+			index:    "events  key",
+			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
+			want: note(
+				"Rebuilds invalid index `public.U&\"events\\0020\\0020key\"`:",
+				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
+				"The build fails while rows repeat its key (`U&\"first\\0020\\0020name\"`).",
+			),
+		},
+		{
 			name:     "invalid index the desired schema does not declare",
 			sql:      "CREATE INDEX CONCURRENTLY events_name_key ON public.events (name)",
 			advisory: schemadiff.AdvisoryInvalidIndexUndeclared,

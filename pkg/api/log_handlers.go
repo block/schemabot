@@ -2,8 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -60,9 +60,18 @@ func (s *Service) handleLogsCommon(w http.ResponseWriter, r *http.Request, datab
 
 	limit := 50
 	if limitStr != "" {
-		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 {
+		// A number past the integer range parses to the range's edge with
+		// ErrRange, so an overflowing window narrows to the maximum below like
+		// any other oversized one.
+		if l, err := strconv.Atoi(limitStr); (err == nil || errors.Is(err, strconv.ErrRange)) && l > 0 {
 			limit = l
 		}
+	}
+	if limit > maxLogWindow {
+		s.logger.Debug("narrowing the requested log window to the most one read returns",
+			"apply_id", applyID, "database", database, "environment", environment, "deployment", deployment,
+			"requested_limit", limit, "window", maxLogWindow)
+		limit = maxLogWindow
 	}
 	if deployment != "" && applyID == "" {
 		s.writeError(w, http.StatusBadRequest, "deployment requires an explicit apply_id")
@@ -197,19 +206,24 @@ func withLogScope(body map[string]any, scope logScope) map[string]any {
 	return body
 }
 
+// maxLogWindow is the most entries one log read returns, from SchemaBot's own
+// storage and from each data-plane source alike, so a read costs the server a
+// bounded amount whatever limit the caller asks for. The data plane serves at
+// most tern.MaxLogsLimit entries per read and silently serves the cap to larger
+// requests, which would swallow the over-fetch probe: the probe entry is
+// exactly the one clamped away, and a partial window at the cap would read as
+// the complete history. The window sits one below that cap so the probe
+// survives it. The last entry of a cap-sized window is the price of never
+// reporting a partial lifecycle as complete.
+const maxLogWindow = tern.MaxLogsLimit - 1
+
 // logFetchLimit is how many entries to read for a requested window of limit
 // entries. Reads take one extra entry so a full window can report that older
 // entries exist beyond it: an operator triaging an apply needs to know the
 // lifecycle they are looking at is partial, not that nothing else happened.
-// A window at the edge of the wire limit cannot be over-fetched, and is
-// reported untruncated rather than approximated. Data-plane reads are further
-// capped by the remote's own per-read maximum (tern.MaxLogsLimit), which
-// would clamp the extra entry away; handleDeploymentLogs narrows its window
-// below that cap before building the request so the extra entry survives it.
+// handleLogsCommon narrows every window to maxLogWindow first, so the extra
+// entry also fits under the data plane's per-read cap.
 func logFetchLimit(limit int) int {
-	if limit <= 0 || limit >= math.MaxInt32 {
-		return limit
-	}
 	return limit + 1
 }
 
@@ -259,9 +273,9 @@ func (sc logScope) operations(where string, ops []*storage.ApplyOperation) ([]in
 	}
 	shards := storage.DistinctOperationShards(ops)
 	if len(shards) == 0 {
-		return nil, fmt.Sprintf("%s runs no per-shard operations; omit shard", where)
+		return nil, fmt.Sprintf("%s runs no per-shard operations. Omit shard", where)
 	}
-	return nil, fmt.Sprintf("shard %q has no operations in %s; its shards are %s", sc.shard, where, strings.Join(shards, ", "))
+	return nil, fmt.Sprintf("shard %q has no operations in %s. Its shards are %s", sc.shard, where, strings.Join(shards, ", "))
 }
 
 // targetNotInApplyMessage names the targets ops do run on, so a mistyped
@@ -270,9 +284,9 @@ func (sc logScope) operations(where string, ops []*storage.ApplyOperation) ([]in
 func targetNotInApplyMessage(where string, ops []*storage.ApplyOperation, target string) string {
 	targets := storage.DistinctOperationTargets(ops)
 	if len(targets) == 0 {
-		return fmt.Sprintf("%s has no per-target operations; omit target", where)
+		return fmt.Sprintf("%s has no per-target operations. Omit target", where)
 	}
-	return fmt.Sprintf("target %q has no operations in %s; its targets are %s", target, where, strings.Join(targets, ", "))
+	return fmt.Sprintf("target %q has no operations in %s. Its targets are %s", target, where, strings.Join(targets, ", "))
 }
 
 type deploymentLogFetch struct {
@@ -398,11 +412,11 @@ func (s *Service) handleDeploymentLogs(w http.ResponseWriter, r *http.Request, a
 		s.logger.Error("failed to resolve deployment for data-plane logs",
 			append(apply.LogAttrs(),
 				"operation", deploymentLogsOperation, "operation_deployment", deployment, "error", err)...)
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot resolve deployment %q; check server logs", deployment))
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot resolve deployment %q. Check server logs", deployment))
 		return
 	}
 	if !client.IsRemote() {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("deployment %q is local-only; omit --deployment to read control-plane logs", deployment))
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("deployment %q is local-only. Omit --deployment to read control-plane logs", deployment))
 		return
 	}
 	fetches, undispatched := deploymentLogFetches(apply, ops, deployment)
@@ -436,24 +450,14 @@ func (s *Service) handleDeploymentLogs(w http.ResponseWriter, r *http.Request, a
 				"operation", deploymentLogsOperation, "operation_deployment", deployment, "operation_key", op.OperationKey, "target", op.Target)...)
 	}
 	if len(fetches) == 0 {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("deployment %q has no remote operation logs; omit --deployment to read control-plane logs", deployment))
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("deployment %q has no remote operation logs. Omit --deployment to read control-plane logs", deployment))
 		return
 	}
 	result := &apitypes.DeploymentLogsResponse{ApplyID: apply.ApplyIdentifier, Deployment: deployment, Target: scope.target, Shard: scope.shard, Sources: []*apitypes.DeploymentLogSource{}, Errors: []*apitypes.DeploymentLogError{}}
 	keys := sortedFetchKeys(fetches)
-	// The data plane serves at most tern.MaxLogsLimit entries per read and
-	// silently serves the cap to larger requests, which would swallow the
-	// over-fetch probe: the probe entry is exactly the one clamped away, and a
-	// partial window at the cap would read as the complete history. Narrow the
-	// window so the probe survives the cap — the last entry of a cap-sized
-	// window is the price of never reporting a partial lifecycle as complete.
-	if limit >= tern.MaxLogsLimit {
-		s.logger.Debug("narrowing the data-plane log window below the remote read cap so a partial window is still reported partial",
-			append(apply.LogAttrs(),
-				"operation", deploymentLogsOperation, "operation_deployment", deployment, "requested_limit", limit, "window", tern.MaxLogsLimit-1)...)
-		limit = tern.MaxLogsLimit - 1
-	}
-	requestLimit := int32(min(int64(logFetchLimit(limit)), math.MaxInt32))
+	// limit is at most maxLogWindow, so the over-fetch probe fits under the
+	// data plane's per-read cap.
+	requestLimit := int32(logFetchLimit(limit))
 	for _, key := range keys {
 		fetch := fetches[key]
 		resp, fetchErr := client.Logs(r.Context(), &ternv1.LogsRequest{ApplyId: fetch.externalID, Target: fetch.target, Shard: scope.shard, Database: apply.Database, Type: apply.DatabaseType, Environment: apply.Environment, Limit: requestLimit})
@@ -521,12 +525,12 @@ func deploymentLogEntry(applyID string, log *ternv1.ApplyLog) (*apitypes.LogEntr
 // log reads needs an upgrade, and one that finds nothing to read for the
 // requested scope will answer the same way every time.
 func deploymentLogError(fetch *deploymentLogFetch, scope logScope, err error) *apitypes.DeploymentLogError {
-	result := &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeReadFailed, Reason: apitypes.DeploymentLogReasonReadFailed, Message: "Data-plane logs could not be read; check server logs and retry."}
+	result := &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeReadFailed, Reason: apitypes.DeploymentLogReasonReadFailed, Message: "Data-plane logs could not be read. Check server logs and retry."}
 	switch status.Code(err) {
 	case codes.Unimplemented:
 		result.Code = apitypes.DeploymentLogCodeUnsupported
 		result.Reason = apitypes.DeploymentLogReasonUpgradeRequired
-		result.Message = "The selected data plane does not support log reads; upgrade it and retry."
+		result.Message = "The selected data plane does not support log reads. Upgrade it and retry."
 	case codes.NotFound:
 		result.Code = apitypes.DeploymentLogCodeNotFound
 		result.Reason = apitypes.DeploymentLogReasonNotFound
@@ -541,9 +545,9 @@ func deploymentLogError(fetch *deploymentLogFetch, scope logScope, err error) *a
 // without the shard is the way to see the source's entries.
 func remoteLogNotFoundMessage(scope logScope) string {
 	if scope.shard != "" {
-		return "The selected data plane records no operation on this shard; read the log without --shard."
+		return "The selected data plane records no operation on this shard. Read the log without --shard."
 	}
-	return "The selected data plane has no log for this apply; check server logs."
+	return "The selected data plane has no log for this apply. Check server logs."
 }
 
 // deploymentLogsOperation and engineLogsOperation name the two callers of the
@@ -558,20 +562,20 @@ const (
 // deploymentLogTargetUnsupportedError reports a source whose data plane did
 // not narrow a target-scoped read, because it predates target reads.
 func deploymentLogTargetUnsupportedError(fetch *deploymentLogFetch) *apitypes.DeploymentLogError {
-	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeUnsupported, Reason: apitypes.DeploymentLogReasonUpgradeRequired, Message: "The selected data plane does not support reading one target's logs; upgrade it or omit --target."}
+	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeUnsupported, Reason: apitypes.DeploymentLogReasonUpgradeRequired, Message: "The selected data plane does not support reading one target's logs. Upgrade it or omit --target."}
 }
 
 // deploymentLogShardUnsupportedError reports a source whose data plane did
 // not narrow a shard-scoped read, because it predates shard reads.
 func deploymentLogShardUnsupportedError(fetch *deploymentLogFetch) *apitypes.DeploymentLogError {
-	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeUnsupported, Reason: apitypes.DeploymentLogReasonUpgradeRequired, Message: "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard."}
+	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeUnsupported, Reason: apitypes.DeploymentLogReasonUpgradeRequired, Message: "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard."}
 }
 
 // deploymentLogRecordError reports a source whose log records could not be
 // decoded. Unlike a transport failure, retrying cannot help — the data plane
 // returned records the control plane does not understand.
 func deploymentLogRecordError(fetch *deploymentLogFetch) *apitypes.DeploymentLogError {
-	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeMalformed, Reason: apitypes.DeploymentLogReasonMalformed, Message: "The data plane returned log records SchemaBot could not decode; check server logs."}
+	return &apitypes.DeploymentLogError{ExternalID: fetch.externalID, Target: fetch.target, Operations: fetch.operations, Code: apitypes.DeploymentLogCodeMalformed, Reason: apitypes.DeploymentLogReasonMalformed, Message: "The data plane returned log records SchemaBot could not decode. Check server logs."}
 }
 
 // recordDeploymentLogFailure logs a data-plane read that failed. The caller

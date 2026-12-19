@@ -1068,7 +1068,15 @@ func (cmd *ChecksBackfillCmd) act(ctx context.Context, endpoint string, report *
 				RateLimitFloorPercent: cmd.RateLimitFloor,
 			})
 			if err != nil {
-				return fmt.Errorf("synthesize Check Runs for %s: %w", repo, err)
+				if endedByInterrupt(ctx, err) {
+					return fmt.Errorf("synthesize Check Runs for %s: %w", repo, err)
+				}
+				// The run keeps going so the other batches still get their
+				// Check Runs. The failed PRs are listed in the report and make
+				// the run exit nonzero after it.
+				markSynthesizeBatchFailed(actionByPR, repo, batch, err)
+				failed += len(batch)
+				continue
 			}
 			// The server stops a batch at the first PR it reaches with the
 			// budget below the floor. Those PRs were not started, so they go
@@ -1097,6 +1105,17 @@ func (cmd *ChecksBackfillCmd) act(ctx context.Context, endpoint string, report *
 		}
 	}
 	return nil
+}
+
+// markSynthesizeBatchFailed records a synthesize request that failed before
+// the server answered on every PR in its batch. The server may have recreated
+// some of their Check Runs before failing, so the outcome claims neither way.
+func markSynthesizeBatchFailed(actionByPR map[repoPR]*checksBackfillAction, repo string, batch []int, err error) {
+	for _, pr := range batch {
+		action := actionByPR[repoPR{repo: repo, pr: pr}]
+		action.Error = fmt.Sprintf("request failed before the server answered, so the Check Run may or may not have been recreated: %v", err)
+		action.answered = true
+	}
 }
 
 // actOnMergeQueue asks the server to post the passing merge queue check on
@@ -1533,7 +1552,7 @@ func writeChecksStuckSection(w io.Writer, report *checksBackfillReport) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(w, "\nA run waiting on an operator will not clear on its own. Read the stored rows behind one with `sq schemabot checks show <owner/repo> <pr>`."); err != nil {
+	if _, err := fmt.Fprintln(w, "\nA run waiting on an operator will not clear on its own. Read the stored rows behind one with `schemabot checks show <owner/repo> <pr>`."); err != nil {
 		return err
 	}
 	_, err := fmt.Fprintln(w)

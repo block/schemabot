@@ -10,10 +10,11 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/schema"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
-const eventsTooLarge = "the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again"
+const eventsTooLarge = "the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again"
 
 // eventsNotNullPlan makes events.kind NOT NULL on a table past the size limit:
 // four statements, each refused for the same reason.
@@ -54,7 +55,7 @@ func TestBlockedPlanReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 	assert.Contains(t, cli, "⛔ "+heading+"\n  - events (4 steps): "+eventsTooLarge+"\n", cli)
 	assert.Contains(t, strings.ReplaceAll(comment, "**", ""), "⛔ "+heading+"\n", comment)
 	assert.Contains(t, comment, "`events` (4 steps)", comment)
-	assert.Contains(t, comment, "raise postgres.native_safe_table_size_limit_bytes", comment)
+	assert.Contains(t, comment, "Raise postgres.native_safe_table_size_limit_bytes", comment)
 
 	assert.Contains(t, comment, "📋 **Plan**: **4** changes refused\n", "a refused statement is never counted as a table to alter:\n%s", comment)
 	summaryAt := strings.Index(cli, "📋 Plan: 4 changes refused\n")
@@ -215,4 +216,23 @@ func TestRolloutSummaryCountsARefusedFileOnceAcrossGroups(t *testing.T) {
 	combined := combinePlanWork([]planWork{collectPlanWork(onlyAccounts), collectPlanWork(accountsAndLedgers)})
 
 	assert.Equal(t, 2, combined.withoutStatement)
+}
+
+// Each change the CLI summarizes carries the dialect of the plan's database,
+// so the summary parses a change for a set of new objects only on PostgreSQL.
+func TestCollectPlanWorkCarriesThePlanDialect(t *testing.T) {
+	for databaseType, want := range map[string]schema.Dialect{
+		"mysql":    schema.DialectMySQL,
+		"vitess":   schema.DialectMySQL,
+		"postgres": schema.DialectPostgres,
+	} {
+		result := &apitypes.PlanResponse{DatabaseType: databaseType, Changes: []*apitypes.SchemaChangeResponse{
+			{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{
+				{TableName: "orders", ChangeType: "CREATE", DDL: "CREATE TABLE orders (id bigint)"},
+			}},
+		}}
+		work := collectPlanWork(result)
+		require.Len(t, work.allChanges, 1, databaseType)
+		assert.Equal(t, want, work.allChanges[0].Dialect, databaseType)
+	}
 }

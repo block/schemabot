@@ -34,7 +34,7 @@ func TestBuildOnboardWritePlanWritesConfigAndNamespaceFiles(t *testing.T) {
 				},
 			},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.checkConflicts(false))
 	require.NoError(t, plan.write())
@@ -63,7 +63,7 @@ func TestBuildOnboardWritePlanFormatsSQLWithoutChangingContent(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"orders": {Tables: map[string]string{"events": original}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 
 	formatted := plan.files[filepath.Join("orders", "events.sql")]
@@ -86,7 +86,7 @@ func TestBuildOnboardWritePlanPreservesMySQLTableOptions(t *testing.T) {
 						"encrypted": "CREATE TABLE encrypted (id int) ENGINE=InnoDB ENCRYPTION='Y'",
 					}},
 				},
-			}, client.PlanExclusions{})
+			}, client.PlanExclusions{}, preservedSettings{})
 			require.NoError(t, err)
 			require.NoError(t, plan.write())
 			for _, table := range []string{"plain", "encrypted"} {
@@ -94,7 +94,7 @@ func TestBuildOnboardWritePlanPreservesMySQLTableOptions(t *testing.T) {
 				require.NoError(t, err)
 				assert.Contains(t, string(content), "\n    `id` int\n)")
 				if table == "encrypted" {
-					assert.Contains(t, string(content), "ENCRYPTION = 'Y'")
+					assert.Contains(t, string(content), "ENCRYPTION='Y'")
 				}
 			}
 		})
@@ -116,7 +116,7 @@ func TestBuildOnboardWritePlanRefusesLossyFormatting(t *testing.T) {
 							"b": "CREATE TABLE b (id int) " + suffix,
 						}},
 					},
-				}, client.PlanExclusions{})
+				}, client.PlanExclusions{}, preservedSettings{})
 				require.ErrorContains(t, err, "namespace app table b")
 				assert.Nil(t, plan)
 				entries, err := os.ReadDir(root)
@@ -143,7 +143,7 @@ func TestBuildOnboardWritePlanReportsAllFormattingFailures(t *testing.T) {
 				"a":    "CREATE TABLE a (id int) /* keep me */",
 			}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.Error(t, err)
 	assert.Nil(t, plan)
 	lines := strings.Split(err.Error(), "\n")
@@ -181,7 +181,7 @@ func TestBuildOnboardWritePlanWritesVitessKeyspaceArtifacts(t *testing.T) {
 				},
 			},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.checkConflicts(false))
 	require.NoError(t, plan.write())
@@ -218,7 +218,7 @@ func TestBuildOnboardWritePlanPreservesExclusions(t *testing.T) {
 		Namespaces: []string{"local_fixtures", "fixtures_$ENV"},
 		Tables:     []string{"flyway_schema_history"},
 		DropTables: []string{"_users_old"},
-	})
+	}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -250,7 +250,7 @@ func TestBuildOnboardWritePlanDoesNotDeclareAWithheldTable(t *testing.T) {
 				"flyway_schema_history": "CREATE TABLE `flyway_schema_history` (`installed_rank` int NOT NULL);\n",
 			}},
 		},
-	}, client.PlanExclusions{Tables: []string{"flyway_schema_history"}})
+	}, client.PlanExclusions{Tables: []string{"flyway_schema_history"}}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -289,7 +289,7 @@ func TestBuildOnboardWritePlanRefusesACaseDifferingEntry(t *testing.T) {
 						tc.live: "CREATE TABLE `" + tc.live + "` (`id` bigint NOT NULL);\n",
 					}},
 				},
-			}, client.PlanExclusions{Tables: []string{tc.entry}})
+			}, client.PlanExclusions{Tables: []string{tc.entry}}, preservedSettings{})
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.entry)
@@ -326,7 +326,7 @@ func TestBuildOnboardWritePlanRefusesToDeclareAListedDrop(t *testing.T) {
 						tc.live: "CREATE TABLE `" + tc.live + "` (`id` bigint NOT NULL);\n",
 					}},
 				},
-			}, client.PlanExclusions{DropTables: []string{"_users_old", tc.entry}})
+			}, client.PlanExclusions{DropTables: []string{"_users_old", tc.entry}}, preservedSettings{})
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "drop_tables entry \""+tc.entry+"\"")
@@ -353,7 +353,7 @@ func TestBuildOnboardWritePlanKeepsAFullyWithheldNamespaceExplicit(t *testing.T)
 				"flyway_schema_history": "CREATE TABLE `flyway_schema_history` (`installed_rank` int NOT NULL);\n",
 			}},
 		},
-	}, client.PlanExclusions{Tables: []string{"flyway_schema_history"}})
+	}, client.PlanExclusions{Tables: []string{"flyway_schema_history"}}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -375,7 +375,7 @@ func TestBuildOnboardWritePlanOmitsEmptyExclusions(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -384,23 +384,26 @@ func TestBuildOnboardWritePlanOmitsEmptyExclusions(t *testing.T) {
 	assert.Equal(t, "database: orders\ntype: mysql\n", string(config))
 }
 
-func TestPreservedExclusions(t *testing.T) {
+func TestPreservedConfig(t *testing.T) {
 	t.Run("missing config is a fresh onboarding", func(t *testing.T) {
-		exclusions, err := preservedExclusions(t.TempDir())
+		exclusions, preserved, err := preservedConfig(t.TempDir())
 		require.NoError(t, err)
 		assert.Equal(t, client.PlanExclusions{}, exclusions)
+		assert.Equal(t, preservedSettings{}, preserved)
 	})
 
 	t.Run("existing config's entries are preserved", func(t *testing.T) {
 		root := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(root, "schemabot.yaml"),
-			[]byte("database: orders\ntype: mysql\nignore_namespaces:\n  - local_fixtures\nignore_tables:\n  - flyway_schema_history\ndrop_tables:\n  - _users_old\n"), 0o644))
+			[]byte("database: orders\ntype: mysql\nprofile: sample\nignore_namespaces:\n  - local_fixtures\nignore_tables:\n  - flyway_schema_history\ndrop_tables:\n  - _users_old\n"), 0o644))
 
-		exclusions, err := preservedExclusions(root)
+		exclusions, preserved, err := preservedConfig(root)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"local_fixtures"}, exclusions.Namespaces)
 		assert.Equal(t, []string{"flyway_schema_history"}, exclusions.Tables)
 		assert.Equal(t, []string{"_users_old"}, exclusions.DropTables)
+		assert.Equal(t, "sample", preserved.Profile)
+		assert.Nil(t, preserved.Agents)
 	})
 
 	t.Run("unreadable config is an error, not a silent drop", func(t *testing.T) {
@@ -408,10 +411,77 @@ func TestPreservedExclusions(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(root, "schemabot.yaml"),
 			[]byte(": not yaml"), 0o644))
 
-		_, err := preservedExclusions(root)
+		_, _, err := preservedConfig(root)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "preserve ignore_namespaces, ignore_tables and drop_tables")
+		assert.Contains(t, err.Error(), "read existing schemabot.yaml to preserve its settings")
 	})
+}
+
+// Re-onboarding a database rewrites its schemabot.yaml with every setting the
+// file had: the CLI profile and the agent policy, with or without conditions.
+// Dropping the policy would loosen what the team set: with no policy, an agent
+// falls back to the default rules instead of applying only where and when the
+// team allowed. A policy without conditions must come back without them, since
+// an empty condition list is a file every reader refuses.
+func TestOnboardKeepsSettingsThroughARewrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  string
+		profile string
+		when    []string
+	}{
+		{
+			name: "policy with conditions and a profile",
+			config: `database: orders
+type: mysql
+profile: sample
+agents:
+  apply:
+    environments:
+      - staging
+    when:
+      - approved
+      - checks_passed
+`,
+			profile: "sample",
+			when:    []string{schema.AgentApplyWhenApproved, schema.AgentApplyWhenChecksPassed},
+		},
+		{
+			name: "policy without conditions",
+			config: `database: orders
+type: mysql
+agents:
+  apply:
+    environments:
+      - staging
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(root, "schemabot.yaml"), []byte(tc.config), 0o644))
+
+			exclusions, preserved, err := preservedConfig(root)
+			require.NoError(t, err)
+			plan, err := buildOnboardWritePlan(root, &apitypes.PullSchemaResponse{
+				Database: "orders",
+				Type:     "mysql",
+				Namespaces: map[string]*apitypes.PulledNamespace{
+					"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (\n  `id` bigint NOT NULL,\n  PRIMARY KEY (`id`)\n)"}},
+				},
+			}, exclusions, preserved)
+			require.NoError(t, err)
+			require.NoError(t, plan.write())
+
+			cfg, err := LoadCLIConfig(root)
+			require.NoError(t, err)
+			assert.Equal(t, tc.profile, cfg.Profile)
+			require.NotNil(t, cfg.Agents)
+			require.NotNil(t, cfg.Agents.Apply)
+			assert.Equal(t, []string{"staging"}, cfg.Agents.Apply.Environments)
+			assert.Equal(t, tc.when, cfg.Agents.Apply.When)
+		})
+	}
 }
 
 func TestOnboardPullNamespacesUseConcreteLiveNamespaces(t *testing.T) {
@@ -516,7 +586,7 @@ func TestVerifyOnboardPlan_SaysItReadsTheRollout(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
 		},
-	}, client.PlanExclusions{Tables: []string{"flyway_schema_history"}, DropTables: []string{"_users_old"}})
+	}, client.PlanExclusions{Tables: []string{"flyway_schema_history"}, DropTables: []string{"_users_old"}}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -537,7 +607,7 @@ func TestOnboardWritePlanRefusesExistingFilesWithoutForce(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 
 	err = plan.checkConflicts(false)
@@ -556,7 +626,7 @@ func TestBuildOnboardWritePlanRejectsUnsafeResponsePaths(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"orders": {Tables: map[string]string{"../users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "table")
 }
@@ -598,7 +668,7 @@ func TestBuildOnboardWritePlanRejectsInvalidPullResponse(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			plan, err := buildOnboardWritePlan(tt.schemaRoot, tt.resp, client.PlanExclusions{})
+			plan, err := buildOnboardWritePlan(tt.schemaRoot, tt.resp, client.PlanExclusions{}, preservedSettings{})
 			require.Error(t, err)
 			assert.Nil(t, plan)
 			assert.Contains(t, err.Error(), tt.want)
@@ -699,13 +769,13 @@ func TestValidateOnboardPlanResult_VerifiesEveryRolloutMember(t *testing.T) {
 		Independent: true,
 		Groups:      []*apitypes.PlanMemberGroupResponse{{Primary: true, Members: []string{"orders-001", "orders-003"}}},
 		Attention: []*apitypes.PlanMemberAttentionResponse{{
-			Member: "orders-002", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned; see server logs for the cause, then plan again",
+			Member: "orders-002", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned. See server logs for the cause, then plan again",
 		}},
 	}}
 	err = validateOnboardPlanResult(unplanned, "orders", "production")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "1 of 3 rollout members could not be verified")
-	assert.Contains(t, err.Error(), "orders-002: could not be planned; see server logs for the cause, then plan again")
+	assert.Contains(t, err.Error(), "orders-002: could not be planned. See server logs for the cause, then plan again")
 }
 
 func TestDescribeOnboardPlanChangesIncludesVSchemaAndClampsDDL(t *testing.T) {
@@ -754,7 +824,7 @@ func TestDescribeOnboardPlanChangesNamesGeneratedVSchemaChangeByItsDDL(t *testin
 			},
 		},
 	})
-	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}, lines)
+	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`));"}, lines)
 }
 
 // A keyspace that still plans a table and is finalized afterward is named by
@@ -769,7 +839,7 @@ func TestDescribeOnboardPlanChangesNamesOnlyTheTableOfAFinalizedKeyspace(t *test
 			},
 		},
 	})
-	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}, lines)
+	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`));"}, lines)
 }
 
 // A keyspace on its only shard carries its DDL on that shard. It is named by
@@ -783,7 +853,7 @@ func TestDescribeOnboardPlanChangesNamesAShardCarriedTableOfAFinalizedKeyspace(t
 			{TableName: "refunds", ChangeType: "alter", DDL: "ALTER TABLE `refunds` ADD COLUMN `note` text"},
 		}}},
 	})
-	assert.Equal(t, []string{"payments/refunds (alter): ALTER TABLE `refunds` ADD COLUMN `note` text"}, lines)
+	assert.Equal(t, []string{"payments/refunds (alter): ALTER TABLE `refunds` ADD COLUMN `note` text;"}, lines)
 }
 
 // A leftover schema file for a table that no longer exists in the target is
@@ -800,7 +870,7 @@ func TestOnboardWritePlanStrayFiles(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 
 	// Namespace directory absent (dry run before any write): nothing to scan.
@@ -848,12 +918,12 @@ func TestOnboardWritePlanSeparatesAWithheldTablesLeftoverFile(t *testing.T) {
 			}},
 		},
 	}
-	before, err := buildOnboardWritePlan(root, pulled, client.PlanExclusions{})
+	before, err := buildOnboardWritePlan(root, pulled, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, before.write())
 	require.FileExists(t, filepath.Join(root, "orders", "flyway_schema_history.sql"))
 
-	after, err := buildOnboardWritePlan(root, pulled, client.PlanExclusions{Tables: []string{"flyway_schema_history"}})
+	after, err := buildOnboardWritePlan(root, pulled, client.PlanExclusions{Tables: []string{"flyway_schema_history"}}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, after.write())
 
@@ -879,7 +949,7 @@ func TestBuildOnboardWritePlanRecordsWhatItWithheld(t *testing.T) {
 				"flyway_schema_history": "CREATE TABLE `flyway_schema_history` (`installed_rank` int NOT NULL);\n",
 			}},
 		},
-	}, client.PlanExclusions{Tables: []string{"flyway_schema_history", "legacy_audit_log"}})
+	}, client.PlanExclusions{Tables: []string{"flyway_schema_history", "legacy_audit_log"}}, preservedSettings{})
 	require.NoError(t, err)
 
 	require.Len(t, plan.withheld, 1)
@@ -913,7 +983,7 @@ func TestBuildOnboardWritePlanPreservesAndHonorsPatternEntries(t *testing.T) {
 				"relay_17_feed": "CREATE TABLE `relay_17_feed` (`id` bigint NOT NULL);\n",
 			}},
 		},
-	}, client.PlanExclusions{Tables: []string{pattern}})
+	}, client.PlanExclusions{Tables: []string{pattern}}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -940,7 +1010,7 @@ func TestOnboardWritePlanStrayFilesFlagsVSchemaForVitess(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -973,7 +1043,7 @@ func TestBuildOnboardWritePlanPostgres(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"public": {Tables: map[string]string{"Order": ddl}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 	config, err := os.ReadFile(filepath.Join(root, "schemabot.yaml"))
@@ -993,7 +1063,7 @@ func TestBuildOnboardWritePlanPostgresPreservesRowSecurity(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"public": {Tables: map[string]string{"documents": definition}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -1005,7 +1075,7 @@ func TestBuildOnboardWritePlanPostgresPreservesRowSecurity(t *testing.T) {
 func TestBuildOnboardWritePlanEmptyNamespace(t *testing.T) {
 	for _, engine := range []string{"mysql", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			plan, err := buildOnboardWritePlan(t.TempDir(), &apitypes.PullSchemaResponse{Database: "app", Type: engine, Namespaces: map[string]*apitypes.PulledNamespace{"app": {Tables: map[string]string{}}}}, client.PlanExclusions{})
+			plan, err := buildOnboardWritePlan(t.TempDir(), &apitypes.PullSchemaResponse{Database: "app", Type: engine, Namespaces: map[string]*apitypes.PulledNamespace{"app": {Tables: map[string]string{}}}}, client.PlanExclusions{}, preservedSettings{})
 			require.NoError(t, err)
 			require.NoError(t, plan.write())
 			require.Equal(t, "-- This namespace is empty. Add CREATE TABLE declarations here.\n", plan.files[filepath.Join("app", "schema.sql")])
@@ -1018,11 +1088,11 @@ func TestOnboardRetainsEmptyNamespacesAndRejectsCaseCollisions(t *testing.T) {
 		"public": {Tables: map[string]string{}}, "billing": {Tables: map[string]string{"orders": "CREATE TABLE orders (id bigint);"}},
 	}}
 	root := t.TempDir()
-	plan, err := buildOnboardWritePlan(root, response, client.PlanExclusions{})
+	plan, err := buildOnboardWritePlan(root, response, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.Contains(t, plan.files, filepath.Join("public", "schema.sql"))
 	response.Namespaces["billing"].Tables["Orders"] = "CREATE TABLE \"Orders\" (id bigint);"
-	_, err = buildOnboardWritePlan(root, response, client.PlanExclusions{})
+	_, err = buildOnboardWritePlan(root, response, client.PlanExclusions{}, preservedSettings{})
 	require.ErrorContains(t, err, "case-insensitive filesystem")
 }
 
@@ -1036,7 +1106,7 @@ func TestOnboardConfigYAML_ExclusionsRoundTripThroughQuoting(t *testing.T) {
 		Tables:     []string{"#audit", "flyway_schema_history", "yes"},
 	}
 
-	out, err := onboardConfigYAML("testapp", "mysql", exclusions)
+	out, err := onboardConfigYAML("testapp", "mysql", exclusions, preservedSettings{})
 	require.NoError(t, err)
 
 	dir := t.TempDir()
@@ -1054,7 +1124,7 @@ func TestOnboardConfigYAML_ExclusionsRoundTripThroughQuoting(t *testing.T) {
 func TestOnboardConfigYAML_OrdinaryNamesStayUnquoted(t *testing.T) {
 	out, err := onboardConfigYAML("testapp", "mysql", client.PlanExclusions{
 		Tables: []string{"flyway_schema_history"},
-	})
+	}, preservedSettings{})
 	require.NoError(t, err)
 	assert.Contains(t, out, "ignore_tables:\n  - flyway_schema_history\n")
 }
@@ -1062,7 +1132,7 @@ func TestOnboardConfigYAML_OrdinaryNamesStayUnquoted(t *testing.T) {
 // An empty exclusion list is omitted: a bare key reads as a configured
 // exclusion of nothing rather than as no configuration at all.
 func TestOnboardConfigYAML_EmptyExclusionsOmitTheirKeys(t *testing.T) {
-	out, err := onboardConfigYAML("testapp", "mysql", client.PlanExclusions{})
+	out, err := onboardConfigYAML("testapp", "mysql", client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	assert.Equal(t, "database: testapp\ntype: mysql\n", out)
 }
@@ -1083,7 +1153,7 @@ func TestBuildOnboardWritePlanWritesIntoSymlinkedEnvironmentRoot(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"orders_001": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -1113,7 +1183,7 @@ func TestBuildOnboardWritePlanWritesThroughEnvironmentNamespaceSymlinks(t *testi
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"app_{env}": {Tables: map[string]string{"items": "CREATE TABLE `items` (`id` bigint NOT NULL);\n"}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -1156,13 +1226,13 @@ func TestBuildOnboardWritePlanRefusesNamespaceNamedForTheEnvironment(t *testing.
 	}
 	root := filepath.Join(t.TempDir(), "app")
 
-	_, err := buildOnboardWritePlan(root, pulled, client.PlanExclusions{})
+	_, err := buildOnboardWritePlan(root, pulled, client.PlanExclusions{}, preservedSettings{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `namespace "staging" has the name of environment "staging"`)
 	assert.NoDirExists(t, root, "nothing is written")
 
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "staging"), 0o755))
-	plan, err := buildOnboardWritePlan(root, pulled, client.PlanExclusions{})
+	plan, err := buildOnboardWritePlan(root, pulled, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{
 		filepath.Join(root, "schemabot.yaml"),
@@ -1192,7 +1262,7 @@ func TestBuildOnboardWritePlanChecksNamespacesSharingADirectory(t *testing.T) {
 		plan, err := buildOnboardWritePlan(root, &apitypes.PullSchemaResponse{
 			Database: "app", Type: "mysql", Environment: "staging",
 			Namespaces: map[string]*apitypes.PulledNamespace{"app_{env}": {Tables: items}, "app_1_{env}": {Tables: items}},
-		}, client.PlanExclusions{})
+		}, client.PlanExclusions{}, preservedSettings{})
 		require.NoError(t, err)
 		require.NoError(t, plan.write())
 		assertOnboardedFilesArePlanned(t, root, "staging", map[string]map[string]string{
@@ -1209,7 +1279,7 @@ func TestBuildOnboardWritePlanChecksNamespacesSharingADirectory(t *testing.T) {
 				"app_{env}":   {Tables: items},
 				"app_1_{env}": {Tables: map[string]string{"items": "CREATE TABLE `items` (`id` bigint NOT NULL, `note` text);\n"}},
 			},
-		}, client.PlanExclusions{})
+		}, client.PlanExclusions{}, preservedSettings{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "are the same directory")
 		assert.Contains(t, err.Error(), "the pulled schemas of their namespaces differ")
@@ -1234,7 +1304,7 @@ func TestBuildOnboardWritePlanWithholdsSkippedTables(t *testing.T) {
 				},
 			},
 		},
-	}, client.PlanExclusions{Tables: []string{"flyway_schema_history"}})
+	}, client.PlanExclusions{Tables: []string{"flyway_schema_history"}}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -1265,7 +1335,7 @@ func TestBuildOnboardWritePlanRefusesASkippedTableThatReadsAsAPattern(t *testing
 				SkippedTables: []apitypes.SkippedTable{{Table: "/tmp/", Reason: "unlogged tables cannot be rendered as a desired schema"}},
 			},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.ErrorContains(t, err, "onboarding refused; no files were written")
 	require.ErrorContains(t, err, `namespace "public" (unlogged tables cannot be rendered as a desired schema)`)
 	require.ErrorContains(t, err, "ignore_tables would read its name as a pattern")
@@ -1287,7 +1357,7 @@ func TestBuildOnboardWritePlanRefusesASkippedTableIgnoreTablesCannotName(t *test
 						SkippedTables: []apitypes.SkippedTable{{Table: name, Reason: "unlogged tables cannot be rendered as a desired schema"}},
 					},
 				},
-			}, client.PlanExclusions{})
+			}, client.PlanExclusions{}, preservedSettings{})
 			require.ErrorContains(t, err, "onboarding refused; no files were written")
 			require.ErrorContains(t, err, "ignore_tables cannot name it")
 			assert.NoFileExists(t, filepath.Join(root, "schemabot.yaml"))
@@ -1309,7 +1379,7 @@ func TestOnboardWritePlanSeparatesASkippedTablesLeftoverFile(t *testing.T) {
 				"accounts": "CREATE TABLE accounts (id bigint PRIMARY KEY);\n",
 			}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, before.write())
 
@@ -1321,7 +1391,7 @@ func TestOnboardWritePlanSeparatesASkippedTablesLeftoverFile(t *testing.T) {
 				SkippedTables: []apitypes.SkippedTable{{Table: "accounts", Reason: "schema files cannot describe its table inheritance"}},
 			},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, after.write())
 
@@ -1347,7 +1417,7 @@ func TestBuildOnboardWritePlanWritesPostgresEnumTypeFiles(t *testing.T) {
 				EnumTypes: map[string]string{"order_status": "CREATE TYPE order_status AS ENUM ('pending', 'shipped');\n"},
 			},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -1369,7 +1439,7 @@ func TestBuildOnboardWritePlanWritesAnEnumOnlyNamespace(t *testing.T) {
 		Namespaces: map[string]*apitypes.PulledNamespace{
 			"public": {EnumTypes: map[string]string{"mood": "CREATE TYPE mood AS ENUM ('happy', 'sad');\n"}},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.NoError(t, err)
 	require.NoError(t, plan.write())
 
@@ -1393,7 +1463,7 @@ func TestBuildOnboardWritePlanRefusesAnEnumTypeCollidingWithATable(t *testing.T)
 				EnumTypes: map[string]string{"status": "CREATE TYPE status AS ENUM ('on', 'off');\n"},
 			},
 		},
-	}, client.PlanExclusions{})
+	}, client.PlanExclusions{}, preservedSettings{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "table or enum type in public")
 	assert.NoDirExists(t, filepath.Join(root, "public"))
