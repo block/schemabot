@@ -604,6 +604,16 @@ func (f *EnvironmentFreeze) InEffectAt(t time.Time) bool {
 	return f.EndsAt == nil || t.Before(*f.EndsAt)
 }
 
+// EndedAt reports whether the freeze's window closed at its planned end by t
+// with nobody lifting it. Before its start a planned freeze is not in effect
+// either, so only this tells the two apart.
+func (f *EnvironmentFreeze) EndedAt(t time.Time) bool {
+	if f == nil || f.LiftedAt != nil {
+		return false
+	}
+	return f.EndsAt != nil && !t.Before(*f.EndsAt)
+}
+
 // Covers reports whether a change to database in deployment falls inside the
 // freeze's scope. Deployment and database are compared in canonical form.
 func (f *EnvironmentFreeze) Covers(deployment, database string) bool {

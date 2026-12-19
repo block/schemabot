@@ -137,6 +137,10 @@ func previewCommentAllOutput() {
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
 		{"ROLLOUT PLANS (200 TARGETS, ONE ROW EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutTargetRows()) }},
 		{"ROLLOUT PLANS (40 TARGETS, EACH UNDER ITS OWN SCHEMA)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutOwnSchemas()) }},
+		{"ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)", planShapePreview("ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)")},
+		{"ROLLOUT PLANS (ONE SCHEMA PER TARGET)", planShapePreview("ROLLOUT PLANS (ONE SCHEMA PER TARGET)")},
+		{"ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)", planShapePreview("ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)")},
+		{"ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)", planShapePreview("ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)")},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
 		}},
@@ -332,6 +336,10 @@ func previewCommentPlanAllOutput() {
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
 		{"ROLLOUT PLANS (200 TARGETS, ONE ROW EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutTargetRows()) }},
 		{"ROLLOUT PLANS (40 TARGETS, EACH UNDER ITS OWN SCHEMA)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutOwnSchemas()) }},
+		{"ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)", planShapePreview("ROLLOUT PLANS (SEVERAL SCHEMAS ON ONE TARGET)")},
+		{"ROLLOUT PLANS (ONE SCHEMA PER TARGET)", planShapePreview("ROLLOUT PLANS (ONE SCHEMA PER TARGET)")},
+		{"ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)", planShapePreview("ROLLOUT PLANS (SHARDED SCHEMAS, FINDINGS ON SOME TARGETS)")},
+		{"ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)", planShapePreview("ROLLOUT PLANS (GROUPS THAT SHARE MOST STATEMENTS)")},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
 		}},
@@ -735,5 +743,19 @@ func printSections(sections []struct {
 		fmt.Println("---", s.name, strings.Repeat("-", dashes))
 		fmt.Println()
 		s.fn()
+	}
+}
+
+// planShapePreview prints the PR comment for the plan shape with the given
+// title, rendered from a plan the server's own rollup built.
+func planShapePreview(title string) func() {
+	return func() {
+		for _, shape := range webhook.PlanShapes() {
+			if shape.Title == title {
+				fmt.Print(webhook.PreviewPlanShape(shape))
+				return
+			}
+		}
+		fmt.Printf("no plan shape is titled %q\n", title)
 	}
 }

@@ -1586,17 +1586,63 @@ func (r *PlanResponse) RolloutHasChanges() bool {
 func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 	var result []UnsafeChange
 	seen := make(map[string]bool)
-	for _, plan := range r.MemberPlans() {
+	// A change listed once across groups holds in namespaces of several
+	// groups' plans, so it is counted against every namespace the rollout
+	// changes a table in, not against one group's.
+	namespaces := make(map[string]bool)
+	rollout := r.WholeRollout()
+	for i, plan := range r.MemberPlans() {
+		var group *PlanMemberGroupResponse
+		if rollout != nil && i < len(rollout.Groups) {
+			group = rollout.Groups[i]
+		}
+		groupNamespaces := make(map[string]bool)
+		plan.addNamespacesWithTableChanges(groupNamespaces)
+		for namespace := range groupNamespaces {
+			for _, own := range group.membersOwnNamespaces(namespace) {
+				namespaces[own] = true
+			}
+		}
 		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
-			key := strings.Join([]string{namespace, c.Table, c.DDL, c.Reason}, "\x00")
-			if seen[key] {
+			if c.ChangeType == VSchemaChangeType {
+				// A VSchema change's Table already names its keyspace, so it
+				// carries no namespace of its own and no schema count.
+				key := strings.Join([]string{c.Table, c.DDL, c.Reason}, "\x00")
+				if !seen[key] {
+					seen[key] = true
+					result = append(result, c)
+				}
 				return
 			}
-			seen[key] = true
-			result = append(result, c)
+			for _, own := range group.membersOwnNamespaces(namespace) {
+				key := strings.Join([]string{own, c.Table, c.DDL, c.Reason}, "\x00")
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				c.Namespace = own
+				result = append(result, c)
+			}
 		})
 	}
+	for i := range result {
+		if result[i].ChangeType != VSchemaChangeType {
+			result[i].PlanNamespaces = len(namespaces)
+		}
+	}
 	return result
+}
+
+// membersOwnNamespaces is the namespaces a group's change in namespace holds
+// in on its members. A group whose members hold its plan under schemas of
+// their own names its changes in its first member's schema, so a change there
+// holds in each member's own schema. Any other namespace, or a group without
+// per-member schemas, is the namespace itself.
+func (g *PlanMemberGroupResponse) membersOwnNamespaces(namespace string) []string {
+	if g == nil || len(g.MemberNamespaces) != len(g.Members) || len(g.MemberNamespaces) == 0 || namespace != g.MemberNamespaces[0] {
+		return []string{namespace}
+	}
+	return slices.Compact(slices.Sorted(slices.Values(g.MemberNamespaces)))
 }
 
 // RollbackKeptChange is one change of a rolled-back apply that the rollback
@@ -2007,6 +2053,13 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 // in, from either the namespace or the per-shard view.
 func (r *PlanResponse) NamespacesWithTableChanges() int {
 	namespaces := make(map[string]bool)
+	r.addNamespacesWithTableChanges(namespaces)
+	return len(namespaces)
+}
+
+// addNamespacesWithTableChanges adds to namespaces each namespace the plan
+// changes a table in.
+func (r *PlanResponse) addNamespacesWithTableChanges(namespaces map[string]bool) {
 	for _, sc := range r.Changes {
 		if sc != nil && len(sc.TableChanges) > 0 {
 			namespaces[sc.Namespace] = true
@@ -2017,7 +2070,6 @@ func (r *PlanResponse) NamespacesWithTableChanges() int {
 			namespaces[sp.Namespace] = true
 		}
 	}
-	return len(namespaces)
 }
 
 // HasBlockedChanges reports whether any planned change carries the blocked

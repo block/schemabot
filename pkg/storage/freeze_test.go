@@ -34,6 +34,31 @@ func TestEnvironmentFreezeInEffectAt(t *testing.T) {
 	}
 }
 
+func TestEnvironmentFreezeEndedAt(t *testing.T) {
+	start := time.Date(2026, 11, 25, 8, 0, 0, 0, time.UTC)
+	end := start.Add(5 * 24 * time.Hour)
+	lifted := start.Add(time.Hour)
+
+	tests := []struct {
+		name   string
+		freeze *EnvironmentFreeze
+		at     time.Time
+		want   bool
+	}{
+		{name: "nil", freeze: nil, at: end, want: false},
+		{name: "before start", freeze: &EnvironmentFreeze{StartsAt: start, EndsAt: &end}, at: start.Add(-time.Second), want: false},
+		{name: "inside window", freeze: &EnvironmentFreeze{StartsAt: start, EndsAt: &end}, at: start.Add(time.Hour), want: false},
+		{name: "at end", freeze: &EnvironmentFreeze{StartsAt: start, EndsAt: &end}, at: end, want: true},
+		{name: "open-ended", freeze: &EnvironmentFreeze{StartsAt: start}, at: start.Add(365 * 24 * time.Hour), want: false},
+		{name: "lifted", freeze: &EnvironmentFreeze{StartsAt: start, EndsAt: &end, LiftedAt: &lifted}, at: end.Add(time.Hour), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.freeze.EndedAt(tt.at))
+		})
+	}
+}
+
 func TestEnvironmentFreezeCovers(t *testing.T) {
 	whole := &EnvironmentFreeze{}
 	assert.True(t, whole.Covers("cash", "orders"), "an empty scope covers the whole environment")

@@ -873,7 +873,7 @@ func TestCutoverCmdOnACompleteSchemaChangeDropsTerminalEscapes(t *testing.T) {
 	require.NoError(t, runErr)
 	assert.Empty(t, *requests, "a complete schema change is not sent a cutover")
 	assert.Equal(t, "✓ Schema change already complete\nTables:\n"+
-		"  orders"+cleaned+": ALTER TABLE `orders` ADD COLUMN `note` text COMMENT 'x"+cleaned+"'\n", out)
+		"  orders"+cleaned+":\n    ALTER TABLE `orders` ADD COLUMN `note` text COMMENT 'x"+cleaned+"';\n", out)
 }
 
 // Only a stopped schema change, or one waiting for its deploy, can be started.

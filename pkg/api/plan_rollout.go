@@ -373,17 +373,9 @@ func (m *rolloutLintMerge) finding(v *ternv1.LintViolation, namespace string) in
 	if i >= 0 {
 		return i
 	}
-	m.findings = append(m.findings, &apitypes.LintViolationResponse{
-		Message:    v.GetMessage(),
-		Table:      v.GetTable(),
-		Column:     v.GetColumn(),
-		Linter:     v.GetLinter(),
-		Severity:   v.GetSeverity(),
-		FixType:    v.GetFixType(),
-		Suggestion: v.GetSuggestion(),
-		Context:    v.GetContext(),
-		Namespace:  namespace,
-	})
+	f := lintViolationResponseFromProto(v)
+	f.Namespace = namespace
+	m.findings = append(m.findings, f)
 	m.raisers = append(m.raisers, nil)
 	return len(m.findings) - 1
 }

@@ -94,7 +94,7 @@ func TestBuildOnboardWritePlanPreservesMySQLTableOptions(t *testing.T) {
 				require.NoError(t, err)
 				assert.Contains(t, string(content), "\n    `id` int\n)")
 				if table == "encrypted" {
-					assert.Contains(t, string(content), "ENCRYPTION = 'Y'")
+					assert.Contains(t, string(content), "ENCRYPTION='Y'")
 				}
 			}
 		})
@@ -824,7 +824,7 @@ func TestDescribeOnboardPlanChangesNamesGeneratedVSchemaChangeByItsDDL(t *testin
 			},
 		},
 	})
-	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}, lines)
+	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`));"}, lines)
 }
 
 // A keyspace that still plans a table and is finalized afterward is named by
@@ -839,7 +839,7 @@ func TestDescribeOnboardPlanChangesNamesOnlyTheTableOfAFinalizedKeyspace(t *test
 			},
 		},
 	})
-	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}, lines)
+	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`));"}, lines)
 }
 
 // A keyspace on its only shard carries its DDL on that shard. It is named by
@@ -853,7 +853,7 @@ func TestDescribeOnboardPlanChangesNamesAShardCarriedTableOfAFinalizedKeyspace(t
 			{TableName: "refunds", ChangeType: "alter", DDL: "ALTER TABLE `refunds` ADD COLUMN `note` text"},
 		}}},
 	})
-	assert.Equal(t, []string{"payments/refunds (alter): ALTER TABLE `refunds` ADD COLUMN `note` text"}, lines)
+	assert.Equal(t, []string{"payments/refunds (alter): ALTER TABLE `refunds` ADD COLUMN `note` text;"}, lines)
 }
 
 // A leftover schema file for a table that no longer exists in the target is

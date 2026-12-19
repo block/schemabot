@@ -288,6 +288,28 @@ func TestFreezeShowCmdPrintsDetail(t *testing.T) {
 	assert.Contains(t, out, "External:  INC-42\n")
 }
 
+// An on-call engineer checks whether a planned freeze is over before applying
+// a hotfix. The heading says so in words, so they need not compare the window
+// against the clock: the same freeze reads (planned) before its window and
+// (planned, ended) once the server says its window has passed.
+func TestFreezeShowCmdSaysWhenAPlannedFreezeHasEnded(t *testing.T) {
+	f := freezeFixture()
+	f.Kind, f.InEffect, f.EndsAt = "planned", false, &freezeEnd
+	show := func(ended bool) string {
+		f.Ended = ended
+		api := &freezeAPI{status: http.StatusOK, reply: f}
+		out, err := runFreezeCmd(api.start(t), (&FreezeShowCmd{ID: "freeze-abc"}).Run)
+		require.NoError(t, err)
+		return out
+	}
+
+	before, after := show(false), show(true)
+
+	assert.Contains(t, before, "Freeze freeze-abc  production (planned)\n")
+	assert.Contains(t, after, "Freeze freeze-abc  production (planned, ended)\n")
+	assert.Contains(t, after, "Window:    2026-11-21T10:00:00Z until 2026-11-22T10:00:00Z\n")
+}
+
 func TestFreezeApproveCmdPrintsTheApproval(t *testing.T) {
 	approved := overrideFixture()
 	api := &freezeAPI{status: http.StatusOK, reply: approved}

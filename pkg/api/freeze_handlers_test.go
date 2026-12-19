@@ -466,6 +466,34 @@ func TestFreezeListLabelsByTheSnapshotClock(t *testing.T) {
 	assert.Empty(t, list.Recent, "a freeze in effect is not also listed as ended")
 }
 
+// A planned freeze whose window has passed reads as ended, by the same
+// database clock that says it is no longer in effect, both on its own and in
+// the list's recent group. Before its start it is neither.
+func TestFreezeEndedByTheDatabaseClock(t *testing.T) {
+	service, mux := newFreezeTestService(t, freezeConfig())
+	w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes",
+		`{"environment":"staging","kind":"planned","starts_at":"2026-11-20T12:30:00Z","ends_at":"2026-11-20T14:00:00Z","reason":"deploy window"}`)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	planned := decodeFreeze(t, w)
+	assert.False(t, planned.Ended, "a freeze before its start has not ended")
+
+	service.storage.Freezes().(*memoryFreezeStore).clock = clock.NewFake(freezeTestNow.Add(3 * time.Hour))
+
+	w = doFreezeRequest(t, mux, freezeOperator, http.MethodGet, "/api/freezes/"+planned.ID, "")
+	require.Equal(t, http.StatusOK, w.Code)
+	got := decodeFreeze(t, w)
+	assert.False(t, got.InEffect)
+	assert.True(t, got.Ended)
+
+	w = doFreezeRequest(t, mux, freezeOperator, http.MethodGet, "/api/freezes", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	var list apitypes.FreezeListResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
+	require.Len(t, list.Recent, 1)
+	assert.Equal(t, planned.ID, list.Recent[0].ID)
+	assert.True(t, list.Recent[0].Ended)
+}
+
 func TestServerConfig_ValidateFreeze(t *testing.T) {
 	require.NoError(t, freezeConfig().Validate())
 

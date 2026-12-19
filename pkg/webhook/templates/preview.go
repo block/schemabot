@@ -1568,7 +1568,9 @@ func planRolloutTargetRowsData(total int) PlanCommentData {
 		return []KeyspaceChangeData{{
 			Keyspace: fmt.Sprintf("shop_%03d", n),
 			Statements: []string{
-				"CREATE TABLE `refunds` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `order_id` bigint unsigned NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+				// Each target's statements differ, so no statement is shared
+				// across targets and the rollout keeps a plan per target.
+				fmt.Sprintf("CREATE TABLE `refunds` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `order_id` bigint unsigned NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='refunds for shop %03d';", n),
 				fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`;", n),
 			},
 		}}
