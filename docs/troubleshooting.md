@@ -337,8 +337,8 @@ reads as passing. The usual causes are:
    rulesets or branch protection, and only when stuck checks block urgent
    work or many PRs. While it is off, a schema change PR can merge without
    being applied, and that database differs from git until someone applies
-   it. Write down which repositories lost which check, and restore exactly
-   those once the backfill succeeds.
+   it. Once the backfill succeeds, turn the check back on in every
+   repository where you turned it off.
 
 A single blocked PR needs no operator. See
 [If the check is stuck](pre-merge-workflow.md#if-the-check-is-stuck).
