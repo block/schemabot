@@ -129,4 +129,4 @@ replace github.com/block/schemabot => ../..
 
 // Mirror the parent module's replace directives; replaces do not propagate
 // across module boundaries.
-replace vitess.io/vitess => github.com/block/vitess v0.0.0-20261127151041-736af1367a3e
+replace vitess.io/vitess => github.com/block/vitess v0.24.6
