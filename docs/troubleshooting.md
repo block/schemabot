@@ -75,25 +75,61 @@ explains each disposition.
 
 ## Intervene in a running apply
 
-Use the gentlest command that does the job:
+Use this when a change needs an operator: someone asked for help, an alert
+fired, or you are watching a risky change land.
+
+### Find it and read its state
+
+```bash
+schemabot status -e <environment> --last 1d     # every apply in the window, newest first
+schemabot status <apply-id> -e <environment>    # one apply in detail
+```
+
+`status` shows each apply's ID, database, state and progress. The states you
+act on are `running`, `waiting_for_cutover`, `stopped`, and the end states
+`completed`, `failed` and `cancelled`. The
+[state reference](apply-lifecycle.md#state-reference) lists them all.
+
+### Watch it
+
+```bash
+schemabot progress <apply-id> -e <environment>   # refreshes until the apply ends
+schemabot logs <apply-id> -e <environment>       # what SchemaBot did: dispatch and state changes
+```
+
+With a remote data plane, `schemabot logs <apply-id> --deployment <deployment>`
+shows the engine's own output. The control plane's log names the deployment
+on the line where it dispatched the apply
+([read the logs](cli.md#read-the-logs)).
+
+Flat progress does not mean stuck. A throttled copy waits on purpose, and
+the engine log says why; see
+[Check that it is not just slow or paused](#check-that-it-is-not-just-slow-or-paused).
+
+### Act on it, gentlest first
 
 | The change is | Run | What happens |
 |---|---|---|
 | Straining the database, or misbehaving | `stop`, and later `start` | Pauses at a checkpoint and resumes from it, on engines that support it |
-| Copied and waiting for the swap | `cutover` | Runs the deferred cutover |
-| Wrong or dangerous | `cancel` | Ends the apply for good and throws the copy away |
+| Copied and waiting for the swap | `cutover`, when its owner is ready | Runs the deferred cutover |
+| Wrong or dangerous | `cancel` | Ends the apply for good and throws the copy away. It cannot be resumed |
 | Completed, but must be undone | `revert` on Vitess while its revert window is open, otherwise `rollback` | Undoes the change. See [Roll back a schema change](rollback.md) |
 
-- **Stop before you cancel.** A stop takes effect quickly and keeps the
-  checkpoint, so nothing is lost if the change turns out to be fine.
-- **Run each command from the CLI or as a PR comment.** Name the apply and
-  its environment either way, as in `schemabot stop <apply-id> -e <environment>`.
-  Comment on the PR that started the change when its owner should see the
-  action in the PR's timeline.
+Each command takes the apply and its environment, as in
+`schemabot stop <apply-id> -e <environment>`.
+
+- **Stop first, and stop before you cancel.** A stop takes effect quickly,
+  keeps its checkpoint, and resumes where it left off, so nothing is lost if
+  the change turns out to be fine. A cancel throws the copy away.
+- **Use the PR or the CLI.** Every command also works as a comment on the PR
+  that started the change. Comment there when the change's owner should see
+  the action in the PR's timeline. Use the CLI when you are handling many
+  changes, or the PR is not at hand.
 - **Confirm that the command took effect.** A command is only a request.
   Once SchemaBot acts on it, `schemabot status <apply-id>` shows the new
   state, and a new progress comment appears at the bottom of the PR
   ([UX-1](invariants.md#ux-1-an-operators-command-shows-its-effect-at-the-bottom-of-the-pr)).
+  If nothing changes, see [An apply is stuck](#an-apply-is-stuck).
 
 The [engine capability matrix](engines.md) lists the commands each engine
 supports, and
