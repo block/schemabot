@@ -149,7 +149,7 @@ func writeRefusingFreezes(b *strings.Builder, freezes []RefusingFreeze) {
 // requests at once.
 func writeRefusalNextSteps(b *strings.Builder, data ChangeGateRefusalData) {
 	b.WriteString("### What you can do\n\n")
-	fmt.Fprintf(b, "- **Wait for %s to end**, then %s.\n", theFreezes(len(data.Freezes)), "run the same command again")
+	fmt.Fprintf(b, "- **Wait for %s to end**, then run the same command again.\n", theFreezes(len(data.Freezes)))
 	// The CLI always names --override, because an API request can be
 	// approved through the API. A pull request's request can be approved only
 	// from the pull request, by a member of an approver team, so with no team
@@ -190,7 +190,7 @@ func writeOverrideRequested(b *strings.Builder, data ChangeGateRefusalData, requ
 	// steps would send the reader to wait on nobody.
 	if len(data.Approvers) == 0 {
 		fmt.Fprintf(b, "SchemaBot recorded override request %s, but no team can approve an override from a pull request, so nobody can approve it here. "+
-			"Wait for %s to end, then %s.\n", ui.CodeSpan(request.ID), theFreezes(len(data.Freezes)), "run the same command again")
+			"Wait for %s to end, then run the same command again.\n", ui.CodeSpan(request.ID), theFreezes(len(data.Freezes)))
 		return
 	}
 	fmt.Fprintf(b, "Override request %s is waiting for a freeze approver.\n\n", ui.CodeSpan(request.ID))

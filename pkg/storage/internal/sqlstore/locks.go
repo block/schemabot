@@ -249,6 +249,27 @@ func samePendingConfirmation(lock, stored *storage.Lock) bool {
 		slices.EqualFunc(lock.DisclosedCopies, stored.DisclosedCopies, storage.DisclosedCopy.Equal)
 }
 
+// repinObservedRow re-pins the lock row the caller observed, named by
+// lock.ID, and nothing else. The caller holds that row, so a lock released
+// since, by an unlock or a merge, is an intent change and is never re-created:
+// re-creating it would undo the release.
+func (s *lockStore) repinObservedRow(ctx context.Context, lock, existing *storage.Lock, observedPendingPlanID *string) error {
+	if existing == nil {
+		return storage.ErrLockIntentChanged
+	}
+	if existing.Owner != lock.Owner {
+		return storage.ErrLockHeld
+	}
+	if existing.ID != lock.ID {
+		return storage.ErrLockIntentChanged
+	}
+	err := s.refreshPendingConfirmation(ctx, lock, existing, observedPendingPlanID)
+	if errors.Is(err, storage.ErrLockNotFound) {
+		return storage.ErrLockIntentChanged
+	}
+	return err
+}
+
 // refreshPendingConfirmation overwrites the stored confirmation plan reference,
 // and the disclosure record that describes it, when the caller supplied a new
 // plan (an apply re-run posts a new confirmation plan) or the same plan with
@@ -271,27 +292,6 @@ func samePendingConfirmation(lock, stored *storage.Lock) bool {
 // case, so the refresh has succeeded. To distinguish that from a genuine ownership
 // or intent change, re-read the lock and branch on its actual state.
 // acquire canonicalizes the lock before reaching this helper.
-// repinObservedRow re-pins the lock row the caller observed, named by
-// lock.ID, and nothing else. The caller holds that row, so a lock released
-// since, by an unlock or a merge, is an intent change and is never re-created:
-// re-creating it would undo the release.
-func (s *lockStore) repinObservedRow(ctx context.Context, lock, existing *storage.Lock, observedPendingPlanID *string) error {
-	if existing == nil {
-		return storage.ErrLockIntentChanged
-	}
-	if existing.Owner != lock.Owner {
-		return storage.ErrLockHeld
-	}
-	if existing.ID != lock.ID {
-		return storage.ErrLockIntentChanged
-	}
-	err := s.refreshPendingConfirmation(ctx, lock, existing, observedPendingPlanID)
-	if errors.Is(err, storage.ErrLockNotFound) {
-		return storage.ErrLockIntentChanged
-	}
-	return err
-}
-
 func (s *lockStore) refreshPendingConfirmation(ctx context.Context, lock, existing *storage.Lock, observedPendingPlanID *string) error {
 	if observedPendingPlanID != nil && existing.PendingPlanID != *observedPendingPlanID {
 		return storage.ErrLockIntentChanged
