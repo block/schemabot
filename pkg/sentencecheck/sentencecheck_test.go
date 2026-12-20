@@ -19,34 +19,16 @@ const repoRoot = "../.."
 // unchecked lists the package directories whose messages still join clauses
 // with a semicolon. The guard skips them until they are rewritten.
 var unchecked = []string{
-	"cmd/docrefs-check",
-	"cmd/schemabot-e2e",
-	"pkg/analyzers/closeandlog",
-	"pkg/analyzers/severityglyphs",
-	"pkg/analyzers/webhookheaders",
 	"pkg/api",
 	"pkg/apitypes",
 	"pkg/ddl",
 	"pkg/engine/planetscale",
 	"pkg/engine/postgres",
 	"pkg/engine/spirit",
-	"pkg/etre",
-	"pkg/github",
-	"pkg/inventory",
-	"pkg/livee2e",
-	"pkg/metrics",
-	"pkg/mysqlerr",
-	"pkg/namedlock",
-	"pkg/pendingdrops",
-	"pkg/presentation",
-	"pkg/psclient",
-	"pkg/schema",
-	"pkg/serve",
 	"pkg/storage",
 	"pkg/storage/internal/sqlstore",
 	"pkg/storage/storagetest",
 	"pkg/tern",
-	"pkg/testutil",
 	"pkg/webhook",
 	"pkg/webhook/templates",
 }
@@ -54,9 +36,10 @@ var unchecked = []string{
 // written lists literals whose semicolons are not SchemaBot's to rewrite,
 // such as error text another program wrote, keyed by the literal's text.
 var written = map[string]string{
-	"value; external_id=value":                               "a field list in a status table cell",
-	"text/html; charset=utf-8":                               "a MIME type",
-	"lock wait timeout exceeded; try restarting transaction": "MySQL's error text, in a preview fixture",
+	"value; external_id=value": "a field list in a status table cell",
+	"The schema change failed on the target; see the server logs for the reason.": "an earlier wording of the generic failure, kept to recognize reasons stored under it",
+	"text/html; charset=utf-8":                                                                 "a MIME type",
+	"lock wait timeout exceeded; try restarting transaction":                                   "MySQL's error text, in a preview fixture",
 	"MODIFY COLUMN price_cents: INT → SMALLINT (potential data loss); DROP INDEX idx_category": "a list of changes, in a preview fixture",
 }
 
@@ -92,8 +75,9 @@ func TestUncheckedPackagesStillHaveChainedMessages(t *testing.T) {
 }
 
 // The guard reads returned errors, printed lines, and flag help, catches a
-// clause that opens with a flag or that a concatenation splits across its
-// operands, and skips the arguments of log calls.
+// clause that opens with a flag, that a concatenation splits across its
+// operands, or that a literal appended to a message opens, and skips the
+// arguments of log calls.
 func TestFileSkipsLogCalls(t *testing.T) {
 	src := `package p
 type cmd struct {
@@ -111,6 +95,7 @@ func f() error {
 		"generate a new key", err)
 	_ = errors.New("App " + slug + "; generate a new key")
 	_ = "Tables: " + strings.Join(names, "; ")
+	label += "; release or stop the rollout"
 	return fmt.Errorf("the lock is held; add -y to take it")
 }`
 	fset := token.NewFileSet()
@@ -126,7 +111,8 @@ func f() error {
 		`p.go:11: "Only one name is allowed; --all lists the rest."`,
 		`p.go:13: "saving failed: %w; " + "generate a new key"`,
 		`p.go:15: "App " + … + "; generate a new key"`,
-		`p.go:17: "the lock is held; add -y to take it"`,
+		`p.go:17: "; release or stop the rollout"`,
+		`p.go:18: "the lock is held; add -y to take it"`,
 	}, got)
 }
 

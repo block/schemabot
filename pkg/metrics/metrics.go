@@ -29,7 +29,7 @@ const (
 // The provider owns the callback's lifetime; call this once during its setup.
 func RegisterTelemetryHeartbeat(provider otelmetric.MeterProvider) error {
 	_, err := provider.Meter(meterName).Int64ObservableGauge("schemabot.telemetry.heartbeat",
-		otelmetric.WithDescription("Application metrics endpoint heartbeat; absence indicates collection or process failure"),
+		otelmetric.WithDescription("Application metrics endpoint heartbeat. Its absence indicates collection or process failure"),
 		otelmetric.WithUnit("1"),
 		otelmetric.WithInt64Callback(func(_ context.Context, observer otelmetric.Int64Observer) error {
 			observer.Observe(1, otelmetric.WithAttributes(EnvironmentAttribute("")))
