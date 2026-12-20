@@ -5264,8 +5264,7 @@ func PreviewCommentFreezeOverrideRequested() string {
 }
 
 // PreviewCommentFreezeApplyConfirmRefused renders a refused apply-confirm,
-// whose retry starts with apply because the refusal released its pending
-// confirmation.
+// which keeps its pending confirmation, so its retry is the same command.
 func PreviewCommentFreezeApplyConfirmRefused() string {
 	return RenderChangeGateRefusal(ChangeGateRefusalData{
 		TakesOverride: true,

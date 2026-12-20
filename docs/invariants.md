@@ -1610,6 +1610,19 @@ that write's transaction: the task `Update`, retryable expiry and ended-operatio
 `ended_operation_applies.go`); and
 `ClaimNext` and `underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
 
+### OW-13: A pull request keeps its lock until it merges, closes, or is unlocked
+
+A pull request holds its database lock from the first apply that runs until it merges or closes
+or someone unlocks it. An apply or apply-confirm that applies nothing, because a gate refused it,
+it found no changes, or it failed before anything ran, gives back only a lock it took itself. A lock the pull request held
+before the command stays held, carrying the pending plan it carried before, so a later confirmation
+runs only a plan the operator was asked to confirm. Each write is conditional on the lock still
+carrying the command's own plan, so a lock another command released or pinned again meanwhile is
+left alone. *Enforced:* `restoreApplyLock` (`pkg/webhook/apply_execute.go`), and the acquire in
+`applyCommandCore` (`pkg/webhook/apply_handlers.go`), which pins the command's plan only on the
+row it found and only while that row still carries the plan it found (`AcquireIfPendingPlanID`,
+`pkg/storage/internal/sqlstore/locks.go`).
+
 ## Control operations (CO)
 
 Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control

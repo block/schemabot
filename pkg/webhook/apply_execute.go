@@ -73,6 +73,8 @@ func (h *Handler) executeApply(
 	// automaticDelivery is the durable delivery an automatic apply records a
 	// stop for confirmation on, so a re-drive resumes the confirmation.
 	var automaticDelivery *storage.WebhookEvent
+	pin := applyLockPin{repo: repo, pr: pr, database: database, dbType: dbType, environment: environment,
+		planID: expectedPendingPlanID, found: result.LockFound}
 	if storedPlan != nil {
 		actionName = action.Apply
 		consentGivenOn = templates.UnsafeConsentGivenOnStartedPlan
@@ -88,7 +90,7 @@ func (h *Handler) executeApply(
 		if storedPlan != nil {
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			h.releaseApplyLockIfIntentUnchanged(releaseCtx, repo, pr, database, dbType, environment, expectedPendingPlanID, "PR schema admission refused")
+			h.restoreApplyLock(releaseCtx, pin, "PR schema admission refused")
 		}
 		if !isPRSchemaRefusal(err) {
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, "Could not verify the PR database limit. Retry the command.")
@@ -141,7 +143,11 @@ func (h *Handler) executeApply(
 	if err != nil {
 		h.logger.Error("plan execution failed on confirm", "repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", err)
 		// The confirm plans again first, so a plan it cannot produce answers
-		// as the plan command would. Nothing was applied.
+		// as the plan command would. Nothing was applied, so the lock goes
+		// back the way the command found it.
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		h.restoreApplyLock(releaseCtx, pin, "re-plan failed before the apply ran")
 		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, dbType, err)
 		return
 	}
@@ -167,7 +173,7 @@ func (h *Handler) executeApply(
 			"environment", environment, "action", actionName, "error", err)
 		h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
 			"SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final PR freshness fetch failure")
+		h.restoreApplyLock(ctx, pin, "final PR freshness fetch failure")
 		return
 	}
 	targetDecision, targetErr := h.evaluatePRTarget(ctx, client, repo, freshPRInfo)
@@ -180,12 +186,12 @@ func (h *Handler) executeApply(
 		return
 	}
 	if rejected := h.assertSchemaStillCurrent(ctx, repo, pr, installationID, schemaResult, freshPRInfo.HeadSHA, environment, requestedBy, actionName); rejected {
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final stale-schema rejection")
+		h.restoreApplyLock(ctx, pin, "final stale-schema rejection")
 		return
 	}
 	// executeApply runs past the durable hand-off boundary, so a verification
-	// failure and a verified-stale rejection both stop the apply here and
-	// release the observed lock intent; the gate has already logged and
+	// failure and a verified-stale rejection both stop the apply here and put
+	// the lock back the way the command found it; the gate has already logged and
 	// posted the distinction, and the user's recovery is re-issuing the
 	// command.
 	rejected, freshnessErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, freshPRInfo, environment, requestedBy, actionName)
@@ -193,11 +199,11 @@ func (h *Handler) executeApply(
 		if stoppedByCancelledRun("base schema freshness check", freshnessErr) {
 			return
 		}
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final base-schema freshness verification failure")
+		h.restoreApplyLock(ctx, pin, "final base-schema freshness verification failure")
 		return
 	}
 	if rejected {
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final base-schema freshness rejection")
+		h.restoreApplyLock(ctx, pin, "final base-schema freshness rejection")
 		return
 	}
 
@@ -228,7 +234,7 @@ func (h *Handler) executeApply(
 			h.logger.Info("apply-confirm refused: the primary target is not the one the confirmed comment showed as converged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, reason)
+			h.restoreApplyLock(ctx, pin, reason)
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
 				unconfirmedWorkMessage(memberWork{}, reason))
 			return
@@ -236,7 +242,7 @@ func (h *Handler) executeApply(
 			h.logger.Info("apply-confirm refused: the primary target has changes the confirmed comment did not show",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "the primary target has changes the confirmation did not cover")
+			h.restoreApplyLock(ctx, pin, "the primary target has changes the confirmation did not cover")
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
 				fmt.Sprintf("The comment this confirmation acts on showed target %s already at the desired schema, but it now has changes of its own, so nothing was applied. Run apply again for this environment to review and confirm the current plans.", ui.CodeSpan(primary)))
 			return
@@ -267,7 +273,7 @@ func (h *Handler) executeApply(
 
 	primaryTargetConverged := !planResp.HasChanges()
 	refuseRollout := func(reason string) {
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, reason)
+		h.restoreApplyLock(ctx, pin, reason)
 		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged)
 	}
 	runsMemberWork := rolloutRunsMemberWork(rollout, rolloutPreview)
@@ -281,7 +287,7 @@ func (h *Handler) executeApply(
 			return h.primaryTargetName(rollout.work, planResp, schemaResult.Database, environment)
 		})
 		if coverErr != nil {
-			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, storedPlan != nil, expectedPendingPlanID, planResp.PlanID,
+			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, storedPlan != nil, pin, planResp.PlanID,
 				"could not verify that the reviewed plans cover the other targets' work", coverErr,
 				"the plans this apply covers")
 			return
@@ -297,7 +303,7 @@ func (h *Handler) executeApply(
 		// refusal.
 		refusal, refusalErr := h.memberWorkRefusal(ctx, planResp.PlanID, environment, rollout, primaryTargetConverged)
 		if refusalErr != nil {
-			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, storedPlan != nil, expectedPendingPlanID, planResp.PlanID,
+			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, storedPlan != nil, pin, planResp.PlanID,
 				"could not verify that the other targets' plans can run from this apply", refusalErr,
 				"the other targets' plans")
 			return
@@ -306,7 +312,7 @@ func (h *Handler) executeApply(
 			h.logger.Info("apply refused: the other targets' work cannot run from this apply",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", refusal.String())
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "the other targets' work cannot run from this apply")
+			h.restoreApplyLock(ctx, pin, "the other targets' work cannot run from this apply")
 			h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
 			return
 		}
@@ -314,7 +320,7 @@ func (h *Handler) executeApply(
 		// confirmation, so an automatic apply rejects it here rather than
 		// pausing on a confirmation that would only be rejected in turn.
 		if storedPlan != nil && planResp.HasBlockedChanges() {
-			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, expectedPendingPlanID)
+			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, pin)
 			return
 		}
 		if !covered && storedPlan != nil {
@@ -325,7 +331,7 @@ func (h *Handler) executeApply(
 			// plan changed and how.
 			cause, causeErr := h.rolloutPlansChangedCause(ctx, expectedPendingPlanID, planResp.PlanID, environment)
 			if causeErr != nil {
-				h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, true, expectedPendingPlanID, planResp.PlanID,
+				h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, true, pin, planResp.PlanID,
 					"could not read the targets' plans to say how they changed", causeErr,
 					"the plans this apply covers")
 				return
@@ -358,7 +364,7 @@ func (h *Handler) executeApply(
 			h.logger.Info("apply-confirm refused: the confirmation does not cover the work the rollout would run",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, reason)
+			h.restoreApplyLock(ctx, pin, reason)
 			h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged, unconfirmedWorkMessage(rollout.work, reason))
 			return
 		}
@@ -373,7 +379,7 @@ func (h *Handler) executeApply(
 		refuseRollout("the rest of the rollout is not at the desired schema")
 		return
 	case primaryTargetConverged:
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "no changes to apply")
+		lockReleased, _ := h.restoreApplyLock(ctx, pin, "no changes to apply")
 		// The target already matches the PR schema — apply found nothing to do.
 		// Record the passing (no-change) check result and refresh the aggregate so
 		// the schema check reflects that the target is up to date, the same as the
@@ -392,7 +398,7 @@ func (h *Handler) executeApply(
 		} else if headSHA != "" {
 			h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
 		}
-		h.postComment(repo, pr, installationID, templates.RenderApplyConfirmNoChanges(database, environment))
+		h.postComment(repo, pr, installationID, templates.RenderApplyConfirmNoChanges(database, environment, lockReleased))
 		return
 	default:
 		// The primary target's re-plan runs from this confirmation even when
@@ -418,7 +424,7 @@ func (h *Handler) executeApply(
 				h.logger.Info("apply-confirm refused: the primary target would run work the confirmed plan did not show",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 					"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
-				h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, reason)
+				h.restoreApplyLock(ctx, pin, reason)
 				h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
 					unconfirmedWorkMessage(rollout.work, reason))
 				return
@@ -436,7 +442,7 @@ func (h *Handler) executeApply(
 	// statement newly resolved to blocked above instead, since how each
 	// statement runs is part of the confirmed plan it is held to.
 	if planResp.HasBlockedChanges() {
-		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, expectedPendingPlanID)
+		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, pin)
 		return
 	}
 
@@ -447,8 +453,8 @@ func (h *Handler) executeApply(
 	// that differs in either is shown again and confirmed by hand. The comment
 	// names every difference, so a statement drift elsewhere in the plan never
 	// hides an unchanged statement whose object was replaced. An automatic
-	// apply that cannot make the comparison releases the lock it took, as its
-	// other failures past the hand-off do.
+	// apply that cannot make the comparison puts the lock back the way it
+	// found it, as its other failures past the hand-off do.
 	if storedPlan != nil {
 		const unverifiedReplan = "SchemaBot could not verify the plan this apply would run, so nothing was applied. Retry the command, and see server logs if it persists."
 		current, err := h.service.Storage().Plans().Get(ctx, planResp.PlanID)
@@ -456,7 +462,7 @@ func (h *Handler) executeApply(
 			h.logger.Error("automatic apply stopped: could not load the re-plan to compare the objects its statements act on with the posted plan",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "error", err)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "re-plan unreadable for the objects comparison")
+			h.restoreApplyLock(ctx, pin, "re-plan unreadable for the objects comparison")
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, unverifiedReplan)
 			return
 		}
@@ -464,7 +470,7 @@ func (h *Handler) executeApply(
 			h.logger.Error("automatic apply stopped: the re-plan was not stored, so the objects its statements act on cannot be compared with the posted plan",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "re-plan missing for the objects comparison")
+			h.restoreApplyLock(ctx, pin, "re-plan missing for the objects comparison")
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, unverifiedReplan)
 			return
 		}
@@ -517,8 +523,8 @@ func (h *Handler) executeApply(
 	// given on a rollout's comment never reaches here with such a change: the
 	// primary target is held to its whole confirmed plan above, how each
 	// statement runs included, so a statement newly routed to direct execution
-	// refuses there and releases the lock, and the operator reviews the rollout
-	// again with a fresh apply.
+	// refuses there, and the operator reviews the rollout again with a fresh
+	// apply.
 	if disclosedPlan != nil {
 		if newlyDirect := newlyDirectChanges(planResp, disclosedPlan); len(newlyDirect) > 0 {
 			h.logger.Info("apply stopped for confirmation: re-plan routes changes to direct execution that the disclosed plan did not",
@@ -600,7 +606,7 @@ func (h *Handler) executeApply(
 		automatic := storedPlan != nil
 		nothingToDefer, deferErr := h.deferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
 		if deferErr != nil {
-			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, automatic, expectedPendingPlanID, planResp.PlanID,
+			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, automatic, pin, planResp.PlanID,
 				"could not read every target's plan to tell whether --defer-cutover has a cutover to defer", deferErr,
 				"the other targets' plans")
 			return
@@ -609,7 +615,7 @@ func (h *Handler) executeApply(
 			h.logger.Info("automatic apply rejected: --defer-cutover on an apply whose every target runs only direct changes; releasing the lock",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "action", actionName,
 				"posted_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "runs_other_targets", runsMemberWork)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "--defer-cutover has nothing to defer")
+			h.restoreApplyLock(ctx, pin, "--defer-cutover has nothing to defer")
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, msgDeferCutoverAllDirect)
 			return
 		}
@@ -720,7 +726,7 @@ func (h *Handler) executeApply(
 			// would otherwise stay held. The release is conditional on that
 			// pin, so a lock repinned meanwhile stays.
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			lockReleased := h.releaseApplyLockIfIntentUnchanged(releaseCtx, repo, pr, database, dbType, environment, expectedPendingPlanID, "change gate refused")
+			lockReleased, _ := h.restoreApplyLock(releaseCtx, pin, "change gate refused")
 			cancel()
 			h.logger.Info("apply refused by a change gate", "repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", err)
 			refusalPosted := h.postChangeGateRefusal(repo, pr, installationID, actionName, environment, requestedBy, err)
@@ -948,34 +954,35 @@ func targetPlanDriftEntries(was, is *storage.Plan, name string) []string {
 // rejectUnverifiedMemberWork answers an apply that could not read what it needs
 // to tell whether the other targets' work is what the comment behind it showed.
 // Nothing is known to be wrong with that comment, so an apply-confirm keeps its
-// pending confirmation for a retry. An automatic apply releases the lock it
-// took, as its other failures past the hand-off do: the operator's recovery is
-// re-issuing the command.
+// pending confirmation for a retry. An automatic apply leaves the lock as it
+// found it, as its other failures past the hand-off do: the operator's
+// recovery is re-issuing the command.
 func (h *Handler) rejectUnverifiedMemberWork(
 	ctx context.Context, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
-	environment, requestedBy, actionName string, automatic bool, expectedPendingPlanID, planID string,
+	environment, requestedBy, actionName string, automatic bool, pin applyLockPin, planID string,
 	what string, err error, unverified string,
 ) {
 	database, dbType := schemaResult.Database, schemaResult.Type
 	if automatic {
-		h.logger.Error("automatic apply rejected: "+what+"; releasing the lock",
+		h.logger.Error("automatic apply rejected: "+what+"; leaving the lock as the command found it",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"posted_plan_id", expectedPendingPlanID, "plan_id", planID, "error", err)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, what)
+			"posted_plan_id", pin.planID, "plan_id", planID, "error", err)
+		h.restoreApplyLock(ctx, pin, what)
 	} else {
 		h.logger.Error("apply-confirm rejected: "+what+"; the pending confirmation is preserved",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"pending_plan_id", expectedPendingPlanID, "plan_id", planID, "error", err)
+			"pending_plan_id", pin.planID, "plan_id", planID, "error", err)
 	}
 	h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, unverifiedMemberWorkMessage(unverified, environment, automatic))
 }
 
 // rejectBlockedChanges rejects an apply whose re-plan the engine blocks and
-// releases its lock: no retry of the command can succeed, so holding the lock
-// would only force a manual unlock after the schema is rewritten.
+// leaves the lock as the command found it: no retry of the command can
+// succeed, so a lock this command took is released rather than held until a
+// manual unlock.
 func (h *Handler) rejectBlockedChanges(
 	ctx context.Context, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
-	planResp *apitypes.PlanResponse, rolloutPreview *templates.DeploymentDriftData, environment, requestedBy, actionName string, result CommandResult, expectedPendingPlanID string,
+	planResp *apitypes.PlanResponse, rolloutPreview *templates.DeploymentDriftData, environment, requestedBy, actionName string, result CommandResult, pin applyLockPin,
 ) {
 	database, dbType := schemaResult.Database, schemaResult.Type
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
@@ -985,7 +992,7 @@ func (h *Handler) rejectBlockedChanges(
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 		"action", actionName, "plan_id", planResp.PlanID)
 	h.postComment(repo, pr, installationID, templates.RenderBlockedChangesApplyRejected(commentData))
-	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "engine-blocked changes rejection")
+	h.restoreApplyLock(ctx, pin, "engine-blocked changes rejection")
 }
 
 // unverifiedMemberWorkMessage tells the operator that nothing ran because
@@ -1491,6 +1498,93 @@ func (h *Handler) releaseApplyLockIfIntentUnchanged(ctx context.Context, repo st
 			"expected_pending_plan_id", expectedPendingPlanID)
 	}
 	return released
+}
+
+// applyLockPin is the plan an apply command pinned on this PR's lock, with
+// the lock as the command found it before it pinned that plan.
+type applyLockPin struct {
+	repo        string
+	pr          int
+	database    string
+	dbType      string
+	environment string
+	// planID is the plan this command pinned on the lock.
+	planID string
+	// found is this PR's lock as the command found it before pinning planID,
+	// or nil when the PR held no lock on the database.
+	found *storage.Lock
+}
+
+func (p applyLockPin) owner() string { return fmt.Sprintf("%s#%d", p.repo, p.pr) }
+
+func (p applyLockPin) logAttrs(reason string) []any {
+	attrs := []any{"repo", p.repo, "pr", p.pr, "database", p.database, "database_type", p.dbType,
+		"environment", p.environment, "plan_id", p.planID, "reason", reason, "lock_found", p.found != nil}
+	if p.found != nil {
+		attrs = append(attrs, "found_pending_plan_id", p.found.PendingPlanID)
+	}
+	return attrs
+}
+
+// restoreApplyLock puts this PR's lock back the way the apply command found it
+// after a gate refused (or obviated) the apply, so a PR keeps a lock it held
+// before the command (OW-13):
+//
+//   - The PR held no lock: the command took it, so it is released, keyed on
+//     the command's own pin.
+//   - The lock already carried this plan (apply-confirm): it stays as it is,
+//     still pinned to the plan the operator confirmed.
+//   - The lock carried no plan: the command's plan is withdrawn and the lock
+//     stays held.
+//   - The lock carried another plan: that plan is pinned again, with the
+//     copies its comment disclosed, so a later apply-confirm runs only a plan
+//     the operator was asked to confirm.
+//
+// Each write is conditional on the lock still carrying the command's plan, so
+// a lock another command released or re-pinned meanwhile is left alone. It
+// reports whether the PR no longer holds the lock, for a caller that tells the
+// operator so, and whether the command's plan is no longer pinned.
+func (h *Handler) restoreApplyLock(ctx context.Context, pin applyLockPin, reason string) (released, withdrawn bool) {
+	found := pin.found
+	switch {
+	case found == nil:
+		released = h.releaseApplyLockIfIntentUnchanged(ctx, pin.repo, pin.pr, pin.database, pin.dbType, pin.environment, pin.planID, reason)
+		return released, released
+	case found.PendingPlanID == pin.planID:
+		h.logger.Info("kept the PR's lock after the apply was refused: it carried this plan before the command", pin.logAttrs(reason)...)
+		return false, false
+	case found.PendingPlanID == "":
+		cleared, err := h.service.Storage().Locks().ClearPendingPlanID(ctx, pin.database, pin.dbType, pin.owner(), pin.planID)
+		if err != nil {
+			h.logger.Error("failed to withdraw the refused apply's plan from the PR's lock; the lock stays pinned to it", append(pin.logAttrs(reason), "error", err)...)
+			return false, false
+		}
+		if !cleared {
+			h.logger.Info("left the PR's lock as it is after the apply was refused: another command changed it meanwhile", pin.logAttrs(reason)...)
+		}
+		return false, cleared
+	}
+	restore := &storage.Lock{
+		ID:              found.ID,
+		DatabaseName:    pin.database,
+		DatabaseType:    pin.dbType,
+		Owner:           pin.owner(),
+		Repository:      pin.repo,
+		PullRequest:     pin.pr,
+		PendingPlanID:   found.PendingPlanID,
+		DisclosedCopies: found.DisclosedCopies,
+	}
+	err := h.service.Storage().Locks().AcquireIfPendingPlanID(ctx, restore, pin.planID)
+	switch {
+	case err == nil:
+		h.logger.Info("pinned the PR's lock to its earlier plan again after the apply was refused", pin.logAttrs(reason)...)
+		return false, true
+	case errors.Is(err, storage.ErrLockIntentChanged), errors.Is(err, storage.ErrLockHeld):
+		h.logger.Info("left the PR's lock as it is after the apply was refused: another command changed it meanwhile", append(pin.logAttrs(reason), "error", err)...)
+	default:
+		h.logger.Error("failed to pin the PR's lock to its earlier plan again; the lock stays pinned to the refused plan", append(pin.logAttrs(reason), "error", err)...)
+	}
+	return false, false
 }
 
 // planChangeIdentity is the drift-comparison key for a single table change. A
