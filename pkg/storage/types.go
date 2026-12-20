@@ -708,9 +708,19 @@ const (
 // request.
 const FreezeOverrideReasonMax = 500
 
-// FreezeReasonMax caps a freeze reason. Every refusal under the freeze quotes
-// it, so it stays short enough to read there, like an override reason.
+// FreezeReasonMax caps a freeze reason and a lift reason. Every refusal under
+// the freeze quotes its reason, so it stays short enough to read there, like
+// an override reason, and a lift reason sits beside it on the freeze's record.
 const FreezeReasonMax = FreezeOverrideReasonMax
+
+// ValidateFreezeLiftReason refuses a lift reason longer than FreezeReasonMax,
+// counted as stored.
+func ValidateFreezeLiftReason(reason string) error {
+	if n := utf8.RuneCountInString(reason); n > FreezeReasonMax {
+		return fmt.Errorf("lift reason is %d characters. The limit is %d", n, FreezeReasonMax)
+	}
+	return nil
+}
 
 // FreezeOverrideMaxLifetime caps how long after its creation, by the
 // database clock, an override request may expire. The request is the only

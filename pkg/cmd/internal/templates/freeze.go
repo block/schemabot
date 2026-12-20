@@ -86,8 +86,9 @@ func quotedFreezeReason(reason string) string {
 	return ui.ClampLine(reason, ui.MaxQuotedFreezeReason)
 }
 
-// recordedFreezeReason is a reason on a freeze's own record. Storage caps a
-// freeze reason, and the cut holds any reason to that length on one line.
+// recordedFreezeReason is a reason on a freeze's own record, the reason it
+// was set with or lifted with. Storage caps both at FreezeReasonMax, and the
+// cut keeps a reason stored before that cap to the same length on one line.
 func recordedFreezeReason(reason string) string {
 	return ui.ClampLine(reason, storage.FreezeReasonMax)
 }

@@ -376,6 +376,52 @@ func TestFreezeCreateRefusesAScopeThatHoldsNothing(t *testing.T) {
 	}
 }
 
+// A script that sends its own "now" as the start, from a clock a few seconds
+// behind the database's, sets a freeze that starts now. A start further back
+// is refused.
+func TestFreezeCreateAllowsAStartJustBehindTheDatabaseClock(t *testing.T) {
+	_, mux := newFreezeTestService(t, freezeConfig())
+
+	justBehind := freezeTestNow.Add(-freezeStartClockTolerance).Format(time.RFC3339)
+	w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes",
+		fmt.Sprintf(`{"environment":"staging","starts_at":%q,"reason":"incident"}`, justBehind))
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	freeze := decodeFreeze(t, w)
+	assert.True(t, freeze.StartsAt.Equal(freezeTestNow), "the freeze starts at the database's now, not before it was set")
+	assert.True(t, freeze.InEffect)
+
+	tooFar := freezeTestNow.Add(-freezeStartClockTolerance - time.Second).Format(time.RFC3339)
+	w = doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes",
+		fmt.Sprintf(`{"environment":"staging","starts_at":%q,"reason":"incident"}`, tooFar))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "is in the past. Leave it out to start the freeze now")
+}
+
+// A database whose routing cannot be read does not block a freeze that does
+// not name it, so a routing fault elsewhere never stops an incident freeze. A
+// freeze that names it is refused, since its part of the scope cannot be
+// checked.
+func TestFreezeCreateLeavesOutAnUnreadableDatabaseItDoesNotName(t *testing.T) {
+	config := freezeConfig()
+	config.Databases = map[string]DatabaseConfig{
+		"payments": {Type: "mysql", Environments: map[string]EnvironmentConfig{
+			"staging": {Deployments: map[string]DeploymentTarget{"cash": {Target: "payments-cash"}}},
+		}},
+		"broken": {Type: "mysql", Environments: map[string]EnvironmentConfig{
+			"staging": {Deployments: map[string]DeploymentTarget{}},
+		}},
+	}
+	_, mux := newFreezeTestService(t, config)
+
+	w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", `{"environment":"staging","deployments":["cash"],"reason":"incident"}`)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	assert.Equal(t, []string{"cash"}, decodeFreeze(t, w).Deployments)
+
+	w = doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", `{"environment":"staging","deployments":["cash"],"databases":["broken"],"reason":"incident"}`)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `read the deployments of database \"broken\" in environment \"staging\"`)
+}
+
 // A freeze-group member may set and lift freezes. A database operator, whose
 // grant covers one database, may not: a freeze reaches past it.
 func TestFreezeWriteAuthorization(t *testing.T) {
@@ -437,6 +483,17 @@ func TestFreezeLiftConflicts(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "already ended")
 
 	assert.Equal(t, http.StatusNotFound, doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes/freeze-missing/lift", `{}`).Code)
+
+	w = doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", `{"environment":"staging","reason":"incident"}`)
+	require.Equal(t, http.StatusCreated, w.Code)
+	open := decodeFreeze(t, w)
+	w = doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes/"+open.ID+"/lift",
+		fmt.Sprintf(`{"reason":%q}`, strings.Repeat("x", storage.FreezeReasonMax+1)))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "lift reason is 501 characters. The limit is 500")
+	got, err := service.storage.Freezes().Get(t.Context(), open.ID)
+	require.NoError(t, err)
+	assert.Nil(t, got.LiftedAt, "a refused lift leaves the freeze in effect")
 	assert.Equal(t, http.StatusNotFound, doFreezeRequest(t, mux, freezeAdmin, http.MethodGet, "/api/freezes/freeze-missing", "").Code)
 }
 

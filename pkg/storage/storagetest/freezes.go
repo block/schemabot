@@ -212,6 +212,24 @@ func TestFreezes(t *testing.T, h Harness) {
 		assert.Empty(t, lifted.LiftReason)
 	})
 
+	// A lift reason sits on the freeze's record beside its reason, under the
+	// same cap, whatever the caller.
+	t.Run("Lift_RejectsAReasonOverTheLimit", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		freeze := createFreeze(t, store, onDemandFreeze("production", time.Now().UTC().Add(-time.Hour)))
+
+		_, err := store.Freezes().Lift(ctx, freeze.Identifier, "bob", strings.Repeat("x", storage.FreezeReasonMax+1))
+		require.ErrorContains(t, err, "lift reason is 501 characters. The limit is 500")
+		got, err := store.Freezes().Get(ctx, freeze.Identifier)
+		require.NoError(t, err)
+		assert.Nil(t, got.LiftedAt, "a refused lift leaves the freeze in effect")
+
+		lifted, err := store.Freezes().Lift(ctx, freeze.Identifier, "bob", strings.Repeat("x", storage.FreezeReasonMax))
+		require.NoError(t, err)
+		assert.Len(t, lifted.LiftReason, storage.FreezeReasonMax, "a lift reason at the limit is stored whole")
+	})
+
 	t.Run("NotFound", func(t *testing.T) {
 		store := h.NewStorage(t)
 		_, err := store.Freezes().Get(t.Context(), "freeze-missing")

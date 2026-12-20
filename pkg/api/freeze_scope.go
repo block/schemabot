@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -25,13 +26,13 @@ type freezeScopeMember struct {
 // one deployment the database runs on. "Holds" is freeze.Covers, the check the
 // change gate makes, so a freeze is accepted only when some change could meet
 // it (AZ-10).
-func checkFreezeScopeHoldsSomething(config *ServerConfig, freeze *storage.EnvironmentFreeze) error {
+func checkFreezeScopeHoldsSomething(config *ServerConfig, freeze *storage.EnvironmentFreeze, logger *slog.Logger) error {
 	if len(freeze.Deployments) == 0 {
 		// Every named database has the environment, which the caller checked,
 		// and a freeze with no deployments covers every deployment it runs on.
 		return nil
 	}
-	members, err := freezeScopeMembers(config, freeze.Environment)
+	members, err := freezeScopeMembers(config, freeze, logger)
 	if err != nil {
 		return err
 	}
@@ -62,11 +63,14 @@ func checkFreezeScopeHoldsSomething(config *ServerConfig, freeze *storage.Enviro
 	return nil
 }
 
-// freezeScopeMembers lists every deployment each database runs on in
-// environment, by the routing a change in that environment uses, in
-// canonical form. A database whose routing cannot be read is an error: the
-// scope cannot be checked without it.
-func freezeScopeMembers(config *ServerConfig, environment string) ([]freezeScopeMember, error) {
+// freezeScopeMembers lists every deployment each database runs on in the
+// freeze's environment, by the routing a change in that environment uses, in
+// canonical form. A database the freeze names whose routing cannot be read is
+// an error: its part of the scope cannot be checked. Any other such database
+// is logged and left out, so a routing fault elsewhere never blocks a freeze
+// set during an incident.
+func freezeScopeMembers(config *ServerConfig, freeze *storage.EnvironmentFreeze, logger *slog.Logger) ([]freezeScopeMember, error) {
+	environment := freeze.Environment
 	var members []freezeScopeMember
 	databases := config.DatabaseConfigs()
 	names := make([]string, 0, len(databases))
@@ -79,7 +83,13 @@ func freezeScopeMembers(config *ServerConfig, environment string) ([]freezeScope
 	for _, name := range names {
 		targets, err := config.ResolveDatabaseTargets(name, environment)
 		if err != nil {
-			return nil, fmt.Errorf("read the deployments of database %q in environment %q: %w", name, environment, err)
+			if slices.Contains(freeze.Databases, storage.CanonicalKey(name)) {
+				return nil, fmt.Errorf("read the deployments of database %q in environment %q: %w", name, environment, err)
+			}
+			logger.Warn("freeze scope check leaves out a database whose deployments cannot be read; the freeze does not name it",
+				"freeze_id", freeze.Identifier, "environment", environment, "database", name,
+				"deployments", freeze.Deployments, "error", err)
+			continue
 		}
 		for _, target := range targets {
 			member := freezeScopeMember{deployment: storage.CanonicalKey(target.Deployment), database: storage.CanonicalKey(name)}
