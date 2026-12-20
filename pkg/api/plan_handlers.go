@@ -1281,6 +1281,11 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	}
 
 	planResp := planResponseFromProto(resp)
+	// The plan names its database and that database's type: a client renders
+	// the plan's statements under the type's dialect, and without one it has
+	// no parser to format them with (UX-14).
+	planResp.Database = req.Database
+	planResp.DatabaseType = resolvedTarget.DatabaseType
 	// Record the rollout member this plan was created against (the primary, or
 	// for a narrowed plan the member it names) so the review-time drift rollup
 	// can verify the baseline still maps to that member at rollup time. Both halves are needed: one deployment can address several

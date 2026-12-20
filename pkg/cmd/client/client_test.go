@@ -493,6 +493,26 @@ func TestReadSchemaFiles_IgnoreNamespaces(t *testing.T) {
 	assert.Equal(t, []string{"local_fixtures"}, removed)
 }
 
+// A server from before plans named their database and its type answers
+// without them. The plan takes the request's own, so the CLI still formats
+// the plan's statements in the database's dialect.
+func TestCallPlanAPI_NamesTheRequestedDatabaseWhenTheServerLeavesItOut(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "users.sql"), []byte("CREATE TABLE users (id INT)"), 0o644))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"plan_id":"plan-orders","engine":"spirit"}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	plan, _, err := CallPlanAPI(server.URL, "orders", "postgres", "development", dir, "", 0, PlanExclusions{}, false)
+	require.NoError(t, err)
+
+	assert.Equal(t, "orders", plan.Database)
+	assert.Equal(t, "postgres", plan.DatabaseType)
+}
+
 // A flat-layout schema directory has exactly one namespace — the directory
 // name itself — so ignoring it removes every schema file. The plan call must
 // fail with an error naming the exclusion rather than planning an empty
