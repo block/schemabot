@@ -181,7 +181,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 			// The steps' error keeps its message but not its chain, so an
 			// inconclusive run whose cleanup failed no longer reads as
 			// inconclusive.
-			err = fmt.Errorf("%s; %w", err.Error(), cleanupErr)
+			err = fmt.Errorf("%s (and %w)", err.Error(), cleanupErr)
 		}
 	}()
 	// Classified before the cleanup error joins it, so a rate-limited cleanup

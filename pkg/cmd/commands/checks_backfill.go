@@ -1432,7 +1432,7 @@ func deferredStatus(action checksBackfillAction) string {
 	if len(action.Databases) > 3 {
 		databases = fmt.Sprintf("%s and %d more", strings.Join(action.Databases[:3], ", "), len(action.Databases)-3)
 	}
-	return fmt.Sprintf("deferred: changes schema in %d %s (%s); %d changed %s",
+	return fmt.Sprintf("deferred: changes schema in %d %s (%s) across %d changed %s",
 		len(action.Databases), ui.PluralizeLabel("database", "databases", len(action.Databases)), databases,
 		action.ChangedFiles, ui.PluralizeLabel("file", "files", action.ChangedFiles))
 }

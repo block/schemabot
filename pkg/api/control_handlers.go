@@ -746,7 +746,7 @@ func (s *Service) rejectControlIfStopPending(ctx context.Context, opName string,
 		}
 		s.logControlOperationForApply(ctx, apply, controlReq.RequestedBy, logEvent,
 			fmt.Sprintf("Pending %s request blocked %s", controlOp, opName))
-		return controlConflictf("schema change has a pending %s request; %s is blocked until %s is processed", controlOp, opName, controlOp)
+		return controlConflictf("schema change has a pending %s request, so %s is blocked until %s is processed", controlOp, opName, controlOp)
 	}
 	return nil
 }

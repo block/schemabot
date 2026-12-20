@@ -5491,7 +5491,7 @@ func writeLintLeftOut(sb *strings.Builder, leftOut int, listAll string) {
 	if !strings.HasSuffix(sb.String(), "\n\n") {
 		sb.WriteString("\n")
 	}
-	fmt.Fprintf(sb, "_%d more %s did not fit GitHub's comment size limit; %s lists every finding._\n", leftOut, pluralize("finding", leftOut), listAll)
+	fmt.Fprintf(sb, "_%d more %s did not fit GitHub's comment size limit. %s lists every finding._\n", leftOut, pluralize("finding", leftOut), listAll)
 }
 
 // writeLintTableGroups writes folded findings under a bold heading per table.

@@ -8954,7 +8954,7 @@ func TestGRPCClient_ProcessPendingRevert(t *testing.T) {
 	}{
 		{applyState: state.Apply.Reverted, wantStatus: storage.ControlRequestCompleted},
 		{applyState: state.Apply.Completed, wantStatus: storage.ControlRequestFailed,
-			wantError: "the schema change completed before the revert could take effect; the change is live on the target"},
+			wantError: "the schema change completed before the revert could take effect. The change is live on the target"},
 		{applyState: state.Apply.Failed, wantStatus: storage.ControlRequestFailed,
 			wantError: "the schema change reached Failed before the revert could take effect"},
 		{applyState: state.Apply.Reverting, wantStatus: storage.ControlRequestPending},

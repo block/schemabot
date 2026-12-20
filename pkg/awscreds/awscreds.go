@@ -418,7 +418,7 @@ func (r *Resolver) ResolveCredentials(ctx context.Context, req inventory.Request
 	raw, err := r.fetch.FetchSecret(ctx, accountID, region, secretName)
 	if err != nil {
 		if missingReplica(err, clusterRegion, region) {
-			return nil, fmt.Errorf("fetch secret %q for %s: %w; %s", secretName, where, err, missingReplicaFix(clusterRegion, region))
+			return nil, fmt.Errorf("fetch secret %q for %s (%w). %s", secretName, where, err, missingReplicaFix(clusterRegion, region))
 		}
 		return nil, fmt.Errorf("fetch secret %q for %s: %w", secretName, where, err)
 	}
@@ -525,10 +525,10 @@ func missingReplica(err error, clusterRegion, readRegion string) bool {
 func missingReplicaFix(clusterRegion, homeRegion string) string {
 	clusterPartition := partitionOf(clusterRegion)
 	if clusterPartition != partitionOf(homeRegion) {
-		return fmt.Sprintf("the target's cluster is in %s, in partition %s, whose secrets this data plane's credentials cannot read: serve the target from a data plane in partition %s",
+		return fmt.Sprintf("The target's cluster is in %s, in partition %s, whose secrets this data plane's credentials cannot read: serve the target from a data plane in partition %s",
 			clusterRegion, clusterPartition, clusterPartition)
 	}
-	return fmt.Sprintf("the target's cluster is in %s, which is not a reachable region, so its secret is read in %s: replicate the secret to %s, or list %s as a reachable region if this data plane can call Secrets Manager there",
+	return fmt.Sprintf("The target's cluster is in %s, which is not a reachable region, so its secret is read in %s: replicate the secret to %s, or list %s as a reachable region if this data plane can call Secrets Manager there",
 		clusterRegion, homeRegion, homeRegion, clusterRegion)
 }
 

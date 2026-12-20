@@ -1631,9 +1631,9 @@ func TestChecksBackfillReportsDeferredSchemaPRs(t *testing.T) {
 	})
 
 	assert.EqualError(t, runErr, "checks backfill left 2 deferred schema PRs needing attention")
-	assert.Equal(t, []string{"https://github.com/octo/repo/pull/7", "SchemaBot (production)", "deferred: changes schema in 1 database (orders); 1 changed file"},
+	assert.Equal(t, []string{"https://github.com/octo/repo/pull/7", "SchemaBot (production)", "deferred: changes schema in 1 database (orders) across 1 changed file"},
 		renderedCells(lineContaining(t, output, "/pull/7 ")))
-	assert.Equal(t, []string{"https://github.com/octo/repo/pull/9", "SchemaBot (production)", "deferred: changes schema in 5 databases (a, b, c and 2 more); 409 changed files"},
+	assert.Equal(t, []string{"https://github.com/octo/repo/pull/9", "SchemaBot (production)", "deferred: changes schema in 5 databases (a, b, c and 2 more) across 409 changed files"},
 		renderedCells(lineContaining(t, output, "/pull/9 ")))
 	assert.Contains(t, output, "2 PRs change managed schema and were not planned, so their Check Runs are still missing and the merge stays blocked.")
 	assert.Contains(t, output, "  schemabot checks backfill octo/repo --plan --pr 7,9\n")

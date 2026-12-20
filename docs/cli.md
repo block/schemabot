@@ -1475,8 +1475,8 @@ $ schemabot checks backfill acme/store -e production
 Scanned 3 open PRs in acme/store for SchemaBot (production).
 PR                                      MISSING CHECKS          OUTCOME
 https://github.com/acme/store/pull/412  SchemaBot (production)  no schema files in PR
-https://github.com/acme/store/pull/418  SchemaBot (production)  deferred: changes schema in 1 database (orders); 2 changed files
-https://github.com/acme/store/pull/431  SchemaBot (production)  deferred: changes schema in 4 databases (billing, catalog, orders and 1 more); 409 changed files
+https://github.com/acme/store/pull/418  SchemaBot (production)  deferred: changes schema in 1 database (orders) across 2 changed files
+https://github.com/acme/store/pull/431  SchemaBot (production)  deferred: changes schema in 4 databases (billing, catalog, orders and 1 more) across 409 changed files
 
 2 PRs change managed schema and were not planned, so their Check Runs are still missing and the merge stays blocked. Each plan reads every changed database's schema once per environment. To plan them:
   schemabot checks backfill acme/store -e production --plan --pr 418,431

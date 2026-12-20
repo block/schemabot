@@ -2735,10 +2735,10 @@ func TestLocalClient_ProcessPendingCancelSettlesCompletedEngineChange(t *testing
 	require.NotNil(t, settled)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status,
 		"the change landed, so the cancel did not take effect and must resolve as a rejection the PR comment can surface")
-	assert.Equal(t, "the schema change completed before the cancel could take effect; the change is live on the target",
+	assert.Equal(t, "the schema change completed before the cancel could take effect. The change is live on the target",
 		settled.ErrorMessage)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel arrived after the schema change completed on the engine; apply recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel did not take effect: the schema change completed before the cancel could take effect; the change is live on the target (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel arrived after the schema change completed on the engine, so the apply is recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel did not take effect: the schema change completed before the cancel could take effect. The change is live on the target (caller: github:alice)"))
 }
 
 // The stop counterpart: a pending stop consumed after the engine's schema
@@ -2801,7 +2801,7 @@ func TestLocalClient_ProcessPendingStopSettlesCompletedEngineChange(t *testing.T
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq, "the durable stop request must complete so the operator stops re-running the stop")
-	assert.True(t, hasLogMessageContaining(logs.logs, "Stop arrived after the schema change completed on the engine; apply recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Stop arrived after the schema change completed on the engine, so the apply is recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
 }
 
 // Settling a completed-on-engine control operation is only real once the
@@ -5643,7 +5643,7 @@ func revertWindowRefusals(operation string) []struct {
 // autoSkipRevertRefusedEvent is the apply timeline's record of an automatic
 // skip-revert the engine refused for the given reason.
 func autoSkipRevertRefusedEvent(reason string) string {
-	return fmt.Sprintf("The engine refused to close the revert window: %s. SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
+	return fmt.Sprintf("The engine refused to close the revert window (%s). SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
 }
 
 // A drive that holds an apply remembers that the engine refused the automatic

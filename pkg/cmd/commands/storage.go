@@ -207,7 +207,7 @@ func resolveStorageDSN(dsnFlag, configFlag, purpose string) (string, string, err
 			return "", "", fmt.Errorf("storage DSN not configured: --dsn contains only whitespace")
 		}
 		if _, err := postgresconn.ConnectionDSN(directDSN); err != nil {
-			return "", "", fmt.Errorf("storage DSN from --dsn is not a PostgreSQL DSN; %s only applies to %q storage: %w", purpose, schema.DialectPostgres, err)
+			return "", "", fmt.Errorf("%s only applies to %q storage, and the storage DSN from --dsn is not a PostgreSQL DSN (%w)", purpose, schema.DialectPostgres, err)
 		}
 		return directDSN, "--dsn flag", nil
 	}
@@ -219,7 +219,7 @@ func resolveStorageDSN(dsnFlag, configFlag, purpose string) (string, string, err
 		return "", "", err
 	}
 	if configured.dialect != schema.DialectPostgres {
-		return "", "", fmt.Errorf("storage dialect in %s is %q; %s only applies to %q storage", configured.source, configured.dialect, purpose, schema.DialectPostgres)
+		return "", "", fmt.Errorf("%s only applies to %q storage, and the storage dialect in %s is %q", purpose, schema.DialectPostgres, configured.source, configured.dialect)
 	}
 	target, err := configured.target()
 	if err != nil {
