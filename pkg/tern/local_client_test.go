@@ -5643,7 +5643,7 @@ func revertWindowRefusals(operation string) []struct {
 // autoSkipRevertRefusedEvent is the apply timeline's record of an automatic
 // skip-revert the engine refused for the given reason.
 func autoSkipRevertRefusedEvent(reason string) string {
-	return fmt.Sprintf("The engine refused to close the revert window: %s. SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
+	return fmt.Sprintf("The engine refused to close the revert window (%s). SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
 }
 
 // A drive that holds an apply remembers that the engine refused the automatic
