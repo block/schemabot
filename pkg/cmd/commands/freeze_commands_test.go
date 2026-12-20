@@ -117,7 +117,7 @@ func TestFreezeCreateCmdReportsTheStopSweep(t *testing.T) {
 	}{
 		{
 			name: "NothingInScope", inEffect: true, sweep: &apitypes.FreezeStopSweep{Stopped: []string{}},
-			want: []string{"Running applies: stop\n", "Stop requested:  none. No schema change in scope was pending or running\n"},
+			want: []string{"Running applies: stop\n", "Stop requested:  none. No schema change in scope was pending or running.\n"},
 		},
 		{
 			name: "ListFailed", inEffect: true,
@@ -126,7 +126,7 @@ func TestFreezeCreateCmdReportsTheStopSweep(t *testing.T) {
 		},
 		{
 			name: "StartsLater",
-			want: []string{"Running applies: stop (it does not stop applies already running, which 'schemabot stop' does)\n"},
+			want: []string{"Running applies: stop. Once it starts, an apply already running stops only at its next checkpoint. Run 'schemabot stop' to stop one now.\n"},
 		},
 	}
 	for _, tc := range tests {

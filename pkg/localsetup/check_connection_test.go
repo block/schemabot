@@ -37,9 +37,9 @@ func TestConnectionErrorsNeverExposeDSN(t *testing.T) {
 
 func TestConnectionErrorRetainsCause(t *testing.T) {
 	cause := errors.New("driver detail with private connection material")
-	err := &setupConnectionError{message: "Check the connection", cause: cause}
+	err := &setupConnectionError{message: "we couldn’t connect", fix: "Try again", cause: cause}
 	require.ErrorIs(t, err, cause)
-	require.EqualError(t, err, "Check the connection: connection could not be verified")
+	require.EqualError(t, err, "we couldn’t connect (connection could not be verified). Try again")
 }
 
 // A Vitess target is addressed over HTTP rather than a database connection, so
@@ -88,23 +88,23 @@ func TestConnectionFailureCategories(t *testing.T) {
 		{"wrong password", &pgconn.PgError{Code: "28P01", Message: "private-password"}, "the server rejected the password for that user. Check the user name and password in the connection string"},
 		{"user not allowed", &pgconn.PgError{Code: "28000", Message: "private-detail"}, "the server does not accept that user from this client. Check the user name, and that the server's client authentication rules allow it"},
 		{"missing database", &pgconn.PgError{Code: "3D000", Message: "private-detail"}, "that database does not exist on the server. Check the database name in the connection string"},
-		{"other server code", &pgconn.PgError{Code: "53300", Message: "private-detail"}, "Check connection: database error 53300"},
-		{"malformed server code", &pgconn.PgError{Code: "28?01", Message: "private-password"}, "Check connection: database rejected the connection"},
-		{"unreadable server code", &pgconn.PgError{Code: "private", Message: "private-password"}, "Check connection: connection could not be verified"},
+		{"other server code", &pgconn.PgError{Code: "53300", Message: "private-detail"}, "we couldn’t connect (database error 53300). Try again"},
+		{"malformed server code", &pgconn.PgError{Code: "28?01", Message: "private-password"}, "we couldn’t connect (database rejected the connection). Try again"},
+		{"unreadable server code", &pgconn.PgError{Code: "private", Message: "private-password"}, "we couldn’t connect (connection could not be verified). Try again"},
 		{"refused", syscall.ECONNREFUSED, "the server refused the connection. Check that the database is running and that the host and port are right"},
 		{"unresolvable host", &net.DNSError{Name: "private-host", Err: "private-detail"}, "the database hostname could not be resolved. Check the host in the connection string and your network connection"},
 		{"no TLS", refusedTLS, "the server does not offer TLS, which the connection's sslmode requires. Connect to an endpoint that offers TLS, or change sslmode in the connection string"},
 		{"no TLS on one of several addresses", refusedTLSOnOneAddress, "the server does not offer TLS"},
-		{"no TLS when sslmode allows plaintext", refusedTLSWithPlaintextAllowed, "Check connection: connection could not be verified"},
+		{"no TLS when sslmode allows plaintext", refusedTLSWithPlaintextAllowed, "we couldn’t connect (connection could not be verified). Try again"},
 		{"server answer beats a refused address", errors.Join(syscall.ECONNREFUSED, &pgconn.PgError{Code: "28P01"}), "the server rejected the password"},
 		{"mysql access denied", &mysql.MySQLError{Number: 1045, Message: "private-password"}, "the server denied access for that user and password. Check them in the connection string"},
 		{"mysql missing database", &mysql.MySQLError{Number: 1049, Message: "private-detail"}, "that database does not exist on the server. Check the database name in the connection string"},
 		{"mysql no TLS", fmt.Errorf("connect: %w", mysql.ErrNoTLS), "the server does not offer TLS, which the connection's tls setting requires. Connect to an endpoint that offers TLS, or change tls in the connection string"},
-		{"other mysql error", &mysql.MySQLError{Number: 1040, Message: "private-detail"}, "Check connection: database error 1040"},
-		{"unknown", errors.New("private-detail"), "Check connection: connection could not be verified"},
+		{"other mysql error", &mysql.MySQLError{Number: 1040, Message: "private-detail"}, "we couldn’t connect (database error 1040). Try again"},
+		{"unknown", errors.New("private-detail"), "we couldn’t connect (connection could not be verified). Try again"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := connectionCheckError("Check connection", tc.cause)
+			err := connectionCheckError(setupConnectionError{message: "we couldn’t connect", fix: "Try again", cause: tc.cause})
 			require.ErrorIs(t, err, tc.cause)
 			require.True(t, strings.HasPrefix(err.Error(), tc.want), "got %q", err.Error())
 			require.NotContains(t, err.Error(), "private")
@@ -120,20 +120,21 @@ func TestLaterStepsKeepTheirOwnLine(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		message string
+		fix     string
 		cause   error
 		want    string
 	}{
-		{"create database timed out", "could not create the schemabot database", context.DeadlineExceeded, "timed out"},
-		{"discovery interrupted", "namespace discovery was interrupted. Try again", context.Canceled, "cancelled"},
+		{"create database timed out", "could not create the schemabot database", "", context.DeadlineExceeded, "could not create the schemabot database (timed out)"},
+		{"discovery interrupted", "namespace discovery was interrupted", "Try again", context.Canceled, "namespace discovery was interrupted (cancelled). Try again"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := &setupConnectionError{message: tc.message, cause: tc.cause}
+			err := &setupConnectionError{message: tc.message, fix: tc.fix, cause: tc.cause}
 			require.ErrorIs(t, err, tc.cause)
-			require.Equal(t, tc.message+": "+tc.want, err.Error())
+			require.Equal(t, tc.want, err.Error())
 			require.NotContains(t, err.Error(), "connection check")
 		})
 	}
-	require.Equal(t, "could not create the schemabot database: timed out", integratedStorageCreationError(context.DeadlineExceeded, func() string { return "" }).Error())
+	require.Equal(t, "could not create the schemabot database (timed out)", integratedStorageCreationError(context.DeadlineExceeded, func() string { return "" }).Error())
 }
 
 // connectErrorFor returns the connect error pgx gives for a connection with

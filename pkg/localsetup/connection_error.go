@@ -15,7 +15,11 @@ import (
 // Preserve the cause for diagnostic callers while displaying only safe error
 // categories and server codes, never driver text that may contain credentials.
 type setupConnectionError struct {
+	// message says what failed, and fix what to do about it. The cause's
+	// category or server code goes between them, so the reader meets the
+	// reason before the next step.
 	message string
+	fix     string
 	cause   error
 	// checksConnection marks a failure to establish the connection itself.
 	// Only then does an identified cause replace the caller's line: a
@@ -26,20 +30,29 @@ type setupConnectionError struct {
 
 // connectionCheckError is the error of a step that establishes the
 // connection, so an identified cause names itself and its fix.
-func connectionCheckError(message string, cause error) *setupConnectionError {
-	return &setupConnectionError{message: message, cause: cause, checksConnection: true}
+func connectionCheckError(failure setupConnectionError) *setupConnectionError {
+	failure.checksConnection = true
+	return &failure
 }
 
 // Error names the cause and its fix in one line when the step was the
 // connection check and the cause is one SchemaBot can identify. Every other
-// failure keeps the caller's line, with the error category or server code.
+// failure keeps the caller's line, with the error category or server code in
+// parentheses before the fix.
 func (e *setupConnectionError) Error() string {
 	if e.checksConnection {
 		if failure, ok := identifiedConnectionFailure(e.cause); ok {
 			return failure
 		}
 	}
-	return e.message + ": " + connectionFailureReason(e.cause)
+	text := e.message
+	if e.cause != nil {
+		text += " (" + connectionFailureReason(e.cause) + ")"
+	}
+	if e.fix != "" {
+		text += ". " + e.fix
+	}
+	return text
 }
 func (e *setupConnectionError) Unwrap() error { return e.cause }
 

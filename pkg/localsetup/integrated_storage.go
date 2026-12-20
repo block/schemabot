@@ -56,7 +56,7 @@ func PrepareIntegratedStorage(ctx context.Context, manager localruntime.Manager,
 	}
 	defer utils.CloseAndLog(db)
 	if err := db.PingContext(ctx); err != nil {
-		return connectionCheckError("could not connect to your application server. Check the connection and try again", err)
+		return connectionCheckError(setupConnectionError{message: "could not connect to your application server", fix: "Check the connection and try again", cause: err})
 	}
 	// Deliberately omit IF NOT EXISTS: an existing database may belong to someone
 	// else. Users can explicitly connect to it through standalone setup instead.
@@ -70,7 +70,7 @@ func PrepareIntegratedStorage(ctx context.Context, manager localruntime.Manager,
 // the local runtime that already keeps its state in the schemabot database,
 // and is asked only when the database exists.
 func integratedStorageCreationError(err error, owner func() string) error {
-	message := "could not create the schemabot database"
+	message, fix := "could not create the schemabot database", ""
 	var my *mysql.MySQLError
 	var pg *pgconn.PgError
 	exists, denied := false, false
@@ -83,12 +83,15 @@ func integratedStorageCreationError(err error, owner func() string) error {
 	}
 	if exists {
 		if runtime := owner(); runtime != "" {
-			message = fmt.Sprintf("the schemabot database on this server already holds the state of runtime %q, and a runtime keeps one state database. Pass --runtime %s to add this database to that runtime", runtime, runtime)
+			message = fmt.Sprintf("the schemabot database on this server already holds the state of runtime %q, and a runtime keeps one state database", runtime)
+			fix = fmt.Sprintf("Pass --runtime %s to add this database to that runtime", runtime)
 		} else {
-			message = "the schemabot database already exists, possibly from an earlier setup attempt, and existing databases are never adopted automatically. If it is yours, choose standalone, or pass --storage-dsn, and connect to it"
+			message = "the schemabot database already exists, possibly from an earlier setup attempt, and existing databases are never adopted automatically"
+			fix = "If it is yours, choose standalone, or pass --storage-dsn, and connect to it"
 		}
 	} else if denied {
-		message = "this user cannot create the schemabot database. Ask for a separate state database, then choose standalone to connect to it"
+		message = "this user cannot create the schemabot database"
+		fix = "Ask for a separate state database, then choose standalone to connect to it"
 	}
-	return &setupConnectionError{message: message, cause: err}
+	return &setupConnectionError{message: message, fix: fix, cause: err}
 }

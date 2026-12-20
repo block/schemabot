@@ -49,13 +49,13 @@ WHERE pg_catalog.has_schema_privilege(oid, 'USAGE') ORDER BY nspname`
 	// Driver errors can contain connection material. Keep credentials out of the UI.
 	if err != nil {
 		slog.DebugContext(ctx, "discover setup namespaces failed", "engine", engine, "error", err)
-		return nil, &setupConnectionError{message: "we couldn’t read that connection. Check its format and try again", cause: err}
+		return nil, &setupConnectionError{message: "we couldn’t read that connection", fix: "Check its format and try again", cause: err}
 	}
 	defer utils.CloseAndLog(db)
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		slog.DebugContext(ctx, "discover setup namespaces failed", "engine", engine, "error", err)
-		return nil, &setupConnectionError{message: "we couldn’t read your namespaces. Check the connection and catalog permissions, then try again", cause: err}
+		return nil, &setupConnectionError{message: "we couldn’t read your namespaces", fix: "Check the connection and catalog permissions, then try again", cause: err}
 	}
 	defer utils.CloseAndLog(rows)
 	var names []string
@@ -71,7 +71,7 @@ WHERE pg_catalog.has_schema_privilege(oid, 'USAGE') ORDER BY nspname`
 	}
 	if err := rows.Err(); err != nil {
 		slog.DebugContext(ctx, "discover setup namespaces failed", "engine", engine, "error", err)
-		return nil, &setupConnectionError{message: "namespace discovery was interrupted. Try again", cause: err}
+		return nil, &setupConnectionError{message: "namespace discovery was interrupted", fix: "Try again", cause: err}
 	}
 	return names, nil
 }

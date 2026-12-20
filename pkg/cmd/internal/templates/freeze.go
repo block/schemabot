@@ -112,7 +112,7 @@ func freezeRunning(f apitypes.Freeze) string {
 		return policy
 	}
 	if !f.InEffect {
-		return policy + " (it does not stop applies already running, which 'schemabot stop' does)"
+		return policy + ". Once it starts, an apply already running stops only at its next checkpoint. Run 'schemabot stop' to stop one now."
 	}
 	return policy
 }
@@ -136,7 +136,7 @@ func writeFreezeStopSweep(sweep *apitypes.FreezeStopSweep) {
 		fmt.Printf("   Stop requested:  %s\n", ui.TerminalSafeLine(strings.Join(sweep.Stopped, ", ")))
 		fmt.Printf("                    Confirm each one has stopped with '%s'.\n", cliname.Command("status", "<apply-id>"))
 	case len(sweep.NotStopped) == 0:
-		fmt.Println("   Stop requested:  none. No schema change in scope was pending or running")
+		fmt.Println("   Stop requested:  none. No schema change in scope was pending or running.")
 	default:
 		fmt.Println("   Stop requested:  none")
 	}
