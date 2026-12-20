@@ -2936,6 +2936,59 @@ func (c *GRPCClient) mirrorRemoteDisplayMetadata(ctx context.Context, apply *sto
 	return blob
 }
 
+// remoteResumeWindowMirror is the resume window one remote drive last wrote to
+// the control-plane operation, so polls that report the same window skip the
+// write.
+type remoteResumeWindowMirror struct {
+	written bool
+	window  map[string]string
+}
+
+// mirrorRemoteResumeWindow copies the resume window a stopped remote change
+// reports onto the control-plane operation's progress metadata, which is where
+// the PR comment and the CLI read it. The data plane records the window when
+// its engine stops the change, so the control plane never sees it otherwise.
+// A remote change that is not stopped has no window, so any the control plane
+// stored for an earlier stop is removed. Best-effort: a failure is logged and
+// the next poll writes it again.
+func (c *GRPCClient) mirrorRemoteResumeWindow(ctx context.Context, apply *storage.Apply, scope applyTaskScope, resp *ternv1.ProgressResponse, last *remoteResumeWindowMirror) {
+	if c.storage == nil || apply == nil || resp == nil {
+		return
+	}
+	window := map[string]string{}
+	if state.IsState(ProtoStateToStorage(resp.State), state.Apply.Stopped) {
+		window = resumeWindowMetadata(resp.Metadata)
+	}
+	if last.written && maps.Equal(last.window, window) {
+		return
+	}
+	logger := c.applyLogger(apply)
+	op, err := c.operationForDisplayMirror(ctx, apply, scope)
+	if err != nil {
+		logger.WarnContext(ctx, "cannot mirror the remote schema change's resume window: loading the control-plane operation failed; the next poll retries",
+			"error", err)
+		return
+	}
+	stored, err := op.ParseProgressMetadata()
+	if err != nil {
+		logger.WarnContext(ctx, "the control-plane operation's stored progress metadata is malformed; replacing it with the remote resume window alone",
+			append(op.LogAttrs(), "error", err)...)
+		stored = nil
+	}
+	updated := withStopMetadata(stored, window)
+	if !maps.Equal(stored, updated) {
+		if err := c.storage.ApplyOperations().SaveProgressMetadata(ctx, op.ID, updated); err != nil {
+			logger.WarnContext(ctx, "cannot mirror the remote schema change's resume window: saving it failed; the next poll retries",
+				append(op.LogAttrs(), "error", err)...)
+			return
+		}
+		logger.InfoContext(ctx, "mirrored the remote schema change's resume window onto the control-plane operation",
+			append(op.LogAttrs(), "resume_window", window[apitypes.ResumeWindowMetadataKey], "resume_by", window[apitypes.ResumeByMetadataKey])...)
+	}
+	last.written = true
+	last.window = window
+}
+
 // mirrorRemoteControlRejections records, on the control plane, the control
 // requests the data plane accepted and then failed. Accepting a control RPC
 // only means the request was queued: the engine call happens later on the data
@@ -5920,6 +5973,7 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 	loggedWholeApplyProgress := false
 	var stoppedAfterStartDeadline time.Time
 	var lastDisplayBlob string
+	var resumeWindow remoteResumeWindowMirror
 	var siblingHaltSentAt time.Time
 	parked := newParkedPoll()
 	for {
@@ -6004,6 +6058,7 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 			// metadata runs in the data plane, so the control plane never sees it
 			// otherwise.
 			lastDisplayBlob = c.mirrorRemoteDisplayMetadata(ctx, apply, scope, resp.Metadata, lastDisplayBlob)
+			c.mirrorRemoteResumeWindow(ctx, apply, scope, resp, &resumeWindow)
 
 			// Update apply state from the remote response. An exact apply-id poll
 			// must return a concrete state; unknown states are unsafe to reconcile.
