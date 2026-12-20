@@ -5,7 +5,7 @@
 // expand/collapse are computed once and rendered identically everywhere.
 //
 // The derivation adds no persisted state. Labels such as "halted",
-// "paused — <deployment> failed; release or stop", "ready for cutover — held,
+// "paused — <deployment> failed. Release or stop it", "ready for cutover — held,
 // <deployment> failed", and "queued — next in order" exist only here; they are
 // projections of (operation state, earlier-sibling states, resolved order,
 // cutover_policy, on_failure, release latch). The ordering context is derived
@@ -935,7 +935,7 @@ func deriveWaitingForCutover(d *Deployment, ops []Operation, names []string, i i
 		}
 		label := fmt.Sprintf("ready for cutover — held, %s %s", names[j], haltedReason(held))
 		if held == state.ApplyOperation.Failed && op.pausesOnFailure() {
-			label += "; release or stop"
+			label += ". Release or stop it"
 		}
 		d.set(StateReadyForCutoverWaiting, label, "⏸️", true)
 		return
@@ -989,7 +989,7 @@ func failedSibling(ops []Operation, i int) int {
 // otherwise. blocker is the failed sibling's resolved member name.
 func setHeldByFailure(d *Deployment, op Operation, blocker string) {
 	if op.pausesOnFailure() {
-		d.set(StatePaused, fmt.Sprintf("paused — %s failed; release or stop", blocker), "⏸️", true)
+		d.set(StatePaused, fmt.Sprintf("paused — %s failed. Release or stop it", blocker), "⏸️", true)
 		return
 	}
 	d.set(StateHalted, fmt.Sprintf("halted — %s failed", blocker), "⏸️", true)

@@ -1520,7 +1520,7 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	// Single-database fallback selects the one database in config with a local
 	// DSN for env. It requires an environment to select against.
 	if env == "" {
-		return nil, fmt.Errorf("TERN_ENVIRONMENT is required for single-database gRPC mode; set it or configure target_resolver")
+		return nil, fmt.Errorf("TERN_ENVIRONMENT is required for single-database gRPC mode. Set it or configure target_resolver")
 	}
 
 	// A single LocalClient serves exactly one database, so selection must be
@@ -1541,7 +1541,7 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	case 1:
 		// Exactly one database matches — serve it below.
 	default:
-		return nil, fmt.Errorf("environment %q matches %d databases with local DSNs (%s); single-database gRPC mode serves one database — configure target_resolver to route multiple", env, len(matches), strings.Join(matches, ", "))
+		return nil, fmt.Errorf("environment %q matches %d databases with local DSNs (%s). Single-database gRPC mode serves one database — configure target_resolver to route multiple", env, len(matches), strings.Join(matches, ", "))
 	}
 
 	dbName := matches[0]
@@ -1728,7 +1728,7 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 	if previousRepoWebhookSecret != "" && repoWebhookSecret == "" {
 		// Rotating to an empty secret would turn repository webhook dispatch
 		// off and refuse every delivery still signed with the old secret.
-		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set but github.repo-webhook-secret resolved to an empty value; set repo-webhook-secret to the new secret")
+		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set but github.repo-webhook-secret resolved to an empty value. Set repo-webhook-secret to the new secret")
 	}
 
 	ghClient := ghclient.NewClient(creds.AppID, []byte(creds.PrivateKey), logger,
@@ -1837,11 +1837,11 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 	// secret being rotated out has nothing to verify here. Refuse it rather
 	// than accept a rotation that does nothing.
 	if serverConfig.GitHub.PreviousRepoWebhookSecret != "" {
-		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set, but repository webhooks are not served when apps: is configured; remove it")
+		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set, but repository webhooks are not served when apps: is configured. Remove it")
 	}
 	for _, e := range entries {
 		if e.cfg.PreviousRepoWebhookSecret != "" {
-			return webhookRuntime{}, fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured; remove it", e.name)
+			return webhookRuntime{}, fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured. Remove it", e.name)
 		}
 		privateKey, err := e.cfg.ResolvePrivateKey()
 		if err != nil {

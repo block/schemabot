@@ -202,9 +202,9 @@ func undoAcquire(ctx context.Context, conn *sql.Conn, key int64, err error) erro
 	defer cancel()
 	if _, unlockErr := conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock($1)", key); unlockErr != nil {
 		if discardErr := discardConn(conn); discardErr != nil {
-			return fmt.Errorf("%w (unlock: %w; discard connection: %w)", err, unlockErr, discardErr)
+			return fmt.Errorf("%w (unlock: %w, discard connection: %w)", err, unlockErr, discardErr)
 		}
-		return fmt.Errorf("%w (unlock: %w; connection discarded)", err, unlockErr)
+		return fmt.Errorf("%w (unlock: %w, and the connection was discarded)", err, unlockErr)
 	}
 	return err
 }
