@@ -86,7 +86,7 @@ CREATE POLICY "read all" ON h_plain FOR SELECT USING (true);`)
 	}
 	require.Len(t, blocked, 1, "a revert of applied row security never plans as no changes")
 	assert.Equal(t, "h_plain", blocked[0].GetTableName())
-	assert.Contains(t, blocked[0].GetModeReason(), `add ALTER TABLE "h_plain" DISABLE ROW LEVEL SECURITY to turn off row level security and drop policy "read all" on table "h_plain"`)
+	assert.Contains(t, blocked[0].GetModeReason(), `add the statement `+"`"+`ALTER TABLE "h_plain" DISABLE ROW LEVEL SECURITY;`+"`"+` to turn off row level security and drop policy "read all" on table "h_plain"`)
 
 	other, err := planFile("production", `CREATE TABLE h_plain (id bigint PRIMARY KEY);`)
 	require.NoError(t, err)
