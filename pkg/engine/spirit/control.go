@@ -141,6 +141,7 @@ func (e *Engine) Stop(ctx context.Context, req *engine.ControlRequest) (*engine.
 	return &engine.ControlResult{
 		Accepted: true,
 		Message:  "Stopped - checkpoint saved for resume",
+		Metadata: e.stoppedResumeWindow(ctx, rm, logger),
 	}, nil
 }
 

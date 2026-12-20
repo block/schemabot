@@ -239,6 +239,13 @@ type ApplyStatusCommentData struct {
 	// Empty outside the revert window or for engines without one.
 	RevertExpiresAt string
 
+	// ResumeWindow is how long a stopped apply can wait and still resume from
+	// where it stopped, as its engine read it when the stop took effect. The
+	// stopped footer states it, and offers the start command as a fresh start
+	// once the engine reported the window closed. Zero when the engine
+	// reported none.
+	ResumeWindow apitypes.ResumeWindow
+
 	// Tenant is the deployment's tenant identity, appended as --tenant to every
 	// pasteable command hint so copied commands address this deployment in
 	// tenant mode. Empty on single-tenant deployments, leaving hints unchanged.
@@ -1665,8 +1672,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		writeStopOrCancelFooterAction(sb, data,
 			retryInterruptedNote+" To stop retrying:", retryInterruptedNote+" To cancel it:", retryInterruptedNote)
 	case state.Apply.Stopped:
-		writeStoppedByFreeze(sb, data.StoppedByFreeze)
-		writeMemberFooterAction(sb, data, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		writeStoppedFooter(sb, data)
 	case state.Apply.Cancelled:
 		sb.WriteString("\n---\n\n")
 		sb.WriteString("This schema change was cancelled and cannot be resumed. Open a new schema change to apply it again.\n")
@@ -1835,8 +1841,28 @@ func writeSummaryStopped(sb *strings.Builder, data ApplyStatusCommentData, compl
 	}
 
 	writeSummaryTableList(sb, data, budget)
+	writeStoppedFooter(sb, data)
+}
+
+// stoppedStartLabel introduces the start command under a stopped apply: a
+// resume, unless the engine reported that the window to resume has closed.
+func stoppedStartLabel(w apitypes.ResumeWindow) string {
+	if presentation.ResumeWindowHasClosed(w, time.Time{}) {
+		return "Stopped — to start it again from the beginning:"
+	}
+	return "Paused — to resume from where it stopped:"
+}
+
+// writeStoppedFooter writes a stopped apply's footer: the freeze that stopped
+// it, how long it can wait and still resume, and the start command. The
+// comment is not updated while the apply stays stopped, so the note gives the
+// deadline as a time rather than a countdown that would go stale.
+func writeStoppedFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	writeStoppedByFreeze(sb, data.StoppedByFreeze)
-	writeMemberFooterAction(sb, data, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+	if note := presentation.ResumeWindowNote(data.ResumeWindow, time.Time{}); note != "" {
+		fmt.Fprintf(sb, "\n> ⏳ %s\n", note)
+	}
+	writeMemberFooterAction(sb, data, stoppedStartLabel(data.ResumeWindow), AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 }
 
 // writeSummaryCancelled renders the terminal summary for a cancelled schema
@@ -2210,6 +2236,11 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		SkipRevert:   resp.Options["skip_revert"] == "true",
 	}
 	data.RevertExpiresAt = resp.Metadata["revert_expires_at"]
+	if window, err := apitypes.ParseResumeWindow(resp.Metadata); err != nil {
+		slog.Warn("progress comment omits the resume window because the progress metadata is malformed", "apply_id", resp.ApplyID, "error", err)
+	} else {
+		data.ResumeWindow = window
+	}
 	if step, err := apitypes.ParseProgressStep(resp.Metadata); err != nil {
 		slog.Warn("progress comment omits the statement position because the progress metadata is malformed", "apply_id", resp.ApplyID, "error", err)
 	} else {

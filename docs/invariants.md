@@ -2159,6 +2159,17 @@ onto it, and a schema file SchemaBot formats is laid out by the same formatter. 
 statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers. A surface
 with no preview in TEMPLATES.md is outside that test and relies on its own tests.
 
+### UX-16: A stopped schema change's deadline to resume reads the same on every surface
+
+When a stop takes effect, the engine's reading of how long the stopped schema change can wait and
+still resume from where it stopped is stored with the apply, and every surface that shows the
+stopped apply states that one deadline in the same sentence: the PR comment and the CLI. A surface
+drawn again while the change waits adds the time left. Once the deadline has passed, or the engine
+reported it closed, the start command is offered as a fresh start, not a resume. *Enforced:*
+`ResumeWindowNote` in `pkg/presentation`, which both surfaces render, the stop recording the
+window on the operation (`pkg/tern/stopped_resume_window.go`), and
+`TestResumeWindowReadsTheSameOnEverySurface` in `pkg/cmd/internal/templates`.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned

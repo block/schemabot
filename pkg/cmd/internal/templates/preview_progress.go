@@ -914,6 +914,7 @@ func previewStoppedOutput() {
 		Engine:    "Spirit",
 		ApplyID:   "apply-a1b2c3d4e5f6",
 		StartedAt: startedAt,
+		Metadata:  apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: previewTime.Add(7*24*time.Hour - 3*time.Minute)}.Metadata(),
 		Tables: []TableProgress{
 			{
 				TableName: "users", Namespace: "testapp",
@@ -933,9 +934,36 @@ func previewStoppedOutput() {
 			},
 		},
 	}
+	writeStoppedPreview(data)
+}
+
+// previewStoppedWindowClosedOutput is status of a stopped apply that can no
+// longer resume from where it stopped, so the start command begins it over.
+func previewStoppedWindowClosedOutput() {
+	writeStoppedPreview(ProgressData{
+		State:     state.Apply.Stopped,
+		Engine:    "Spirit",
+		ApplyID:   "apply-a1b2c3d4e5f6",
+		StartedAt: previewTime.Add(-8 * 24 * time.Hour).Format(time.RFC3339),
+		Metadata:  apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}.Metadata(),
+		Tables: []TableProgress{{
+			TableName: "users", Namespace: "testapp",
+			Dialect:         schema.DialectMySQL,
+			DDL:             "ALTER TABLE `users` ADD INDEX `idx_email_created` (`email`, `created_at`)",
+			Status:          state.Apply.Stopped,
+			RowsCopied:      156342,
+			RowsTotal:       397453,
+			PercentComplete: 39,
+		}},
+	})
+}
+
+// writeStoppedPreview writes status of a stopped apply followed by the start
+// command, labelled by whether it resumes or starts over.
+func writeStoppedPreview(data ProgressData) {
 	WriteProgress(data)
 	fmt.Printf("\n%s\n", FormatApplyStopped())
-	fmt.Print(FormatNextCommand(ResumeLabel, ControlCommand("start", "<apply_id>", "staging")))
+	fmt.Print(FormatNextCommand(StoppedStartLabel(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata)), ControlCommand("start", "<apply_id>", "staging")))
 }
 
 // previewStoppedByFreezeOutput is status of an apply that a freeze with

@@ -8686,9 +8686,54 @@ ALTER TABLE `orders`
 ```
 
 
+> ⏳ Resume it by 2026-03-22 14:19 UTC to keep the rows copied so far.
+
 ---
 
 Paused — to resume from where it stopped:
+```
+schemabot start apply-a1b2c3d4e5f6 -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="stopped-can-no-longer-resume"></a><strong>Stopped, Can No Longer Resume</strong></summary>
+
+
+## Schema Change Status — Staging
+
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
+
+**Status**: Stopped
+
+📊 1/2 complete · 1 stopped
+
+**Schema `testapp`**
+
+**`users`**: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
+
+```sql
+ALTER TABLE `users`
+    ADD INDEX `idx_email` (`email`);
+```
+- Rows: 1,055,687 / 1,466,232 · ~391 MB
+
+**`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
+
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id` (`user_id`);
+```
+
+
+> ⏳ It can no longer resume. Starting it again begins the row copy over.
+
+---
+
+Stopped — to start it again from the beginning:
 ```
 schemabot start apply-a1b2c3d4e5f6 -e staging
 ```
@@ -10824,6 +10869,8 @@ The new apply plans again from the live schema and runs only what is not applied
 │  Duration:  3m                   │
 └──────────────────────────────────┘
 
+  ⏳ Resume it by 2026-01-22 14:27 UTC (6d 23h left) to keep the rows copied so far.
+
 
   ── testapp ──
 
@@ -10839,6 +10886,36 @@ The new apply plans again from the live schema and runs only what is not applied
 
 ⏹️ Apply stopped
 To resume from where it stopped:
+  schemabot start <apply_id> -e staging
+
+```
+</details>
+
+<details>
+<summary><a name="mysql-stopped-can-no-longer-resume"></a><strong>MySQL: Stopped, Can No Longer Resume</strong></summary>
+
+```
+
+┌─────────────────────────────────┐
+│  Apply ID:  apply-a1b2c3d4e5f6  │
+│  State:     Stopped             │
+│  Started:   Jan 7 14:30:00 UTC  │
+│  Duration:  1w 1d               │
+└─────────────────────────────────┘
+
+  ⏳ It can no longer resume. Starting it again begins the row copy over.
+
+
+  ── testapp ──
+
+     ~ users: 🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 39.34%
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
+       • Rows: 156,342 / 397,453
+
+
+⏹️ Apply stopped
+To start it again from the beginning:
   schemabot start <apply_id> -e staging
 
 ```

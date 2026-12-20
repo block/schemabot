@@ -851,7 +851,7 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	// Stop the engine first, THEN snapshot progress.
 	// eng.Stop() blocks until Spirit's goroutine exits, so by the time it
 	// returns the progress data reflects the true final state of each table.
-	stopCreds, err := c.stopEngineForTasks(ctx, eng, tasks, targetApplyID)
+	stop, err := c.stopEngineForTasks(ctx, eng, tasks, targetApplyID)
 	if err != nil {
 		if engine.IsAlreadyCompleted(err) {
 			skippedCount, queued, settleErr := c.settleControlForCompletedEngineChange(ctx, "stop", tasks, targetApplyID, targetApply, caller, err)
@@ -887,7 +887,7 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	} else {
 		// Snapshot progress AFTER Spirit has fully stopped to preserve row copy
 		// progress, and the copies its DROPs moved before the stop.
-		engineTableProgress, movedCopies = c.snapshotEngineProgress(ctx, eng, stopCreds)
+		engineTableProgress, movedCopies = c.snapshotEngineProgress(ctx, eng, stop.creds)
 	}
 
 	// The log and the response count tables, as the PR comment and the CLI
@@ -901,6 +901,9 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 		// an apply recorded as stopped while its tasks still read as active work
 		// holds the database with nothing left able to act on it.
 		return nil, fmt.Errorf("stop schema change on database %s: %w", c.config.Database, err)
+	}
+	if terminalState == state.Task.Stopped && stoppedCount > 0 {
+		c.recordStoppedResumeWindow(ctx, stop)
 	}
 
 	if applyID > 0 && stoppedCount > 0 {
@@ -2110,7 +2113,8 @@ func engineRunsEachTargetSeparately(eng engine.Engine) bool {
 // For an engine that drives the apply as a single operation, the first task
 // with live work is stopped and the sweep returns, since that stop terminates
 // the whole operation. The returned credentials are the ones that stop used,
-// for the caller's progress snapshot.
+// for the caller's progress snapshot, with the task it stopped and the display
+// metadata the engine's stop produced.
 //
 // For an engine that runs each target separately, every task with live work is
 // stopped in turn: stopping one would leave its siblings running under a
@@ -2120,16 +2124,16 @@ func engineRunsEachTargetSeparately(eng engine.Engine) bool {
 // own task row, so the stop records the outcome each target actually reached.
 // When a later target ends the sweep with an error, the targets already stopped
 // are recorded stopped first (see settleTargetsBeforeSweepFailure).
-func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine, tasks []*storage.Task, targetApplyID int64) (*engine.Credentials, error) {
+func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine, tasks []*storage.Task, targetApplyID int64) (engineStop, error) {
 	if eng == nil {
 		c.logger.Error("stopEngineForTasks: engine is nil")
-		return nil, fmt.Errorf("no engine configured for type: %s", c.config.Type)
+		return engineStop{}, fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	eachTarget := engineRunsEachTargetSeparately(eng)
 	completedCopies := c.quarantineCopiesFor(nil)
 	var stopped []*storage.Task
-	endSweep := func(task *storage.Task, sweepErr error) (*engine.Credentials, error) {
-		return nil, c.settleTargetsBeforeSweepFailure(ctx, stopped, task, targetApplyID, state.Task.Stopped, "stop", sweepErr)
+	endSweep := func(task *storage.Task, sweepErr error) (engineStop, error) {
+		return engineStop{}, c.settleTargetsBeforeSweepFailure(ctx, stopped, task, targetApplyID, state.Task.Stopped, "stop", sweepErr)
 	}
 	for _, task := range tasks {
 		if targetApplyID > 0 && task.ApplyID != targetApplyID {
@@ -2152,7 +2156,8 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 		if err != nil {
 			return endSweep(task, fmt.Errorf("build stop request for task %s: %w", task.TaskIdentifier, err))
 		}
-		if _, stopErr := eng.Stop(ctx, req); stopErr != nil {
+		result, stopErr := eng.Stop(ctx, req)
+		if stopErr != nil {
 			if eachTarget && engine.IsAlreadyCompleted(stopErr) {
 				if err := c.settleTaskCompletedOnEngine(ctx, task, "stop", time.Now(), completedCopies); err != nil {
 					return endSweep(task, err)
@@ -2176,10 +2181,10 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 			// The engine tracks nothing for this task, so there is no live
 			// progress to snapshot: returning no stop credentials keeps the
 			// persisted checkpoint progress on the task rows.
-			return nil, nil
+			return engineStop{}, nil
 		}
 		if !eachTarget {
-			return creds, nil
+			return engineStop{creds: creds, task: task, metadata: result.Metadata}, nil
 		}
 		c.recordTargetProgressAfterStop(ctx, eng, task, creds, req.ResumeState)
 		stopped = append(stopped, task)
@@ -2187,7 +2192,19 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 	if len(stopped) == 0 {
 		c.logger.Debug("no targeted task had live engine work left to stop", "database", c.config.Database, "type", c.config.Type, "target_apply_id", targetApplyID)
 	}
-	return nil, nil
+	return engineStop{}, nil
+}
+
+// engineStop is what a stop sweep reports for an engine that drives the apply
+// as a single operation: the credentials the stop used, for the apply-wide
+// progress snapshot, and the task it stopped with the display metadata the
+// engine's stop produced, for that task's operation. It is the zero value when
+// no live engine work was stopped, and for an engine that runs each target
+// separately, whose targets record their own progress as they stop.
+type engineStop struct {
+	creds    *engine.Credentials
+	task     *storage.Task
+	metadata map[string]string
 }
 
 // recordTargetProgressAfterStop reads one stopped target's own progress, scoped

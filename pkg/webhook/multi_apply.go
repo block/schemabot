@@ -241,6 +241,7 @@ func buildDeploymentDetail(apply *storage.Apply, op *storage.ApplyOperation, tas
 		StepsTotal:       display.Step.StepsTotal,
 		Statement:        display.Step.Statement,
 		BuildWork:        display.BuildWork,
+		ResumeWindow:     display.ResumeWindow,
 		Tenant:           tenant,
 		Rollback:         apply.IsRollback(),
 		DeferCutover:     apply.GetOptions().DeferCutover,

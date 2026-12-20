@@ -1268,6 +1268,11 @@ engine reports them: PostgreSQL applies report their position through `phase`,
 `step`, `steps_total`, and `statement`; PlanetScale applies report deploy
 request fields such as `branch_name` and `deploy_request_url`. Spirit applies
 currently report progress on the table entries and do not report position fields.
+A stopped Spirit apply reports how long it can wait and still resume from where
+it stopped: `resume_window` is `open`, `open_at_most` (the database can close it
+sooner), or `closed`, and `resume_by` is the RFC 3339 deadline, absent when
+closed. Read them only while the apply is `stopped`: a later stop replaces them,
+and a resumed apply can still carry the last stop's values.
 The top-level `metadata` has one slot per key, so when an apply has more than
 one operation, each entry in `operations` also carries its own `metadata`: the
 display fields its driver last recorded for that operation, such as a

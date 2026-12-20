@@ -1,0 +1,36 @@
+package webhook
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// A stop records on the operation how long the stopped schema change can wait
+// and still resume. The PR comment, built from storage, states that deadline
+// above the start command, so the operator knows how long the copied rows are
+// kept without asking anyone.
+func TestFormatApplyStatusComment_RendersStoredResumeWindow(t *testing.T) {
+	ops := []*storage.ApplyOperation{{
+		ID:               1,
+		Deployment:       "eu",
+		State:            state.ApplyOperation.Stopped,
+		ProgressMetadata: `{"resume_window":"open","resume_by":"2026-06-20T12:00:00Z"}`,
+	}}
+	stopped := runningApply()
+	stopped.State = state.Apply.Stopped
+
+	displayByOp := resolveDisplayByOperation(t.Context(), nil, stopped, ops, nil)
+	require.Len(t, displayByOp, 1)
+	assert.Equal(t, apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)}, displayByOp[1].ResumeWindow)
+
+	out := formatApplyStatusComment(stopped, ops, false, nil, displayByOp, nil, nil, "", "", nil, 0, 0)
+	assert.Contains(t, out, "> ⏳ Resume it by 2026-06-20 12:00 UTC to keep the rows copied so far.\n")
+	assert.Contains(t, out, "Paused — to resume from where it stopped:")
+}

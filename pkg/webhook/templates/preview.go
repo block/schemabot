@@ -3872,7 +3872,27 @@ func PreviewCommentApplyStopped() string {
 	tables[1].RowsCopied = 1055687
 	tables[1].RowsTotal = 1466232
 	tables[1].PercentComplete = 72
-	return RenderApplyStatusComment(sampleApplyData(state.Apply.Stopped, tables))
+	data := sampleApplyData(state.Apply.Stopped, tables)
+	data.ResumeWindow = apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: previewResumeBy}
+	return RenderApplyStatusComment(data)
+}
+
+// previewResumeBy is the deadline the stopped previews show for resuming.
+var previewResumeBy = time.Date(2026, 3, 22, 14, 19, 0, 0, time.UTC)
+
+// PreviewCommentApplyStoppedWindowClosed renders the stopped comment of an
+// apply that can no longer resume from where it stopped, so the start command
+// is offered as a fresh start.
+func PreviewCommentApplyStoppedWindowClosed() string {
+	tables := sampleApplyTables()[:2]
+	tables[0].Status = state.Task.Completed
+	tables[1].Status = state.Task.Stopped
+	tables[1].RowsCopied = 1055687
+	tables[1].RowsTotal = 1466232
+	tables[1].PercentComplete = 72
+	data := sampleApplyData(state.Apply.Stopped, tables)
+	data.ResumeWindow = apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}
+	return RenderApplyStatusComment(data)
 }
 
 // PreviewCommentApplyStoppedByFreeze renders the stopped comment of an apply
