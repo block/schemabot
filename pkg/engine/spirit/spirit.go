@@ -769,7 +769,7 @@ func (e *Engine) halt(ctx context.Context, selected func(*runningSchemaChange) b
 // blocking it forever.
 func waitForSchemaChangeExit(ctx context.Context, exit runExit, database string, tables []string) error {
 	if err := exit.wait(ctx); err != nil {
-		return fmt.Errorf("halt schema change on database %s tables %v: still running after %w; the target may still be locked", database, tables, err)
+		return fmt.Errorf("halt schema change on database %s tables %v: still running after %w. The target may still be locked", database, tables, err)
 	}
 	return nil
 }

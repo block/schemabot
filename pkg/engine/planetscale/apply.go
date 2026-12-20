@@ -60,9 +60,9 @@ func (e *Engine) noChangesApplyResult(req *engine.ApplyRequest, org, message, mi
 // created is the operator's to delete; an operator-supplied branch is kept.
 const (
 	noChangesLeftInPlaceMsg = "no-changes deploy request never deploys, so SchemaBot leaves it and its branch in place " +
-		"(the branch's auto-delete does not fire); close the deploy request and delete the branch in PlanetScale"
+		"(the branch's auto-delete does not fire). Close the deploy request and delete the branch in PlanetScale"
 	noChangesLeftInPlaceOperatorBranchMsg = "no-changes deploy request never deploys, so SchemaBot leaves it in place " +
-		"and keeps the operator-supplied branch; close the deploy request in PlanetScale"
+		"and keeps the operator-supplied branch. Close the deploy request in PlanetScale"
 )
 
 // logNoChangesDeployRequestLeftInPlace records the deploy request and branch a

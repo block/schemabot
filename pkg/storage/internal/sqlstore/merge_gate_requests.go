@@ -205,7 +205,7 @@ func (s *mergeGateRequestStore) PendingForTarget(ctx context.Context, claimed *s
 		return nil, fmt.Errorf("pending merge gate requests: claimed request is required")
 	}
 	if claimed.CoalesceThroughID <= 0 {
-		return nil, fmt.Errorf("pending merge gate requests for request %d: no coalesce cutoff; the request did not come from ClaimNext", claimed.ID)
+		return nil, fmt.Errorf("pending merge gate requests for request %d: no coalesce cutoff, because the request did not come from ClaimNext", claimed.ID)
 	}
 	environment := storage.CanonicalKey(claimed.Environment)
 	databaseType := storage.CanonicalKey(claimed.DatabaseType)

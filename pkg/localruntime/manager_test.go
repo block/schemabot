@@ -441,7 +441,7 @@ func TestOtherBuildNamesVersionsOnlyWhenTheyDiffer(t *testing.T) {
 			refusal := &OtherBuildError{ID: "orders-dev", RuntimeVersion: tc.runtimeVersion, Version: tc.version}
 			assert.EqualError(t, refusal, "local runtime orders-dev is running "+tc.build)
 			connection := Connection{Record: Record{ID: "orders-dev", Version: tc.runtimeVersion}, OtherBuild: true}
-			assert.Equal(t, "local runtime orders-dev is running "+tc.build+". Once no apply is running on it, run `schemabot local stop orders-dev`; the next command starts this build",
+			assert.Equal(t, "local runtime orders-dev is running "+tc.build+". Once no apply is running on it, run `schemabot local stop orders-dev`. The next command starts this build",
 				OtherBuildWarning("schemabot", connection, tc.version))
 		})
 	}

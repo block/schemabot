@@ -56,7 +56,7 @@ func FormatSchemaFileForDialect(dialect schema.Dialect, content string) (string,
 		}
 	}
 	if dialect == schema.DialectMySQL && containsMySQLComment(content, true) {
-		return "", fmt.Errorf("cannot preserve MySQL comments while formatting; format the schema file across multiple lines manually")
+		return "", fmt.Errorf("cannot preserve MySQL comments while formatting. Format the schema file across multiple lines manually")
 	}
 
 	formatted := make([]string, 0, len(statements))
@@ -65,7 +65,7 @@ func FormatSchemaFileForDialect(dialect schema.Dialect, content string) (string,
 		// comment in place of an option's original value. Do not write that
 		// canonical form, even if reparsing it would compare equal.
 		if dialect == schema.DialectMySQL && containsMySQLComment(parser.Canonicalize(stmt), false) {
-			return "", fmt.Errorf("cannot prove statement %d preserved its SQL: canonical SQL contains comments; format the schema file across multiple lines manually", i+1)
+			return "", fmt.Errorf("cannot prove statement %d preserved its SQL: canonical SQL contains comments. Format the schema file across multiple lines manually", i+1)
 		}
 		mode := layoutSchemaFileStatement
 		if i == 0 {

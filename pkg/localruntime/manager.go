@@ -91,7 +91,7 @@ func (e *OtherBuildError) Error() string {
 // which runs a build other than the caller's version. It names the command
 // that moves the runtime to the caller's build.
 func OtherBuildWarning(cli string, c Connection, version string) string {
-	return fmt.Sprintf("local runtime %s is running %s. Once no apply is running on it, run `%s`; the next command starts this build",
+	return fmt.Sprintf("local runtime %s is running %s. Once no apply is running on it, run `%s`. The next command starts this build",
 		c.ID, otherBuild(c.Version, version), StopCommand(cli, c.ID))
 }
 
