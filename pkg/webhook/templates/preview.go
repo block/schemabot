@@ -1067,8 +1067,7 @@ func PreviewCommentPlanBlockedPrivilege() string {
 		DatabaseType: "mysql",
 		Changes:      []KeyspaceChangeData{{Keyspace: "testapp", Statements: []string{ddl}, Refused: map[string]bool{ddl: true}}},
 		BlockedChanges: previewBlockedChanges(previewRefusedStatement("orders", ddl,
-			"to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`. "+
-				"Ask whoever runs SchemaBot to grant it, then plan again.")),
+			"to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`.")),
 	})
 }
 

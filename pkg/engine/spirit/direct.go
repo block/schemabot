@@ -577,9 +577,9 @@ func privilegeRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarg
 }
 
 // refusalReason words a privilege refusal for a plan, where it follows the
-// table's name. A missing REFERENCES grant gets a sentence that says who can
-// grant it and ends in planning again, the next step in SchemaBot. Any other
-// refusal keeps the engine's own text.
+// table's name. A missing REFERENCES grant gets a sentence naming the
+// privilege and the tables it is missing on. Any other refusal keeps the
+// engine's own text.
 func refusalReason(refusal error) string {
 	var missing *check.MissingReferencesError
 	if !errors.As(refusal, &missing) {
@@ -593,8 +593,7 @@ func refusalReason(refusal error) string {
 	if len(parents) > 1 {
 		foreignKeys = "its foreign keys"
 	}
-	return fmt.Sprintf("to create %s, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on %s. "+
-		"Ask whoever runs SchemaBot to grant it, then plan again.", foreignKeys, joinWithAnd(parents))
+	return fmt.Sprintf("to create %s, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on %s.", foreignKeys, joinWithAnd(parents))
 }
 
 // joinWithAnd joins items as an English list: "a", "a and b", "a, b and c".

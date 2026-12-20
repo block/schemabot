@@ -543,7 +543,7 @@ func TestPrivilegeFailure(t *testing.T) {
 		require.ErrorAs(t, err, &permanent)
 		var message *engine.OperatorMessage
 		require.ErrorAs(t, err, &message)
-		assert.Equal(t, "`child`: to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `app`.`parent`. Ask whoever runs SchemaBot to grant it, then plan again.", message.Message)
+		assert.Equal(t, "`child`: to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `app`.`parent`.", message.Message)
 		assert.ErrorIs(t, err, refusal, "the log keeps the engine's refusal")
 	})
 
@@ -572,14 +572,14 @@ func TestRefusalReason(t *testing.T) {
 		{
 			name:    "one parent",
 			refusal: &check.MissingReferencesError{Table: "orders", Parents: []check.TableName{{Schema: "testapp", Table: "customers"}}},
-			want:    "to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`. Ask whoever runs SchemaBot to grant it, then plan again.",
+			want:    "to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`.",
 		},
 		{
 			name: "three parents",
 			refusal: &check.MissingReferencesError{Table: "orders", Parents: []check.TableName{
 				{Schema: "testapp", Table: "customers"}, {Schema: "testapp", Table: "stores"}, {Schema: "billing", Table: "accounts"},
 			}},
-			want: "to create its foreign keys, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`, `testapp`.`stores` and `billing`.`accounts`. Ask whoever runs SchemaBot to grant it, then plan again.",
+			want: "to create its foreign keys, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`, `testapp`.`stores` and `billing`.`accounts`.",
 		},
 		{
 			name:    "other refusal",

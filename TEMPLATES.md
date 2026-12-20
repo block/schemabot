@@ -1248,7 +1248,7 @@ CREATE TABLE `orders` (
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `orders`: to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`. Ask whoever runs SchemaBot to grant it, then plan again.
+- `orders`: to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`.
 
 📋 **Plan**: **1** change refused
 
