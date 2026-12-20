@@ -1365,10 +1365,10 @@ Waiting on an operator:
   staging/inventory: A terminal outcome left this check blocking, and the target may not match the pull request.
     apply: apply-example-68 (rolled_back)
     blocking reason: rollback_completed
-    do: Once the apply has settled, change the pull request to match the target. Then comment `schemabot plan -e staging` on the pull request. The plan clears this block once the two match, and otherwise lists what still differs. With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match.
+    do: Once the apply has settled, change the pull request to match the target. Then comment `schemabot plan -e staging` on the pull request. The plan clears this block once the two match, and otherwise lists what still differs. With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again. An empty plan means the two match.
   staging/shipments: The apply holding this check is stopped, so the gate stays closed.
     apply: apply-example-81 (stopped)
-    do: Run one of these. To resume the stopped apply, run `schemabot start apply-example-81 -e staging`. To end it, run `schemabot cancel apply-example-81 -e staging`. To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request; if the pull request changes more than one database, add `-d shipments` to apply only this one. The new apply takes over the stopped copy, and asks before it throws one away. The apply does not settle on its own, and a plan does not clear this row.
+    do: Run one of these. To resume the stopped apply, run `schemabot start apply-example-81 -e staging`. To end it, run `schemabot cancel apply-example-81 -e staging`. To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request. If the pull request changes more than one database, add `-d shipments` to apply only this one. The new apply takes over the stopped copy, and asks before it throws one away. The apply does not settle on its own, and a plan does not clear this row.
 ```
 
 #### Read the output
@@ -1407,7 +1407,7 @@ Waiting on an operator:
 `-e` narrows the output to one environment. A deployment that publishes one
 check for every environment refuses it, since there is nothing to narrow.
 `--json` gives each row a stable `reason` code for a script or an agent to
-branch on; the codes are the dispositions below. Each caller has a
+branch on. The codes are the dispositions below. Each caller has a
 [request budget](configuration.md#check-inspection) for these reads, and a
 loop that exceeds it is refused with a retry delay, so it cannot spend the
 GitHub quota the merge gate needs.
@@ -1430,7 +1430,7 @@ codes. "Waits on" is the heading the row appears under.
 | `awaiting_replan_after_apply` | SchemaBot | An apply succeeded, but its result is recorded for an earlier commit. | SchemaBot plans the database again once the apply settles. If it has not, comment `schemabot plan -e <environment>`. |
 | `awaiting_participant_result` | SchemaBot | The check is built from another deployment's result, which has not arrived. | Follow the deployment that owes the result. The block lifts when it reports. |
 | `environment_not_configured` | An operator | The row is for an environment this database is no longer configured for, so no plan of that environment can replace it. | Push a commit, or comment `schemabot plan -e <environment>` for an environment the database is configured for. The next plan of the database removes the row. |
-| `reconciliation_owed` | An operator | An apply ended in a way that may leave the target different from the pull request: for example, it failed or was rolled back, or it started before the pull request stopped changing the database. | Once the apply has settled, make the two agree: apply the change again, or change the pull request to match the target. Then comment the `schemabot plan` command the row names. After a rollback, or once the pull request no longer changes the database, change the pull request; the row says which. |
+| `reconciliation_owed` | An operator | An apply ended in a way that may leave the target different from the pull request: for example, it failed or was rolled back, or it started before the pull request stopped changing the database. | Once the apply has settled, make the two agree: apply the change again, or change the pull request to match the target. Then comment the `schemabot plan` command the row names. After a rollback, or once the pull request no longer changes the database, change the pull request. The row says which. |
 | `aggregate_rollup` | Its rows | The `_aggregate` row, which rolls up the environment's per-database rows. | Read the other rows. The rollup clears when they all do. An `_aggregate` row with a different disposition has a problem of its own. |
 
 ### Recover missing GitHub checks

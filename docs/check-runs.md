@@ -986,8 +986,8 @@ does: a plan-only or rolled-back row turns successful, and a row an apply
 owns stays blocked until the target is reconciled. A plan comment naming one
 database (`-d`) leaves the other databases' rows as they are. To compare the pull request with
 the target, add or toggle a `# nonce` comment line in that database's
-`schemabot.yaml` and plan again; an empty plan means the two match (see
-[reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)).
+`schemabot.yaml` and plan again. An empty plan means the two match. See
+[reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
 The `do:` line says so.
 
 ### Backfilling missing Check Runs

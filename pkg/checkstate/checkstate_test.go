@@ -267,8 +267,8 @@ func TestDiagnoseReadsAStoppedApplyAsOperatorOwned(t *testing.T) {
 	assert.False(t, got.SelfConverging)
 	assert.Equal(t, "Run one of these. To resume the stopped apply, run `schemabot start apply-81 -e staging`. "+
 		"To end it, run `schemabot cancel apply-81 -e staging`. "+
-		"To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request; "+
-		"if the pull request changes more than one database, add `-d shipments` to apply only this one. "+
+		"To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request. "+
+		"If the pull request changes more than one database, add `-d shipments` to apply only this one. "+
 		"The new apply takes over the stopped copy, and asks before it throws one away. "+
 		"The apply does not settle on its own, and a plan does not clear this row.", got.Remedy)
 }
@@ -529,5 +529,5 @@ func TestMatchTargetRemedyNamesTheNonceEditForAComparison(t *testing.T) {
 		"Then comment `schemabot plan -e staging` on the pull request. "+
 		"The plan clears this block once the two match, and otherwise lists what still differs. "+
 		"With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. "+
-		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match.", got)
+		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again. An empty plan means the two match.", got)
 }

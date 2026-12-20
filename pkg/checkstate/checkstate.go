@@ -383,7 +383,7 @@ func stoppedApplyRemedy(check *storage.Check, apply *storage.Apply, tenant strin
 	applyID := orPlaceholder(apply.ApplyIdentifier, "<apply-id>")
 	return fmt.Sprintf("Run one of these. To resume the stopped apply, run `schemabot start %s -e %s`. "+
 		"To end it, run `schemabot cancel %s -e %s`. "+
-		"To apply the pull request's current schema instead, comment `%s` on the pull request; if the pull request changes more than one database, add `-d %s` to apply only this one. "+
+		"To apply the pull request's current schema instead, comment `%s` on the pull request. If the pull request changes more than one database, add `-d %s` to apply only this one. "+
 		"The new apply takes over the stopped copy, and asks before it throws one away. "+
 		"The apply does not settle on its own, and a plan does not clear this row.",
 		applyID, environment, applyID, environment, withTenant("schemabot apply -e "+environment, tenant), database)
@@ -422,7 +422,7 @@ func ReconciliationRemedy(planCommands ...string) string {
 func MatchTargetRemedy(planCommands ...string) string {
 	return reconciliationRemedy("change the pull request to match the target", planCommands) +
 		" With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. " +
-		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match."
+		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again. An empty plan means the two match."
 }
 
 func reconciliationRemedy(firstStep string, planCommands []string) string {
