@@ -210,7 +210,7 @@ func TestWriteChecksBackfillReportAllReposDisabled(t *testing.T) {
 	require.NoError(t, writeChecksBackfillReport(&out, report))
 
 	rendered := out.String()
-	assert.Contains(t, rendered, "All 2 repositories have Check Runs disabled (enable_checks: false); nothing to scan: octo/off, octo/quiet.")
+	assert.Contains(t, rendered, "All 2 repositories have Check Runs disabled (enable_checks: false): octo/off, octo/quiet. Nothing to scan.")
 	assert.NotContains(t, rendered, "Scanned")
 }
 
@@ -228,7 +228,7 @@ func TestWriteChecksBackfillReportSingleRepoDisabled(t *testing.T) {
 	require.NoError(t, writeChecksBackfillReport(&out, report))
 
 	rendered := out.String()
-	assert.Contains(t, rendered, "Repository octo/off has Check Runs disabled (enable_checks: false); nothing to scan.")
+	assert.Contains(t, rendered, "Repository octo/off has Check Runs disabled (enable_checks: false). Nothing to scan.")
 	assert.NotContains(t, rendered, "Scanned")
 }
 
@@ -819,7 +819,7 @@ func TestChecksBackfillCancelWithUnwritableStdoutSaysTheReportWasNotWritten(t *t
 				return server
 			},
 			cmd:      &ChecksBackfillCmd{Repo: "octo/repo", StuckAfter: "1h", JSON: true},
-			wantNote: "Some Check Runs may already be recreated. Run the command again to finish; it recreates only the Check Runs still missing.",
+			wantNote: "Some Check Runs may already be recreated. Run the command again to finish. It recreates only the Check Runs still missing.",
 		},
 	}
 	for _, tt := range tests {
@@ -968,7 +968,7 @@ func TestChecksBackfillCancelWhileRecreatingChecksPrintsPartialReport(t *testing
 // interrupted outcomes the report shows: "not confirmed" for a PR the server
 // may have acted on, "not attempted" for a PR that was never sent.
 func TestChecksBackfillInterruptedRecreateNoteExplainsTheOutcomesShown(t *testing.T) {
-	const finish = " Run the command again to finish; it recreates only the Check Runs still missing."
+	const finish = " Run the command again to finish. It recreates only the Check Runs still missing."
 	tests := []struct {
 		name     string
 		outcomes []string
@@ -1031,7 +1031,7 @@ func TestChecksBackfillCancelWhileRecreatingChecksMarksTheTextReport(t *testing.
 	lines := strings.Split(output, "\n")
 	require.GreaterOrEqual(t, len(lines), 2)
 	assert.Equal(t, "Scanned 11 open PRs in octo/repo for SchemaBot (production).", lines[0])
-	assert.Equal(t, `Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish; it recreates only the Check Runs still missing.`, lines[1])
+	assert.Equal(t, `Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish. It recreates only the Check Runs still missing.`, lines[1])
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/1", "SchemaBot (production)", "created 1 Check Run"},
 		renderedCells(lineContaining(t, output, "/pull/1 ")))
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/11", "SchemaBot (production)", checksBackfillUnconfirmedStatus},
@@ -1054,7 +1054,7 @@ func TestChecksBackfillCancelAfterAFailedRecreationPrintsTheTextReport(t *testin
 	assert.Equal(t, ExitInterrupted, ExitCodeFor(runErr))
 	assert.True(t, strings.HasSuffix(stderr, "checks backfill canceled\n"), stderr)
 	assert.NotContains(t, stderr, "could not be written")
-	assert.Equal(t, `Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish; it recreates only the Check Runs still missing.`, strings.Split(output, "\n")[1])
+	assert.Equal(t, `Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish. It recreates only the Check Runs still missing.`, strings.Split(output, "\n")[1])
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/1", "SchemaBot (production)", "created 1 Check Run"},
 		renderedCells(lineContaining(t, output, "/pull/1 ")))
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/2", "SchemaBot (production)", "failed: boom"},
@@ -1261,7 +1261,7 @@ func TestChecksBackfillNamedRepoWithoutTheAppInstalledFails(t *testing.T) {
 	})
 
 	require.Error(t, runErr)
-	assert.EqualError(t, runErr, `GitHub App "staging" is not installed on octo/onboarding, so SchemaBot cannot read or create its Check Runs; install the App on octo/onboarding, or remove octo/onboarding from the server's repos config`)
+	assert.EqualError(t, runErr, `GitHub App "staging" is not installed on octo/onboarding, so SchemaBot cannot read or create its Check Runs. Install the App on octo/onboarding, or remove octo/onboarding from the server's repos config`)
 	assert.Equal(t, []string{"octo/onboarding"}, server.scannedRepos())
 	assert.Empty(t, output)
 }
@@ -1390,9 +1390,9 @@ func TestChecksBackfillScopeValidation(t *testing.T) {
 		want string
 	}{
 		{"skip-repo without all-repos", ChecksBackfillCmd{Repo: "octo/repo", SkipRepo: []string{"octo/big"}}, "--skip-repo only applies with --all-repos"},
-		{"pr with all-repos", ChecksBackfillCmd{AllRepos: true, PR: []int{7}}, "--pr needs a repository argument; PR numbers belong to one repository"},
+		{"pr with all-repos", ChecksBackfillCmd{AllRepos: true, PR: []int{7}}, "--pr needs a repository argument, because PR numbers belong to one repository"},
 		{"pr with last", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7}, Last: "2h"}, "--pr and --last cannot be used together; --pr already names the PRs to scan"},
-		{"nonpositive pr", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7, 0}}, "--pr numbers must be positive; got 0"},
+		{"nonpositive pr", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7, 0}}, "--pr numbers must be positive, but got 0"},
 		{"plan without pr", ChecksBackfillCmd{Repo: "octo/repo", Plan: true}, "--plan requires --pr: each plan reads every changed database's schema once per environment, so name the PRs to plan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

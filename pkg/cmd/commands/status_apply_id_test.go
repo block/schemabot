@@ -82,7 +82,7 @@ func TestStatusByApplyIDReportsUnknownApplyAsNotFound(t *testing.T) {
 		require.ErrorAs(t, err, &notFound, "json=%v", outputJSON)
 		assert.Equal(t, apitypes.ErrCodeNotFound, notFound.ErrorCode())
 		assert.Contains(t, err.Error(), `no schema change found for apply "apply-example-1" on this server`)
-		assert.Contains(t, err.Error(), "check the ID against the applies")
+		assert.Contains(t, err.Error(), "Check the ID against the applies")
 		assert.Equal(t, 1, ExitCodeFor(err))
 	}
 }

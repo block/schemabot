@@ -208,9 +208,9 @@ func storageSchemaDirectoryHint(dir string, entries []os.DirEntry) string {
 		}
 	}
 	if len(subdirectories) == 0 {
-		return "; point it at a release's schema directory, which holds one .sql file per storage table"
+		return ". Point it at a release's schema directory, which holds one .sql file per storage table"
 	}
-	return fmt.Sprintf("; it holds a directory per dialect, so point --schema-dir at the one your storage runs: %s", strings.Join(subdirectories, " or "))
+	return fmt.Sprintf(". It holds a directory per dialect, so point --schema-dir at the one your storage runs: %s", strings.Join(subdirectories, " or "))
 }
 
 // defaultStorageSchemaRepo is where a released tag's schema files are
@@ -343,7 +343,7 @@ func refuseInsecureRedirect(converging bool) func(*http.Request, []*http.Request
 			// that its report is unverified.
 			if err := cmdclient.GuardInsecureToken(request.URL); err != nil {
 				if converging {
-					return fmt.Errorf("refusing to converge a release redirected to %s://%s: %w; anything on the network path can change the schema files before they arrive, and a convergence runs whatever arrives against SchemaBot's own storage", request.URL.Scheme, request.URL.Host, err)
+					return fmt.Errorf("refusing to converge a release redirected to %s://%s: %w. Anything on the network path can change the schema files before they arrive, and a convergence runs whatever arrives against SchemaBot's own storage", request.URL.Scheme, request.URL.Host, err)
 				}
 				warnPlaintextSchemaSource(request.URL)
 			}
@@ -357,7 +357,7 @@ func refuseInsecureRedirect(converging bool) func(*http.Request, []*http.Request
 		// which passed this check before the token was set, so this refusal is
 		// a backstop for that invariant rather than a path a real chain takes.
 		if err := cmdclient.GuardInsecureToken(request.URL); err != nil {
-			return fmt.Errorf("refusing a redirect to %s://%s: %w; the redirect stays on the same origin, so the token would follow it in plaintext", request.URL.Scheme, request.URL.Host, err)
+			return fmt.Errorf("refusing a redirect to %s://%s: %w. The redirect stays on the same origin, so the token would follow it in plaintext", request.URL.Scheme, request.URL.Host, err)
 		}
 		return nil
 	}
@@ -505,7 +505,7 @@ func listReleaseSchemaFiles(ctx context.Context, client *http.Client, repo, tag,
 		return nil, fmt.Errorf("release %s in %s has no .sql files in %s: check that the tag exists and names a SchemaBot release", tag, repo, directory)
 	}
 	if len(files) > storageSchemaMaxFiles {
-		return nil, fmt.Errorf("release %s in %s has %d .sql files in %s, past the %d a storage schema can have; check that the tag names a SchemaBot release", tag, repo, len(files), directory, storageSchemaMaxFiles)
+		return nil, fmt.Errorf("release %s in %s has %d .sql files in %s, past the %d a storage schema can have. Check that the tag names a SchemaBot release", tag, repo, len(files), directory, storageSchemaMaxFiles)
 	}
 	return files, nil
 }
@@ -539,7 +539,7 @@ func getReleaseContents(ctx context.Context, client *http.Client, repo, tag, pat
 		// Refuse rather than leak it: the same rule the API transport applies
 		// to SchemaBot's own token.
 		if err := cmdclient.GuardInsecureToken(request.URL); err != nil {
-			return nil, fmt.Errorf("%w; GITHUB_API_URL is %s — point it at an https:// host, or unset GITHUB_TOKEN and GH_TOKEN to fetch a public release without one", err, storageSchemaReleaseAPIBase())
+			return nil, fmt.Errorf("%w. GITHUB_API_URL is %s. Point it at an https:// host, or unset GITHUB_TOKEN and GH_TOKEN to fetch a public release without one", err, storageSchemaReleaseAPIBase())
 		}
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -557,7 +557,7 @@ func getReleaseContents(ctx context.Context, client *http.Client, repo, tag, pat
 		return nil, fmt.Errorf("read %s at %s from %s: %w", path, tag, repo, err)
 	}
 	if len(body) > storageSchemaMaxFileBytes {
-		return nil, fmt.Errorf("%s at %s in %s is larger than the %d MiB a storage schema file can be; check that the tag names a SchemaBot release", path, tag, repo, storageSchemaMaxFileBytes>>20)
+		return nil, fmt.Errorf("%s at %s in %s is larger than the %d MiB a storage schema file can be. Check that the tag names a SchemaBot release", path, tag, repo, storageSchemaMaxFileBytes>>20)
 	}
 	return body, nil
 }

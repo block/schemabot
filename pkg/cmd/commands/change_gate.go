@@ -42,7 +42,7 @@ func reportChangeGate(err error, environment, operation string, overrideAsked, q
 		templates.WriteChangeGateRefused(data)
 		return fmt.Errorf("%w: %w", ErrSilent, err)
 	case apiErr.ErrorCode == apitypes.ErrCodeChangeGateUnavailable:
-		return authored("SchemaBot could not check the freezes, so nothing started; try again in a moment", err)
+		return authored("SchemaBot could not check the freezes, so nothing started. Try again in a moment", err)
 	}
 	return err
 }

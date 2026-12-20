@@ -161,7 +161,7 @@ func TestApplyExplainsAnUnavailableChangeGate(t *testing.T) {
 
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrSilent)
-	assert.ErrorContains(t, err, "SchemaBot could not check the freezes, so nothing started; try again in a moment")
+	assert.ErrorContains(t, err, "SchemaBot could not check the freezes, so nothing started. Try again in a moment")
 	assert.Equal(t, int32(1), releases.Load(), "nothing started, so the lock is released")
 }
 
@@ -232,7 +232,7 @@ func TestStartAndCutoverFreezeRefusal(t *testing.T) {
 
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, ErrSilent)
-			assert.ErrorContains(t, err, "SchemaBot could not check the freezes, so nothing started; try again in a moment")
+			assert.ErrorContains(t, err, "SchemaBot could not check the freezes, so nothing started. Try again in a moment")
 		})
 	}
 }

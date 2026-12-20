@@ -75,7 +75,7 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 	yes, err := askYesNo(ctx, g.in, g.out, "  Connect GitHub so SchemaBot plans every pull request?\n  This creates a GitHub App in your browser. [Y/n] ")
 	if ctx.Err() != nil {
 		slog.Debug("init was interrupted at the GitHub question", "error", ctx.Err())
-		return fmt.Errorf("your schema is ready; connect GitHub any time with %s: %w", later, ctx.Err())
+		return fmt.Errorf("your schema is ready. Connect GitHub any time with %s: %w", later, ctx.Err())
 	}
 	if err != nil {
 		return err
@@ -88,7 +88,7 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 		return writeErr(err)
 	}
 	if err := g.connect(ctx, schemaDir); err != nil {
-		return fmt.Errorf("your schema is ready, but connecting GitHub did not finish; run %s to try again: %w", later, err)
+		return fmt.Errorf("your schema is ready, but connecting GitHub did not finish. Run %s to try again: %w", later, err)
 	}
 	return nil
 }

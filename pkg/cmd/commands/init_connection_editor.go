@@ -229,7 +229,7 @@ func (m *initWizard) connectionEditorView() string {
 	case "paste":
 		b.WriteString("Paste your connection string. Input is hidden.\n\n" + m.input.View())
 	case "details":
-		labels := []string{"Host", "Port", "Database", "Username", "Password (hidden; Enter for none)"}
+		labels := []string{"Host", "Port", "Database", "Username", "Password (hidden, Enter for none)"}
 		b.WriteString(labels[e.detail] + "\n\n" + m.input.View())
 	case "reference":
 		b.WriteString("Use env:VARIABLE or file:/absolute/path.\nThe file should contain only the connection string.\n\n" + m.input.View())

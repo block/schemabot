@@ -30,7 +30,7 @@ type ApplyCmd struct {
 	SchemaDir    string        `short:"s" required:"" help:"Schema directory with schemabot.yaml and .sql files" name:"schema_dir"`
 	Environment  string        `short:"e" required:"" help:"Target environment"`
 	Target       string        `help:"Plan and apply only this rollout member of the environment: its target, or deployment/target when the name is ambiguous" name:"target"`
-	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first; apply again without --shard to finish; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -" name:"shard"`
+	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first. Apply again without --shard to finish. Pass a comma-separated list or repeat the flag, written --shard=-80,80-c0 since a name can start with -" name:"shard"`
 	Repository   string        `help:"Repository name (optional, for tracking)"`
 	PullRequest  int           `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`

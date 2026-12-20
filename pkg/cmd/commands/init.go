@@ -29,7 +29,7 @@ import (
 // Both routes use the same initialization workflow.
 type InitCmd struct {
 	Sample         bool         `help:"Start a disposable local MySQL, PostgreSQL, or Vitess database with sample tables (requires Docker)"`
-	NonInteractive bool         `name:"non-interactive" help:"Never prompt; report missing inputs instead"`
+	NonInteractive bool         `name:"non-interactive" help:"Never prompt. Report missing inputs instead"`
 	interactive    bool         `kong:"-"`
 	progress       func(string) `kong:"-"`
 	ReuseSchema    bool         `name:"reuse-schema" help:"Verify existing desired files without replacing them"`
@@ -38,9 +38,9 @@ type InitCmd struct {
 	Type           string       `help:"Database engine: mysql, postgres, or vitess"`
 	DSN            string       `help:"Target connection as env:VARIABLE or file:/absolute/path (credentials stay out of schema files)"`
 	Integrated     bool         `help:"Create a separate schemabot database on the application server for SchemaBot state"`
-	StorageDSN     string       `name:"storage-dsn" help:"Existing separate state database as env:VARIABLE or file:/absolute/path; startup initializes SchemaBot metadata tables"`
+	StorageDSN     string       `name:"storage-dsn" help:"Existing separate state database as env:VARIABLE or file:/absolute/path. Startup initializes SchemaBot metadata tables"`
 	SchemaDir      string       `name:"schema-dir" short:"s" default:"schema" help:"New schema directory, or unchanged files from a prior initialization"`
-	Namespaces     []string     `name:"namespace" help:"Explicit namespace to import; repeat for multiple namespaces"`
+	Namespaces     []string     `name:"namespace" help:"Explicit namespace to import. Repeat for multiple namespaces"`
 	Runtime        string       `default:"local" help:"Local runtime identity"`
 	JSON           bool         `name:"json" help:"Return the verified setup result as JSON"`
 
@@ -221,7 +221,7 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	}
 	profile := initProfileName(cfg, g.Profile, cmd.Runtime)
 	if existing, ok := cfg.Profiles[profile]; ok && !reflect.DeepEqual(existing, client.Profile{LocalRuntime: cmd.Runtime}) {
-		return nil, fmt.Errorf("profile %q already has a different connection; choose another --profile", profile)
+		return nil, fmt.Errorf("profile %q already has a different connection. Choose another --profile", profile)
 	}
 	reuse, err := initSchemaReuse(cmd.SchemaDir)
 	if err != nil {
@@ -258,7 +258,7 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	if cmd.ReuseSchema {
 		exclusions, err = stageExistingInitSchema(root, stage, cmd.Database, cmd.Type, cmd.Environment, namespaces)
 		if err != nil {
-			return nil, fmt.Errorf("cannot reuse schema directory %q; choose an existing configured directory for --reuse-schema: %w", root, err)
+			return nil, fmt.Errorf("cannot reuse schema directory %q: %w. Choose an existing configured directory for --reuse-schema", root, err)
 		}
 	}
 	dir, err := localruntime.Directory(cmd.Runtime)
@@ -373,7 +373,7 @@ func withOtherBuildRemedy(err error) error {
 	if !ok {
 		return err
 	}
-	return fmt.Errorf("%w; once no apply is running on it, run `%s`, then run init again", err, localruntime.StopCommand(cliname.Name(), other.ID))
+	return fmt.Errorf("%w. Once no apply is running on it, run `%s`, then run init again", err, localruntime.StopCommand(cliname.Name(), other.ID))
 }
 
 func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Manager, stage, root, profile string, namespaces []string, exclusions client.PlanExclusions) (*initResult, error) {
@@ -438,7 +438,7 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 		if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
 			return nil, fmt.Errorf("save connection for reviewing existing schema differences: %w", err)
 		}
-		return nil, &initSchemaDriftError{message: fmt.Sprintf("your existing schema files differ from the live database; your edits were preserved. Review them with %s plan -s %s -e %s --profile %s instead of rerunning setup:\n  %s", cliname.Name(), initShellArg(cmd.SchemaDir), initShellArg(cmd.Environment), initShellArg(profile), strings.Join(describeOnboardPlanChanges(baseline), "\n  "))}
+		return nil, &initSchemaDriftError{message: fmt.Sprintf("your existing schema files differ from the live database. Your edits were preserved. Review them with %s plan -s %s -e %s --profile %s instead of rerunning setup:\n  %s", cliname.Name(), initShellArg(cmd.SchemaDir), initShellArg(cmd.Environment), initShellArg(profile), strings.Join(describeOnboardPlanChanges(baseline), "\n  "))}
 	}
 	cmd.reportProgress("Saving your schema files and connection...")
 	if err := publishVerifiedInitSchema(stage, root, baseline, cmd.Database, cmd.Environment); err != nil {
@@ -459,14 +459,14 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 // profile a reused file named before.
 func (cmd *InitCmd) saveProfile(root, profile string) (previous string, err error) {
 	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
-		return "", fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
+		return "", fmt.Errorf("verified schema is available at %s, but the profile could not be saved: %w. Rerun with the same inputs", root, err)
 	}
 	if !cmd.ReuseSchema {
 		return "", nil
 	}
 	previous, err = cmd.recordProfile(root, profile)
 	if err != nil {
-		return "", fmt.Errorf("verified schema is available at %s, but schemabot.yaml could not name profile %s; pass --profile %s to plan and apply: %w", root, profile, profile, err)
+		return "", fmt.Errorf("verified schema is available at %s, but schemabot.yaml could not name profile %s: %w. Pass --profile %s to plan and apply", root, profile, err, profile)
 	}
 	return previous, nil
 }
@@ -556,10 +556,10 @@ func publishInitSchemaWithRename(stage, root string, rename func(string, string)
 	}
 	proposed, err := initSchemaSnapshot(stage)
 	if err != nil {
-		return fmt.Errorf("compare verified import; existing files were preserved: %w", err)
+		return fmt.Errorf("compare verified import: %w. Existing files were preserved", err)
 	}
 	if !reflect.DeepEqual(existing, proposed) {
-		return fmt.Errorf("schema directory %s differs from the verified import; existing files were preserved", root)
+		return fmt.Errorf("schema directory %s differs from the verified import. Existing files were preserved", root)
 	}
 	return nil
 }
@@ -577,7 +577,7 @@ func initSchemaSnapshot(root string) (map[string]string, error) {
 		}
 		entries++
 		if entries > initSnapshotMaxEntries {
-			return fmt.Errorf("schema directory exceeds %d entries; choose a dedicated schema directory", initSnapshotMaxEntries)
+			return fmt.Errorf("schema directory exceeds %d entries. Choose a dedicated schema directory", initSnapshotMaxEntries)
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("schema import cannot reuse symlinks: %s", path)
@@ -600,7 +600,7 @@ func initSchemaSnapshot(root string) (map[string]string, error) {
 			return fmt.Errorf("inspect schema file: %w", err)
 		}
 		if info.Size() > remaining {
-			return fmt.Errorf("schema directory exceeds %d bytes; choose a dedicated schema directory", initSnapshotMaxBytes)
+			return fmt.Errorf("schema directory exceeds %d bytes. Choose a dedicated schema directory", initSnapshotMaxBytes)
 		}
 		f, err := os.Open(path)
 		if err != nil {
@@ -612,7 +612,7 @@ func initSchemaSnapshot(root string) (map[string]string, error) {
 			return fmt.Errorf("read schema file: %w", err)
 		}
 		if int64(len(data)) > remaining {
-			return fmt.Errorf("schema directory exceeds %d bytes; choose a dedicated schema directory", initSnapshotMaxBytes)
+			return fmt.Errorf("schema directory exceeds %d bytes. Choose a dedicated schema directory", initSnapshotMaxBytes)
 		}
 		remaining -= int64(len(data))
 		result[relative] = string(data)
@@ -639,7 +639,7 @@ func retainedInitError(ctx context.Context, err error) error {
 	if initStoppedByOperator(ctx, err) {
 		return initInterrupted(ctx, fmt.Sprintf(initCancelledAfterRegistration, cliname.Name()))
 	}
-	return fmt.Errorf("initialization incomplete; runtime registration is retained for retry: %w", err)
+	return fmt.Errorf("initialization incomplete: %w. Runtime registration is retained for retry", err)
 }
 
 // The notices an init the operator stopped prints before it exits with the
@@ -648,16 +648,16 @@ func retainedInitError(ctx context.Context, err error) error {
 const (
 	// Stopped on a screen that asks for the setup's inputs, before any of them
 	// was acted on.
-	initCancelledNothingChanged = "Setup cancelled; nothing was changed."
+	initCancelledNothingChanged = "Setup cancelled. Nothing was changed."
 	// Stopped during a connection check, which only reads.
 	initCancelledBeforeRegistration = "Setup cancelled before the runtime was registered. Run `%s init` again to retry."
 	// Stopped while the integrated state database was being created. Whether
 	// the creation finished is not known here, and a retry answers it: it
 	// creates the database, or refuses one that exists and says how to connect
 	// to it instead.
-	initCancelledPreparingStorage = "Setup cancelled while preparing the schemabot database on your server; the runtime was not registered. Run `%s init` again: it finishes the setup, or says how to continue if the database was already created."
+	initCancelledPreparingStorage = "Setup cancelled while preparing the schemabot database on your server. The runtime was not registered. Run `%s init` again: it finishes the setup, or says how to continue if the database was already created."
 	// Stopped once the runtime was registered.
-	initCancelledAfterRegistration = "Setup cancelled; runtime registration is retained for retry. Run `%s init` again with the same flags to finish it."
+	initCancelledAfterRegistration = "Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags to finish it."
 )
 
 // initStoppedByOperator reports whether err is the operator stopping the

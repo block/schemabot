@@ -29,8 +29,8 @@ import (
 type PlanCmd struct {
 	SchemaDir   string   `short:"s" help:"Schema directory with schemabot.yaml and .sql files" default:"." name:"schema_dir"`
 	Environment string   `short:"e" help:"Target environment (omit to show all environments)"`
-	Target      string   `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous; requires -e" name:"target"`
-	Shards      []string `help:"Plan the schema change for these shards of a sharded target first, so an apply of the plan runs on them alone; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -; requires -e" name:"shard"`
+	Target      string   `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous. Requires -e" name:"target"`
+	Shards      []string `help:"Plan the schema change for these shards of a sharded target first, so an apply of the plan runs on them alone. Pass a comma-separated list or repeat the flag, written --shard=-80,80-c0 since a name can start with -. Requires -e" name:"shard"`
 	Repository  string   `help:"Repository name (optional, for tracking)"`
 	PullRequest int      `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	JSON        bool     `help:"Output as JSON"`
@@ -39,14 +39,14 @@ type PlanCmd struct {
 // Run executes the plan command.
 func (cmd *PlanCmd) Run(g *Globals) error {
 	if cmd.Target != "" && cmd.Environment == "" {
-		errMsg := "--target names a rollout member of one environment; pass -e with it"
+		errMsg := "--target names a rollout member of one environment. Pass -e with it"
 		if cmd.JSON {
 			return client.ExitWithJSON("invalid_request", errMsg)
 		}
 		return fmt.Errorf("%s", errMsg)
 	}
 	if len(cmd.Shards) > 0 && cmd.Environment == "" {
-		errMsg := "--shard names shards of one environment's target; pass -e with it"
+		errMsg := "--shard names shards of one environment's target. Pass -e with it"
 		if cmd.JSON {
 			return client.ExitWithJSON("invalid_request", errMsg)
 		}

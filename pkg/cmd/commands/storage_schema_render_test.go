@@ -259,7 +259,7 @@ func TestOutputStorageSchemaConvergence_RefusedRunsSayNothingRan(t *testing.T) {
 	out := captureStdout(func() {
 		require.NoError(t, outputStorageSchemaConvergence(gated, gated, false, []string{"storage", "apply", "--allow-unsafe"}))
 	})
-	assert.Contains(t, out, glyph.Refused+" Ran no statements against schemabot on db-1.example; the storage schema is unchanged.")
+	assert.Contains(t, out, glyph.Refused+" Ran no statements against schemabot on db-1.example. The storage schema is unchanged.")
 	assert.NotContains(t, out, "✓ Ran", "nothing ran, so nothing succeeded")
 	assert.Equal(t, 1, strings.Count(out, "Needs manual remediation"))
 

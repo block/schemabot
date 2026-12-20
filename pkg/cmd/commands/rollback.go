@@ -15,7 +15,7 @@ import (
 // RollbackCmd rollbacks a database to its schema state before a specific apply.
 type RollbackCmd struct {
 	ApplyID      string        `arg:"" required:"" help:"Apply ID to rollback"`
-	Environment  string        `short:"e" help:"Environment the apply ran in (required; the refusal names it)"`
+	Environment  string        `short:"e" help:"Environment the apply ran in (required). If it is wrong, the refusal names the right one"`
 	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
 	Watch        bool          `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
 	DeferCutover bool          `help:"Defer cutover until manual trigger" name:"defer-cutover"`

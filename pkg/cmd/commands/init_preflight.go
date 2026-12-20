@@ -14,7 +14,7 @@ func checkInitPublication(stage string, rename func(string, string) error) error
 		return fmt.Errorf("prepare schema publication check: %w", err)
 	}
 	if err := rename(from, to); err != nil {
-		return fmt.Errorf("schema directory must support exclusive directory rename; choose --schema-dir on a local filesystem such as APFS or ext4: %w", err)
+		return fmt.Errorf("schema directory must support exclusive directory rename: %w. Choose --schema-dir on a local filesystem such as APFS or ext4", err)
 	}
 	if err := os.Remove(to); err != nil {
 		return fmt.Errorf("remove schema publication check: %w", err)
