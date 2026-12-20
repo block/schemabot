@@ -1,6 +1,7 @@
 package storagetest
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +58,26 @@ func TestFreezes(t *testing.T, h Harness) {
 
 		_, err = store.Freezes().Get(ctx, freeze.Identifier)
 		require.ErrorIs(t, err, storage.ErrFreezeNotFound, "an invalid freeze is never stored")
+	})
+
+	// Every refusal under a freeze quotes its reason, so storage refuses one
+	// longer than a refusal can carry, whatever its caller.
+	t.Run("Create_RejectsAReasonOverTheLimit", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		freeze := onDemandFreeze("production", time.Now().UTC())
+		freeze.Reason = strings.Repeat("x", storage.FreezeReasonMax+1)
+		_, err := store.Freezes().Create(ctx, freeze)
+		require.ErrorContains(t, err, "freeze reason is 501 characters. The limit is 500")
+
+		_, err = store.Freezes().Get(ctx, freeze.Identifier)
+		require.ErrorIs(t, err, storage.ErrFreezeNotFound, "a freeze with a reason over the limit is never stored")
+
+		freeze.Reason = strings.Repeat("x", storage.FreezeReasonMax)
+		created, err := store.Freezes().Create(ctx, freeze)
+		require.NoError(t, err)
+		assert.Equal(t, freeze.Reason, created.Reason, "a reason at the limit is stored whole")
 	})
 
 	t.Run("Create_DuplicateIdentifier", func(t *testing.T) {

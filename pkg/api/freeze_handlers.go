@@ -101,6 +101,12 @@ func (s *Service) freezeFromRequest(ctx context.Context, req *apitypes.CreateFre
 	startsAt := now
 	if req.StartsAt != nil {
 		startsAt = req.StartsAt.UTC()
+		// A start already passed would record the freeze as holding changes
+		// that ran before anyone set it.
+		if startsAt.Before(now) {
+			return nil, fmt.Errorf("freeze start time %s is in the past. Leave it out to start the freeze now",
+				startsAt.Format(time.RFC3339))
+		}
 	}
 	if req.EndsAt != nil && !req.EndsAt.After(now) {
 		return nil, errors.New("freeze end time must be in the future")
@@ -120,6 +126,9 @@ func (s *Service) freezeFromRequest(ctx context.Context, req *apitypes.CreateFre
 		Source:      storage.FreezeSourceManual,
 	}
 	if err := freeze.Validate(); err != nil {
+		return nil, err
+	}
+	if err := checkFreezeScopeHoldsSomething(config, freeze); err != nil {
 		return nil, err
 	}
 	return freeze, nil

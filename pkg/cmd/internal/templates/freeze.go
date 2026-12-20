@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -79,11 +80,23 @@ func freezeWindowEnd(f apitypes.Freeze) string {
 	return freezeUntil(f)
 }
 
+// quotedFreezeReason is a freeze reason quoted beside a change the freeze
+// holds, cut where the pull request comment cuts it.
+func quotedFreezeReason(reason string) string {
+	return ui.ClampLine(reason, ui.MaxQuotedFreezeReason)
+}
+
+// recordedFreezeReason is a reason on a freeze's own record. Storage caps a
+// freeze reason, and the cut holds any reason to that length on one line.
+func recordedFreezeReason(reason string) string {
+	return ui.ClampLine(reason, storage.FreezeReasonMax)
+}
+
 // freezeLifted says who lifted a freeze, when, and why.
 func freezeLifted(f apitypes.Freeze) string {
 	lifted := fmt.Sprintf("by %s at %s", ui.TerminalSafeLine(f.LiftedBy), freezeTime(*f.LiftedAt))
 	if f.LiftReason != "" {
-		lifted += ": " + ui.TerminalSafeLine(f.LiftReason)
+		lifted += ": " + recordedFreezeReason(f.LiftReason)
 	}
 	return lifted
 }
@@ -96,7 +109,7 @@ func WriteFreezeCreated(f apitypes.Freeze) {
 	}
 	fmt.Printf("%s %s created: %s %s (%s, %s) by %s. Reason: %s\n", glyph.Attention,
 		ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Environment), state,
-		freezeKind(f.Kind), freezeUntil(f), ui.TerminalSafeLine(f.CreatedBy), ui.TerminalSafeLine(f.Reason))
+		freezeKind(f.Kind), freezeUntil(f), ui.TerminalSafeLine(f.CreatedBy), recordedFreezeReason(f.Reason))
 	fmt.Printf("   Scope:           %s\n", freezeScope(f))
 	fmt.Printf("   Starts:          %s\n", freezeTime(f.StartsAt))
 	fmt.Printf("   Running applies: %s\n", freezeRunning(f))
@@ -167,7 +180,7 @@ func FrozenRetrySummary(environment string, freezes []apitypes.Freeze) string {
 	var held []string
 	for _, f := range freezes {
 		if f.InEffect {
-			held = append(held, fmt.Sprintf("%s (%s)", ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Reason)))
+			held = append(held, fmt.Sprintf("%s (%s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason)))
 		}
 	}
 	return fmt.Sprintf("%s is frozen by %s. Replace the --override placeholder with why this change can't wait.",
@@ -193,7 +206,7 @@ func writeFreezeRows(f apitypes.Freeze, heading string, detail bool) {
 	row := func(label, value string) { fmt.Printf("     %-10s %s\n", label+":", value) }
 	row("Scope", freezeScope(f))
 	row("Window", freezeTime(f.StartsAt)+" "+freezeWindowEnd(f))
-	row("Reason", ui.TerminalSafeLine(f.Reason))
+	row("Reason", recordedFreezeReason(f.Reason))
 	row("By", ui.TerminalSafeLine(f.CreatedBy))
 	switch {
 	case cancelledBeforeStart(f):
@@ -301,7 +314,7 @@ func ChangeGateRefusedText(d ChangeGateRefusedData) []string {
 	}
 	lines := []string{fmt.Sprintf("%s %s is frozen. %s", glyph.Frozen, ui.TerminalSafeLine(d.Environment), outcome)}
 	for _, b := range d.Blockers {
-		lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(b.ID), ui.TerminalSafeLine(b.Reason), ui.FreezeUntil(b.EndsAt)))
+		lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(b.ID), quotedFreezeReason(b.Reason), ui.FreezeUntil(b.EndsAt)))
 	}
 	switch {
 	case d.OverrideRequest != nil:
@@ -348,7 +361,7 @@ func StoppedByFreezeText(freeze *apitypes.FreezeStopRef, applyID, environment st
 	}
 	text := "Stopped by freeze " + ui.TerminalSafeLine(freeze.ID)
 	if freeze.Reason != "" {
-		text += " (" + ui.TerminalSafeLine(freeze.Reason) + ")"
+		text += " (" + quotedFreezeReason(freeze.Reason) + ")"
 	}
 	start := cliname.Command("start", ui.TerminalSafeLine(applyID), "-e", ui.TerminalSafeLine(environment))
 	if freeze.Ended {
@@ -383,7 +396,7 @@ func PlanFreezesText(environment string, freezes []apitypes.Freeze) []string {
 	if len(inEffect) > 0 {
 		lines = append(lines, fmt.Sprintf("%s %s is frozen, so applying this plan would be refused now.", glyph.Frozen, env))
 		for _, f := range inEffect {
-			lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Reason), freezeUntil(f)))
+			lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason), freezeUntil(f)))
 		}
 		subject := "the freeze"
 		if len(inEffect) > 1 {
@@ -405,7 +418,7 @@ func PlanFreezesText(environment string, freezes []apitypes.Freeze) []string {
 		}
 		lines = append(lines, fmt.Sprintf("%s %s in %s. Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a start or cutover the change still needs.", glyph.Frozen, subject, env))
 		for _, f := range scheduled {
-			lines = append(lines, fmt.Sprintf("   %s  %s  (starts %s, %s)", ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Reason), freezeTime(f.StartsAt), freezeUntil(f)))
+			lines = append(lines, fmt.Sprintf("   %s  %s  (starts %s, %s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason), freezeTime(f.StartsAt), freezeUntil(f)))
 		}
 	}
 	return lines

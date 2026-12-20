@@ -286,7 +286,13 @@ func TestFreezeCreateRejectsInvalidRequests(t *testing.T) {
 		"planned without end":  {`{"environment":"staging","kind":"planned","reason":"x"}`, "planned freeze needs an end time"},
 		"bad running policy":   {`{"environment":"staging","running":"pause","reason":"x"}`, "freeze running policy"},
 		"end in the past":      {`{"environment":"staging","ends_at":"2026-11-19T00:00:00Z","reason":"x"}`, "end time must be in the future"},
-		"unknown field":        {`{"environment":"staging","reason":"x","scope":"all"}`, "unknown field"},
+		"start in the past": {`{"environment":"staging","kind":"planned","starts_at":"2026-11-19T00:00:00Z","ends_at":"2026-11-25T00:00:00Z","reason":"x"}`,
+			"freeze start time 2026-11-19T00:00:00Z is in the past. Leave it out to start the freeze now"},
+		"reason over the limit": {fmt.Sprintf(`{"environment":"staging","reason":%q}`, strings.Repeat("x", storage.FreezeReasonMax+1)),
+			"freeze reason is 501 characters. The limit is 500"},
+		"unknown deployment": {`{"environment":"staging","deployments":["nosuch"],"reason":"x"}`,
+			`deployment "nosuch" is not configured in environment "staging". Its deployments are orders, payments`},
+		"unknown field": {`{"environment":"staging","reason":"x","scope":"all"}`, "unknown field"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -303,6 +309,71 @@ func TestFreezeCreateRejectsInvalidRequests(t *testing.T) {
 	var list apitypes.FreezeListResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
 	assert.Empty(t, list.Recent)
+}
+
+// A freeze whose deployments and databases share no deployment would be
+// reported as set while it holds nothing. Here payments runs on cash and
+// square in staging, and orders only on square: a freeze of orders on cash, or
+// of a deployment staging does not have, is refused and stores nothing. A
+// scope that meets on some deployment is set, in any case.
+func TestFreezeCreateRefusesAScopeThatHoldsNothing(t *testing.T) {
+	config := freezeConfig()
+	config.Databases = map[string]DatabaseConfig{
+		"payments": {Type: "mysql", Environments: map[string]EnvironmentConfig{
+			"staging": {Deployments: map[string]DeploymentTarget{
+				"cash":   {Target: "payments-cash"},
+				"square": {Target: "payments-square"},
+			}},
+		}},
+		"orders": {Type: "mysql", Environments: map[string]EnvironmentConfig{
+			"staging":    {Deployments: map[string]DeploymentTarget{"square": {Target: "orders-square"}}},
+			"production": {Deployments: map[string]DeploymentTarget{"vault": {Target: "orders-vault"}}},
+		}},
+	}
+	_, mux := newFreezeTestService(t, config)
+
+	refused := map[string]struct{ body, want string }{
+		"deployment of another environment": {`{"environment":"staging","deployments":["vault"],"reason":"x"}`,
+			`deployment "vault" is not configured in environment "staging". Its deployments are cash, square`},
+		"deployment that runs none of the databases": {`{"environment":"staging","deployments":["cash"],"databases":["orders"],"reason":"x"}`,
+			`deployment "cash" runs none of the databases this freeze names, so the freeze would hold nothing there. In environment "staging" it runs payments`},
+		"one deployment of two holds nothing": {`{"environment":"staging","deployments":["square","cash"],"databases":["orders"],"reason":"x"}`,
+			`deployment "cash" runs none of the databases this freeze names`},
+		"database on none of the deployments": {`{"environment":"staging","deployments":["cash"],"databases":["payments","orders"],"reason":"x"}`,
+			`database "orders" runs on none of the deployments this freeze names, so the freeze would hold nothing there. In environment "staging" it runs on square`},
+	}
+	for name, tt := range refused {
+		t.Run(name, func(t *testing.T) {
+			w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", tt.body)
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			var response apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			assert.Contains(t, response.Error, tt.want)
+		})
+	}
+	w := doFreezeRequest(t, mux, freezeAdmin, http.MethodGet, "/api/freezes", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	var list apitypes.FreezeListResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
+	assert.Empty(t, list.Recent, "a refused freeze stores nothing")
+
+	accepted := map[string]struct {
+		body                   string
+		deployments, databases []string
+	}{
+		"deployment alone":           {`{"environment":"staging","deployments":["Cash"],"reason":"x"}`, []string{"cash"}, nil},
+		"database on its deployment": {`{"environment":"staging","deployments":["SQUARE"],"databases":["orders"],"reason":"x"}`, []string{"square"}, []string{"orders"}},
+		"database on one of two":     {`{"environment":"staging","deployments":["cash","square"],"databases":["payments","orders"],"reason":"x"}`, []string{"cash", "square"}, []string{"payments", "orders"}},
+	}
+	for name, tt := range accepted {
+		t.Run(name, func(t *testing.T) {
+			w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", tt.body)
+			require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+			freeze := decodeFreeze(t, w)
+			assert.Equal(t, tt.deployments, freeze.Deployments)
+			assert.Equal(t, tt.databases, freeze.Databases)
+		})
+	}
 }
 
 // A freeze-group member may set and lift freezes. A database operator, whose

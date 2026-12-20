@@ -67,7 +67,7 @@ const (
 	// maxListedFreezeReason and maxShownOverrideReason bound, in runes, the
 	// reasons a refusal quotes. The full reasons are on the freeze and the
 	// request.
-	maxListedFreezeReason  = 150
+	maxListedFreezeReason  = ui.MaxQuotedFreezeReason
 	maxShownOverrideReason = 300
 	// overridePlaceholder is the reason the comment shows in an --override
 	// example. It sits in a code span, so it reads as written.

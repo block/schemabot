@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
@@ -675,6 +676,9 @@ func (f *EnvironmentFreeze) Validate() error {
 		return errors.New("freeze databases must not contain an empty name")
 	case strings.TrimSpace(f.Reason) == "":
 		return errors.New("freeze reason is required")
+	case utf8.RuneCountInString(strings.TrimSpace(f.Reason)) > FreezeReasonMax:
+		return fmt.Errorf("freeze reason is %d characters. The limit is %d",
+			utf8.RuneCountInString(strings.TrimSpace(f.Reason)), FreezeReasonMax)
 	case strings.TrimSpace(f.CreatedBy) == "":
 		return errors.New("freeze creator is required")
 	case strings.TrimSpace(f.Source) == "":
@@ -701,6 +705,10 @@ const (
 // FreezeOverrideReasonMax caps an override reason so it fits on a pull
 // request.
 const FreezeOverrideReasonMax = 500
+
+// FreezeReasonMax caps a freeze reason. Every refusal under the freeze quotes
+// it, so it stays short enough to read there, like an override reason.
+const FreezeReasonMax = FreezeOverrideReasonMax
 
 // FreezeOverrideMaxLifetime caps how long after its creation, by the
 // database clock, an override request may expire. The request is the only
