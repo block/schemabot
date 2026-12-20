@@ -639,7 +639,7 @@ func retainedInitError(ctx context.Context, err error) error {
 	if initStoppedByOperator(ctx, err) {
 		return initInterrupted(ctx, fmt.Sprintf(initCancelledAfterRegistration, cliname.Name()))
 	}
-	return fmt.Errorf("initialization did not finish (%w). Runtime registration is retained for retry. Run `%s init` again with the same flags to finish it", err, cliname.Name())
+	return fmt.Errorf("initialization did not finish (%w). Runtime registration is retained for retry. Run `%s init` again with the same flags or answers to finish it", err, cliname.Name())
 }
 
 // The notices an init the operator stopped prints before it exits with the
@@ -657,7 +657,7 @@ const (
 	// to it instead.
 	initCancelledPreparingStorage = "Setup cancelled while preparing the schemabot database on your server. The runtime was not registered. Run `%s init` again: it finishes the setup, or says how to continue if the database was already created."
 	// Stopped once the runtime was registered.
-	initCancelledAfterRegistration = "Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags to finish it."
+	initCancelledAfterRegistration = "Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags or answers to finish it."
 )
 
 // initStoppedByOperator reports whether err is the operator stopping the

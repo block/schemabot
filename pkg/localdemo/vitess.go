@@ -219,7 +219,7 @@ func ensureVitess(ctx context.Context, project, version string, progress Progres
 	}
 
 	progress.step("Waiting for the cluster to come up")
-	if err := waitForLocalscale(ctx, name, result.APIURL); err != nil {
+	if err := waitForLocalscale(ctx, name, result.APIURL, localscaleStartupTimeout); err != nil {
 		return Database{}, err
 	}
 	// The sample's configuration already advertises each proxy port at its
@@ -477,8 +477,8 @@ const localscaleStartupTimeout = 5 * time.Minute
 // waitForLocalscale blocks until the sample answers its health endpoint. It
 // fails rather than waiting forever, and names the container so the operator
 // can read why it did not come up.
-func waitForLocalscale(ctx context.Context, name, apiURL string) error {
-	readyCtx, cancel := context.WithTimeout(ctx, localscaleStartupTimeout)
+func waitForLocalscale(ctx context.Context, name, apiURL string, wait time.Duration) error {
+	readyCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -491,7 +491,7 @@ func waitForLocalscale(ctx context.Context, name, apiURL string) error {
 		lastErr = laterCause(readyCtx, lastErr, probeErr)
 		select {
 		case <-readyCtx.Done():
-			return notReady(ctx, name, localscaleStartupTimeout, lastErr)
+			return notReady(ctx, name, wait, lastErr)
 		case <-ticker.C:
 		}
 	}

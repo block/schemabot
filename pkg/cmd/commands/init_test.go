@@ -288,7 +288,7 @@ func TestInitInterruptAfterRegistrationExitsInterrupted(t *testing.T) {
 	require.ErrorIs(t, status, ErrSilent)
 	require.ErrorIs(t, status, context.Canceled)
 	require.Equal(t, ExitInterrupted, ExitCodeFor(status))
-	require.Equal(t, fmt.Sprintf("Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags to finish it.\n", cliname.Name()), stderr)
+	require.Equal(t, fmt.Sprintf("Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags or answers to finish it.\n", cliname.Name()), stderr)
 }
 
 // A setup that fails after registering its runtime exits 1 with its error and
