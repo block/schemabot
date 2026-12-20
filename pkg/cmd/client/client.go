@@ -3,6 +3,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -343,6 +344,12 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 	if err := doPostIntoWithClient(ctx, planHTTPClient, endpoint, "/api/plan", req, &result); err != nil {
 		return nil, err
 	}
+	// A server from before plans named their database and its type leaves
+	// both out. The request's own stand in: the server refuses a type that
+	// differs from its config, so a stated type is the plan's. Without a type
+	// the CLI has no dialect to format the plan's statements in.
+	result.Database = cmp.Or(result.Database, database)
+	result.DatabaseType = cmp.Or(result.DatabaseType, dbType)
 	return &result, nil
 }
 

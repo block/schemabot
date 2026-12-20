@@ -2158,8 +2158,12 @@ place. Output with room for one line only, such as a log line, collapses the for
 onto it, and a schema file SchemaBot formats is laid out by the same formatter. *Enforced:*
 `FormatDDLForDialect` in `pkg/ddl/format.go`, whose layout `FormatSchemaFileForDialect` shares, and
 `TestPreviewedStatementsReadAsTheSharedFormatterRendersThem` in `pkg/webhook/templates`, over every
-statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers. A surface
-with no preview in TEMPLATES.md is outside that test and relies on its own tests.
+statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers, and
+`TestPlanCmdStatementsReadAsTheSharedFormatterRendersThem` in `pkg/cmd/commands`, over the
+statements `schemabot plan` prints for a plan from the server's own plan endpoint. Both read
+statements with `ddltest.RendersAsFormatted` in `pkg/ddl/ddltest`. The CLI formats a plan's
+statements in the dialect the plan response names, which
+`TestHandlePlan_NamesTheDatabaseAndItsType` in `pkg/api` holds the server to.
 
 ### UX-15: A message names the fix, never someone else to ask
 
