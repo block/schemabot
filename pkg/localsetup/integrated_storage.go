@@ -56,7 +56,7 @@ func PrepareIntegratedStorage(ctx context.Context, manager localruntime.Manager,
 	}
 	defer utils.CloseAndLog(db)
 	if err := db.PingContext(ctx); err != nil {
-		return connectionCheckError("could not connect to your application server; check the connection and try again", err)
+		return connectionCheckError("could not connect to your application server. Check the connection and try again", err)
 	}
 	// Deliberately omit IF NOT EXISTS: an existing database may belong to someone
 	// else. Users can explicitly connect to it through standalone setup instead.
@@ -88,7 +88,7 @@ func integratedStorageCreationError(err error, owner func() string) error {
 			message = "the schemabot database already exists, possibly from an earlier setup attempt, and existing databases are never adopted automatically. If it is yours, choose standalone, or pass --storage-dsn, and connect to it"
 		}
 	} else if denied {
-		message = "this user cannot create the schemabot database; ask for a separate state database, then choose standalone to connect to it"
+		message = "this user cannot create the schemabot database. Ask for a separate state database, then choose standalone to connect to it"
 	}
 	return &setupConnectionError{message: message, cause: err}
 }

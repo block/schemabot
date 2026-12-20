@@ -205,7 +205,7 @@ its output names the override that let it through:
 $ schemabot apply -s schema -e production --override "Hotfix: checkout needs the gift_note column"
 ...
 Apply started: apply-2f6b0c91d4e8a357
-❄️ production is frozen; override ovr-5a9e17c3b2d04f68 let this change through. See it with 'schemabot freeze override ovr-5a9e17c3b2d04f68'.
+❄️ production is frozen, but override ovr-5a9e17c3b2d04f68 let this change through. See it with 'schemabot freeze override ovr-5a9e17c3b2d04f68'.
 ```
 
 With `--output json --no-watch` the output carries the request ID in

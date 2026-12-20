@@ -1,0 +1,159 @@
+package sentencecheck
+
+import (
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// repoRoot is the module root, relative to this package.
+const repoRoot = "../.."
+
+// unchecked lists the package directories whose messages still join clauses
+// with a semicolon. The guard skips them until they are rewritten.
+var unchecked = []string{
+	"cmd/docrefs-check",
+	"cmd/schemabot-e2e",
+	"pkg/analyzers/closeandlog",
+	"pkg/analyzers/severityglyphs",
+	"pkg/analyzers/webhookheaders",
+	"pkg/api",
+	"pkg/apitypes",
+	"pkg/checkstate",
+	"pkg/ddl",
+	"pkg/engine/planetscale",
+	"pkg/engine/postgres",
+	"pkg/engine/spirit",
+	"pkg/etre",
+	"pkg/github",
+	"pkg/inventory",
+	"pkg/livee2e",
+	"pkg/metrics",
+	"pkg/mysqlerr",
+	"pkg/namedlock",
+	"pkg/pendingdrops",
+	"pkg/presentation",
+	"pkg/psclient",
+	"pkg/schema",
+	"pkg/serve",
+	"pkg/storage",
+	"pkg/storage/internal/sqlstore",
+	"pkg/storage/storagetest",
+	"pkg/tern",
+	"pkg/testutil",
+	"pkg/webhook",
+	"pkg/webhook/templates",
+}
+
+// written lists literals whose semicolons are not SchemaBot's to rewrite,
+// such as error text another program wrote, keyed by the literal's text.
+var written = map[string]string{
+	"text/html; charset=utf-8":                                                                 "a MIME type",
+	"lock wait timeout exceeded; try restarting transaction":                                   "MySQL's error text, in a preview fixture",
+	"MODIFY COLUMN price_cents: INT → SMALLINT (potential data loss); DROP INDEX idx_category": "a list of changes, in a preview fixture",
+}
+
+// Every message SchemaBot returns, prints, posts, or shows as flag help says
+// one thing per sentence (UX-12). The guard reads every package under pkg/
+// and cmd/, apart from the ones still listed in unchecked.
+func TestMessagesUseSentencesNotSemicolonChains(t *testing.T) {
+	var chained []string
+	for _, dir := range packageDirs(t) {
+		if slices.Contains(unchecked, dir) {
+			continue
+		}
+		findings, err := Dir(filepath.Join(repoRoot, dir))
+		require.NoError(t, err)
+		for _, f := range findings {
+			if _, ok := written[f.Text]; ok {
+				continue
+			}
+			chained = append(chained, strings.TrimPrefix(f.String(), repoRoot+"/"))
+		}
+	}
+	assert.Empty(t, chained, "messages that join clauses with a semicolon; write each as its own sentence")
+}
+
+// An entry in unchecked names a package that still has a chained message, so
+// the list only shrinks: once a package is rewritten, its entry has to go.
+func TestUncheckedPackagesStillHaveChainedMessages(t *testing.T) {
+	for _, dir := range unchecked {
+		findings, err := Dir(filepath.Join(repoRoot, dir))
+		require.NoError(t, err, "unchecked package %s", dir)
+		assert.NotEmpty(t, findings, "%s has no chained messages left; remove it from unchecked", dir)
+	}
+}
+
+// The guard reads returned errors, printed lines, and flag help, catches a
+// clause that opens with a flag, and skips the arguments of log calls.
+func TestFileSkipsLogCalls(t *testing.T) {
+	src := `package p
+type cmd struct {
+	Repo string ` + "`help:\"Repository to scan; omit it with --all\"`" + `
+}
+func f() error {
+	slog.Warn("could not read the profile; naming it anyway")
+	logger.Debug("config lists apps; not looking further")
+	s.logger.Info("plan is stale; planning again")
+	c.log().Warn("reload refused; backing off")
+	fmt.Println("Endpoint changed; the login was cleared.")
+	fmt.Println("Only one name is allowed; --all lists the rest.")
+	fmt.Println("Tables: ` + "`a`; `b`" + `")
+	return fmt.Errorf("the lock is held; add -y to take it")
+}`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", src, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	var got []string
+	for _, f := range File(fset, file) {
+		got = append(got, f.String())
+	}
+	assert.Equal(t, []string{
+		"p.go:3: `help:\"Repository to scan; omit it with --all\"`",
+		`p.go:10: "Endpoint changed; the login was cleared."`,
+		`p.go:11: "Only one name is allowed; --all lists the rest."`,
+		`p.go:13: "the lock is held; add -y to take it"`,
+	}, got)
+}
+
+// packageDirs returns every directory under pkg/ and cmd/ that holds Go
+// source, relative to the module root.
+func packageDirs(t *testing.T) []string {
+	t.Helper()
+	var dirs []string
+	for _, top := range []string{"pkg", "cmd"} {
+		matches, err := goSourceDirs(filepath.Join(repoRoot, top))
+		require.NoError(t, err)
+		dirs = append(dirs, matches...)
+	}
+	return dirs
+}
+
+// goSourceDirs walks root and returns, relative to the module root, each
+// directory outside testdata that holds a .go file.
+func goSourceDirs(root string) ([]string, error) {
+	var dirs []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return err
+		}
+		if d.Name() == "testdata" {
+			return filepath.SkipDir
+		}
+		goFiles, err := filepath.Glob(filepath.Join(path, "*.go"))
+		if err != nil || len(goFiles) == 0 {
+			return err
+		}
+		rel, err := filepath.Rel(repoRoot, path)
+		dirs = append(dirs, rel)
+		return err
+	})
+	return dirs, err
+}

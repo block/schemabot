@@ -36,14 +36,14 @@ func CheckConnection(ctx context.Context, engine, dsn string) error {
 	}
 	if err != nil {
 		slog.DebugContext(ctx, "read setup connection failed", "engine", engine, "error", err)
-		return &setupConnectionError{message: "we couldn’t read that connection; check its format and try again", cause: err}
+		return &setupConnectionError{message: "we couldn’t read that connection. Check its format and try again", cause: err}
 	}
 	defer utils.CloseAndLog(db)
 	// An actual query also exercises already-established MySQL connections.
 	var one int
 	if err := db.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
 		slog.DebugContext(ctx, "check setup connection failed", "engine", engine, "error", err)
-		return connectionCheckError("we couldn’t connect; check the address, credentials, and network, then try again", err)
+		return connectionCheckError("we couldn’t connect. Check the address, credentials, and network, then try again", err)
 	}
 	return nil
 }
@@ -57,21 +57,21 @@ func checkPlanetScaleEndpoint(ctx context.Context, endpoint string) error {
 	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		slog.DebugContext(ctx, "read setup endpoint failed", "engine", "vitess", "error", err)
-		return &setupConnectionError{message: "we couldn’t read that endpoint; give it as http://host:port or https://host"}
+		return &setupConnectionError{message: "we couldn’t read that endpoint. Give it as http://host:port or https://host"}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(endpoint, "/")+"/health", nil)
 	if err != nil {
-		return &setupConnectionError{message: "we couldn’t read that endpoint; give it as http://host:port or https://host", cause: err}
+		return &setupConnectionError{message: "we couldn’t read that endpoint. Give it as http://host:port or https://host", cause: err}
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		slog.DebugContext(ctx, "check setup endpoint failed", "engine", "vitess", "error", err)
-		return &setupConnectionError{message: "we couldn’t reach that endpoint; check the address and network, then try again", cause: err}
+		return &setupConnectionError{message: "we couldn’t reach that endpoint. Check the address and network, then try again", cause: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		slog.DebugContext(ctx, "check setup endpoint failed", "engine", "vitess", "status", resp.StatusCode)
-		return &setupConnectionError{message: "that endpoint answered, but not as a healthy PlanetScale-compatible API; check the address and try again"}
+		return &setupConnectionError{message: "that endpoint answered, but not as a healthy PlanetScale-compatible API. Check the address and try again"}
 	}
 	return nil
 }

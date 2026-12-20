@@ -337,7 +337,7 @@ func TestWithOtherBuildRemedyNamesTheStopCommand(t *testing.T) {
 	_, ok := errors.AsType[*localruntime.OtherBuildError](err)
 	assert.True(t, ok, "the remedy keeps the typed refusal")
 
-	other := errors.New("runtime is stopping; existing work was left running")
+	other := errors.New("runtime is stopping. Existing work was left running")
 	assert.Same(t, other, withOtherBuildRemedy(other))
 }
 
@@ -371,6 +371,6 @@ func TestWithStorageRemedyNamesTheWayForward(t *testing.T) {
 		})
 	}
 
-	other := errors.New("runtime is stopping; existing work was left running")
+	other := errors.New("runtime is stopping. Existing work was left running")
 	assert.Same(t, other, cmd.withStorageRemedy(other))
 }

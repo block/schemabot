@@ -83,23 +83,23 @@ func TestConnectionFailureCategories(t *testing.T) {
 		cause error
 		want  string
 	}{
-		{"timeout", context.DeadlineExceeded, "the connection check timed out; check the host and port, and that your network can reach the server"},
+		{"timeout", context.DeadlineExceeded, "the connection check timed out. Check the host and port, and that your network can reach the server"},
 		{"cancelled", context.Canceled, "the connection check was cancelled"},
-		{"wrong password", &pgconn.PgError{Code: "28P01", Message: "private-password"}, "the server rejected the password for that user; check the user name and password in the connection string"},
-		{"user not allowed", &pgconn.PgError{Code: "28000", Message: "private-detail"}, "the server does not accept that user from this client; check the user name, and that the server's client authentication rules allow it"},
-		{"missing database", &pgconn.PgError{Code: "3D000", Message: "private-detail"}, "that database does not exist on the server; check the database name in the connection string"},
+		{"wrong password", &pgconn.PgError{Code: "28P01", Message: "private-password"}, "the server rejected the password for that user. Check the user name and password in the connection string"},
+		{"user not allowed", &pgconn.PgError{Code: "28000", Message: "private-detail"}, "the server does not accept that user from this client. Check the user name, and that the server's client authentication rules allow it"},
+		{"missing database", &pgconn.PgError{Code: "3D000", Message: "private-detail"}, "that database does not exist on the server. Check the database name in the connection string"},
 		{"other server code", &pgconn.PgError{Code: "53300", Message: "private-detail"}, "Check connection: database error 53300"},
 		{"malformed server code", &pgconn.PgError{Code: "28?01", Message: "private-password"}, "Check connection: database rejected the connection"},
 		{"unreadable server code", &pgconn.PgError{Code: "private", Message: "private-password"}, "Check connection: connection could not be verified"},
-		{"refused", syscall.ECONNREFUSED, "the server refused the connection; check that the database is running and that the host and port are right"},
-		{"unresolvable host", &net.DNSError{Name: "private-host", Err: "private-detail"}, "the database hostname could not be resolved; check the host in the connection string and your network connection"},
-		{"no TLS", refusedTLS, "the server does not offer TLS, which the connection's sslmode requires; connect to an endpoint that offers TLS, or change sslmode in the connection string"},
+		{"refused", syscall.ECONNREFUSED, "the server refused the connection. Check that the database is running and that the host and port are right"},
+		{"unresolvable host", &net.DNSError{Name: "private-host", Err: "private-detail"}, "the database hostname could not be resolved. Check the host in the connection string and your network connection"},
+		{"no TLS", refusedTLS, "the server does not offer TLS, which the connection's sslmode requires. Connect to an endpoint that offers TLS, or change sslmode in the connection string"},
 		{"no TLS on one of several addresses", refusedTLSOnOneAddress, "the server does not offer TLS"},
 		{"no TLS when sslmode allows plaintext", refusedTLSWithPlaintextAllowed, "Check connection: connection could not be verified"},
 		{"server answer beats a refused address", errors.Join(syscall.ECONNREFUSED, &pgconn.PgError{Code: "28P01"}), "the server rejected the password"},
-		{"mysql access denied", &mysql.MySQLError{Number: 1045, Message: "private-password"}, "the server denied access for that user and password; check them in the connection string"},
-		{"mysql missing database", &mysql.MySQLError{Number: 1049, Message: "private-detail"}, "that database does not exist on the server; check the database name in the connection string"},
-		{"mysql no TLS", fmt.Errorf("connect: %w", mysql.ErrNoTLS), "the server does not offer TLS, which the connection's tls setting requires; connect to an endpoint that offers TLS, or change tls in the connection string"},
+		{"mysql access denied", &mysql.MySQLError{Number: 1045, Message: "private-password"}, "the server denied access for that user and password. Check them in the connection string"},
+		{"mysql missing database", &mysql.MySQLError{Number: 1049, Message: "private-detail"}, "that database does not exist on the server. Check the database name in the connection string"},
+		{"mysql no TLS", fmt.Errorf("connect: %w", mysql.ErrNoTLS), "the server does not offer TLS, which the connection's tls setting requires. Connect to an endpoint that offers TLS, or change tls in the connection string"},
 		{"other mysql error", &mysql.MySQLError{Number: 1040, Message: "private-detail"}, "Check connection: database error 1040"},
 		{"unknown", errors.New("private-detail"), "Check connection: connection could not be verified"},
 	} {
@@ -124,7 +124,7 @@ func TestLaterStepsKeepTheirOwnLine(t *testing.T) {
 		want    string
 	}{
 		{"create database timed out", "could not create the schemabot database", context.DeadlineExceeded, "timed out"},
-		{"discovery interrupted", "namespace discovery was interrupted; try again", context.Canceled, "cancelled"},
+		{"discovery interrupted", "namespace discovery was interrupted. Try again", context.Canceled, "cancelled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := &setupConnectionError{message: tc.message, cause: tc.cause}

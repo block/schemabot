@@ -272,7 +272,7 @@ func TestApplyNamesTheOverrideThatLetItThroughAFreeze(t *testing.T) {
 			runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL})
 		}))
 		require.NoError(t, runErr)
-		assert.Contains(t, out, "Apply started: apply-1\n❄️ production is frozen; override ovr-123 let this change through. See it with 'schemabot freeze override ovr-123'.\n")
+		assert.Contains(t, out, "Apply started: apply-1\n❄️ production is frozen, but override ovr-123 let this change through. See it with 'schemabot freeze override ovr-123'.\n")
 	})
 
 	t.Run("json", func(t *testing.T) {

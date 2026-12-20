@@ -247,7 +247,7 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 	sortRolledTables(rolled)
 	writeRolledTables(b, rolled)
 	if converged > 0 {
-		fmt.Fprintf(b, "  %s%d of %d targets already had this schema; nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
+		fmt.Fprintf(b, "  %s%d of %d targets already had this schema, so nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
 	}
 	// A target no block lists is counted here instead: one that has not
 	// reported when the reporting targets run different changes, or when no

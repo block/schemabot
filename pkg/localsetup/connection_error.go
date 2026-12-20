@@ -77,27 +77,27 @@ func identifiedConnectionFailure(err error) (string, bool) {
 	if errors.As(err, &mysqlError) {
 		switch mysqlError.Number {
 		case mysqlAccessDenied:
-			return "the server denied access for that user and password; check them in the connection string", true
+			return "the server denied access for that user and password. Check them in the connection string", true
 		case mysqlUnknownDatabase:
-			return "that database does not exist on the server; check the database name in the connection string", true
+			return "that database does not exist on the server. Check the database name in the connection string", true
 		}
 		return "", false
 	}
 	if errors.Is(err, mysql.ErrNoTLS) {
-		return "the server does not offer TLS, which the connection's tls setting requires; connect to an endpoint that offers TLS, or change tls in the connection string", true
+		return "the server does not offer TLS, which the connection's tls setting requires. Connect to an endpoint that offers TLS, or change tls in the connection string", true
 	}
 	if requiresTLS(err) && serverRefusedTLS(err) {
-		return "the server does not offer TLS, which the connection's sslmode requires; connect to an endpoint that offers TLS, or change sslmode in the connection string", true
+		return "the server does not offer TLS, which the connection's sslmode requires. Connect to an endpoint that offers TLS, or change sslmode in the connection string", true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "the connection check timed out; check the host and port, and that your network can reach the server", true
+		return "the connection check timed out. Check the host and port, and that your network can reach the server", true
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) {
-		return "the server refused the connection; check that the database is running and that the host and port are right", true
+		return "the server refused the connection. Check that the database is running and that the host and port are right", true
 	}
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
-		return "the database hostname could not be resolved; check the host in the connection string and your network connection", true
+		return "the database hostname could not be resolved. Check the host in the connection string and your network connection", true
 	}
 	return "", false
 }
@@ -114,11 +114,11 @@ func identifiedPostgresFailure(err error, code string) (string, bool) {
 	case pgInvalidPassword:
 		// PostgreSQL answers a role that does not exist with this code too,
 		// so the fix names both the user and the password.
-		return fmt.Sprintf("the server rejected the password for %s; check the user name and password in the connection string", user), true
+		return fmt.Sprintf("the server rejected the password for %s. Check the user name and password in the connection string", user), true
 	case pgInvalidAuthorizationSpec:
-		return fmt.Sprintf("the server does not accept %s from this client; check the user name, and that the server's client authentication rules allow it", user), true
+		return fmt.Sprintf("the server does not accept %s from this client. Check the user name, and that the server's client authentication rules allow it", user), true
 	case pgInvalidCatalogName:
-		return fmt.Sprintf("%s does not exist on the server; check the database name in the connection string", database), true
+		return fmt.Sprintf("%s does not exist on the server. Check the database name in the connection string", database), true
 	}
 	return "", false
 }

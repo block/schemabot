@@ -170,7 +170,7 @@ func ensureVitess(ctx context.Context, project, version string, progress Progres
 		return Database{}, err
 	}
 	if c.Config.Labels[ownerLabel] != name || c.Config.Labels["com.block.schemabot.engine"] != "vitess" {
-		return Database{}, fmt.Errorf("container %s is not this project's sample; refusing to use it", name)
+		return Database{}, fmt.Errorf("container %s is not this project's sample, so setup does not use it", name)
 	}
 	if c.State.Status == "created" {
 		progress.step("Preparing sample keyspace and tables")
@@ -190,11 +190,11 @@ func ensureVitess(ctx context.Context, project, version string, progress Progres
 				// lets the retry reserve fresh ports instead of restarting the
 				// same bindings that just failed.
 				if _, rmErr := run(ctx, nil, "rm", name); rmErr != nil {
-					return Database{}, fmt.Errorf("start new sample %s: %w; remove it with docker rm %s and retry setup (removing it failed: %w)", name, err, name, rmErr)
+					return Database{}, fmt.Errorf("start new sample %s: %w. Remove it with docker rm %s and retry setup (removing it failed: %w)", name, err, name, rmErr)
 				}
-				return Database{}, fmt.Errorf("start new sample %s: %w; resolve the Docker error and retry setup", name, err)
+				return Database{}, fmt.Errorf("start new sample %s: %w. Resolve the Docker error and retry setup", name, err)
 			}
-			return Database{}, fmt.Errorf("start sample %s: %w; if its ports are in use, stop the process holding them and retry docker start %s; keep the container to preserve its saved connection", name, err, name)
+			return Database{}, fmt.Errorf("start sample %s: %w. If its ports are in use, stop the process holding them and retry docker start %s. Keep the container to preserve its saved connection", name, err, name)
 		}
 	}
 	c, err = inspect(ctx, name)
@@ -490,7 +490,7 @@ func waitForLocalscale(ctx context.Context, name, apiURL string) error {
 		}
 		select {
 		case <-readyCtx.Done():
-			return fmt.Errorf("sample %s did not become ready; inspect it with docker logs %s: %w", name, name, probeErr)
+			return fmt.Errorf("sample %s did not become ready: %w. Inspect it with docker logs %s", name, probeErr, name)
 		case <-ticker.C:
 		}
 	}

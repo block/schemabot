@@ -525,7 +525,7 @@ func (f *flow) complete(code string) (Saved, error) {
 	}
 	saved, err := Save(f.cfg.CredentialsDir, appConfig)
 	if errors.Is(err, errAppIncomplete) {
-		return Saved{}, fmt.Errorf("%w; delete the App from your GitHub App settings and run this again", err)
+		return Saved{}, fmt.Errorf("%w. Delete the App from your GitHub App settings and run this again", err)
 	}
 	if err != nil {
 		app, appErr := appFromConfig(appConfig)
