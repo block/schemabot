@@ -244,7 +244,7 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return Connection{}, fmt.Errorf("waiting for local runtime (last state: %s): %w. Its startup is still recorded, so inspect its status before retrying", lastState, ctx.Err())
+			return Connection{}, fmt.Errorf("the local runtime was still %s when the wait ended (%w). Its startup is still recorded, so check its status before you retry", lastState, ctx.Err())
 		case <-ticker.C:
 		}
 	}

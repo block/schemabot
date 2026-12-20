@@ -520,7 +520,7 @@ func (f *flow) complete(code string) (Saved, error) {
 	defer cancel()
 	appConfig, _, err := f.cfg.Client.Apps.CompleteAppManifest(ctx, code)
 	if err != nil {
-		return Saved{}, fmt.Errorf("exchange GitHub's one-time code for the App's credentials: %s. "+
+		return Saved{}, fmt.Errorf("could not exchange GitHub's one-time code for the App's credentials (%s). "+
 			"GitHub may have created the App without SchemaBot receiving its keys. Delete it from your GitHub App settings and run this again", exchangeFailure(err))
 	}
 	saved, err := Save(f.cfg.CredentialsDir, appConfig)
@@ -532,7 +532,7 @@ func (f *flow) complete(code string) (Saved, error) {
 		if appErr != nil {
 			return Saved{}, fmt.Errorf("save the App's credentials: %w", err)
 		}
-		return Saved{}, fmt.Errorf("GitHub created App %s but its credentials could not be saved: %w. "+
+		return Saved{}, fmt.Errorf("GitHub created App %s but its credentials could not be saved (%w). "+
 			"Generate a new private key and webhook secret at %s", app.Slug, err, app.SettingsURL(f.cfg.GitHubURL))
 	}
 	return saved, nil

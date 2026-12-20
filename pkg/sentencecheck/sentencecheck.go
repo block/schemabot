@@ -23,7 +23,27 @@ import (
 // allowed.
 var semicolonClause = regexp.MustCompile(`(^|[A-Za-z0-9)%"'’` + "`" + `]); +(-{1,2}[A-Za-z]|[A-Za-z])`)
 
-// Finding is a string literal whose text chains clauses with a semicolon.
+// wrappedCause is a wrapped error spliced between sentences with a colon:
+// "x: %w. Do y" puts the cause in the middle of the message, and "x. Do y:
+// %w" puts it after the next step. Either way the reader has to find where
+// the program's text ends and the cause begins. The cause goes in
+// parentheses before the next step instead: "x (%w). Do y".
+var wrappedCause = regexp.MustCompile(`: %[wv]\. +[A-Z]|\. +[A-Z][^.]*: %[wv]$`)
+
+// splicedText is the same splice with a %s or %q. Those verbs also fill
+// labels and lists ("Shards: %s. Apply again"), so the splice is a chain only
+// when its argument is an error's text (see splicesErrorText).
+var splicedText = regexp.MustCompile(`: %[sq]\. +[A-Z]|\. +[A-Z][^.]*: %[sq]$`)
+
+// formatVerb is one fmt verb: its flags, width and precision, then the verb.
+var formatVerb = regexp.MustCompile(`%[-+# 0-9.*\[\]]*[a-zA-Z%]`)
+
+// formatArg is the index of the format argument of the fmt calls that build
+// a message.
+var formatArg = map[string]int{"Errorf": 0, "Sprintf": 0, "Printf": 0, "Fprintf": 1}
+
+// Finding is a string literal whose text chains clauses with a semicolon, or
+// splices a wrapped cause between sentences with a colon.
 type Finding struct {
 	Pos token.Position
 	// Literal is the literal as written in the source, quotes included.
@@ -36,9 +56,10 @@ func (f Finding) String() string {
 	return f.Pos.Filename + ":" + strconv.Itoa(f.Pos.Line) + ": " + f.Literal
 }
 
-// Chained reports whether text joins two clauses with a semicolon.
+// Chained reports whether text joins two clauses with a semicolon, or puts a
+// wrapped cause between sentences with a colon.
 func Chained(text string) bool {
-	return semicolonClause.MatchString(text)
+	return semicolonClause.MatchString(text) || wrappedCause.MatchString(text)
 }
 
 // File returns the chained string literals in file, skipping the arguments of
@@ -47,8 +68,14 @@ func Chained(text string) bool {
 func File(fset *token.FileSet, file *ast.File) []Finding {
 	var findings []Finding
 	ast.Inspect(file, func(node ast.Node) bool {
-		if call, ok := node.(*ast.CallExpr); ok && isLogCall(call) {
-			return false
+		if call, ok := node.(*ast.CallExpr); ok {
+			if isLogCall(call) {
+				return false
+			}
+			if f, ok := splicesErrorText(fset, call); ok {
+				findings = append(findings, f)
+			}
+			return true
 		}
 		pieces, ok := message(node)
 		if !ok {
@@ -60,6 +87,60 @@ func File(fset *token.FileSet, file *ast.File) []Finding {
 		return false
 	})
 	return findings
+}
+
+// splicesErrorText reports a format call that splices an error's text in
+// with a colon, "x: %s. Do y" where the %s is err.Error() or a field holding
+// it. A format that is already chained is left to the literal's own finding.
+func splicesErrorText(fset *token.FileSet, call *ast.CallExpr) (Finding, bool) {
+	f, args, ok := literalFormat(fset, call)
+	if !ok || Chained(f.Text) {
+		return Finding{}, false
+	}
+	for _, match := range splicedText.FindAllStringIndex(f.Text, -1) {
+		verb := len(formatVerb.FindAllString(f.Text[:strings.LastIndex(f.Text[:match[1]], "%")], -1))
+		if verb < len(args) && namesAnError(args[verb]) {
+			return f, true
+		}
+	}
+	return Finding{}, false
+}
+
+// literalFormat returns the format of a fmt call that builds a message, and
+// the arguments its verbs read. A format with a value in it is left out,
+// since its verbs cannot be counted.
+func literalFormat(fset *token.FileSet, call *ast.CallExpr) (Finding, []ast.Expr, bool) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return Finding{}, nil, false
+	}
+	at, ok := formatArg[sel.Sel.Name]
+	if !ok || len(call.Args) <= at {
+		return Finding{}, nil, false
+	}
+	pieces := operands(call.Args[at])
+	if slices.ContainsFunc(pieces, isNotStringLiteral) {
+		return Finding{}, nil, false
+	}
+	return pieces.finding(fset), call.Args[at+1:], true
+}
+
+func isNotStringLiteral(expr ast.Expr) bool { return !isStringLiteral(expr) }
+
+// namesAnError reports whether expr reads an error: a value named err or
+// ending in Err, or an Error field or method.
+func namesAnError(expr ast.Expr) bool {
+	found := false
+	ast.Inspect(expr, func(node ast.Node) bool {
+		switch x := node.(type) {
+		case *ast.Ident:
+			found = found || x.Name == "err" || strings.HasSuffix(x.Name, "Err")
+		case *ast.SelectorExpr:
+			found = found || x.Sel.Name == "Error"
+		}
+		return !found
+	})
+	return found
 }
 
 // stringPieces are the operands of one message, in order: a string literal,

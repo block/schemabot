@@ -2157,12 +2157,14 @@ close it. The scenarios are in
 
 Every PR comment and check summary that SchemaBot previews, and every message written in the CLI
 and the local setup it runs, states each fact and each next step as its own sentence, never as
-clauses joined by a semicolon. A semicolon separates the items of a list only. Text another program
-wrote, such as a database server's error, is shown as that program wrote it. *Enforced:*
-`TestRenderedPreviewsUseSentencesNotSemicolonChains` in `pkg/webhook/templates`, over every preview
-in TEMPLATES.md, which `make check-templates` keeps current with the renderers, and
-`TestMessagesUseSentencesNotSemicolonChains` in `pkg/sentencecheck`, over every string literal
-outside a log call in the packages under `pkg/` and `cmd/` that its `unchecked` list does not name.
+clauses joined by a semicolon. A semicolon separates the items of a list only. A cause wrapped
+into a message goes in parentheses before its next step, never after a colon that runs into
+another sentence. Text another program wrote, such as a database server's error, is shown as that
+program wrote it. *Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolonChains` in
+`pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
+current with the renderers, and `TestMessagesUseSentencesNotSemicolonChains` in
+`pkg/sentencecheck`, over every string literal outside a log call in the packages under `pkg/` and
+`cmd/` that its `unchecked` list does not name.
 
 ### UX-13: A kept copy's expiry reads the same on every surface
 

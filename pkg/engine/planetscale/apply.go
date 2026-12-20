@@ -1808,7 +1808,7 @@ func isDeployRequestNotFound(err error) bool {
 func (e *Engine) failRecoveredDeployRequestNotFound(req *engine.ApplyRequest, meta *psMetadata, err error) error {
 	e.applyLogger(req).Error("deploy request not found on resume; failing the apply rather than starting a second schema change",
 		"database", req.Database, "branch", meta.BranchName, "deploy_request", meta.DeployRequestID, "error", err)
-	return engine.NewPermanentError("Deploy request #%d was not found on resume. Check that the credentials can read it, then plan and apply again: %w", meta.DeployRequestID, err)
+	return engine.NewPermanentError("Deploy request #%d was not found on resume (%w). Check that the credentials can read it, then plan and apply again", meta.DeployRequestID, err)
 }
 
 // deployRequestNeedsResumeDeploy reports whether a recovered deploy request must

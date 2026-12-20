@@ -1309,7 +1309,7 @@ func writeChecksBackfillReport(w io.Writer, report *checksBackfillReport) error 
 		}
 	}
 	for _, unread := range report.MergeQueueUnread {
-		if _, err := fmt.Fprintf(w, "Could not read the merge queue of %s, so its queued merge groups were not checked: %s. Run the backfill for %s again to check them.\n", unread.Repo, unread.Error, unread.Repo); err != nil {
+		if _, err := fmt.Fprintf(w, "Could not read the merge queue of %s (%s). Its queued merge groups were not checked. Run the backfill for %s again to check them.\n", unread.Repo, unread.Error, unread.Repo); err != nil {
 			return err
 		}
 	}

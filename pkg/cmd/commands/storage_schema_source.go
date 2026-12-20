@@ -343,7 +343,7 @@ func refuseInsecureRedirect(converging bool) func(*http.Request, []*http.Request
 			// that its report is unverified.
 			if err := cmdclient.GuardInsecureToken(request.URL); err != nil {
 				if converging {
-					return fmt.Errorf("refusing to converge a release redirected to %s://%s: %w. Anything on the network path can change the schema files before they arrive, and a convergence runs whatever arrives against SchemaBot's own storage", request.URL.Scheme, request.URL.Host, err)
+					return fmt.Errorf("refusing to converge a release redirected to %s://%s (%w). Anything on the network path can change the schema files before they arrive, and a convergence runs whatever arrives against SchemaBot's own storage", request.URL.Scheme, request.URL.Host, err)
 				}
 				warnPlaintextSchemaSource(request.URL)
 			}
@@ -357,7 +357,7 @@ func refuseInsecureRedirect(converging bool) func(*http.Request, []*http.Request
 		// which passed this check before the token was set, so this refusal is
 		// a backstop for that invariant rather than a path a real chain takes.
 		if err := cmdclient.GuardInsecureToken(request.URL); err != nil {
-			return fmt.Errorf("refusing a redirect to %s://%s: %w. The redirect stays on the same origin, so the token would follow it in plaintext", request.URL.Scheme, request.URL.Host, err)
+			return fmt.Errorf("refusing a redirect to %s://%s (%w). The redirect stays on the same origin, so the token would follow it in plaintext", request.URL.Scheme, request.URL.Host, err)
 		}
 		return nil
 	}
@@ -546,7 +546,7 @@ func getReleaseContents(ctx context.Context, client *http.Client, repo, tag, pat
 
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("fetch %s at %s from %s: %w. Pass --schema-dir to read the same files from a checkout without the network", path, tag, repo, err)
+		return nil, fmt.Errorf("could not fetch %s at %s from %s (%w). Pass --schema-dir to read the same files from a checkout without the network", path, tag, repo, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {

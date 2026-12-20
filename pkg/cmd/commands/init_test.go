@@ -205,7 +205,7 @@ func TestInitReuseRejectsInvalidRootBeforeRegistration(t *testing.T) {
 				cmd.Database = "other"
 			}
 			_, err := cmd.initialize(t.Context(), &Globals{})
-			require.ErrorContains(t, err, "cannot reuse schema directory")
+			require.ErrorContains(t, err, "cannot be reused (")
 			require.NotContains(t, err.Error(), "connection environment")
 			require.NoDirExists(t, filepath.Join(home, ".schemabot", "runtimes", "local"))
 		})
@@ -288,7 +288,7 @@ func TestInitInterruptAfterRegistrationExitsInterrupted(t *testing.T) {
 	require.ErrorIs(t, status, ErrSilent)
 	require.ErrorIs(t, status, context.Canceled)
 	require.Equal(t, ExitInterrupted, ExitCodeFor(status))
-	require.Equal(t, fmt.Sprintf("Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags to finish it.\n", cliname.Name()), stderr)
+	require.Equal(t, fmt.Sprintf("Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags or answers to finish it.\n", cliname.Name()), stderr)
 }
 
 // A setup that fails after registering its runtime exits 1 with its error and
@@ -310,8 +310,8 @@ func TestInitFailureAfterRegistrationExitsOne(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := retainedInitError(tc.ctx, tc.cause)
 			require.ErrorIs(t, err, tc.cause)
-			require.ErrorContains(t, err, "initialization incomplete: ")
-			require.ErrorContains(t, err, ". Runtime registration is retained for retry")
+			require.ErrorContains(t, err, "initialization did not finish (")
+			require.ErrorContains(t, err, "). Runtime registration is retained for retry.")
 			require.NotErrorIs(t, err, ErrSilent)
 			require.Equal(t, 1, ExitCodeFor(err))
 			require.Nil(t, initStopped(err))

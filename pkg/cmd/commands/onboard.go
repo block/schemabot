@@ -732,7 +732,7 @@ func pulledSkippedTables(namespaces []string, pulled map[string]*apitypes.Pulled
 					schema.QuoteIgnoreTablesEntry(table.Table), namespace, table.Reason)
 			}
 			if err := schema.ValidateIgnoreTables([]string{table.Table}); err != nil {
-				return nil, fmt.Errorf("onboarding refused. No files were written. Schema files cannot describe table %s in namespace %q (%s), and ignore_tables cannot name it: %w. Rename the table, then onboard again",
+				return nil, fmt.Errorf("onboarding refused. No files were written. Schema files cannot describe table %s in namespace %q (%s), and ignore_tables cannot name it (%w). Rename the table, then onboard again",
 					schema.QuoteIgnoreTablesEntry(table.Table), namespace, table.Reason, err)
 			}
 		}

@@ -2087,7 +2087,7 @@ func TestChecksBackfillReportsAMergeQueueTheServerFailedToRead(t *testing.T) {
 	})
 
 	require.EqualError(t, runErr, "checks backfill left 1 repository with an unchecked merge queue needing attention")
-	assert.Contains(t, output, "Could not read the merge queue of octo/repo, so its queued merge groups were not checked: scan merge queue of octo/repo for missing checks: 502 Bad Gateway. Run the backfill for octo/repo again to check them.\n")
+	assert.Contains(t, output, "Could not read the merge queue of octo/repo (scan merge queue of octo/repo for missing checks: 502 Bad Gateway). Its queued merge groups were not checked. Run the backfill for octo/repo again to check them.\n")
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/7", "SchemaBot (production)", "created 1 Check Run"},
 		renderedCells(lineContaining(t, output, "/pull/7 ")))
 }

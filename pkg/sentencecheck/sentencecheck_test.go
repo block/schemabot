@@ -114,6 +114,50 @@ func f() error {
 	}, got)
 }
 
+// An error's text spliced in with a colon and a %s or %q is a chain, as it is
+// with %w. The same splice that fills a label or a list with other values is
+// not, and neither is the error's text in parentheses.
+func TestFileFindsAnErrorsTextSplicedBetweenSentences(t *testing.T) {
+	src := `package p
+func f(w io.Writer, err error, unread report, parseErr *syntaxError, names string) {
+	_ = fmt.Errorf("exchange the code: %s. Delete the App and run this again", err)
+	_ = fmt.Sprintf("Could not read %s: %q. Run it again.", repo, unread.Error)
+	fmt.Fprintf(w, "The parser stopped at column %d: %s. Correct it.", col, parseErr.Message)
+	_ = fmt.Sprintf("Shards: %s. Apply again without --shard.", names)
+	_ = fmt.Sprintf("Requested by %s: %s. It expires at %s.", who, reason, when)
+	_ = fmt.Errorf("could not exchange the code (%s). Run this again", err.Error())
+}`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", src, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	var got []string
+	for _, f := range File(fset, file) {
+		got = append(got, f.String())
+	}
+	assert.Equal(t, []string{
+		`p.go:3: "exchange the code: %s. Delete the App and run this again"`,
+		`p.go:4: "Could not read %s: %q. Run it again."`,
+		`p.go:5: "The parser stopped at column %d: %s. Correct it."`,
+	}, got)
+}
+
+// A wrapped cause spliced between sentences with a colon is a chain too,
+// whether the cause sits in the middle of the message or after its next step.
+// The cause in parentheses before the next step, and a plain wrap with no
+// sentence around it, are not.
+func TestChainedFindsAWrappedCauseBetweenSentences(t *testing.T) {
+	for text, want := range map[string]bool{
+		"start sample %s: %w. Retry setup":                   true,
+		"connecting did not finish. Run %s to try again: %w": true,
+		"tables differ: %v. Apply the types first":           true,
+		"The sample %s could not start (%w). Retry setup":    false,
+		"read config %s: %w":                                 false,
+		"Tables: %s. Pick one":                               false,
+	} {
+		assert.Equal(t, want, Chained(text), text)
+	}
+}
+
 // packageDirs returns every directory under pkg/ and cmd/ that holds Go
 // source, relative to the module root.
 func packageDirs(t *testing.T) []string {
