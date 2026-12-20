@@ -1148,7 +1148,7 @@ func TestApplyCmd_SuggestedCommandsDoNotRepeatTheRecordedEnvironment(t *testing.
 // refuses both from the plan, before it checks or takes the lock and before
 // it asks the server to apply, so a refused apply holds nothing.
 func TestApplyCmd_RefusesAnUnsupportedMultiTargetShapeBeforeLocking(t *testing.T) {
-	const spansDeployments = "orders/production rolls out to 3 targets across 2 deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets; apply one target at a time, starting with --target payments-001"
+	const spansDeployments = "orders/production rolls out to 3 targets across 2 deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets. Apply one target at a time, starting with --target payments-001"
 	for name, tt := range map[string]struct {
 		rollout      *apitypes.PlanRolloutResponse
 		deferCutover bool
@@ -1188,7 +1188,7 @@ func TestApplyCmd_RefusesAnUnsupportedMultiTargetShapeBeforeLocking(t *testing.T
 // nothing to apply, so the CLI says so and succeeds: an operator who applied
 // each target in turn can confirm the whole rollout converged with one apply.
 func TestApplyCmd_ConvergedUnsupportedMultiTargetShapeIsANoOp(t *testing.T) {
-	const spansDeployments = "orders/production rolls out to 3 targets across 2 deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets; apply one target at a time, starting with --target payments-001"
+	const spansDeployments = "orders/production rolls out to 3 targets across 2 deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets. Apply one target at a time, starting with --target payments-001"
 	rollout := &apitypes.PlanRolloutResponse{
 		Members: 3, MultiTarget: true, ShapeRefusal: spansDeployments,
 		Groups: []*apitypes.PlanMemberGroupResponse{{Members: paymentsTargets(1, 3), Primary: true, Changes: []*apitypes.SchemaChangeResponse{}}},

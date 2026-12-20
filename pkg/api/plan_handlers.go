@@ -658,7 +658,7 @@ func mergePullSchemaResponse(merged, resp *ternv1.PullSchemaResponse, requestedN
 	}
 	if requestedNamespace != "" {
 		if len(resp.Namespaces) != 1 {
-			return fmt.Errorf("pull namespace %q returned %d namespaces; expected 1", requestedNamespace, len(resp.Namespaces))
+			return fmt.Errorf("pull namespace %q returned %d namespaces, but 1 was expected", requestedNamespace, len(resp.Namespaces))
 		}
 		for responseNamespace, pulled := range resp.Namespaces {
 			if responseNamespace != requestedNamespace {
@@ -1722,7 +1722,7 @@ func (s *Service) keepStoredPlanOnRoute(ctx context.Context, plan *storage.Plan)
 		s.logger.Error("plan refused: the row already stored under its identifier records a different narrowing, so it is not this plan",
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment,
 			"narrowed_to", plan.NarrowedTo, "stored_narrowed_to", existing.NarrowedTo)
-		return fmt.Errorf("plan %s narrowed to %q collides with a stored plan narrowed to %q; plan again", plan.PlanIdentifier, plan.NarrowedTo, existing.NarrowedTo)
+		return fmt.Errorf("plan %s narrowed to %q collides with a stored plan narrowed to %q. Plan again", plan.PlanIdentifier, plan.NarrowedTo, existing.NarrowedTo)
 	}
 	// The data plane records the shard narrowing on the row it stores, so a row
 	// recording another is a different plan under the same identifier, and is
@@ -1731,7 +1731,7 @@ func (s *Service) keepStoredPlanOnRoute(ctx context.Context, plan *storage.Plan)
 		s.logger.Error("plan refused: the row already stored under its identifier records a different shard narrowing, so it is not this plan",
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment,
 			"narrowed_to_shards", plan.NarrowedToShards, "stored_narrowed_to_shards", existing.NarrowedToShards)
-		return fmt.Errorf("plan %s narrowed to shards %v collides with a stored plan narrowed to shards %v; plan again", plan.PlanIdentifier, plan.NarrowedToShards, existing.NarrowedToShards)
+		return fmt.Errorf("plan %s narrowed to shards %v collides with a stored plan narrowed to shards %v. Plan again", plan.PlanIdentifier, plan.NarrowedToShards, existing.NarrowedToShards)
 	}
 	if existing.Deployment == plan.Deployment && existing.Target == plan.Target && existing.NarrowedTo == plan.NarrowedTo {
 		return nil
@@ -3590,7 +3590,7 @@ func rejectUnconfirmedMemberDirectExecution(member applyMember, applyPlan *stora
 		return nil
 	}
 	if table := firstDirectExecutionTable(member.Plan); table != "" {
-		return &MemberWorkRefusedError{Err: fmt.Errorf("rollout member %s: plan %s runs table %q as direct-execution DDL, and an apply of the whole rollout from plan %s runs another target's direct-execution DDL only from a pull request apply-confirm on the comment that discloses it under that target; plan and apply the member with its target to run its own plan",
+		return &MemberWorkRefusedError{Err: fmt.Errorf("rollout member %s: plan %s runs table %q as direct-execution DDL, and an apply of the whole rollout from plan %s runs another target's direct-execution DDL only from a pull request apply-confirm on the comment that discloses it under that target. Plan and apply the member with its target to run its own plan",
 			member.MemberID(), member.Plan.PlanIdentifier, table, applyPlan.PlanIdentifier)}
 	}
 	return nil

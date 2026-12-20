@@ -374,7 +374,7 @@ func TestApplyFailureKeepsReplanTextWhenPlanMemberDiffers(t *testing.T) {
 	require.Error(t, err)
 
 	got := applyFailureMessage("plan-1", fmt.Errorf("create apply via 10.0.0.5:3306: %w", err))
-	assert.Contains(t, got, "re-plan the environment so the apply runs the plan its target was planned for")
+	assert.Contains(t, got, "Re-plan the environment so the apply runs the plan its target was planned for")
 	assert.NotContains(t, got, "10.0.0.5")
 	assert.NotContains(t, got, "SchemaBot hit an")
 }

@@ -386,7 +386,7 @@ func (s *Service) overrideReasonFromRequest(w http.ResponseWriter, r *http.Reque
 // request command can say which one it hit.
 var (
 	ErrOverrideReasonEmpty       = errors.New("override reason is empty")
-	ErrOverrideReasonPlaceholder = errors.New("override reason is still the placeholder; replace it with why this change can't wait")
+	ErrOverrideReasonPlaceholder = errors.New("override reason is still the placeholder. Replace it with why this change can't wait")
 )
 
 // OverrideReasonTooLongError is ValidateOverrideReason's refusal of a reason
@@ -397,7 +397,7 @@ type OverrideReasonTooLongError struct {
 }
 
 func (e *OverrideReasonTooLongError) Error() string {
-	return fmt.Sprintf("override reason is %d characters; the limit is %d", e.Length, e.Limit)
+	return fmt.Sprintf("override reason is %d characters, but the limit is %d", e.Length, e.Limit)
 }
 
 // ValidateOverrideReason trims the reason a caller gave for a freeze override
@@ -473,12 +473,12 @@ func (s *Service) handleFreezeOverrideApprove(w http.ResponseWriter, r *http.Req
 		s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, "approve override request failed")
 		return
 	case request.FromPullRequest() && request.PullRequest > 0:
-		s.writeError(w, http.StatusConflict, fmt.Sprintf("override request %s was asked for on pull request %s#%d; approve it there with \"schemabot freeze approve %s\"", id, request.Repository, request.PullRequest, id))
+		s.writeError(w, http.StatusConflict, fmt.Sprintf("override request %s was asked for on pull request %s#%d. Approve it there with \"schemabot freeze approve %s\"", id, request.Repository, request.PullRequest, id))
 		return
 	case request.FromPullRequest():
 		// A GitHub requester with no pull request to approve it on, such as a
 		// row recorded before the prefix was reserved: nowhere can approve it.
-		s.writeError(w, http.StatusConflict, fmt.Sprintf("override request %s has a GitHub requester but no pull request, so nothing can approve it; ask for a new override", id))
+		s.writeError(w, http.StatusConflict, fmt.Sprintf("override request %s has a GitHub requester but no pull request, so nothing can approve it. Ask for a new override", id))
 		return
 	}
 	approved, err := s.storage.FreezeOverrides().Approve(r.Context(), id, approver)

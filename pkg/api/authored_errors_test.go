@@ -59,7 +59,7 @@ var markedErrorTypes = map[string]authoredErrorCase{
 	},
 	"RolloutMemberSelectionError": {
 		err:      &RolloutMemberSelectionError{Database: "payments", Environment: "staging", Selector: "eu", Valid: []string{"us/east", "us/west"}},
-		contains: `target "eu" is not a rollout member of database "payments" environment "staging"; valid targets: us/east, us/west`,
+		contains: `target "eu" is not a rollout member of database "payments" environment "staging". Valid targets: us/east, us/west`,
 	},
 	"NamespaceCoverageError": {
 		err:      &NamespaceCoverageError{Database: "payments", Environment: "staging", Uncovered: []string{"ledger"}},
