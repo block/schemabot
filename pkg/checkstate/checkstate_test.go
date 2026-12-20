@@ -254,19 +254,35 @@ func TestDiagnoseTellsARollupGuardBlockToReverifyThePullRequest(t *testing.T) {
 }
 
 // A stopped apply keeps its check in progress deliberately and settles only
-// when an operator starts it, cancels it, or applies the pull request again, so
-// it is never something to wait out. The remedy names all three ways out.
+// when an operator starts it, cancels it, or applies the pull request's current
+// schema over it, so it is never something to wait out. The remedy names the
+// exact command for each of the three.
 func TestDiagnoseReadsAStoppedApplyAsOperatorOwned(t *testing.T) {
 	t.Parallel()
 
-	check := &storage.Check{HeadSHA: headSHA, ApplyID: 42, Status: StatusInProgress}
-	got := Diagnose(check, headSHA, &storage.Apply{State: "stopped"}, "", "")
+	check := &storage.Check{HeadSHA: headSHA, ApplyID: 42, Status: StatusInProgress, Environment: "staging", DatabaseName: "shipments"}
+	got := Diagnose(check, headSHA, &storage.Apply{State: "stopped", ApplyIdentifier: "apply-81"}, "", "")
 	assert.Equal(t, ReasonApplyStopped, got.Reason)
 	assert.True(t, got.Blocking)
 	assert.False(t, got.SelfConverging)
-	assert.Contains(t, got.Remedy, "Start the apply")
-	assert.Contains(t, got.Remedy, "cancel it")
-	assert.Contains(t, got.Remedy, "apply the pull request again")
+	assert.Equal(t, "Run one of these. To resume the stopped apply, run `schemabot start apply-81 -e staging`. "+
+		"To end it, run `schemabot cancel apply-81 -e staging`. "+
+		"To apply the pull request's current schema instead, comment `schemabot apply -e staging -d shipments` on the pull request; "+
+		"the new apply takes over the stopped copy, and asks before it throws one away. "+
+		"The apply does not settle on its own, and a plan does not clear this row.", got.Remedy)
+}
+
+// A stopped apply's row that does not name its environment, database or apply
+// identifier still gets runnable commands, with placeholders where a value is
+// missing, and a tenant reaches the apply comment.
+func TestDiagnoseNamesPlaceholdersForAStoppedApplyWithoutDetails(t *testing.T) {
+	t.Parallel()
+
+	check := &storage.Check{HeadSHA: headSHA, ApplyID: 42, Status: StatusInProgress}
+	got := Diagnose(check, headSHA, &storage.Apply{State: "stopped"}, "", "acme")
+	assert.Contains(t, got.Remedy, "`schemabot start <apply-id> -e <environment>`")
+	assert.Contains(t, got.Remedy, "`schemabot cancel <apply-id> -e <environment>`")
+	assert.Contains(t, got.Remedy, "`schemabot apply -e <environment> -d <database> --tenant acme`")
 }
 
 // An apply that owns a row but could not be read leaves the one question that

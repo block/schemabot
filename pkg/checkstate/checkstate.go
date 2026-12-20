@@ -207,7 +207,7 @@ const (
 	ReasonApplyRunningOnOlderCommit = "apply_running_on_older_commit"
 	// ReasonApplyStopped: an apply owns the row and is stopped. It will not
 	// settle until an operator starts it, cancels it, or applies the pull
-	// request again.
+	// request's current schema over it.
 	ReasonApplyStopped = "apply_stopped"
 	// ReasonApplyOwnerUnknown: an apply owns the row but could not be read, so
 	// whether the gate is waiting or owed cannot be answered from here.
@@ -327,7 +327,7 @@ func Diagnose(check *storage.Check, headSHA string, apply *storage.Apply, planEn
 				Blocking: true,
 			}
 		}
-		return runningDisposition(check, apply, coversHead)
+		return runningDisposition(check, apply, coversHead, tenant)
 	}
 	if !terminalOutcomeIsSuccess(check) {
 		return terminalBlockDisposition(check, coversHead, tenant)
@@ -373,6 +373,28 @@ func PlanCommand(environment, database, tenant string) string {
 // configuration, and a pull request that stopped changing it has none, while a
 // plan that names none finds no SchemaBot files and refreshes the checks. A
 // pull request that still changes the database is planned by it too.
+// stoppedApplyRemedy names the three commands that move a stopped apply's check:
+// start resumes the apply, cancel ends it, and an apply comment applies the pull
+// request's current schema, taking over the stopped copy. A plan is not one of
+// them: no plan replaces a stopped apply's result.
+func stoppedApplyRemedy(check *storage.Check, apply *storage.Apply, tenant string) string {
+	environment := orPlaceholder(check.Environment, "<environment>")
+	database := orPlaceholder(check.DatabaseName, "<database>")
+	applyID := orPlaceholder(apply.ApplyIdentifier, "<apply-id>")
+	return fmt.Sprintf("Run one of these. To resume the stopped apply, run `schemabot start %s -e %s`. "+
+		"To end it, run `schemabot cancel %s -e %s`. "+
+		"To apply the pull request's current schema instead, comment `%s` on the pull request; the new apply takes over the stopped copy, and asks before it throws one away. "+
+		"The apply does not settle on its own, and a plan does not clear this row.",
+		applyID, environment, applyID, environment, withTenant(fmt.Sprintf("schemabot apply -e %s -d %s", environment, database), tenant))
+}
+
+func orPlaceholder(value, placeholder string) string {
+	if value == "" {
+		return placeholder
+	}
+	return value
+}
+
 func PlanEnvironmentCommand(environment, tenant string) string {
 	return withTenant(fmt.Sprintf("schemabot plan -e %s", environment), tenant)
 }
@@ -542,9 +564,9 @@ func isSettledPlanOnlyRowOnEarlierCommit(check *storage.Check, coversHead bool) 
 // runningDisposition reads a row no terminal write has settled yet. An apply
 // holding one is not the same as an apply advancing it: a stopped apply keeps
 // its check in progress deliberately and settles only when an operator starts
-// it, cancels it, or applies the pull request again, so waiting is never the
-// answer for one.
-func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead bool) Disposition {
+// it, cancels it, or applies the pull request's current schema over it, so
+// waiting is never the answer for one.
+func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead bool, tenant string) Disposition {
 	if check.ApplyID == 0 {
 		return Disposition{
 			Reason:         ReasonAwaitingPlan,
@@ -558,7 +580,7 @@ func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead b
 		return Disposition{
 			Reason:   ReasonApplyStopped,
 			Summary:  "The apply holding this check is stopped, so the gate stays closed.",
-			Remedy:   "Start the apply, cancel it, or apply the pull request again, which takes over the stopped copy. It does not settle on its own, and a plan alone does not replace its result.",
+			Remedy:   stoppedApplyRemedy(check, apply, tenant),
 			Blocking: true,
 		}
 	}
