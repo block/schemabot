@@ -543,7 +543,7 @@ $ schemabot plan -s ./schema -e staging
 Staging
      ~ orders
        ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
+           ADD INDEX `idx_status` (`status`);
 
 📋 Plan: 1 table to alter
 ```
@@ -897,7 +897,7 @@ $ schemabot progress apply-example-73
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
        ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
+           ADD INDEX `idx_status` (`status`);
        • Rows: 6,000,000 / 10,000,000 · ETA: 8m
        • ℹ️ Throttled: commit-latency 120ms >= 100ms · backing off while database writes commit slowly
 
@@ -1045,7 +1045,7 @@ $ schemabot progress apply-example-84
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 72.50%
        ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
+           ADD INDEX `idx_status` (`status`);
        • Rows: 2,900,000 / 4,000,000 · ETA: 2m 45s
        • Shards: 4 (3 copying, 1 complete)
            ✓ -40: 1,000,000 rows
@@ -1139,7 +1139,7 @@ $ schemabot status apply-example-73
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
+           ADD INDEX `idx_status` (`status`);
 ```
 
 ### Review a rollback before running it
@@ -1227,7 +1227,7 @@ The following changes will be applied to rollback:
 
   orders (alter):
     ALTER TABLE `orders`
-        ADD INDEX `idx_status`(`status`);
+        ADD INDEX `idx_status` (`status`);
 
 Do you want to apply this rollback? Only 'yes' will be accepted: yes
 🔒 Lock acquired for shop (mysql)

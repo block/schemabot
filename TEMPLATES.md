@@ -24,11 +24,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -37,16 +35,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -108,172 +104,172 @@ schemabot apply -e staging
 
 ```sql
 ALTER TABLE `accounts`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `addresses`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `api_keys`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `audit_events`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `carts`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `categories`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `coupons`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `customers`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `disputes`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `feature_flags`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `fulfillments`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `inventory`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `invoices`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `ledger_entries`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `line_items`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `locations`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `notifications`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `order_events`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `payment_methods`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `payments`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `payouts`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `prices`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `refunds`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `reviews`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `sessions`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `settlements`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `shipments`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `subscriptions`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `tax_rates`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `transfers`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `webhooks`
-    ADD INDEX `idx_tenant_id`(`tenant_id`);
+    ADD INDEX `idx_tenant_id` (`tenant_id`);
 ```
 
 <details>
@@ -452,10 +448,8 @@ CREATE TABLE `ledger_entries` (
     `id` bigint NOT NULL AUTO_INCREMENT,
     `settlement_date` date NOT NULL,
     `amount_cents` bigint NOT NULL,
-    PRIMARY KEY(`id`, `settlement_date`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci
+    PRIMARY KEY (`id`, `settlement_date`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
   PARTITION BY RANGE COLUMNS (`settlement_date`) (
       PARTITION `p202601` VALUES LESS THAN ('2026-02-01') ENGINE = InnoDB,
       PARTITION `p202602` VALUES LESS THAN ('2026-03-01') ENGINE = InnoDB,
@@ -510,11 +504,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -523,16 +515,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -567,11 +557,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -580,16 +568,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -626,11 +612,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -639,16 +623,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -1083,7 +1065,7 @@ schemabot apply -e staging
 
 ```sql
 ALTER TABLE `customers`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 💡 **Lint Warnings**: 1 advisory finding
@@ -1151,10 +1133,8 @@ schemabot apply -e staging
 CREATE TABLE `customers` (
     `id` varchar(64) NOT NULL,
     `created_at` datetime(3) NOT NULL,
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ⚠️ **Issues**: 1 unsafe change detected
@@ -1193,32 +1173,32 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `customers`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `invoices`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `shipments`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `sessions`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `events`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ⚠️ **Issues**: 1 unsafe change detected
@@ -1283,12 +1263,12 @@ schemabot apply -e staging
 ```sql
 ALTER TABLE `users`
     DROP PRIMARY KEY,
-    ADD PRIMARY KEY(`id`, `tenant_id`);
+    ADD PRIMARY KEY (`id`, `tenant_id`);
 ```
 
 ```sql
 ALTER TABLE `orders`
-    ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`);
+    ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`);
 ALTER TABLE `orders`
     ADD COLUMN `notes` text;
 ```
@@ -1432,7 +1412,7 @@ schemabot plan -e staging
 ```sql
 ALTER TABLE `users`
     DROP PRIMARY KEY,
-    ADD PRIMARY KEY(`id`, `tenant_id`);
+    ADD PRIMARY KEY (`id`, `tenant_id`);
 ```
 
 ```sql
@@ -1506,10 +1486,8 @@ CREATE TABLE `loans` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
     `updated_at` timestamp NOT NULL DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -1517,10 +1495,8 @@ CREATE TABLE `refunds` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
     `updated_at` timestamp NOT NULL DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -1528,10 +1504,8 @@ CREATE TABLE `ledger` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
     `updated_at` timestamp NOT NULL DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -1631,7 +1605,7 @@ Each open PR from this repository named above applied its change to that object 
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 ⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target
@@ -1665,7 +1639,7 @@ schemabot apply -e staging
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 ℹ️ **This apply destroys work in progress**: 1 unfinished copy on the target
@@ -1694,7 +1668,7 @@ ALTER TABLE `orders`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 ⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target
@@ -1733,7 +1707,7 @@ schemabot unlock
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 ⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target
@@ -1770,7 +1744,7 @@ schemabot unlock
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 ```sql
@@ -1807,7 +1781,7 @@ schemabot apply -e staging
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 ```sql
@@ -1877,11 +1851,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -1890,16 +1862,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -2094,11 +2064,8 @@ CREATE TABLE `address_seq` (
     `id` tinyint unsigned NOT NULL DEFAULT '0',
     `next_id` bigint unsigned DEFAULT NULL,
     `cache` bigint unsigned DEFAULT NULL,
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci,
-  COMMENT 'vitess_sequence';
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='vitess_sequence';
 ```
 
 #### Keyspace: `commerce_sharded`
@@ -2132,16 +2099,14 @@ CREATE TABLE `addresses` (
     `customer_id` bigint unsigned NOT NULL,
     `street` varchar(255) NOT NULL,
     `city` varchar(100) NOT NULL,
-    PRIMARY KEY(`id`),
-    INDEX `idx_customer_id`(`customer_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_customer_id` (`customer_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `customers`
-    ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
+    ADD INDEX `idx_loyalty_tier` (`loyalty_tier`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter, **2** vschema updates
@@ -2289,11 +2254,8 @@ CREATE TABLE `address_seq` (
     `id` tinyint unsigned NOT NULL DEFAULT '0',
     `next_id` bigint unsigned DEFAULT NULL,
     `cache` bigint unsigned DEFAULT NULL,
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci,
-  COMMENT 'vitess_sequence';
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='vitess_sequence';
 ```
 
 #### Keyspace: `commerce_sharded`
@@ -2327,16 +2289,14 @@ CREATE TABLE `addresses` (
     `customer_id` bigint unsigned NOT NULL,
     `street` varchar(255) NOT NULL,
     `city` varchar(100) NOT NULL,
-    PRIMARY KEY(`id`),
-    INDEX `idx_customer_id`(`customer_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_customer_id` (`customer_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `customers`
-    ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
+    ADD INDEX `idx_loyalty_tier` (`loyalty_tier`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter, **2** vschema updates
@@ -2363,7 +2323,7 @@ ALTER TABLE `customers`
 #### Schema Name: `app_primary`
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 ```sql
@@ -2378,11 +2338,9 @@ CREATE TABLE `metrics` (
     `name` varchar(255) NOT NULL,
     `value` double NOT NULL,
     `recorded_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_name_recorded`(`name`, `recorded_at`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_name_recorded` (`name`, `recorded_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 📋 **Plan**: **1** table to create, **2** tables to alter
@@ -2417,11 +2375,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2430,16 +2386,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 </details>
@@ -2487,11 +2441,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2500,16 +2452,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 </details>
@@ -2548,11 +2498,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2561,16 +2509,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 </details>
@@ -2656,11 +2602,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2669,16 +2613,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 </details>
@@ -2724,11 +2666,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2737,16 +2677,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -2785,11 +2723,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2798,16 +2734,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -2846,11 +2780,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2859,16 +2791,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes** (`eu` only):
@@ -2903,11 +2833,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2916,16 +2844,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes** (one target only, because the targets could not be listed):
@@ -2960,11 +2886,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -2973,16 +2897,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3023,11 +2945,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3036,16 +2956,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3085,11 +3003,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3098,16 +3014,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3153,11 +3067,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3166,16 +3078,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3219,11 +3129,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3232,16 +3140,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3287,11 +3193,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3300,16 +3204,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3389,7 +3291,7 @@ ALTER TABLE `refunds`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_status`(`status`);
+    ADD INDEX `idx_status` (`status`);
 ```
 
 📋 **Plan**: **1** table to alter
@@ -3420,11 +3322,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3433,16 +3333,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3481,11 +3379,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3494,16 +3390,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to targets `us/testapp_1`, `us/testapp_2`
@@ -3533,11 +3427,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3546,16 +3438,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to targets `us/testapp_2`, `us/testapp_3`
@@ -3595,7 +3485,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 📋 **Plan**: **1** table to alter · rolling out to all 3 targets
@@ -3641,10 +3531,8 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `last_login_at` timestamp NULL,
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3653,11 +3541,9 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `notes` varchar(255) NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_status`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_status` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ### 4 of 32 targets
@@ -3756,10 +3642,8 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `last_login_at` timestamp NULL,
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -3768,11 +3652,9 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `notes` varchar(255) NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_status`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_status` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ### 4 of 128 targets
@@ -4184,10 +4066,8 @@ CREATE TABLE `audit_events` (
     `id` bigint NOT NULL AUTO_INCREMENT,
     `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
     `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -4195,10 +4075,8 @@ CREATE TABLE `write_audit_events` (
     `id` bigint NOT NULL AUTO_INCREMENT,
     `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
     `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 💡 **Lint Warnings**: 2 advisory findings
@@ -4255,10 +4133,8 @@ CREATE TABLE `cart_notes` (
     `id` bigint NOT NULL AUTO_INCREMENT,
     `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
     `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 💡 **Lint Warnings**: 1 advisory finding
@@ -4350,10 +4226,8 @@ CREATE TABLE `reward_tiers` (
     `id` bigint NOT NULL AUTO_INCREMENT,
     `user_agent` varchar(255) CHARACTER SET utf8 DEFAULT NULL,
     `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ### 2 of 5 targets
@@ -4363,7 +4237,7 @@ CREATE TABLE `reward_tiers` (
 
 ```sql
 ALTER TABLE `ledger_entries`
-    ADD INDEX `idx_member_id`(`member_id`);
+    ADD INDEX `idx_member_id` (`member_id`);
 ```
 
 💡 **Lint Warnings**: 1 advisory finding
@@ -4398,11 +4272,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -4411,16 +4283,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 On target `us/testapp_3`:
@@ -4459,12 +4329,12 @@ schemabot unlock
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 📊 **Table sizes**:
@@ -4495,12 +4365,12 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 📊 **Table sizes**:
@@ -4537,12 +4407,12 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 📊 **Table sizes** (`us/testapp_1` only):
@@ -4749,21 +4619,21 @@ That command wasn't recognized. Available commands:
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -4808,11 +4678,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -4821,16 +4689,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -5364,8 +5230,8 @@ That command wasn't recognized. Available commands:
            `id` bigint NOT NULL AUTO_INCREMENT,
            `email` varchar(255) NOT NULL,
            `created_at` timestamp DEFAULT current_timestamp(),
-           PRIMARY KEY(`id`),
-           INDEX `idx_email`(`email`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_email` (`email`)
        );
 
      + orders
@@ -5374,13 +5240,13 @@ That command wasn't recognized. Available commands:
            `user_id` bigint NOT NULL,
            `total_cents` bigint NOT NULL,
            `status` varchar(50) NOT NULL DEFAULT 'pending',
-           PRIMARY KEY(`id`),
-           INDEX `idx_user_id`(`user_id`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_user_id` (`user_id`)
        );
 
      ~ products
        ALTER TABLE `products`
-           ADD INDEX `idx_category_price`(`category`, `price`);
+           ADD INDEX `idx_category_price` (`category`, `price`);
 
 💡 Lint Warnings (2):
   • orders: has_float: New column uses floating-point data type
@@ -5412,10 +5278,8 @@ Options: ⏸️ Defer Cutover
            `id` bigint NOT NULL AUTO_INCREMENT,
            `settlement_date` date NOT NULL,
            `amount_cents` bigint NOT NULL,
-           PRIMARY KEY(`id`, `settlement_date`)
-       ) ENGINE InnoDB,
-         CHARSET utf8mb4,
-         COLLATE utf8mb4_0900_ai_ci
+           PRIMARY KEY (`id`, `settlement_date`)
+       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
          PARTITION BY RANGE COLUMNS (`settlement_date`) (
              PARTITION `p202601` VALUES LESS THAN ('2026-02-01') ENGINE = InnoDB,
              PARTITION `p202602` VALUES LESS THAN ('2026-03-01') ENGINE = InnoDB,
@@ -5590,7 +5454,7 @@ Options: ⏸️ Defer Cutover
      ~ orders
        ALTER TABLE `orders`
            ADD COLUMN `region` varchar(50) NOT NULL DEFAULT '',
-           ADD INDEX `idx_region`(`region`);
+           ADD INDEX `idx_region` (`region`);
 
 
   ── customer ──
@@ -5601,11 +5465,9 @@ Options: ⏸️ Defer Cutover
            `customer_id` bigint NOT NULL,
            `street` varchar(255) NOT NULL,
            `city` varchar(100) NOT NULL,
-           PRIMARY KEY(`id`),
-           INDEX `idx_customer_id`(`customer_id`)
-       ) ENGINE InnoDB,
-         CHARSET utf8mb4,
-         COLLATE utf8mb4_0900_ai_ci;
+           PRIMARY KEY (`id`),
+           INDEX `idx_customer_id` (`customer_id`)
+       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 📋 Plan: 1 table to create, 1 table to alter
 
@@ -5630,8 +5492,8 @@ Options: ⏸️ Defer Cutover
            `id` bigint NOT NULL AUTO_INCREMENT,
            `email` varchar(255) NOT NULL,
            `created_at` timestamp DEFAULT current_timestamp(),
-           PRIMARY KEY(`id`),
-           INDEX `idx_email`(`email`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_email` (`email`)
        );
 
      + orders
@@ -5640,13 +5502,13 @@ Options: ⏸️ Defer Cutover
            `user_id` bigint NOT NULL,
            `total_cents` bigint NOT NULL,
            `status` varchar(50) NOT NULL DEFAULT 'pending',
-           PRIMARY KEY(`id`),
-           INDEX `idx_user_id`(`user_id`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_user_id` (`user_id`)
        );
 
      ~ products
        ALTER TABLE `products`
-           ADD INDEX `idx_category_price`(`category`, `price`);
+           ADD INDEX `idx_category_price` (`category`, `price`);
 
 📋 Plan: 2 tables to create, 1 table to alter
 
@@ -5675,8 +5537,8 @@ Production
            `id` bigint NOT NULL AUTO_INCREMENT,
            `email` varchar(255) NOT NULL,
            `created_at` timestamp DEFAULT current_timestamp(),
-           PRIMARY KEY(`id`),
-           INDEX `idx_email`(`email`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_email` (`email`)
        );
 
      + orders
@@ -5685,13 +5547,13 @@ Production
            `user_id` bigint NOT NULL,
            `total_cents` bigint NOT NULL,
            `status` varchar(50) NOT NULL DEFAULT 'pending',
-           PRIMARY KEY(`id`),
-           INDEX `idx_user_id`(`user_id`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_user_id` (`user_id`)
        );
 
      ~ products
        ALTER TABLE `products`
-           ADD INDEX `idx_category_price`(`category`, `price`);
+           ADD INDEX `idx_category_price` (`category`, `price`);
 
 📋 Plan: 2 tables to create, 1 table to alter
 
@@ -5716,8 +5578,8 @@ Production
            `id` bigint NOT NULL AUTO_INCREMENT,
            `email` varchar(255) NOT NULL,
            `created_at` timestamp DEFAULT current_timestamp(),
-           PRIMARY KEY(`id`),
-           INDEX `idx_email`(`email`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_email` (`email`)
        );
 
      + orders
@@ -5726,13 +5588,13 @@ Production
            `user_id` bigint NOT NULL,
            `total_cents` bigint NOT NULL,
            `status` varchar(50) NOT NULL DEFAULT 'pending',
-           PRIMARY KEY(`id`),
-           INDEX `idx_user_id`(`user_id`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_user_id` (`user_id`)
        );
 
      ~ products
        ALTER TABLE `products`
-           ADD INDEX `idx_category_price`(`category`, `price`);
+           ADD INDEX `idx_category_price` (`category`, `price`);
 
 💡 Lint Warnings (2):
   • orders: has_float: New column uses floating-point data type
@@ -6337,11 +6199,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -6350,16 +6210,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -6388,11 +6246,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -6401,16 +6257,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -6441,11 +6295,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -6454,16 +6306,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -6609,11 +6459,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -6622,16 +6470,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -6658,11 +6504,9 @@ CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `email` varchar(255) NOT NULL,
     `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
@@ -6671,16 +6515,14 @@ CREATE TABLE `orders` (
     `user_id` bigint NOT NULL,
     `total_cents` bigint NOT NULL,
     `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
+    ADD INDEX `idx_category_price` (`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -6732,11 +6574,8 @@ CREATE TABLE `address_seq` (
     `id` tinyint unsigned NOT NULL DEFAULT '0',
     `next_id` bigint unsigned DEFAULT NULL,
     `cache` bigint unsigned DEFAULT NULL,
-    PRIMARY KEY(`id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci,
-  COMMENT 'vitess_sequence';
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='vitess_sequence';
 ```
 
 #### Keyspace: `commerce_sharded`
@@ -6770,16 +6609,14 @@ CREATE TABLE `addresses` (
     `customer_id` bigint unsigned NOT NULL,
     `street` varchar(255) NOT NULL,
     `city` varchar(100) NOT NULL,
-    PRIMARY KEY(`id`),
-    INDEX `idx_customer_id`(`customer_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
+    PRIMARY KEY (`id`),
+    INDEX `idx_customer_id` (`customer_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
 ```sql
 ALTER TABLE `customers`
-    ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
+    ADD INDEX `idx_loyalty_tier` (`loyalty_tier`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter, **2** vschema updates
@@ -7618,7 +7455,7 @@ Verify the database name, or run the command against the SchemaBot instance that
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 - Rows: 3,500,000 / 7,200,000 · ETA: 5m 30s
 
@@ -7650,7 +7487,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 
 
@@ -7673,7 +7510,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 
 
@@ -7704,7 +7541,7 @@ schemabot apply -e staging
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 - Rows: 156,342 / 397,453
 
@@ -7738,7 +7575,7 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 - Rows: ~1.6M · ~438 MB
 
@@ -7746,7 +7583,7 @@ ALTER TABLE `orders`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: ~1.5M · ~391 MB
 
@@ -7754,7 +7591,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -7790,7 +7627,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 - Rows: 321,450 / 1,466,232 · ~438 MB · ETA: 5m 40s
 
@@ -7798,7 +7635,7 @@ ALTER TABLE `orders`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: ~1.5M · ~391 MB
 
@@ -7806,7 +7643,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -7842,7 +7679,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 
@@ -7850,7 +7687,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -7858,7 +7695,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -7893,7 +7730,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows copied: 145,000,000 so far
 - ℹ️ _More rows than initially estimated, copying is still active and will continue_
@@ -7902,7 +7739,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -7910,7 +7747,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -7945,7 +7782,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 - ℹ️ _Throttled: commit-latency 112.4ms >= 100ms · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_
@@ -7954,7 +7791,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -7962,7 +7799,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -7997,7 +7834,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 
@@ -8005,7 +7842,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: 122,400 / 612,000 · ~157 MB · ETA: 6m 50s
 
@@ -8013,7 +7850,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8048,7 +7885,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows copied: 1,466,232
 
@@ -8056,7 +7893,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -8064,7 +7901,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8099,7 +7936,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows verified: 321,450 / 1,466,232
 
@@ -8107,7 +7944,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -8115,7 +7952,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8152,7 +7989,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows verified: 321,450 / 1,466,232
 
@@ -8160,7 +7997,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -8168,7 +8005,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8203,7 +8040,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows copied: 1,466,232
 
@@ -8211,7 +8048,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -8219,7 +8056,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8254,7 +8091,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: 87,231 / 523,140 · ~157 MB · ETA: 7m
 
@@ -8262,14 +8099,14 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 
@@ -8381,7 +8218,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ETA: 3m 15s
 - Shards: 4 (1 copying, 1 waiting for cutover, 1 queued, 1 complete)
@@ -8462,21 +8299,21 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -8614,7 +8451,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 > ⚠️ Last error: lock wait timeout exceeded; try restarting transaction
 
@@ -8622,7 +8459,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -8630,7 +8467,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8665,7 +8502,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 > ⚠️ Last error: lock wait timeout exceeded; try restarting transaction
 
@@ -8673,7 +8510,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -8681,7 +8518,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8717,21 +8554,21 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🚫 Cancelled (not started)
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -8767,21 +8604,21 @@ schemabot apply -e staging
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8824,14 +8661,14 @@ ALTER TABLE `orders`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -8866,7 +8703,7 @@ schemabot apply -e staging
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: 1,055,687 / 1,466,232 · ~391 MB
 
@@ -8874,7 +8711,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8907,7 +8744,7 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: 1,055,687 / 1,466,232 · ~391 MB
 
@@ -8915,7 +8752,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8948,7 +8785,7 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -8995,14 +8832,14 @@ A freeze that stops schema changes in this environment took effect before the st
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -9030,14 +8867,14 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -9069,21 +8906,21 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -9120,21 +8957,21 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -9168,21 +9005,21 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -9217,21 +9054,21 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 🔄 Cutting over...
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 🔄 Cutting over...
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -9261,21 +9098,21 @@ Deploy request: https://app.planetscale.com/acme/myapp/deploy-requests/42
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -9317,21 +9154,21 @@ Deploy request: https://app.planetscale.com/acme/myapp/deploy-requests/42
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -9365,21 +9202,21 @@ Deploy request: https://app.planetscale.com/acme/myapp/deploy-requests/42
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 ↩️ Reverting
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 ↩️ Reverting
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -9468,7 +9305,7 @@ Progress before the stop — the schema change resumed in [a new progress commen
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 - Rows: 2,300,000 / 7,200,000
 
@@ -9506,7 +9343,7 @@ Progress before the revert — the revert is tracked in [a new progress comment]
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 
 
@@ -9550,7 +9387,7 @@ Progress before the revert was skipped — the schema change is finalizing in [a
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 
 
@@ -9596,7 +9433,7 @@ Progress before the cutover — the cutover is tracked in [a new progress commen
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 
 
@@ -9637,7 +9474,7 @@ Cutover prompt — the cutover completed, and progress continues in [a new progr
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 
 
@@ -9676,7 +9513,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email_created`(`email`, `created_at`);
+    ADD INDEX `idx_email_created` (`email`, `created_at`);
 ```
 - Rows: 2,300,000 / 7,200,000
 
@@ -9712,19 +9549,19 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 **`orders`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 </details>
@@ -9756,19 +9593,19 @@ ALTER TABLE `users`
     DROP INDEX `idx_created_at`,
     DROP INDEX `idx_email`,
     DROP INDEX `idx_full_name`,
-    ADD UNIQUE `idx_email`(`email`);
+    ADD UNIQUE `idx_email` (`email`);
 ```
 
 **`orders`** — Completed
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`products`** — Not run
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -9818,7 +9655,7 @@ ALTER TABLE `users`
 **`orders`** — Completed
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -9865,13 +9702,13 @@ schemabot apply -e staging
 **`users`** — Stopped at 72.00%
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`orders`** — Completed
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -9899,13 +9736,13 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 **`orders`** — Completed
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`** — Cancelled at 72.00%
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 
@@ -10035,49 +9872,49 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 **`orders`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 **`payments`**
 ```sql
 ALTER TABLE `payments`
-    ADD INDEX `idx_order_id`(`order_id`);
+    ADD INDEX `idx_order_id` (`order_id`);
 ```
 
 **`addresses`**
 ```sql
 ALTER TABLE `addresses`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`sessions`**
 ```sql
 ALTER TABLE `sessions`
-    ADD INDEX `idx_expires_at`(`expires_at`);
+    ADD INDEX `idx_expires_at` (`expires_at`);
 ```
 
 **`audit_logs`**
 ```sql
 ALTER TABLE `audit_logs`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 **`notifications`**
 ```sql
 ALTER TABLE `notifications`
-    ADD INDEX `idx_user_status`(`user_id`, `status`);
+    ADD INDEX `idx_user_status` (`user_id`, `status`);
 ```
 
 </details>
@@ -10103,7 +9940,7 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 **`orders`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`legacy_sessions`**
@@ -10202,49 +10039,49 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 **`addresses`** — Failed at 45%
 ```sql
 ALTER TABLE `addresses`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`orders`** — Completed
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`** — Completed
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`** — Completed
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 **`payments`** — Completed
 ```sql
 ALTER TABLE `payments`
-    ADD INDEX `idx_order_id`(`order_id`);
+    ADD INDEX `idx_order_id` (`order_id`);
 ```
 
 **`sessions`** — Not run
 ```sql
 ALTER TABLE `sessions`
-    ADD INDEX `idx_expires_at`(`expires_at`);
+    ADD INDEX `idx_expires_at` (`expires_at`);
 ```
 
 **`audit_logs`** — Not run
 ```sql
 ALTER TABLE `audit_logs`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 **`notifications`** — Not run
 ```sql
 ALTER TABLE `notifications`
-    ADD INDEX `idx_user_status`(`user_id`, `status`);
+    ADD INDEX `idx_user_status` (`user_id`, `status`);
 ```
 
 
@@ -10290,7 +10127,7 @@ schemabot apply -e staging
 **`addresses`** — Failed at 60%
 ```sql
 ALTER TABLE `addresses`
-    ADD INDEX `idx_zip`(`zip_code`);
+    ADD INDEX `idx_zip` (`zip_code`);
 ```
 
 **`users`** — Completed
@@ -10305,13 +10142,13 @@ ALTER TABLE `users`
 **`orders`** — Completed
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`payments`** — Completed
 ```sql
 ALTER TABLE `payments`
-    ADD INDEX `idx_order_id`(`order_id`);
+    ADD INDEX `idx_order_id` (`order_id`);
 ```
 
 
@@ -10320,7 +10157,7 @@ ALTER TABLE `payments`
 **`events`** — Not run
 ```sql
 ALTER TABLE `events`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 
@@ -10373,13 +10210,13 @@ Applied by namespace:
 **`orders`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`payments`**
 ```sql
 ALTER TABLE `payments`
-    ADD INDEX `idx_order_id`(`order_id`);
+    ADD INDEX `idx_order_id` (`order_id`);
 ```
 
 
@@ -10394,7 +10231,7 @@ ALTER TABLE `users`
 **`addresses`**
 ```sql
 ALTER TABLE `addresses`
-    ADD INDEX `idx_zip`(`zip_code`);
+    ADD INDEX `idx_zip` (`zip_code`);
 ```
 
 
@@ -10403,7 +10240,7 @@ ALTER TABLE `addresses`
 **`events`**
 ```sql
 ALTER TABLE `events`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 </details>
@@ -10458,7 +10295,7 @@ schemabot unlock
 ```sql
 ALTER TABLE `users`
     DROP PRIMARY KEY,
-    ADD PRIMARY KEY(`id`);
+    ADD PRIMARY KEY (`id`);
 ```
 
 ⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit
@@ -10574,7 +10411,7 @@ schemabot unlock
 CREATE TABLE `audit_log` (
     `id` bigint NOT NULL,
     `event` varchar(64) NOT NULL,
-    PRIMARY KEY(`id`)
+    PRIMARY KEY (`id`)
 );
 ```
 
@@ -10639,7 +10476,7 @@ Rollback complete: restoring these tables was all it had to do. Lock released.
 ```sql
 ALTER TABLE `users`
     DROP PRIMARY KEY,
-    ADD PRIMARY KEY(`id`, `tenant_id`);
+    ADD PRIMARY KEY (`id`, `tenant_id`);
 ```
 
 📋 **Plan**: **1** change refused
@@ -10943,7 +10780,7 @@ Single table progress (default):
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 48.61%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 3,500,000 / 7,200,000 · ~2.1 GB · ETA: 5m 30s
 
 
@@ -10967,11 +10804,11 @@ Single table progress (default):
 
      ~ order_items: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `order_items`
-           ADD INDEX `idx_product_id`(`product_id`);
+           ADD INDEX `idx_product_id` (`product_id`);
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 ✓ Apply complete!
 
@@ -10997,7 +10834,7 @@ Single table progress (default):
 
      ~ users: ❌ Failed
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -11023,12 +10860,12 @@ The new apply plans again from the live schema and runs only what is not applied
 
      ~ users: 🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 39.34%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 156,342 / 397,453
 
      ~ orders: ⏹️ Stopped (not started)
        ALTER TABLE `orders`
-           ADD INDEX `idx_total_cents`(`total_cents`);
+           ADD INDEX `idx_total_cents` (`total_cents`);
 
 
 ⏹️ Apply stopped
@@ -11057,7 +10894,7 @@ To resume from where it stopped:
 
      ~ users: ⏹️ Stopped (not started)
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 ```
@@ -11080,11 +10917,11 @@ To resume from where it stopped:
 
      ~ order_items: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `order_items`
-           ADD INDEX `idx_product_id`(`product_id`);
+           ADD INDEX `idx_product_id` (`product_id`);
 
      ~ users: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 Row copy complete. All data has been copied and new writes
 continue to be replicated to keep the shadow table in sync.
@@ -11125,11 +10962,11 @@ Watching for cutover... (Ctrl+C to detach)
 
      ~ order_items: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
        ALTER TABLE `order_items`
-           ADD INDEX `idx_product_id`(`product_id`);
+           ADD INDEX `idx_product_id` (`product_id`);
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 ```
@@ -11170,12 +11007,12 @@ Sequential mode: First table running, others queued
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.00%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 875,000 / 2,500,000 · ETA: 8m 30s
 
      ~ orders: ⏳ Queued
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: ⏳ Queued
        ALTER TABLE `products`
@@ -11202,7 +11039,7 @@ Sequential mode: First complete, second running
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00%
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows: 3,000,000 / 5,000,000 · ETA: 12m 15s
 
      ~ products: ⏳ Queued
@@ -11211,7 +11048,7 @@ Sequential mode: First complete, second running
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 ```
@@ -11234,7 +11071,7 @@ Sequential mode: First complete, second catching up on accumulated changes
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Catching up on accumulated changes...
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows copied: 5,000,000
 
      ~ products: ⏳ Queued
@@ -11243,7 +11080,7 @@ Sequential mode: First complete, second catching up on accumulated changes
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 ```
@@ -11266,7 +11103,7 @@ Sequential mode: First complete, second paused by the engine's throttler
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (throttled)
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows: 3,100,000 / 5,000,000
        • ℹ️ Throttled: commit-latency 112.4ms >= 100ms · backing off while database writes commit slowly
 
@@ -11276,7 +11113,7 @@ Sequential mode: First complete, second paused by the engine's throttler
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
   📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling
 
@@ -11301,7 +11138,7 @@ Sequential mode: First complete, second checksumming
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 🔍 Checksumming to verify data (60.00%)
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows verified: 3,000,000 / 5,000,000
 
      ~ products: ⏳ Queued
@@ -11310,7 +11147,7 @@ Sequential mode: First complete, second checksumming
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 ```
@@ -11333,7 +11170,7 @@ Sequential mode: First complete, second verified and applying final changes
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Data verified, applying final changes...
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows copied: 5,000,000
 
      ~ products: ⏳ Queued
@@ -11342,7 +11179,7 @@ Sequential mode: First complete, second verified and applying final changes
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 ```
@@ -11370,11 +11207,11 @@ Sequential mode: First two complete, third running
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
 
 ```
@@ -11397,11 +11234,11 @@ Sequential mode: All tables completed successfully
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `products`
@@ -11431,11 +11268,11 @@ Sequential mode: First table failed (others cancelled)
 
      ~ users: 🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
      ~ orders: 🚫 Cancelled (not started)
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: 🚫 Cancelled (not started)
        ALTER TABLE `products`
@@ -11467,7 +11304,7 @@ Sequential mode: Middle table failed
 
      ~ orders: 🟥🟥🟥🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: 🚫 Cancelled (not started)
        ALTER TABLE `products`
@@ -11475,7 +11312,7 @@ Sequential mode: Middle table failed
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -11501,7 +11338,7 @@ Sequential mode: User stopped mid-apply
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 42.06%
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows: 112,045 / 266,383
 
      ~ products: ⏹️ Stopped (not started)
@@ -11510,7 +11347,7 @@ Sequential mode: User stopped mid-apply
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 To resume from where it stopped:
   schemabot start <apply_id> -e staging
@@ -11634,7 +11471,7 @@ To resume from where it stopped:
 
      ~ customers: ⏳ Starting copy...
        ALTER TABLE `customers`
-           ADD INDEX `idx_created_at`(`created_at`);
+           ADD INDEX `idx_created_at` (`created_at`);
        • Rows: 0 / 124,760,460
        • Shards: 2 (2 copying)
            ◉ -80: copying
@@ -11807,7 +11644,7 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `orders`
-           ADD INDEX `idx_total`(`total_cents`);
+           ADD INDEX `idx_total` (`total_cents`);
 
        • Shards: 2 (2 waiting for cutover)
            ● -80: waiting for cutover
@@ -11837,7 +11674,7 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
        ALTER TABLE `orders`
-           ADD INDEX `idx_total`(`total_cents`);
+           ADD INDEX `idx_total` (`total_cents`);
 
        • Shards: 2 (2 cutting over)
            ● -80: cutting over
@@ -11866,7 +11703,7 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
 
      ~ orders: 🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 🚫 Cancelled at 30.00%
        ALTER TABLE `orders`
-           ADD INDEX `idx_total`(`total_cents`);
+           ADD INDEX `idx_total` (`total_cents`);
 
        • Shards: 2 (2 cancelled)
            ○ -80: cancelled at 38.10% · 800,000 / 2,100,000 rows
@@ -12045,8 +11882,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
            `id` int unsigned NOT NULL DEFAULT '0',
            `next_id` bigint unsigned,
            `cache` bigint unsigned,
-           PRIMARY KEY(`id`)
-       ) ENGINE InnoDB;
+           PRIMARY KEY (`id`)
+       ) ENGINE=InnoDB;
 
 
   ── myapp_sharded ──
@@ -12108,7 +11945,7 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 70.00%
        ALTER TABLE `orders`
-           ADD INDEX `idx_total`(`total_cents`);
+           ADD INDEX `idx_total` (`total_cents`);
        • Rows: 2,800,000 / 4,000,000 · ETA: 2m
        • Shards: 2 (2 copying)
            ◉ -80: 95.24% · 2,000,000 / 2,100,000 rows · ETA: 10s
@@ -12137,7 +11974,7 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `orders`
-           ADD INDEX `idx_total`(`total_cents`);
+           ADD INDEX `idx_total` (`total_cents`);
 
        • Shards: 2 (2 waiting for cutover)
            ● -80: waiting for cutover
@@ -12186,8 +12023,8 @@ Vitess plan: DDL + VSchema changes in a sharded keyspace
            `user_id` bigint NOT NULL,
            `key` varchar(255) NOT NULL,
            `value` text,
-           PRIMARY KEY(`id`),
-           INDEX `idx_user_id`(`user_id`)
+           PRIMARY KEY (`id`),
+           INDEX `idx_user_id` (`user_id`)
        );
 
      ~ users
@@ -12269,7 +12106,7 @@ Vitess plan: Multi-keyspace with DDL + VSchema across keyspaces
        CREATE TABLE `users_email_idx` (
            `email` varchar(255) NOT NULL,
            `user_id` bigint NOT NULL,
-           PRIMARY KEY(`email`, `user_id`)
+           PRIMARY KEY (`email`, `user_id`)
        );
 
 
@@ -12291,7 +12128,7 @@ Vitess plan: Multi-keyspace with DDL + VSchema across keyspaces
 
      ~ orders
        ALTER TABLE `orders`
-           ADD INDEX `idx_status_created`(`status`, `created_at`);
+           ADD INDEX `idx_status_created` (`status`, `created_at`);
 
 📋 Plan: 1 table to create, 2 tables to alter, 2 VSchema changes
 
@@ -12346,7 +12183,7 @@ Vitess plan: Multi-keyspace with DDL + VSchema across keyspaces
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
        ALTER TABLE `orders`
-           ADD INDEX `idx_total`(`total_cents`);
+           ADD INDEX `idx_total` (`total_cents`);
 
 
 ```
@@ -12372,16 +12209,16 @@ Apply watch mode: Running with footer controls
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 914,707 / 1,466,232 · ETA: 3m 15s
 
      ~ products: ⏳ Queued
        ALTER TABLE `products`
-           ADD INDEX `idx_price`(`price_cents`);
+           ADD INDEX `idx_price` (`price_cents`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_id`(`user_id`);
+           ADD INDEX `idx_user_id` (`user_id`);
 
 ESC detach • s stop
 
@@ -12405,15 +12242,15 @@ ESC detach • s stop
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_id`(`user_id`);
+           ADD INDEX `idx_user_id` (`user_id`);
 
      ~ products: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `products`
-           ADD INDEX `idx_price`(`price_cents`);
+           ADD INDEX `idx_price` (`price_cents`);
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 ✓ Apply complete!
 
@@ -12458,16 +12295,16 @@ To resume from where it stopped:
 
      ~ users: 🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 39.34%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 156,342 / 397,453
 
      ~ products: ⏹️ Stopped (not started)
        ALTER TABLE `products`
-           ADD INDEX `idx_price`(`price_cents`);
+           ADD INDEX `idx_price` (`price_cents`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_id`(`user_id`);
+           ADD INDEX `idx_user_id` (`user_id`);
 
 
 ```
@@ -12509,16 +12346,16 @@ Resuming from checkpoint...
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 39.75%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 158,000 / 397,453 · ETA: 8m
 
      ~ products: ⏳ Queued
        ALTER TABLE `products`
-           ADD INDEX `idx_price`(`price_cents`);
+           ADD INDEX `idx_price` (`price_cents`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_id`(`user_id`);
+           ADD INDEX `idx_user_id` (`user_id`);
 
 ESC detach • s stop
 
@@ -12701,21 +12538,21 @@ No applies recorded for database 'new-db' in staging
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -12738,7 +12575,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 
@@ -12746,7 +12583,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -12754,7 +12591,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -12823,7 +12660,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 - Rows: 914,707 / 1,466,232 · ~438 MB · ETA: 3m 15s
 
@@ -12831,7 +12668,7 @@ ALTER TABLE `orders`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: ~1.5M · ~391 MB
 
@@ -12839,7 +12676,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -12861,7 +12698,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 - Rows: ~1.6M · ~438 MB
 
@@ -12906,7 +12743,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **targets `orders_056`, `orders_057`, `orders_058`, `orders_059`, `orders_060`, `orders_061`, `orders_062`, `orders_063`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`),
+    ADD INDEX `idx_user_id` (`user_id`),
     ADD COLUMN `note` text;
 ```
 
@@ -12921,7 +12758,7 @@ ALTER TABLE `orders`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 - Rows: 62,308,108 / 64,514,208 across 44 of 56 targets · ETA: ≥ 3m 15s
 - Targets: 56 (4 copying, 12 queued, 40 complete)
@@ -12946,7 +12783,7 @@ ALTER TABLE `orders`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 - Rows: 732,116 / 5,864,928 across 4 of 64 targets · ETA: ≥ 23m
 - Targets: 64 (4 copying, 60 queued)
@@ -12986,7 +12823,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 - Rows: 2,380,939 / 2,932,464 across 2 of 3 targets · ETA: ≥ 3m 15s
 - Targets: 3 (1 copying, 1 queued, 1 complete)
@@ -13056,7 +12893,7 @@ schemabot start apply-a1b2c3d4e5f6 -e production
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 </details>
@@ -13098,21 +12935,21 @@ ALTER TABLE `orders`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -13135,7 +12972,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 
@@ -13143,7 +12980,7 @@ ALTER TABLE `users`
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -13151,7 +12988,7 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -13227,21 +13064,21 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -13265,21 +13102,21 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 
@@ -13347,21 +13184,21 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -13384,21 +13221,21 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -13421,21 +13258,21 @@ ALTER TABLE `products`
 
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -13477,19 +13314,19 @@ ALTER TABLE `products`
 **`orders`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 </details>
@@ -13514,19 +13351,19 @@ ALTER TABLE `products`
 **`orders`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 </details>
@@ -13551,19 +13388,19 @@ ALTER TABLE `products`
 **`orders`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 </details>
@@ -13610,19 +13447,19 @@ ALTER TABLE `products`
 **`orders`**
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`**
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`**
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 </details>
@@ -13646,19 +13483,19 @@ ALTER TABLE `products`
 **`users`** — Failed
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`orders`** — Completed
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`products`** — Not run
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -13743,14 +13580,14 @@ Shards diverge — what applies where:
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 **shard `40-80`**
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`),
+    ADD INDEX `created_at` (`created_at`),
     ADD COLUMN `reason` varchar(255);
 ```
 
@@ -13784,7 +13621,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter
@@ -13823,7 +13660,7 @@ b0-b8  b8-c0  c0-c8  c8-d0  d0-d8  d8-e0  e0-e8  e8-f0  f0-f8  f8-
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter · 32 shards, 8 at a time
@@ -13883,7 +13720,7 @@ fd-fe  fe-ff  ff-
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter · 256 shards, 8 at a time
@@ -13915,7 +13752,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter
@@ -13927,7 +13764,7 @@ ALTER TABLE `mutes`
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter
@@ -13963,12 +13800,12 @@ Shards diverge — what applies where:
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 ```sql
 ALTER TABLE `outcomes`
-    ADD INDEX `status`(`status`);
+    ADD INDEX `status` (`status`);
 ```
 
 **shard `-40`**
@@ -14008,14 +13845,14 @@ Shards diverge — what applies where:
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 **shard `40-80`**
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`),
+    ADD INDEX `created_at` (`created_at`),
     DROP COLUMN `legacy_reason`;
 ```
 
@@ -14056,7 +13893,7 @@ ALTER TABLE `mutes`
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 - Rows: 914,707 / 1,466,232 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
 - Shards: 4 (1 copying, 3 queued)
@@ -14098,7 +13935,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 | Shard | Status |
@@ -14141,7 +13978,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `mutes`
-    ADD UNIQUE `uk_target`(`target_id`);
+    ADD UNIQUE `uk_target` (`target_id`);
 ```
 
 <details>
@@ -14199,7 +14036,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `mutes`
-    ADD UNIQUE `uk_target`(`target_id`);
+    ADD UNIQUE `uk_target` (`target_id`);
 ```
 
 <details>
@@ -14267,7 +14104,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `mutes`
-    ADD UNIQUE `uk_target`(`target_id`);
+    ADD UNIQUE `uk_target` (`target_id`);
 ```
 - Shards: 16 (4 copying, 12 queued)
   - ◉ `20-30`: copying
@@ -14336,13 +14173,13 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **shards `-40`, `80-c0`**
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 **shard `40-80`**
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`),
+    ADD INDEX `created_at` (`created_at`),
     ADD COLUMN `reason` varchar(255);
 ```
 - Shards: 3 (1 copying, 2 queued)
@@ -14415,7 +14252,7 @@ ALTER TABLE `outcomes_lookup`
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 **VSchema**: Pending
@@ -14454,7 +14291,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 **VSchema**: Applied
@@ -14499,7 +14336,7 @@ ALTER TABLE `mutes`
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 | Shard | Status |
@@ -14542,7 +14379,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 ---
@@ -14577,7 +14414,7 @@ schemabot apply -e production
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 | Shard | Status |
@@ -14614,19 +14451,19 @@ schemabot apply -e production
 **`orders`** — Stopped
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_user_id`(`user_id`);
+    ADD INDEX `idx_user_id` (`user_id`);
 ```
 
 **`users`** — Failed at 30.00%
 ```sql
 ALTER TABLE `users`
-    ADD INDEX `idx_email`(`email`);
+    ADD INDEX `idx_email` (`email`);
 ```
 
 **`products`** — Stopped
 ```sql
 ALTER TABLE `products`
-    ADD INDEX `idx_price`(`price_cents`);
+    ADD INDEX `idx_price` (`price_cents`);
 ```
 
 
@@ -14657,7 +14494,7 @@ schemabot apply -e staging
 
 ```sql
 ALTER TABLE `mutes`
-    ADD INDEX `created_at`(`created_at`);
+    ADD INDEX `created_at` (`created_at`);
 ```
 
 | Shard | Status |
@@ -14749,7 +14586,7 @@ To stop this schema change:
 
      ~ orders: ❌ Failed
        ALTER TABLE `orders`
-           ADD INDEX `idx_orders_source`(`source`);
+           ADD INDEX `idx_orders_source` (`source`);
 
 
 ⏸️ ap-south — halted — eu-west failed (orders-ap-south)
@@ -14788,7 +14625,7 @@ To retry once the failure above is resolved — a new apply plans again from the
 
      ~ orders: ❌ Failed
        ALTER TABLE `orders`
-           ADD INDEX `idx_orders_source`(`source`);
+           ADD INDEX `idx_orders_source` (`source`);
 
 
 🔄 eu-west — running table copy (orders-eu-west)
@@ -14954,7 +14791,7 @@ To run the cutover for prod/payments-001:
        CREATE TABLE `customers` (
            `id` bigint NOT NULL AUTO_INCREMENT,
            `tier` varchar(16) DEFAULT NULL,
-           PRIMARY KEY(`id`)
+           PRIMARY KEY (`id`)
        );
        • Targets: 2 (1 applying, 1 complete)
            ✓ payments-003: complete
@@ -15094,7 +14931,7 @@ To stop this schema change:
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38% (1 of 4 shards)
        ALTER TABLE `orders`
-           ADD INDEX `idx_created_at`(`created_at`);
+           ADD INDEX `idx_created_at` (`created_at`);
        • Rows: 914,707 / 1,466,232 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.38% · 914,707 / 1,466,232 rows · ETA: 3m 15s
@@ -15136,7 +14973,7 @@ To stop this schema change:
 
      ~ orders: ❌ Failed on 1 of 4 shards
        ALTER TABLE `orders`
-           ADD INDEX `idx_created_at`(`created_at`);
+           ADD INDEX `idx_created_at` (`created_at`);
 
        • Shards: 4 (1 failed, 3 cancelled)
            ✗ -40: failed
@@ -15184,7 +15021,7 @@ The new apply plans again from the live schema and runs only what is not applied
 
      ~ orders: ❌ Failed on 1 of 4 shards
        ALTER TABLE `orders`
-           ADD INDEX `idx_created_at`(`created_at`);
+           ADD INDEX `idx_created_at` (`created_at`);
 
        • Shards: 4 (1 failed, 3 stopped)
            ✗ -40: failed
@@ -15242,12 +15079,12 @@ Sequential mode: First table running, others queued
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.00%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 875,000 / 2,500,000 · ETA: 8m 30s
 
      ~ orders: ⏳ Queued
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: ⏳ Queued
        ALTER TABLE `products`
@@ -15274,7 +15111,7 @@ Sequential mode: First complete, second running
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00%
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows: 3,000,000 / 5,000,000 · ETA: 12m 15s
 
      ~ products: ⏳ Queued
@@ -15283,7 +15120,7 @@ Sequential mode: First complete, second running
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 ```
@@ -15311,11 +15148,11 @@ Sequential mode: First two complete, third running
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
 
 ```
@@ -15338,11 +15175,11 @@ Sequential mode: All tables completed successfully
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `products`
@@ -15372,11 +15209,11 @@ Sequential mode: First table failed (others cancelled)
 
      ~ users: 🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
      ~ orders: 🚫 Cancelled (not started)
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: 🚫 Cancelled (not started)
        ALTER TABLE `products`
@@ -15408,7 +15245,7 @@ Sequential mode: Middle table failed
 
      ~ orders: 🟥🟥🟥🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: 🚫 Cancelled (not started)
        ALTER TABLE `products`
@@ -15416,7 +15253,7 @@ Sequential mode: Middle table failed
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -15442,7 +15279,7 @@ Sequential mode: User stopped mid-apply
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 42.06%
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows: 112,045 / 266,383
 
      ~ products: ⏹️ Stopped (not started)
@@ -15451,7 +15288,7 @@ Sequential mode: User stopped mid-apply
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 To resume from where it stopped:
   schemabot start <apply_id> -e staging
@@ -15478,17 +15315,17 @@ Atomic mode (--defer-cutover): All tables copy rows, then cutover together
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 72.00%
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows: 1,800,000 / 2,500,000 · ETA: 3m 15s
 
      ~ products: 🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 45.00%
        ALTER TABLE `products`
-           ADD INDEX `idx_category`(`category`);
+           ADD INDEX `idx_category` (`category`);
        • Rows: 450,000 / 1,000,000 · ETA: 6m 20s
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜ 88.89%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 6,400,000 / 7,200,000 · ETA: 1m 45s
 
 All tables copy rows simultaneously. Cutover happens atomically
@@ -15515,7 +15352,7 @@ Defer cutover: Single table waiting
 
      ~ users: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 Row copy complete. All data has been copied and new writes
 continue to be replicated to keep the shadow table in sync.
@@ -15542,15 +15379,15 @@ Atomic mode (--defer-cutover): All tables waiting for cutover
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `products`
-           ADD INDEX `idx_category`(`category`);
+           ADD INDEX `idx_category` (`category`);
 
      ~ users: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 Row copy complete for all tables. New writes continue to be
 replicated to keep shadow tables in sync.
@@ -15578,7 +15415,7 @@ Defer cutover: Sequential mode, first complete, second waiting
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: ⏳ Queued
        ALTER TABLE `products`
@@ -15586,7 +15423,7 @@ Defer cutover: Sequential mode, first complete, second waiting
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 Row copy complete for current table. Press Enter to cutover
 and start the next table (or Ctrl+C to detach): _
@@ -15612,17 +15449,17 @@ Defer cutover: Stopped by user (s)
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
        • Rows: 1,800,000 / 2,500,000
 
      ~ products: 🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 45.00%
        ALTER TABLE `products`
-           ADD INDEX `idx_category`(`category`);
+           ADD INDEX `idx_category` (`category`);
        • Rows: 450,000 / 1,000,000
 
      ~ users: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜ ⏹️ Stopped at 88.89%
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 6,400,000 / 7,200,000
 
 To resume from where it stopped:
@@ -15673,15 +15510,15 @@ Defer cutover: Cutting over in progress
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
        ALTER TABLE `orders`
-           ADD INDEX `idx_user_status`(`user_id`, `status`);
+           ADD INDEX `idx_user_status` (`user_id`, `status`);
 
      ~ products: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
        ALTER TABLE `products`
-           ADD INDEX `idx_category`(`category`);
+           ADD INDEX `idx_category` (`category`);
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
        ALTER TABLE `users`
-           ADD INDEX `idx_email_created`(`email`, `created_at`);
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 Tables are being renamed atomically...
 ```
@@ -15961,7 +15798,8 @@ Run the same command again to restore the rest.
 ⣾ Running...
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Finalizing copy ⠋
-       ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email` (`email`);
        • Rows copied: 145,250,000 so far
        • ℹ️ More rows than initially estimated, copying is still active and will continue
 
@@ -15981,7 +15819,8 @@ ESC detach • s stop
   External apply ID: remote-apply-us-east-001
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 🔄 eu-west — running table copy (orders-eu-west)
@@ -15989,14 +15828,16 @@ ESC detach • s stop
   External apply ID: remote-apply-eu-west-001
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.42%
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
        • Rows: 42,500 / 120,000 · ETA: 4m
 
 
 ⏳ ap-south — waiting for eu-west (orders-ap-south)
 
      ~ orders: ⏳ Queued
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 SchemaBot will run the cutover for us-east next — no action needed.
