@@ -8,7 +8,9 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -58,4 +60,47 @@ func TestResumeWindowReadsTheSameOnEverySurface(t *testing.T) {
 	webhooktemplates.NowFunc = func() time.Time { return window.ResumeBy.Add(time.Minute) }
 	pr, _ = render(progress(state.Apply.Stopped))
 	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+") at Sat, Jun 20, 12:00 UTC, so starting it again begins the row copy over.")
+}
+
+// A rollout stopped on two targets starts again with one command, so both
+// surfaces give the earlier of the two targets' deadlines above it.
+func TestRolloutResumeWindowReadsTheSameOnEverySurface(t *testing.T) {
+	now := time.Date(2026, 6, 19, 9, 30, 0, 0, time.UTC)
+	prevNow, prevPRNow, prevZone := nowFunc, webhooktemplates.NowFunc, ui.LocalZone
+	nowFunc = func() time.Time { return now }
+	webhooktemplates.NowFunc = func() time.Time { return now }
+	ui.LocalZone = func() *time.Location { return time.UTC }
+	t.Cleanup(func() { nowFunc, webhooktemplates.NowFunc, ui.LocalZone = prevNow, prevPRNow, prevZone })
+
+	earlier := apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)}
+	later := apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)}
+	targets := []struct {
+		name   string
+		window apitypes.ResumeWindow
+	}{{"payments-001", later}, {"payments-002", earlier}}
+
+	resp := apitypes.ProgressResponse{ApplyID: "apply-a1b2c3d4e5f6", Database: "testapp", Environment: "staging", Engine: "Spirit", State: state.Apply.Stopped}
+	var ops []presentation.Operation
+	var details []*webhooktemplates.ApplyStatusCommentData
+	for _, target := range targets {
+		resp.Operations = append(resp.Operations, &apitypes.ProgressOperationResponse{
+			Deployment: "prod", Target: target.name, State: state.ApplyOperation.Stopped, Metadata: target.window.Metadata(),
+			CutoverPolicy: storage.CutoverPolicyParallel, OnFailure: storage.OnFailureHalt,
+		})
+		resp.Tables = append(resp.Tables, &apitypes.TableProgressResponse{
+			Deployment: "prod", Target: target.name, TableName: "orders", Status: state.Task.Stopped,
+		})
+		ops = append(ops, presentation.Operation{Deployment: "prod", Target: target.name, State: state.ApplyOperation.Stopped, Parallel: true})
+		details = append(details, &webhooktemplates.ApplyStatusCommentData{
+			Database: target.name, Environment: "staging", State: state.ApplyOperation.Stopped, ResumeWindow: target.window,
+		})
+	}
+
+	pr := webhooktemplates.RenderMultiDeploymentApplyComment(webhooktemplates.MultiDeploymentApplyData{
+		Model: presentation.Derive(ops), ApplyID: resp.ApplyID, Environment: "staging", Details: details,
+	})
+	cli := ansiEscape.ReplaceAllString(captureStdout(t, func() { WriteProgress(ParseProgressResponse(&resp)) }), "")
+
+	assert.Contains(t, pr, "**Resume by Sat, Jun 20, 12:00 UTC** to pick up where it stopped. After that, [its checkpoint expires]("+ui.ResumeWindowDocURL+") and the row copy starts over.\n```\nschemabot start apply-a1b2c3d4e5f6 -e staging\n```")
+	assert.Contains(t, cli, "Resume by Sat, Jun 20, 12:00 UTC (1d 2h left) to pick up where it stopped. After that, its checkpoint expires ("+ui.ResumeWindowDocURL+") and the row copy starts over.\n  schemabot start apply-a1b2c3d4e5f6 -e staging")
 }

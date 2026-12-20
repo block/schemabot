@@ -93,3 +93,31 @@ func TestResumeWindowHasClosed(t *testing.T) {
 	assert.True(t, ResumeWindowHasClosed(open, resumeBy), "open, at its deadline")
 	assert.True(t, ResumeWindowHasClosed(apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}, time.Time{}), "closed")
 }
+
+// One start command resumes every member of a rollout, so the rollout is bound
+// by the earliest member deadline, and by a closed window once any member's
+// checkpoint has expired.
+func TestRolloutResumeWindow(t *testing.T) {
+	now := time.Date(2026, 6, 18, 12, 0, 0, 0, time.UTC)
+	open := func(days int) apitypes.ResumeWindow {
+		return apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: now.Add(time.Duration(days) * 24 * time.Hour)}
+	}
+	atMost := apitypes.ResumeWindow{State: apitypes.ResumeWindowOpenAtMost, ResumeBy: now.Add(24 * time.Hour)}
+	closed := apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}
+	passed := apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: now.Add(-time.Hour)}
+	for _, tc := range []struct {
+		name    string
+		windows []apitypes.ResumeWindow
+		want    apitypes.ResumeWindow
+	}{
+		{"no member reported a window", []apitypes.ResumeWindow{{}, {}}, apitypes.ResumeWindow{}},
+		{"the earliest deadline binds", []apitypes.ResumeWindow{open(3), open(2), {}}, open(2)},
+		{"an at-most deadline keeps its wording", []apitypes.ResumeWindow{open(3), atMost}, atMost},
+		{"a closed member closes the rollout", []apitypes.ResumeWindow{open(2), closed}, closed},
+		{"a passed deadline closes the rollout with its time", []apitypes.ResumeWindow{closed, open(2), passed}, passed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, RolloutResumeWindow(tc.windows, now))
+		})
+	}
+}

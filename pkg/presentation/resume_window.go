@@ -110,3 +110,40 @@ func ResumeWindowHasClosed(w apitypes.ResumeWindow, now time.Time) bool {
 		return false
 	}
 }
+
+// RolloutResumeWindow combines the windows of a rollout's stopped members into
+// the one the rollout's start command is bound by. One command starts every
+// member, so the rollout keeps all the rows its members copied only if it
+// starts before the earliest deadline. A member whose window has closed, as
+// ResumeWindowHasClosed reads it at now, begins its row copy over whenever the
+// rollout starts, so the combined window is closed. Members whose engine
+// reported no window are left out, and the result is the zero window when no
+// member reported one.
+func RolloutResumeWindow(windows []apitypes.ResumeWindow, now time.Time) apitypes.ResumeWindow {
+	var earliestClosed, earliestOpen apitypes.ResumeWindow
+	for _, w := range windows {
+		switch {
+		case ResumeWindowHasClosed(w, now):
+			if earliestClosed.State == "" || before(w.ResumeBy, earliestClosed.ResumeBy) {
+				earliestClosed = w
+			}
+		case !w.ResumeBy.IsZero():
+			if earliestOpen.State == "" || w.ResumeBy.Before(earliestOpen.ResumeBy) {
+				earliestOpen = w
+			}
+		}
+	}
+	if earliestClosed.State != "" {
+		return earliestClosed
+	}
+	return earliestOpen
+}
+
+// before orders deadlines with an unknown one last, so a closed window that
+// carries its expiry is preferred over one that does not.
+func before(a, b time.Time) bool {
+	if b.IsZero() {
+		return !a.IsZero()
+	}
+	return !a.IsZero() && a.Before(b)
+}

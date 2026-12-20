@@ -4264,12 +4264,15 @@ func PreviewCommentMultiTargetApplyInProgressOneDeployment() string {
 // PreviewCommentMultiTargetApplyStopped renders a rollout stopped part-way
 // across three targets, the PR comment's side of the CLI's stopped rollout
 // preview: one target had finished, the other two stopped mid-copy, so the
-// table's line says how far the copy got across all three.
+// table's line says how far the copy got across all three. The two stopped
+// targets have their own deadlines to resume, and the one start command is
+// bound by the earlier one.
 func PreviewCommentMultiTargetApplyStopped() string {
 	const addColumn = "ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL"
 	const rows = 80_000
 	var ops []presentation.Operation
 	var details []*ApplyStatusCommentData
+	resumeBy := []time.Time{{}, previewResumeBy.Add(4 * 24 * time.Hour), previewResumeBy}
 	for i, copied := range []int64{rows, 32_000, 20_000} {
 		target := fmt.Sprintf("payments-%03d", i+1)
 		opState, taskState := state.ApplyOperation.Stopped, state.Task.Stopped
@@ -4277,9 +4280,13 @@ func PreviewCommentMultiTargetApplyStopped() string {
 			opState, taskState = state.ApplyOperation.Completed, state.Task.Completed
 		}
 		ops = append(ops, presentation.Operation{Deployment: "prod", Target: target, State: opState, Parallel: true})
-		details = append(details, sampleDeploymentDetail(target, opState, []TableProgressData{
+		detail := sampleDeploymentDetail(target, opState, []TableProgressData{
 			{TableName: "orders", DDL: addColumn, Status: taskState, RowsCopied: copied, RowsTotal: rows, PercentComplete: int(copied * 100 / rows)},
-		}))
+		})
+		if !resumeBy[i].IsZero() {
+			detail.ResumeWindow = apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy[i]}
+		}
+		details = append(details, detail)
 	}
 	return RenderMultiDeploymentApplyComment(MultiDeploymentApplyData{
 		Model:       presentation.Derive(ops),

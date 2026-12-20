@@ -12917,7 +12917,7 @@ ALTER TABLE `orders`
 
 ---
 
-Paused — to resume from where it stopped:
+**Resume by Sun, Mar 22, 14:19 UTC** to pick up where it stopped. After that, [its checkpoint expires](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
 ```
 schemabot start apply-a1b2c3d4e5f6 -e production
 ```
@@ -14892,7 +14892,7 @@ To stop this schema change:
            ○ payments-002: stopped at 40.00% · 32,000 / 80,000 rows
            ○ payments-003: stopped at 25.00% · 20,000 / 80,000 rows
 
-To resume from where it stopped:
+Resume by Sun, Jan 18, 09:27 local time (14:27 UTC, 2d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
   schemabot start apply-multi-a1b2c3d4 -e production
 
 ```

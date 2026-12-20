@@ -45,6 +45,17 @@ func FormatResumeWindow(w apitypes.ResumeWindow) string {
 	return ANSIBold() + n.Lead + ANSIReset() + n.Before + link + n.After
 }
 
+// RolloutResumeWindow is the window a rollout's start command is bound by:
+// presentation.RolloutResumeWindow over its stopped operations' windows, read
+// at the current time as the CLI draws it.
+func RolloutResumeWindow(ops []ProgressOperation) apitypes.ResumeWindow {
+	windows := make([]apitypes.ResumeWindow, 0, len(ops))
+	for _, op := range ops {
+		windows = append(windows, op.ResumeWindow)
+	}
+	return presentation.RolloutResumeWindow(windows, nowFunc())
+}
+
 // FormatStoppedStart is the start command under a stopped apply, introduced
 // by its window to resume when the engine reported one, and by the plain
 // resume label otherwise.

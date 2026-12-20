@@ -524,7 +524,13 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 			fmt.Sprintf("To run the cutover for %s:", ui.CodeSpan(na.Name)),
 			AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 	case presentation.NextActionResume:
-		writeFooterAction(sb, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		command := AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant)
+		note := presentation.ReadResumeWindow(rolloutResumeWindow(data.Details), presentation.ResumeWindowClock{Now: NowFunc()})
+		if note.IsZero() {
+			writeFooterAction(sb, pausedStartLabel, command)
+			return
+		}
+		writeFooterAction(sb, resumeWindowMarkdown(note), command)
 	case presentation.NextActionReviewFailure:
 		// revert applies only to a deployment still in its post-cutover revert
 		// window, not to a failure; the recovery path for a failed apply is a
@@ -537,6 +543,19 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 	case presentation.NextActionNone:
 		// No operator action is pending; nothing to render.
 	}
+}
+
+// rolloutResumeWindow is the window the rollout's one start command is bound
+// by: presentation.RolloutResumeWindow over the windows of its stopped
+// members, read at the time the comment is drawn, as the CLI reads it.
+func rolloutResumeWindow(details []*ApplyStatusCommentData) apitypes.ResumeWindow {
+	windows := make([]apitypes.ResumeWindow, 0, len(details))
+	for _, detail := range details {
+		if detail != nil && state.IsState(detail.State, state.Apply.Stopped) {
+			windows = append(windows, detail.ResumeWindow)
+		}
+	}
+	return presentation.RolloutResumeWindow(windows, NowFunc())
 }
 
 // rolloutOptions returns the options the apply was started with. The members

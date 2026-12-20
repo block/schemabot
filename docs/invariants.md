@@ -2166,9 +2166,11 @@ still resume from where it stopped is stored with the apply, and every surface t
 stopped apply states that one deadline in the same sentence: the PR comment and the CLI. A surface
 drawn again while the change waits adds the time left. Once the deadline has passed, or the engine
 reported it closed, the start command is offered as a fresh start, not a resume. *Enforced:*
-`presentation.ReadResumeWindow`, which both surfaces render, the stop recording the
-window on the operation (`pkg/tern/stopped_resume_window.go`), and
-`TestResumeWindowReadsTheSameOnEverySurface` in `pkg/cmd/internal/templates`.
+`presentation.ReadResumeWindow`, which both surfaces render, and `presentation.RolloutResumeWindow`,
+which binds a rollout's one start command to its members' windows; the stop recording the window on
+the operation and the start clearing it (`pkg/tern/stopped_resume_window.go`), copied to the control
+plane in gRPC mode (`pkg/tern/grpc_client.go`); and `TestResumeWindowReadsTheSameOnEverySurface` and
+`TestRolloutResumeWindowReadsTheSameOnEverySurface` in `pkg/cmd/internal/templates`.
 
 ## Recovery (RC)
 
