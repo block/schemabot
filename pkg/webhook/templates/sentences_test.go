@@ -16,9 +16,6 @@ import (
 var semicolonChainExempt = map[string]string{
 	// MySQL's own error 1205 text, shown verbatim so an operator can search for it.
 	"lock wait timeout exceeded; try restarting transaction": "MySQL server error text",
-	// Spirit's collation lint message. The wording belongs to Spirit and
-	// changes there.
-	"; inconsistent across schema": "Spirit lint message",
 }
 
 var (
