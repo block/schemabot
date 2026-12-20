@@ -1075,14 +1075,20 @@ func (o *CommentObserver) resolveReleased(apply *storage.Apply, ops []*storage.A
 
 // resolveFreezes reads what the freezes say about the progress comment: the
 // freeze that stopped the apply, for the stopped comment, and whether a freeze
-// holds the cutover an apply waiting for its cutover command offers. It uses a
-// short, independent deadline so a slow storage read degrades to an ordinary
-// comment rather than blocking the update.
+// holds the cutover an apply waiting for its cutover command offers. Each read
+// has its own short deadline, so a slow storage read degrades only its own
+// part of the comment rather than blocking the update or starving the other
+// read.
 func (o *CommentObserver) resolveFreezes(apply *storage.Apply, ops []*storage.ApplyOperation) *applyFreezeFacts {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	facts := &applyFreezeFacts{StoppedBy: api.StoppedByFreeze(ctx, o.stor, o.logger, apply)}
+	facts := &applyFreezeFacts{}
+	func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		facts.StoppedBy = api.StoppedByFreeze(ctx, o.stor, o.logger, apply)
+	}()
 	if o.cutoverFreeze != nil && waitsForCutoverCommand(apply, ops) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
 		facts.Cutover = o.cutoverFreeze(ctx, apply)
 	}
 	return facts

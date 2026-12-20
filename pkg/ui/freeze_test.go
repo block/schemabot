@@ -34,6 +34,7 @@ func TestFrozenClauseNamesWhatTheFreezesCover(t *testing.T) {
 		{"two deployments", []FreezeScope{{Deployments: []string{"eu", "us"}}}, "Deployments eu and us in staging are frozen"},
 		{"database on deployments", []FreezeScope{{Databases: []string{"orders"}, Deployments: []string{"eu", "us"}}}, "Database orders on deployments eu and us in staging is frozen"},
 		{"different parts", []FreezeScope{orders, {Deployments: []string{"eu"}}}, "Parts of staging are frozen"},
+		{"same databases in another order", []FreezeScope{{Databases: []string{"orders", "ledger"}}, {Databases: []string{"ledger", "orders"}}}, "Databases orders and ledger in staging are frozen"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

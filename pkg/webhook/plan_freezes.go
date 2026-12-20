@@ -60,16 +60,16 @@ func (h *Handler) cutoverFreezeForApply(ctx context.Context, apply *storage.Appl
 	if h.service == nil {
 		return templates.CutoverFreeze{}
 	}
-	held, err := h.service.CutoverHeldByFreeze(ctx, apply)
+	hold, err := h.service.CutoverHeldByFreeze(ctx, apply)
 	if err != nil {
 		h.logger.Warn("could not read the freezes for the cutover footer; it offers the cutover command without --override, and the cutover checks the freezes again",
 			append(apply.LogAttrs(), "error", err)...)
 		return templates.CutoverFreeze{}
 	}
-	if !held {
+	if !hold.Held {
 		return templates.CutoverFreeze{}
 	}
-	freeze := templates.CutoverFreeze{Held: true, OverrideOnReason: true} // the default policy
+	freeze := templates.CutoverFreeze{Held: true, ApprovedFor: hold.ApprovedFor, OverrideOnReason: true} // the default policy
 	if config, ok := h.serverConfig(); ok {
 		freeze.OverrideOnReason = config.Freeze.OverrideOnReason()
 		freeze.Approvers = config.Freeze.GitHubTeams

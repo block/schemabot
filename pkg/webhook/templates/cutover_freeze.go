@@ -14,6 +14,9 @@ import (
 type CutoverFreeze struct {
 	// Held says a freeze in effect would refuse the cutover now.
 	Held bool
+	// ApprovedFor is the GitHub login whose approved override lets the
+	// cutover through, so the footer offers that login the plain command.
+	ApprovedFor string
 	// OverrideOnReason says the server's override policy lets the cutover
 	// through on its requester's own reason.
 	OverrideOnReason bool
@@ -29,10 +32,14 @@ type CutoverFreeze struct {
 // command carries the --override placeholder whenever an override can get it
 // through, as the plan comment's apply command does. Under the approval
 // policy the command only asks for the override, so the footer names who
-// approves it and says to run the command again after.
+// approves it and says to run the command again after. Once an approver has
+// approved it, the footer offers its requester the plain command, which the
+// gate now lets through.
 func writeCutoverFooterAction(sb *strings.Builder, label, cutover, applyID, environment, tenant string, freeze CutoverFreeze) {
 	command := AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", applyID, environment), tenant)
 	switch {
+	case freeze.Held && freeze.ApprovedFor != "":
+		label = fmt.Sprintf("A freeze holds %s. Its override is approved, so @%s can run the cutover now:", cutover, freeze.ApprovedFor)
 	case freeze.Held && freeze.OverrideOnReason:
 		label = fmt.Sprintf("A freeze holds %s. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:", cutover)
 		command += " " + overridePlaceholder

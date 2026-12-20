@@ -616,6 +616,13 @@ func TestChangeGateRefusalReadsAsSentences(t *testing.T) {
 			blockers: []apitypes.ChangeGateBlocker{{Gate: "freeze", ID: "frz-1", Databases: []string{"orders"}}},
 			want:     "Database orders in production is frozen by freeze frz-1 until lifted. Retry after it ends or is lifted.",
 		},
+		"freezes of one database": {
+			blockers: []apitypes.ChangeGateBlocker{
+				{Gate: "freeze", ID: "frz-1", Databases: []string{"orders"}},
+				{Gate: "freeze", ID: "frz-2", Databases: []string{"orders"}},
+			},
+			want: "Database orders in production is frozen by 2 freezes. Freeze frz-1 lasts until lifted. Freeze frz-2 lasts until lifted. Retry after they end or are lifted.",
+		},
 		"freezes of different parts": {
 			blockers: []apitypes.ChangeGateBlocker{
 				{Gate: "freeze", ID: "frz-1", Databases: []string{"orders"}},

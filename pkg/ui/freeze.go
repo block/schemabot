@@ -70,6 +70,30 @@ func freezeScopeNames(noun string, names []string, name func(string) string) str
 	return Pluralize(noun, len(names)) + " " + JoinWithAnd(formatted)
 }
 
+// SharedFreezeScope returns the scope every one of scopes covers, and false
+// when they cover different parts. Names compare in any order, so two freezes
+// of the same databases listed differently share one scope.
+func SharedFreezeScope(scopes []FreezeScope) (FreezeScope, bool) {
+	if len(scopes) == 0 {
+		return FreezeScope{}, false
+	}
+	first := scopes[0]
+	for _, scope := range scopes[1:] {
+		if !sameNames(scope.Databases, first.Databases) || !sameNames(scope.Deployments, first.Deployments) {
+			return FreezeScope{}, false
+		}
+	}
+	return first, true
+}
+
+// sameNames reports whether a and b hold the same names, in any order.
+func sameNames(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
+
 // FrozenClause says what the freezes holding a change cover, as the start of a
 // sentence: "`staging` is frozen" when one of them covers the whole
 // environment, "Database `orders` in `staging` is frozen" when they all cover
@@ -81,11 +105,9 @@ func FrozenClause(environment string, scopes []FreezeScope, name func(string) st
 	if len(scopes) == 0 || slices.ContainsFunc(scopes, FreezeScope.WholeEnvironment) {
 		return env + " is frozen"
 	}
-	first := scopes[0]
-	for _, scope := range scopes[1:] {
-		if !slices.Equal(scope.Databases, first.Databases) || !slices.Equal(scope.Deployments, first.Deployments) {
-			return "Parts of " + env + " are frozen"
-		}
+	first, shared := SharedFreezeScope(scopes)
+	if !shared {
+		return "Parts of " + env + " are frozen"
 	}
 	verb := "is"
 	if len(first.Databases) > 1 || (len(first.Databases) == 0 && len(first.Deployments) > 1) {

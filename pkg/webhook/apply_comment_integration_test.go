@@ -2416,7 +2416,8 @@ func TestE2EDeferredCutoverHeldByAFreezeOffersTheOverride(t *testing.T) {
 
 	cfg := h.commentObserverConfig(f.factory, apply.Repository, apply.PullRequest, apply.InstallationID)
 	cfg.ApplyID = apply.ID
-	cfg.Clock = clock.NewFake(task.CreatedAt)
+	fake := clock.NewFake(task.CreatedAt)
+	cfg.Clock = fake
 	obs := NewCommentObserver(cfg)
 
 	apply.State = state.Apply.WaitingForCutover
@@ -2435,6 +2436,44 @@ func TestE2EDeferredCutoverHeldByAFreezeOffersTheOverride(t *testing.T) {
 		require.FailNow(t, fmt.Sprintf("reaching the gate must not post a comment; got %d: %s", created.ID, created.Body))
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the progress comment to move to waiting for cutover")
+	}
+
+	// A freeze approver approves carol's override of this cutover from the
+	// pull request. The gate now lets carol's cutover through, so the next
+	// render offers her the plain command.
+	request, err := st.FreezeOverrides().Create(ctx, &storage.FreezeOverrideRequest{
+		Identifier:  engine.NewFreezeOverrideID(),
+		Environment: apply.Environment,
+		Action:      storage.FreezeOverrideActionCutover,
+		TargetID:    apply.ApplyIdentifier,
+		Database:    apply.Database,
+		Repository:  apply.Repository,
+		PullRequest: apply.PullRequest,
+		PRAuthor:    storage.GitHubIdentity("testuser"),
+		Blockers:    []string{"freeze " + freezeID},
+		Reason:      "fix the index",
+		RequestedBy: storage.GitHubIdentity("carol"),
+		ExpiresAt:   time.Now().Add(time.Hour),
+	})
+	require.NoError(t, err)
+	schemabotDB := openDriftDB(t, e2eSchemabotDSN)
+	t.Cleanup(func() {
+		_, err := schemabotDB.ExecContext(context.WithoutCancel(t.Context()), "DELETE FROM `freeze_override_requests` WHERE `override_identifier` = ?", request.Identifier)
+		assert.NoError(t, err)
+	})
+	_, err = st.FreezeOverrides().Approve(ctx, request.Identifier, storage.GitHubIdentity("dave"))
+	require.NoError(t, err)
+
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Contains(t, edited.Body, "A freeze holds this cutover. Its override is approved, so @carol can run the cutover now:\n"+
+			fmt.Sprintf("```\nschemabot cutover %s -e staging\n```\n", apply.ApplyIdentifier))
+	case created := <-capture.creates:
+		require.FailNow(t, fmt.Sprintf("an approval must not post a comment; got %d: %s", created.ID, created.Body))
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the progress comment to offer the approved cutover")
 	}
 }
 

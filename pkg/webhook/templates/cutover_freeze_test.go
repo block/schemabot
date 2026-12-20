@@ -44,6 +44,19 @@ func TestCutoverFooterNamesTheApproversUnderTheApprovalPolicy(t *testing.T) {
 			"```\nschemabot cutover apply-123 -e production --override \"<why it can't wait>\"\n```")
 }
 
+// Once a freeze approver has approved the override, the gate lets its
+// requester's cutover through, so the footer offers that login the plain
+// command instead of asking for another override.
+func TestCutoverFooterOffersThePlainCommandOnceTheOverrideIsApproved(t *testing.T) {
+	data := sampleApplyData(state.Apply.WaitingForCutover, sampleApplyTables())
+	data.ApplyID, data.Environment, data.DeferCutover = "apply-123", "production", true
+	data.CutoverFreeze = CutoverFreeze{Held: true, ApprovedFor: "carol", Approvers: []string{"acme/freeze-approvers"}}
+	out := RenderApplyStatusComment(data)
+	assert.Contains(t, out, "A freeze holds this cutover. Its override is approved, so @carol can run the cutover now:\n"+
+		"```\nschemabot cutover apply-123 -e production\n```")
+	assert.NotContains(t, out, "--override")
+}
+
 // A deployment waiting for its deploy command offers the same cutover command,
 // so a freeze that holds it changes that footer the same way.
 func TestDeployFooterOffersOverrideWhileAFreezeHoldsIt(t *testing.T) {

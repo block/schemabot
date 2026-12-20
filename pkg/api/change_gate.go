@@ -654,8 +654,15 @@ func (e *ChangeGateRefusedError) Blocked() string {
 		writeBlockerReason(&b, blocker.Reason)
 	default:
 		fmt.Fprintf(&b, "%s by %d freezes.", frozen, len(e.Blockers))
+		// When every freeze covers the same part, the sentence above named it,
+		// so each freeze's own sentence need not repeat it.
+		_, shared := ui.SharedFreezeScope(blockerScopes(e.Blockers))
 		for _, blocker := range e.Blockers {
-			fmt.Fprintf(&b, " %s %s%s lasts %s.", capitalizeFirst(blocker.Gate), blocker.ID, blockerCovers(blocker), blockerUntil(blocker))
+			covers := ""
+			if !shared {
+				covers = blockerCovers(blocker)
+			}
+			fmt.Fprintf(&b, " %s %s%s lasts %s.", capitalizeFirst(blocker.Gate), blocker.ID, covers, blockerUntil(blocker))
 			writeBlockerReason(&b, blocker.Reason)
 		}
 	}
