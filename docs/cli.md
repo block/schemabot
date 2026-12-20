@@ -697,7 +697,7 @@ the change on those shards first, then apply again without it to finish:
 ```console
 $ schemabot apply -s ./schema -e production --shard=-80
 ...
-Shards: -80 (an apply of this plan runs on these shards alone; apply again without --shard to finish)
+Shards: -80. An apply of this plan runs on these shards alone. Apply again without --shard to finish.
 
 Do you want to apply these changes? Only 'yes' will be accepted: yes
 ```
@@ -1575,7 +1575,7 @@ $ schemabot checks backfill acme/store -e production
 ^C
 checks backfill canceled
 Scanned 12 open PRs in acme/store for SchemaBot (production).
-Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish; it recreates only the Check Runs still missing.
+Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish. It recreates only the Check Runs still missing.
 PR                                     MISSING CHECKS          OUTCOME
 https://github.com/acme/store/pull/1   SchemaBot (production)  created 1 Check Run
 ...
@@ -1632,7 +1632,7 @@ the report can be triaged without opening every pull request in it:
 $ schemabot checks backfill --all-repos --dry-run
 Scanned 148 open PRs in acme/ledger, acme/store for SchemaBot (staging), SchemaBot (production).
 
-Stuck Check Runs — uncompleted for over 1h (backfill does not act on existing Check Runs; investigate the apply or plan that owns each):
+Stuck Check Runs — uncompleted for over 1h (backfill does not act on existing Check Runs, so investigate the apply or plan that owns each):
 PR                                      CHECK                   STATUS       AGE      WAITING ON  REASON
 https://github.com/acme/ledger/pull/88  SchemaBot (production)  in_progress  31h0m0s  operator    reconciliation_owed
 https://github.com/acme/ledger/pull/91  SchemaBot (production)  queued       unknown  -           -
@@ -1875,7 +1875,7 @@ $ schemabot status apply-0000000000000000 --json
 {
   "error": {
     "code": "not_found",
-    "message": "no schema change found for apply \"apply-0000000000000000\" on this server; check the ID against the applies schemabot status lists"
+    "message": "no schema change found for apply \"apply-0000000000000000\" on this server. Check the ID against the applies schemabot status lists"
   }
 }
 $ echo $?

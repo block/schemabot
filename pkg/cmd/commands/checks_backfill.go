@@ -19,7 +19,7 @@ import (
 
 // ChecksCmd groups SchemaBot Check Run operator commands.
 type ChecksCmd struct {
-	Backfill ChecksBackfillCmd `cmd:"" help:"Find open PRs with missing or stuck SchemaBot Check Runs; recreate the missing ones" group:"commands"`
+	Backfill ChecksBackfillCmd `cmd:"" help:"Find open PRs with missing or stuck SchemaBot Check Runs, and recreate the missing ones" group:"commands"`
 	Show     ChecksShowCmd     `cmd:"" help:"Show one PR's stored check state and Check Run, and what each row is waiting on" group:"commands"`
 }
 
@@ -54,12 +54,12 @@ type ChecksCmd struct {
 // the command that plans them, which names them with --pr so that run scans
 // and plans those PRs alone.
 type ChecksBackfillCmd struct {
-	Repo           string   `arg:"" optional:"" help:"Repository to backfill, in owner/name form; omit with --all-repos"`
+	Repo           string   `arg:"" optional:"" help:"Repository to backfill, in owner/name form. Omit it with --all-repos"`
 	AllRepos       bool     `help:"Scan every repository declared in the server's repos config, skipping and reporting any the server's GitHub App is not installed on"`
-	SkipRepo       []string `name:"skip-repo" sep:"," help:"With --all-repos, leave out these repositories (owner/name); repeat the flag or separate them with commas"`
-	PR             []int    `name:"pr" sep:"," help:"Only scan these PR numbers in the named repository; repeat the flag or separate them with commas"`
-	Plan           bool     `help:"Plan the PRs that change managed schema; without it they are deferred and listed. Requires --pr, because each plan reads every changed database's schema once per environment"`
-	Last           string   `help:"Only scan PRs updated within this window, for example 1h or 1d; by default every open PR is scanned"`
+	SkipRepo       []string `name:"skip-repo" sep:"," help:"With --all-repos, leave out these repositories (owner/name). Repeat the flag or separate them with commas"`
+	PR             []int    `name:"pr" sep:"," help:"Only scan these PR numbers in the named repository. Repeat the flag or separate them with commas"`
+	Plan           bool     `help:"Plan the PRs that change managed schema. Without it they are deferred and listed. Requires --pr, because each plan reads every changed database's schema once per environment"`
+	Last           string   `help:"Only scan PRs updated within this window, for example 1h or 1d. By default every open PR is scanned"`
 	Environment    string   `short:"e" help:"Only backfill this environment's SchemaBot Check Run name"`
 	CheckName      string   `help:"Override the SchemaBot Check Run name to look for"`
 	Limit          int      `help:"Maximum open PRs to consider across all scanned repositories; 0 considers all" default:"0"`
@@ -100,7 +100,7 @@ const checksScanNamedBatchSize = 30
 // not held. Without --plan the server defers a PR that changes managed schema,
 // which a dry run cannot tell apart before discovery, so it says both.
 const (
-	checksBackfillDryRunStatus     = "recreate via auto-plan; a PR that changes managed schema is deferred"
+	checksBackfillDryRunStatus     = "recreate via auto-plan, deferring a PR that changes managed schema"
 	checksBackfillDryRunPlanStatus = "recreate via auto-plan, planning managed schema"
 )
 
@@ -108,7 +108,7 @@ const (
 // refuses these too (a non-terminal apply refuses its PR's backfill), but the
 // hold works from the scan's own signal — an uncompleted Check Run on the same
 // head — so the PR never even reaches the server, and the operator sees why.
-const checksBackfillHeldStatus = "held: an uncompleted Check Run sits on this head (a started apply may own it); investigate before backfilling"
+const checksBackfillHeldStatus = "held: an uncompleted Check Run sits on this head (a started apply may own it). Investigate before backfilling"
 
 // checksBackfillUnconfirmedStatus is the outcome of a PR an interrupted run
 // sent for recreation but never heard back about. The request may have
@@ -156,14 +156,14 @@ func checksBackfillInterruptedRecreateNote(report *checksBackfillReport) string 
 	if len(explained) > 0 {
 		note += ": " + strings.Join(explained, ", and ")
 	}
-	return note + ". Run the command again to finish; it recreates only the Check Runs still missing."
+	return note + ". Run the command again to finish. It recreates only the Check Runs still missing."
 }
 
 // What stderr says about how far an interrupted run got when its report could
 // not be written to stdout, one per phase the interrupt can land in.
 const (
 	checksBackfillUnwrittenScanReportNote     = "No Check Run was recreated. Run the command again for a full sweep."
-	checksBackfillUnwrittenRecreateReportNote = "Some Check Runs may already be recreated. Run the command again to finish; it recreates only the Check Runs still missing."
+	checksBackfillUnwrittenRecreateReportNote = "Some Check Runs may already be recreated. Run the command again to finish. It recreates only the Check Runs still missing."
 )
 
 // checksBackfillAction is one PR's classification and (after acting) outcome.
@@ -394,7 +394,7 @@ func (cmd *ChecksBackfillCmd) Run(ctx context.Context, g *Globals) error {
 			return fmt.Errorf("list the server's declared repositories: %w", err)
 		}
 		if len(declared.Repos) == 0 && len(declared.Disabled) == 0 {
-			return fmt.Errorf("the server declared no repositories; name a repository explicitly")
+			return fmt.Errorf("the server declared no repositories. Name a repository explicitly")
 		}
 		// Disabled repos are skipped, not scanned: the server refuses to
 		// create their checks, so every open PR would read as missing. An
@@ -654,14 +654,14 @@ func (cmd *ChecksBackfillCmd) validateScope() error {
 	}
 	if len(cmd.PR) > 0 {
 		if cmd.AllRepos {
-			return fmt.Errorf("--pr needs a repository argument; PR numbers belong to one repository")
+			return fmt.Errorf("--pr needs a repository argument, because PR numbers belong to one repository")
 		}
 		if cmd.Last != "" {
-			return fmt.Errorf("--pr and --last cannot be used together; --pr already names the PRs to scan")
+			return fmt.Errorf("--pr and --last cannot be used together, because --pr already names the PRs to scan")
 		}
 		for _, pr := range cmd.PR {
 			if pr <= 0 {
-				return fmt.Errorf("--pr numbers must be positive; got %d", pr)
+				return fmt.Errorf("--pr numbers must be positive, but got %d", pr)
 			}
 		}
 	}
@@ -695,7 +695,7 @@ func withoutSkippedRepos(enabled, disabled, skip []string) ([]string, error) {
 	}
 	for _, repo := range skip {
 		if !declared(repo) {
-			return nil, fmt.Errorf("--skip-repo names %s, which the server does not declare; check the spelling against the server's repos config", repo)
+			return nil, fmt.Errorf("--skip-repo names %s, which the server does not declare. Check the spelling against the server's repos config", repo)
 		}
 	}
 	return slices.DeleteFunc(slices.Clone(enabled), func(repo string) bool {
@@ -770,7 +770,7 @@ func appNotInstalledError(repo, app string) error {
 	if app != "" {
 		appName = fmt.Sprintf("GitHub App %q", app)
 	}
-	return fmt.Errorf("%s is not installed on %s, so SchemaBot cannot read or create its Check Runs; install the App on %s, or remove %s from the server's repos config", appName, repo, repo, repo)
+	return fmt.Errorf("%s is not installed on %s, so SchemaBot cannot read or create its Check Runs. Install the App on %s, or remove %s from the server's repos config", appName, repo, repo, repo)
 }
 
 // attentionExitError makes the exit code mean "nothing needs an operator
@@ -901,7 +901,7 @@ func pauseForRateLimit(ctx context.Context, rate *apitypes.GitHubRateLimit, floo
 	if !ok {
 		return nil
 	}
-	updateProgress(fmt.Sprintf("GitHub budget below %d%% (%d/%d requests left); pausing %s until it resets so live webhook traffic keeps headroom", floorPct, rate.Remaining, rate.Limit, wait.Truncate(time.Second)))
+	updateProgress(fmt.Sprintf("GitHub budget below %d%% (%d/%d requests left). Pausing %s until it resets so live webhook traffic keeps headroom", floorPct, rate.Remaining, rate.Limit, wait.Truncate(time.Second)))
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
@@ -1157,7 +1157,7 @@ func (cmd *ChecksBackfillCmd) actOnMergeQueue(ctx context.Context, endpoint stri
 				// The run keeps going: the PRs' own checks do not depend on
 				// the merge queue, and the unconfirmed groups still make the
 				// run exit nonzero.
-				updateProgress(fmt.Sprintf("posting merge queue checks in %s failed; continuing with the rest of the sweep", repo))
+				updateProgress(fmt.Sprintf("posting merge queue checks in %s failed. Continuing with the rest of the sweep", repo))
 				for _, head := range batch {
 					group := groupByHead[repo+"@"+head]
 					group.Error = fmt.Sprintf("request failed before the server answered, so the check may or may not have been posted: %v", err)
@@ -1272,10 +1272,10 @@ func writeChecksBackfillReport(w io.Writer, report *checksBackfillReport) error 
 	}
 	if len(report.Repos) == 0 && len(report.SkippedDisabled) > 0 {
 		if len(report.SkippedDisabled) == 1 {
-			_, err := fmt.Fprintf(w, "Repository %s has Check Runs disabled (enable_checks: false); nothing to scan.\n", report.SkippedDisabled[0])
+			_, err := fmt.Fprintf(w, "Repository %s has Check Runs disabled (enable_checks: false). Nothing to scan.\n", report.SkippedDisabled[0])
 			return err
 		}
-		_, err := fmt.Fprintf(w, "All %d repositories have Check Runs disabled (enable_checks: false); nothing to scan: %s.\n", len(report.SkippedDisabled), strings.Join(report.SkippedDisabled, ", "))
+		_, err := fmt.Fprintf(w, "All %d repositories have Check Runs disabled (enable_checks: false): %s. Nothing to scan.\n", len(report.SkippedDisabled), strings.Join(report.SkippedDisabled, ", "))
 		return err
 	}
 	repoScope := strings.Join(report.Repos, ", ")
@@ -1366,7 +1366,7 @@ func writeChecksBackfillReport(w io.Writer, report *checksBackfillReport) error 
 	}
 	for _, action := range report.Actions {
 		if len(action.UntrustedConflictNames) > 0 {
-			if _, err := fmt.Fprintf(w, "Note: %s#%d has checks held by an untrusted app (%s); backfill recreates the trusted check, but resolve the conflicting one too.\n", action.Repo, action.PR, strings.Join(action.UntrustedConflictNames, ", ")); err != nil {
+			if _, err := fmt.Fprintf(w, "Note: %s#%d has checks held by an untrusted app (%s). Backfill recreates the trusted check, but resolve the conflicting one too.\n", action.Repo, action.PR, strings.Join(action.UntrustedConflictNames, ", ")); err != nil {
 				return err
 			}
 		}
@@ -1410,7 +1410,7 @@ func writeChecksMergeQueueSection(w io.Writer, report *checksBackfillReport, act
 	}
 	for _, group := range report.MergeQueue {
 		if len(group.UntrustedConflictNames) > 0 {
-			if _, err := fmt.Fprintf(w, "Note: merge group %s has checks held by an untrusted app (%s); backfill posts the trusted check, but resolve the conflicting one too.\n", group.Ref, strings.Join(group.UntrustedConflictNames, ", ")); err != nil {
+			if _, err := fmt.Fprintf(w, "Note: merge group %s has checks held by an untrusted app (%s). Backfill posts the trusted check, but resolve the conflicting one too.\n", group.Ref, strings.Join(group.UntrustedConflictNames, ", ")); err != nil {
 				return err
 			}
 		}
@@ -1535,7 +1535,7 @@ func writeChecksStuckSection(w io.Writer, report *checksBackfillReport) error {
 	if len(report.Stuck) == 0 {
 		return nil
 	}
-	if _, err := fmt.Fprintf(w, "\nStuck Check Runs — uncompleted for over %s (backfill does not act on existing Check Runs; investigate the apply or plan that owns each):\n", report.StuckAfter); err != nil {
+	if _, err := fmt.Fprintf(w, "\nStuck Check Runs — uncompleted for over %s (backfill does not act on existing Check Runs, so investigate the apply or plan that owns each):\n", report.StuckAfter); err != nil {
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)

@@ -150,8 +150,8 @@ func runApplyUntilWatchCancelled(t *testing.T, cmd *ApplyCmd, srv *httptest.Serv
 	return stdout, stderr
 }
 
-const stoppedWatchingNotice = "Stopped watching apply apply-7c2e; stopping the watch does not affect the apply; " +
-	"watch it again with 'schemabot progress apply-7c2e -e staging'\n"
+const stoppedWatchingNotice = "Stopped watching apply apply-7c2e. Stopping the watch does not affect the apply. " +
+	"Watch it again with 'schemabot progress apply-7c2e -e staging'\n"
 
 // An operator presses Ctrl-C while the watch is waiting out a server that
 // asked for 30 seconds before the next poll. The watch ends at once with the
@@ -335,6 +335,6 @@ func TestApplyCmd_CancelBeforeSubmitStartsNothing(t *testing.T) {
 	})
 
 	requireWatchStopped(t, err)
-	assert.Equal(t, "Stopped before the apply was submitted; nothing was started.\n", stderr)
+	assert.Equal(t, "Stopped before the apply was submitted. Nothing was started.\n", stderr)
 	assert.NotContains(t, stdout, "Apply started")
 }

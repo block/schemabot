@@ -2128,14 +2128,16 @@ stored only after that second read is not found, so the sweep narrows that windo
 close it. The scenarios are in
 `pkg/webhook/plan_comment_retire_integration_test.go`.
 
-### UX-12: A previewed message says one thing per sentence
+### UX-12: A message says one thing per sentence
 
-Every PR comment, check summary, and CLI message that SchemaBot previews states each fact and each
-next step as its own sentence, never as clauses joined by a semicolon. A semicolon separates the
-items of a list only. Text another program wrote, such as a database server's error, is shown as
-that program wrote it. *Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolonChains` in
-`pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
-current with the renderers.
+Every PR comment and check summary that SchemaBot previews, and every message written in the CLI's
+command handlers, states each fact and each next step as its own sentence, never as clauses joined
+by a semicolon. A semicolon separates the items of a list only. Text another program wrote, such
+as a database server's error, is shown as that program wrote it. *Enforced:*
+`TestRenderedPreviewsUseSentencesNotSemicolonChains` in `pkg/webhook/templates`, over every
+preview in TEMPLATES.md, which `make check-templates` keeps current with the renderers, and
+`TestCLIMessagesUseSentencesNotSemicolonChains` in `pkg/cmd/commands`, over every string the CLI's
+commands print, return, or show as flag help.
 
 ### UX-13: A kept copy's expiry reads the same on every surface
 
