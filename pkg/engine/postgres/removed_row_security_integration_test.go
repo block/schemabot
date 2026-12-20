@@ -81,7 +81,7 @@ func TestEnginePlanRefusesRowSecurityTheFileNoLongerDeclares(t *testing.T) {
 		result, err := plan(t, ctx, plainTable, appliedWith(plainWithPolicy))
 		require.NoError(t, err, "a removed declaration blocks its table; the file's author fixes it")
 		assert.Equal(t, map[string]string{
-			"h_plain": `public/h_plain.sql: add ALTER TABLE "h_plain" DISABLE ROW LEVEL SECURITY; to turn off row level security and drop policy "read all" on table "h_plain", or declare the row security the table keeps. ` +
+			"h_plain": `public/h_plain.sql: add ALTER TABLE "h_plain" DISABLE ROW LEVEL SECURITY to turn off row level security and drop policy "read all" on table "h_plain", or declare the row security the table keeps. ` +
 				`The schema file SchemaBot last applied declared this table's row security, and a file without row security clauses leaves it as it is.`,
 		}, blockedReasons(t, result))
 		assert.Empty(t, plannedStatements(result), "the plan reports no change it would run")
