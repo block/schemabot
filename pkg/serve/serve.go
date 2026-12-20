@@ -607,18 +607,21 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		IdleTimeout:  60 * time.Second,
 	}
 
-	go func() {
+	// Each Serve closes its listener when it returns, so the run waits for both
+	// before it returns and holds no socket afterwards.
+	var serving sync.WaitGroup
+	serving.Go(func() {
 		srv.logger.Info("starting http server", "port", port)
 		if err := server.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
-	}()
-	go func() {
+	})
+	serving.Go(func() {
 		srv.logger.Info("starting metrics server", "port", metricsPort)
 		if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("metrics server: %w", err)
 		}
-	}()
+	})
 
 	if poller != nil {
 		poller.Start(backgroundCtx)
@@ -656,6 +659,9 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 
 	srv.logger.Info("shutting down server")
 	shutdownErr := errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
+	// A Serve that had not started when Shutdown ran returns as soon as it
+	// starts, closing its listener on the way out.
+	serving.Wait()
 	return errors.Join(runErr, shutdownErr)
 }
 
