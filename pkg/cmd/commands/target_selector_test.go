@@ -120,6 +120,20 @@ func narrowedPlan(tables ...*apitypes.TableChangeResponse) *apitypes.PlanRespons
 	return plan
 }
 
+// runJSONApply runs cmd, an apply with -o json, and returns what it wrote for
+// the person at the terminal, which goes to stderr so stdout stays JSON.
+func runJSONApply(t *testing.T, cmd *ApplyCmd, endpoint string) string {
+	t.Helper()
+	var terminal string
+	answer := captureStdout(func() {
+		terminal = stripAnsi(captureStderr(t, func() {
+			require.NoError(t, cmd.Run(t.Context(), &Globals{Endpoint: endpoint}))
+		}))
+	})
+	assert.True(t, json.Valid([]byte(answer)), "stdout is one JSON value: %q", answer)
+	return terminal
+}
+
 func targetedApplyCmd(t *testing.T) ApplyCmd {
 	return ApplyCmd{
 		SchemaDir:   writeTestSchemaDir(t),
@@ -140,9 +154,7 @@ func TestApplyCmd_TargetNarrowsPlanAndApply(t *testing.T) {
 		&apitypes.ActiveApplyResponse{ApplyID: "apply-elsewhere", Database: "testdb", Environment: "production", Deployment: "prod-east", State: "running"})
 
 	cmd := targetedApplyCmd(t)
-	out := stripAnsi(captureStdout(func() {
-		require.NoError(t, cmd.Run(t.Context(), &Globals{Endpoint: endpoint}))
-	}))
+	out := runJSONApply(t, &cmd, endpoint)
 
 	recorded.mu.Lock()
 	defer recorded.mu.Unlock()
@@ -163,9 +175,7 @@ func TestApplyCmd_TargetDisclosedWhenMemberIsUpToDate(t *testing.T) {
 	recorded, endpoint := newNarrowedPlanServer(t, plan)
 
 	cmd := targetedApplyCmd(t)
-	out := stripAnsi(captureStdout(func() {
-		require.NoError(t, cmd.Run(t.Context(), &Globals{Endpoint: endpoint}))
-	}))
+	out := runJSONApply(t, &cmd, endpoint)
 
 	assert.Contains(t, out, "No changes. Your schema is up-to-date.\nTarget: prod/payments-002 (this plan covers only this rollout member)")
 	recorded.mu.Lock()

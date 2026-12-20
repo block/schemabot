@@ -21,6 +21,10 @@ const (
 	// GET /api/freezes.
 	freezeRecentDefault = 20
 	freezeRecentMax     = 200
+
+	// freezeStartClockTolerance is how far before the database clock a
+	// freeze's start may be and still count as now.
+	freezeStartClockTolerance = 10 * time.Second
 )
 
 // handleFreezeCreate sets an environment freeze. While it is in effect,
@@ -101,6 +105,16 @@ func (s *Service) freezeFromRequest(ctx context.Context, req *apitypes.CreateFre
 	startsAt := now
 	if req.StartsAt != nil {
 		startsAt = req.StartsAt.UTC()
+		// A start already passed would record the freeze as holding changes
+		// that ran before anyone set it. A start a few seconds past is "now"
+		// from a client whose clock runs slightly behind the database's.
+		if startsAt.Before(now.Add(-freezeStartClockTolerance)) {
+			return nil, fmt.Errorf("freeze start time %s is in the past. Leave it out to start the freeze now",
+				startsAt.Format(time.RFC3339))
+		}
+		if startsAt.Before(now) {
+			startsAt = now
+		}
 	}
 	if req.EndsAt != nil && !req.EndsAt.After(now) {
 		return nil, errors.New("freeze end time must be in the future")
@@ -120,6 +134,9 @@ func (s *Service) freezeFromRequest(ctx context.Context, req *apitypes.CreateFre
 		Source:      storage.FreezeSourceManual,
 	}
 	if err := freeze.Validate(); err != nil {
+		return nil, err
+	}
+	if err := checkFreezeScopeHoldsSomething(config, freeze, s.logger); err != nil {
 		return nil, err
 	}
 	return freeze, nil
@@ -220,7 +237,12 @@ func (s *Service) handleFreezeLift(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	lifted, err := s.storage.Freezes().Lift(r.Context(), id, freezeCaller(r.Context()), strings.TrimSpace(req.Reason))
+	liftReason := strings.TrimSpace(req.Reason)
+	if err := storage.ValidateFreezeLiftReason(liftReason); err != nil {
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
+		return
+	}
+	lifted, err := s.storage.Freezes().Lift(r.Context(), id, freezeCaller(r.Context()), liftReason)
 	switch {
 	case errors.Is(err, storage.ErrFreezeNotFound):
 		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, freezeNotFoundMessage(id))

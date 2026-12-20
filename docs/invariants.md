@@ -2760,7 +2760,9 @@ start for an apply that is stopped or waiting to start, and to record a cutover 
 apply. A change that started before the freeze keeps running, unless the freeze stops it (AZ-11).
 If any deployment the change runs on is covered, the whole change is refused; for an existing
 apply that includes every deployment its stored operations run on. "In effect" is decided by the
-database clock, so every pod agrees at the edges of a freeze. A pull request rollback is never held, at creation or at a later start or
+database clock, so every pod agrees at the edges of a freeze. A freeze is set only when every
+deployment and database it names covers some change by that same rule, so a freeze reported as set
+always holds something. A pull request rollback is never held, at creation or at a later start or
 cutover, nor is a stop, a cancel or a revert. When SchemaBot cannot read the freezes, or the override
 requests below, it refuses the change with a retryable error, never letting it through unchecked.
 A freeze refuses a change unless an override covers every blocker on it. Only a verified
@@ -2791,6 +2793,7 @@ the write does not move the epoch, so a change admitted in that moment runs. The
 request long.
 *Breaks if violated:* a schema change starts, or its cutover runs, during an incident or a code freeze.
 *Enforced:* the change gates and their evaluator (`checkChangeGates`, `pkg/api/change_gate.go`),
+with the scope a freeze is set with checked by `checkFreezeScopeHoldsSomething` (`pkg/api/freeze_scope.go`),
 run before apply creation in `queueValidatedApply` (`pkg/api/plan_handlers.go`), before a start is
 recorded in `executeStartForApply` and before a cutover is recorded in `executeCutoverForApply`
 (`pkg/api/control_handlers.go`), with the freeze query `ListInEffect`
