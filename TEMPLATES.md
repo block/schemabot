@@ -416,10 +416,8 @@ ALTER TABLE `flags`
   - Trailing spaces become significant (NO PAD): `'abc'` and `'abc '` stop comparing equal.
   - Values that differ only by accents or other characters can start comparing equal.
 
-⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit
+⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit
 - `flags` in all 4 schemas: the table has \~40 rows
-
-If a transaction holds a table's metadata lock past a short wait, SchemaBot kills it and tries again, for a limited number of attempts ([how it works](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)). It never kills a `LOCK TABLES` session, a transaction too large to roll back, or a session it is not permitted to end. When the attempts run out or it meets one of those blockers, the apply fails as busy. Writes to each table are blocked until its statement finishes.
 
 📋 **Plan**: **11** tables to alter
 
