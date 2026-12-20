@@ -16,6 +16,7 @@ import (
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // checkActiveTaskConflict verifies there's no active schema change for this
@@ -310,7 +311,7 @@ func (b blockingTask) describe() string {
 		b.subject(), b.apply.State, b.holder())
 	if hold := state.Hold(b.apply.State); hold != "" {
 		// Hold is a lower-case clause, such as "it holds the database until ...".
-		return described + ". " + strings.ToUpper(hold[:1]) + hold[1:]
+		return described + ". " + ui.CapitalizeFirst(hold)
 	}
 	return described
 }

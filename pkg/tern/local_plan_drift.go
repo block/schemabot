@@ -131,11 +131,17 @@ func (r replannedChanges) record(key driftChangeKey, change replannedChange) {
 // guard fails closed: the reviewed plan no longer matches live schema, so it
 // must be regenerated against the current schema and re-reviewed before
 // re-applying. Without this an operator only learns what drifted, not what to do.
+//
+// It is a full sentence that opens with a capital, so it goes only after a
+// full stop.
 const driftRecoveryHint = "Plan again against the current live schema to refresh the reviewed plan, then apply again"
 
 // missingSchemaFilesRecoveryHint gives the next step for a shard dispatch that
 // arrived without the reviewed schema files. Every current control plane
 // sends them, so the dispatch came from one older than this data plane.
+//
+// It is a full sentence that opens with a capital, so it goes only after a
+// full stop.
 const missingSchemaFilesRecoveryHint = "Upgrade the SchemaBot server that dispatched it so it sends the reviewed schema files with each shard, then plan and apply again"
 
 // refuseShardDispatchWithoutSchemaFiles refuses a shard dispatch that carries
