@@ -1501,6 +1501,7 @@ func (c *LocalClient) prepareStoppedTasksForResume(ctx context.Context, apply *s
 			*task = previous
 			return fmt.Errorf("%w: stopped task %s for start of apply %s: %w", ErrTaskRequeueRefused, task.TaskIdentifier, apply.ApplyIdentifier, err)
 		}
+		c.clearResumeWindow(ctx, task)
 	}
 	return nil
 }

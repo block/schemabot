@@ -40,6 +40,9 @@ type RolloutView struct {
 	// live watcher does. The rollout footer then leaves out the stop command,
 	// so the view offers one way to stop rather than two.
 	StopByKey bool
+	// ResumeWindow is the window the rollout's start command is bound by
+	// (RolloutResumeWindow).
+	ResumeWindow apitypes.ResumeWindow
 }
 
 // RolloutCountsUnit is what the rollout's status counts count: targets once
@@ -824,7 +827,7 @@ func FormatRolloutFooter(v RolloutView) string {
 	case presentation.NextActionCutover:
 		b.WriteString(FormatNextCutover(v))
 	case presentation.NextActionResume:
-		writeRolloutCommand(&b, ResumeLabel, applyCommand("start"))
+		b.WriteString(FormatStoppedStart(v.ResumeWindow, applyCommand("start")))
 	case presentation.NextActionReviewFailure:
 		// A failed apply is recovered by a fresh apply, which resumes from
 		// where this one stopped. Progress is read by apply ID and does not

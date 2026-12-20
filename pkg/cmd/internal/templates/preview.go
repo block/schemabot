@@ -10,14 +10,19 @@ import (
 // TEMPLATES.md doesn't produce diffs on every regeneration.
 var previewTime = time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
 
+// previewZone is the reader's time zone in preview output: not UTC, so the
+// previews show a local time with UTC beside it.
+var previewZone = time.FixedZone("UTC-5", -5*60*60)
+
 // SetPreviewMode configures the package to use fixed timestamps for
 // deterministic output, and returns a function that puts the real clocks back.
 func SetPreviewMode() (restore func()) {
-	prevNow, prevUINow := nowFunc, ui.NowFunc
+	prevNow, prevUINow, prevZone := nowFunc, ui.NowFunc, ui.LocalZone
 	nowFunc = func() time.Time { return previewTime }
 	ui.NowFunc = func() time.Time { return previewTime }
+	ui.LocalZone = func() *time.Location { return previewZone }
 	return func() {
-		nowFunc, ui.NowFunc = prevNow, prevUINow
+		nowFunc, ui.NowFunc, ui.LocalZone = prevNow, prevUINow, prevZone
 	}
 }
 

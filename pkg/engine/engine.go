@@ -1699,6 +1699,12 @@ type ControlResult struct {
 	// false it is the reason shown to the operator.
 	Message     string
 	ResumeState *ResumeState
+	// Metadata carries display fields the operation produced, in the same
+	// form as ProgressResult.Metadata. A stop that took effect reports here
+	// how long the stopped change can wait and still resume (see
+	// apitypes.ParseResumeWindow); the caller persists it on the apply
+	// operation, since the engine is no longer polled once the change stops.
+	Metadata map[string]string
 }
 
 // EncodeResumeState serializes a ResumeState to JSON for storage in Task.EngineMigrationID.

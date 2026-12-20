@@ -239,6 +239,13 @@ type ApplyStatusCommentData struct {
 	// Empty outside the revert window or for engines without one.
 	RevertExpiresAt string
 
+	// ResumeWindow is how long a stopped apply can wait and still resume from
+	// where it stopped, as its engine read it when the stop took effect. The
+	// stopped footer states it, and offers the start command as a fresh start
+	// once the engine reported the window closed. Zero when the engine
+	// reported none.
+	ResumeWindow apitypes.ResumeWindow
+
 	// Tenant is the deployment's tenant identity, appended as --tenant to every
 	// pasteable command hint so copied commands address this deployment in
 	// tenant mode. Empty on single-tenant deployments, leaving hints unchanged.
@@ -1669,8 +1676,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		writeStopOrCancelFooterAction(sb, data,
 			retryInterruptedNote+" To stop retrying:", retryInterruptedNote+" To cancel it:", retryInterruptedNote)
 	case state.Apply.Stopped:
-		writeStoppedByFreeze(sb, data.StoppedByFreeze)
-		writeMemberFooterAction(sb, data, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		writeStoppedFooter(sb, data)
 	case state.Apply.Cancelled:
 		sb.WriteString("\n---\n\n")
 		sb.WriteString("This schema change was cancelled and cannot be resumed. Open a new schema change to apply it again.\n")
@@ -1839,8 +1845,42 @@ func writeSummaryStopped(sb *strings.Builder, data ApplyStatusCommentData, compl
 	}
 
 	writeSummaryTableList(sb, data, budget)
+	writeStoppedFooter(sb, data)
+}
+
+// pausedStartLabel introduces the start command of a stopped apply whose
+// engine reported no window to resume.
+const pausedStartLabel = "Paused — to resume from where it stopped:"
+
+// writeStoppedFooter writes a stopped apply's footer: the freeze that stopped
+// it, then the start command introduced by how long the apply can wait and
+// still resume. The comment is not updated while the apply stays stopped, so
+// the deadline is given as a time rather than a countdown that would go stale,
+// and in UTC, since its readers share no time zone. A comment drawn after the
+// deadline says the checkpoint expired.
+func writeStoppedFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	writeStoppedByFreeze(sb, data.StoppedByFreeze)
-	writeMemberFooterAction(sb, data, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+	command := AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant)
+	note := presentation.ReadResumeWindow(data.ResumeWindow, presentation.ResumeWindowClock{Now: NowFunc()})
+	if note.IsZero() {
+		writeMemberFooterAction(sb, data, pausedStartLabel, command)
+		return
+	}
+	line := resumeWindowMarkdown(note)
+	if data.InRolloutSection {
+		// A rollout member's section carries no command: the rollout's own
+		// footer offers the one start command for the whole apply.
+		fmt.Fprintf(sb, "\n%s\n", line)
+		return
+	}
+	writeFooterAction(sb, line, command)
+}
+
+// resumeWindowMarkdown renders a stopped apply's window to resume as one
+// markdown line: the deadline in bold, and the checkpoint linked to the page
+// that explains it.
+func resumeWindowMarkdown(n presentation.ResumeWindowNote) string {
+	return "**" + n.Lead + "**" + n.Before + "[" + n.LinkText + "](" + ui.ResumeWindowDocURL + ")" + n.After
 }
 
 // writeSummaryCancelled renders the terminal summary for a cancelled schema
@@ -2214,6 +2254,11 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		SkipRevert:   resp.Options["skip_revert"] == "true",
 	}
 	data.RevertExpiresAt = resp.Metadata["revert_expires_at"]
+	if window, err := apitypes.ParseResumeWindow(resp.Metadata); err != nil {
+		slog.Warn("progress comment omits the resume window because the progress metadata is malformed", "apply_id", resp.ApplyID, "error", err)
+	} else {
+		data.ResumeWindow = window
+	}
 	if step, err := apitypes.ParseProgressStep(resp.Metadata); err != nil {
 		slog.Warn("progress comment omits the statement position because the progress metadata is malformed", "apply_id", resp.ApplyID, "error", err)
 	} else {

@@ -8882,7 +8882,48 @@ ALTER TABLE `orders`
 
 ---
 
-Paused — to resume from where it stopped:
+**Resume by Sun, Mar 22, 14:19 UTC** to pick up where it stopped. After that, [its checkpoint expires](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
+```
+schemabot start apply-a1b2c3d4e5f6 -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="stopped-can-no-longer-resume"></a><strong>Stopped, Can No Longer Resume</strong></summary>
+
+
+## Schema Change Status — Staging
+
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
+
+**Status**: Stopped
+
+📊 1/2 complete · 1 stopped
+
+**Schema `testapp`**
+
+**`users`**: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
+
+```sql
+ALTER TABLE `users`
+    ADD INDEX `idx_email` (`email`);
+```
+- Rows: 1,055,687 / 1,466,232 · ~391 MB
+
+**`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
+
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id` (`user_id`);
+```
+
+
+---
+
+**It can no longer resume.** [Its checkpoint expired](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change), so starting it again begins the row copy over.
 ```
 schemabot start apply-a1b2c3d4e5f6 -e staging
 ```
@@ -11062,12 +11103,13 @@ The new apply plans again from the live schema and runs only what is not applied
 
 ```
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:27:00 UTC  │
-│  Duration:  3m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:27:00 UTC  │
+│  Duration:     3m                   │
+└─────────────────────────────────────┘
 
 
   ── testapp ──
@@ -11082,9 +11124,36 @@ The new apply plans again from the live schema and runs only what is not applied
            ADD INDEX `idx_total_cents` (`total_cents`);
 
 
-⏹️ Apply stopped
-To resume from where it stopped:
-  schemabot start <apply_id> -e staging
+  Resume by Thu, Jan 22, 09:27 local time (14:27 UTC, 6d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
+  schemabot start apply-a1b2c3d4e5f6 -e staging
+
+```
+</details>
+
+<details>
+<summary><a name="mysql-stopped-can-no-longer-resume"></a><strong>MySQL: Stopped, Can No Longer Resume</strong></summary>
+
+```
+
+┌────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6  │
+│  Environment:  staging             │
+│  State:        Stopped             │
+│  Started:      Jan 7 14:30:00 UTC  │
+│  Duration:     1w 1d               │
+└────────────────────────────────────┘
+
+
+  ── testapp ──
+
+     ~ users: 🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 39.34%
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
+       • Rows: 156,342 / 397,453
+
+
+  It can no longer resume. Its checkpoint expired (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change), so starting it again begins the row copy over.
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>
@@ -11110,6 +11179,9 @@ To resume from where it stopped:
        ALTER TABLE `users`
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
+
+To resume from where it stopped:
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>
@@ -11542,12 +11614,13 @@ The new apply plans again from the live schema and runs only what is not applied
 
 Sequential mode: User stopped mid-apply
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:25:00 UTC  │
-│  Duration:  5m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:25:00 UTC  │
+│  Duration:     5m                   │
+└─────────────────────────────────────┘
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 42.06%
@@ -11563,8 +11636,9 @@ Sequential mode: User stopped mid-apply
        ALTER TABLE `users`
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
+
 To resume from where it stopped:
-  schemabot start <apply_id> -e staging
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>
@@ -12497,12 +12571,13 @@ To resume from where it stopped:
 
 ```
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:22:00 UTC  │
-│  Duration:  8m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:22:00 UTC  │
+│  Duration:     8m                   │
+└─────────────────────────────────────┘
 
 
   ── testapp ──
@@ -12520,6 +12595,9 @@ To resume from where it stopped:
        ALTER TABLE `orders`
            ADD INDEX `idx_user_id` (`user_id`);
 
+
+To resume from where it stopped:
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>
@@ -13084,7 +13162,7 @@ ALTER TABLE `orders`
 
 ---
 
-Paused — to resume from where it stopped:
+**Resume by Sun, Mar 22, 14:19 UTC** to pick up where it stopped. After that, [its checkpoint expires](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
 ```
 schemabot start apply-a1b2c3d4e5f6 -e production
 ```
@@ -15059,7 +15137,7 @@ To stop this schema change:
            ○ payments-002: stopped at 40.00% · 32,000 / 80,000 rows
            ○ payments-003: stopped at 25.00% · 20,000 / 80,000 rows
 
-To resume from where it stopped:
+Resume by Sun, Jan 18, 09:27 local time (14:27 UTC, 2d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
   schemabot start apply-multi-a1b2c3d4 -e production
 
 ```
@@ -15483,12 +15561,13 @@ The new apply plans again from the live schema and runs only what is not applied
 
 Sequential mode: User stopped mid-apply
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:25:00 UTC  │
-│  Duration:  5m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:25:00 UTC  │
+│  Duration:     5m                   │
+└─────────────────────────────────────┘
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 42.06%
@@ -15504,8 +15583,9 @@ Sequential mode: User stopped mid-apply
        ALTER TABLE `users`
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
+
 To resume from where it stopped:
-  schemabot start <apply_id> -e staging
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 ```
 </details>
 
@@ -15653,12 +15733,13 @@ and start the next table (or Ctrl+C to detach): _
 Defer cutover: Stopped by user (s)
 (all tables show stopped state in atomic mode)
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:22:00 UTC  │
-│  Duration:  8m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:22:00 UTC  │
+│  Duration:     8m                   │
+└─────────────────────────────────────┘
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
@@ -15676,8 +15757,9 @@ Defer cutover: Stopped by user (s)
            ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 6,400,000 / 7,200,000
 
+
 To resume from where it stopped:
-  schemabot start <apply_id> -e staging
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>
