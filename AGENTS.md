@@ -209,6 +209,16 @@ The rule is about prose only. Identifiers keep whatever form they need: file and
 
 `make check-terminology` enforces this on every markdown file in CI, the generated TEMPLATES.md included, and on AGENTS.md outside this Terminology section. It blanks URLs and inline code spans first, so a link or a quoted flag is not a hit. Text the docs do not preview, and whether "cutting over" names the state or is used as a verb, is left for review to catch.
 
+**A message names the fix, never someone else to ask.** Every message SchemaBot shows a person, and every doc, states the next step as something the reader does: the setting to change, the privilege to grant, the command to run, or where the cause is logged. Never send the reader to another person to act for them. The reader may be the one who runs SchemaBot, and for them a pointer to someone else is a dead end. It also reads as enterprise software talking down to its users.
+
+| Write | Not |
+|---|---|
+| Turn on `direct_execution` for it in the SchemaBot server config, then plan again. | Ask whoever runs SchemaBot to turn on `direct_execution`. |
+| If it keeps failing, the cause is in the SchemaBot server log. | If it keeps failing, whoever runs SchemaBot can find the cause in the server log. |
+| Add the database to the server config. | Ask an operator to configure the database. |
+
+`make check-terminology` enforces this on every tracked file, TEMPLATES.md included, outside this Terminology section. It matches a sentence that hands the step to whoever runs SchemaBot, and one that asks or contacts "a", "an" or "your" admin or operator. "The operator" is not a hit: code comments use it for the reader.
+
 **Driver terminology:** A *driver* is the operator worker that claims an apply via `FOR UPDATE SKIP LOCKED`, holds its lease (`LeaseOwner` / `LeaseToken`), and *drives* it to a terminal state. Use *driver* (noun) and *drive* (verb) — not *worker* — in new code, comments, logs, docs, and tests for the lease-holding goroutine and the work it performs. This is distinct from the **Go MySQL driver** (`github.com/go-sql-driver/mysql`, `database/sql/driver`): always refer to that as the "Go MySQL driver" or "SQL driver" and keep it import-qualified so the two senses never collide.
 
 **OSS-ready code:** Never reference internal company names or proprietary details in code or comments.

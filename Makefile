@@ -209,7 +209,7 @@ templates: build ## Regenerate TEMPLATES.md from the current binary
 check-templates: build ## Fail if TEMPLATES.md is stale
 	@scripts/update-templates.sh --check
 
-check-terminology: ## Fail if "schema change" is hyphenated in prose or "cutover" is split in the docs
+check-terminology: ## Fail if "schema change" is hyphenated, "cutover" is split, or a message sends the reader to someone else
 	@scripts/check-terminology.sh
 
 check-vulnerabilities: ## Fail if the code calls into a known vulnerability
@@ -654,6 +654,7 @@ test: proto test-unit test-consumer-module test-integration test-e2e ## Run all 
 test-unit: ## Run unit tests with race detection
 	$(GOTEST) -race ./...
 	python3 -B -m unittest discover -s scripts -p 'test_e2e_seed.py'
+	python3 -B -m unittest discover -s scripts -p 'test_check_terminology.py'
 
 # Verify schemabot's startup surface from a consumer module that pins a newer
 # OpenTelemetry SDK than this repo. Host binaries embedding schemabot resolve
