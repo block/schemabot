@@ -188,6 +188,10 @@ func RollupBlockingReasons() []string {
 // Reason codes for why a stored check row reads the way it does on a given
 // commit. They are stable identifiers: an operator greps for one and a script
 // branches on it.
+//
+// Every Reason* string constant in this file is a disposition code.
+// TestCLIGuideListsEveryDisposition requires a row for each one in the
+// Dispositions table of docs/cli.md, so give any other constant another name.
 const (
 	// ReasonResolved: the row covers the commit and concluded successfully.
 	ReasonResolved = "resolved"
@@ -373,6 +377,10 @@ func PlanCommand(environment, database, tenant string) string {
 // configuration, and a pull request that stopped changing it has none, while a
 // plan that names none finds no SchemaBot files and refreshes the checks. A
 // pull request that still changes the database is planned by it too.
+func PlanEnvironmentCommand(environment, tenant string) string {
+	return withTenant(fmt.Sprintf("schemabot plan -e %s", environment), tenant)
+}
+
 // stoppedApplyRemedy names the three commands that move a stopped apply's check:
 // start resumes the apply, cancel ends it, and an apply comment applies the pull
 // request's current schema, taking over the stopped copy. A plan is not one of
@@ -389,15 +397,12 @@ func stoppedApplyRemedy(check *storage.Check, apply *storage.Apply, tenant strin
 		applyID, environment, applyID, environment, withTenant("schemabot apply -e "+environment, tenant), database)
 }
 
+// orPlaceholder is value, or placeholder when value is empty.
 func orPlaceholder(value, placeholder string) string {
 	if value == "" {
 		return placeholder
 	}
 	return value
-}
-
-func PlanEnvironmentCommand(environment, tenant string) string {
-	return withTenant(fmt.Sprintf("schemabot plan -e %s", environment), tenant)
 }
 
 // ReconciliationRemedy says what clears the block a settled apply left on the
