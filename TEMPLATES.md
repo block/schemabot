@@ -384,7 +384,7 @@ schemabot apply -e staging
 #### Schema Names: `testapp_1`, `testapp_2`, `testapp_3`
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql
@@ -400,7 +400,7 @@ ALTER TABLE `notes`
 #### Schema Name: `testapp_4`
 ```sql
 ALTER TABLE `orders`
-    ADD INDEX `idx_created_at`(`created_at`);
+    ADD INDEX `idx_created_at` (`created_at`);
 ```
 
 ```sql

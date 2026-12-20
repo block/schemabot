@@ -1,10 +1,12 @@
 package templates
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -383,4 +385,23 @@ func TestRenderPlanComment_BlockedForeignKeyRebuild(t *testing.T) {
 	assert.Contains(t, out, "`feed_items`: tables with existing foreign key constraints are not supported. "+
 		"The schema change engine can't run it as native MySQL DDL either, because it moves column `type`. "+
 		"Direct execution only changes tables up to 100.0 MiB of data and indexes. Raise `direct_execution.max_table_bytes` to change a table this size, then plan again.")
+}
+
+// A direct change made in too many schemas to name inline, though not in all
+// of them, counts them on its line and lists them collapsed beneath it, so the
+// reader can still find which schemas run it as native DDL.
+func TestWriteDirectChanges_ListsSomeOfManySchemas(t *testing.T) {
+	var namespaces []string
+	for i := range 9 {
+		namespaces = append(namespaces, fmt.Sprintf("app_%02d", i+1))
+	}
+	var sb strings.Builder
+	writeDirectChanges(&sb, []DirectChangeData{{
+		Table: "users", Reason: "the table has ~1,240 rows",
+		Namespaces: namespaces, TotalNamespaces: 12, NamespaceNoun: presentation.SchemaNoun,
+	}}, "mysql", true, false)
+	out := sb.String()
+
+	assert.Contains(t, out, "- `users` in 9 of 12 schemas: the table has \\~1,240 rows\n  <details>\n  <summary>Schema names</summary>\n\n  ```\n  app_01  app_02")
+	assert.Contains(t, out, "app_09\n")
 }

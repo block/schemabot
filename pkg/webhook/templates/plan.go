@@ -3698,6 +3698,16 @@ const nameGridWidth = 80
 // nameGridGap separates the grid's columns.
 const nameGridGap = "  "
 
+// writeNamespaceNameGrid lists, collapsed under an item, the namespaces its
+// line counts rather than names (presentation.NamesSomeOfMany), so a reader
+// can still find which namespaces the item holds in. It writes nothing when
+// the line already names them or says all of them.
+func writeNamespaceNameGrid(sb *strings.Builder, indent string, scope presentation.NamespaceScope, namespaces []string) {
+	if presentation.NamesSomeOfMany(namespaces, scope.Total) {
+		writeCollapsedNameGrid(sb, indent, presentation.NamespaceListTitle(scope.Noun), namespaces)
+	}
+}
+
 // writeCollapsedNameGrid writes members' names as a grid behind a collapsed
 // block whose summary line is summary, every line prefixed with indent so the
 // block can sit inside a list item.
@@ -4811,6 +4821,7 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 			table = fmt.Sprintf("%s on %s", table, planGroupList(targetNoun, c.Targets, c.TotalTargets))
 		}
 		writeEngineReasonItem(sb, table, c.Reason)
+		writeNamespaceNameGrid(sb, "  ", presentation.NamespaceScope{Noun: c.NamespaceNoun, Total: c.TotalNamespaces}, c.Namespaces)
 	}
 	sb.WriteString("\n" + footer + "\n\n")
 }
@@ -5615,9 +5626,7 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 	if w.Suggestion != "" {
 		fmt.Fprintf(sb, "%s*%s*\n", indent, markdownReason(w.Suggestion))
 	}
-	if presentation.NamesSomeOfMany(w.Namespaces, w.TotalNamespaces) {
-		writeCollapsedNameGrid(sb, indent, presentation.NamespaceListTitle(w.namespaceNoun), w.Namespaces)
-	}
+	writeNamespaceNameGrid(sb, indent, presentation.NamespaceScope{Noun: w.namespaceNoun, Total: w.TotalNamespaces}, w.Namespaces)
 	if len(w.Targets) > shardNamesInlineLimit {
 		writeCollapsedNameGrid(sb, indent, "Target names", w.Targets)
 	}

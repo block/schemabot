@@ -200,6 +200,7 @@ func writeCollationGroup(sb *strings.Builder, g collationGroup) {
 		fmt.Fprintf(sb, "  - …and %d more %s in unique indexes, where the apply fails if two existing rows collide under the new collation.\n",
 			hidden, pluralize("column", hidden))
 	}
+	writeNamespaceNameGrid(sb, "  ", g.scope, g.namespaces)
 }
 
 // writeMergeLine says whether values that compare unequal now can start
@@ -306,7 +307,7 @@ func foldCollationNamespaces(groups []collationGroup, scope presentation.Namespa
 	folds := presentation.FoldNamespaces(groups,
 		func(g collationGroup) string { return g.namespace },
 		func(g collationGroup) string {
-			return fmt.Sprintf("%q %q %q %v %v %t %q %v", g.table, g.from, g.to, g.caseChange, g.trailingSpaces, g.canMergeValues, g.columns, g.unique)
+			return fmt.Sprintf("%q %q %q %v %v %t %q %#v", g.table, g.from, g.to, g.caseChange, g.trailingSpaces, g.canMergeValues, g.columns, g.unique)
 		})
 	folded := make([]collationGroup, 0, len(folds))
 	for _, fold := range folds {
