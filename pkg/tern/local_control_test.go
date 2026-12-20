@@ -3522,7 +3522,7 @@ func TestLocalClient_StartOutsideTheDiscoveryWindowNamesTheWayForward(t *testing
 	require.Error(t, err, "an unqualified start passes over a change older than the window")
 	assert.Contains(t, err.Error(), apply.ApplyIdentifier,
 		"the refusal names the change it passed over, not just that nothing was found")
-	assert.Contains(t, err.Error(), "re-issue the start naming",
+	assert.Contains(t, err.Error(), "Re-issue the start naming",
 		"the refusal points at the command that resumes the change anyway")
 }
 

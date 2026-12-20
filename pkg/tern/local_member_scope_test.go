@@ -223,7 +223,7 @@ func TestLocalClient_CutoverOfASharedApplyIsBoundToTheNamedMember(t *testing.T) 
 
 	unbound := cutover("")
 	assert.False(t, unbound.Accepted)
-	assert.Equal(t, "apply apply-shared-deployment runs on several targets; a cutover must name the operation it is for", unbound.ErrorMessage)
+	assert.Equal(t, "apply apply-shared-deployment runs on several targets. A cutover must name the operation it is for", unbound.ErrorMessage)
 	assert.Empty(t, fx.controlRequests.requests, "a refused cutover records no request")
 
 	require.True(t, cutover("12").Accepted)
@@ -234,7 +234,7 @@ func TestLocalClient_CutoverOfASharedApplyIsBoundToTheNamedMember(t *testing.T) 
 
 	sibling := cutover("11")
 	assert.False(t, sibling.Accepted)
-	assert.Equal(t, "a cutover of apply apply-shared-deployment for operation 12 is still pending; this cutover for operation 11 was not queued", sibling.ErrorMessage)
+	assert.Equal(t, "a cutover of apply apply-shared-deployment for operation 12 is still pending. This cutover for operation 11 was not queued", sibling.ErrorMessage)
 
 	assert.True(t, cutover("12").Accepted, "re-sending the pending member's cutover is idempotent")
 	assert.Len(t, fx.controlRequests.requests, 1)
@@ -274,7 +274,7 @@ func TestLocalClient_CutoverListingSeveralOperationsIsOneRequestForThemAll(t *te
 
 	alone := cutover("11")
 	assert.False(t, alone.Accepted)
-	assert.Equal(t, "a cutover of apply apply-shared-deployment for operations 11, 12 is still pending; this cutover for operation 11 was not queued", alone.ErrorMessage)
+	assert.Equal(t, "a cutover of apply apply-shared-deployment for operations 11, 12 is still pending. This cutover for operation 11 was not queued", alone.ErrorMessage)
 	assert.Len(t, fx.controlRequests.requests, 1)
 	assert.Empty(t, fx.engine.cutoverContexts, "queueing a cutover never swaps anything")
 }

@@ -598,7 +598,7 @@ func TestGRPCClient_DeferredCutoverSetRefusedByTheDataPlaneFails(t *testing.T) {
 	}
 	_, dsn := setupMySQLContainer(t)
 	stor := createControlPlaneStorage(t, dsn)
-	server := &capturingTernServer{cutoverAccepted: false, cutoverMessage: "a cutover of apply remote-eu for operation 41 is still pending; this cutover for operation 42 was not queued"}
+	server := &capturingTernServer{cutoverAccepted: false, cutoverMessage: "a cutover of apply remote-eu for operation 41 is still pending. This cutover for operation 42 was not queued"}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
 	client.storage = stor

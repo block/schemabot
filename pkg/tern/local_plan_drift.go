@@ -960,7 +960,7 @@ func canonicalCreateWithRowSecurity(p ddl.StatementParser, raw string) (canonica
 // the comparison has no name for and cannot verify.
 func canonicalDriftStatement(p ddl.StatementParser, statement string, stmtType ddl.StatementType) (string, error) {
 	if stmtType == ddl.StatementUnknown {
-		return "", fmt.Errorf("statement %q classified outside the shared DDL vocabulary; drift cannot verify it", ddl.StatementPreview(statement))
+		return "", fmt.Errorf("statement %q classified outside the shared DDL vocabulary, so drift cannot verify it", ddl.StatementPreview(statement))
 	}
 	if !stmtType.IsDDL() {
 		return "", fmt.Errorf("expected a DDL statement, got %s", stmtType)
@@ -1009,7 +1009,7 @@ func compareDriftMultisets(recomputed, dispatched driftChangeMultiset) error {
 	if len(missing) == 0 && len(unexpected) == 0 {
 		return nil
 	}
-	return fmt.Errorf("reviewed changes this deployment would not plan: %v; changes this deployment would plan that were not reviewed: %v", missing, unexpected)
+	return fmt.Errorf("this deployment would not plan reviewed changes (%v), and would plan changes that were not reviewed (%v)", missing, unexpected)
 }
 
 // formatDriftKey renders a drift key for an operator-facing message. The
@@ -1103,7 +1103,7 @@ func compareVSchemaParity(recomputed, dispatched map[string]bool) error {
 	if len(missing) == 0 && len(unexpected) == 0 {
 		return nil
 	}
-	return fmt.Errorf("reviewed vschema changes this deployment would not plan: %v; vschema changes this deployment would plan that were not reviewed: %v", missing, unexpected)
+	return fmt.Errorf("this deployment would not plan reviewed vschema changes (%v), and would plan vschema changes that were not reviewed (%v)", missing, unexpected)
 }
 
 // compareFinalizeParity reports drift unless the recomputed and dispatched sets
@@ -1113,7 +1113,7 @@ func compareFinalizeParity(recomputed, dispatched map[string]bool) error {
 	if len(missing) == 0 && len(unexpected) == 0 {
 		return nil
 	}
-	return fmt.Errorf("reviewed keyspace finalizations this deployment would not plan: %v; keyspace finalizations this deployment would plan that were not reviewed: %v", missing, unexpected)
+	return fmt.Errorf("this deployment would not plan reviewed keyspace finalizations (%v), and would plan keyspace finalizations that were not reviewed (%v)", missing, unexpected)
 }
 
 // namespaceSetDifference returns, sorted, the dispatched namespaces the

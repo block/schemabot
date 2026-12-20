@@ -5,7 +5,6 @@ import (
 	"go/token"
 	"io/fs"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -15,12 +14,6 @@ import (
 
 // repoRoot is the module root, relative to this package.
 const repoRoot = "../.."
-
-// unchecked lists the package directories whose messages still join clauses
-// with a semicolon. The guard skips them until they are rewritten.
-var unchecked = []string{
-	"pkg/tern",
-}
 
 // written lists literals whose semicolons are not SchemaBot's to rewrite,
 // such as error text another program wrote, keyed by the literal's text.
@@ -38,13 +31,10 @@ var written = map[string]string{
 
 // Every message SchemaBot returns, prints, posts, or shows as flag help says
 // one thing per sentence (UX-12). The guard reads every package under pkg/
-// and cmd/, apart from the ones still listed in unchecked.
+// and cmd/.
 func TestMessagesUseSentencesNotSemicolonChains(t *testing.T) {
 	var chained []string
 	for _, dir := range packageDirs(t) {
-		if slices.Contains(unchecked, dir) {
-			continue
-		}
 		findings, err := Dir(filepath.Join(repoRoot, dir))
 		require.NoError(t, err)
 		for _, f := range findings {
@@ -55,16 +45,6 @@ func TestMessagesUseSentencesNotSemicolonChains(t *testing.T) {
 		}
 	}
 	assert.Empty(t, chained, "messages that join clauses with a semicolon; write each as its own sentence")
-}
-
-// An entry in unchecked names a package that still has a chained message, so
-// the list only shrinks: once a package is rewritten, its entry has to go.
-func TestUncheckedPackagesStillHaveChainedMessages(t *testing.T) {
-	for _, dir := range unchecked {
-		findings, err := Dir(filepath.Join(repoRoot, dir))
-		require.NoError(t, err, "unchecked package %s", dir)
-		assert.NotEmpty(t, findings, "%s has no chained messages left; remove it from unchecked", dir)
-	}
 }
 
 // The guard reads returned errors, printed lines, and flag help, catches a

@@ -309,7 +309,8 @@ func (b blockingTask) describe() string {
 	described := fmt.Sprintf("%s is held by a schema change (%s)%s",
 		b.subject(), b.apply.State, b.holder())
 	if hold := state.Hold(b.apply.State); hold != "" {
-		return described + "; " + hold
+		// Hold is a lower-case clause, such as "it holds the database until ...".
+		return described + ". " + strings.ToUpper(hold[:1]) + hold[1:]
 	}
 	return described
 }
@@ -806,7 +807,7 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 		}
 		if apply.LeaseOwner == "" {
 			c.recordConflictOwnershipBlock(ctx, memo, t, apply, result, "unattributed_no_active_report",
-				"conflict check: engine reports no active schema change, but the apply records no lease holder, so the report cannot be attributed to this process; the task keeps blocking until a driver settles it")
+				"conflict check: engine reports no active schema change, but the apply records no lease holder, so the report cannot be attributed to this process. The task keeps blocking until a driver settles it")
 			return false
 		}
 		c.logger.Info("conflict check: cleaning up stale task (no active schema change in engine)",
@@ -983,17 +984,17 @@ func (c *LocalClient) terminalReportDescribesTask(ctx context.Context, t *storag
 	}
 	if len(result.Tables) > 0 && !slices.ContainsFunc(result.Tables, func(tp engine.TableProgress) bool { return tp.Table == t.TableName }) {
 		c.recordConflictOwnershipBlock(ctx, memo, t, apply, result, "terminal_report_other_table",
-			"conflict check: engine reports terminal state for other tables, so the report is not this task's outcome; the task keeps blocking until a driver settles it")
+			"conflict check: engine reports terminal state for other tables, so the report is not this task's outcome. The task keeps blocking until a driver settles it")
 		return false
 	}
 	if apply.LeaseOwner == "" {
 		c.recordConflictOwnershipBlock(ctx, memo, t, apply, result, "unattributed_terminal_report",
-			"conflict check: engine reports terminal state, but the apply records no lease holder, so the report cannot be attributed to this process; the task keeps blocking until a driver settles it")
+			"conflict check: engine reports terminal state, but the apply records no lease holder, so the report cannot be attributed to this process. The task keeps blocking until a driver settles it")
 		return false
 	}
 	if !storage.LeaseOwnedByThisProcess(apply.LeaseOwner) {
 		c.recordConflictOwnershipBlock(ctx, memo, t, apply, result, "foreign_terminal_report",
-			"conflict check: engine reports terminal state, but the apply's last lease belongs to another process; the task keeps blocking until driver recovery settles it")
+			"conflict check: engine reports terminal state, but the apply's last lease belongs to another process. The task keeps blocking until driver recovery settles it")
 		return false
 	}
 	return true
@@ -1098,7 +1099,7 @@ func (c *LocalClient) logEngineResumeOnce(ctx context.Context, logger *slog.Logg
 		return
 	}
 	*eventLogged = true
-	const msg = "Engine resumed from checkpoint; row copy continues from durable progress"
+	const msg = "Engine resumed from checkpoint. Row copy continues from durable progress"
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventInfo, storage.LogSourceSchemaBot,
 		msg, "", "")
 	logger.Info("engine resumed from checkpoint")

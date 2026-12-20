@@ -133,12 +133,12 @@ func TestStatusCommentSurfacesRejectedControlCommands(t *testing.T) {
 			Operation:    storage.ControlOperationCancel,
 			Status:       storage.ControlRequestFailed,
 			RequestedBy:  "octocat",
-			ErrorMessage: "the schema change completed before the cancel could take effect; the change is live on the target",
+			ErrorMessage: "the schema change completed before the cancel could take effect. The change is live on the target",
 		}).summaryCommentFromOps(t.Context(), &terminal, nil, nil, nil, nil)
 
 		assert.Contains(t, body, "Command not applied")
 		assert.Contains(t, body, "`cancel` was accepted but did not take effect")
 		assert.Contains(t, body, "requested by `octocat`")
-		assert.Contains(t, body, "the change is live on the target")
+		assert.Contains(t, body, "The change is live on the target")
 	})
 }

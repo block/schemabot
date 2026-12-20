@@ -254,7 +254,7 @@ func (c *LocalClient) noDiscoverableApplyError(ctx context.Context, taskCount in
 			c.logger.Warn("Start: the stopped task discovery passed over points at an apply that no longer exists; the refusal cannot name it",
 				passedOver.LogAttrs()...)
 		default:
-			return fmt.Errorf("schema change %s has been resting longer than the %s an unqualified start searches; re-issue the start naming %s to resume it anyway",
+			return fmt.Errorf("schema change %s has been resting longer than the %s an unqualified start searches. Re-issue the start naming %s to resume it anyway",
 				a.ApplyIdentifier, stoppedApplyDiscoveryWindow, a.ApplyIdentifier)
 		}
 	}
@@ -400,7 +400,7 @@ func (c *LocalClient) processPendingStartControlRequest(ctx context.Context, app
 		// it refused, rather than left for the next poll to read as a cancel.
 		settled, settleErr := c.settlePermanentStartRefusal(ctx, logger, c.getEngine(), apply, started.tasks, started.credentials, started.resumeState, err)
 		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, err.Error()); failErr != nil {
-			return true, fmt.Errorf("process pending start for apply %s: %w; fail pending start request: %w", apply.ApplyIdentifier, err, failErr)
+			return true, fmt.Errorf("process pending start for apply %s: %w, and failing the pending start request also failed: %w", apply.ApplyIdentifier, err, failErr)
 		}
 		if settleErr != nil {
 			return true, fmt.Errorf("fail apply %s after its start was refused: %w", apply.ApplyIdentifier, settleErr)
@@ -412,7 +412,7 @@ func (c *LocalClient) processPendingStartControlRequest(ctx context.Context, app
 	}
 	if err != nil {
 		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, err.Error()); failErr != nil {
-			return true, fmt.Errorf("process pending start for apply %s: %w; fail pending start request: %w", apply.ApplyIdentifier, err, failErr)
+			return true, fmt.Errorf("process pending start for apply %s: %w, and failing the pending start request also failed: %w", apply.ApplyIdentifier, err, failErr)
 		}
 		return true, fmt.Errorf("process pending start for apply %s: %w", apply.ApplyIdentifier, err)
 	}
@@ -1338,14 +1338,14 @@ func (c *LocalClient) verifyReplannedTaskDDL(task *storage.Task, replanned []str
 		operation: task.DDLAction,
 	})
 	if len(unreviewed) == 0 {
-		return "", false, engine.NewPermanentError("local schema has not drifted from the reviewed plan, but resume cannot run task %s: its reviewed DDL %q is absent from the re-plan for %s while the re-plan still lists the reviewed DDL of %s, which will not run it; resume refuses to run another task's statement in this task's place",
+		return "", false, engine.NewPermanentError("local schema has not drifted from the reviewed plan, but resume cannot run task %s: its reviewed DDL %q is absent from the re-plan for %s while the re-plan still lists the reviewed DDL of %s, which will not run it. Resume refuses to run another task's statement in this task's place",
 			task.TaskIdentifier, reviewedCanon, loc, describeSiblingsThatWillNotRun(orphaned))
 	}
 	if len(siblings.pending) == 0 && len(orphaned) == 0 && len(unreviewed) == 1 {
-		return "", false, engine.NewPermanentError("local schema has drifted from the reviewed plan; resume would apply unreviewed DDL for %s: reviewed %q, re-planned %q",
+		return "", false, engine.NewPermanentError("local schema has drifted from the reviewed plan, so resume would apply unreviewed DDL for %s: reviewed %q, re-planned %q",
 			loc, reviewedCanon, unreviewed[0])
 	}
-	return "", false, engine.NewPermanentError("local schema has drifted from the reviewed plan; the re-plan lists %s for %s, including %s that neither task %s nor %s was reviewed with, so resume refuses to apply unreviewed DDL: reviewed %q, unreviewed %q",
+	return "", false, engine.NewPermanentError("local schema has drifted from the reviewed plan. The re-plan lists %s for %s, including %s that neither task %s nor %s was reviewed with, so resume refuses to apply unreviewed DDL: reviewed %q, unreviewed %q",
 		countOf(len(replannedCanon), "pending statement"), loc, countOf(len(unreviewed), "statement"), task.TaskIdentifier, describePendingSiblings(siblings.pending), reviewedCanon, unreviewed)
 }
 
@@ -2073,7 +2073,7 @@ func (c *LocalClient) guardDriveScope(apply *storage.Apply) error {
 	if apply.Deployment == c.config.Database || apply.Database == c.config.Database {
 		return nil
 	}
-	return fmt.Errorf("apply %s (database %q, deployment %q) is outside this client's database scope (%q); refusing to drive it against the wrong target",
+	return fmt.Errorf("apply %s (database %q, deployment %q) is outside this client's database scope (%q), so SchemaBot will not drive it against the wrong target",
 		apply.ApplyIdentifier, apply.Database, apply.Deployment, c.config.Database)
 }
 
@@ -3004,7 +3004,7 @@ func failedTaskRefusingStart(tasks []*storage.Task) *storage.Task {
 // failed and the same one a failure recorded while the apply was running puts
 // on the apply.
 func startRefusedForFailedTaskMessage(task *storage.Task) string {
-	return fmt.Sprintf("start refused: table %s failed before the apply was stopped (%s); plan the schema change again and apply the new plan",
+	return fmt.Sprintf("start refused: table %s failed before the apply was stopped (%s). Plan the schema change again and apply the new plan",
 		presentation.TaskReasonName(task), settledTaskFailureMessage(task))
 }
 
@@ -3072,7 +3072,7 @@ func planIDForTasks(apply *storage.Apply, tasks []*storage.Task) (int64, error) 
 		case planID == 0:
 			planID = task.PlanID
 		case task.PlanID != planID:
-			return 0, fmt.Errorf("tasks of apply %s were built from different plans (%d and %d); refusing to judge them against one", apply.ApplyIdentifier, planID, task.PlanID)
+			return 0, fmt.Errorf("tasks of apply %s were built from different plans (%d and %d), so SchemaBot will not judge them against one", apply.ApplyIdentifier, planID, task.PlanID)
 		}
 	}
 	if planID != 0 {
@@ -3236,7 +3236,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 		}
 		releaseActiveApplyForDriveOutcome(ctx, apply, previousState)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
-			"Apply owns no task work; completed without engine work", previousState, state.Apply.Completed)
+			"Apply owns no task work, so it completed without engine work", previousState, state.Apply.Completed)
 		c.notifyTerminalObserver(ctx, apply, tasks)
 		return nil
 	}
@@ -3311,7 +3311,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 	// outcome moots are swept, and the summary posts. Nothing later re-claims
 	// a failed apply to do any of them.
 	if deferredCutoverSignalAbsent && len(activeTasks) > 0 {
-		message := "deferred cutover signal is absent but live schema does not match desired schema; manual reconciliation required"
+		message := "deferred cutover signal is absent but live schema does not match desired schema, so manual reconciliation is required"
 		logger.Error("deferred cutover recovery cannot reconcile absent cutover signal",
 			"active_task_count", len(activeTasks))
 		return c.failApplyAndNotify(ctx, apply, tasks, message)
