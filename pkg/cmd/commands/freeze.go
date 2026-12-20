@@ -73,14 +73,16 @@ func (cmd *FreezeCreateCmd) Run(g *Globals) error {
 	return nil
 }
 
-// parseFreezeTime reads an optional RFC3339 flag value.
+// parseFreezeTime reads an optional RFC3339 flag value. Go's layout error
+// names the layout's parts rather than the value's, so the error says what to
+// write instead.
 func parseFreezeTime(flag, value string) (*time.Time, error) {
 	if value == "" {
 		return nil, nil
 	}
 	t, err := time.Parse(time.RFC3339, value)
 	if err != nil {
-		return nil, fmt.Errorf("%s must be an RFC3339 time such as 2026-12-01T09:00:00Z: %w", flag, err)
+		return nil, fmt.Errorf("%s %q is not a date and time SchemaBot can read. Write it as RFC3339 with a time zone, such as 2026-12-25T09:00:00Z", flag, value)
 	}
 	return &t, nil
 }

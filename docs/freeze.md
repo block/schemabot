@@ -75,10 +75,16 @@ Each one repeats:
 $ schemabot freeze -e production --database shop --database billing --reason "Checkout launch"
 ```
 
+Every deployment and database you name has to hold something. SchemaBot
+refuses a deployment the environment does not have. It also refuses a
+deployment and a database that never meet, such as `--deployment eu` with a
+database that does not run there, and names what does run there.
+
 ## Schedule a freeze
 
 A planned freeze starts and ends on its own. Set it ahead of time so everyone
-can see it coming. It needs `--end`; times are RFC3339:
+can see it coming. It needs `--end`. Times are RFC3339 with a time zone, such
+as `2027-02-01T17:00:00Z`, and `--start` cannot be in the past:
 
 ```console
 $ schemabot freeze -e production --planned --reason "Launch week code freeze" \
@@ -340,10 +346,10 @@ curl -sS -X POST "$SCHEMABOT_URL/api/freezes" \
 | Field | Required | Meaning |
 |---|---|---|
 | `environment` | Yes | The environment to freeze. |
-| `reason` | Yes | Why. Shown wherever the freeze holds a change. |
-| `databases`, `deployments` | No | Narrow the freeze. Empty covers the whole environment. |
+| `reason` | Yes | Why. Shown wherever the freeze holds a change. At most 500 characters. |
+| `databases`, `deployments` | No | Narrow the freeze. Empty covers the whole environment. Each entry must hold something in the environment. |
 | `kind` | No | `on_demand` (default) or `planned`. A planned freeze needs `ends_at`. |
-| `starts_at`, `ends_at` | No | RFC3339. `starts_at` defaults to now. With no `ends_at`, an on-demand freeze holds until lifted. |
+| `starts_at`, `ends_at` | No | RFC3339. `starts_at` defaults to now and cannot be in the past. A start up to 10 seconds behind the server's clock counts as now. With no `ends_at`, an on-demand freeze holds until lifted. |
 | `running` | No | `continue` (default) or `stop`. See [stop work that is already running](#stop-work-that-is-already-running). |
 
 The request body is strict: an unknown field is a `400`, so a typo never
@@ -377,7 +383,7 @@ $ curl -sS "$SCHEMABOT_URL/api/freezes?environment=production" \
 {"id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze","ends_at":null}
 ```
 
-Lift a freeze with an optional reason:
+Lift a freeze with an optional reason of at most 500 characters:
 
 ```bash
 curl -sS -X POST "$SCHEMABOT_URL/api/freezes/freeze-3f9a1c2e7b4d8a06/lift" \
