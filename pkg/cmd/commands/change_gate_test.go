@@ -16,7 +16,6 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
-	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -250,12 +249,22 @@ func TestQuietChangeGateRefusalPrintsOnlyTheTemplate(t *testing.T) {
 
 	err := reportChangeGate(apiErr, "production", "apply", true, true)
 
-	assert.Equal(t, strings.Join(templates.ChangeGateRefusedText(templates.ChangeGateRefusedData{
-		Environment: "production", Operation: "apply", Blockers: apiErr.Blockers,
-		OverrideRequest: apiErr.OverrideRequest, OverrideAsked: true, Message: apiErr.Message,
-	}), " "), err.Error())
+	assert.Equal(t, "❄️ production is frozen. This change did not start. freeze-abc  SEV-1234  (until lifted) Override requested: ovr-123. A freeze approver other than you must run 'schemabot freeze approve ovr-123', then run this command again.", err.Error())
 	assert.NotContains(t, err.Error(), "INJECTED")
 	assert.ErrorIs(t, err, apiErr, "the API error stays reachable for lock cleanup")
+}
+
+// A refusal written on one line keeps each suggested command exactly as the
+// terminal shows it: only the layout's indentation goes, so a profile name with
+// a non-breaking space or a doubled space still names the same profile.
+func TestOneLineKeepsTheInsideOfEachLine(t *testing.T) {
+	lines := []string{
+		"If this change can't wait, override the freeze with a reason:",
+		"  schemabot --profile 'prod\u00a0east' apply -e production --override \"<reason>\"",
+		"\t--profile 'two  spaces'  ",
+	}
+
+	assert.Equal(t, "If this change can't wait, override the freeze with a reason: schemabot --profile 'prod\u00a0east' apply -e production --override \"<reason>\" --profile 'two  spaces'", oneLine(lines))
 }
 
 // An apply the server lets through a freeze on an override names the override

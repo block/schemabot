@@ -37,7 +37,7 @@ func reportChangeGate(err error, environment, operation string, overrideAsked, q
 			Message:         apiErr.Message,
 		}
 		if quiet {
-			return &refusalError{text: strings.Join(templates.ChangeGateRefusedText(data), " "), cause: err}
+			return &refusalError{text: oneLine(templates.ChangeGateRefusedText(data)), cause: err}
 		}
 		templates.WriteChangeGateRefused(data)
 		return fmt.Errorf("%w: %w", ErrSilent, err)
@@ -45,6 +45,21 @@ func reportChangeGate(err error, environment, operation string, overrideAsked, q
 		return authored("SchemaBot could not check the freezes, so nothing started. Try again in a moment", err)
 	}
 	return err
+}
+
+// oneLine joins lines a template lays out for the terminal into one line of
+// text. It trims only the ASCII indentation the layout adds at each line's
+// ends and leaves the inside of a line as written, so a quoted argument in a
+// suggested command, such as a profile name with a non-breaking space, still
+// selects what it names when copied.
+func oneLine(lines []string) string {
+	parts := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if trimmed := strings.Trim(line, " \t"); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // refusalError is a server refusal the CLI words itself. Its text is the

@@ -24,8 +24,13 @@ type RollbackCmd struct {
 	LogHeartbeat time.Duration `help:"Interval between progress heartbeats in log mode" default:"10s" name:"log-heartbeat"`
 }
 
-// Run executes the rollback command.
+// Run executes the rollback command. Under -o json, stdout carries only the
+// JSON answer, as for apply.
 func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
+	return writeToTerminal(cmd.Output == OutputFormatJSON, func() error { return cmd.run(ctx, g) })
+}
+
+func (cmd *RollbackCmd) run(ctx context.Context, g *Globals) error {
 	// Read from the format the operator chose, before the watch resolves it
 	// for the terminal, so redirecting output never changes the deploy.
 	deferDeploy := reviewsDeploy(false, cmd.Watch, cmd.Output)
@@ -67,11 +72,20 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	if !planResult.HasChanges() {
 		if len(planResult.RollbackKeeps) == 0 && len(planResult.RollbackLeavesAlone) == 0 {
 			fmt.Println("No changes. Schema is already at the original state.")
-			return nil
+		} else {
+			templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
+			templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+			fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
 		}
-		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
-		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
-		fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
+		if cmd.Output == OutputFormatJSON {
+			return writeNoChangeJSON(noChangeAnswer{
+				Database:            database,
+				Environment:         environment,
+				RollbackKeeps:       planResult.RollbackKeeps,
+				RollbackKeepsPlanID: planResult.RollbackKeepsPlanID,
+				RollbackLeavesAlone: planResult.RollbackLeavesAlone,
+			})
+		}
 		return nil
 	}
 	// JSON output refuses a blocked or unsafe rollback before printing the
