@@ -203,6 +203,11 @@ type CommandResult struct {
 	// later attempt resumes rather than repeats it, writes under this row's
 	// lease token. Nil under synchronous handling.
 	Delivery *storage.WebhookEvent
+	// LockFound is this PR's lock on the database as an apply or
+	// apply-confirm found it, before the command pinned a plan of its own, so
+	// a command that applies nothing leaves the lock as it was (OW-13). Nil
+	// when the PR held no lock on the database.
+	LockFound *storage.Lock
 	// CommentID is the PR comment that carried this command. Handlers
 	// acknowledge it with a reaction once they commit to acting, so on a
 	// fan-out only the deployments actually doing work acknowledge.

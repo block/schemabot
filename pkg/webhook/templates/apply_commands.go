@@ -773,13 +773,20 @@ func RenderCannotUnlock(database, environment, applyID, applyState string) strin
 	return sb.String()
 }
 
-// RenderApplyConfirmNoChanges renders a comment when apply-confirm finds no changes.
-func RenderApplyConfirmNoChanges(database, environment string) string {
+// RenderApplyConfirmNoChanges renders a comment when an apply finds no
+// changes. lockReleased says whether the PR's lock was released; a PR that
+// held the lock before the command keeps it, and the comment says nothing
+// about it.
+func RenderApplyConfirmNoChanges(database, environment string, lockReleased bool) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "No Changes Detected", environment)
 	writeDBLine(&sb, database)
-	sb.WriteString("\nThe database is already up to date — no schema changes needed. Lock released.\n")
+	sb.WriteString("\nThe database is already up to date — no schema changes needed.")
+	if lockReleased {
+		sb.WriteString(" Lock released.")
+	}
+	sb.WriteString("\n")
 
 	return sb.String()
 }

@@ -59,8 +59,9 @@ func TestE2EApplyIsRefusedDuringAFreeze(t *testing.T) {
 }
 
 // apply-confirm reaches the gate holding the pending confirmation's lock. A
-// freeze refusal releases it too, so the database is not left locked for
-// other pull requests while the freeze lasts.
+// freeze refusal keeps both the lock and the pending confirmation, so the
+// pull request keeps its place and confirming again after the freeze runs
+// the plan the operator confirmed.
 func TestE2EApplyConfirmIsRefusedDuringAFreeze(t *testing.T) {
 	dbName := "webhook_confirm_frozen"
 	svc := setupE2EService(t, dbName)
@@ -88,16 +89,14 @@ func TestE2EApplyConfirmIsRefusedDuringAFreeze(t *testing.T) {
 	svc.Config().Freeze.OverridePolicy = api.FreezeOverridePolicyApproval
 	result := sendApplyConfirm(t, svc, dbName, "schemabot apply-confirm -e staging")
 	refusal := awaitCommentContaining(t, result, "| `"+freezeID+"` | until lifted | incident 43 |")
-	assert.Contains(t, refusal, "Nothing was applied, and the pending confirmation was released.")
-	assert.Contains(t, refusal, "Run `apply` again, then run `apply-confirm` with `--override")
+	assert.Contains(t, refusal, "Nothing was applied, and the pending confirmation stays.")
+	assert.Contains(t, refusal, "Run the same command with `--override")
 
 	requireNoApplies(t, svc, dbName)
-	requireNoApplyLock(t, svc, dbName)
-
-	// This is why the refusal says to run apply first: apply-confirm again,
-	// --override or not, finds nothing to confirm.
-	again := sendApplyConfirm(t, svc, dbName, `schemabot apply-confirm -e staging --override "hotfix"`)
-	awaitCommentContaining(t, again, "No apply lock is held for this database. Run `apply` first")
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	require.NotNil(t, lock, "a refused apply-confirm keeps the PR's lock")
+	assert.Equal(t, "plan-pending-"+dbName, lock.PendingPlanID, "the pending confirmation stays pinned")
 }
 
 // A freeze never holds a pull request's rollback (AZ-10): a rollback undoes

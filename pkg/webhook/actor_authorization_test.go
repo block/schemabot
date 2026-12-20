@@ -900,6 +900,7 @@ type actorAuthLockStore struct {
 	released          []string
 	releasedIfPending []string
 	releasedByID      []string
+	cleared           []string
 	releaseErr        error
 }
 
@@ -947,6 +948,14 @@ func (s *actorAuthLockStore) ReleaseIfPendingPlanID(_ context.Context, _, _, _, 
 		return false, s.releaseErr
 	}
 	s.releasedIfPending = append(s.releasedIfPending, pendingPlanID)
+	return true, nil
+}
+
+func (s *actorAuthLockStore) ClearPendingPlanID(_ context.Context, _, _, _, pendingPlanID string) (bool, error) {
+	if s.releaseErr != nil {
+		return false, s.releaseErr
+	}
+	s.cleared = append(s.cleared, pendingPlanID)
 	return true, nil
 }
 

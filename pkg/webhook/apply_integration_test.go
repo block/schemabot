@@ -1154,12 +1154,9 @@ func TestE2EApplyConfirmNoChanges(t *testing.T) {
 		require.FailNow(t, "timed out waiting for no-changes comment")
 	}
 
-	// Lock release happens asynchronously after the comment is posted —
-	// poll until the goroutine completes the ForceRelease call.
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 100*time.Millisecond, "expected lock to be released after no-changes confirm")
+	// The refusal applies nothing, so the PR keeps its lock and the pending
+	// confirmation it carried (OW-13).
+	requirePendingConfirmationKept(t, svc, dbName)
 
 	// A no-changes apply must set the schema check to passing here — the operator
 	// should not have to re-run plan just to clear it.
@@ -1642,7 +1639,7 @@ func TestE2EApplyExecutesAutomatically(t *testing.T) {
 }
 
 // TestE2EApplyAutoConfirmRejectsWhenHEADAdvanced verifies that `apply`
-// rejects (does NOT apply, releases the lock) when the PR HEAD advances
+// rejects (does NOT apply, keeps the PR's lock) when the PR HEAD advances
 // between discovery (cached FetchPullRequest) and the fresh
 // FetchPullRequestNoCache fetch inside the auto-confirm branch. The user
 // must re-run the command so discovery picks up the new HEAD.
@@ -1997,10 +1994,9 @@ func TestE2EApplyConfirmStaleBaseSchemaAtFinalGateOutranksUnsafePrompt(t *testin
 		require.FailNow(t, "timed out waiting for final-gate base-schema rejection")
 	}
 
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 50*time.Millisecond, "lock must be released after final-gate base-schema rejection")
+	// The refusal applies nothing, so the PR keeps its lock and the pending
+	// confirmation it carried (OW-13).
+	requirePendingConfirmationKept(t, svc, dbName)
 
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
 	require.NoError(t, err)
@@ -2048,10 +2044,9 @@ func TestE2EApplyConfirmRejectsStaleBaseSchema(t *testing.T) {
 		require.FailNow(t, "timed out waiting for apply-confirm base-schema rejection")
 	}
 
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 50*time.Millisecond, "apply-confirm lock must be released after base-schema rejection")
+	// The refusal applies nothing, so the PR keeps its lock and the pending
+	// confirmation it carried (OW-13).
+	requirePendingConfirmationKept(t, svc, dbName)
 
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
 	require.NoError(t, err)
@@ -2194,7 +2189,7 @@ func registerStaleBaseSchemaComparisonWithHook(t *testing.T, mux *http.ServeMux,
 }
 
 // TestE2EApplyConfirmRejectsWhenHEADAdvanced verifies that `apply-confirm`
-// rejects (does NOT apply, releases the lock) when the PR HEAD advances
+// rejects (does NOT apply, keeps the PR's lock) when the PR HEAD advances
 // between discovery (cached FetchPullRequest) and the fresh
 // FetchPullRequestNoCache fetch used by the checks gate.
 func TestE2EApplyConfirmRejectsWhenHEADAdvanced(t *testing.T) {
@@ -2247,13 +2242,11 @@ func TestE2EApplyConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 
-	// Lock must be released after rejection so the user can re-run `apply`.
-	// The release runs in the handler goroutine after postComment returns,
-	// so poll briefly.
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 50*time.Millisecond, "lock must be released after stale-schema rejection")
+	// The refusal applies nothing, so the PR keeps the lock it held (OW-13).
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	require.NotNil(t, lock, "a refused apply-confirm keeps the PR's lock")
+	assert.Equal(t, "octocat/hello-world#1", lock.Owner)
 
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
 	require.NoError(t, err)
@@ -2528,11 +2521,9 @@ func TestE2EApplyConfirmRejectsWhenPlanSHAStale(t *testing.T) {
 		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 
-	// Lock owned by this PR must be released so the user can re-issue `apply`.
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 50*time.Millisecond, "lock must be released after stale-plan rejection")
+	// The refusal applies nothing, so the PR keeps its lock and the pending
+	// confirmation it carried (OW-13).
+	requirePendingConfirmationKept(t, svc, dbName)
 
 	// No apply record must have been created — executeApply must not have run.
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)

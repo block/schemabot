@@ -43,7 +43,8 @@ func (h *Handler) postPendingConfirmation(
 			h.logger.Error("failed to record the pending confirmation's plan on the delivery; releasing the lock, whose pin no later attempt could find",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planID, "delivery_id", delivery.DeliveryID, "reason", reason, "error", err)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, reason)
+			h.restoreApplyLock(ctx, applyLockPin{repo: repo, pr: pr, database: database, dbType: dbType, environment: environment,
+				planID: planID, found: result.LockFound}, reason)
 			return true, fmt.Errorf("record pending confirmation plan %s on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
 		}
 	}
@@ -93,11 +94,10 @@ func (h *Handler) postRecordedPendingConfirmation(
 				append(attrs, "error", err)...)
 			return true, err
 		}
-		h.logger.Error("failed to post the comment the pending confirmation is confirmed against, so the confirmation is released rather than left recording consent for a disclosure that was never shown",
+		h.logger.Error("failed to post the comment the pending confirmation is confirmed against, so the confirmation is withdrawn rather than left recording consent for a disclosure that was never shown",
 			append(attrs, "error", err)...)
-		if h.releaseUnusedApplyPin(ctx, database, dbType, lockOwner, planID, attrs) {
-			h.clearDeliveryCommandPlan(ctx, delivery, attrs)
-		}
+		h.withdrawUnpostedConfirmation(ctx, applyLockPin{repo: repo, pr: pr, database: database, dbType: dbType, environment: environment,
+			planID: planID, found: result.LockFound}, reason, delivery)
 		return true, err
 	}
 	if delivery != nil {
@@ -138,6 +138,27 @@ func (h *Handler) postRecordedPendingConfirmation(
 	return false, nil
 }
 
+// withdrawUnpostedConfirmation withdraws a pending confirmation whose comment
+// was not posted. A lock the PR held before the command keeps being held,
+// pinned to the plan it carried then (OW-13); a lock the command took is
+// released, unless an apply already runs under it. Once the pin is withdrawn
+// the delivery's record of it is cleared, so the retry plans from the top.
+func (h *Handler) withdrawUnpostedConfirmation(ctx context.Context, pin applyLockPin, reason string, delivery *storage.WebhookEvent) {
+	attrs := pin.logAttrs(reason)
+	if delivery != nil {
+		attrs = append(attrs, "delivery_id", delivery.DeliveryID)
+	}
+	var withdrawn bool
+	if pin.found != nil {
+		_, withdrawn = h.restoreApplyLock(ctx, pin, reason)
+	} else {
+		withdrawn = h.releaseUnusedApplyPin(ctx, pin.database, pin.dbType, pin.owner(), pin.planID, attrs)
+	}
+	if withdrawn {
+		h.clearDeliveryCommandPlan(ctx, delivery, attrs)
+	}
+}
+
 // clearDeliveryCommandPlan clears the plan a durable delivery recorded after
 // its pin was released, so the retry plans from the top instead of answering
 // that a plan nobody was shown is out of date. A failure is logged: the
@@ -159,27 +180,27 @@ func (h *Handler) clearDeliveryCommandPlan(ctx context.Context, delivery *storag
 // confirmation instead of being planned and run again. The write is
 // lease-fenced, so it also stops an attempt another driver displaced. On any
 // failure nothing has been posted or run for this plan and nothing names its
-// pin, so the pin is released and the command stays retryable.
-func (h *Handler) recordAutomaticApplyPlan(ctx context.Context, repo string, pr int, database, dbType, environment, planID string, delivery *storage.WebhookEvent) error {
+// pin, so the lock is put back the way the command found it and the command
+// stays retryable.
+func (h *Handler) recordAutomaticApplyPlan(ctx context.Context, pin applyLockPin, delivery *storage.WebhookEvent) error {
 	if delivery == nil {
 		return nil
 	}
 	err := h.webhookEventStore().RecordCommandPlan(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandPlan{
-		PlanID:    planID,
-		LockOwner: fmt.Sprintf("%s#%d", repo, pr),
+		PlanID:    pin.planID,
+		LockOwner: pin.owner(),
 	})
 	if err == nil {
 		return nil
 	}
-	attrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-		"plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err}
+	attrs := append(pin.logAttrs("recording the automatic apply's plan on the delivery failed"), "delivery_id", delivery.DeliveryID, "error", err)
 	if isWebhookEventLeaseGone(err) {
-		h.logger.Warn("automatic apply not run: another driver owns the delivery and plans it again; releasing this attempt's pin", attrs...)
+		h.logger.Warn("automatic apply not run: another driver owns the delivery and plans it again; withdrawing this attempt's pin", attrs...)
 	} else {
-		h.logger.Error("automatic apply not run: could not record its plan on the delivery; releasing the pin and staying retryable", attrs...)
+		h.logger.Error("automatic apply not run: could not record its plan on the delivery; withdrawing the pin and staying retryable", attrs...)
 	}
-	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "recording the automatic apply's plan on the delivery failed")
-	return fmt.Errorf("apply command record automatic apply plan %s on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
+	h.restoreApplyLock(ctx, pin, "recording the automatic apply's plan on the delivery failed")
+	return fmt.Errorf("apply command record automatic apply plan %s on delivery %s %s#%d: %w", pin.planID, delivery.DeliveryID, pin.repo, pin.pr, err)
 }
 
 // markAutomaticApplyCommentPosting records on a durable delivery that the

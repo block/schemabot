@@ -54,14 +54,14 @@ func TestRenderChangeGateRefusalNextSteps(t *testing.T) {
 		}
 	})
 
-	// A refused apply-confirm has released its pending confirmation, so
-	// running apply-confirm again would find nothing to confirm.
-	t.Run("apply-confirm starts again with apply", func(t *testing.T) {
+	// A refused apply-confirm keeps its pending confirmation, so running
+	// apply-confirm again runs the plan the operator confirmed.
+	t.Run("apply-confirm runs again as it was", func(t *testing.T) {
 		rendered := RenderChangeGateRefusal(refusalData(action.ApplyConfirm))
 		assert.Contains(t, rendered, "## ❄️ Apply-confirm Blocked by a Freeze\n")
-		assert.Contains(t, rendered, "Nothing was applied, and the pending confirmation was released.")
-		assert.Contains(t, rendered, "- **Wait for the freeze to end**, then run `apply` again, then `apply-confirm`.\n")
-		assert.Contains(t, rendered, "Run `apply` again, then run `apply-confirm` with `--override")
+		assert.Contains(t, rendered, "Nothing was applied, and the pending confirmation stays.")
+		assert.Contains(t, rendered, "- **Wait for the freeze to end**, then run the same command again.\n")
+		assert.Contains(t, rendered, "Run the same command with `--override")
 	})
 
 	// Approver teams are named, not mentioned: nobody has asked them for
@@ -106,8 +106,6 @@ func TestRenderChangeGateRefusalNextSteps(t *testing.T) {
 		assert.Contains(t, rendered, "### Override not recorded\n\nSchemaBot could not confirm who is asking and who wrote this pull request, so it recorded no override request. Run the command again.")
 		assert.NotContains(t, rendered, "What you can do")
 
-		data.CommandName = action.ApplyConfirm
-		assert.Contains(t, RenderChangeGateRefusal(data), "Run `apply` again, then `apply-confirm` with `--override`. If this keeps happening")
 	})
 }
 
@@ -177,7 +175,7 @@ func TestRenderChangeGateRefusalOverrideRequested(t *testing.T) {
 		rendered := RenderChangeGateRefusal(data)
 		assert.Contains(t, rendered, "**Reason the approver sees:** hotfix! You asked for it earlier, so it keeps the reason you gave then.\n")
 		assert.Contains(t, rendered, "1. A freeze approver other than @alice, who wrote this pull request, comments:\n")
-		assert.Contains(t, rendered, "2. Then @alice runs `apply` again, then `apply-confirm`.\n")
+		assert.Contains(t, rendered, "2. Then @alice runs this command again.\n")
 	})
 
 	t.Run("with no approver team nobody is waited on", func(t *testing.T) {
@@ -186,7 +184,7 @@ func TestRenderChangeGateRefusalOverrideRequested(t *testing.T) {
 		data.Override = &RefusalOverrideRequest{ID: "ovr-1", Requester: "carol", Author: "alice", Reason: "hotfix"}
 		rendered := RenderChangeGateRefusal(data)
 		assert.Contains(t, rendered, "### Override requested\n\nSchemaBot recorded override request `ovr-1`, but no team can approve an override from a pull request, so nobody can approve it here. "+
-			"Wait for the freeze to end, then run `apply` again, then `apply-confirm`.\n")
+			"Wait for the freeze to end, then run the same command again.\n")
 		assert.NotContains(t, rendered, "freeze approve")
 		assert.NotContains(t, rendered, "waiting")
 		assert.NotContains(t, rendered, "Freeze approvers")
