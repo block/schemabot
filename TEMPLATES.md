@@ -10865,7 +10865,7 @@ The new apply plans again from the live schema and runs only what is not applied
 │  Duration:  3m                   │
 └──────────────────────────────────┘
 
-  Resume by Thu, Jan 22, 14:27 UTC (6d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
+  Resume by Thu, Jan 22, 09:27 local time (14:27 UTC, 6d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
 
 
   ── testapp ──
@@ -10881,7 +10881,7 @@ The new apply plans again from the live schema and runs only what is not applied
 
 
 ⏹️ Apply stopped
-Resume by Thu, Jan 22, 14:27 UTC (6d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
+Resume by Thu, Jan 22, 09:27 local time (14:27 UTC, 6d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
   schemabot start <apply_id> -e staging
 
 ```

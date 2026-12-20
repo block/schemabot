@@ -12,10 +12,11 @@ import (
 func TestReadResumeWindow(t *testing.T) {
 	resumeBy := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
 	before := resumeBy.Add(-(26*time.Hour + 30*time.Minute))
+	manila := time.FixedZone("UTC+8", 8*60*60)
 	for _, tc := range []struct {
 		name   string
 		window apitypes.ResumeWindow
-		now    time.Time
+		clock  ResumeWindowClock
 		want   string
 	}{
 		{name: "no window", want: ""},
@@ -25,10 +26,34 @@ func TestReadResumeWindow(t *testing.T) {
 			want:   "Resume by Sat, Jun 20, 12:00 UTC to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
 		},
 		{
-			name:   "open, with the current time",
+			name:   "open, before its deadline, without a countdown",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
-			now:    before,
+			clock:  ResumeWindowClock{Now: before},
+			want:   "Resume by Sat, Jun 20, 12:00 UTC to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
+		},
+		{
+			name:   "open, with a countdown",
+			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
+			clock:  ResumeWindowClock{Now: before, Countdown: true},
 			want:   "Resume by Sat, Jun 20, 12:00 UTC (1d 2h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
+		},
+		{
+			name:   "open, in the reader's time zone",
+			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
+			clock:  ResumeWindowClock{Now: before, Countdown: true, Local: manila},
+			want:   "Resume by Sat, Jun 20, 20:00 local time (12:00 UTC, 1d 2h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
+		},
+		{
+			name:   "open, in a time zone on another date",
+			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpenAtMost, ResumeBy: resumeBy.Add(10 * time.Hour)},
+			clock:  ResumeWindowClock{Local: manila},
+			want:   "Resume by Sun, Jun 21, 06:00 local time at the latest (Sat 22:00 UTC) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
+		},
+		{
+			name:   "open, with a reader in UTC",
+			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
+			clock:  ResumeWindowClock{Local: time.UTC},
+			want:   "Resume by Sat, Jun 20, 12:00 UTC to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
 		},
 		{
 			name:   "open at most",
@@ -43,12 +68,18 @@ func TestReadResumeWindow(t *testing.T) {
 		{
 			name:   "past its deadline",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
-			now:    resumeBy.Add(time.Minute),
+			clock:  ResumeWindowClock{Now: resumeBy.Add(time.Minute)},
 			want:   "It can no longer resume. Its checkpoint expired at Sat, Jun 20, 12:00 UTC, so starting it again begins the row copy over.",
+		},
+		{
+			name:   "past its deadline, in the reader's time zone",
+			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
+			clock:  ResumeWindowClock{Now: resumeBy.Add(time.Minute), Countdown: true, Local: manila},
+			want:   "It can no longer resume. Its checkpoint expired at Sat, Jun 20, 20:00 local time (12:00 UTC), so starting it again begins the row copy over.",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, ReadResumeWindow(tc.window, tc.now).Text())
+			assert.Equal(t, tc.want, ReadResumeWindow(tc.window, tc.clock).Text())
 		})
 	}
 }

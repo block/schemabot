@@ -1851,11 +1851,13 @@ const pausedStartLabel = "Paused — to resume from where it stopped:"
 // writeStoppedFooter writes a stopped apply's footer: the freeze that stopped
 // it, then the start command introduced by how long the apply can wait and
 // still resume. The comment is not updated while the apply stays stopped, so
-// the deadline is given as a time rather than a countdown that would go stale.
+// the deadline is given as a time rather than a countdown that would go stale,
+// and in UTC, since its readers share no time zone. A comment drawn after the
+// deadline says the checkpoint expired.
 func writeStoppedFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	writeStoppedByFreeze(sb, data.StoppedByFreeze)
 	command := AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant)
-	note := presentation.ReadResumeWindow(data.ResumeWindow, time.Time{})
+	note := presentation.ReadResumeWindow(data.ResumeWindow, presentation.ResumeWindowClock{Now: NowFunc()})
 	if note.IsZero() {
 		writeMemberFooterAction(sb, data, pausedStartLabel, command)
 		return

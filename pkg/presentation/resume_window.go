@@ -1,6 +1,7 @@
 package presentation
 
 import (
+	"strings"
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -35,39 +36,64 @@ func (n ResumeWindowNote) Text() string {
 // has expired.
 const startsOver = "starting it again begins the row copy over."
 
+// ResumeWindowClock is what a surface knows about when and where it is read.
+type ResumeWindowClock struct {
+	// Now is when the surface is drawn: a deadline at or before it reads as
+	// expired. The zero time skips that check.
+	Now time.Time
+	// Countdown adds the time left. Only a surface drawn again while the change
+	// waits sets it: the CLI. The PR comment is not updated while the change is
+	// stopped, so a countdown in it would go stale.
+	Countdown bool
+	// Local is the reader's time zone. When set and not UTC, the deadline reads
+	// in it with UTC beside it. The CLI sets it. A PR comment has many readers
+	// and no single zone, so it gives UTC alone.
+	Local *time.Location
+}
+
 // ReadResumeWindow reads a stopped schema change's window to resume into the
 // note every surface renders. It is the zero note when the engine reported no
 // window.
-//
-// now adds the time left, for a surface that is drawn again while the change
-// waits: the CLI. The PR comment passes the zero time, because it is not
-// updated while the change is stopped, so a countdown in it would go stale.
-func ReadResumeWindow(w apitypes.ResumeWindow, now time.Time) ResumeWindowNote {
-	if ResumeWindowHasClosed(w, now) {
+func ReadResumeWindow(w apitypes.ResumeWindow, clock ResumeWindowClock) ResumeWindowNote {
+	if ResumeWindowHasClosed(w, clock.Now) {
 		note := ResumeWindowNote{Lead: "It can no longer resume.", Before: " ", LinkText: "Its checkpoint expired"}
 		if w.ResumeBy.IsZero() {
 			note.After = ", so " + startsOver
 		} else {
-			note.After = " at " + ui.FormatUTCDeadline(w.ResumeBy) + ", so " + startsOver
+			deadline, utc := ui.FormatDeadline(w.ResumeBy, clock.Local)
+			note.After = " at " + deadline + aside(utc) + ", so " + startsOver
 		}
 		return note
 	}
 	if w.ResumeBy.IsZero() {
 		return ResumeWindowNote{}
 	}
-	lead := "Resume by " + ui.FormatUTCDeadline(w.ResumeBy)
+	deadline, utc := ui.FormatDeadline(w.ResumeBy, clock.Local)
+	lead := "Resume by " + deadline
 	if w.State == apitypes.ResumeWindowOpenAtMost {
 		lead += " at the latest"
 	}
-	if !now.IsZero() {
-		lead += " (" + ui.FormatHumanDuration(w.ResumeBy.Sub(now)) + " left)"
+	var asides []string
+	if utc != "" {
+		asides = append(asides, utc)
+	}
+	if clock.Countdown && !clock.Now.IsZero() {
+		asides = append(asides, ui.FormatHumanDuration(w.ResumeBy.Sub(clock.Now))+" left")
 	}
 	return ResumeWindowNote{
-		Lead:     lead,
+		Lead:     lead + aside(strings.Join(asides, ", ")),
 		Before:   " to pick up where it stopped. After that, ",
 		LinkText: "its checkpoint expires",
 		After:    " and the row copy starts over.",
 	}
+}
+
+// aside wraps text in parentheses after a space, or is empty for no text.
+func aside(text string) string {
+	if text == "" {
+		return ""
+	}
+	return " (" + text + ")"
 }
 
 // ResumeWindowHasClosed reports whether starting the stopped schema change

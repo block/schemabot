@@ -28,12 +28,13 @@ func StoppedResumeWindow(applyState, applyID string, metadata map[string]string)
 
 // FormatResumeWindow is what the CLI says about a stopped apply's window to
 // resume: presentation.ReadResumeWindow, the note the PR comment shows, with
-// the deadline in bold, the checkpoint linked to its docs, and the time left,
-// since the CLI reads the current time on every draw. Where the terminal takes
+// the deadline in bold and in the reader's own time zone with UTC beside it,
+// the checkpoint linked to its docs, and the time left, since the CLI reads the
+// current time on every draw. Where the terminal takes
 // no hyperlinks the docs URL follows the checkpoint in parentheses, so the
 // sentence still reads whole. It is empty when the engine reported no window.
 func FormatResumeWindow(w apitypes.ResumeWindow) string {
-	n := presentation.ReadResumeWindow(w, nowFunc())
+	n := presentation.ReadResumeWindow(w, presentation.ResumeWindowClock{Now: nowFunc(), Countdown: true, Local: ui.LocalZone()})
 	if n.IsZero() {
 		return ""
 	}

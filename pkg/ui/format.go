@@ -351,6 +351,29 @@ func FormatUTCDeadline(t time.Time) string {
 	return t.UTC().Format("Mon, Jan 2, 15:04 UTC")
 }
 
+// LocalZone is the reader's time zone, for a surface such as the CLI that runs
+// where its reader is. Override in previews and tests for deterministic output.
+var LocalZone = func() *time.Location { return time.Local }
+
+// FormatDeadline formats a deadline days away. In UTC it is FormatUTCDeadline
+// alone. In another zone it reads in that zone, such as "Fri, Jan 16, 06:30
+// local time", and utc carries the same moment in UTC for the reader to set
+// beside it: "22:30 UTC", or "Thu 22:30 UTC" when the UTC date differs.
+func FormatDeadline(t time.Time, local *time.Location) (deadline, utc string) {
+	if local == nil {
+		return FormatUTCDeadline(t), ""
+	}
+	in := t.In(local)
+	if _, offset := in.Zone(); offset == 0 {
+		return FormatUTCDeadline(t), ""
+	}
+	deadline = in.Format("Mon, Jan 2, 15:04") + " local time"
+	if in.YearDay() == t.UTC().YearDay() {
+		return deadline, t.UTC().Format("15:04 UTC")
+	}
+	return deadline, t.UTC().Format("Mon 15:04 UTC")
+}
+
 // FormatTimeAgo formats a time as a relative string like "5 minutes ago".
 func FormatTimeAgo(t time.Time) string {
 	d := NowFunc().Sub(t)
