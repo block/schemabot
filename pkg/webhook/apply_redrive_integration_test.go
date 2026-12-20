@@ -1112,10 +1112,11 @@ func TestE2EApplyRedriveOfARecordWithNoCommentKindAsksForConfirmation(t *testing
 // An attempt stops after it marked the post of a pending confirmation whose
 // comment disclosed an unfinished copy the apply discards. Storage does not
 // keep that disclosure, so the re-drive posts no comment that would omit it:
-// it releases the pin and answers that the plan is out of date. The record
+// it withdraws the pin, keeps the PR's lock, and answers that the plan is out
+// of date. The record
 // stays, so no later attempt plans from the top and runs the apply
 // automatically with nobody asked.
-func TestE2EApplyRedriveWithADisclosedCopyReleasesThePin(t *testing.T) {
+func TestE2EApplyRedriveWithADisclosedCopyWithdrawsThePin(t *testing.T) {
 	f := newApplyRedriveFixture(t, "webhook_apply_redrive_copies")
 	f.pause(t)
 	f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
@@ -1133,7 +1134,7 @@ func TestE2EApplyRedriveWithADisclosedCopyReleasesThePin(t *testing.T) {
 	body := awaitCommentContaining(t, f.result, "no longer the pending confirmation")
 	assert.Contains(t, body, f.outOfDateMessage())
 	assert.Zero(t, f.pendingConfirmations(), "no comment is posted that omits the discarded copy")
-	assert.Nil(t, f.lock(t), "the pin is released rather than left for a confirmation nobody was shown")
+	requireLockKeptWithNoPin(t, f.lock(t), "the pin is withdrawn rather than left for a confirmation nobody was shown")
 	assert.NotNil(t, f.progress(t), "the recorded plan stays, so a later attempt answers out of date rather than planning again")
 }
 
