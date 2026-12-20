@@ -45,7 +45,7 @@ func (s *Service) handleLivez(w http.ResponseWriter, _ *http.Request) {
 // secret names, cloud account identifiers, and database hosts, so the answer is
 // this fixed line and the cause goes to the server log.
 const ternHealthClientUnavailableMessage = "SchemaBot could not build a client for this deployment's schema change engine. " +
-	"Whoever runs SchemaBot can find the cause in the server log."
+	"The cause is in the SchemaBot server log."
 
 // handleTernHealth reports whether the schema change engine behind one
 // deployment and environment answers. It backs unauthenticated health probes,

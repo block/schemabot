@@ -21,5 +21,5 @@ package tern
 // refusal is clamped to one line on the CLI and the pull request, and the
 // clamp must cut the explanation rather than what to do.
 const ApplySizeRemedy = "This release of SchemaBot has no setting that raises the limit, so these schema changes cannot be applied until a release raises it. " +
-	"Tell whoever runs SchemaBot that this database has outgrown the limit. " +
+	"Open an issue on SchemaBot saying this database has outgrown the limit. " +
 	"Every apply carries the schema files of every namespace it plans, not only the ones that changed."

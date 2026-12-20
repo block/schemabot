@@ -67,7 +67,7 @@ func TestExecutePlan_RefusesPlanWhoseApplyRequestIsOverTheLimit(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf(
 			"An apply of this plan would be refused: its schema files and changes come to %d bytes, and the data plane accepts at most %d bytes per apply request, %d of them kept for what the apply adds when it is sent. "+
 				"This release of SchemaBot has no setting that raises the limit, so these schema changes cannot be applied until a release raises it. "+
-				"Tell whoever runs SchemaBot that this database has outgrown the limit. "+
+				"Open an issue on SchemaBot saying this database has outgrown the limit. "+
 				"Every apply carries the schema files of every namespace it plans, not only the ones that changed.",
 			size, fits-1, tern.ApplyDispatchReserveBytes), text, "the refusal ends in the remedy")
 		refusal, refused := schemaRefusalText(err)
@@ -164,7 +164,7 @@ func TestPlanDeploymentDiffs_MemberSizeRefusalDetailKeepsItsNextStep(t *testing.
 	require.Error(t, results[1].Err)
 	detail, ok := MemberRefusalDetail(results[1].Err)
 	require.True(t, ok)
-	assert.Contains(t, detail, "Tell whoever runs SchemaBot that this database has outgrown the limit.")
+	assert.Contains(t, detail, "Open an issue on SchemaBot saying this database has outgrown the limit.")
 }
 
 // A member whose live schema already matches the desired one has no change to

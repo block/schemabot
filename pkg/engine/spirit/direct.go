@@ -231,7 +231,7 @@ const blockedSizeUnknownReason = ". Direct execution is on, but SchemaBot could 
 // blockedPolicyDisabledReason is the mode-reason suffix when the policy turns
 // direct execution off, which leaves the engine's refusal standing. It names
 // the setting that would run the statement as native MySQL DDL.
-const blockedPolicyDisabledReason = ". Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."
+const blockedPolicyDisabledReason = ". Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again."
 
 // blockedSizeLimitReason is the mode-reason suffix of a statement on a table
 // above the policy's bound: the configured limit, then the setting that admits

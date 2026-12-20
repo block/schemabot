@@ -297,7 +297,7 @@ func writeUnsafeChangesRejection(sb *strings.Builder, data PlanCommentData, reje
 // apply whose plan contains statements that the schema change engine refuses.
 // Unlike unsafe changes there is no opt-in flag that lets a refused statement
 // through, so the comment carries no retry instructions — the guidance is to
-// rewrite the change or contact the operators.
+// rewrite the change.
 func RenderBlockedChangesApplyRejected(data PlanCommentData) string {
 	return renderBlockedChangesRejected(data, blockedApplyRejection)
 }
@@ -332,7 +332,7 @@ var (
 	blockedRollbackRejection = blockedRejection{
 		title:    "Schema Rollback Plan",
 		heading:  "Rollback rejected",
-		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made.",
 		rollback: true,
 	}
 )
@@ -881,7 +881,7 @@ func RenderBaseSchemaFreshnessRejection(data BaseSchemaFreshnessRejectionData) s
 	switch {
 	case data.VerificationError:
 		sb.WriteString("SchemaBot could not verify whether this PR includes the current base branch's schema changes. The apply was rejected to avoid reverting a change that may already be on the base branch.\n\n")
-		sb.WriteString("Retry the command. If verification continues to fail, contact whoever runs SchemaBot.\n")
+		sb.WriteString("Retry the command. If verification keeps failing, the cause is in the SchemaBot server log.\n")
 	case data.SharedSchemaPeer != "" && data.LinkTarget != "":
 		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, which %s, the schema of %s, reads through a symlink. That database shares a schema with this one, and this PR was compared with the older version of it.\n\n", ui.CodeSpan(data.LinkTarget), ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")

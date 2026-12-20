@@ -1406,7 +1406,7 @@ func writeWhoCanApply(sb *strings.Builder, database string, auth *ApplyAuthoriza
 	}
 	operators, others := auth.OperatorPrincipals, auth.OtherPrincipals
 	if len(operators) == 0 && len(others) == 0 {
-		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n", ui.CodeSpan(database))
+		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Name its `operator_teams` or `operator_users` in the server config.\n", ui.CodeSpan(database))
 		return
 	}
 	fmt.Fprintf(sb, "\n🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))

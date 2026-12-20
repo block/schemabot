@@ -2159,6 +2159,15 @@ onto it, and a schema file SchemaBot formats is laid out by the same formatter. 
 statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers. A surface
 with no preview in TEMPLATES.md is outside that test and relies on its own tests.
 
+### UX-15: A message names the fix, never someone else to ask
+
+Every PR comment, check summary, CLI message, and API error SchemaBot writes states its next step
+as something the reader does: the setting to change, the privilege to grant, the command to run,
+or where the cause is logged. It never hands the step to another person. The reader may be the one
+who runs SchemaBot, and for them a pointer to someone else is the dead end UX-4 rules out.
+*Enforced:* `scripts/check-terminology.sh` (`make check-terminology`), which runs on every PR and
+fails on that phrasing anywhere in the tree, TEMPLATES.md included.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned

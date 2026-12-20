@@ -209,7 +209,7 @@ templates: build ## Regenerate TEMPLATES.md from the current binary
 check-templates: build ## Fail if TEMPLATES.md is stale
 	@scripts/update-templates.sh --check
 
-check-terminology: ## Fail if "schema change" is hyphenated in prose or "cutover" is split in the docs
+check-terminology: ## Fail if "schema change" is hyphenated, "cutover" is split, or a message sends the reader to someone else
 	@scripts/check-terminology.sh
 
 check-vulnerabilities: ## Fail if the code calls into a known vulnerability

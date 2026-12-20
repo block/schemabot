@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-# Fail when "schema change" appears hyphenated in prose, or when "cutover"
-# is written as two words in the docs. The rules and their rationale live in
+# Fail when "schema change" appears hyphenated in prose, when "cutover" is
+# written as two words in the docs, or when a message sends the reader to
+# another person instead of stating the fix. The rules and their rationale live in
 # AGENTS.md (Terminology); this makes them self-maintaining instead of
 # relying on the next sweep to notice.
 #
@@ -98,4 +99,20 @@ if [ -n "$cutover_hits" ]; then
     exit 1
 fi
 
-echo 'terminology check passed: no hyphenated "schema-change" in prose, no two-word "cut over" in the docs'
+# A message names the fix itself, never another person to ask (AGENTS.md,
+# Terminology; docs/invariants.md, UX-15). Every tracked file is checked, so
+# a Go string, a test expectation, a doc, and the TEMPLATES.md preview of a
+# PR comment are held alike. The pattern matches handing the step to whoever
+# runs SchemaBot, and asking or contacting a/an/your admin or operator. "the
+# operator" is not matched, since code comments use it for the reader.
+HANDOFF_PATTERN='(^|[^a-z])(whoever (runs|operates|manages|administers|maintains|hosts) (your |the |this )?schemabot|who runs? your schemabot|(ask|contact) (a|an|your) ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|(tell|contact) your ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|contact the ([a-z]+ )?(admin|administrator|operator|maintainer)s?([^a-z]|$))'
+handoff_hits=$(tolerate_no_match git grep -n -I -i -E "$HANDOFF_PATTERN" -- . ':!scripts/check-terminology.sh' \
+    | perl -ne 'print unless /^AGENTS\.md:(\d+):/ && $1 >= $ENV{terminology_start} && $1 < $ENV{terminology_end}')
+
+if [ -n "$handoff_hits" ]; then
+    echo "$handoff_hits"
+    echo 'error: state the fix itself instead of sending the reader to another person (see AGENTS.md, Terminology, and docs/invariants.md, UX-15)' >&2
+    exit 1
+fi
+
+echo 'terminology check passed: no hyphenated "schema-change" in prose, no two-word "cut over" in the docs, no message that sends the reader to someone else'

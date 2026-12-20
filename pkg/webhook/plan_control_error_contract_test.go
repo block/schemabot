@@ -438,7 +438,7 @@ func TestSchemaFileCheckOnAServerWithNoStorageAsksForSetup(t *testing.T) {
 		"any command": userFacingError(err),
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, "This SchemaBot server has no storage configured, so it cannot run this command. Ask a SchemaBot operator to configure its storage.", got)
+			assert.Equal(t, "This SchemaBot server has no storage configured, so it cannot run this command. Configure its `storage` in the server config, then run the command again.", got)
 			assert.NotContains(t, got, planControlRetryLine)
 			assert.NotContains(t, got, err.Error())
 		})
