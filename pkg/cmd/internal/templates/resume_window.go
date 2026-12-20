@@ -3,6 +3,7 @@ package templates
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
@@ -30,19 +31,20 @@ func StoppedResumeWindow(applyState, applyID string, metadata map[string]string)
 // resume: presentation.ReadResumeWindow, the note the PR comment shows, with
 // the deadline in bold and in the reader's own time zone with UTC beside it,
 // the checkpoint linked to its docs, and the time left, since the CLI reads the
-// current time on every draw. Where the terminal takes
-// no hyperlinks the docs URL follows the checkpoint in parentheses, so the
-// sentence still reads whole. It is empty when the engine reported no window.
+// current time on every draw. Where the terminal takes no hyperlinks the
+// sentence stands alone and the docs follow on a line of their own, as
+// DocsLine draws them under a throttled table. It is empty when the engine
+// reported no window.
 func FormatResumeWindow(w apitypes.ResumeWindow) string {
 	n := presentation.ReadResumeWindow(w, presentation.ResumeWindowClock{Now: nowFunc(), Countdown: true, Local: ui.LocalZone()})
 	if n.IsZero() {
 		return ""
 	}
-	link := ANSIBlue() + n.LinkText + " (" + ui.ResumeWindowDocURL + ")" + ANSIReset()
-	if ui.Hyperlinks {
-		link = ANSIBlue() + ui.Link(n.LinkText, ui.ResumeWindowDocURL) + ANSIReset()
+	lead := ANSIBold() + n.Lead + ANSIReset() + n.Before
+	if !ui.Hyperlinks {
+		return lead + n.LinkText + n.After + "\n" + DocsLine(ui.ResumeWindowDocURL)
 	}
-	return ANSIBold() + n.Lead + ANSIReset() + n.Before + link + n.After
+	return lead + ANSIBlue() + ui.Link(n.LinkText, ui.ResumeWindowDocURL) + ANSIReset() + n.After
 }
 
 // RolloutResumeWindow is the window a rollout's start command is bound by:
@@ -56,20 +58,34 @@ func RolloutResumeWindow(ops []ProgressOperation) apitypes.ResumeWindow {
 	return presentation.RolloutResumeWindow(windows, nowFunc())
 }
 
-// FormatStoppedStart is the start command under a stopped apply, introduced
-// by its window to resume when the engine reported one, and by the plain
-// resume label otherwise.
-func FormatStoppedStart(w apitypes.ResumeWindow, command string) string {
+// StoppedCanStart reports whether a stopped apply can still be started. Once
+// its checkpoint has expired SchemaBot refuses the start, so the CLI offers no
+// start command and its window says to start a new apply instead.
+func StoppedCanStart(w apitypes.ResumeWindow) bool {
+	return !presentation.ResumeWindowHasClosed(w, nowFunc())
+}
+
+// FormatStoppedStart is the start command under a stopped apply, introduced by
+// its window to resume when the engine reported one, and by the plain resume
+// label otherwise. After the checkpoint expired it is the window alone.
+func FormatStoppedStart(w apitypes.ResumeWindow, applyID, environment string) string {
+	command := ControlCommand("start", applyID, environment)
 	window := FormatResumeWindow(w)
 	if window == "" {
 		return FormatStoppedStartCommand(false, command)
 	}
+	// The caller indents the window's first line; its docs line, when the
+	// terminal takes no hyperlinks, gets the same indent here.
+	window = strings.ReplaceAll(window, "\n", "\n  ")
+	if !StoppedCanStart(w) {
+		return window + "\n"
+	}
 	return window + "\n" + FormatStoppedStartCommand(true, command)
 }
 
-// FormatStoppedStartCommand is the start command under a stopped apply. Below
-// a window to resume it stands alone, since the window's sentence introduces
-// it. Without one it takes the plain resume label.
+// FormatStoppedStartCommand is the command under a stopped apply. Below a
+// window to resume it stands alone, since the window's sentence introduces it.
+// Without one it takes the plain resume label.
 func FormatStoppedStartCommand(belowWindow bool, command string) string {
 	if !belowWindow {
 		return FormatNextCommand(ResumeLabel, command)
@@ -85,11 +101,10 @@ func writeStoppedStart(data ProgressData) {
 	if !state.IsState(data.State, state.Apply.Stopped) || data.ApplyID == "" {
 		return
 	}
-	command := ControlCommand("start", data.ApplyID, data.Environment)
-	window := FormatResumeWindow(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata))
-	if window == "" {
-		fmt.Printf("\n%s", FormatStoppedStartCommand(false, command))
+	w := StoppedResumeWindow(data.State, data.ApplyID, data.Metadata)
+	if FormatResumeWindow(w) == "" {
+		fmt.Printf("\n%s", FormatStoppedStart(w, data.ApplyID, data.Environment))
 		return
 	}
-	fmt.Printf("\n  %s\n%s", window, FormatStoppedStartCommand(true, command))
+	fmt.Printf("\n  %s", FormatStoppedStart(w, data.ApplyID, data.Environment))
 }

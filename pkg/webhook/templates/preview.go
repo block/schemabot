@@ -2180,6 +2180,19 @@ func PreviewCommentStoppedAfterStartResumed() string {
 	})
 }
 
+// PreviewCommentStartCheckpointExpired renders the reply to a start on a
+// stopped schema change whose checkpoint expired: SchemaBot refuses the start
+// and names the new apply that begins the row copy over.
+func PreviewCommentStartCheckpointExpired() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-03-23 09:00:00",
+		Environment: "staging",
+		CommandName: action.Start,
+		ErrorDetail: presentation.CheckpointExpiredRefusal(previewResumeBy, "Start a new apply with `schemabot apply -e staging`."),
+	})
+}
+
 // PreviewCommentMissingEnv renders the "missing -e flag" error comment.
 func PreviewCommentMissingEnv() string {
 	return RenderMissingEnv(action.Plan)
@@ -3939,8 +3952,8 @@ func PreviewCommentApplyStopped() string {
 var previewResumeBy = time.Date(2026, 3, 22, 14, 19, 0, 0, time.UTC)
 
 // PreviewCommentApplyStoppedWindowClosed renders the stopped comment of an
-// apply that can no longer resume from where it stopped, so the start command
-// is offered as a fresh start.
+// apply that can no longer resume from where it stopped, so it offers the
+// cancel that lets a new apply begin the row copy over.
 func PreviewCommentApplyStoppedWindowClosed() string {
 	tables := sampleApplyTables()[:2]
 	tables[0].Status = state.Task.Completed

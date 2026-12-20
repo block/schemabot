@@ -232,14 +232,16 @@ func (m WatchModel) progressSections() (string, string) {
 		if text := templates.StoppedByFreezeText(m.stoppedByFreeze, m.applyID, m.environment); text != "" {
 			f.WriteString(m.wrapToWindow("⏹️ "+text) + "\n")
 		}
-		window := templates.FormatResumeWindow(templates.StoppedResumeWindow(m.state, m.applyID, m.metadata))
+		resumeWindow := templates.StoppedResumeWindow(m.state, m.applyID, m.metadata)
+		window := templates.FormatResumeWindow(resumeWindow)
 		if window != "" {
 			f.WriteString(m.wrapToWindow(window) + "\n")
 		}
-		if m.applyID != "" {
-			f.WriteString(templates.FormatStoppedStartCommand(window != "", templates.ControlCommand("start", m.applyID, m.environment)))
-		} else {
+		switch {
+		case m.applyID == "":
 			fmt.Fprintf(&f, "Use '%s' to find the apply ID.\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
+		case templates.StoppedCanStart(resumeWindow):
+			f.WriteString(templates.FormatStoppedStartCommand(window != "", templates.ControlCommand("start", m.applyID, m.environment)))
 		}
 	case isCuttingOver:
 		// During cutover, show minimal footer - no detach/stop allowed

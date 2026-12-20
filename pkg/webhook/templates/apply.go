@@ -241,8 +241,8 @@ type ApplyStatusCommentData struct {
 
 	// ResumeWindow is how long a stopped apply can wait and still resume from
 	// where it stopped, as its engine read it when the stop took effect. The
-	// stopped footer states it, and offers the start command as a fresh start
-	// once the engine reported the window closed. Zero when the engine
+	// stopped footer states it, and offers a new apply once the window has
+	// closed, since SchemaBot refuses a start then. Zero when the engine
 	// reported none.
 	ResumeWindow apitypes.ResumeWindow
 
@@ -1860,8 +1860,8 @@ const pausedStartLabel = "Paused — to resume from where it stopped:"
 // deadline says the checkpoint expired.
 func writeStoppedFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	writeStoppedByFreeze(sb, data.StoppedByFreeze)
-	command := AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant)
 	note := presentation.ReadResumeWindow(data.ResumeWindow, presentation.ResumeWindowClock{Now: NowFunc()})
+	command := stoppedNextCommand(note, data.ApplyID, data.Environment, data.Tenant)
 	if note.IsZero() {
 		writeMemberFooterAction(sb, data, pausedStartLabel, command)
 		return
@@ -1874,6 +1874,16 @@ func writeStoppedFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		return
 	}
 	writeFooterAction(sb, line, command)
+}
+
+// stoppedNextCommand is the command under a stopped apply: start, which
+// resumes it, or a new apply once its checkpoint has expired, since SchemaBot
+// refuses the start then and the new apply takes the stopped one's copy over.
+func stoppedNextCommand(note presentation.ResumeWindowNote, applyID, environment, tenant string) string {
+	if note.Expired {
+		return TenantCommand("schemabot apply", environment, tenant)
+	}
+	return AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", applyID, environment), tenant)
 }
 
 // resumeWindowMarkdown renders a stopped apply's window to resume as one

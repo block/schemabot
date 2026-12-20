@@ -45,7 +45,7 @@ func TestResumeWindowReadsTheSameOnEverySurface(t *testing.T) {
 
 	pr, cli := render(progress(state.Apply.Stopped))
 	assert.Contains(t, pr, "**Resume by Sat, Jun 20, 12:00 UTC at the latest** to pick up where it stopped. After that, [its checkpoint expires]("+ui.ResumeWindowDocURL+") and the row copy starts over.\n```\nschemabot start apply-a1b2c3d4e5f6 -e staging\n```")
-	assert.Contains(t, cli, "Resume by Sat, Jun 20, 20:00 local time at the latest (12:00 UTC, 1d 2h left) to pick up where it stopped. After that, its checkpoint expires ("+ui.ResumeWindowDocURL+") and the row copy starts over.")
+	assert.Contains(t, cli, "Resume by Sat, Jun 20, 20:00 local time at the latest (12:00 UTC, 1d 2h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.\n  📖 Docs: "+ui.ResumeWindowDocURL+"\n  schemabot start apply-a1b2c3d4e5f6 -e staging")
 
 	pr, cli = render(progress(state.Apply.Running))
 	assert.False(t, strings.Contains(pr, "Resume by"), "a running apply shows no window on the PR comment")
@@ -54,12 +54,13 @@ func TestResumeWindowReadsTheSameOnEverySurface(t *testing.T) {
 	closed := progress(state.Apply.Stopped)
 	closed.Metadata = apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}.Metadata()
 	pr, cli = render(closed)
-	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+"), so starting it again begins the row copy over.\n```\nschemabot start apply-a1b2c3d4e5f6 -e staging\n```")
-	assert.Contains(t, cli, "It can no longer resume. Its checkpoint expired ("+ui.ResumeWindowDocURL+"), so starting it again begins the row copy over.")
+	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+"). Start a new apply to begin the row copy over.\n```\nschemabot apply -e staging\n```")
+	assert.Contains(t, cli, "It can no longer resume. Its checkpoint expired. Start a new apply to begin the row copy over.\n  📖 Docs: "+ui.ResumeWindowDocURL)
+	assert.NotContains(t, cli, "start apply-a1b2c3d4e5f6", "the terminal offers no start once the checkpoint expired")
 
 	webhooktemplates.NowFunc = func() time.Time { return window.ResumeBy.Add(time.Minute) }
 	pr, _ = render(progress(state.Apply.Stopped))
-	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+") at Sat, Jun 20, 12:00 UTC, so starting it again begins the row copy over.")
+	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+") at Sat, Jun 20, 12:00 UTC. Start a new apply to begin the row copy over.")
 }
 
 // A rollout stopped on two targets starts again with one command, so both
@@ -102,5 +103,17 @@ func TestRolloutResumeWindowReadsTheSameOnEverySurface(t *testing.T) {
 	cli := ansiEscape.ReplaceAllString(captureStdout(t, func() { WriteProgress(ParseProgressResponse(&resp)) }), "")
 
 	assert.Contains(t, pr, "**Resume by Sat, Jun 20, 12:00 UTC** to pick up where it stopped. After that, [its checkpoint expires]("+ui.ResumeWindowDocURL+") and the row copy starts over.\n```\nschemabot start apply-a1b2c3d4e5f6 -e staging\n```")
-	assert.Contains(t, cli, "Resume by Sat, Jun 20, 12:00 UTC (1d 2h left) to pick up where it stopped. After that, its checkpoint expires ("+ui.ResumeWindowDocURL+") and the row copy starts over.\n  schemabot start apply-a1b2c3d4e5f6 -e staging")
+	assert.Contains(t, cli, "Resume by Sat, Jun 20, 12:00 UTC (1d 2h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.\n  📖 Docs: "+ui.ResumeWindowDocURL+"\n  schemabot start apply-a1b2c3d4e5f6 -e staging")
+}
+
+// A terminal that takes hyperlinks gets the checkpoint linked in the sentence
+// itself, so no docs line follows it.
+func TestResumeWindowLinksTheCheckpointWhereTheTerminalTakesHyperlinks(t *testing.T) {
+	enableHyperlinks(t)
+	link := "\x1b]8;;" + ui.ResumeWindowDocURL + "\x1b\\"
+
+	note := FormatResumeWindow(apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed})
+	assert.Contains(t, note, link+"Its checkpoint expired\x1b]8;;\x1b\\")
+	assert.NotContains(t, note, "Docs:")
+	assert.NotContains(t, note, "\n")
 }

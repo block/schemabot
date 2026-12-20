@@ -19,6 +19,10 @@ type ResumeWindowNote struct {
 	Before   string
 	LinkText string
 	After    string
+	// Expired is set once the checkpoint has expired. SchemaBot refuses a
+	// start then, so a surface offers a new apply instead, which takes the
+	// stopped change's copy over and begins it again.
+	Expired bool
 }
 
 // IsZero reports whether the engine reported no window, so a surface shows
@@ -32,9 +36,10 @@ func (n ResumeWindowNote) Text() string {
 	return n.Lead + n.Before + n.LinkText + n.After
 }
 
-// startsOver is what starting a stopped schema change does once its checkpoint
-// has expired.
-const startsOver = "starting it again begins the row copy over."
+// StartANewApply is the next step for a stopped schema change whose checkpoint
+// expired. SchemaBot refuses to start it again, and a new apply takes over its
+// copy, which the engine begins over.
+const StartANewApply = "Start a new apply to begin the row copy over."
 
 // ResumeWindowClock is what a surface knows about when and where it is read.
 type ResumeWindowClock struct {
@@ -56,13 +61,12 @@ type ResumeWindowClock struct {
 // window.
 func ReadResumeWindow(w apitypes.ResumeWindow, clock ResumeWindowClock) ResumeWindowNote {
 	if ResumeWindowHasClosed(w, clock.Now) {
-		note := ResumeWindowNote{Lead: "It can no longer resume.", Before: " ", LinkText: "Its checkpoint expired"}
-		if w.ResumeBy.IsZero() {
-			note.After = ", so " + startsOver
-		} else {
+		note := ResumeWindowNote{Lead: "It can no longer resume.", Before: " ", LinkText: "Its checkpoint expired", Expired: true}
+		if !w.ResumeBy.IsZero() {
 			deadline, utc := ui.FormatDeadline(w.ResumeBy, clock.Local)
-			note.After = " at " + deadline + aside(utc) + ", so " + startsOver
+			note.After = " at " + deadline + aside(utc)
 		}
+		note.After += ". " + StartANewApply
 		return note
 	}
 	if w.ResumeBy.IsZero() {
@@ -146,4 +150,17 @@ func before(a, b time.Time) bool {
 		return !a.IsZero()
 	}
 	return !a.IsZero() && a.Before(b)
+}
+
+// CheckpointExpiredRefusal is the answer to a start refused because the
+// stopped schema change's checkpoint expired at expiredAt, which is zero when
+// the engine read it as expired when the stop took effect. The start would
+// begin the row copy over, which is a new apply's work. next is the sentence
+// that tells the reader to start one, in the surface's own words.
+func CheckpointExpiredRefusal(expiredAt time.Time, next string) string {
+	expired := "Its checkpoint expired"
+	if !expiredAt.IsZero() {
+		expired += " at " + ui.FormatUTCDeadline(expiredAt)
+	}
+	return "It can no longer resume. " + expired + ". " + next
 }

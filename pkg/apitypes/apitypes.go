@@ -127,6 +127,7 @@ const (
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
 	ErrCodeAlreadyFinished         = "already_finished"          // Stop or cancel refused: the schema change already finished, so the command has nothing to act on
 	ErrCodeStoppedAfterStart       = "stopped_after_start"       // Start refused: a stop sent after it keeps the schema change stopped; send a new start to resume it
+	ErrCodeCheckpointExpired       = "checkpoint_expired"        // Start refused: the stopped schema change's checkpoint expired. Start a new apply, which begins the row copy over
 	ErrCodeStopUnsupportedCancel   = "stop_unsupported_cancel"   // Stop refused: the engine can't pause this schema change; cancel ends it
 	ErrCodeStopUnsupportedFinishes = "stop_unsupported_finishes" // Stop refused: the engine can't pause this schema change, which finishes on its own; follow its progress
 	ErrCodeStopUnsupported         = "stop_unsupported"          // Stop refused: the engine can't pause this schema change; cancel ends it, and progress follows it if it finishes on its own
@@ -182,6 +183,7 @@ var authoredErrorCodes = map[string]bool{
 	ErrCodeRateLimited:             true,
 	ErrCodeAlreadyFinished:         true,
 	ErrCodeStoppedAfterStart:       true,
+	ErrCodeCheckpointExpired:       true,
 	ErrCodeStopUnsupportedCancel:   true,
 	ErrCodeStopUnsupportedFinishes: true,
 	ErrCodeStopUnsupported:         true,

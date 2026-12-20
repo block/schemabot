@@ -320,6 +320,10 @@ func (h *Handler) answerControlExecuteError(ctx context.Context, repo string, pr
 		}
 		return true, wrapped
 	}
+	if expired, ok := errors.AsType[*api.CheckpointExpiredError](err); ok {
+		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, checkpointExpiredMessage(expired, result.Environment, h.deploymentTenant()))
+		return false, nil
+	}
 	if api.ControlOperationErrorCode(err) == apitypes.ErrCodeStoppedAfterStart {
 		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, h.stoppedAfterStartReply(ctx, repo, pr, result))
 		return false, nil

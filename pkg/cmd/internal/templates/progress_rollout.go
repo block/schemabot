@@ -827,7 +827,7 @@ func FormatRolloutFooter(v RolloutView) string {
 	case presentation.NextActionCutover:
 		b.WriteString(FormatNextCutover(v))
 	case presentation.NextActionResume:
-		b.WriteString(FormatStoppedStart(v.ResumeWindow, applyCommand("start")))
+		b.WriteString(FormatStoppedStart(v.ResumeWindow, v.ApplyID, v.Environment))
 	case presentation.NextActionReviewFailure:
 		// A failed apply is recovered by a fresh apply, which resumes from
 		// where this one stopped. Progress is read by apply ID and does not
