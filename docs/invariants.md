@@ -2147,6 +2147,18 @@ and the list reads each copy's expiry (`pkg/api/pending_drops_handlers.go`), `ui
 which both surfaces print it with, and `TestPendingDropExpiryReadsTheSameOnEverySurface` in
 `pkg/cmd/internal/templates`.
 
+### UX-14: A statement reads the same on every surface
+
+Every statement SchemaBot shows a person, in a PR comment, a check summary or the CLI, is rendered
+by the one display formatter for its database's dialect, so the same statement reads the same
+wherever it appears. A surface never prints a parser's canonical text or the plan's raw SQL in its
+place. Output with room for one line only, such as a log line, collapses the formatted statement
+onto it, and a schema file SchemaBot formats is laid out by the same formatter. *Enforced:*
+`FormatDDLForDialect` in `pkg/ddl/format.go`, whose layout `FormatSchemaFileForDialect` shares, and
+`TestPreviewedStatementsReadAsTheSharedFormatterRendersThem` in `pkg/webhook/templates`, over every
+statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers. A surface
+with no preview in TEMPLATES.md is outside that test and relies on its own tests.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned
@@ -2601,8 +2613,8 @@ source policy (`pkg/webhook/schema_source_policy.go`).
 
 An API route not classified as a read is treated as a write. Planning counts as a write, since it
 stages a change. A target that cannot be resolved never authorizes. A configured grant that could
-never match any request is a startup error rather than silent dead config. An operator whose grant
-is limited to some environments is denied, and nothing is written, for work outside them, including
+never match any request is a startup error rather than silent dead config. A caller whose grant
+is limited to some databases, environments or commands is denied, and nothing is written, for work outside them, including
 when the request names a granted environment for work stored in another. And a new mutating
 endpoint cannot ship without a test proving it denies unauthorized callers. *Enforced:* the tier
 classification (`pkg/auth/tiers.go`), with structural sweep tests over the route table
@@ -2622,12 +2634,14 @@ control action is attributed to the verified caller rather than to any client-su
 string. A client-supplied string never proves ownership either: a scoped operator releases a lock
 only when its recorded verified acquirer shared one of the operator's groups for that database, a
 scoped operator never takes a lock without one, and a lock with no recorded acquirer is released
-only under a deployment-wide grant. *Enforced:* the
+only under a deployment-wide grant. A grant limited to the control commands never admits a caller
+whose identity is not verified. *Enforced:* the
 trust-anchor config, which refuses to start without one, and identity-precedence rules in the auth
 layer (`pkg/auth`); the scoped lock release and re-acquire in `pkg/api/lock_handlers.go`, the release
 pinned to the lock row it checked, or to the row the caller named when it sends one, and the
 re-acquire told which row its acquire created (`ReleaseByID`, `ReleaseByIDIfUnused`, `ForceReleaseByID` and `Acquire` in
-`pkg/storage/internal/sqlstore/locks.go`).
+`pkg/storage/internal/sqlstore/locks.go`); the control grant in `AuthorizeDirectControl`
+(`pkg/api/direct_write_authorization.go`).
 
 ### AZ-4: Applying takes an authorized actor
 

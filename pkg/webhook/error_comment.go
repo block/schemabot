@@ -97,15 +97,20 @@ func (h *Handler) commandErrorBody(commandName, environment, requestedBy, errorD
 }
 
 // postChangeGateRefusal posts a change gate's answer to a PR command, for an
-// err that isChangeGateError accepts. A freeze refusal gets its own comment,
-// which SchemaBot writes itself: what is frozen, until when and why, and what
-// the commenter can do next. A gate that could not decide posts its fixed
-// message as a command error. It reports whether that comment landed, for a
-// caller whose own message points at it.
+// err that isChangeGateError accepts, and reports whether that comment landed,
+// for a caller whose own message points at it.
 func (h *Handler) postChangeGateRefusal(
 	repo string, pr int, installationID int64,
 	commandName, environment, requestedBy string, err error,
 ) bool {
+	return h.postCommentBestEffortID(repo, pr, installationID, h.changeGateRefusalBody(commandName, environment, requestedBy, err)) != 0
+}
+
+// changeGateRefusalBody renders a change gate's answer to a PR command. A
+// freeze refusal gets its own comment, which SchemaBot writes itself: what is
+// frozen, until when and why, and what the commenter can do next. A gate that
+// could not decide answers with its fixed message as a command error.
+func (h *Handler) changeGateRefusalBody(commandName, environment, requestedBy string, err error) string {
 	if refused, ok := errors.AsType[*api.ChangeGateRefusedError](err); ok {
 		var approvers []string
 		onReason := true // the default policy
@@ -115,13 +120,13 @@ func (h *Handler) postChangeGateRefusal(
 		}
 		data := changeGateRefusalData(refused, commandName, h.deploymentTenant(), requestedBy, approvers)
 		data.OverrideOnReason = onReason
-		return h.postCommentBestEffortID(repo, pr, installationID, templates.RenderChangeGateRefusal(data)) != 0
+		return templates.RenderChangeGateRefusal(data)
 	}
 	message := "SchemaBot could not check for freezes, so this did not start. Try again."
 	if unavailable, ok := errors.AsType[*api.ChangeGateUnavailableError](err); ok {
 		message = unavailable.UserMessage()
 	}
-	return h.postCommandErrorLanded(repo, pr, installationID, commandName, environment, requestedBy, message)
+	return h.commandErrorBody(commandName, environment, requestedBy, message)
 }
 
 // deploymentEnvironmentScope returns the environments this deployment

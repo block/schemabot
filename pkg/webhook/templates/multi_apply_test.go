@@ -718,7 +718,7 @@ func TestRenderMultiDeploymentApplyComment_RolledUpTargetsDivergeByChange(t *tes
 	)
 
 	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**targets `testapp-001`, `testapp-003`**\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n")
-	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**target `testapp-002`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note`(`note`);\n```\n")
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**target `testapp-002`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note` (`note`);\n```\n")
 	assert.NotContains(t, out, "####", "lines replace the per-group headings")
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `note`"))
 	assert.Equal(t, 1, strings.Count(out, "ADD INDEX `idx_note`"))
@@ -747,7 +747,7 @@ func TestRenderMultiDeploymentApplyComment_WideTargetSubsetKeepsItsNames(t *test
 	out := renderTargets(presentation.Derive(ops), details...)
 
 	assert.Contains(t, out, "<details>\n<summary><b>9 of 10 targets</b></summary>\n\n"+strings.Join(names, ", ")+"\n\n</details>\n\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n")
-	assert.Contains(t, out, "**target `testapp-010`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note`(`note`);\n```\n")
+	assert.Contains(t, out, "**target `testapp-010`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note` (`note`);\n```\n")
 }
 
 // Rolled-up targets that run different DDL each point a cut block at the

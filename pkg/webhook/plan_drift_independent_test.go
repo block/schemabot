@@ -251,9 +251,9 @@ func TestReviewDriftComment_IndependentDisclosesDirectMember(t *testing.T) {
 
 			rollup, out := renderDriftComment(t, diffs, api.PlanIndependent)
 			require.True(t, rollup.Clean)
-			assert.Contains(t, out, "### Target `commerce/orders-002`\n\n```sql\nALTER TABLE `orders` ADD COLUMN `phone` varchar(32);\n```\n\n⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit\n- `orders`: table is 12 MiB, within the direct execution bound\n",
+			assert.Contains(t, out, "### Target `commerce/orders-002`\n\n```sql\nALTER TABLE `orders` ADD COLUMN `phone` varchar(32);\n```\n\n⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit\n- `orders`: table is 12 MiB, within the direct execution bound\n",
 				"the direct change is disclosed under the target and DDL that carry it")
-			assert.Equal(t, 1, strings.Count(out, "**Direct execution**"), "the target that runs nothing directly carries no disclosure")
+			assert.Equal(t, 1, strings.Count(out, "[Direct execution]("), "the target that runs nothing directly carries no disclosure")
 		})
 	}
 }

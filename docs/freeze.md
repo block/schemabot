@@ -89,6 +89,10 @@ $ schemabot freeze -e production --planned --reason "Launch week code freeze" \
    Running applies: continue
 ```
 
+The heading says where the freeze stands: `in effect`, `lifted`, `cancelled`,
+or `ended` for a planned freeze whose window has passed. A planned freeze that
+has not started yet reads `(planned)` alone.
+
 `freeze list` shows the freezes in effect, the scheduled ones, and the ones
 that recently ended. Each freeze is listed once, under its current state. `-e`
 narrows it to one environment:
@@ -352,7 +356,8 @@ example:
 }
 ```
 
-The response has `"in_effect": false` until the freeze starts.
+The response has `"in_effect": false` until the freeze starts. Once its
+window passes, the response has `"ended": true`.
 
 ### List and lift
 

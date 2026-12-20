@@ -58,6 +58,17 @@ func runRolloutCommandWithFiles(t *testing.T, svc *api.Service, dbName, command 
 // state of another pull request, or sets how the fake GitHub answers.
 func runRolloutWebhookWithFiles(t *testing.T, svc *api.Service, dbName string, req *http.Request, files map[string]string, register ...func(*http.ServeMux, *planFlowResult)) *planFlowResult {
 	t.Helper()
+	h, result := newRolloutHandler(t, svc, dbName, files, register...)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	return result
+}
+
+// newRolloutHandler is the handler runRolloutWebhookWithFiles sends its
+// request to, for a test that drives a command's core itself.
+func newRolloutHandler(t *testing.T, svc *api.Service, dbName string, files map[string]string, register ...func(*http.ServeMux, *planFlowResult)) (*Handler, *planFlowResult) {
+	t.Helper()
 
 	mux, client := newFakeGitHub(t)
 
@@ -69,11 +80,7 @@ func runRolloutWebhookWithFiles(t *testing.T, svc *api.Service, dbName string, r
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	h := NewHandler(svc, &fakeClientFactory{client: ghclient.NewInstallationClient(client, logger)}, nil, logger, WithInsecureSkipSignatureVerification())
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
-	return result
+	return h, result
 }
 
 // awaitRolloutApply waits for the command to create an apply on the rollout
@@ -312,7 +319,7 @@ func TestE2EApplyRunsAnotherTargetsDisclosedDirectChange(t *testing.T) {
 	runRolloutCommandWithFiles(t, svc, dbName, "schemabot plan -e "+driftEnv, files)
 
 	apply := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv+" --allow-unsafe", files)
-	body := awaitCommentContaining(t, apply, "**Direct execution**")
+	body := awaitCommentContaining(t, apply, "[Direct execution](")
 	assert.Contains(t, body, " · rolling out to both targets\n", "the direct change is disclosed on the plan every target runs")
 
 	created := awaitRolloutApply(t, svc, dbName, apply)
@@ -438,7 +445,7 @@ func TestE2EApplyKeepsDeferCutoverForAnotherTargetsCutover(t *testing.T) {
 	files := map[string]string{"users.sql": usersWithTenantIndexSchema}
 
 	plan := runRolloutCommandWithFiles(t, svc, dbName, "schemabot plan -e "+driftEnv, files)
-	planBody := awaitCommentContaining(t, plan, "**Direct execution**")
+	planBody := awaitCommentContaining(t, plan, "[Direct execution](")
 	assert.Contains(t, planBody, "idx_tenant", "the comment shows us's index")
 
 	apply := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv+" --allow-unsafe --defer-cutover", files)

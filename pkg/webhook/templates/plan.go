@@ -123,6 +123,20 @@ type UnsafeChangeData struct {
 	// VSchemaNamespace names the namespace whose VSchema this change alters.
 	// Empty for a change to a table.
 	VSchemaNamespace string
+	// Namespace is the namespace whose plan carries this change. Empty when
+	// unknown.
+	Namespace string
+	// Namespaces names every namespace whose plan carries this same change,
+	// once FoldUnsafeNamespaces merged their copies, so a change a database
+	// runs in each of its schemas is listed once.
+	Namespaces []string
+	// TotalNamespaces is how many namespaces the plan changes, so the line
+	// reads "in all 8 schemas" or "in 3 of 8 schemas". Zero when the plan
+	// changes one namespace, whose name the line leaves out.
+	TotalNamespaces int
+	// NamespaceNoun is what the plan calls its namespaces, set with
+	// TotalNamespaces.
+	NamespaceNoun presentation.Noun
 }
 
 // NamespaceNounFor is what a plan calls its namespaces: the schemas of a
@@ -132,6 +146,32 @@ func NamespaceNounFor(isMySQL bool, databaseType string) presentation.Noun {
 		return presentation.SchemaNoun
 	}
 	return presentation.NamespaceNounFor(databaseType)
+}
+
+// FoldUnsafeNamespaces merges the unsafe changes that differ only in their
+// namespace into one change naming each namespace that carries it. total is
+// how many namespaces the plan changes; when it is one or fewer, no line
+// names a namespace and the changes are returned as they are.
+func FoldUnsafeNamespaces(changes []UnsafeChangeData, noun presentation.Noun, total int) []UnsafeChangeData {
+	if total <= 1 {
+		return changes
+	}
+	folds := presentation.FoldNamespaces(changes,
+		func(c UnsafeChangeData) string { return c.Namespace },
+		func(c UnsafeChangeData) string {
+			return fmt.Sprintf("%q %q %q %q %q %d %q %d %q", c.Table, c.Reason, c.DDL, c.ChangeType, c.Shards, c.TotalShards, c.Targets, c.TotalTargets, c.VSchemaNamespace)
+		})
+	folded := make([]UnsafeChangeData, 0, len(folds))
+	for _, fold := range folds {
+		c := fold.Item
+		if len(fold.Namespaces) > 0 {
+			c.Namespaces = fold.Namespaces
+			c.TotalNamespaces = total
+			c.NamespaceNoun = noun
+		}
+		folded = append(folded, c)
+	}
+	return folded
 }
 
 // BlockedChangeData is a planned change the engine deterministically refuses:
@@ -2802,30 +2842,30 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 		singleKeyspace = true
 	}
 
+	noun := NamespaceNounFor(data.IsMySQL, data.DatabaseType)
+	folds := foldKeyspaceChanges(data.Changes, !data.IsMySQL)
+
 	// The VSchema diff budget is per comment, not per keyspace: split it
-	// across the keyspaces that will render a diff so a multi-keyspace plan
-	// stays bounded.
+	// across the diffs that will render, one per fold of keyspaces sharing a
+	// diff, so a multi-keyspace plan stays bounded.
 	diffCount := 0
-	for _, ks := range data.Changes {
-		if ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
+	for _, fold := range folds {
+		if ks := fold.Item; ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
 			diffCount++
 		}
 	}
 	diffBudget := vschemaDiffBudget(diffCount)
-
-	for _, ks := range data.Changes {
+	total := 0
+	for _, fold := range folds {
+		total += len(fold.Namespaces)
+	}
+	for _, fold := range folds {
+		ks := fold.Item
 		hasVSchemaChanges := ks.VSchemaChanged && !data.IsMySQL
-		hasDDLChanges := len(ks.Statements) > 0 || len(ks.Shards) > 0
-		if !hasDDLChanges && !hasVSchemaChanges && !ks.Finalize {
-			continue
-		}
+		hasDDLChanges := keyspaceHasDDL(ks)
 
 		if !singleKeyspace {
-			label := "Keyspace"
-			if schemaNamespaces {
-				label = "Schema Name"
-			}
-			writeNamespaceLabel(sb, data, label, ui.CodeSpan(ks.Keyspace))
+			writeKeyspaceFoldLabel(sb, data, fold.Namespaces, presentation.NamespaceScope{Noun: noun, Total: total})
 		}
 
 		if hasVSchemaChanges {
@@ -2851,10 +2891,81 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 	}
 }
 
+// foldKeyspaceChanges folds the keyspaces whose changes render identically,
+// so a database split into many schemas that runs the same change in each
+// shows that change once, headed by the schemas it runs in, and a schema whose
+// change differs stands on its own rather than among copies of the rest.
+// Keyspaces with nothing to render are left out; vschema says whether the
+// plan renders VSchema changes. countPlanDDLBlocks folds with this too, so
+// the DDL budget is shared across exactly the blocks the comment renders.
+func foldKeyspaceChanges(changes []KeyspaceChangeData, vschema bool) []presentation.NamespaceFold[KeyspaceChangeData] {
+	var withWork []KeyspaceChangeData
+	for _, ks := range changes {
+		if keyspaceHasWork(ks, vschema) {
+			withWork = append(withWork, ks)
+		}
+	}
+	return presentation.FoldNamespaces(withWork,
+		func(ks KeyspaceChangeData) string { return ks.Keyspace },
+		keyspaceWorkKey)
+}
+
+// keyspaceHasWork reports whether a keyspace has anything to render: DDL, a
+// VSchema change when the plan renders them, or a finalize.
+func keyspaceHasWork(ks KeyspaceChangeData, vschema bool) bool {
+	if keyspaceHasDDL(ks) || ks.Finalize {
+		return true
+	}
+	return vschema && ks.VSchemaChanged
+}
+
 // keyspaceHasDDL reports whether a keyspace has DDL to render, in its own
 // statements or on any of its shards.
 func keyspaceHasDDL(ks KeyspaceChangeData) bool {
 	return len(ks.Statements) > 0 || len(ks.Shards) > 0
+}
+
+// keyspaceWorkKey is everything the comment renders for a keyspace's changes
+// except the keyspace's name: its statements, what each is labelled with,
+// its shards, and its VSchema change. Two keyspaces with the same key render
+// the same blocks. Table sizes and collation changes are left out: they
+// render in sections of their own, which name each keyspace.
+func keyspaceWorkKey(ks KeyspaceChangeData) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "statements %q\n", ks.Statements)
+	for _, sh := range ks.Shards {
+		fmt.Fprintf(&b, "shard %q %t %q\n", sh.Shard, sh.Satisfied, sh.Statements)
+	}
+	for _, stmt := range keyspaceStatements(ks) {
+		fmt.Fprintf(&b, "statement %q table %q catalog %t refused %t notes %q\n",
+			stmt, ks.Tables[stmt], ks.CatalogOnly[stmt], ks.Refused[stmt], ks.Notes[stmt])
+	}
+	fmt.Fprintf(&b, "vschema %t %q finalize %t\n", ks.VSchemaChanged, ks.VSchemaDiff, ks.Finalize)
+	return b.String()
+}
+
+// writeKeyspaceFoldLabel labels the changes of a fold of keyspaces: by name
+// for one keyspace, as a list for a few, and for many as how many of the
+// plan's total they are, with the names in a collapsed grid beneath.
+func writeKeyspaceFoldLabel(sb *strings.Builder, data PlanCommentData, namespaces []string, scope presentation.NamespaceScope) {
+	label := "Keyspace"
+	if scope.Noun == presentation.SchemaNoun {
+		label = "Schema Name"
+	}
+	if len(namespaces) == 1 {
+		writeNamespaceLabel(sb, data, label, ui.CodeSpan(namespaces[0]))
+		return
+	}
+	label = "Keyspaces"
+	if scope.Noun == presentation.SchemaNoun {
+		label = "Schema Names"
+	}
+	if len(namespaces) <= shardNamesInlineLimit {
+		writeNamespaceLabel(sb, data, label, strings.Join(inlineCodeList(namespaces), ", "))
+		return
+	}
+	writeNamespaceLabel(sb, data, label, presentation.CoveragePhrase(scope.Noun, len(namespaces), scope.Total))
+	writeCollapsedNameGrid(sb, "", label, namespaces)
 }
 
 // keyspaceFinalizeNote is the plan comment's line for a keyspace whose only
@@ -2866,10 +2977,12 @@ const keyspaceFinalizeNote = "_Finalized by the engine once every shard's DDL ha
 // changes — one per unsharded keyspace with statements and one per group of
 // shards that share a change — so the comment's DDL budget is shared across
 // exactly those sections. A section renders its statements as separate
-// blocks, but they draw on the section's share together.
-func countPlanDDLBlocks(changes []KeyspaceChangeData) int {
+// blocks, but they draw on the section's share together. isMySQL is the
+// plan's, so the keyspaces fold exactly as writeKeyspaceChanges folds them.
+func countPlanDDLBlocks(changes []KeyspaceChangeData, isMySQL bool) int {
 	count := 0
-	for _, ks := range changes {
+	for _, fold := range foldKeyspaceChanges(changes, !isMySQL) {
+		ks := fold.Item
 		if len(ks.Shards) == 0 {
 			if len(ks.Statements) > 0 {
 				count++
@@ -3415,14 +3528,14 @@ func writeNamespaceLabel(sb *strings.Builder, data PlanCommentData, label, value
 // When the targets run the plan under schemas of their own, namespaces names
 // each one's, parallel to members, and the names are listed beside them
 // instead (writeTargetSchemaNames).
-func writeTargetGroupHeading(sb *strings.Builder, level string, members, namespaces []string, total int) {
+func writeTargetGroupHeading(sb *strings.Builder, level string, members []string, namespaces [][]string, total int) {
 	if len(members) == 1 {
 		fmt.Fprintf(sb, "%s Target %s\n\n", level, ui.CodeSpan(members[0]))
 		return
 	}
 	count := presentation.CoveragePhrase(targetNoun, len(members), total)
 	if len(members) == total {
-		count = fmt.Sprintf("%d %s", total, targetNoun.Plural)
+		count = fmt.Sprintf("All %d %s", total, targetNoun.Plural)
 	}
 	fmt.Fprintf(sb, "%s %s\n\n", level, count)
 	if len(namespaces) > 0 {
@@ -3439,18 +3552,22 @@ func writeTargetGroupHeading(sb *strings.Builder, level string, members, namespa
 	writeCollapsedNameGrid(sb, "", "Target names", members)
 }
 
-// writeTargetSchemaNames lists each target of a group beside the schema it
+// writeTargetSchemaNames lists each target of a group beside the schemas it
 // runs the group's plan under, as a table, collapsed when there are too many
 // targets to read inline. The group's DDL is the same on every target, so the
 // comment shows it once and this table says where it runs.
-func writeTargetSchemaNames(sb *strings.Builder, members, namespaces []string) {
+func writeTargetSchemaNames(sb *strings.Builder, members []string, namespaces [][]string) {
+	label := "Schema Name"
+	if slices.ContainsFunc(namespaces, func(ns []string) bool { return len(ns) > 1 }) {
+		label = "Schema Names"
+	}
 	collapsed := len(members) > shardNamesInlineLimit
 	if collapsed {
-		sb.WriteString("<details>\n<summary>Schema Name of each target</summary>\n\n")
+		fmt.Fprintf(sb, "<details>\n<summary>%s of each target</summary>\n\n", label)
 	}
-	sb.WriteString("| Target | Schema Name |\n|---|---|\n")
+	fmt.Fprintf(sb, "| Target | %s |\n|---|---|\n", label)
 	for i, member := range members {
-		fmt.Fprintf(sb, "| %s | %s |\n", inlineCodeCell(member), inlineCodeCell(namespaces[i]))
+		fmt.Fprintf(sb, "| %s | %s |\n", inlineCodeCell(member), tableCellText(strings.Join(inlineCodeList(namespaces[i]), ", ")))
 	}
 	sb.WriteString("\n")
 	if collapsed {
@@ -3889,6 +4006,10 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 		writeTargetPlanRows(sb, data, plans, level, budget)
 		return
 	}
+	if sections, ok := targetStatementSections(data, plans); ok {
+		targetPlanWriter{sb: sb, data: data, level: level, namespaceLabelsInline: namespaceLabelsInline, budget: budget, collapse: collapse}.writeTargetStatementSections(plans, sections)
+		return
+	}
 	for _, g := range plans {
 		if !g.showsPlan() {
 			if g.Primary {
@@ -3898,11 +4019,11 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 		}
 		switch {
 		case headed:
-			writeTargetGroupHeading(sb, level, g.Members, g.MemberNamespaces, changingTargetCount(drift))
+			writeTargetGroupHeading(sb, level, g.Members, eachAlone(g.MemberNamespaces), changingTargetCount(drift))
 		case len(g.MemberNamespaces) > 0:
 			// A sole plan has no heading to list its targets under, so the
 			// schema each runs it under is listed above its DDL.
-			writeTargetSchemaNames(sb, g.Members, g.MemberNamespaces)
+			writeTargetSchemaNames(sb, g.Members, eachAlone(g.MemberNamespaces))
 		}
 		group := data
 		group.namespaceLabelsInline = namespaceLabelsInline
@@ -4370,12 +4491,12 @@ func combinedTargetPlanChanges(data PlanCommentData) []KeyspaceChangeData {
 // primary plan's, or every target plan's when the rollout renders them.
 func countCommentDDLBlocks(data PlanCommentData) int {
 	if !RendersTargetPlans(data.DeploymentDrift) {
-		return countPlanDDLBlocks(data.Changes)
+		return countPlanDDLBlocks(data.Changes, data.IsMySQL)
 	}
 	count := 0
 	for _, g := range data.DeploymentDrift.Plans {
 		if !g.Empty() {
-			count += countPlanDDLBlocks(targetPlanChanges(g, data))
+			count += countPlanDDLBlocks(targetPlanChanges(g, data), data.IsMySQL)
 		}
 	}
 	return count
@@ -4486,42 +4607,30 @@ func blockedChangeLabel(c BlockedChangeData) string {
 	return fmt.Sprintf("%s (%s)", ui.CodeSpan(c.Table), strings.Join(details, "; "))
 }
 
-// directMySQLConsequence is the MySQL consequence sentence of the
-// direct-execution disclosure.
-const directMySQLConsequence = "If a transaction holds a table's metadata lock past a short wait, SchemaBot kills it and tries again, " +
-	"for a limited number of attempts ([how it works](" + ui.DirectExecutionDocURL + ")). " +
-	"It never kills a `LOCK TABLES` session, a transaction too large to roll back, or a session it is not permitted to end. " +
-	"When the attempts run out or it meets one of those blockers, the apply fails as busy. " +
-	"Writes to each table are blocked until its statement finishes."
-
-// directDisclosureCopy returns the header noun and the consequence sentence for
-// the direct-execution disclosure, keyed by database type. What a
-// direct statement does to the table while it runs is engine-specific — an
-// engine that adopts direct execution adds its own copy here rather than
+// directDisclosureCopy returns the direct-execution disclosure's label, how its
+// header says the changes run, and the footer under the list, keyed by database
+// type.
+// What a direct statement does to the table while it runs is engine-specific:
+// an engine that adopts direct execution adds its own copy here rather than
 // inheriting another engine's semantics.
 //
-// The consequence states only what sets a direct statement apart from the
-// rest of the plan. Undoing one is the same inverse schema change as for any other
-// MySQL change, none of which has a revert window, so the MySQL copy does not
-// warn about reverting.
-//
-// The MySQL copy names the limits of the lock kill, so a reader does not take
-// it as a promise that every blocker is ended: the kill waits first, retries a
-// bounded number of times, and spares sessions it is unsafe or not permitted to
-// end. Running out of attempts and meeting a spared blocker both fail the
-// apply as busy. It leaves out the wait and the attempt count, which the
-// policy and the engine own, and links to the documentation that states them.
-func directDisclosureCopy(databaseType string, isMySQL bool) (headerNoun, consequence string) {
+// The MySQL label links to the documentation, which states how a direct
+// statement takes its metadata lock, the limits of the session kill, and when
+// the apply fails as busy, so the comment carries no footer. Undoing a direct
+// statement is the same inverse schema change as for any other MySQL change,
+// none of which has a revert window, so the MySQL copy does not warn about
+// reverting.
+func directDisclosureCopy(databaseType string, isMySQL bool) (label, runsAs, consequence string) {
 	// Strata is sharded MySQL: a direct statement there is the same native
 	// MySQL DDL, executed per shard.
 	databaseType = strings.TrimSpace(databaseType)
 	if databaseType == storage.DatabaseTypeMySQL || databaseType == storage.DatabaseTypeStrata || isMySQL {
-		return "native MySQL DDL, not through Spirit", directMySQLConsequence
+		return "[Direct execution](" + ui.DirectExecutionDocURL + ")", "native MySQL DDL, not through Spirit", ""
 	}
 	// Deliberately conservative fallback for an engine that emits direct
 	// verdicts without registering its own copy above: disclose the broadest
 	// impact rather than understate what the change does.
-	return "native DDL",
+	return "Direct execution", "native DDL",
 		"Each table is unavailable until its statement finishes, and the change is **not revertible**."
 }
 
@@ -4559,18 +4668,21 @@ func unsafeChangesNotShownHeading(data PlanCommentData) string {
 
 // writeDirectChanges writes the section for statements the direct execution
 // policy routes to native DDL, naming each table and the planner's reason
-// (the table's measured size). The footer says what running them does to the
-// table. It mentions --defer-cutover only when the flag is or can still be in
-// play: a direct statement has no cutover, so the flag leaves these statements
-// alone even though it defers the rest of the plan's.
+// (the table's measured size). The footer, when there is one, says what running
+// them does to the table. It mentions --defer-cutover only when the flag is or
+// can still be in play: a direct statement has no cutover, so the flag leaves
+// these statements alone even though it defers the rest of the plan's.
 func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databaseType string, isMySQL, deferCutover bool) {
-	headerNoun, consequence := directDisclosureCopy(databaseType, isMySQL)
-	footer := consequence
+	label, runsAs, consequence := directDisclosureCopy(databaseType, isMySQL)
+	var footer []string
+	if consequence != "" {
+		footer = append(footer, consequence)
+	}
 	if deferCutover {
-		footer += " `--defer-cutover` does not apply to these direct statements: they have no cutover to defer."
+		footer = append(footer, "`--defer-cutover` does not apply to these direct statements: they have no cutover to defer.")
 	}
 	n := len(changes)
-	fmt.Fprintf(sb, "⚙️ **Direct execution**: %d %s will run as %s\n", n, pluralize("change", n), headerNoun)
+	fmt.Fprintf(sb, "⚙️ **%s**: %d %s will run as %s\n", label, n, pluralize("change", n), runsAs)
 	for _, c := range changes {
 		table := ui.CodeSpan(c.Table)
 		if len(c.Shards) > 0 {
@@ -4581,7 +4693,10 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 		}
 		writeEngineReasonItem(sb, table, c.Reason)
 	}
-	sb.WriteString("\n" + footer + "\n\n")
+	if len(footer) > 0 {
+		sb.WriteString("\n" + strings.Join(footer, " ") + "\n")
+	}
+	sb.WriteString("\n")
 }
 
 // writeBlockedChangeItem lists one blocked change under label. A table that
@@ -4786,6 +4901,9 @@ func splitDestructiveDrops(changes []UnsafeChangeData, databaseType string) (dro
 // targets that carry it when that is not all of them.
 func unsafeChangeLabel(c UnsafeChangeData) string {
 	table := ui.CodeSpan(c.Table)
+	if c.TotalNamespaces > 0 && len(c.Namespaces) > 0 {
+		table += " in " + presentation.NamespacesPhrase(c.NamespaceNoun, c.Namespaces, c.TotalNamespaces, ui.CodeSpan)
+	}
 	if len(c.Shards) > 0 {
 		table = fmt.Sprintf("%s (%s)", table, planShardList(c.Shards, c.TotalShards))
 	}

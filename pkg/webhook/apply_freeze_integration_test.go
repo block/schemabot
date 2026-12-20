@@ -18,8 +18,8 @@ import (
 )
 
 // A freeze in effect refuses a PR apply before it starts. The comment names
-// the freeze, no apply is created, and the lock the command took is released,
-// so the next apply after the freeze ends finds nothing to clear.
+// the freeze, no apply is created, and the command takes no lock, so the next
+// apply after the freeze ends finds nothing to clear.
 func TestE2EApplyIsRefusedDuringAFreeze(t *testing.T) {
 	dbName := "webhook_apply_frozen"
 	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{

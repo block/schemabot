@@ -52,10 +52,10 @@ github.com/block/mysql v1.11.1-block.1 h1:fiGhxwXF8JQ85J52cq/5VxFwuGSK5DxCmoy30b
 github.com/block/mysql v1.11.1-block.1/go.mod h1:wDg8WaLyE0hOWL/WteFihtvn6+Rm4vkeuFwiiggfvP4=
 github.com/block/pg-sprite v0.5.11 h1:FIkrIHO1DvEKt6/W55Yf7bys6mQ7p3/cqtzIuHXbfv4=
 github.com/block/pg-sprite v0.5.11/go.mod h1:2YYA73EkSI1BveAge3XWfocbfCf3ExMFUvKMW/Jz2vg=
-github.com/block/spirit v0.21.1-0.20261218004645-961df9432dc9 h1:1XzsKc+ACsmGdkboPAA8L8nbGAZIRW2K8xL/TTRGbe0=
-github.com/block/spirit v0.21.1-0.20261218004645-961df9432dc9/go.mod h1:KvNJ0KLqKgLuDFuL5kWo4RJNU7AOmho5MO2sb4AwCh4=
-github.com/block/vitess v0.0.0-20261127151041-736af1367a3e h1:Pn0FrWRZb83JxBZcBiiuio04z/CIgRX1UDWZw+oQDBQ=
-github.com/block/vitess v0.0.0-20261127151041-736af1367a3e/go.mod h1:16jJQLcXZFKulnQzkHYvJBnbE7+AfQFgbeUdtp/mwns=
+github.com/block/spirit v0.21.1-0.20261220075242-a57f8103f8c4 h1:8je7MZutYqN42Pota3TkWkrkQepeLwiePrbrnbiqogk=
+github.com/block/spirit v0.21.1-0.20261220075242-a57f8103f8c4/go.mod h1:KvNJ0KLqKgLuDFuL5kWo4RJNU7AOmho5MO2sb4AwCh4=
+github.com/block/vitess v0.24.6 h1:1w+Vxk/b9z/dtSS1skATlL4CizPatq6skWYuxlC6ks0=
+github.com/block/vitess v0.24.6/go.mod h1:x3oC69F6boJ4G4BXHYzGzHCDopTB+LkOQ3NiflvUg+E=
 github.com/bradleyfalzon/ghinstallation/v2 v2.19.0 h1:KQfD+43pRw9NUJhGycGrFr9vF1MubZacksKol1gomFI=
 github.com/bradleyfalzon/ghinstallation/v2 v2.19.0/go.mod h1:fe5ECIhCdEnxwLiBlNTxx9CP455wt42BELnlDVMvaAA=
 github.com/cenkalti/backoff/v4 v4.3.0 h1:MyRJ/UdXutAwSAT+s3wNd7MfTIcy71VQueUuFK343L8=

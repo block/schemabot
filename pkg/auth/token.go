@@ -141,7 +141,7 @@ func (a *TokenAuthorizer) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if tier == TierWrite && entry.readOnly {
+		if tier.Mutates() && entry.readOnly {
 			a.logger.Warn("API write refused: the token is read-only",
 				"method", r.Method, "path", r.URL.Path, "token", entry.name)
 			authDecision(r, tier, "deny", "read_only_token")
@@ -150,7 +150,7 @@ func (a *TokenAuthorizer) Middleware(next http.Handler) http.Handler {
 		}
 
 		authDecision(r, tier, "allow", "")
-		if tier == TierWrite {
+		if tier.Mutates() {
 			a.logger.Info("API write authorized by token",
 				"method", r.Method, "path", r.URL.Path, "token", entry.name)
 		}

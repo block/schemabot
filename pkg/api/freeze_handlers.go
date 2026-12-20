@@ -334,6 +334,7 @@ func freezeResponse(freeze *storage.EnvironmentFreeze, now time.Time) apitypes.F
 		LiftedAt:    freeze.LiftedAt,
 		CreatedAt:   freeze.CreatedAt,
 		InEffect:    freeze.InEffectAt(now),
+		Ended:       freeze.EndedAt(now),
 	}
 }
 
