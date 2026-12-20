@@ -122,6 +122,7 @@ func TestEnvironmentFreezeValidate(t *testing.T) {
 		{name: "blank deployment", mutate: func(f *EnvironmentFreeze) { f.Deployments = []string{"cash", " "} }, want: "deployments must not contain an empty name"},
 		{name: "blank database", mutate: func(f *EnvironmentFreeze) { f.Databases = []string{""} }, want: "databases must not contain an empty name"},
 		{name: "reason", mutate: func(f *EnvironmentFreeze) { f.Reason = "  " }, want: "reason is required"},
+		{name: "padded reason", mutate: func(f *EnvironmentFreeze) { f.Reason = strings.Repeat(" ", FreezeReasonMax) + "incident" }, want: "freeze reason is 508 characters. The limit is 500"},
 		{name: "long reason", mutate: func(f *EnvironmentFreeze) { f.Reason = strings.Repeat("é", FreezeReasonMax+1) }, want: "freeze reason is 501 characters. The limit is 500"},
 		{name: "creator", mutate: func(f *EnvironmentFreeze) { f.CreatedBy = "" }, want: "creator is required"},
 		{name: "source", mutate: func(f *EnvironmentFreeze) { f.Source = "" }, want: "source is required"},

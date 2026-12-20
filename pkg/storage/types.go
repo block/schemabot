@@ -676,9 +676,11 @@ func (f *EnvironmentFreeze) Validate() error {
 		return errors.New("freeze databases must not contain an empty name")
 	case strings.TrimSpace(f.Reason) == "":
 		return errors.New("freeze reason is required")
-	case utf8.RuneCountInString(strings.TrimSpace(f.Reason)) > FreezeReasonMax:
+	case utf8.RuneCountInString(f.Reason) > FreezeReasonMax:
+		// The reason is counted as stored, so padding cannot carry one
+		// past the cap.
 		return fmt.Errorf("freeze reason is %d characters. The limit is %d",
-			utf8.RuneCountInString(strings.TrimSpace(f.Reason)), FreezeReasonMax)
+			utf8.RuneCountInString(f.Reason), FreezeReasonMax)
 	case strings.TrimSpace(f.CreatedBy) == "":
 		return errors.New("freeze creator is required")
 	case strings.TrimSpace(f.Source) == "":
