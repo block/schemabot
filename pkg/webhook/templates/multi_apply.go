@@ -34,6 +34,10 @@ type MultiDeploymentApplyData struct {
 	// operator stopped it or it is not stopped.
 	StoppedByFreeze *apitypes.FreezeStopRef
 
+	// CutoverFreeze says whether a freeze holds the cutover the footer offers,
+	// for a rollout waiting for its next cutover command.
+	CutoverFreeze CutoverFreeze
+
 	// Environment is the rollout environment, shown in the header and used to
 	// format the next-action commands. Always set: a non-empty environment is
 	// enforced when the apply is created.
@@ -484,7 +488,7 @@ func rolloutStopAction(footer ApplyStatusCommentData) (string, string, bool) {
 // rolloutFooterData is the apply-wide comment data the rollout footer renders
 // its commands from. It is not a member section, so its footer actions render.
 func rolloutFooterData(data MultiDeploymentApplyData) ApplyStatusCommentData {
-	footer := ApplyStatusCommentData{State: data.Model.State, ApplyID: data.ApplyID, Environment: data.Environment, Tenant: data.Tenant}
+	footer := ApplyStatusCommentData{State: data.Model.State, ApplyID: data.ApplyID, Environment: data.Environment, Tenant: data.Tenant, CutoverFreeze: data.CutoverFreeze}
 	// The members of one apply change one database, so they share its engine
 	// and its cutover option; the first member with detail speaks for all.
 	// Every member's tables feed the footer, so a table retrying on any target
@@ -520,9 +524,8 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 			fmt.Fprintf(sb, "SchemaBot will run the cutover for %s next — no action needed.\n", ui.CodeSpan(na.Name))
 			return
 		}
-		writeFooterAction(sb,
-			fmt.Sprintf("To run the cutover for %s:", ui.CodeSpan(na.Name)),
-			AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		writeCutoverFooterAction(sb, fmt.Sprintf("To run the cutover for %s:", ui.CodeSpan(na.Name)),
+			"the cutover for "+ui.CodeSpan(na.Name), data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 	case presentation.NextActionResume:
 		writeFooterAction(sb, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 	case presentation.NextActionReviewFailure:

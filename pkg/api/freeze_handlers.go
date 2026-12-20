@@ -381,9 +381,30 @@ func (s *Service) overrideReasonFromRequest(w http.ResponseWriter, r *http.Reque
 	return reason, true
 }
 
+// ErrOverrideReasonEmpty and ErrOverrideReasonPlaceholder are the reasons
+// ValidateOverrideReason refuses a reason with no text of its own, so a pull
+// request command can say which one it hit.
+var (
+	ErrOverrideReasonEmpty       = errors.New("override reason is empty")
+	ErrOverrideReasonPlaceholder = errors.New("override reason is still the placeholder; replace it with why this change can't wait")
+)
+
+// OverrideReasonTooLongError is ValidateOverrideReason's refusal of a reason
+// longer than storage keeps. Length and Limit count characters.
+type OverrideReasonTooLongError struct {
+	Length int
+	Limit  int
+}
+
+func (e *OverrideReasonTooLongError) Error() string {
+	return fmt.Sprintf("override reason is %d characters; the limit is %d", e.Length, e.Limit)
+}
+
 // ValidateOverrideReason trims the reason a caller gave for a freeze override
-// and refuses one that is blank, still a placeholder, or longer than storage
-// keeps. The pull request commands share it, so the rule lives here.
+// and refuses one that is blank (ErrOverrideReasonEmpty), still a placeholder
+// (ErrOverrideReasonPlaceholder), or longer than storage keeps
+// (*OverrideReasonTooLongError). The pull request commands share it, so the
+// rule lives here.
 //
 // A placeholder is a reason wholly in angle brackets, as the commands that
 // SchemaBot offers write it (`--override "<why it can't wait>"`). Pasting such
@@ -392,13 +413,13 @@ func (s *Service) overrideReasonFromRequest(w http.ResponseWriter, r *http.Reque
 func ValidateOverrideReason(raw string) (string, error) {
 	reason := strings.TrimSpace(raw)
 	if reason == "" {
-		return "", errors.New("override reason is empty")
+		return "", ErrOverrideReasonEmpty
 	}
 	if strings.HasPrefix(reason, "<") && strings.HasSuffix(reason, ">") {
-		return "", errors.New("override reason is still the placeholder; replace it with why this change can't wait")
+		return "", ErrOverrideReasonPlaceholder
 	}
 	if n := len([]rune(reason)); n > storage.FreezeOverrideReasonMax {
-		return "", fmt.Errorf("override reason is %d characters; the limit is %d", n, storage.FreezeOverrideReasonMax)
+		return "", &OverrideReasonTooLongError{Length: n, Limit: storage.FreezeOverrideReasonMax}
 	}
 	return reason, nil
 }

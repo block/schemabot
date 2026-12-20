@@ -528,7 +528,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.postComment(repo, pr, installationID, templates.RenderUnsupportedOverrideFlag(result.Action))
 		} else {
 			_, err := api.ValidateOverrideReason(result.Override)
-			h.postComment(repo, pr, installationID, templates.RenderInvalidOverrideReason(result.Action, err.Error()))
+			h.postComment(repo, pr, installationID, templates.RenderInvalidOverrideReason(invalidOverrideReasonData(result.Action, err)))
 		}
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
 		return
@@ -1457,4 +1457,19 @@ func (h *Handler) settledSummaryAlreadyPosted(ctx context.Context, repo string, 
 	h.logger.Info("apply settled and its summary is on the PR before its initial progress comment; skipping the progress comment so the summary stays the last word",
 		append(current.LogAttrs(), "repo", repo, "pr", pr, "summary_comment_id", summary.GitHubCommentID)...)
 	return true
+}
+
+// invalidOverrideReasonData is what the comment refusing an --override reason
+// says, from the validator's refusal. A refusal it does not know reads as a
+// missing reason, whose fix, a reason in quotes, also fixes the others.
+func invalidOverrideReasonData(command string, err error) templates.InvalidOverrideReasonData {
+	data := templates.InvalidOverrideReasonData{Action: command, Problem: templates.OverrideReasonMissing}
+	var tooLong *api.OverrideReasonTooLongError
+	switch {
+	case errors.As(err, &tooLong):
+		data.Problem, data.Length, data.Limit = templates.OverrideReasonTooLong, tooLong.Length, tooLong.Limit
+	case errors.Is(err, api.ErrOverrideReasonPlaceholder):
+		data.Problem = templates.OverrideReasonPlaceholder
+	}
+	return data
 }
