@@ -151,6 +151,10 @@ $ schemabot apply -s schema -e production
 If this change can't wait, run the same command with --override "<reason>".
 ```
 
+A freeze of some databases or deployments names them instead of the whole
+environment, as in `Database shop in production is frozen`, and each freeze's
+row says what it covers.
+
 On a pull request, SchemaBot posts the refusal as a comment, and the plan
 comment says the change was not applied. The comment lists up to ten freezes
 and counts the rest. The API answers `409`; see
@@ -420,6 +424,10 @@ each freeze in the way. `ends_at` is missing when a freeze holds until lifted:
   ]
 }
 ```
+
+A blocker for a freeze of some databases or deployments lists them in
+`databases` and `deployments`. A blocker with neither covers the whole
+environment.
 
 Branch on `error_code` and read `blockers`. The `error` text is for people
 and may change.

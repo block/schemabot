@@ -49,8 +49,10 @@ func TestE2EApplyIsRefusedDuringAFreeze(t *testing.T) {
 	svc.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
 	svc.Config().Freeze.OverridePolicy = api.FreezeOverridePolicyApproval
 	apply := runRolloutCommand(t, svc, dbName, "schemabot apply -e "+driftEnv)
-	refusal := awaitCommentContaining(t, apply, "| `"+freezeID+"` | until lifted | incident 42 |")
+	refusal := awaitCommentContaining(t, apply, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted | incident 42 |")
 	assert.Contains(t, refusal, "## ❄️ Apply Blocked by a Freeze\n")
+	assert.Contains(t, refusal, "Database `"+dbName+"` in `"+driftEnv+"` is frozen, so this command did not run.",
+		"a freeze of one database names the database, not the whole environment")
 	assert.Contains(t, refusal, "Run the same command with `--override")
 	assert.Contains(t, refusal, "must approve it: a member of `acme/freeze-approvers`.")
 
@@ -87,7 +89,7 @@ func TestE2EApplyConfirmIsRefusedDuringAFreeze(t *testing.T) {
 	svc.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
 	svc.Config().Freeze.OverridePolicy = api.FreezeOverridePolicyApproval
 	result := sendApplyConfirm(t, svc, dbName, "schemabot apply-confirm -e staging")
-	refusal := awaitCommentContaining(t, result, "| `"+freezeID+"` | until lifted | incident 43 |")
+	refusal := awaitCommentContaining(t, result, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted | incident 43 |")
 	assert.Contains(t, refusal, "Nothing was applied, and the pending confirmation was released.")
 	assert.Contains(t, refusal, "Run `apply` again, then run `apply-confirm` with `--override")
 

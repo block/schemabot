@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -37,12 +39,40 @@ func (h *Handler) annotatePlanFreezes(ctx context.Context, data *templates.PlanC
 	for _, freeze := range freezes.InEffect {
 		notice.InEffect = append(notice.InEffect, templates.RefusingFreeze{
 			ID: freeze.Identifier, Reason: freeze.Reason, EndsAt: freeze.EndsAt,
+			Scope: ui.FreezeScope{Deployments: freeze.Deployments, Databases: freeze.Databases},
 		})
 	}
 	for _, freeze := range freezes.Scheduled {
 		notice.Scheduled = append(notice.Scheduled, templates.ScheduledFreeze{
 			ID: freeze.Identifier, Reason: freeze.Reason, StartsAt: freeze.StartsAt, EndsAt: freeze.EndsAt,
+			Scope: ui.FreezeScope{Deployments: freeze.Deployments, Databases: freeze.Databases},
 		})
 	}
 	data.Freezes = notice
+}
+
+// cutoverFreezeForApply says whether a freeze holds apply's deferred cutover,
+// and whether the footer offers --override for it under the server's override
+// policy, as the plan comment's notice does. A lookup that fails leaves the
+// footer as it is with no freeze: the cutover runs the gate again, and its
+// refusal names the freezes (AZ-10).
+func (h *Handler) cutoverFreezeForApply(ctx context.Context, apply *storage.Apply) templates.CutoverFreeze {
+	if h.service == nil {
+		return templates.CutoverFreeze{}
+	}
+	held, err := h.service.CutoverHeldByFreeze(ctx, apply)
+	if err != nil {
+		h.logger.Warn("could not read the freezes for the cutover footer; it offers the cutover command without --override, and the cutover checks the freezes again",
+			append(apply.LogAttrs(), "error", err)...)
+		return templates.CutoverFreeze{}
+	}
+	if !held {
+		return templates.CutoverFreeze{}
+	}
+	notice := templates.PlanFreezeNotice{OverrideOnReason: true} // the default policy
+	if config, ok := h.serverConfig(); ok {
+		notice.OverrideOnReason = config.Freeze.OverrideOnReason()
+		notice.Approvers = config.Freeze.GitHubTeams
+	}
+	return templates.CutoverFreeze{Held: true, OffersOverride: notice.OffersOverride()}
 }

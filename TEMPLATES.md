@@ -3087,9 +3087,73 @@ schemabot apply -e staging
 
 ❄️ **`staging` is frozen, so applying this plan would be refused now.**
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `freeze-3f9a1c2e7b4d8a06` | until 2026-12-26T00:00:00Z | Holiday code freeze |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `freeze-3f9a1c2e7b4d8a06` | Whole environment | until 2026-12-26T00:00:00Z | Holiday code freeze |
+
+Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does: SchemaBot lets it through and records your reason.
+
+```sql
+CREATE TABLE `users` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `email` varchar(255) NOT NULL,
+    `created_at` timestamp DEFAULT current_timestamp(),
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint NOT NULL,
+    `total_cents` bigint NOT NULL,
+    `status` varchar(50) NOT NULL DEFAULT 'pending',
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+```
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price` (`category`, `price`);
+```
+
+📊 **Table sizes**:
+- `products`: ~1.1 GB
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
+2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
+
+📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging --override "<why it can't wait>"
+```
+
+</details>
+
+<details>
+<summary><a name="plan-of-a-change-a-freeze-of-its-database-covers"></a><strong>Plan Of A Change A Freeze Of Its Database Covers</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+❄️ **Database `testapp` in `staging` is frozen, so applying this plan would be refused now.**
+
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `freeze-3f9a1c2e7b4d8a06` | Database `testapp` | until 2026-12-26T00:00:00Z | Data repair on testapp |
 
 Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does: SchemaBot lets it through and records your reason.
 
@@ -3151,9 +3215,9 @@ schemabot apply -e staging --override "<why it can't wait>"
 
 ❄️ **A freeze is scheduled in `staging`.** Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.
 
-| Freeze | Starts | Holds | Reason |
-| :-- | :-- | :-- | :-- |
-| `freeze-8c41d2e9a7f03b56` | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
+| Freeze | Scope | Starts | Holds | Reason |
+| :-- | :-- | :-- | :-- | :-- |
+| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
 
 ```sql
 CREATE TABLE `users` (
@@ -3213,9 +3277,9 @@ schemabot apply -e staging
 
 ❄️ **`staging` is frozen, so applying this plan would be refused now.**
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `freeze-3f9a1c2e7b4d8a06` | until lifted | INC-1234: payments latency |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `freeze-3f9a1c2e7b4d8a06` | Whole environment | until lifted | INC-1234: payments latency |
 
 Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does. A freeze approver other than you and the PR author, a member of `acme/freeze-approvers`, must approve it, and then you run the command again.
 
@@ -3277,9 +3341,9 @@ schemabot apply -e staging --override "<why it can't wait>"
 
 ❄️ **`staging` is frozen, so applying this plan would be refused now.**
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `freeze-3f9a1c2e7b4d8a06` | until 2026-12-26T00:00:00Z | Holiday code freeze |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `freeze-3f9a1c2e7b4d8a06` | Whole environment | until 2026-12-26T00:00:00Z | Holiday code freeze |
 
 Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does: SchemaBot lets it through and records your reason.
 
@@ -5084,13 +5148,62 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 
 `production` is frozen, so this command did not run. Nothing changed.
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `frz-7f3a` | until lifted | SEV-1234: payments latency, page `@payments-oncall` |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Whole environment | until lifted | SEV-1234: payments latency, page `@payments-oncall` |
 
 ### What you can do
 
 - **Wait for the freeze to end**, then run the same command again.
+- **Ask for an override** if this change can't wait. Run the same command with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
+<summary><a name="freeze-apply-refused-by-a-freeze-of-its-database"></a><strong>Freeze: Apply Refused By A Freeze Of Its Database</strong></summary>
+
+
+## ❄️ Apply Blocked by a Freeze
+
+**Environment**: `production`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Database `testapp` in `production` is frozen, so this command did not run. Nothing changed.
+
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Database `testapp` | until lifted | Data repair on testapp |
+
+### What you can do
+
+- **Wait for the freeze to end**, then run the same command again.
+- **Ask for an override** if this change can't wait. Run the same command with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
+<summary><a name="freeze-cutover-refused-by-freezes-of-different-parts"></a><strong>Freeze: Cutover Refused By Freezes Of Different Parts</strong></summary>
+
+
+## ❄️ Cutover Blocked by Freezes
+
+**Environment**: `production`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Parts of `production` are frozen, so this command did not run. Nothing changed.
+
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Database `testapp` | until lifted | Data repair on testapp |
+| `frz-91c2` | Deployment `eu` | until 2026-01-15T18:00:00Z | EU maintenance window |
+
+### What you can do
+
+- **Wait for the freezes to end**, then run the same command again.
 - **Ask for an override** if this change can't wait. Run the same command with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
 <!-- schemabot:offer-support-channel -->
 
@@ -5108,10 +5221,10 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 
 `production` is frozen, so this command did not run. Nothing changed.
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `frz-7f3a` | until lifted | SEV-1234: payments latency |
-| `frz-91c2` | until 2026-01-15T18:00:00Z | Holiday change freeze |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Whole environment | until lifted | SEV-1234: payments latency |
+| `frz-91c2` | Whole environment | until 2026-01-15T18:00:00Z | Holiday change freeze |
 
 ### What you can do
 
@@ -5133,9 +5246,9 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 
 `production` is frozen, so this command did not run. Nothing changed.
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `frz-7f3a` | until lifted | SEV-1234: payments latency |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Whole environment | until lifted | SEV-1234: payments latency |
 
 ### Override requested
 
@@ -5168,9 +5281,9 @@ Override request `ovr-0123456789abcdef` is waiting for a freeze approver.
 
 `production` is frozen, so this command did not run. Nothing was applied, and the pending confirmation was released.
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `frz-91c2` | until 2026-01-15T18:00:00Z | Holiday change freeze |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-91c2` | Whole environment | until 2026-01-15T18:00:00Z | Holiday change freeze |
 
 ### What you can do
 
@@ -5178,6 +5291,27 @@ Override request `ovr-0123456789abcdef` is waiting for a freeze approver.
 - **Ask for an override** if this change can't wait. Run `apply` again, then run `apply-confirm` with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
 <!-- schemabot:offer-support-channel -->
 
+</details>
+
+<details>
+<summary><a name="override-no-reason"></a><strong>Override: No Reason</strong></summary>
+
+
+`--override` on `apply` needs a reason. Put why this change can't wait in quotes after it, like `--override "fix the index"`, and run the command again.
+</details>
+
+<details>
+<summary><a name="override-placeholder-left-in"></a><strong>Override: Placeholder Left In</strong></summary>
+
+
+The reason after `--override` on `cutover` is still the placeholder. Replace it with why this change can't wait, like `--override "fix the index"`, and run the command again.
+</details>
+
+<details>
+<summary><a name="override-reason-too-long"></a><strong>Override: Reason Too Long</strong></summary>
+
+
+The reason after `--override` on `apply` is 520 characters. The limit is 500. Shorten it and run the command again.
 </details>
 
 <details>
@@ -8960,6 +9094,57 @@ ALTER TABLE `products`
 To proceed with cutover:
 ```
 schemabot cutover apply-a1b2c3d4e5f6 -e staging
+```
+
+_Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
+
+</details>
+
+<details>
+<summary><a name="waiting-for-cutover-while-a-freeze-holds-it"></a><strong>Waiting For Cutover While A Freeze Holds It</strong></summary>
+
+
+## Schema Change Status — Staging
+
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
+
+**Status**: Waiting for Cutover
+
+**3/3** table(s) ready for cutover
+
+📊 3 waiting for cutover
+
+**Schema `testapp`**
+
+**`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
+
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id` (`user_id`);
+```
+
+**`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
+
+```sql
+ALTER TABLE `users`
+    ADD INDEX `idx_email` (`email`);
+```
+
+**`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_price` (`price_cents`);
+```
+
+
+---
+
+A freeze holds this cutover. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:
+```
+schemabot cutover apply-a1b2c3d4e5f6 -e staging --override "<why it can't wait>"
 ```
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_

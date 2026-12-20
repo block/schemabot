@@ -121,6 +121,7 @@ var unmarkedErrorTypes = map[string]string{
 	"ChangeGateRefusedError":          "rendered by the change gate refusal comment",
 	"ChangeGateUnavailableError":      "rendered through its UserMessage",
 	"PullRequestApprovalRefusedError": "answers a freeze approval request, not a plan",
+	"OverrideReasonTooLongError":      "rendered by the invalid override reason comment",
 
 	// No plan reaches them: they answer a pull, an apply, a rollback, or a
 	// control request.

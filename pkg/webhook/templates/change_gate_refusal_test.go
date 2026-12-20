@@ -29,8 +29,8 @@ func TestRenderChangeGateRefusal(t *testing.T) {
 		"**Environment**: `production`\n\n"+
 		"*Requested by @carol at 2026-01-15 14:30:00 UTC*\n\n"+
 		"`production` is frozen, so this command did not run. Nothing changed.\n\n"+
-		"| Freeze | Holds | Reason |\n| :-- | :-- | :-- |\n"+
-		"| `frz-1` | until lifted | SEV-1234, page `@payments-oncall` |\n\n"+
+		"| Freeze | Scope | Holds | Reason |\n| :-- | :-- | :-- | :-- |\n"+
+		"| `frz-1` | Whole environment | until lifted | SEV-1234, page `@payments-oncall` |\n\n"+
 		"### What you can do\n\n"+
 		"- **Wait for the freeze to end**, then run the same command again.\n"+
 		"- **Ask for an override** if this change can't wait. Run the same command with `--override \"<why it can't wait>\"`. "+
@@ -119,7 +119,7 @@ func TestRenderChangeGateRefusalFreezes(t *testing.T) {
 			RefusingFreeze{ID: "frz-2", Reason: " ", EndsAt: &ends},
 		))
 		assert.Contains(t, rendered, "## ❄️ Cutover Blocked by Freezes\n")
-		assert.Contains(t, rendered, "| `frz-1` | until lifted | SEV-1234 |\n| `frz-2` | until 2026-01-15T18:00:00Z | — |\n")
+		assert.Contains(t, rendered, "| `frz-1` | Whole environment | until lifted | SEV-1234 |\n| `frz-2` | Whole environment | until 2026-01-15T18:00:00Z | — |\n")
 		assert.Contains(t, rendered, "- **Wait for the freezes to end**")
 	})
 
@@ -149,7 +149,7 @@ func TestRenderChangeGateRefusalFreezes(t *testing.T) {
 				row = line
 			}
 		}
-		assert.Equal(t, 4, strings.Count(row, "|")-strings.Count(row, `\|`), "three cells, so four unescaped separators: %s", row)
+		assert.Equal(t, 5, strings.Count(row, "|")-strings.Count(row, `\|`), "four cells, so five unescaped separators: %s", row)
 		assert.NotContains(t, rendered, "\n## injected")
 		assert.NotContains(t, rendered, " <img", "an unescaped tag would render")
 		assert.NotContains(t, rendered, " @org/team")

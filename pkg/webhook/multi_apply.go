@@ -41,13 +41,14 @@ func releasedForApply(ctx context.Context, stor storage.Storage, apply *storage.
 // deployments, regrouped per operation for the multi-deployment layout.
 // view is what the stored plan says about the apply's finalizers and table
 // sizes (see resolveShardedPlanView), consumed only by sharded applies.
-// stoppedByFreeze names the freeze that stopped the apply (see
-// api.StoppedByFreeze), nil when none did. operationsAtOnce is how many of the
+// freezes is what the freezes say about the apply (see applyFreezeFacts), nil
+// when nothing was read. operationsAtOnce is how many of the
 // apply's operations the server's drivers run at once, stated beside a
 // sharded or multi-deployment apply's counts; zero leaves it unstated.
 // updateCadence is how soon a change reaches the comment, rendered beside
 // the "Last updated" footer; zero renders no note.
-func formatApplyStatusComment(apply *storage.Apply, ops []*storage.ApplyOperation, released bool, tasks []*storage.Task, displayByOp map[int64]operationDisplay, shardsByTable map[string][]*storage.Task, view *shardedPlanView, tenant, cliName string, stoppedByFreeze *apitypes.FreezeStopRef, operationsAtOnce int, updateCadence time.Duration) string {
+func formatApplyStatusComment(apply *storage.Apply, ops []*storage.ApplyOperation, released bool, tasks []*storage.Task, displayByOp map[int64]operationDisplay, shardsByTable map[string][]*storage.Task, view *shardedPlanView, tenant, cliName string, freezes *applyFreezeFacts, operationsAtOnce int, updateCadence time.Duration) string {
+	stoppedByFreeze, cutoverFreeze := freezes.stoppedBy(), freezes.cutover()
 	// A sharded apply fans out across the shards of one or more keyspaces within
 	// a single deployment, so it gets the shard-unit layout rather than the
 	// deployment-unit one — its operations differ by shard, not deployment. One
@@ -69,14 +70,39 @@ func formatApplyStatusComment(apply *storage.Apply, ops []*storage.ApplyOperatio
 	if len(ops) <= 1 {
 		data := buildApplyCommentData(apply, tasks, singleOpDisplay(ops, displayByOp), shardsByTable, tenant)
 		data.StoppedByFreeze = stoppedByFreeze
+		data.CutoverFreeze = cutoverFreeze
 		data.UpdateCadence = updateCadence
 		return templates.RenderApplyStatusComment(data)
 	}
 	data := buildMultiApplyData(apply, ops, released, tasks, displayByOp, shardsByTable, tenant, cliName)
 	data.StoppedByFreeze = stoppedByFreeze
+	data.CutoverFreeze = cutoverFreeze
 	data.Model.OperationsAtOnce = operationsAtOnce
 	data.UpdateCadence = updateCadence
 	return templates.RenderMultiDeploymentApplyComment(data)
+}
+
+// applyFreezeFacts is what the freezes say about an apply's progress comment.
+type applyFreezeFacts struct {
+	// StoppedBy names the freeze that stopped the apply (see
+	// api.StoppedByFreeze), nil when none did.
+	StoppedBy *apitypes.FreezeStopRef
+	// Cutover says whether a freeze holds the cutover the footer offers.
+	Cutover templates.CutoverFreeze
+}
+
+func (f *applyFreezeFacts) stoppedBy() *apitypes.FreezeStopRef {
+	if f == nil {
+		return nil
+	}
+	return f.StoppedBy
+}
+
+func (f *applyFreezeFacts) cutover() templates.CutoverFreeze {
+	if f == nil {
+		return templates.CutoverFreeze{}
+	}
+	return f.Cutover
 }
 
 // formatApplySummaryComment renders the terminal summary PR comment for an apply,

@@ -1166,6 +1166,7 @@ func (h *Handler) commentObserverConfig(factory github.GitHubClientFactory, repo
 		Tenant:           h.deploymentTenant(),
 		EngineLogs:       h.engineLogReader(),
 		OperationsAtOnce: h.operationsAtOnceForApply,
+		CutoverFreeze:    h.cutoverFreezeForApply,
 		shardedPlans:     h.shardedPlans,
 		Logger:           h.logger,
 

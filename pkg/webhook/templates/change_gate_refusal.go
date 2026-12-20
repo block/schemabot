@@ -40,12 +40,14 @@ type ChangeGateRefusalData struct {
 	OverrideOnReason bool
 }
 
-// RefusingFreeze is one freeze that holds the environment.
+// RefusingFreeze is one freeze that holds the change.
 type RefusingFreeze struct {
 	ID     string
 	Reason string
 	// EndsAt is nil for a freeze that lasts until someone lifts it.
 	EndsAt *time.Time
+	// Scope is what the freeze covers in its environment.
+	Scope ui.FreezeScope
 }
 
 // RefusalOverrideRequest is a recorded request to let the change through.
@@ -98,7 +100,7 @@ func RenderChangeGateRefusal(data ChangeGateRefusalData) string {
 	if data.CommandName == action.ApplyConfirm {
 		outcome = "Nothing was applied, and the pending confirmation was released."
 	}
-	fmt.Fprintf(&b, "%s is frozen, so this command did not run. %s\n\n", ui.CodeSpan(data.Environment), outcome)
+	fmt.Fprintf(&b, "%s, so this command did not run. %s\n\n", frozenClause(data.Environment, refusingScopes(data.Freezes)), outcome)
 	writeRefusingFreezes(&b, data.Freezes)
 
 	switch request := data.Override; {
@@ -118,13 +120,33 @@ func RenderChangeGateRefusal(data ChangeGateRefusalData) string {
 	return offerSupportChannel(b.String())
 }
 
+// frozenClause says what the freezes cover, as the start of a sentence
+// (ui.FrozenClause), with each name in a code span.
+func frozenClause(environment string, scopes []ui.FreezeScope) string {
+	return ui.FrozenClause(environment, scopes, ui.CodeSpan)
+}
+
+// refusingScopes lists what each freeze covers, in order.
+func refusingScopes(freezes []RefusingFreeze) []ui.FreezeScope {
+	scopes := make([]ui.FreezeScope, 0, len(freezes))
+	for _, freeze := range freezes {
+		scopes = append(scopes, freeze.Scope)
+	}
+	return scopes
+}
+
+// freezeScopeCell is a freeze's scope as a table cell.
+func freezeScopeCell(scope ui.FreezeScope) string {
+	return tableCellText(ui.CapitalizeFirst(ui.FreezeScopeText(scope, ui.CodeSpan)))
+}
+
 // writeRefusingFreezes writes the freezes as a table, at most
 // maxListedFreezes of them, and counts the rest.
 func writeRefusingFreezes(b *strings.Builder, freezes []RefusingFreeze) {
 	if len(freezes) == 0 {
 		return
 	}
-	b.WriteString("| Freeze | Holds | Reason |\n| :-- | :-- | :-- |\n")
+	b.WriteString("| Freeze | Scope | Holds | Reason |\n| :-- | :-- | :-- | :-- |\n")
 	shown := freezes
 	if len(shown) > maxListedFreezes {
 		shown = shown[:maxListedFreezes]
@@ -134,7 +156,7 @@ func writeRefusingFreezes(b *strings.Builder, freezes []RefusingFreeze) {
 		if shownReason := RedactedReason(freeze.Reason, maxListedFreezeReason); shownReason != "" {
 			reason = tableCellText(markdownReason(shownReason))
 		}
-		fmt.Fprintf(b, "| %s | %s | %s |\n", inlineCodeCell(freeze.ID), ui.FreezeUntil(freeze.EndsAt), reason)
+		fmt.Fprintf(b, "| %s | %s | %s | %s |\n", inlineCodeCell(freeze.ID), freezeScopeCell(freeze.Scope), ui.FreezeUntil(freeze.EndsAt), reason)
 	}
 	switch unlisted := len(freezes) - len(shown); {
 	case unlisted == 1:

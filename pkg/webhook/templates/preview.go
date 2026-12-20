@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
 
@@ -1264,6 +1265,21 @@ func PreviewCommentPlanFrozenUnsafe() string {
 	data := previewUnsafePlanData()
 	data.Freezes = &PlanFreezeNotice{
 		InEffect:         []RefusingFreeze{{ID: "freeze-3f9a1c2e7b4d8a06", Reason: "Holiday code freeze", EndsAt: &previewFreezeEnd}},
+		OverrideOnReason: true,
+	}
+	return RenderPlanComment(data)
+}
+
+// PreviewCommentPlanFrozenDatabase renders a plan of a change a freeze of its
+// one database covers: the notice names the database, not the whole
+// environment, and the table shows each freeze's scope.
+func PreviewCommentPlanFrozenDatabase() string {
+	data := previewPlanData()
+	data.Freezes = &PlanFreezeNotice{
+		InEffect: []RefusingFreeze{{
+			ID: "freeze-3f9a1c2e7b4d8a06", Reason: "Data repair on testapp", EndsAt: &previewFreezeEnd,
+			Scope: ui.FreezeScope{Databases: []string{"testapp"}},
+		}},
 		OverrideOnReason: true,
 	}
 	return RenderPlanComment(data)
@@ -3990,6 +4006,20 @@ func PreviewCommentApplyWaitingForCutover() string {
 	return RenderApplyStatusComment(data)
 }
 
+// PreviewCommentApplyWaitingForCutoverFrozen renders a deferred apply waiting
+// for cutover while a freeze holds the cutover: the footer says so, and its
+// command carries the --override placeholder, as the plan comment's does.
+func PreviewCommentApplyWaitingForCutoverFrozen() string {
+	tables := sampleApplyTables()
+	for i := range tables {
+		tables[i].Status = state.Task.WaitingForCutover
+	}
+	data := sampleApplyData(state.Apply.WaitingForCutover, tables)
+	data.DeferCutover = true
+	data.CutoverFreeze = CutoverFreeze{Held: true, OffersOverride: true}
+	return RenderApplyStatusComment(data)
+}
+
 // PreviewCommentApplyWaitingForCutoverFirstLanded renders a deferred apply
 // waiting for cutover after one table has already completed: the readiness
 // line counts only the tables still facing the cutover, so the completed
@@ -5235,6 +5265,55 @@ func PreviewCommentFreezeRefused() string {
 		Freezes:   []RefusingFreeze{{ID: "frz-7f3a", Reason: "SEV-1234: payments latency, page @payments-oncall"}},
 		Approvers: previewFreezeApprovers,
 	})
+}
+
+// PreviewCommentFreezeRefusedDatabase renders an apply refused by a freeze
+// of the one database it changes, which names that database rather than the
+// whole environment.
+func PreviewCommentFreezeRefusedDatabase() string {
+	return RenderChangeGateRefusal(ChangeGateRefusalData{
+		TakesOverride: true,
+		CommandName:   action.Apply, Environment: "production", RequestedBy: previewRequestedBy, Timestamp: "2026-01-15 14:30:00",
+		Freezes: []RefusingFreeze{{
+			ID: "frz-7f3a", Reason: "Data repair on testapp",
+			Scope: ui.FreezeScope{Databases: []string{"testapp"}},
+		}},
+		Approvers: previewFreezeApprovers,
+	})
+}
+
+// PreviewCommentFreezeRefusedParts renders a cutover refused by two freezes
+// that cover different parts of the environment: one the database, one a
+// deployment its rollout runs on.
+func PreviewCommentFreezeRefusedParts() string {
+	return RenderChangeGateRefusal(ChangeGateRefusalData{
+		TakesOverride: true,
+		CommandName:   action.Cutover, Environment: "production", RequestedBy: previewRequestedBy, Timestamp: "2026-01-15 14:30:00",
+		Freezes: []RefusingFreeze{
+			{ID: "frz-7f3a", Reason: "Data repair on testapp", Scope: ui.FreezeScope{Databases: []string{"testapp"}}},
+			{ID: "frz-91c2", Reason: "EU maintenance window", EndsAt: &previewFreezeEnds, Scope: ui.FreezeScope{Deployments: []string{"eu"}}},
+		},
+		Approvers: previewFreezeApprovers,
+	})
+}
+
+// PreviewCommentOverrideReasonMissing renders the reply to `--override` with
+// no reason after it.
+func PreviewCommentOverrideReasonMissing() string {
+	return RenderInvalidOverrideReason(InvalidOverrideReasonData{Action: action.Apply, Problem: OverrideReasonMissing})
+}
+
+// PreviewCommentOverrideReasonPlaceholder renders the reply to an
+// `--override` that still carries the placeholder of a command SchemaBot
+// offered.
+func PreviewCommentOverrideReasonPlaceholder() string {
+	return RenderInvalidOverrideReason(InvalidOverrideReasonData{Action: action.Cutover, Problem: OverrideReasonPlaceholder})
+}
+
+// PreviewCommentOverrideReasonTooLong renders the reply to an `--override`
+// reason over the length limit.
+func PreviewCommentOverrideReasonTooLong() string {
+	return RenderInvalidOverrideReason(InvalidOverrideReasonData{Action: action.Apply, Problem: OverrideReasonTooLong, Length: 520, Limit: 500})
 }
 
 // PreviewCommentFreezeRefusedSeveral renders a cutover refused by two

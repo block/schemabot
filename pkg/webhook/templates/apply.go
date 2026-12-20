@@ -271,6 +271,10 @@ type ApplyStatusCommentData struct {
 	// above its resume command.
 	StoppedByFreeze *apitypes.FreezeStopRef
 
+	// CutoverFreeze says whether a freeze holds the cutover the footer offers,
+	// for an apply waiting for its cutover command.
+	CutoverFreeze CutoverFreeze
+
 	// SkipRevert reports whether the apply was started with --skip-revert (the
 	// apply's durable skip-revert option). Before cutover it is listed on the
 	// options line beside DeferCutover, as the plan listed it.
@@ -1629,10 +1633,10 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	}
 	switch data.State {
 	case state.Apply.WaitingForDeploy:
-		writeFooterAction(sb, "To deploy:", AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		writeCutoverFooterAction(sb, "To deploy:", "this cutover", data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 	case state.Apply.WaitingForCutover:
 		if data.DeferCutover {
-			writeFooterAction(sb, "To proceed with cutover:", AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+			writeCutoverFooterAction(sb, "To proceed with cutover:", "this cutover", data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 		} else {
 			sb.WriteString("\n---\n\n")
 			sb.WriteString("SchemaBot triggers cutover automatically — no action needed.\n")

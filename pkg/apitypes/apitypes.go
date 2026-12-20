@@ -293,6 +293,11 @@ type ChangeGateBlocker struct {
 	// EndsAt is when the blocker ends on its own. Empty when it ends only
 	// when someone lifts it.
 	EndsAt *time.Time `json:"ends_at,omitempty"`
+	// Deployments and Databases narrow what the blocker covers in its
+	// environment. Both empty means the whole environment, and so does a
+	// server that predates them, which a refusal then words as before.
+	Deployments []string `json:"deployments,omitempty"`
+	Databases   []string `json:"databases,omitempty"`
 }
 
 // RetryAfter reports whether a client should retry this error and how long it

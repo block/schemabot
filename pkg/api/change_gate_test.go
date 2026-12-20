@@ -612,6 +612,17 @@ func TestChangeGateRefusalReadsAsSentences(t *testing.T) {
 			blockers: []apitypes.ChangeGateBlocker{freeze("frz-1", "SEV-1234!", nil), freeze("frz-2", " \u200b ", &ends)},
 			want:     "production is frozen by 2 freezes. Freeze frz-1 lasts until lifted. Reason: SEV-1234! Freeze frz-2 lasts until 2026-11-23T02:00:00Z. Retry after they end or are lifted.",
 		},
+		"one freeze of one database": {
+			blockers: []apitypes.ChangeGateBlocker{{Gate: "freeze", ID: "frz-1", Databases: []string{"orders"}}},
+			want:     "Database orders in production is frozen by freeze frz-1 until lifted. Retry after it ends or is lifted.",
+		},
+		"freezes of different parts": {
+			blockers: []apitypes.ChangeGateBlocker{
+				{Gate: "freeze", ID: "frz-1", Databases: []string{"orders"}},
+				{Gate: "freeze", ID: "frz-2", Deployments: []string{"eu"}},
+			},
+			want: "Parts of production are frozen by 2 freezes. Freeze frz-1 covers database orders and lasts until lifted. Freeze frz-2 covers deployment eu and lasts until lifted. Retry after they end or are lifted.",
+		},
 	} {
 		refused := &ChangeGateRefusedError{Environment: "production", Blockers: tc.blockers}
 		assert.Equal(t, tc.want, refused.Blocked(), name)
