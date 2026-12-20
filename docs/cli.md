@@ -1377,8 +1377,11 @@ Waiting on an operator:
   clear on their own, or with a `schemabot plan` comment on the pull request.
   Rows under "Waiting on an operator" need a person: no plan and no new
   commit clears them. Each row ends with a `do:` line that says what to do.
-- **Skip the `_aggregate` row.** It rolls up the other rows of its
-  environment and blocks for as long as any of them does.
+- **An `_aggregate` row marked `aggregate_rollup` needs nothing of its
+  own.** It rolls up the other rows of its environment and blocks for as long
+  as any of them does, so read those. An `_aggregate` row with any other
+  disposition, such as `guard_blocked`, is a failure of the whole pull
+  request: act on it like any other row.
 - **`(older)` marks a row recorded for an earlier commit.** The gate treats
   such a row as blocking whatever it concluded, which is why a successful
   apply can leave the gate shut until a plan records a result for the current
@@ -1419,8 +1422,8 @@ codes. "Waits on" is the heading the row appears under.
 | `resolved` | Nothing | The plan for this commit passed. | Nothing. |
 | `blocked` | An operator | The plan for this commit concluded blocking. | Read the Check Run's summary, which says what blocks the merge. |
 | `guard_blocked` | An operator | A guard failed the check closed and recorded why. A plan that does not re-run the guard cannot clear it. | Fix what the Check Run's summary names. Then push a commit, or comment `schemabot plan -e <environment>`, to run the guard again. On the `_aggregate` row, re-run the check or push a commit. |
-| `apply_running` | SchemaBot | An apply is running on the commit the pull request is gated on. | Follow it with `schemabot status`. The check clears when the apply ends. |
-| `apply_running_on_older_commit` | SchemaBot | An apply started on an earlier commit is still running, and it owns the check. | Wait for it to end. A plan cannot replace a running apply's result; the check clears once the apply ends and a plan for the current commit lands. |
+| `apply_running` | SchemaBot | An apply is running on the commit the pull request is gated on. | Follow it with `schemabot status`. If it completes, the check clears. If it fails or stops, run `checks show` again: the row moves to `reconciliation_owed` or `apply_stopped`. |
+| `apply_running_on_older_commit` | SchemaBot | An apply started on an earlier commit is still running, and it owns the check. | Wait for it to end. A plan cannot replace a running apply's result. If the apply completes, the check clears once a plan for the current commit lands. If it fails or stops, run `checks show` again for the new disposition. |
 | `apply_stopped` | An operator | The apply that owns the check is stopped. It does not settle on its own. | Start it, cancel it, or apply the pull request again. A new apply takes over the stopped copy, and its plan shows any copy it would throw away. If a start or cancel is already pending on the stopped apply, wait for it to take effect first. |
 | `apply_owner_unknown` | An operator | An apply owns the check, but it could not be read from storage. | Find the apply for this database and environment with `schemabot status`. Treat the row as blocking until you know its state. |
 | `awaiting_plan` | SchemaBot | No plan result covers the current commit yet. | Wait for the plan. If none arrives, comment `schemabot plan -e <environment>` on the pull request. |
@@ -1428,7 +1431,7 @@ codes. "Waits on" is the heading the row appears under.
 | `awaiting_participant_result` | SchemaBot | The check is built from another deployment's result, which has not arrived. | Follow the deployment that owes the result. The block lifts when it reports. |
 | `environment_not_configured` | An operator | The row is for an environment this database is no longer configured for, so no plan of that environment can replace it. | Push a commit, or comment `schemabot plan -e <environment>` for an environment the database is configured for. The next plan of the database removes the row. |
 | `reconciliation_owed` | An operator | An apply ended in a way that may leave the target different from the pull request: for example, it failed or was rolled back, or it started before the pull request stopped changing the database. | Once the apply has settled, make the two agree: apply the change again, or change the pull request to match the target. Then comment the `schemabot plan` command the row names. After a rollback, or once the pull request no longer changes the database, change the pull request; the row says which. |
-| `aggregate_rollup` | Its rows | The `_aggregate` row, which rolls up the environment's per-database rows. | Read the other rows. The rollup clears when they all do. |
+| `aggregate_rollup` | Its rows | The `_aggregate` row, which rolls up the environment's per-database rows. | Read the other rows. The rollup clears when they all do. An `_aggregate` row with a different disposition has a problem of its own. |
 
 ### Recover missing GitHub checks
 

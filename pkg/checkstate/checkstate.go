@@ -566,7 +566,7 @@ func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead b
 		return Disposition{
 			Reason:         ReasonApplyRunning,
 			Summary:        "An apply is running against the commit the pull request is gated on.",
-			Remedy:         "Follow it with `schemabot status`. The gate clears when the apply settles.",
+			Remedy:         "Follow it with `schemabot status`. If it completes, the gate clears. If it fails or stops, run `schemabot checks show` again for what to do next.",
 			Blocking:       true,
 			SelfConverging: true,
 		}
@@ -574,7 +574,7 @@ func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead b
 	return Disposition{
 		Reason:         ReasonApplyRunningOnOlderCommit,
 		Summary:        "An apply started on an earlier commit is still running, and it owns this check.",
-		Remedy:         "A plan cannot replace a running apply's result. The gate clears when the apply settles and a plan for the current commit lands.",
+		Remedy:         "A plan cannot replace a running apply's result. If the apply completes, the gate clears once a plan for the current commit lands. If it fails or stops, run `schemabot checks show` again for what to do next.",
 		Blocking:       true,
 		SelfConverging: true,
 	}
