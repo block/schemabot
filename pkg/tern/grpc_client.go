@@ -1155,7 +1155,7 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 		}
 		errorMessage := fmt.Sprintf("remote cutover failed: %v", err)
 		if failErr := failUnacceptedCutoverRequest(ctx, c.storage, apply, preCutoverState, errorMessage, logger, remoteID); failErr != nil {
-			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %w; %w", apply.ApplyIdentifier, remoteID, err, failErr)
+			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %w (and %w)", apply.ApplyIdentifier, remoteID, err, failErr)
 		}
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError,
 			fmt.Sprintf("Remote cutover failed for apply %s (remote %s)%s: %v", apply.ApplyIdentifier, remoteID, callerApplyLogSuffix(controlRequestCaller(controlReq)), err), "", "")

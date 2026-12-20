@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"slices"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -202,5 +204,5 @@ func failCutoverSetIfCurrent(ctx context.Context, store storage.Storage, logger 
 // cutoverSetNotAppliedMessage answers a cutover request set that not every
 // operation cut over on, with the reason of the first that did not.
 func cutoverSetNotAppliedMessage(cutOver, total int, reason string) string {
-	return fmt.Sprintf("cutover reached %d of the %d operations it was sent for; %s", cutOver, total, reason)
+	return fmt.Sprintf("cutover reached %d of the %d operations it was sent for. %s", cutOver, total, ui.CapitalizeFirst(reason))
 }

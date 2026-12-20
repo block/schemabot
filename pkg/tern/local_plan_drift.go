@@ -131,12 +131,12 @@ func (r replannedChanges) record(key driftChangeKey, change replannedChange) {
 // guard fails closed: the reviewed plan no longer matches live schema, so it
 // must be regenerated against the current schema and re-reviewed before
 // re-applying. Without this an operator only learns what drifted, not what to do.
-const driftRecoveryHint = "to recover, re-plan against the current live schema to refresh the reviewed plan, then re-apply"
+const driftRecoveryHint = "Plan again against the current live schema to refresh the reviewed plan, then apply again"
 
 // missingSchemaFilesRecoveryHint gives the next step for a shard dispatch that
 // arrived without the reviewed schema files. Every current control plane
 // sends them, so the dispatch came from one older than this data plane.
-const missingSchemaFilesRecoveryHint = "to recover, upgrade the SchemaBot server that dispatched it so it sends the reviewed schema files with each shard, then plan and apply again"
+const missingSchemaFilesRecoveryHint = "Upgrade the SchemaBot server that dispatched it so it sends the reviewed schema files with each shard, then plan and apply again"
 
 // refuseShardDispatchWithoutSchemaFiles refuses a shard dispatch that carries
 // no schema files, on every path that admits one: attaching to an existing
@@ -151,7 +151,7 @@ func (c *LocalClient) refuseShardDispatchWithoutSchemaFiles(req *ternv1.ApplyReq
 	if len(req.SchemaFiles) > 0 {
 		return nil
 	}
-	return engine.NewPermanentError("shard dispatch for plan %s (database %q, target %q, shard %q) carries no schema files to re-plan against, so it was refused rather than run on this shard unchecked against its live schema; %s",
+	return engine.NewPermanentError("shard dispatch for plan %s (database %q, target %q, shard %q) carries no schema files to re-plan against, so it was refused rather than run on this shard unchecked against its live schema. %s",
 		req.PlanId, c.config.Database, req.Target, shard, missingSchemaFilesRecoveryHint)
 }
 
@@ -221,7 +221,7 @@ func (c *LocalClient) verifyMaterializedPlanMatchesLiveSchema(ctx context.Contex
 		recomputed = recomputed.restrictedToTablesOf(dispatched)
 	}
 	if err := compareDriftMultisets(recomputed, dispatched); err != nil {
-		return replannedChanges{}, engine.NewPermanentError("local schema has drifted from the reviewed plan (database %q, target %q): %w; %s", c.config.Database, req.Target, err, driftRecoveryHint)
+		return replannedChanges{}, engine.NewPermanentError("local schema has drifted from the reviewed plan for database %q, target %q (%w). %s", c.config.Database, req.Target, err, driftRecoveryHint)
 	}
 
 	// VSchema changes are namespace-level, not shard-scoped, and travel on the
@@ -240,10 +240,10 @@ func (c *LocalClient) verifyMaterializedPlanMatchesLiveSchema(ctx context.Contex
 	// fails closed instead of finalizing a keyspace nobody reviewed.
 	if !shardScoped {
 		if err := compareVSchemaParity(vschemaNamespacesFromPlanResult(c, result), vschemaNamespacesFromApplyRequest(c, req.DdlChanges)); err != nil {
-			return replannedChanges{}, engine.NewPermanentError("local vschema has drifted from the reviewed plan (database %q, target %q): %w; %s", c.config.Database, req.Target, err, driftRecoveryHint)
+			return replannedChanges{}, engine.NewPermanentError("local vschema has drifted from the reviewed plan for database %q, target %q (%w). %s", c.config.Database, req.Target, err, driftRecoveryHint)
 		}
 		if err := compareFinalizeParity(finalizeNamespacesFromPlanResult(c, result), finalizeNamespacesFromApplyRequest(c, req.DdlChanges)); err != nil {
-			return replannedChanges{}, engine.NewPermanentError("local keyspace finalization has drifted from the reviewed plan (database %q, target %q): %w; %s", c.config.Database, req.Target, err, driftRecoveryHint)
+			return replannedChanges{}, engine.NewPermanentError("local keyspace finalization has drifted from the reviewed plan for database %q, target %q (%w). %s", c.config.Database, req.Target, err, driftRecoveryHint)
 		}
 		replanned.vschemaMetadata = vschemaMetadataFromPlanResult(c, result)
 	}
@@ -333,7 +333,7 @@ func (c *LocalClient) verifyShardDispatchAgainstLiveSchema(ctx context.Context, 
 		return fmt.Errorf("dispatched plan: %w", err)
 	}
 	if err := compareDriftMultisets(recomputed.restrictedToTablesOf(dispatched), dispatched); err != nil {
-		return engine.NewPermanentError("local schema has drifted from the reviewed plan (database %q, target %q, shard %q): %w; %s", c.config.Database, req.Target, scope.shard, err, driftRecoveryHint)
+		return engine.NewPermanentError("local schema has drifted from the reviewed plan for database %q, target %q, shard %q (%w). %s", c.config.Database, req.Target, scope.shard, err, driftRecoveryHint)
 	}
 	parser, err := c.statementParser()
 	if err != nil {
@@ -412,7 +412,7 @@ func (c *LocalClient) driftMultisetFromPlanResult(result *engine.PlanResult, sha
 	for _, sc := range result.Changes {
 		for _, tc := range sc.TableChanges {
 			if tc.RefusesFile() {
-				return nil, replannedChanges{}, engine.NewPermanentError("the re-plan against this deployment's live schema refuses a schema file (database %q, table %q): %s; %s", c.config.Database, tc.Table, tc.ModeReason, driftRecoveryHint)
+				return nil, replannedChanges{}, engine.NewPermanentError("the re-plan against this deployment's live schema refuses a schema file for database %q, table %q (%s). %s", c.config.Database, tc.Table, tc.ModeReason, driftRecoveryHint)
 			}
 		}
 	}
@@ -643,7 +643,7 @@ func (c *LocalClient) stampReplannedTables(parser ddl.StatementParser, tables []
 		}
 		change := copies[occurrence]
 		if !maps.Equal(tc.Metadata, change.metadata) {
-			return engine.NewPermanentError("table %q: the objects this change acts on are not the ones the plan reviewed on this deployment (the engine's record of them differs), so it was refused rather than run against unreviewed objects; %s. If the new plan is refused here too, this deployment's objects differ from the primary deployment's and the change cannot run here", tc.Table, driftRecoveryHint)
+			return engine.NewPermanentError("table %q: the objects this change acts on are not the ones the plan reviewed on this deployment (the engine's record of them differs), so it was refused rather than run against unreviewed objects. %s. If the new plan is refused here too, this deployment's objects differ from the primary deployment's and the change cannot run here", tc.Table, driftRecoveryHint)
 		}
 		change.stampOnto(tc)
 	}

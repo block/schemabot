@@ -14,6 +14,7 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // cutoverTurnMember is one operation of a seeded multi-operation apply: its
@@ -584,7 +585,7 @@ func TestGRPCClient_DeferredCutoverSetFailedByTheDataPlaneAfterAcceptingFails(t 
 	require.NoError(t, err)
 	require.NotNil(t, settled)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status)
-	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for; engine refused the cutover", settled.ErrorMessage)
+	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for. Engine refused the cutover", settled.ErrorMessage)
 	assert.Equal(t, pending.Revision, settled.Revision, "the failure settles the command that was sent")
 }
 
@@ -726,7 +727,7 @@ func TestGRPCClient_DeferredCutoverSetShareUnansweredForTheWindowSettlesAsUnconf
 	settled, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCutover)
 	require.NoError(t, err)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status)
-	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for; "+remoteCutoverOutcomeUnconfirmedMessage, settled.ErrorMessage)
+	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for. "+ui.CapitalizeFirst(remoteCutoverOutcomeUnconfirmedMessage), settled.ErrorMessage)
 	logs, err := stor.ApplyLogs().List(t.Context(), storage.ApplyLogFilter{ApplyID: apply.ID})
 	require.NoError(t, err)
 	var messages []string

@@ -23,7 +23,6 @@ var written = map[string]string{
 	"lock wait timeout exceeded; try restarting transaction": "MySQL's error text, in a preview fixture",
 	"Lock wait timeout exceeded; try restarting transaction": "MySQL's error text, in a preview fixture",
 	"DROP COLUMN created_by; DROP COLUMN published_by":       "a list of changes, in a preview fixture",
-	"; value": "the separator between plan findings, each shown on its own line",
 	"CREATE TYPE app.order_status AS ENUM ('new'); CREATE TABLE billing.refunds (id bigint PRIMARY KEY);": "SQL statements, in a test fixture",
 	"MODIFY COLUMN price_cents: INT → SMALLINT (potential data loss); DROP INDEX idx_category":            "a list of changes, in a preview fixture",
 	"The schema change failed on the target; see the server logs for the reason.":                         "an earlier wording of the generic failure, kept to recognize reasons stored under it",
@@ -117,6 +116,21 @@ func f(w io.Writer, err error, unread report, parseErr *syntaxError, names strin
 		`p.go:4: "Could not read %s: %q. Run it again."`,
 		`p.go:5: "The parser stopped at column %d: %s. Correct it."`,
 	}, got)
+}
+
+// A semicolon that a format verb or a value follows starts a clause too: the
+// verb fills it with a cause or a next step at runtime. A semicolon between
+// list items, such as code spans, does not.
+func TestChainedFindsAClauseAVerbOrValueOpens(t *testing.T) {
+	for text, want := range map[string]bool{
+		"local schema has drifted (target %q): %w; %s": true,
+		"cutover reached %d of %d operations; %s":      true,
+		"held by a schema change; value":               true,
+		"%s (and %w)":                                  false,
+		"Tables: `a`; `b`":                             false,
+	} {
+		assert.Equal(t, want, Chained(text), text)
+	}
 }
 
 // A wrapped cause spliced between sentences with a colon is a chain too,

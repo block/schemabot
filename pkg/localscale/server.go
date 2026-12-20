@@ -637,9 +637,9 @@ func (s *Server) ResetState(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("waiting for schema changes to cancel: %w; %s", ctx.Err(), s.resetStateDiagnosticsWithLastError(ctx, lastCheckErr))
+			return fmt.Errorf("waiting for schema changes to cancel: %w (%s)", ctx.Err(), s.resetStateDiagnosticsWithLastError(ctx, lastCheckErr))
 		case <-timer.C:
-			return fmt.Errorf("timed out waiting for schema changes to reach terminal state; %s", s.resetStateDiagnosticsWithLastError(ctx, lastCheckErr))
+			return fmt.Errorf("timed out waiting for schema changes to reach terminal state (%s)", s.resetStateDiagnosticsWithLastError(ctx, lastCheckErr))
 		case <-ticker.C:
 		}
 	}

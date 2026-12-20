@@ -595,7 +595,7 @@ func (c *LocalClient) processPendingCutoverControlRequest(ctx context.Context, a
 		// bounds the wait for a database that stays unreachable.
 		settle, holdErr := holdCutoverRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, 0, unknownSince, time.Now(), err, logger)
 		if holdErr != nil {
-			return fmt.Errorf("process pending cutover for apply %s: %w; %w", apply.ApplyIdentifier, err, holdErr)
+			return fmt.Errorf("process pending cutover for apply %s: %w (and %w)", apply.ApplyIdentifier, err, holdErr)
 		}
 		if !settle {
 			return nil
@@ -612,7 +612,7 @@ func (c *LocalClient) processPendingCutoverControlRequest(ctx context.Context, a
 	// stored as cutting_over with no cutover behind it.
 	if err != nil {
 		if failErr := failUnacceptedCutoverRequest(ctx, c.storage, apply, preCutoverState, err.Error(), logger); failErr != nil {
-			return fmt.Errorf("process pending cutover for apply %s: %w; %w", apply.ApplyIdentifier, err, failErr)
+			return fmt.Errorf("process pending cutover for apply %s: %w (and %w)", apply.ApplyIdentifier, err, failErr)
 		}
 		return fmt.Errorf("process pending cutover for apply %s: %w", apply.ApplyIdentifier, err)
 	}
@@ -3819,7 +3819,7 @@ func (c *LocalClient) cutOverBoundOperation(ctx context.Context, apply *storage.
 	if cutoverOutcomeStillUnknown(err, unknownSince) {
 		settle, holdErr := holdCutoverRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, operationID, unknownSince, time.Now(), err, logger, "bound_operation_id", operationID)
 		if holdErr != nil {
-			return false, fmt.Errorf("process pending cutover for apply %s operation %d: %w; %w", apply.ApplyIdentifier, operationID, err, holdErr)
+			return false, fmt.Errorf("process pending cutover for apply %s operation %d: %w (and %w)", apply.ApplyIdentifier, operationID, err, holdErr)
 		}
 		if !settle {
 			return false, nil

@@ -314,10 +314,10 @@ func TestLocalClient_CutoverCommandIsRecordedOncePerCommandID(t *testing.T) {
 	assert.Equal(t, int64(0), recorded.Revision)
 
 	recorded.Status = storage.ControlRequestFailed
-	recorded.ErrorMessage = "cutover reached 1 of the 2 operations it was sent for; engine refused the cutover"
+	recorded.ErrorMessage = "cutover reached 1 of the 2 operations it was sent for. Engine refused the cutover"
 	afterFailure := cutover("9.0")
 	assert.False(t, afterFailure.Accepted, "a re-send of a failed command is answered with the failure")
-	assert.Equal(t, "cutover reached 1 of the 2 operations it was sent for; engine refused the cutover", afterFailure.ErrorMessage)
+	assert.Equal(t, "cutover reached 1 of the 2 operations it was sent for. Engine refused the cutover", afterFailure.ErrorMessage)
 	assert.Equal(t, "9.0", afterFailure.CommandId)
 	assert.Equal(t, storage.ControlRequestFailed, recorded.Status, "the failed command is not re-armed")
 	assert.Equal(t, int64(0), recorded.Revision)
