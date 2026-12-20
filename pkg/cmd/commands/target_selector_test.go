@@ -38,7 +38,7 @@ func TestPlanCmd_TargetRequiresEnvironment(t *testing.T) {
 	cmd := PlanCmd{SchemaDir: writeTestSchemaDir(t), Target: "payments-002"}
 	err := cmd.Run(&Globals{Endpoint: "http://unreachable.invalid"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pass -e")
+	assert.Contains(t, err.Error(), "Pass -e")
 }
 
 // narrowedPlanServer serves plan from /api/plan, the given active applies from

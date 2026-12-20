@@ -1647,7 +1647,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	case state.Apply.Recovering:
 		sb.WriteString("\n---\n\n")
 		if pct, ok := recoveringCopyPercent(data.Tables); ok {
-			fmt.Fprintf(sb, "Recovering after restart. Row copy is in progress (%s); once recovery completes, progress returns to the normal row-copy view.\n", pct)
+			fmt.Fprintf(sb, "Recovering after restart. Row copy is in progress (%s). Once recovery completes, progress returns to the normal row-copy view.\n", pct)
 		} else {
 			sb.WriteString("Recovering after restart. Cutover will be available once recovery completes.\n")
 		}

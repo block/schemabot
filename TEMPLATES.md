@@ -372,6 +372,66 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-same-tables-across-schemas"></a><strong>MySQL Plan (Same Tables Across Schemas)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Names: `testapp_1`, `testapp_2`, `testapp_3`
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at` (`created_at`);
+```
+
+```sql
+ALTER TABLE `flags`
+    ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;
+```
+
+```sql
+ALTER TABLE `notes`
+    MODIFY COLUMN `body` text COLLATE utf8mb4_0900_ai_ci;
+```
+
+#### Schema Name: `testapp_4`
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at` (`created_at`);
+```
+
+```sql
+ALTER TABLE `flags`
+    ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;
+```
+
+📊 **Table sizes**:
+- `orders`: ~31.6 GB across 4 schemas · largest ~9.8 GB on `testapp_4` · smallest ~6.1 GB
+
+🔤 **Collation changes**: these columns sort and compare under a new collation after the apply.
+- `body` on `notes` in schemas `testapp_1`, `testapp_2`, `testapp_3`: `utf8mb4_general_ci` → `utf8mb4_0900_ai_ci`
+  - Trailing spaces become significant (NO PAD): `'abc'` and `'abc '` stop comparing equal.
+  - Values that differ only by accents or other characters can start comparing equal.
+
+⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit
+- `flags` in all 4 schemas: the table has \~40 rows
+
+📋 **Plan**: **11** tables to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-partitioned-tables"></a><strong>MySQL Plan (Partitioned Tables)</strong></summary>
 
 
@@ -1212,8 +1272,8 @@ ALTER TABLE `orders`
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `users`: dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again.
-- `orders`: adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again.
+- `users`: dropping primary key is not supported. Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again.
+- `orders`: adding foreign key constraints is not supported. Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again.
 
 📋 **Plan**: **1** table to alter, **2** changes refused
 
@@ -4805,7 +4865,7 @@ This repository is too large for GitHub to return its full tree, so SchemaBot se
 
 This SchemaBot instance has no `payments` entry under `databases` in its server configuration, so it cannot plan or apply schema changes for it. A `schemabot.yaml` declaring `database: payments` is not enough on its own: the database also has to be configured on the SchemaBot server.
 
-Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or ask whoever runs SchemaBot to configure the database.
+Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or add the database to the server config.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4822,7 +4882,7 @@ Check that the database name, from `-d` or from `schemabot.yaml`, matches one th
 
 The staging SchemaBot deployment has no `ledger` entry under `databases`, and this schema directory is not under any path it expects another deployment to report on.
 
-If `ledger` is new to SchemaBot, ask whoever runs SchemaBot to register it with this schema directory. If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.
+If `ledger` is new to SchemaBot, register it with this schema directory in the server config. If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4842,7 +4902,7 @@ The staging SchemaBot deployment has none of these databases under `databases`, 
 - `services/ledger/schema` declares database `ledger`
 - `services/payments/schema` declares database `payments`
 
-For each database that is new to SchemaBot, ask whoever runs SchemaBot to register it with its schema directory. For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it.
+For each database that is new to SchemaBot, register it with its schema directory in the server config. For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4859,7 +4919,7 @@ For each database that is new to SchemaBot, ask whoever runs SchemaBot to regist
 
 The SchemaBot server configures `payments` to accept schema changes from other repositories only: this repository is not in the database's `allowed_repos`, so no `schemabot.yaml` in it can manage the database and none was searched.
 
-Ask whoever runs SchemaBot to add this repository to the database's `allowed_repos` if it should manage the database, or check that the database name, from `-d` or from `schemabot.yaml`, names the right database.
+Add this repository to the database's `allowed_repos` in the server config if it should manage the database, or check that the database name, from `-d` or from `schemabot.yaml`, names the right database.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4876,7 +4936,7 @@ Ask whoever runs SchemaBot to add this repository to the database's `allowed_rep
 
 GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server, and it has none it can search exhaustively for `payments`: the database is not configured on this instance, or its `allowed_dirs` leave the location of its config open.
 
-Ask whoever runs SchemaBot to configure the database with an `allowed_dirs` entry naming its schema directory, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
+Give the database an `allowed_dirs` entry naming its schema directory in the server config, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4920,7 +4980,7 @@ This PR changes schema under the following path(s), which SchemaBot is not confi
 
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
-If SchemaBot should manage them, ask whoever runs SchemaBot to add the directory to the database's `allowed_dirs` in the server config. Otherwise, remove these schema changes from this PR.
+If SchemaBot should manage them, add the directory to the database's `allowed_dirs` in the server config. Otherwise, remove these schema changes from this PR.
 <!-- schemabot:offer-support-channel -->
 
 > 💬 Support: [#schema-help](https://chat.example.com/schema-help).
@@ -10496,7 +10556,7 @@ ALTER TABLE `users`
 **⛔ Rollback rejected**: 1 planned change the engine refuses to execute
 - `users`: Spirit cannot change a primary key, and the table has \~48,200 rows, over the 10,000 row bound for direct execution
 
-SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made.
 
 </details>
 
@@ -10527,7 +10587,7 @@ ALTER TABLE app.metrics
 **⛔ Rollback rejected**: 1 planned change the engine refuses to execute
 - `metrics`: retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online
 
-SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made.
 
 ⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.
 

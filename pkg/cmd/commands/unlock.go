@@ -82,7 +82,7 @@ func (cmd *UnlockCmd) Run(g *Globals) error {
 		// without a question, as an owned release is.
 		if heldByAnotherOwner(existingLock, owner) && !cmd.AutoApprove {
 			if cmd.JSON {
-				return fmt.Errorf("the lock on %s (%s) is held by %s and --json cannot ask for confirmation, so it was not released; add -y to release it without asking",
+				return fmt.Errorf("the lock on %s (%s) is held by %s and --json cannot ask for confirmation, so it was not released. Add -y to release it without asking",
 					database, dbType, ui.TerminalSafeLine(existingLock.Owner))
 			}
 			if !stdinIsTerminal() {
@@ -160,7 +160,7 @@ func (cmd *UnlockCmd) Run(g *Globals) error {
 		}
 		if cmd.JSON {
 			return &refusalError{
-				text: fmt.Sprintf("the lock on %s (%s) is held by %s, so it was not released; only its owner can release it, or use --force",
+				text: fmt.Sprintf("the lock on %s (%s) is held by %s, so it was not released. Only its owner can release it, unless you pass --force",
 					database, dbType, ui.TerminalSafeLine(existingLock.Owner)),
 				cause: err,
 			}

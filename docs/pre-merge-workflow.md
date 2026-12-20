@@ -293,9 +293,9 @@ on PRs without schema edits too. Try these ways to refresh it:
 2. **Comment `schemabot plan`.** That asks SchemaBot to re-plan the current
    head directly, refreshing the check without changing the branch.
 
-If the check is still missing, ask an operator to check event processing and
-branch-protection configuration. Operators can also sweep open PRs for missing
-or stuck checks with
+If the check is still missing, look at SchemaBot's event processing and the
+branch-protection configuration. You can also sweep open PRs for missing or
+stuck checks with
 `schemabot checks backfill`, described in
 [check-runs.md](check-runs.md#backfilling-missing-check-runs). SchemaBot also
 recovers many lost webhooks on its own: within minutes for a push, and otherwise

@@ -288,7 +288,7 @@ func (m WatchModel) progressSections() (string, string) {
 	case state.IsState(m.state, state.Apply.Recovering):
 		f.WriteString("\n\n")
 		if pct, ok := recoveringCopyPercent(m.tables); ok {
-			fmt.Fprintf(&f, "SchemaBot is recovering after restart.\nRow copy is in progress (%s); once recovery completes, progress returns to the normal row-copy view. (ESC to detach)\n", pct)
+			fmt.Fprintf(&f, "SchemaBot is recovering after restart.\nRow copy is in progress (%s). Once recovery completes, progress returns to the normal row-copy view. (ESC to detach)\n", pct)
 		} else {
 			f.WriteString("SchemaBot is recovering after restart.\n")
 			f.WriteString("Cutover will be available once recovery completes. (ESC to detach)\n")

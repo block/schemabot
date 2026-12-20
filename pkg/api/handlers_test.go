@@ -5184,7 +5184,7 @@ func TestProgressByApplyIDWhenTernClientIsUnavailable(t *testing.T) {
 			},
 			wantStatus:   http.StatusServiceUnavailable,
 			wantCode:     apitypes.ErrCodeEngineUnavailable,
-			wantContains: "whoever runs SchemaBot can find the cause in the server log",
+			wantContains: "the cause is in the SchemaBot server log",
 		},
 		{
 			name:         "named deployment is not in the server config",
@@ -5252,7 +5252,7 @@ func TestProgressByApplyIDAnswers503WhenEngineProgressFails(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
 	assert.Equal(t, "SchemaBot could not read this apply's progress from its schema change engine. "+
-		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.", resp.Error)
+		"Retry in a moment. If it keeps failing, the cause is in the SchemaBot server log.", resp.Error)
 	assert.NotContains(t, w.Body.String(), connectionFragment)
 }
 

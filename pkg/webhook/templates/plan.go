@@ -211,6 +211,12 @@ type BlockedChangeData struct {
 	// (apitypes.BlockedChange.WithoutStatement), which the plan summary counts
 	// as refused changes.
 	WithoutStatement int
+	// Namespaces, TotalNamespaces, and NamespaceNoun mirror
+	// DirectChangeData's, so the two disclosures keep one shape. A refused
+	// change leaves them empty and names its namespace in Table.
+	Namespaces      []string
+	TotalNamespaces int
+	NamespaceNoun   presentation.Noun
 }
 
 // DirectChangeData is a planned change the database's direct execution policy
@@ -245,6 +251,50 @@ type DirectChangeData struct {
 	Statements       []string
 	Unrefused        int
 	WithoutStatement int
+	// Namespaces names every namespace whose plan runs this same change
+	// directly, once FoldDirectNamespaces merged their copies, so a change a
+	// database runs in each of its schemas is listed once.
+	Namespaces []string
+	// TotalNamespaces is how many namespaces the plan changes, so the line
+	// reads "in all 8 schemas" or "in 3 of 8 schemas". Zero when the line
+	// names no namespace.
+	TotalNamespaces int
+	// NamespaceNoun is what the plan calls its namespaces, set with
+	// TotalNamespaces.
+	NamespaceNoun presentation.Noun
+}
+
+// FoldDirectNamespaces merges the direct changes that differ only in their
+// namespace into one change naming each namespace that runs it, as
+// FoldUnsafeNamespaces does for unsafe changes. total is how many namespaces
+// the plan changes. Changes that all hold in one namespace are returned as
+// they are, since their table needs no namespace beside it.
+func FoldDirectNamespaces(changes []DirectChangeData, noun presentation.Noun, total int) []DirectChangeData {
+	if !directChangesSpanNamespaces(changes) {
+		return changes
+	}
+	folds := presentation.FoldNamespaces(changes,
+		func(c DirectChangeData) string { return c.Namespace },
+		func(c DirectChangeData) string {
+			return fmt.Sprintf("%q %q %d %q %d %q %d", c.Table, c.Reason, max(c.Steps, 1), c.Shards, c.TotalShards, c.Targets, c.TotalTargets)
+		})
+	folded := make([]DirectChangeData, 0, len(folds))
+	for _, fold := range folds {
+		c := fold.Item
+		c.Namespaces = fold.Namespaces
+		c.TotalNamespaces = max(total, len(fold.Namespaces))
+		c.NamespaceNoun = noun
+		folded = append(folded, c)
+	}
+	return folded
+}
+
+// directChangesSpanNamespaces reports whether the changes are read from more
+// than one namespace.
+func directChangesSpanNamespaces(changes []DirectChangeData) bool {
+	return slices.ContainsFunc(changes, func(c DirectChangeData) bool {
+		return c.Namespace != changes[0].Namespace
+	})
 }
 
 // AttributedChangeData is a table carrying a planned destructive change that
@@ -1406,7 +1456,7 @@ func writeWhoCanApply(sb *strings.Builder, database string, auth *ApplyAuthoriza
 	}
 	operators, others := auth.OperatorPrincipals, auth.OtherPrincipals
 	if len(operators) == 0 && len(others) == 0 {
-		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n", ui.CodeSpan(database))
+		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Name its `operator_teams` or `operator_users` in the server config.\n", ui.CodeSpan(database))
 		return
 	}
 	fmt.Fprintf(sb, "\n🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))
@@ -2998,41 +3048,40 @@ func countPlanDDLBlocks(changes []KeyspaceChangeData, isMySQL bool) int {
 	return count
 }
 
-// tableSizeEntry is one line of the size section: the table's display name,
-// qualified with its keyspace when the plan spans several, and its sizes.
+// tableSizeEntry is one line of the size section: the table's display name
+// and its sizes.
 type tableSizeEntry struct {
 	name string
-	// size is the table's estimate on a single-target plan.
+	// namespace names the one namespace the line's table is in, on a plan
+	// that sizes tables in several, and namespaceNoun is what the plan calls
+	// it. Empty otherwise.
+	namespace     string
+	namespaceNoun presentation.Noun
+	// size is the table's estimate when the line has one copy of the table.
 	size TableSizeData
-	// perTarget is each rollout target's estimate for the table, in rollout
-	// order, on a multi-target plan. Nil on a single-target plan, which names
-	// no target.
-	perTarget []TargetTableSize
+	// members is the table's estimate on each copy the line covers, in plan
+	// order: each rollout target that changes it on a multi-target plan, or
+	// each namespace that sizes it on a plan of several namespaces. Nil when
+	// the line has one copy, which names no member.
+	members []presentation.MemberTableSize
+	// memberNoun is what members are called, set with members.
+	memberNoun presentation.Noun
 }
 
-// multiTarget reports that the line is for a table a rollout changes.
-func (e tableSizeEntry) multiTarget() bool {
-	return e.perTarget != nil
+// coversMembers reports that the line covers the table on several targets or
+// in several namespaces, so its size clause names them.
+func (e tableSizeEntry) coversMembers() bool {
+	return e.members != nil
 }
 
-// memberSizes is each target's estimate for the table, in rollout order, in
-// the shape the shared size formatter takes.
-func (e tableSizeEntry) memberSizes() []presentation.MemberTableSize {
-	sizes := make([]presentation.MemberTableSize, len(e.perTarget))
-	for i, ts := range e.perTarget {
-		sizes[i] = presentation.MemberTableSize{Member: ts.Target, EstimatedBytes: ts.Size.EstimatedBytes}
-	}
-	return sizes
-}
-
-// rankBytes is the figure the section ranks the table by: its estimate, or on
-// a multi-target plan the total across the targets that report one. Nil when
-// no estimate is known.
+// rankBytes is the figure the section ranks the table by: its estimate, or,
+// for a line that covers several members, the total across the members that
+// report one. Nil when no estimate is known.
 func (e tableSizeEntry) rankBytes() *int64 {
-	if !e.multiTarget() {
+	if !e.coversMembers() {
 		return e.size.EstimatedBytes
 	}
-	total, sized := presentation.SumTableSizeBytes(e.memberSizes())
+	total, sized := presentation.SumTableSizeBytes(e.members)
 	if sized == 0 {
 		return nil
 	}
@@ -3040,12 +3089,12 @@ func (e tableSizeEntry) rankBytes() *int64 {
 }
 
 // hasAnyEstimate reports whether the line carries a byte estimate for at
-// least one target.
+// least one member.
 func (e tableSizeEntry) hasAnyEstimate() bool {
-	if !e.multiTarget() {
+	if !e.coversMembers() {
 		return hasSizeEstimate(e.size)
 	}
-	_, sized := presentation.SumTableSizeBytes(e.memberSizes())
+	_, sized := presentation.SumTableSizeBytes(e.members)
 	return sized > 0
 }
 
@@ -3056,9 +3105,9 @@ func (e tableSizeEntry) hasAnyEstimate() bool {
 // metadata-only statements renders no section at all, and neither does a plan
 // where no table has an estimate: an engine that does not estimate sizes
 // would otherwise show "unavailable" on every line, which reads as a failed
-// probe when none ran. Table names carry
-// their keyspace when the plan spans more than one keyspace with sizes, so a
-// shared table name stays unambiguous.
+// probe when none ran. When the plan sizes tables in more than one keyspace,
+// a table is listed once with its size in each keyspace that holds it, so a
+// table every schema changes reads as one line rather than one per schema.
 //
 // Up to presentation.TableSizesInlineLimit tables are listed in plan order;
 // past that the section collapses and lists the largest tables first. A rollout whose
@@ -3077,7 +3126,7 @@ func writeTableSizesSection(sb *strings.Builder, data PlanCommentData) {
 	if data.applyingWithoutConfirmation() {
 		return
 	}
-	entries := tableSizeEntries(data.Changes)
+	entries := tableSizeEntries(data.Changes, NamespaceNounFor(data.IsMySQL, data.DatabaseType))
 	var drift *DeploymentDriftData
 	switch {
 	case data.DeploymentDrift != nil && len(data.DeploymentDrift.TableSizes) > 0:
@@ -3158,25 +3207,74 @@ func primaryTargetSizeScope(drift *DeploymentDriftData, code func(string) string
 
 // tableSizeEntries flattens every keyspace's sized tables into section lines,
 // in plan order.
-func tableSizeEntries(changes []KeyspaceChangeData) []tableSizeEntry {
+//
+// When more than one keyspace sizes tables, a table held in several of them is
+// one line carrying its size in each, named with noun, and a table held in
+// one names that keyspace. A table on a sharded keyspace keeps a line of its
+// own, so its shard count stays beside its size.
+func tableSizeEntries(changes []KeyspaceChangeData, noun presentation.Noun) []tableSizeEntry {
 	keyspacesWithSizes := 0
 	for _, ks := range changes {
 		if len(ks.TableSizes) > 0 {
 			keyspacesWithSizes++
 		}
 	}
-	qualify := keyspacesWithSizes > 1
 	var entries []tableSizeEntry
-	for _, ks := range changes {
-		for _, ts := range ks.TableSizes {
-			name := ts.Table
-			if qualify {
-				name = ks.Keyspace + "." + ts.Table
+	if keyspacesWithSizes <= 1 {
+		for _, ks := range changes {
+			for _, ts := range ks.TableSizes {
+				entries = append(entries, tableSizeEntry{name: ts.Table, size: ts})
 			}
-			entries = append(entries, tableSizeEntry{name: name, size: ts})
 		}
+		return entries
+	}
+	for _, copies := range tableCopiesAcrossKeyspaces(changes) {
+		entries = append(entries, namespacedTableSizeEntry(copies, noun))
 	}
 	return entries
+}
+
+// keyspaceTableSize is one keyspace's size for a table.
+type keyspaceTableSize struct {
+	keyspace string
+	size     TableSizeData
+}
+
+// tableCopiesAcrossKeyspaces groups the sized tables by name, in the order
+// each name first appears, so a table every keyspace holds is one group. A
+// table on a sharded keyspace is a group of its own.
+func tableCopiesAcrossKeyspaces(changes []KeyspaceChangeData) [][]keyspaceTableSize {
+	at := make(map[string]int)
+	var groups [][]keyspaceTableSize
+	for _, ks := range changes {
+		for _, ts := range ks.TableSizes {
+			c := keyspaceTableSize{keyspace: ks.Keyspace, size: ts}
+			i, seen := at[ts.Table]
+			if seen && ts.ShardCount == 0 {
+				groups[i] = append(groups[i], c)
+				continue
+			}
+			groups = append(groups, []keyspaceTableSize{c})
+			if ts.ShardCount == 0 {
+				at[ts.Table] = len(groups) - 1
+			}
+		}
+	}
+	return groups
+}
+
+// namespacedTableSizeEntry is the section line for one table's copies on a
+// plan that sizes tables in several namespaces.
+func namespacedTableSizeEntry(copies []keyspaceTableSize, noun presentation.Noun) tableSizeEntry {
+	first := copies[0]
+	if len(copies) == 1 {
+		return tableSizeEntry{name: first.size.Table, namespace: first.keyspace, namespaceNoun: noun, size: first.size}
+	}
+	members := make([]presentation.MemberTableSize, len(copies))
+	for i, c := range copies {
+		members[i] = presentation.MemberTableSize{Member: c.keyspace, EstimatedBytes: c.size.EstimatedBytes}
+	}
+	return tableSizeEntry{name: first.size.Table, members: members, memberNoun: noun}
 }
 
 // targetTableSizeEntries groups every target's sizes into one section line per
@@ -3201,26 +3299,35 @@ func targetTableSizeEntries(sizes []TargetTableSize) []tableSizeEntry {
 			}
 			i = len(entries)
 			at[key] = i
-			entries = append(entries, tableSizeEntry{name: name, perTarget: []TargetTableSize{}})
+			entries = append(entries, tableSizeEntry{name: name, members: []presentation.MemberTableSize{}, memberNoun: presentation.TargetNoun})
 		}
-		entries[i].perTarget = append(entries[i].perTarget, ts)
+		entries[i].members = append(entries[i].members, presentation.MemberTableSize{Member: ts.Target, EstimatedBytes: ts.Size.EstimatedBytes})
 	}
 	return entries
 }
 
 func writeTableSizeLines(sb *strings.Builder, entries []tableSizeEntry) {
 	for _, e := range entries {
-		fmt.Fprintf(sb, "- %s: %s\n", ui.CodeSpan(e.name), formatTableSizeEntry(e))
+		fmt.Fprintf(sb, "- %s: %s\n", e.label(), formatTableSizeEntry(e))
 	}
 }
 
-// formatTableSizeEntry renders a section line's size clause. On a multi-target
-// plan the clause is the shared rollout size clause, with each target in code.
+// label names the line's table, with its namespace when the line names one.
+func (e tableSizeEntry) label() string {
+	if e.namespace == "" {
+		return ui.CodeSpan(e.name)
+	}
+	return fmt.Sprintf("%s in %s %s", ui.CodeSpan(e.name), e.namespaceNoun.Singular, ui.CodeSpan(e.namespace))
+}
+
+// formatTableSizeEntry renders a section line's size clause. A line that
+// covers several targets or namespaces uses the shared rollout size clause,
+// with each member in code.
 func formatTableSizeEntry(e tableSizeEntry) string {
-	if !e.multiTarget() {
+	if !e.coversMembers() {
 		return formatTableSize(e.size)
 	}
-	return presentation.FormatMemberTableSize(presentation.TargetNoun, e.memberSizes(), ui.CodeSpan)
+	return presentation.FormatMemberTableSize(e.memberNoun, e.members, ui.CodeSpan)
 }
 
 // hasSizeEstimate reports that the table's on-disk footprint is known. The
@@ -3590,6 +3697,16 @@ const nameGridWidth = 80
 
 // nameGridGap separates the grid's columns.
 const nameGridGap = "  "
+
+// writeNamespaceNameGrid lists, collapsed under an item, the namespaces its
+// line counts rather than names (presentation.NamesSomeOfMany), so a reader
+// can still find which namespaces the item holds in. It writes nothing when
+// the line already names them or says all of them.
+func writeNamespaceNameGrid(sb *strings.Builder, indent string, scope presentation.NamespaceScope, namespaces []string) {
+	if presentation.NamesSomeOfMany(namespaces, scope.Total) {
+		writeCollapsedNameGrid(sb, indent, presentation.NamespaceListTitle(scope.Noun), namespaces)
+	}
+}
 
 // writeCollapsedNameGrid writes members' names as a grid behind a collapsed
 // block whose summary line is summary, every line prefixed with indent so the
@@ -4685,6 +4802,9 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 	fmt.Fprintf(sb, "⚙️ **%s**: %d %s will run as %s\n", label, n, pluralize("change", n), runsAs)
 	for _, c := range changes {
 		table := ui.CodeSpan(c.Table)
+		if len(c.Namespaces) > 0 {
+			table += " in " + presentation.NamespacesPhrase(c.NamespaceNoun, c.Namespaces, c.TotalNamespaces, ui.CodeSpan)
+		}
 		if len(c.Shards) > 0 {
 			table = fmt.Sprintf("%s (%s)", table, planShardList(c.Shards, c.TotalShards))
 		}
@@ -4692,6 +4812,7 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 			table = fmt.Sprintf("%s on %s", table, planGroupList(targetNoun, c.Targets, c.TotalTargets))
 		}
 		writeEngineReasonItem(sb, table, c.Reason)
+		writeNamespaceNameGrid(sb, "  ", presentation.NamespaceScope{Noun: c.NamespaceNoun, Total: c.TotalNamespaces}, c.Namespaces)
 	}
 	if len(footer) > 0 {
 		sb.WriteString("\n" + strings.Join(footer, " ") + "\n")
@@ -5499,9 +5620,7 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 	if w.Suggestion != "" {
 		fmt.Fprintf(sb, "%s*%s*\n", indent, markdownReason(w.Suggestion))
 	}
-	if presentation.NamesSomeOfMany(w.Namespaces, w.TotalNamespaces) {
-		writeCollapsedNameGrid(sb, indent, presentation.NamespaceListTitle(w.namespaceNoun), w.Namespaces)
-	}
+	writeNamespaceNameGrid(sb, indent, presentation.NamespaceScope{Noun: w.namespaceNoun, Total: w.TotalNamespaces}, w.Namespaces)
 	if len(w.Targets) > shardNamesInlineLimit {
 		writeCollapsedNameGrid(sb, indent, "Target names", w.Targets)
 	}

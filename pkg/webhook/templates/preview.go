@@ -483,6 +483,48 @@ func PreviewCommentPlanCollationChanges() string {
 	})
 }
 
+// PreviewCommentPlanAcrossSchemas renders a plan for a database with one
+// schema per tenant, where the same tables change in every schema. Each table
+// is one line naming its schemas: its size in each, the collation move it makes
+// in three of them, and the direct execution it runs in all of them.
+func PreviewCommentPlanAcrossSchemas() string {
+	schemas := []string{"testapp_1", "testapp_2", "testapp_3", "testapp_4"}
+	orderSizes := []int64{8_400_000_000, 6_100_000_000, 7_300_000_000, 9_800_000_000}
+	var changes []KeyspaceChangeData
+	var direct []DirectChangeData
+	for i, schema := range schemas {
+		ks := KeyspaceChangeData{
+			Keyspace: schema,
+			Statements: []string{
+				"ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`);",
+				"ALTER TABLE `flags` ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;",
+			},
+			TableSizes: []TableSizeData{{Table: "orders", EstimatedBytes: previewBytes(orderSizes[i])}},
+		}
+		if i < 3 {
+			ks.Statements = append(ks.Statements, "ALTER TABLE `notes` MODIFY COLUMN `body` text COLLATE utf8mb4_0900_ai_ci;")
+			ks.CollationChanges = []CollationChangeData{{
+				Table: "notes", Column: "body", From: "utf8mb4_general_ci", To: "utf8mb4_0900_ai_ci",
+				Case: engine.ComparisonUnchanged, TrailingSpaces: engine.ComparisonBecomesSensitive,
+				CanMergeValues: true,
+			}}
+		}
+		changes = append(changes, ks)
+		direct = append(direct, DirectChangeData{Namespace: schema, Table: "flags", Reason: "the table has ~40 rows"})
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:      "testapp",
+		Environment:   "staging",
+		HeadSHA:       previewHeadSHA,
+		Repository:    previewRepository,
+		RequestedBy:   previewRequestedBy,
+		IsMySQL:       true,
+		DatabaseType:  "mysql",
+		Changes:       changes,
+		DirectChanges: FoldDirectNamespaces(direct, presentation.SchemaNoun, len(schemas)),
+	})
+}
+
 // previewManyTableSizes is the table set PreviewCommentPlanManyTables indexes:
 // a spread of sizes from kilobytes to hundreds of gigabytes, in plan
 // (alphabetical) order, with two tables whose size probe returned nothing.
@@ -584,8 +626,8 @@ func PreviewCommentPlanBlocked() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
-			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
-			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
+			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported. Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again."),
+			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported. Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again."),
 		),
 	})
 }

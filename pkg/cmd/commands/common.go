@@ -732,7 +732,7 @@ func noteApplyEnvironmentMismatch(applyID, named, ranIn string) {
 	if named == "" || ranIn == "" || storage.CanonicalKey(named) == storage.CanonicalKey(ranIn) {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "%s ran in %s, not %s; showing it anyway.\n",
+	fmt.Fprintf(os.Stderr, "%s ran in %s, not %s. Showing it anyway.\n",
 		ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(ranIn), ui.TerminalSafeLine(named))
 }
 
@@ -828,7 +828,7 @@ func normalizeShardNames(shards []string) ([]string, error) {
 	for i, shard := range shards {
 		out[i] = strings.TrimSpace(shard)
 		if out[i] == "" {
-			return nil, fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+			return nil, fmt.Errorf("--shard lists an empty shard name. Separate shard names with single commas, as in --shard=-80,80-c0")
 		}
 	}
 	return out, nil
@@ -863,7 +863,7 @@ func writeNarrowedTo(planResult *apitypes.PlanResponse) {
 		for i, shard := range planResult.NarrowedToShards {
 			shards[i] = ui.TerminalSafeLine(shard)
 		}
-		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(shards, ", "))
+		fmt.Printf("Shards: %s. An apply of this plan runs on these shards alone. Apply again without --shard to finish.\n", strings.Join(shards, ", "))
 	}
 }
 
@@ -983,7 +983,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 // answer the signal by starting the schema change and stopping its watch at
 // once, which reads as a deliberate stop of something that ran.
 func stoppedBeforeSubmit(ctx context.Context, operation string) error {
-	fmt.Fprintf(os.Stderr, "Stopped before the %s was submitted; nothing was started.\n", operation)
+	fmt.Fprintf(os.Stderr, "Stopped before the %s was submitted. Nothing was started.\n", operation)
 	return interrupted(ctx)
 }
 

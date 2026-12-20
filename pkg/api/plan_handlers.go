@@ -1383,7 +1383,7 @@ func (s *Service) normalizeExecutionVerdict(tc *ternv1.TableChange, database, de
 	)
 	// The quoted verdict is planner output, so the reason is neutralized like
 	// any other cause an engine composes from text it did not write.
-	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize. The change is blocked because SchemaBot cannot tell how the statement would run. Ask whoever runs SchemaBot to upgrade it", tc.ExecutionMode))
+	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize. The change is blocked because SchemaBot cannot tell how the statement would run. Upgrade SchemaBot, then plan again", tc.ExecutionMode))
 	tc.ExecutionMode = engine.ExecutionModeBlocked
 }
 
@@ -2189,10 +2189,10 @@ func schemaRefusalText(err error) (string, bool) {
 }
 
 // The closing sentences of the fixed 500 messages. The cause is in the server
-// log, which only whoever runs SchemaBot can read.
+// log, never in the response.
 const (
-	internalFailureTail = "Whoever runs SchemaBot can find the cause in the server log."
-	retryFailureTail    = "If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
+	internalFailureTail = "The cause is in the SchemaBot server log."
+	retryFailureTail    = "If it keeps failing, the cause is in the SchemaBot server log."
 )
 
 // pullFailureMessage is the 500 body of a failed pull. The cause can be a
@@ -2301,7 +2301,7 @@ func (s *Service) writePlanBudgetExceeded(w http.ResponseWriter, req PlanRequest
 // within the plan budget.
 func planBudgetExceededMessage(operation, database, environment string, budget time.Duration) string {
 	return fmt.Sprintf("%s for database %q in environment %q did not finish within %s, the longest a plan may take. "+
-		"Retry it, and if it runs out again, contact whoever runs SchemaBot.", operation, database, environment, budget)
+		"Retry it. If it runs out again, the cause is in the SchemaBot server log.", operation, database, environment, budget)
 }
 
 // pullUnavailableMessage is the 503 body of a pull whose remote deployment

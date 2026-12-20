@@ -27,11 +27,11 @@ type FreezeCmd struct {
 // FreezeCreateCmd sets an environment freeze.
 type FreezeCreateCmd struct {
 	Environment string   `short:"e" required:"" help:"Environment to freeze"`
-	Reason      string   `required:"" help:"Why the freeze is set; shown wherever it holds a change"`
-	Running     string   `help:"What happens to applies already pending or running in scope: continue (default) lets them finish; stop stops them when the freeze is set"`
+	Reason      string   `required:"" help:"Why the freeze is set. Shown wherever it holds a change"`
+	Running     string   `help:"What happens to applies already pending or running in scope: continue (default) lets them finish, and stop stops them when the freeze is set"`
 	Deployment  []string `help:"Limit the freeze to this deployment (repeatable)"`
 	Database    []string `help:"Limit the freeze to this database (repeatable)"`
-	Planned     bool     `help:"Schedule a planned freeze; needs --end"`
+	Planned     bool     `help:"Schedule a planned freeze. Needs --end"`
 	Start       string   `help:"When the freeze starts, RFC3339 (default: now)"`
 	End         string   `help:"When the freeze ends, RFC3339 (default: until lifted)"`
 }
