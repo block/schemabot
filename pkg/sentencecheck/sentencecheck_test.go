@@ -55,8 +55,9 @@ var unchecked = []string{
 // written lists literals whose semicolons are not SchemaBot's to rewrite,
 // such as error text another program wrote, keyed by the literal's text.
 var written = map[string]string{
-	"text/html; charset=utf-8":                                                                 "a MIME type",
-	"lock wait timeout exceeded; try restarting transaction":                                   "MySQL's error text, in a preview fixture",
+	"value; external_id=value":                               "a field list in a status table cell",
+	"text/html; charset=utf-8":                               "a MIME type",
+	"lock wait timeout exceeded; try restarting transaction": "MySQL's error text, in a preview fixture",
 	"MODIFY COLUMN price_cents: INT → SMALLINT (potential data loss); DROP INDEX idx_category": "a list of changes, in a preview fixture",
 }
 
@@ -92,7 +93,8 @@ func TestUncheckedPackagesStillHaveChainedMessages(t *testing.T) {
 }
 
 // The guard reads returned errors, printed lines, and flag help, catches a
-// clause that opens with a flag, and skips the arguments of log calls.
+// clause that opens with a flag or that a concatenation splits across its
+// operands, and skips the arguments of log calls.
 func TestFileSkipsLogCalls(t *testing.T) {
 	src := `package p
 type cmd struct {
@@ -106,6 +108,10 @@ func f() error {
 	fmt.Println("Endpoint changed; the login was cleared.")
 	fmt.Println("Only one name is allowed; --all lists the rest.")
 	fmt.Println("Tables: ` + "`a`; `b`" + `")
+	err := fmt.Errorf("saving failed: %w; "+
+		"generate a new key", err)
+	_ = errors.New("App " + slug + "; generate a new key")
+	_ = "Tables: " + strings.Join(names, "; ")
 	return fmt.Errorf("the lock is held; add -y to take it")
 }`
 	fset := token.NewFileSet()
@@ -119,7 +125,9 @@ func f() error {
 		"p.go:3: `help:\"Repository to scan; omit it with --all\"`",
 		`p.go:10: "Endpoint changed; the login was cleared."`,
 		`p.go:11: "Only one name is allowed; --all lists the rest."`,
-		`p.go:13: "the lock is held; add -y to take it"`,
+		`p.go:13: "saving failed: %w; " + "generate a new key"`,
+		`p.go:15: "App " + … + "; generate a new key"`,
+		`p.go:17: "the lock is held; add -y to take it"`,
 	}, got)
 }
 

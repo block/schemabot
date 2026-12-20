@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -48,20 +49,74 @@ func File(fset *token.FileSet, file *ast.File) []Finding {
 		if call, ok := node.(*ast.CallExpr); ok && isLogCall(call) {
 			return false
 		}
-		lit, ok := node.(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
+		pieces, ok := message(node)
+		if !ok {
 			return true
 		}
-		text, err := strconv.Unquote(lit.Value)
-		if err != nil {
-			text = lit.Value
+		if f := pieces.finding(fset); Chained(f.Text) {
+			findings = append(findings, f)
 		}
-		if Chained(text) {
-			findings = append(findings, Finding{Pos: fset.Position(lit.Pos()), Literal: lit.Value, Text: text})
-		}
-		return true
+		return false
 	})
 	return findings
+}
+
+// stringPieces are the operands of one message, in order: a string literal,
+// or a concatenation of literals and other values, such as
+// "saving failed: %s; " + "generate a new key". Checking the joined text
+// catches a chain split across the operands.
+type stringPieces []ast.Expr
+
+// message returns the pieces of node when node is a string literal or a
+// concatenation with at least one string literal in it.
+func message(node ast.Node) (stringPieces, bool) {
+	expr, ok := node.(ast.Expr)
+	if !ok {
+		return nil, false
+	}
+	pieces := operands(expr)
+	return pieces, slices.ContainsFunc(pieces, isStringLiteral)
+}
+
+// operands flattens a chain of + into its operands. Any other expression is
+// one operand.
+func operands(expr ast.Expr) stringPieces {
+	if sum, ok := expr.(*ast.BinaryExpr); ok && sum.Op == token.ADD {
+		return append(operands(sum.X), operands(sum.Y)...)
+	}
+	return stringPieces{expr}
+}
+
+func isStringLiteral(expr ast.Expr) bool {
+	lit, ok := expr.(*ast.BasicLit)
+	return ok && lit.Kind == token.STRING
+}
+
+// finding joins the pieces into the text a reader would see. A value that is
+// not a literal stands in as a word, since it fills a clause at runtime.
+func (p stringPieces) finding(fset *token.FileSet) Finding {
+	var literals, text []string
+	for _, piece := range p {
+		lit, ok := piece.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			literals = append(literals, "…")
+			text = append(text, "value")
+			continue
+		}
+		literals = append(literals, lit.Value)
+		text = append(text, unquote(lit.Value))
+	}
+	return Finding{Pos: fset.Position(p[0].Pos()), Literal: strings.Join(literals, " + "), Text: strings.Join(text, "")}
+}
+
+// unquote returns a literal's value, or the literal as written when it does
+// not unquote.
+func unquote(literal string) string {
+	text, err := strconv.Unquote(literal)
+	if err != nil {
+		return literal
+	}
+	return text
 }
 
 // Dir returns the chained string literals in the Go files of dir, leaving

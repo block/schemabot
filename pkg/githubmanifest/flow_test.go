@@ -326,7 +326,7 @@ func TestRunFailsWhenGitHubRefusesCode(t *testing.T) {
 			return nil
 		},
 	})
-	require.ErrorContains(t, err, "delete it from your GitHub App settings and run this again")
+	require.ErrorContains(t, err, "Delete it from your GitHub App settings and run this again")
 	assert.NotContains(t, err.Error(), "expired-code", "the error never prints the one-time code")
 	_, statErr := os.Stat(filepath.Join(root, "github-app-schemabot-acme"))
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
