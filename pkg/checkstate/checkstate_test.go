@@ -254,7 +254,8 @@ func TestDiagnoseTellsARollupGuardBlockToReverifyThePullRequest(t *testing.T) {
 }
 
 // A stopped apply keeps its check in progress deliberately and settles only
-// when an operator starts or cancels it, so it is never something to wait out.
+// when an operator starts it, cancels it, or applies the pull request again, so
+// it is never something to wait out. The remedy names all three ways out.
 func TestDiagnoseReadsAStoppedApplyAsOperatorOwned(t *testing.T) {
 	t.Parallel()
 
@@ -263,7 +264,9 @@ func TestDiagnoseReadsAStoppedApplyAsOperatorOwned(t *testing.T) {
 	assert.Equal(t, ReasonApplyStopped, got.Reason)
 	assert.True(t, got.Blocking)
 	assert.False(t, got.SelfConverging)
-	assert.Contains(t, got.Remedy, "cancel")
+	assert.Contains(t, got.Remedy, "Start the apply")
+	assert.Contains(t, got.Remedy, "cancel it")
+	assert.Contains(t, got.Remedy, "apply the pull request again")
 }
 
 // An apply that owns a row but could not be read leaves the one question that

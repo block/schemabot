@@ -206,7 +206,8 @@ const (
 	// against an earlier commit. The gate waits for it to settle.
 	ReasonApplyRunningOnOlderCommit = "apply_running_on_older_commit"
 	// ReasonApplyStopped: an apply owns the row and is stopped. It will not
-	// settle until an operator starts or cancels it.
+	// settle until an operator starts it, cancels it, or applies the pull
+	// request again.
 	ReasonApplyStopped = "apply_stopped"
 	// ReasonApplyOwnerUnknown: an apply owns the row but could not be read, so
 	// whether the gate is waiting or owed cannot be answered from here.
@@ -541,7 +542,8 @@ func isSettledPlanOnlyRowOnEarlierCommit(check *storage.Check, coversHead bool) 
 // runningDisposition reads a row no terminal write has settled yet. An apply
 // holding one is not the same as an apply advancing it: a stopped apply keeps
 // its check in progress deliberately and settles only when an operator starts
-// or cancels it, so waiting is never the answer for one.
+// it, cancels it, or applies the pull request again, so waiting is never the
+// answer for one.
 func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead bool) Disposition {
 	if check.ApplyID == 0 {
 		return Disposition{
@@ -556,7 +558,7 @@ func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead b
 		return Disposition{
 			Reason:   ReasonApplyStopped,
 			Summary:  "The apply holding this check is stopped, so the gate stays closed.",
-			Remedy:   "Start the apply or cancel it. It does not settle on its own, and no plan replaces a stopped apply's result.",
+			Remedy:   "Start the apply, cancel it, or apply the pull request again, which takes over the stopped copy. It does not settle on its own, and a plan alone does not replace its result.",
 			Blocking: true,
 		}
 	}
