@@ -372,6 +372,66 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-same-tables-across-schemas"></a><strong>MySQL Plan (Same Tables Across Schemas)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Names: `testapp_1`, `testapp_2`, `testapp_3`
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at` (`created_at`);
+```
+
+```sql
+ALTER TABLE `flags`
+    ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;
+```
+
+```sql
+ALTER TABLE `notes`
+    MODIFY COLUMN `body` text COLLATE utf8mb4_0900_ai_ci;
+```
+
+#### Schema Name: `testapp_4`
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at` (`created_at`);
+```
+
+```sql
+ALTER TABLE `flags`
+    ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;
+```
+
+📊 **Table sizes**:
+- `orders`: ~31.6 GB across 4 schemas · largest ~9.8 GB on `testapp_4` · smallest ~6.1 GB
+
+🔤 **Collation changes**: these columns sort and compare under a new collation after the apply.
+- `body` on `notes` in schemas `testapp_1`, `testapp_2`, `testapp_3`: `utf8mb4_general_ci` → `utf8mb4_0900_ai_ci`
+  - Trailing spaces become significant (NO PAD): `'abc'` and `'abc '` stop comparing equal.
+  - Values that differ only by accents or other characters can start comparing equal.
+
+⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit
+- `flags` in all 4 schemas: the table has \~40 rows
+
+📋 **Plan**: **11** tables to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-partitioned-tables"></a><strong>MySQL Plan (Partitioned Tables)</strong></summary>
 
 

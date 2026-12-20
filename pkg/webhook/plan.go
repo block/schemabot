@@ -1612,11 +1612,11 @@ func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChange
 			})
 		}
 	}
-	// A plan whose direct changes span several namespaces names each table
-	// with its namespace, as its blocked changes do, so two tables that share
-	// a name read apart.
-	qualifyModeTables(direct)
-	return direct
+	// A plan whose direct changes span several namespaces names the
+	// namespaces each one runs in, as its unsafe changes do, so a change every
+	// schema runs is listed once and two tables that share a name read apart.
+	noun := templates.NamespaceNounFor(planResp.DatabaseType == storage.DatabaseTypeMySQL, planResp.DatabaseType)
+	return templates.FoldDirectNamespaces(direct, noun, planResp.NamespacesWithTableChanges())
 }
 
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by
