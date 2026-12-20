@@ -457,17 +457,25 @@ func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghc
 	if !rebuildable {
 		// The comment disclosed what storage does not keep, so a rebuilt one
 		// would show less than apply-confirm runs. The pin does not outlive a
-		// comment nobody may have seen, so it is released. The record stays:
+		// comment nobody may have seen, so it is withdrawn. The lock stays
+		// held: a re-drive cannot tell whether the PR held it before the
+		// command, and a PR keeps a lock it held (OW-13). The record stays:
 		// without it a retry, or a re-drive after this attempt stops before
 		// the delivery completes, would plan from the top, and a plan with
 		// nothing to stop for runs as an automatic apply, which a late
 		// re-drive must never start without a human. With it, the next
 		// attempt finds the pin gone and answers out of date again, so a
 		// failed answer stays retryable. The operator is told to apply again.
-		h.logger.Warn("apply delivery re-driven, and the pending confirmation comment of its pinned plan cannot be rebuilt from storage; releasing the pin and answering that the plan is out of date",
+		h.logger.Warn("apply delivery re-driven, and the pending confirmation comment of its pinned plan cannot be rebuilt from storage; withdrawing the pin, keeping the PR's lock, and answering that the plan is out of date",
 			attrs...)
-		if !h.releaseUnusedApplyPin(ctx, database, dbType, progress.LockOwner, progress.PlanID, attrs) {
-			return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, and its pin could not be released", progress.PlanID, repo, pr)
+		cleared, err := h.service.Storage().Locks().ClearPendingPlanID(ctx, database, dbType, progress.LockOwner, progress.PlanID)
+		if err != nil {
+			h.logger.Error("failed to withdraw the pin of a pending confirmation that cannot be rebuilt; the delivery stays retryable", append(attrs, "error", err)...)
+			return true, fmt.Errorf("apply command withdraw recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+		}
+		if !cleared {
+			h.logger.Warn("pin of a pending confirmation that cannot be rebuilt was not withdrawn: the lock no longer pins this plan; the delivery stays retryable", attrs...)
+			return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, and the lock no longer pins it", progress.PlanID, repo, pr)
 		}
 		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
 	}

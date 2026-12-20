@@ -860,8 +860,9 @@ func TestE2EAutomaticApplyRedriveAfterTheApplyIsStoredCompletesSilently(t *testi
 // An automatic apply stops before its apply is stored, and its pending
 // confirmation cannot be rebuilt from storage because the pin records a
 // disclosure storage does not keep. The re-drive neither runs the apply nor
-// plans again: it releases its own pin and tells the PR the plan is out of
-// date, so the operator applies again. GitHub refuses that answer the first
+// plans again: it withdraws its own pin, keeps the PR's lock, since it cannot
+// tell whether the PR held it before the command, and tells the PR the plan
+// is out of date, so the operator applies again. GitHub refuses that answer the first
 // time, and the record outlives the failure, so the next attempt answers out
 // of date again rather than planning from the top.
 func TestE2EAutomaticApplyRedriveThatCannotRebuildItsConfirmationAnswersOutOfDate(t *testing.T) {
@@ -881,7 +882,7 @@ func TestE2EAutomaticApplyRedriveThatCannotRebuildItsConfirmationAnswersOutOfDat
 	retry, err := f.apply(t, second)
 	require.Error(t, err)
 	assert.True(t, retry, "an answer GitHub may accept later keeps the delivery retryable")
-	assert.Nil(t, f.lock(t), "the re-drive releases its own pin and pins nothing")
+	requireLockKeptWithNoPin(t, f.lock(t), "the re-drive withdraws its own pin and keeps the PR's lock")
 	require.NotNil(t, f.progress(t), "the record stays, so the retry does not plan from the top")
 
 	f.result.FailCommentPostContaining.Store(nil)
@@ -892,7 +893,7 @@ func TestE2EAutomaticApplyRedriveThatCannotRebuildItsConfirmationAnswersOutOfDat
 	body := awaitCommentContaining(t, f.result, answer)
 	assert.Contains(t, body, f.outOfDateMessage())
 	requireNoApplies(t, f.svc, f.dbName)
-	assert.Nil(t, f.lock(t), "the retry pins nothing")
+	requireLockKeptWithNoPin(t, f.lock(t), "the retry pins nothing")
 	assert.Zero(t, f.pendingConfirmations(), "the re-drive posts no confirmation")
 	assert.Equal(t, 1, f.automaticApplyComments(), "the re-drive does not announce the apply again")
 	assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
@@ -1331,4 +1332,14 @@ func TestE2EApplyRedriveWhoseOutOfDateAnswerFailsStaysRetryable(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, retry)
 	assert.Contains(t, awaitCommentContaining(t, f.result, answer), f.outOfDateMessage())
+}
+
+// requireLockKeptWithNoPin asserts that the PR still holds the lock and that
+// the lock pins no plan.
+func requireLockKeptWithNoPin(t *testing.T, lock *storage.Lock, msg string) {
+	t.Helper()
+	require.NotNil(t, lock, msg)
+	assert.Equal(t, "octocat/hello-world#1", lock.Owner, msg)
+	assert.Empty(t, lock.PendingPlanID, msg)
+	assert.Empty(t, lock.DisclosedCopies, msg)
 }

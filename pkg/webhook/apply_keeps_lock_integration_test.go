@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -104,4 +105,98 @@ func TestE2EApplyRefusedAfterItPinnedItsPlanKeepsThePullRequestsLock(t *testing.
 
 	requireNoApplies(t, svc, dbName)
 	requireLockAsSeeded(t, svc, seeded)
+}
+
+// plansFailAfterTheFirst fails every plan store after the first once armed,
+// as a storage outage that begins while an apply is on its way would: the
+// apply's first plan is stored, and the re-plan it makes before running fails.
+type plansFailAfterTheFirst struct {
+	storage.Storage
+	armed  *atomic.Bool
+	stored *atomic.Int32
+}
+
+func (s plansFailAfterTheFirst) Plans() storage.PlanStore {
+	return failingPlanCreates{PlanStore: s.Storage.Plans(), armed: s.armed, stored: s.stored}
+}
+
+type failingPlanCreates struct {
+	storage.PlanStore
+	armed  *atomic.Bool
+	stored *atomic.Int32
+}
+
+func (p failingPlanCreates) Create(ctx context.Context, plan *storage.Plan) (int64, error) {
+	if p.armed.Load() && p.stored.Add(1) > 1 {
+		return 0, errors.New("plan store unavailable")
+	}
+	return p.PlanStore.Create(ctx, plan)
+}
+
+// The same pull request's apply pins its plan on the lock, announces itself,
+// and then cannot plan again before it runs. Nothing ran, so the lock goes
+// back to the plan and copies it carried before, on the same row.
+func TestE2EApplyWhoseReplanFailsKeepsThePullRequestsLock(t *testing.T) {
+	dbName := "webhook_apply_replan_fails_keeps_lock"
+	armed := &atomic.Bool{}
+	svc := setupE2ERolloutServiceWithStorage(t, dbName, []deploymentSpec{
+		{name: "us", liveSchema: usersBaseSchema},
+	}, api.PlanIndependent, func(st storage.Storage) storage.Storage {
+		return plansFailAfterTheFirst{Storage: st, armed: armed, stored: &atomic.Int32{}}
+	})
+	seeded := seedHeldLock(t, svc, dbName)
+	armed.Store(true)
+
+	apply := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv,
+		map[string]string{"users.sql": usersWithEmailSchema})
+	awaitCommentContaining(t, apply, "**Applying now**")
+	awaitCommentContaining(t, apply, "## ❌ Plan Failed")
+
+	requireNoApplies(t, svc, dbName)
+	requireLockAsSeeded(t, svc, seeded)
+}
+
+// unlockedWhilePlanning releases the lock, as `schemabot unlock` would, just
+// before the apply pins the plan it built.
+type unlockedWhilePlanning struct {
+	storage.Storage
+}
+
+func (s unlockedWhilePlanning) Locks() storage.LockStore {
+	return unlockBeforeThePin{LockStore: s.Storage.Locks()}
+}
+
+type unlockBeforeThePin struct {
+	storage.LockStore
+}
+
+func (l unlockBeforeThePin) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observedPendingPlanID string) error {
+	if err := l.ForceRelease(ctx, lock.DatabaseName, lock.DatabaseType); err != nil && !errors.Is(err, storage.ErrLockNotFound) {
+		return err
+	}
+	return l.LockStore.AcquireIfPendingPlanID(ctx, lock, observedPendingPlanID)
+}
+
+// The pull request holds the lock with no plan pinned, and an operator unlocks
+// the database while the PR's apply plans. The apply re-pins only the lock it
+// found, so it is refused rather than taking the database back, and the unlock
+// stands.
+func TestE2EApplyDoesNotRetakeALockUnlockedWhileItPlanned(t *testing.T) {
+	dbName := "webhook_apply_unlocked_while_planning"
+	svc := setupE2ERolloutServiceWithStorage(t, dbName, []deploymentSpec{
+		{name: "us", liveSchema: usersBaseSchema},
+	}, api.PlanIndependent, func(st storage.Storage) storage.Storage { return unlockedWhilePlanning{Storage: st} })
+	require.NoError(t, svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+		DatabaseName: dbName, DatabaseType: "mysql", Repository: "octocat/hello-world",
+		PullRequest: 1, Owner: "octocat/hello-world#1",
+	}))
+
+	apply := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv,
+		map[string]string{"users.sql": usersWithEmailSchema})
+	awaitCommentContaining(t, apply, "changed the lock on")
+
+	requireNoApplies(t, svc, dbName)
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	assert.Nil(t, lock, "the unlock stands")
 }

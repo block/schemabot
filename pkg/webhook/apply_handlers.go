@@ -581,12 +581,17 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// before planning: free, or this PR's with the same pending plan. A rollback
 	// or another apply on this PR can pin the lock while this one plans, and the
 	// pin it holds must not be replaced by a plan the operator never saw
-	// alongside it. Re-pinning this PR's own lock keeps its row.
+	// alongside it. Re-pinning this PR's own lock keeps its row, and only that
+	// row: a lock an operator released while the apply planned is not
+	// re-created.
 	observedPendingPlanID := ""
+	var observedLockID int64
 	if existingLock != nil {
 		observedPendingPlanID = existingLock.PendingPlanID
+		observedLockID = existingLock.ID
 	}
 	lock := &storage.Lock{
+		ID:              observedLockID,
 		DatabaseName:    database,
 		DatabaseType:    dbType,
 		Owner:           lockOwner,

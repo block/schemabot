@@ -1619,8 +1619,9 @@ before the command stays held, carrying the pending plan it carried before, so a
 runs only a plan the operator was asked to confirm. Each write is conditional on the lock still
 carrying the command's own plan, so a lock another command released or pinned again meanwhile is
 left alone. *Enforced:* `restoreApplyLock` (`pkg/webhook/apply_execute.go`), and the acquire in
-`applyCommandCore` (`pkg/webhook/apply_handlers.go`), which pins the command's plan only while the
-lock still carries the plan it found.
+`applyCommandCore` (`pkg/webhook/apply_handlers.go`), which pins the command's plan only on the
+row it found and only while that row still carries the plan it found (`AcquireIfPendingPlanID`,
+`pkg/storage/internal/sqlstore/locks.go`).
 
 ## Control operations (CO)
 

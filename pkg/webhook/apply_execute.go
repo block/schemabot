@@ -143,7 +143,11 @@ func (h *Handler) executeApply(
 	if err != nil {
 		h.logger.Error("plan execution failed on confirm", "repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", err)
 		// The confirm plans again first, so a plan it cannot produce answers
-		// as the plan command would. Nothing was applied.
+		// as the plan command would. Nothing was applied, so the lock goes
+		// back the way the command found it.
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		h.restoreApplyLock(releaseCtx, pin, "re-plan failed before the apply ran")
 		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, dbType, err)
 		return
 	}
@@ -1561,6 +1565,7 @@ func (h *Handler) restoreApplyLock(ctx context.Context, pin applyLockPin, reason
 		return false, cleared
 	}
 	restore := &storage.Lock{
+		ID:              found.ID,
 		DatabaseName:    pin.database,
 		DatabaseType:    pin.dbType,
 		Owner:           pin.owner(),
