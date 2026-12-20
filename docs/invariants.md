@@ -1855,6 +1855,19 @@ required argument); the HTTP API (`decodeControlRequest`, `controlTarget`,
 registry (`ControlOperations()` in `pkg/storage/types.go`), so a new operation is held to the rule
 without anyone adding it to a list.
 
+### CO-12: A start never begins a stopped schema change's work over
+
+A start resumes a stopped schema change from where it stopped, or it does not run. When the window
+to resume that the stop stored has closed, by its deadline passing or by the engine reporting it
+closed, the start is refused with a reply that says so, and SchemaBot records a cancel for the apply
+through the durable cancel path, so the operator applies again rather than resuming work the engine
+would begin over. A rollout is refused when any stopped member's window has closed, since one start
+resumes every member. *Breaks if violated:* a start the operator sent to resume a change quietly
+copies the table again from the beginning, at the full cost of a new apply, under an apply that
+reads as resumed. *Enforced:* `ExecuteStart` in `pkg/api/control_handlers.go`, which checks the
+stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and
+`TestStartAfterCheckpointExpiredIsRefusedAndCancelled` in `pkg/api`.
+
 ## Operator surfaces (UX)
 
 The rest of this document is about what the system does. This family is about what the operator is
@@ -2193,7 +2206,8 @@ When a stop takes effect, the engine's reading of how long the stopped schema ch
 still resume from where it stopped is stored with the apply, and every surface that shows the
 stopped apply states that one deadline in the same sentence: the PR comment and the CLI. A surface
 drawn again while the change waits adds the time left. Once the deadline has passed, or the engine
-reported it closed, the start command is offered as a fresh start, not a resume. *Enforced:*
+reported it closed, the surface offers the cancel command and says to apply again, since a start
+is refused then (CO-12). *Enforced:*
 `presentation.ReadResumeWindow`, which both surfaces render, and `presentation.RolloutResumeWindow`,
 which binds a rollout's one start command to its members' windows; the stop recording the window on
 the operation and the start clearing it (`pkg/tern/stopped_resume_window.go`), copied to the control

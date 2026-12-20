@@ -56,10 +56,21 @@ func RolloutResumeWindow(ops []ProgressOperation) apitypes.ResumeWindow {
 	return presentation.RolloutResumeWindow(windows, nowFunc())
 }
 
-// FormatStoppedStart is the start command under a stopped apply, introduced
-// by its window to resume when the engine reported one, and by the plain
-// resume label otherwise.
-func FormatStoppedStart(w apitypes.ResumeWindow, command string) string {
+// StoppedNextCommand is the command under a stopped apply: start, which
+// resumes it, or cancel once its checkpoint has expired, since SchemaBot
+// refuses the start then and a new apply waits until this one ends.
+func StoppedNextCommand(w apitypes.ResumeWindow, applyID, environment string) string {
+	if presentation.ResumeWindowHasClosed(w, nowFunc()) {
+		return ControlCommand("cancel", applyID, environment)
+	}
+	return ControlCommand("start", applyID, environment)
+}
+
+// FormatStoppedStart is the command under a stopped apply (StoppedNextCommand),
+// introduced by its window to resume when the engine reported one, and by the
+// plain resume label otherwise.
+func FormatStoppedStart(w apitypes.ResumeWindow, applyID, environment string) string {
+	command := StoppedNextCommand(w, applyID, environment)
 	window := FormatResumeWindow(w)
 	if window == "" {
 		return FormatStoppedStartCommand(false, command)
@@ -67,9 +78,9 @@ func FormatStoppedStart(w apitypes.ResumeWindow, command string) string {
 	return window + "\n" + FormatStoppedStartCommand(true, command)
 }
 
-// FormatStoppedStartCommand is the start command under a stopped apply. Below
-// a window to resume it stands alone, since the window's sentence introduces
-// it. Without one it takes the plain resume label.
+// FormatStoppedStartCommand is the command under a stopped apply. Below a
+// window to resume it stands alone, since the window's sentence introduces it.
+// Without one it takes the plain resume label.
 func FormatStoppedStartCommand(belowWindow bool, command string) string {
 	if !belowWindow {
 		return FormatNextCommand(ResumeLabel, command)
@@ -85,11 +96,10 @@ func writeStoppedStart(data ProgressData) {
 	if !state.IsState(data.State, state.Apply.Stopped) || data.ApplyID == "" {
 		return
 	}
-	command := ControlCommand("start", data.ApplyID, data.Environment)
-	window := FormatResumeWindow(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata))
-	if window == "" {
-		fmt.Printf("\n%s", FormatStoppedStartCommand(false, command))
+	w := StoppedResumeWindow(data.State, data.ApplyID, data.Metadata)
+	if FormatResumeWindow(w) == "" {
+		fmt.Printf("\n%s", FormatStoppedStart(w, data.ApplyID, data.Environment))
 		return
 	}
-	fmt.Printf("\n  %s\n%s", window, FormatStoppedStartCommand(true, command))
+	fmt.Printf("\n  %s", FormatStoppedStart(w, data.ApplyID, data.Environment))
 }

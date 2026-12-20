@@ -63,19 +63,19 @@ func TestReadResumeWindow(t *testing.T) {
 		{
 			name:   "closed",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed},
-			want:   "It can no longer resume. Its checkpoint expired, so starting it again begins the row copy over.",
+			want:   "It can no longer resume. Its checkpoint expired. Cancel it, then apply again to begin the row copy over.",
 		},
 		{
 			name:   "past its deadline",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
 			clock:  ResumeWindowClock{Now: resumeBy.Add(time.Minute)},
-			want:   "It can no longer resume. Its checkpoint expired at Sat, Jun 20, 12:00 UTC, so starting it again begins the row copy over.",
+			want:   "It can no longer resume. Its checkpoint expired at Sat, Jun 20, 12:00 UTC. Cancel it, then apply again to begin the row copy over.",
 		},
 		{
 			name:   "past its deadline, in the reader's time zone",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
 			clock:  ResumeWindowClock{Now: resumeBy.Add(time.Minute), Countdown: true, Local: manila},
-			want:   "It can no longer resume. Its checkpoint expired at Sat, Jun 20, 20:00 local time (12:00 UTC), so starting it again begins the row copy over.",
+			want:   "It can no longer resume. Its checkpoint expired at Sat, Jun 20, 20:00 local time (12:00 UTC). Cancel it, then apply again to begin the row copy over.",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,4 +120,16 @@ func TestRolloutResumeWindow(t *testing.T) {
 			assert.Equal(t, tc.want, RolloutResumeWindow(tc.windows, now))
 		})
 	}
+}
+
+// The refusal of a start after the checkpoint expired names when it expired
+// when the stop stored a deadline, and the apply command the surface passes.
+func TestCheckpointExpiredRefusal(t *testing.T) {
+	expiredAt := time.Date(2026, 1, 22, 14, 27, 0, 0, time.UTC)
+	assert.Equal(t,
+		"It can no longer resume. Its checkpoint expired at Thu, Jan 22, 14:27 UTC, so SchemaBot is cancelling it. Once it reads cancelled, apply again to begin the row copy over.",
+		CheckpointExpiredRefusal(expiredAt, "apply again"))
+	assert.Equal(t,
+		"It can no longer resume. Its checkpoint expired, so SchemaBot is cancelling it. Once it reads cancelled, apply again to begin the row copy over.",
+		CheckpointExpiredRefusal(time.Time{}, "apply again"))
 }

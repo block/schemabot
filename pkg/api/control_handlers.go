@@ -2966,6 +2966,12 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		var foundPendingStart bool
 		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply, commandID)
 		queuedForOperator = err == nil && foundPendingStart && resp.Accepted
+		// An expired checkpoint is refused before the change gates: the
+		// start cannot resume the change, so there is nothing for a gate to
+		// admit, and the cancel it records is not gated.
+		if err == nil && !foundPendingStart {
+			err = s.refuseStartAfterCheckpointExpired(ctx, client, apply, caller)
+		}
 		if err == nil && !foundPendingStart {
 			err = resumeGate()
 		}

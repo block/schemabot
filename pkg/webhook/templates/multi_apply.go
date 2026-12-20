@@ -527,8 +527,8 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 		writeCutoverFooterAction(sb, fmt.Sprintf("To run the cutover for %s:", ui.CodeSpan(na.Name)),
 			"the cutover for "+ui.CodeSpan(na.Name), data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 	case presentation.NextActionResume:
-		command := AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant)
 		note := presentation.ReadResumeWindow(rolloutResumeWindow(data.Details), presentation.ResumeWindowClock{Now: NowFunc()})
+		command := stoppedNextCommand(note, data.ApplyID, data.Environment, data.Tenant)
 		if note.IsZero() {
 			writeFooterAction(sb, pausedStartLabel, command)
 			return

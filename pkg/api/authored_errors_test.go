@@ -37,6 +37,10 @@ type authoredErrorCase struct {
 // for the person reading the pull request. The text a plan failure shows comes
 // from here, so each entry is a sentence that is safe to publish.
 var markedErrorTypes = map[string]authoredErrorCase{
+	"CheckpointExpiredError": {
+		err:      &CheckpointExpiredError{},
+		contains: "It can no longer resume. Its checkpoint expired, so SchemaBot is cancelling it.",
+	},
 	"DatabaseNotConfiguredError": {
 		err:      &DatabaseNotConfiguredError{Database: "payments"},
 		contains: `database "payments" is not configured on this server`,
