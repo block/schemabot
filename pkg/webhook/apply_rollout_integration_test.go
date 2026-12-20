@@ -319,7 +319,7 @@ func TestE2EApplyRunsAnotherTargetsDisclosedDirectChange(t *testing.T) {
 	runRolloutCommandWithFiles(t, svc, dbName, "schemabot plan -e "+driftEnv, files)
 
 	apply := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv+" --allow-unsafe", files)
-	body := awaitCommentContaining(t, apply, "**Direct execution**")
+	body := awaitCommentContaining(t, apply, "[Direct execution](")
 	assert.Contains(t, body, " · rolling out to both targets\n", "the direct change is disclosed on the plan every target runs")
 
 	created := awaitRolloutApply(t, svc, dbName, apply)
@@ -445,7 +445,7 @@ func TestE2EApplyKeepsDeferCutoverForAnotherTargetsCutover(t *testing.T) {
 	files := map[string]string{"users.sql": usersWithTenantIndexSchema}
 
 	plan := runRolloutCommandWithFiles(t, svc, dbName, "schemabot plan -e "+driftEnv, files)
-	planBody := awaitCommentContaining(t, plan, "**Direct execution**")
+	planBody := awaitCommentContaining(t, plan, "[Direct execution](")
 	assert.Contains(t, planBody, "idx_tenant", "the comment shows us's index")
 
 	apply := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv+" --allow-unsafe --defer-cutover", files)

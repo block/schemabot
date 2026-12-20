@@ -176,7 +176,7 @@ func TestRenderPlanComment_DirectChangeInOneOfSeveralSchemasKeepsItsGroup(t *tes
 		"DROP COLUMN `legacy`",
 		"### Target `primary/testapp_4`",
 		"DROP COLUMN `legacy`",
-		"⚙️ **Direct execution**",
+		"⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**",
 		"- `s1.users`: drops column `legacy`",
 	)
 	assert.NotContains(t, out, "### All 3 targets")
