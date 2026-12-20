@@ -17,7 +17,9 @@ import (
 // cliSemicolonClause is a semicolon that ends one clause and starts another:
 // it follows a word, a closing parenthesis, a quote, or a format verb, and a
 // word or a flag follows it. A semicolon followed by a code span or a number
-// separates list items, which stays allowed.
+// separates list items, which stays allowed. The trade-off is that a clause
+// opening with a code span or a digit is not caught, and neither is one that
+// follows a code span.
 var cliSemicolonClause = regexp.MustCompile(`[A-Za-z0-9)%"'’]; +(-{1,2}[A-Za-z]|[A-Za-z])`)
 
 // Every message the CLI prints, returns as an error, or shows as flag help
@@ -90,7 +92,9 @@ func chainedLiterals(fset *token.FileSet, file *ast.File) []string {
 }
 
 // isLogCall reports whether call writes a log line through slog or a logger
-// variable, whose text is for log search rather than the terminal.
+// variable, whose text is for log search rather than the terminal. Only a
+// receiver named slog, log, or logger counts, so a line logged through any
+// other value is checked like a message.
 func isLogCall(call *ast.CallExpr) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
