@@ -1610,6 +1610,19 @@ that write's transaction: the task `Update`, retryable expiry and ended-operatio
 `ended_operation_applies.go`); and
 `ClaimNext` and `underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
 
+### OW-13: A pull request keeps its lock until it merges, closes, or is unlocked
+
+A pull request holds its database lock from the first apply that runs until it merges or closes
+or someone unlocks it. An apply or apply-confirm that applies nothing, because a gate refused it,
+it found no changes, or it failed before anything ran, gives back only a lock it took itself. A lock the pull request held
+before the command stays held, carrying the pending plan it carried before, so a later confirmation
+runs only a plan the operator was asked to confirm. Each write is conditional on the lock still
+carrying the command's own plan, so a lock another command released or pinned again meanwhile is
+left alone. *Enforced:* `restoreApplyLock` (`pkg/webhook/apply_execute.go`), and the acquire in
+`applyCommandCore` (`pkg/webhook/apply_handlers.go`), which pins the command's plan only on the
+row it found and only while that row still carries the plan it found (`AcquireIfPendingPlanID`,
+`pkg/storage/internal/sqlstore/locks.go`).
+
 ## Control operations (CO)
 
 Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
@@ -2130,14 +2143,14 @@ close it. The scenarios are in
 
 ### UX-12: A message says one thing per sentence
 
-Every PR comment and check summary that SchemaBot previews, and every message written in the CLI's
-command handlers, states each fact and each next step as its own sentence, never as clauses joined
-by a semicolon. A semicolon separates the items of a list only. Text another program wrote, such
-as a database server's error, is shown as that program wrote it. *Enforced:*
-`TestRenderedPreviewsUseSentencesNotSemicolonChains` in `pkg/webhook/templates`, over every
-preview in TEMPLATES.md, which `make check-templates` keeps current with the renderers, and
-`TestCLIMessagesUseSentencesNotSemicolonChains` in `pkg/cmd/commands`, over every string the CLI's
-commands print, return, or show as flag help.
+Every PR comment and check summary that SchemaBot previews, and every message written in the CLI
+and the local setup it runs, states each fact and each next step as its own sentence, never as
+clauses joined by a semicolon. A semicolon separates the items of a list only. Text another program
+wrote, such as a database server's error, is shown as that program wrote it. *Enforced:*
+`TestRenderedPreviewsUseSentencesNotSemicolonChains` in `pkg/webhook/templates`, over every preview
+in TEMPLATES.md, which `make check-templates` keeps current with the renderers, and
+`TestMessagesUseSentencesNotSemicolonChains` in `pkg/sentencecheck`, over every string literal
+outside a log call in the packages under `pkg/` and `cmd/` that its `unchecked` list does not name.
 
 ### UX-13: A kept copy's expiry reads the same on every surface
 
@@ -2158,8 +2171,12 @@ place. Output with room for one line only, such as a log line, collapses the for
 onto it, and a schema file SchemaBot formats is laid out by the same formatter. *Enforced:*
 `FormatDDLForDialect` in `pkg/ddl/format.go`, whose layout `FormatSchemaFileForDialect` shares, and
 `TestPreviewedStatementsReadAsTheSharedFormatterRendersThem` in `pkg/webhook/templates`, over every
-statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers. A surface
-with no preview in TEMPLATES.md is outside that test and relies on its own tests.
+statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers, and
+`TestPlanCmdStatementsReadAsTheSharedFormatterRendersThem` in `pkg/cmd/commands`, over the
+statements `schemabot plan` prints for a plan from the server's own plan endpoint. Both read
+statements with `ddltest.RendersAsFormatted` in `pkg/ddl/ddltest`. The CLI formats a plan's
+statements in the dialect the plan response names, which
+`TestHandlePlan_NamesTheDatabaseAndItsType` in `pkg/api` holds the server to.
 
 ### UX-15: A message names the fix, never someone else to ask
 

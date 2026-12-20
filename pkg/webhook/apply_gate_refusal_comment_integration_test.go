@@ -358,5 +358,5 @@ func TestE2EApplyConfirmRefusedByAFreezeEditsNoComment(t *testing.T) {
 	assert.Empty(t, edits, "a refused apply-confirm edits no comment")
 
 	requireNoApplies(t, svc, dbName)
-	requireNoApplyLock(t, svc, dbName)
+	requirePendingConfirmationKept(t, svc, dbName)
 }

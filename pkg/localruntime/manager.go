@@ -197,7 +197,7 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 						if mismatchSince.IsZero() {
 							mismatchSince = time.Now()
 						} else if time.Since(mismatchSince) >= configMismatchGrace {
-							return Connection{}, fmt.Errorf("local runtime %s configuration differs from its saved registration; restore runtime.yaml or finish active work and stop the runtime before restarting", r.ID)
+							return Connection{}, fmt.Errorf("local runtime %s configuration differs from its saved registration. Restore runtime.yaml or finish active work and stop the runtime before restarting", r.ID)
 						}
 					} else {
 						mismatchSince = time.Time{}
@@ -208,7 +208,7 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 						return Connection{Record: live, Token: string(token), OtherBuild: otherBuild}, nil
 					}
 					if live.State == "stopping" {
-						return Connection{}, fmt.Errorf("local runtime %s is %s; inspect its status and dependencies before retrying", r.ID, live.State)
+						return Connection{}, fmt.Errorf("local runtime %s is %s. Inspect its status and dependencies before retrying", r.ID, live.State)
 					}
 				}
 			}
@@ -244,7 +244,7 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return Connection{}, fmt.Errorf("waiting for local runtime (last state: %s; startup remains accounted for; inspect its status): %w", lastState, ctx.Err())
+			return Connection{}, fmt.Errorf("waiting for local runtime (last state: %s): %w. Its startup is still recorded, so inspect its status before retrying", lastState, ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -336,7 +336,7 @@ func (m Manager) exitedDuringStartup(watched string) error {
 	default:
 		return fmt.Errorf("local runtime exited during startup: %s (full log: %s)", r.Failure, path)
 	}
-	return fmt.Errorf("local runtime exited during startup; inspect %s", path)
+	return fmt.Errorf("local runtime exited during startup. Inspect %s", path)
 }
 
 // stoppedRecord is the status of a runtime whose lease is free. When its last
@@ -403,7 +403,7 @@ func (m Manager) Stop(ctx context.Context) error {
 		return nil
 	}
 	if r.Control == "" {
-		return fmt.Errorf("runtime is still publishing its identity; retry stop")
+		return fmt.Errorf("runtime is still publishing its identity. Retry stop")
 	}
 	token, err := ReadPrivate(filepath.Join(m.Dir, "token"))
 	if err != nil {

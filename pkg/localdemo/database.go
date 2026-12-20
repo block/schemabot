@@ -162,7 +162,7 @@ func ensureSQL(ctx context.Context, sample sqlSample, progress Progress) (Databa
 		return Database{}, err
 	}
 	if c.Config.Labels[ownerLabel] != name || c.Config.Labels["com.block.schemabot.engine"] != sample.label {
-		return Database{}, fmt.Errorf("container %s is not this project's sample; refusing to use it", name)
+		return Database{}, fmt.Errorf("container %s is not this project's sample, so setup does not use it", name)
 	}
 	if c.State.Status == "created" {
 		progress.step(sample.seedStage)
@@ -187,9 +187,9 @@ func ensureSQL(ctx context.Context, sample sqlSample, progress Progress) (Databa
 		progress.step("Starting your sample database")
 		if _, err = run(ctx, nil, "start", name); err != nil {
 			if c.State.Status == "created" {
-				return Database{}, fmt.Errorf("start new sample %s: %w; resolve the Docker error and retry setup", name, err)
+				return Database{}, fmt.Errorf("start new sample %s: %w. Resolve the Docker error and retry setup", name, err)
 			}
-			return Database{}, fmt.Errorf("start sample %s: %w; if its port is in use, stop the process using that port and retry docker start %s; keep the container to preserve your data and saved connection", name, err, name)
+			return Database{}, fmt.Errorf("start sample %s: %w. If its port is in use, stop the process using that port and retry docker start %s. Keep the container to preserve your data and saved connection", name, err, name)
 		}
 	}
 	c, err = inspect(ctx, name)
@@ -246,7 +246,7 @@ func ensureSQL(ctx context.Context, sample sqlSample, progress Progress) (Databa
 		}
 		select {
 		case <-readyCtx.Done():
-			return Database{}, fmt.Errorf("sample %s did not become ready; inspect it with docker logs %s: %w", name, name, errors.Join(readyCtx.Err(), probeErr))
+			return Database{}, fmt.Errorf("sample %s did not become ready: %w. Inspect it with docker logs %s", name, errors.Join(readyCtx.Err(), probeErr), name)
 		case <-ticker.C:
 		}
 	}
@@ -266,7 +266,7 @@ func requireLocalDocker(ctx context.Context) (string, error) {
 		endpoint = strings.TrimSpace(string(value))
 	}
 	if !localDockerEndpoint(endpoint) {
-		return "", fmt.Errorf("sample setup needs a local Docker context; your current Docker endpoint is remote")
+		return "", fmt.Errorf("sample setup needs a local Docker context, but your current Docker endpoint is remote")
 	}
 	if _, err := run(ctx, nil, "info", "--format", "{{.ServerVersion}}"); err != nil {
 		return "", fmt.Errorf("start Docker, then try sample setup again: %w", err)
@@ -403,7 +403,7 @@ func run(ctx context.Context, env []string, args ...string) ([]byte, error) {
 				return nil, fmt.Errorf("docker %s: %s: %w", args[0], detail, err)
 			}
 		}
-		return nil, fmt.Errorf("docker %s failed; check Docker and retry: %w", args[0], err)
+		return nil, fmt.Errorf("docker %s failed: %w. Check Docker and retry", args[0], err)
 	}
 	return output, nil
 }

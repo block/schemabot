@@ -5279,7 +5279,7 @@ Override request `ovr-0123456789abcdef` is waiting for a freeze approver.
 
 *Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
 
-`production` is frozen, so this command did not run. Nothing was applied, and the pending confirmation was released.
+`production` is frozen, so this command did not run. Nothing was applied, and the pending confirmation stays.
 
 | Freeze | Scope | Holds | Reason |
 | :-- | :-- | :-- | :-- |
@@ -5287,8 +5287,8 @@ Override request `ovr-0123456789abcdef` is waiting for a freeze approver.
 
 ### What you can do
 
-- **Wait for the freeze to end**, then run `apply` again, then `apply-confirm`.
-- **Ask for an override** if this change can't wait. Run `apply` again, then run `apply-confirm` with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
+- **Wait for the freeze to end**, then run the same command again.
+- **Ask for an override** if this change can't wait. Run the same command with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
 <!-- schemabot:offer-support-channel -->
 
 </details>

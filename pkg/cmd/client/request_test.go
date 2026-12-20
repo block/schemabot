@@ -715,7 +715,7 @@ func TestAuthTokenWithheldFromHTTPSDowngradeRedirect(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Warning: not sending the auth token for "+RequestOrigin(sourceURL)+
 		" to redirect target "+RequestOrigin(plaintextURL)+
-		" because it is on another origin; the request continues unauthenticated\n", warnings.String())
+		" because it is on another origin. The request continues unauthenticated.\n", warnings.String())
 }
 
 // An Authorization header the caller set itself is withheld across the same
