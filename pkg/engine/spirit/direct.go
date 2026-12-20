@@ -1038,9 +1038,6 @@ func directForceExecConfig(lockWaitSeconds int64) *dbconn.DBConfig {
 	cfg.InnodbLockWaitTimeout = int(lockWaitSeconds)
 	cfg.MaxRetries = directMaxAttempts
 	cfg.MaxOpenConnections = directExecutionPoolSize
-	// mysqlconn interpolates parameters client-side for every connection
-	// SchemaBot makes; dbconn would otherwise turn it back off.
-	cfg.InterpolateParams = true
 	cfg.StrictSQLMode = true
 	return cfg
 }

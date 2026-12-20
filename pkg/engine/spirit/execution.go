@@ -154,11 +154,10 @@ func (e *Engine) newSpiritMigration(host, username, password, database, stmt str
 		Database:  database,
 		Statement: stmt,
 		Common: spiritflags.Common{
-			Threads:           threads,
-			WriteThreads:      spiritflags.DefaultWriteThreads, // autoscaling sizes it on Aurora
-			InterpolateParams: true,
-			CheckpointMaxAge:  e.checkpointMaxAge,
-			MaxCommitLatency:  maxCommitLatency,
+			Threads:          threads,
+			WriteThreads:     spiritflags.DefaultWriteThreads, // autoscaling sizes it on Aurora
+			CheckpointMaxAge: e.checkpointMaxAge,
+			MaxCommitLatency: maxCommitLatency,
 		},
 		Cutover: spiritflags.Cutover{
 			LockWaitTimeout: lockTimeout,
