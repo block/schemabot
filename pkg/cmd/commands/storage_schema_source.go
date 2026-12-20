@@ -546,7 +546,7 @@ func getReleaseContents(ctx context.Context, client *http.Client, repo, tag, pat
 
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("fetch %s at %s from %s: %w; --schema-dir reads the same files from a checkout without the network", path, tag, repo, err)
+		return nil, fmt.Errorf("fetch %s at %s from %s: %w. Pass --schema-dir to read the same files from a checkout without the network", path, tag, repo, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
@@ -581,7 +581,7 @@ func releaseContentsError(response *http.Response, repo, tag, path string) error
 	case response.StatusCode == http.StatusUnauthorized, response.StatusCode == http.StatusForbidden:
 		return fmt.Errorf("not allowed to read %s at %s in %s (HTTP %d): set GITHUB_TOKEN to a token that can read the repository, or use --schema-dir to read the files from a checkout instead", path, tag, repo, response.StatusCode)
 	default:
-		return fmt.Errorf("fetching %s at %s from %s failed with HTTP %d; --schema-dir reads the same files from a checkout without the network", path, tag, repo, response.StatusCode)
+		return fmt.Errorf("fetching %s at %s from %s failed with HTTP %d. Pass --schema-dir to read the same files from a checkout without the network", path, tag, repo, response.StatusCode)
 	}
 }
 

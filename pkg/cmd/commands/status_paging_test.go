@@ -283,7 +283,7 @@ func TestStatusCmdPagingFlagsOnlyApplyToTheList(t *testing.T) {
 	require.EqualError(t, err, "--after and --all page the recent applies list. Drop them to show one apply")
 
 	err = (&StatusCmd{Database: "orders", After: "apply-1"}).Run(&Globals{Endpoint: "http://localhost:1"})
-	require.EqualError(t, err, "--after and --all page the recent applies list; -d already shows every apply for the database")
+	require.EqualError(t, err, "--after and --all page the recent applies list, and -d already shows every apply for the database")
 }
 
 // The default view lists every active apply above the finished ones, from two

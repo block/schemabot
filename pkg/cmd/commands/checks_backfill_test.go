@@ -1391,7 +1391,7 @@ func TestChecksBackfillScopeValidation(t *testing.T) {
 	}{
 		{"skip-repo without all-repos", ChecksBackfillCmd{Repo: "octo/repo", SkipRepo: []string{"octo/big"}}, "--skip-repo only applies with --all-repos"},
 		{"pr with all-repos", ChecksBackfillCmd{AllRepos: true, PR: []int{7}}, "--pr needs a repository argument, because PR numbers belong to one repository"},
-		{"pr with last", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7}, Last: "2h"}, "--pr and --last cannot be used together; --pr already names the PRs to scan"},
+		{"pr with last", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7}, Last: "2h"}, "--pr and --last cannot be used together, because --pr already names the PRs to scan"},
 		{"nonpositive pr", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7, 0}}, "--pr numbers must be positive, but got 0"},
 		{"plan without pr", ChecksBackfillCmd{Repo: "octo/repo", Plan: true}, "--plan requires --pr: each plan reads every changed database's schema once per environment, so name the PRs to plan"},
 	} {

@@ -657,7 +657,7 @@ func (cmd *ChecksBackfillCmd) validateScope() error {
 			return fmt.Errorf("--pr needs a repository argument, because PR numbers belong to one repository")
 		}
 		if cmd.Last != "" {
-			return fmt.Errorf("--pr and --last cannot be used together; --pr already names the PRs to scan")
+			return fmt.Errorf("--pr and --last cannot be used together, because --pr already names the PRs to scan")
 		}
 		for _, pr := range cmd.PR {
 			if pr <= 0 {

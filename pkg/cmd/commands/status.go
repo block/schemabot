@@ -48,7 +48,7 @@ func (cmd *StatusCmd) Run(g *Globals) error {
 			return fmt.Errorf("--after and --all page the recent applies list. Drop them to show one apply")
 		}
 		if cmd.Database != "" {
-			return fmt.Errorf("--after and --all page the recent applies list; -d already shows every apply for the database")
+			return fmt.Errorf("--after and --all page the recent applies list, and -d already shows every apply for the database")
 		}
 	}
 

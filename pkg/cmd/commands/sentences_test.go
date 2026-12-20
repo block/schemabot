@@ -16,9 +16,9 @@ import (
 
 // cliSemicolonClause is a semicolon that ends one clause and starts another:
 // it follows a word, a closing parenthesis, a quote, or a format verb, and a
-// word follows it. A semicolon followed by a code span or a number separates
-// list items, which stays allowed.
-var cliSemicolonClause = regexp.MustCompile(`[A-Za-z0-9)%"'’]; +[A-Za-z]`)
+// word or a flag follows it. A semicolon followed by a code span or a number
+// separates list items, which stays allowed.
+var cliSemicolonClause = regexp.MustCompile(`[A-Za-z0-9)%"'’]; +(-{1,2}[A-Za-z]|[A-Za-z])`)
 
 // Every message the CLI prints, returns as an error, or shows as flag help
 // says one thing per sentence. Log lines are left out: they are read by
@@ -41,8 +41,8 @@ func TestCLIMessagesUseSentencesNotSemicolonChains(t *testing.T) {
 	assert.Empty(t, chained, "CLI messages that join clauses with a semicolon; write each as its own sentence")
 }
 
-// The guard reads returned errors, printed lines, and flag help, and skips
-// the arguments of log calls.
+// The guard reads returned errors, printed lines, and flag help, catches a
+// clause that opens with a flag, and skips the arguments of log calls.
 func TestChainedLiteralsSkipsLogCalls(t *testing.T) {
 	src := `package p
 type cmd struct {
@@ -52,6 +52,7 @@ func f() error {
 	slog.Warn("could not read the profile; naming it anyway")
 	logger.Debug("config lists apps; not looking further")
 	fmt.Println("Endpoint changed; the login was cleared.")
+	fmt.Println("Only one name is allowed; --all lists the rest.")
 	return fmt.Errorf("the lock is held; add -y to take it")
 }`
 	fset := token.NewFileSet()
@@ -60,7 +61,8 @@ func f() error {
 	assert.Equal(t, []string{
 		"p.go:3: `help:\"Repository to scan; omit it with --all\"`",
 		`p.go:8: "Endpoint changed; the login was cleared."`,
-		`p.go:9: "the lock is held; add -y to take it"`,
+		`p.go:9: "Only one name is allowed; --all lists the rest."`,
+		`p.go:10: "the lock is held; add -y to take it"`,
 	}, chainedLiterals(fset, file))
 }
 
