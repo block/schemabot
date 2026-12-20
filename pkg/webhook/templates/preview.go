@@ -2190,7 +2190,7 @@ func PreviewCommentStartCheckpointExpired() string {
 		Timestamp:   "2026-03-23 09:00:00",
 		Environment: "staging",
 		CommandName: action.Start,
-		ErrorDetail: presentation.CheckpointExpiredRefusal(previewResumeBy, "comment `schemabot apply -e staging`"),
+		ErrorDetail: presentation.CheckpointExpiredRefusal(previewResumeBy, "Start a new apply with `schemabot apply -e staging`."),
 	})
 }
 

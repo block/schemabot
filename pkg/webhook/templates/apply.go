@@ -1877,14 +1877,13 @@ func writeStoppedFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 }
 
 // stoppedNextCommand is the command under a stopped apply: start, which
-// resumes it, or cancel once its checkpoint has expired, since SchemaBot
-// refuses the start then and a new apply waits until this one ends.
+// resumes it, or a new apply once its checkpoint has expired, since SchemaBot
+// refuses the start then and the new apply takes the stopped one's copy over.
 func stoppedNextCommand(note presentation.ResumeWindowNote, applyID, environment, tenant string) string {
-	verb := "start"
 	if note.Expired {
-		verb = "cancel"
+		return TenantCommand("schemabot apply", environment, tenant)
 	}
-	return AppendTenantFlag(fmt.Sprintf("schemabot %s %s -e %s", verb, applyID, environment), tenant)
+	return AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", applyID, environment), tenant)
 }
 
 // resumeWindowMarkdown renders a stopped apply's window to resume as one

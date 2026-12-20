@@ -56,24 +56,24 @@ func RolloutResumeWindow(ops []ProgressOperation) apitypes.ResumeWindow {
 	return presentation.RolloutResumeWindow(windows, nowFunc())
 }
 
-// StoppedNextCommand is the command under a stopped apply: start, which
-// resumes it, or cancel once its checkpoint has expired, since SchemaBot
-// refuses the start then and a new apply waits until this one ends.
-func StoppedNextCommand(w apitypes.ResumeWindow, applyID, environment string) string {
-	if presentation.ResumeWindowHasClosed(w, nowFunc()) {
-		return ControlCommand("cancel", applyID, environment)
-	}
-	return ControlCommand("start", applyID, environment)
+// StoppedCanStart reports whether a stopped apply can still be started. Once
+// its checkpoint has expired SchemaBot refuses the start, so the CLI offers no
+// start command and its window says to start a new apply instead.
+func StoppedCanStart(w apitypes.ResumeWindow) bool {
+	return !presentation.ResumeWindowHasClosed(w, nowFunc())
 }
 
-// FormatStoppedStart is the command under a stopped apply (StoppedNextCommand),
-// introduced by its window to resume when the engine reported one, and by the
-// plain resume label otherwise.
+// FormatStoppedStart is the start command under a stopped apply, introduced by
+// its window to resume when the engine reported one, and by the plain resume
+// label otherwise. After the checkpoint expired it is the window alone.
 func FormatStoppedStart(w apitypes.ResumeWindow, applyID, environment string) string {
-	command := StoppedNextCommand(w, applyID, environment)
+	command := ControlCommand("start", applyID, environment)
 	window := FormatResumeWindow(w)
 	if window == "" {
 		return FormatStoppedStartCommand(false, command)
+	}
+	if !StoppedCanStart(w) {
+		return window + "\n"
 	}
 	return window + "\n" + FormatStoppedStartCommand(true, command)
 }

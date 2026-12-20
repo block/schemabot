@@ -39,7 +39,7 @@ type authoredErrorCase struct {
 var markedErrorTypes = map[string]authoredErrorCase{
 	"CheckpointExpiredError": {
 		err:      &CheckpointExpiredError{},
-		contains: "It can no longer resume. Its checkpoint expired, so SchemaBot is cancelling it.",
+		contains: "It can no longer resume. Its checkpoint expired. Start a new apply.",
 	},
 	"DatabaseNotConfiguredError": {
 		err:      &DatabaseNotConfiguredError{Database: "payments"},

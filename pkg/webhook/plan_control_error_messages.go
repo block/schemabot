@@ -162,10 +162,10 @@ func stoppedAfterStartMessage(applyID, environment, tenant, applyState string, s
 
 // checkpointExpiredMessage is the PR comment line for a start refused because
 // the stopped schema change's checkpoint expired, which names the comment that
-// applies it again once the cancel SchemaBot recorded instead has landed.
+// starts a new apply.
 func checkpointExpiredMessage(expired *api.CheckpointExpiredError, environment, tenant string) string {
 	apply := ui.CodeSpan(templates.TenantCommand("schemabot apply", environment, tenant))
-	return presentation.CheckpointExpiredRefusal(expired.ExpiredAt, "comment "+apply)
+	return presentation.CheckpointExpiredRefusal(expired.ExpiredAt, "Start a new apply with "+apply+".")
 }
 
 // capitalizeSentence makes a server refusal, written as a clause, read as a

@@ -54,12 +54,13 @@ func TestResumeWindowReadsTheSameOnEverySurface(t *testing.T) {
 	closed := progress(state.Apply.Stopped)
 	closed.Metadata = apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}.Metadata()
 	pr, cli = render(closed)
-	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+"). Cancel it, then apply again to begin the row copy over.\n```\nschemabot cancel apply-a1b2c3d4e5f6 -e staging\n```")
-	assert.Contains(t, cli, "It can no longer resume. Its checkpoint expired ("+ui.ResumeWindowDocURL+"). Cancel it, then apply again to begin the row copy over.")
+	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+"). Start a new apply to begin the row copy over.\n```\nschemabot apply -e staging\n```")
+	assert.Contains(t, cli, "It can no longer resume. Its checkpoint expired ("+ui.ResumeWindowDocURL+"). Start a new apply to begin the row copy over.")
+	assert.NotContains(t, cli, "start apply-a1b2c3d4e5f6", "the terminal offers no start once the checkpoint expired")
 
 	webhooktemplates.NowFunc = func() time.Time { return window.ResumeBy.Add(time.Minute) }
 	pr, _ = render(progress(state.Apply.Stopped))
-	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+") at Sat, Jun 20, 12:00 UTC. Cancel it, then apply again to begin the row copy over.")
+	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+") at Sat, Jun 20, 12:00 UTC. Start a new apply to begin the row copy over.")
 }
 
 // A rollout stopped on two targets starts again with one command, so both

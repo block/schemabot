@@ -36,11 +36,10 @@ func (n ResumeWindowNote) Text() string {
 	return n.Lead + n.Before + n.LinkText + n.After
 }
 
-// CancelThenApplyAgain is the next step for a stopped schema change whose
-// checkpoint expired. SchemaBot refuses to start it again, so the row copy
-// begins over only in a new apply, which the stopped one blocks until it is
-// cancelled.
-const CancelThenApplyAgain = "Cancel it, then apply again to begin the row copy over."
+// StartANewApply is the next step for a stopped schema change whose checkpoint
+// expired. SchemaBot refuses to start it again, and a new apply takes over its
+// copy, which the engine begins over.
+const StartANewApply = "Start a new apply to begin the row copy over."
 
 // ResumeWindowClock is what a surface knows about when and where it is read.
 type ResumeWindowClock struct {
@@ -67,7 +66,7 @@ func ReadResumeWindow(w apitypes.ResumeWindow, clock ResumeWindowClock) ResumeWi
 			deadline, utc := ui.FormatDeadline(w.ResumeBy, clock.Local)
 			note.After = " at " + deadline + aside(utc)
 		}
-		note.After += ". " + CancelThenApplyAgain
+		note.After += ". " + StartANewApply
 		return note
 	}
 	if w.ResumeBy.IsZero() {
@@ -155,13 +154,13 @@ func before(a, b time.Time) bool {
 
 // CheckpointExpiredRefusal is the answer to a start refused because the
 // stopped schema change's checkpoint expired at expiredAt, which is zero when
-// the engine read it as expired when the stop took effect. SchemaBot cancels
-// the change instead of starting it, since the start would begin the row copy
-// over. applyAgain is how the surface names a new apply.
-func CheckpointExpiredRefusal(expiredAt time.Time, applyAgain string) string {
+// the engine read it as expired when the stop took effect. The start would
+// begin the row copy over, which is a new apply's work. next is the sentence
+// that tells the reader to start one, in the surface's own words.
+func CheckpointExpiredRefusal(expiredAt time.Time, next string) string {
 	expired := "Its checkpoint expired"
 	if !expiredAt.IsZero() {
 		expired += " at " + ui.FormatUTCDeadline(expiredAt)
 	}
-	return "It can no longer resume. " + expired + ", so SchemaBot is cancelling it. Once it reads cancelled, " + applyAgain + " to begin the row copy over."
+	return "It can no longer resume. " + expired + ". " + next
 }

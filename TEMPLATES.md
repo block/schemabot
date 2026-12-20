@@ -5146,7 +5146,7 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 
 *Requested by @jackjackbits at 2026-03-23 09:00:00 UTC*
 
-It can no longer resume. Its checkpoint expired at Sun, Mar 22, 14:19 UTC, so SchemaBot is cancelling it. Once it reads cancelled, comment `schemabot apply -e staging` to begin the row copy over.
+It can no longer resume. Its checkpoint expired at Sun, Mar 22, 14:19 UTC. Start a new apply with `schemabot apply -e staging`.
 </details>
 
 <details>
@@ -8936,9 +8936,9 @@ ALTER TABLE `orders`
 
 ---
 
-**It can no longer resume.** [Its checkpoint expired](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change). Cancel it, then apply again to begin the row copy over.
+**It can no longer resume.** [Its checkpoint expired](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change). Start a new apply to begin the row copy over.
 ```
-schemabot cancel apply-a1b2c3d4e5f6 -e staging
+schemabot apply -e staging
 ```
 
 </details>
@@ -11165,8 +11165,7 @@ The new apply plans again from the live schema and runs only what is not applied
        • Rows: 156,342 / 397,453
 
 
-  It can no longer resume. Its checkpoint expired (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change). Cancel it, then apply again to begin the row copy over.
-  schemabot cancel apply-a1b2c3d4e5f6 -e staging
+  It can no longer resume. Its checkpoint expired (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change). Start a new apply to begin the row copy over.
 
 ```
 </details>

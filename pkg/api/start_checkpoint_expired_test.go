@@ -16,7 +16,6 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/clock"
-	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -41,7 +40,7 @@ func newCheckpointExpiredFixture(t *testing.T, progressMetadata string) *checkpo
 	task := &storage.Task{ID: 31, TaskIdentifier: "task-checkpoint-expired", ApplyID: apply.ID, State: state.Task.Stopped}
 	op := &storage.ApplyOperation{ID: 41, ApplyID: apply.ID, Deployment: DefaultDeployment, State: state.Apply.Stopped, ProgressMetadata: progressMetadata}
 	controls := &memoryControlRequestStore{}
-	client := &mockTernClient{cancelResp: &ternv1.CancelResponse{Accepted: true, CancelledCount: 1}}
+	client := &mockTernClient{}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := New(&mockStorageWithApplyStores{
 		applies:    &staticApplyStore{apply: apply},
@@ -90,10 +89,9 @@ func (f *checkpointExpiredFixture) request(t *testing.T, operation storage.Contr
 }
 
 // A start on a stopped schema change whose checkpoint expired at its stop is
-// refused with the checkpoint_expired code, and SchemaBot records a durable
-// cancel for it instead of queueing the start, so the operator can apply
-// again once it reads cancelled.
-func TestStartAfterCheckpointExpiredIsRefusedAndCancelled(t *testing.T) {
+// refused with the checkpoint_expired code and records nothing, so the stopped
+// apply holds no pending request against the new apply the refusal points to.
+func TestStartAfterCheckpointExpiredIsRefused(t *testing.T) {
 	f := newCheckpointExpiredFixture(t, windowMetadata(t, apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}))
 
 	resp, err := f.start(t)
@@ -103,17 +101,15 @@ func TestStartAfterCheckpointExpiredIsRefusedAndCancelled(t *testing.T) {
 	var expired *CheckpointExpiredError
 	require.True(t, errors.As(err, &expired), "the refusal carries the expired checkpoint: %v", err)
 	assert.True(t, expired.ExpiredAt.IsZero(), "a checkpoint read as expired at the stop has no deadline to name")
-	assert.Equal(t, "It can no longer resume. Its checkpoint expired, so SchemaBot is cancelling it. Once it reads cancelled, apply again to begin the row copy over.", err.Error())
+	assert.Equal(t, "It can no longer resume. Its checkpoint expired. Start a new apply.", err.Error())
 
 	var httpErr *controlOperationHTTPError
 	require.True(t, errors.As(err, &httpErr))
 	assert.Equal(t, http.StatusConflict, httpErr.status)
 	assert.Equal(t, apitypes.ErrCodeCheckpointExpired, httpErr.code)
 
-	cancel := f.request(t, storage.ControlOperationCancel)
-	require.NotNil(t, cancel, "the refused start records a durable cancel")
-	assert.Equal(t, storage.ControlRequestPending, cancel.Status)
 	assert.Nil(t, f.request(t, storage.ControlOperationStart), "the refused start is not queued")
+	assert.Nil(t, f.request(t, storage.ControlOperationCancel), "the refused start records no cancel")
 }
 
 // A window that was open at the stop but whose deadline has passed by the
@@ -127,8 +123,8 @@ func TestStartAfterResumeDeadlinePassedIsRefused(t *testing.T) {
 	var expired *CheckpointExpiredError
 	require.True(t, errors.As(err, &expired), "the refusal carries the expired checkpoint: %v", err)
 	assert.Equal(t, resumeBy, expired.ExpiredAt)
-	assert.Contains(t, err.Error(), "Its checkpoint expired at Thu, Jan 22, 13:30 UTC, so SchemaBot is cancelling it.")
-	assert.NotNil(t, f.request(t, storage.ControlOperationCancel))
+	assert.Contains(t, err.Error(), "Its checkpoint expired at Thu, Jan 22, 13:30 UTC. Start a new apply.")
+	assert.Nil(t, f.request(t, storage.ControlOperationCancel))
 	assert.Nil(t, f.request(t, storage.ControlOperationStart))
 }
 

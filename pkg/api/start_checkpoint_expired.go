@@ -10,13 +10,12 @@ import (
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/tern"
 )
 
 // CheckpointExpiredError refuses a start on a stopped schema change whose
 // checkpoint expired. Its engine would begin the row copy over rather than
-// resume it, which is not what a start asks for, so SchemaBot cancels the
-// change instead and the operator applies again. ExpiredAt is zero when the
+// resume it, which is not what a start asks for. A new apply does that work:
+// it takes the stopped change's copy over (CO-12). ExpiredAt is zero when the
 // engine read the checkpoint as expired when the stop took effect.
 type CheckpointExpiredError struct {
 	ExpiredAt time.Time
@@ -24,20 +23,19 @@ type CheckpointExpiredError struct {
 
 // Error is the refusal as the CLI prints it.
 func (e *CheckpointExpiredError) Error() string {
-	return presentation.CheckpointExpiredRefusal(e.ExpiredAt, "apply again")
+	return presentation.CheckpointExpiredRefusal(e.ExpiredAt, "Start a new apply.")
 }
 
 // AuthoredText is the refusal, which SchemaBot writes in full.
 func (e *CheckpointExpiredError) AuthoredText() (string, bool) { return e.Error(), false }
 
 // refuseStartAfterCheckpointExpired refuses a start on a stopped apply whose
-// stored window to resume says its checkpoint has expired, and records a
-// cancel for it through the durable cancel path, which drops the copy the
-// expired checkpoint can no longer resume. It returns nil, and changes
-// nothing, for an apply that is not stopped or that can still resume. A
-// rollout is refused when any stopped member's checkpoint expired, since one
-// start resumes every member.
-func (s *Service) refuseStartAfterCheckpointExpired(ctx context.Context, client tern.Client, apply *storage.Apply, caller string) error {
+// stored window to resume says its checkpoint has expired. It records nothing,
+// so the stopped apply keeps no pending request that would hold the database
+// against the new apply the refusal points to. It returns nil for an apply
+// that is not stopped or that can still resume. A rollout is refused when any
+// stopped member's checkpoint expired, since one start resumes every member.
+func (s *Service) refuseStartAfterCheckpointExpired(ctx context.Context, apply *storage.Apply, caller string) error {
 	if !state.IsState(apply.State, state.Apply.Stopped) {
 		return nil
 	}
@@ -48,15 +46,8 @@ func (s *Service) refuseStartAfterCheckpointExpired(ctx context.Context, client 
 	if !presentation.ResumeWindowHasClosed(window, s.clock.Now()) {
 		return nil
 	}
-	s.logger.Info("start refused because the stopped apply's checkpoint expired; recording a cancel instead",
+	s.logger.Info("start refused because the stopped apply's checkpoint expired; a new apply takes its copy over",
 		append(apply.LogAttrs(), "requested_by", caller, "resume_window", window.State, "resume_by", window.ResumeBy)...)
-	cancel, _, err := s.executeCancelForApply(ctx, client, apply, caller)
-	if err != nil {
-		return fmt.Errorf("cancel apply %s whose checkpoint expired: %w", apply.ApplyIdentifier, err)
-	}
-	if !cancel.Accepted {
-		return fmt.Errorf("cancel apply %s whose checkpoint expired was not accepted: %s", apply.ApplyIdentifier, cancel.ErrorMessage)
-	}
 	return &controlOperationHTTPError{
 		status: http.StatusConflict,
 		code:   apitypes.ErrCodeCheckpointExpired,

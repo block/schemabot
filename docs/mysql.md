@@ -184,8 +184,8 @@ checkpoint's age reaching `checkpoint_max_age`, and the database purging the old
 the resume needs. Where SchemaBot cannot read the binary log retention, such as on Aurora, it
 shows the age limit followed by "at the latest", because the database can purge the log
 sooner. Once the deadline passes, SchemaBot refuses to start the change, because Spirit would
-begin the row copy over rather than resume it. It cancels the change instead, which drops the
-copy, and the PR comment and the CLI say to apply again.
+begin the row copy over rather than resume it. The PR comment and the CLI say to start a new
+apply instead, which takes the stopped change's copy over and begins it again.
 
 To keep a checkpoint longer, raise `checkpoint_max_age` for the database (see
 [Spirit run settings](configuration.md#spirit-run-settings)) and keep the binary logs at
