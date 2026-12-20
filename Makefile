@@ -654,6 +654,7 @@ test: proto test-unit test-consumer-module test-integration test-e2e ## Run all 
 test-unit: ## Run unit tests with race detection
 	$(GOTEST) -race ./...
 	python3 -B -m unittest discover -s scripts -p 'test_e2e_seed.py'
+	python3 -B -m unittest discover -s scripts -p 'test_check_terminology.py'
 
 # Verify schemabot's startup surface from a consumer module that pins a newer
 # OpenTelemetry SDK than this repo. Host binaries embedding schemabot resolve

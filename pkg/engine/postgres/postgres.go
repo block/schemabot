@@ -2590,7 +2590,7 @@ const refusalFixUpgrade = ". Upgrade SchemaBot, then plan again"
 
 // refusalFixNoPath ends a refusal for a change SchemaBot's PostgreSQL support
 // has no execution path for, where no rewrite of the statement is known to help.
-const refusalFixNoPath = ". No rewrite of the statement lets SchemaBot make this change yet, so take it out of this PR"
+const refusalFixNoPath = ". No rewrite of the statement lets SchemaBot make this change yet, so remove it from the schema files and plan again"
 
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
 // can run. Whether the planning library has that route open or not, SchemaBot

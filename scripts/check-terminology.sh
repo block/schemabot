@@ -105,9 +105,34 @@ fi
 # PR comment are held alike. The pattern matches handing the step to whoever
 # runs SchemaBot, and asking or contacting a/an/your admin or operator. "the
 # operator" is not matched, since code comments use it for the reader.
+# The words of a phrase can sit on two lines of one paragraph, since a line
+# break inside a paragraph renders as a space, so each space in the pattern
+# also matches a line break that stays inside one block, as the cutover check
+# does. Files that are not text are skipped.
 HANDOFF_PATTERN='(^|[^a-z])(whoever (runs|operates|manages|administers|maintains|hosts) (your |the |this )?schemabot|who runs? your schemabot|(ask|contact) (a|an|your) ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|(tell|contact) your ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|contact the ([a-z]+ )?(admin|administrator|operator|maintainer)s?([^a-z]|$))'
-handoff_hits=$(tolerate_no_match git grep -n -I -i -E "$HANDOFF_PATTERN" -- . ':!scripts/check-terminology.sh' \
-    | perl -ne 'print unless /^AGENTS\.md:(\d+):/ && $1 >= $ENV{terminology_start} && $1 < $ENV{terminology_end}')
+find_handoff() {
+    git ls-files -z -- . ':!scripts/check-terminology.sh' | xargs -0 perl -0777 -ne '
+        next unless -T $ARGV;
+        my $text = $_;
+        if ($ARGV eq "AGENTS.md") {
+            my @lines = split /\n/, $text, -1;
+            for my $i ($ENV{terminology_start} - 1 .. $ENV{terminology_end} - 2) {
+                $lines[$i] = " " x length($lines[$i]);
+            }
+            $text = join "\n", @lines;
+        }
+        (my $pattern = $ENV{HANDOFF_PATTERN}) =~ s/ /(?:[ \t]+\n?[ \t]*|\n[ \t]*)/g;
+        while ($text =~ /$pattern/gim) {
+            my $start = $-[2];
+            my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);
+            my $from = rindex($text, "\n", $start) + 1;
+            my $to = index($text, "\n", $start);
+            $to = length($text) if $to < 0;
+            print "$ARGV:$line:", substr($_, $from, $to - $from), "\n";
+        }
+    '
+}
+handoff_hits=$(HANDOFF_PATTERN="$HANDOFF_PATTERN" find_handoff)
 
 if [ -n "$handoff_hits" ]; then
     echo "$handoff_hits"
