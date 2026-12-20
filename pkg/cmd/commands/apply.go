@@ -170,7 +170,7 @@ func (cmd *ApplyCmd) run(ctx context.Context, g *Globals) error {
 		// live tables the plan was not shown. Every other path reaches the
 		// body, which discloses them on both of its own branches.
 		if cmd.Output == OutputFormatJSON {
-			return writeNoChangeJSON(cfg.Database, cmd.Environment)
+			return writeNoChangeJSON(noChangeAnswer{Database: cfg.Database, Environment: cmd.Environment})
 		}
 		templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
 		writeUnmatchedDropTables(planResult)

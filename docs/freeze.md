@@ -209,10 +209,12 @@ Apply started: apply-2f6b0c91d4e8a357
 ```
 
 With `--output json --no-watch` the output carries the request ID in
-`freeze_override`. A refusal under `--output json` is one JSON error on
-stdout with the code `change_gate_refused`, carrying `blockers` and
-`override_request` as the [API's refusal](#read-a-refusal) does. Under `approval`, SchemaBot still refuses the change and
-records the request. The approver reads the reason:
+`freeze_override`. A refusal under `--output json` is one JSON error on stdout
+with the code `change_gate_refused`, carrying `blockers` and `override_request`
+as the [API's refusal](#read-a-refusal) does.
+
+Under `approval`, SchemaBot still refuses the change and records the request.
+The approver reads the reason:
 
 ```console
 $ schemabot apply -s schema -e production --override "Hotfix: checkout needs the gift_note column"

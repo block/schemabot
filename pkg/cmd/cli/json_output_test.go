@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // An apply or rollback run with -o json writes one JSON value on stdout,
@@ -50,6 +51,10 @@ func TestApplyAndRollbackJSONOutputIsOneJSONValue(t *testing.T) {
 			{TableName: "users", ChangeType: "CREATE", DDL: "CREATE TABLE users (id BIGINT PRIMARY KEY)"},
 		}}}}
 	noChanges := apitypes.PlanResponse{PlanID: "plan-example-2", Engine: "mysql", Database: "testdb", DatabaseType: "mysql", Environment: "production"}
+	keeps := noChanges
+	keeps.RollbackKeeps = []*apitypes.RollbackKeptChange{{Namespace: "testdb", Name: "order_status", DDL: "ALTER TYPE order_status ADD VALUE 'paid'", Label: "'paid'"}}
+	keeps.RollbackKeepsPlanID = "plan-example-1"
+	keeps.RollbackLeavesAlone = []*apitypes.RollbackLeftTable{{Namespace: "testdb", Name: "audit_log"}}
 
 	refused := func(t *testing.T, stdout string) {
 		var failure jsonError
@@ -123,6 +128,28 @@ func TestApplyAndRollbackJSONOutputIsOneJSONValue(t *testing.T) {
 				assert.Equal(t, map[string]string{"database": "testdb", "environment": "production", "outcome": "no_change"}, answer)
 			},
 			wantStderr: []string{"No changes. Schema is already at the original state."},
+		},
+		"rollback that keeps changes and has nothing else to run": {
+			args: []string{"rollback", "apply-example-90", "-e", "production", "-y", "-o", "json"},
+			plan: keeps,
+			check: func(t *testing.T, stdout string) {
+				var answer struct {
+					Database            string                         `json:"database"`
+					Environment         string                         `json:"environment"`
+					Outcome             string                         `json:"outcome"`
+					RollbackKeeps       []*apitypes.RollbackKeptChange `json:"rollback_keeps"`
+					RollbackKeepsPlanID string                         `json:"rollback_keeps_plan_id"`
+					RollbackLeavesAlone []*apitypes.RollbackLeftTable  `json:"rollback_leaves_alone"`
+				}
+				decodeOnlyJSONValue(t, stdout, &answer)
+				assert.Equal(t, "testdb", answer.Database)
+				assert.Equal(t, "production", answer.Environment)
+				assert.Equal(t, "no_change", answer.Outcome)
+				assert.Equal(t, keeps.RollbackKeeps, answer.RollbackKeeps)
+				assert.Equal(t, "plan-example-1", answer.RollbackKeepsPlanID)
+				assert.Equal(t, keeps.RollbackLeavesAlone, answer.RollbackLeavesAlone)
+			},
+			wantStderr: []string{presentation.RollbackNothingElse},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

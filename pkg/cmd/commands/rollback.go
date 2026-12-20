@@ -78,7 +78,13 @@ func (cmd *RollbackCmd) run(ctx context.Context, g *Globals) error {
 			fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
 		}
 		if cmd.Output == OutputFormatJSON {
-			return writeNoChangeJSON(database, environment)
+			return writeNoChangeJSON(noChangeAnswer{
+				Database:            database,
+				Environment:         environment,
+				RollbackKeeps:       planResult.RollbackKeeps,
+				RollbackKeepsPlanID: planResult.RollbackKeepsPlanID,
+				RollbackLeavesAlone: planResult.RollbackLeavesAlone,
+			})
 		}
 		return nil
 	}

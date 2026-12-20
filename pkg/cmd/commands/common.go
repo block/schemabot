@@ -435,7 +435,9 @@ func writeToTerminal(divert bool, fn func() error) error {
 }
 
 // answerStdout is the real stdout while writeToTerminal points os.Stdout at
-// stderr, and nil otherwise.
+// stderr, and nil otherwise. Like os.Stdout, it is process-wide state that
+// writeToTerminal sets and restores, so tests that run apply or rollback
+// under -o json must not call t.Parallel: two at once would race on both.
 var answerStdout io.Writer
 
 // jsonStdout is where a command writes its machine-readable answer: stdout,
@@ -1014,15 +1016,25 @@ func stoppedBeforeSubmit(ctx context.Context, operation string) error {
 // leaves it unknown whether work started, so it is not one.
 type notSubmittedError struct{ err error }
 
-// writeNoChangeJSON is the -o json answer of an apply or rollback whose plan
-// has nothing to change, so no apply was created: the same object a submitted
-// apply answers with, with an outcome in place of the apply ID.
-func writeNoChangeJSON(database, environment string) error {
-	return json.NewEncoder(jsonStdout()).Encode(map[string]string{
-		"database":    database,
-		"environment": environment,
-		"outcome":     controlOutcomeNoChange,
-	})
+// noChangeAnswer is the -o json answer of an apply or rollback whose plan has
+// nothing to change, so no apply was created: the same object a submitted
+// apply answers with, with an outcome in place of the apply ID. A rollback
+// that has nothing to run because it keeps some of the apply's changes, or
+// leaves tables as they are, lists those under the names the plan API uses,
+// so a script can tell that apart from a schema already at its original state.
+type noChangeAnswer struct {
+	Database            string                         `json:"database"`
+	Environment         string                         `json:"environment"`
+	Outcome             string                         `json:"outcome"`
+	RollbackKeeps       []*apitypes.RollbackKeptChange `json:"rollback_keeps,omitempty"`
+	RollbackKeepsPlanID string                         `json:"rollback_keeps_plan_id,omitempty"`
+	RollbackLeavesAlone []*apitypes.RollbackLeftTable  `json:"rollback_leaves_alone,omitempty"`
+}
+
+// writeNoChangeJSON writes answer with its outcome set to no_change.
+func writeNoChangeJSON(answer noChangeAnswer) error {
+	answer.Outcome = controlOutcomeNoChange
+	return json.NewEncoder(jsonStdout()).Encode(answer)
 }
 
 // writeRestoredOnly reports a rollback that restored its tables from
