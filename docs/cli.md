@@ -1897,7 +1897,7 @@ own refusal does (see [Freezes](freeze.md#read-a-refusal)):
 
 ```console
 $ schemabot apply -s schema -e production -y -o json 2>/dev/null
-{"error":{"code":"change_gate_refused","message":"❄️ production is frozen. This change did not start. freeze-3f9a1c2e7b4d8a06 Holiday code freeze (until lifted) If this change can't wait, run the same command with --override \"<reason>\".","blockers":[{"gate":"freeze","id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze"}]}}
+{"error":{"code":"change_gate_refused","message":"❄️ production is frozen. This change did not start. freeze-3f9a1c2e7b4d8a06  Holiday code freeze  (until lifted) If this change can't wait, run the same command with --override \"<reason>\".","blockers":[{"gate":"freeze","id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze"}]}}
 ```
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.

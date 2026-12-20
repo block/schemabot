@@ -48,14 +48,18 @@ func reportChangeGate(err error, environment, operation string, overrideAsked, q
 }
 
 // oneLine joins lines a template lays out for the terminal into one line of
-// text, without the indentation and column gaps that only make sense on their
-// own lines.
+// text. It trims only the ASCII indentation the layout adds at each line's
+// ends and leaves the inside of a line as written, so a quoted argument in a
+// suggested command, such as a profile name with a non-breaking space, still
+// selects what it names when copied.
 func oneLine(lines []string) string {
-	words := make([]string, 0, len(lines))
+	parts := make([]string, 0, len(lines))
 	for _, line := range lines {
-		words = append(words, strings.Fields(line)...)
+		if trimmed := strings.Trim(line, " \t"); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
 	}
-	return strings.Join(words, " ")
+	return strings.Join(parts, " ")
 }
 
 // refusalError is a server refusal the CLI words itself. Its text is the
