@@ -4724,42 +4724,30 @@ func blockedChangeLabel(c BlockedChangeData) string {
 	return fmt.Sprintf("%s (%s)", ui.CodeSpan(c.Table), strings.Join(details, "; "))
 }
 
-// directMySQLConsequence is the MySQL consequence sentence of the
-// direct-execution disclosure.
-const directMySQLConsequence = "If a transaction holds a table's metadata lock past a short wait, SchemaBot kills it and tries again, " +
-	"for a limited number of attempts ([how it works](" + ui.DirectExecutionDocURL + ")). " +
-	"It never kills a `LOCK TABLES` session, a transaction too large to roll back, or a session it is not permitted to end. " +
-	"When the attempts run out or it meets one of those blockers, the apply fails as busy. " +
-	"Writes to each table are blocked until its statement finishes."
-
-// directDisclosureCopy returns the header noun and the consequence sentence for
-// the direct-execution disclosure, keyed by database type. What a
-// direct statement does to the table while it runs is engine-specific — an
-// engine that adopts direct execution adds its own copy here rather than
+// directDisclosureCopy returns the direct-execution disclosure's label, how its
+// header says the changes run, and the footer under the list, keyed by database
+// type.
+// What a direct statement does to the table while it runs is engine-specific:
+// an engine that adopts direct execution adds its own copy here rather than
 // inheriting another engine's semantics.
 //
-// The consequence states only what sets a direct statement apart from the
-// rest of the plan. Undoing one is the same inverse schema change as for any other
-// MySQL change, none of which has a revert window, so the MySQL copy does not
-// warn about reverting.
-//
-// The MySQL copy names the limits of the lock kill, so a reader does not take
-// it as a promise that every blocker is ended: the kill waits first, retries a
-// bounded number of times, and spares sessions it is unsafe or not permitted to
-// end. Running out of attempts and meeting a spared blocker both fail the
-// apply as busy. It leaves out the wait and the attempt count, which the
-// policy and the engine own, and links to the documentation that states them.
-func directDisclosureCopy(databaseType string, isMySQL bool) (headerNoun, consequence string) {
+// The MySQL label links to the documentation, which states how a direct
+// statement takes its metadata lock, the limits of the session kill, and when
+// the apply fails as busy, so the comment carries no footer. Undoing a direct
+// statement is the same inverse schema change as for any other MySQL change,
+// none of which has a revert window, so the MySQL copy does not warn about
+// reverting.
+func directDisclosureCopy(databaseType string, isMySQL bool) (label, runsAs, consequence string) {
 	// Strata is sharded MySQL: a direct statement there is the same native
 	// MySQL DDL, executed per shard.
 	databaseType = strings.TrimSpace(databaseType)
 	if databaseType == storage.DatabaseTypeMySQL || databaseType == storage.DatabaseTypeStrata || isMySQL {
-		return "native MySQL DDL, not through Spirit", directMySQLConsequence
+		return "[Direct execution](" + ui.DirectExecutionDocURL + ")", "native MySQL DDL, not through Spirit", ""
 	}
 	// Deliberately conservative fallback for an engine that emits direct
 	// verdicts without registering its own copy above: disclose the broadest
 	// impact rather than understate what the change does.
-	return "native DDL",
+	return "Direct execution", "native DDL",
 		"Each table is unavailable until its statement finishes, and the change is **not revertible**."
 }
 
@@ -4797,18 +4785,21 @@ func unsafeChangesNotShownHeading(data PlanCommentData) string {
 
 // writeDirectChanges writes the section for statements the direct execution
 // policy routes to native DDL, naming each table and the planner's reason
-// (the table's measured size). The footer says what running them does to the
-// table. It mentions --defer-cutover only when the flag is or can still be in
-// play: a direct statement has no cutover, so the flag leaves these statements
-// alone even though it defers the rest of the plan's.
+// (the table's measured size). The footer, when there is one, says what running
+// them does to the table. It mentions --defer-cutover only when the flag is or
+// can still be in play: a direct statement has no cutover, so the flag leaves
+// these statements alone even though it defers the rest of the plan's.
 func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databaseType string, isMySQL, deferCutover bool) {
-	headerNoun, consequence := directDisclosureCopy(databaseType, isMySQL)
-	footer := consequence
+	label, runsAs, consequence := directDisclosureCopy(databaseType, isMySQL)
+	var footer []string
+	if consequence != "" {
+		footer = append(footer, consequence)
+	}
 	if deferCutover {
-		footer += " `--defer-cutover` does not apply to these direct statements: they have no cutover to defer."
+		footer = append(footer, "`--defer-cutover` does not apply to these direct statements: they have no cutover to defer.")
 	}
 	n := len(changes)
-	fmt.Fprintf(sb, "⚙️ **Direct execution**: %d %s will run as %s\n", n, pluralize("change", n), headerNoun)
+	fmt.Fprintf(sb, "⚙️ **%s**: %d %s will run as %s\n", label, n, pluralize("change", n), runsAs)
 	for _, c := range changes {
 		table := ui.CodeSpan(c.Table)
 		if len(c.Namespaces) > 0 {
@@ -4823,7 +4814,10 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 		writeEngineReasonItem(sb, table, c.Reason)
 		writeNamespaceNameGrid(sb, "  ", presentation.NamespaceScope{Noun: c.NamespaceNoun, Total: c.TotalNamespaces}, c.Namespaces)
 	}
-	sb.WriteString("\n" + footer + "\n\n")
+	if len(footer) > 0 {
+		sb.WriteString("\n" + strings.Join(footer, " ") + "\n")
+	}
+	sb.WriteString("\n")
 }
 
 // writeBlockedChangeItem lists one blocked change under label. A table that

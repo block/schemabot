@@ -986,8 +986,8 @@ func TestAddMemberLint_KeepsIdenticalFindingsOfDifferentNamespacesApart(t *testi
 			Column:    "email",
 			Linter:    "type_pedantic",
 			Severity:  "warning",
-			Message: fmt.Sprintf(`Column "email" in table %q uses collation %q; inconsistent across schema (collations in use: "utf8mb4_bin", "utf8mb4_general_ci") `+
-				`— comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)`, table, collation),
+			Message: fmt.Sprintf(`Column "email" uses collation %q in table %q and a different collation in other tables. Collations in use: "utf8mb4_bin", "utf8mb4_general_ci". `+
+				`Comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)`, collation, table),
 			Suggestion: `Pick one canonical collation for column "email" across all tables`,
 			Context: map[string]string{
 				"rule":                   "same_name_collation",

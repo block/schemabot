@@ -1103,7 +1103,7 @@ ALTER TABLE `orders`
 ```
 
 💡 **Lint Warnings**: 1 advisory finding
-1. `customers`: Column `email` in table `customers` uses collation `utf8mb4_bin`; inconsistent across schema (collations in use: `utf8mb4_bin`, `utf8mb4_general_ci`) — comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)
+1. `customers`: Column `email` uses collation `utf8mb4_bin` in table `customers` and a different collation in other tables. Collations in use: `utf8mb4_bin`, `utf8mb4_general_ci`. Comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)
    `customers` and `invoices` use `utf8mb4_bin`; `orders` and `shipments` use `utf8mb4_general_ci`
    *Pick one canonical collation for column `email` across all tables*
 
@@ -1290,6 +1290,41 @@ schemabot plan -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-missing-privilege"></a><strong>MySQL Plan (Missing Privilege)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `customer_id` bigint unsigned NOT NULL,
+    PRIMARY KEY (`id`),
+    INDEX `customer_id` (`customer_id`),
+    CONSTRAINT `fk_orders_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`)
+);
+```
+
+⛔ **Cannot apply**: 1 change the engine refuses to execute
+- `orders`: to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`.
+
+📋 **Plan**: **1** change refused
+
+
+---
+
+The engine refuses a change in this plan (see **Cannot apply** above), so its apply fails whatever its flags. After fixing it, re-plan:
+```
+schemabot plan -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-engineblocked-change-two-causes"></a><strong>Postgres Plan (Engine-blocked Change, Two Causes)</strong></summary>
 
 
@@ -1420,10 +1455,8 @@ ALTER TABLE `orders`
     ADD COLUMN `notes` text;
 ```
 
-⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit
+⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit
 - `users`: the table has \~1,240 rows
-
-If a transaction holds a table's metadata lock past a short wait, SchemaBot kills it and tries again, for a limited number of attempts ([how it works](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)). It never kills a `LOCK TABLES` session, a transaction too large to roll back, or a session it is not permitted to end. When the attempts run out or it meets one of those blockers, the apply fails as busy. Writes to each table are blocked until its statement finishes.
 
 📋 **Plan**: **2** tables to alter
 
@@ -10298,10 +10331,8 @@ ALTER TABLE `users`
     ADD PRIMARY KEY (`id`);
 ```
 
-⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit
+⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit
 - `users`: the table has \~1,240 rows
-
-If a transaction holds a table's metadata lock past a short wait, SchemaBot kills it and tries again, for a limited number of attempts ([how it works](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)). It never kills a `LOCK TABLES` session, a transaction too large to roll back, or a session it is not permitted to end. When the attempts run out or it meets one of those blockers, the apply fails as busy. Writes to each table are blocked until its statement finishes.
 
 📋 **Plan**: **1** table to alter
 

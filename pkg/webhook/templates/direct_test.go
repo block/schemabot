@@ -10,6 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// directUsersSection is the direct-execution section of a MySQL plan that runs
+// `users` directly.
+const directUsersSection = "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit\n- `users`: the table has \\~1,240 rows\n\n"
+
 // A statement the direct execution policy routes to native MySQL DDL is
 // disclosed in its own ⚙️ section, naming the table and its measured size,
 // with a footer on what running it does to the table. The policy approves the
@@ -28,17 +32,15 @@ func TestRenderPlanComment_DirectShownOnPlanAndApply(t *testing.T) {
 	}
 
 	plan := RenderPlanComment(data)
-	assert.Contains(t, plan, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
-	assert.Contains(t, plan, "`users`: the table has \\~1,240 rows")
-	assert.Contains(t, plan, directMySQLConsequence+"\n")
+	assert.Contains(t, plan, directUsersSection, "the header links the documentation, and the list ends the section")
 	assert.NotContains(t, plan, "Confirming the apply", "the policy approves a direct change, so the disclosure asks for no confirmation")
 	assert.NotContains(t, plan, "revertible", "a MySQL direct change is undone like any other MySQL change, so no revert warning is shown")
 	assert.NotContains(t, plan, "--defer-cutover", "a plan with no --defer-cutover apply behind it does not mention the flag")
 
 	data.IsLocked = true
 	apply := RenderPlanComment(data)
-	assert.Contains(t, apply, "⚙️ **Direct execution**", "the locked apply comment keeps the direct disclosure")
-	assert.Contains(t, apply, directMySQLConsequence+"\n")
+	assert.Contains(t, apply, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**", "the locked apply comment keeps the direct disclosure")
+	assert.Contains(t, apply, directUsersSection)
 	assert.NotContains(t, apply, "--defer-cutover")
 }
 
@@ -61,7 +63,7 @@ func TestRenderPlanComment_DirectNotesDeferCutoverOnlyWhenPassed(t *testing.T) {
 	}
 
 	apply := RenderPlanComment(data)
-	assert.Contains(t, apply, directMySQLConsequence+" `--defer-cutover` does not apply to these direct statements: they have no cutover to defer.\n")
+	assert.Contains(t, apply, "- `users`: the table has \\~1,240 rows\n\n`--defer-cutover` does not apply to these direct statements: they have no cutover to defer.\n\n")
 }
 
 // A paused --defer-cutover apply whose every change runs as direct execution
@@ -165,17 +167,20 @@ func TestRenderPlanComment_DirectNamesShards(t *testing.T) {
 // semantics, and a database type without registered copy gets the
 // conservative engine-neutral disclosure rather than inheriting MySQL's.
 func TestDirectDisclosureCopy_KeyedByDatabaseType(t *testing.T) {
-	mysqlHeader, mysqlConsequence := directDisclosureCopy("mysql", true)
-	assert.Equal(t, "native MySQL DDL, not through Spirit", mysqlHeader)
-	assert.Equal(t, "If a transaction holds a table's metadata lock past a short wait, SchemaBot kills it and tries again, for a limited number of attempts ([how it works](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)). It never kills a `LOCK TABLES` session, a transaction too large to roll back, or a session it is not permitted to end. When the attempts run out or it meets one of those blockers, the apply fails as busy. Writes to each table are blocked until its statement finishes.", mysqlConsequence,
-		"MySQL direct statements kill the transactions blocking them within limits, so the disclosure says so and names the blockers it spares")
+	mysqlLabel, mysqlRunsAs, mysqlConsequence := directDisclosureCopy("mysql", true)
+	assert.Equal(t, "[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)", mysqlLabel,
+		"the MySQL label links the documentation of how a direct statement takes its lock")
+	assert.Equal(t, "native MySQL DDL, not through Spirit", mysqlRunsAs)
+	assert.Empty(t, mysqlConsequence, "the documentation carries the MySQL detail, so the comment has no footer")
 
-	strataHeader, strataConsequence := directDisclosureCopy("strata", false)
-	assert.Equal(t, mysqlHeader, strataHeader, "Strata shards run the same native MySQL DDL")
+	strataLabel, strataRunsAs, strataConsequence := directDisclosureCopy("strata", false)
+	assert.Equal(t, mysqlLabel, strataLabel, "Strata shards run the same native MySQL DDL")
+	assert.Equal(t, mysqlRunsAs, strataRunsAs)
 	assert.Equal(t, mysqlConsequence, strataConsequence)
 
-	otherHeader, otherConsequence := directDisclosureCopy("postgres", false)
-	assert.Equal(t, "native DDL", otherHeader)
+	otherLabel, otherRunsAs, otherConsequence := directDisclosureCopy("postgres", false)
+	assert.Equal(t, "Direct execution", otherLabel)
+	assert.Equal(t, "native DDL", otherRunsAs)
 	assert.Contains(t, otherConsequence, "Each table is unavailable until its statement finishes")
 	assert.Contains(t, otherConsequence, "**not revertible**")
 }
@@ -210,7 +215,7 @@ func TestRenderMultiEnvPlanComment_DirectPerEnvironment(t *testing.T) {
 		Plans:        map[string]*PlanCommentData{"staging": stagingPlan, "production": productionPlan},
 	})
 
-	assert.Contains(t, out, "⚙️ **Direct execution**", "staging's section discloses its direct route")
+	assert.Contains(t, out, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**", "staging's section discloses its direct route")
 	assert.Contains(t, out, "⛔ **Cannot apply**", "production's section discloses its block")
 }
 
@@ -328,13 +333,13 @@ func TestRenderPlanComment_DirectDisclosedPerTargetGroup(t *testing.T) {
 	}
 
 	out := RenderPlanComment(data)
-	assert.Equal(t, 1, strings.Count(out, "**Direct execution**"), "the primary plan's direct change is disclosed once, under its group")
+	assert.Equal(t, 1, strings.Count(out, "[Direct execution]("), "the primary plan's direct change is disclosed once, under its group")
 	assert.Contains(t, out, "- `users` on targets `payments-001`, `payments-003`: the table has \\~1,240 rows\n",
 		"only the targets that run it directly are named")
 
 	data.DeploymentDrift.Plans[0].DirectChanges = nil
 	fallback := RenderPlanComment(data)
-	assert.Equal(t, 1, strings.Count(fallback, "**Direct execution**"), "a group that carries none leaves the plan-wide disclosure in place")
+	assert.Equal(t, 1, strings.Count(fallback, "[Direct execution]("), "a group that carries none leaves the plan-wide disclosure in place")
 	assert.Contains(t, fallback, "- `users`: the table has \\~1,240 rows\n")
 }
 
@@ -355,9 +360,7 @@ func TestRenderRollbackPlanComment_DisclosesDirectExecution(t *testing.T) {
 	}
 
 	rollback := RenderRollbackPlanComment(data)
-	assert.Contains(t, rollback, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
-	assert.Contains(t, rollback, "`users`: the table has \\~1,240 rows")
-	assert.Contains(t, rollback, directMySQLConsequence+"\n")
+	assert.Contains(t, rollback, directUsersSection)
 	assert.NotContains(t, rollback, "--defer-cutover", "a rollback plan with no --defer-cutover confirm behind it does not mention the flag")
 
 	data.DirectChanges = nil
