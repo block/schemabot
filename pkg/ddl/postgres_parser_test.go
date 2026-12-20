@@ -140,13 +140,13 @@ func TestCreateSetStatements(t *testing.T) {
 			name:       "qualified table with unqualified index is refused as mixed qualification",
 			parser:     postgresParser,
 			script:     "CREATE TABLE a.t (id bigint); CREATE INDEX t_id_idx ON t (id);",
-			wantErrMsg: `statement 2 creates an index on "t" while CREATE TABLE targets "a"."t"; a create set cannot resolve an unqualified name against a search_path`,
+			wantErrMsg: `statement 2 creates an index on "t" while CREATE TABLE targets "a"."t". A create set cannot resolve an unqualified name against a search_path`,
 		},
 		{
 			name:       "unqualified table with qualified index is refused as mixed qualification",
 			parser:     postgresParser,
 			script:     "CREATE TABLE t (id bigint); CREATE INDEX t_id_idx ON a.t (id);",
-			wantErrMsg: `statement 2 creates an index on "a"."t" while CREATE TABLE targets "t"; a create set cannot resolve an unqualified name against a search_path`,
+			wantErrMsg: `statement 2 creates an index on "a"."t" while CREATE TABLE targets "t". A create set cannot resolve an unqualified name against a search_path`,
 		},
 		{
 			name:       "a dot inside a bare table name is not a schema qualifier",
@@ -273,7 +273,7 @@ func TestPostgresParserClassify(t *testing.T) {
 	t.Run("rejects multi-statement input", func(t *testing.T) {
 		_, _, err := p.Classify("DROP TABLE users; CREATE TABLE users (id INT)")
 		require.ErrorContains(t, err, "expected a single statement")
-		require.ErrorContains(t, err, "split with the parser's Split before classifying")
+		require.ErrorContains(t, err, "Split with the parser's Split before classifying")
 	})
 
 	t.Run("invalid SQL surfaces a bounded parse error", func(t *testing.T) {

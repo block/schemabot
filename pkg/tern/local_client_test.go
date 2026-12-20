@@ -2613,7 +2613,7 @@ func TestLocalClient_PendingControlStaysPendingWhileTheEngineHasNotSettled(t *te
 			eng := &unsettledControlEngine{
 				fakeControlEngine: fakeEngine,
 				unsettled:         1,
-				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling; send the %s again once it has", name, name)},
+				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling. Send the %s again once it has", name, name)},
 			}
 			logs := &mockApplyLogStore{}
 			client := &LocalClient{

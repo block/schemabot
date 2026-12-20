@@ -104,7 +104,7 @@ when they differ and says how to move to the new build:
 
 ```console
 $ schemabot locks
-Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`; the next command starts this build
+Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`. The next command starts this build
 No active locks.
 ```
 

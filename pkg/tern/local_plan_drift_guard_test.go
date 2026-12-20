@@ -564,7 +564,7 @@ func TestCanonicalDDLForDrift_FailsClosed(t *testing.T) {
 		// of the first one and mask drift. It must fail closed instead.
 		_, err := canonicalDDLForDrift(parser, "ALTER TABLE `users` ADD COLUMN `email` varchar(255); ALTER TABLE `users` ADD COLUMN `phone` varchar(255)")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "statement 1 is ALTER TABLE; a multi-statement DDL script must start with CREATE TABLE")
+		assert.Contains(t, err.Error(), "statement 1 is ALTER TABLE. A multi-statement DDL script must start with CREATE TABLE")
 	})
 
 	t.Run("destructive statement after CREATE TABLE is rejected", func(t *testing.T) {
@@ -573,7 +573,7 @@ func TestCanonicalDDLForDrift_FailsClosed(t *testing.T) {
 		// trailing DROP TABLE is named as the statement that breaks it.
 		_, err := canonicalDDLForDrift(parser, "CREATE TABLE `users` (`id` bigint NOT NULL, PRIMARY KEY (`id`)); DROP TABLE `orders`")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "statement 2 is DROP TABLE; a multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table")
+		assert.Contains(t, err.Error(), "statement 2 is DROP TABLE. A multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table")
 	})
 
 	t.Run("DML is rejected", func(t *testing.T) {

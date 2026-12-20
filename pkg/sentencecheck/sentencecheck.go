@@ -17,10 +17,11 @@ import (
 )
 
 // semicolonClause is a semicolon that ends one clause and starts another:
-// it opens the literal or follows a word, a closing parenthesis, a quote, or
-// a format verb, and a word or a flag follows it. A semicolon followed by a code span or a number
-// separates list items, which stays allowed.
-var semicolonClause = regexp.MustCompile(`(^|[A-Za-z0-9)%"'’]); +(-{1,2}[A-Za-z]|[A-Za-z])`)
+// it opens the literal or follows a word, a closing parenthesis, a quote, a
+// code span, or a format verb, and a word or a flag follows it. A semicolon
+// followed by a code span or a number separates list items, which stays
+// allowed.
+var semicolonClause = regexp.MustCompile(`(^|[A-Za-z0-9)%"'’` + "`" + `]); +(-{1,2}[A-Za-z]|[A-Za-z])`)
 
 // Finding is a string literal whose text chains clauses with a semicolon.
 type Finding struct {

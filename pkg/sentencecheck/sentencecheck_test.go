@@ -21,13 +21,6 @@ const repoRoot = "../.."
 var unchecked = []string{
 	"pkg/api",
 	"pkg/apitypes",
-	"pkg/ddl",
-	"pkg/engine/planetscale",
-	"pkg/engine/postgres",
-	"pkg/engine/spirit",
-	"pkg/storage",
-	"pkg/storage/internal/sqlstore",
-	"pkg/storage/storagetest",
 	"pkg/tern",
 	"pkg/webhook",
 	"pkg/webhook/templates",
@@ -36,11 +29,12 @@ var unchecked = []string{
 // written lists literals whose semicolons are not SchemaBot's to rewrite,
 // such as error text another program wrote, keyed by the literal's text.
 var written = map[string]string{
-	"value; external_id=value": "a field list in a status table cell",
-	"The schema change failed on the target; see the server logs for the reason.": "an earlier wording of the generic failure, kept to recognize reasons stored under it",
-	"text/html; charset=utf-8":                                                                 "a MIME type",
-	"lock wait timeout exceeded; try restarting transaction":                                   "MySQL's error text, in a preview fixture",
-	"MODIFY COLUMN price_cents: INT → SMALLINT (potential data loss); DROP INDEX idx_category": "a list of changes, in a preview fixture",
+	"value; external_id=value":                               "a field list in a status table cell",
+	"text/html; charset=utf-8":                               "a MIME type",
+	"lock wait timeout exceeded; try restarting transaction": "MySQL's error text, in a preview fixture",
+	"CREATE TYPE app.order_status AS ENUM ('new'); CREATE TABLE billing.refunds (id bigint PRIMARY KEY);": "SQL statements, in a test fixture",
+	"MODIFY COLUMN price_cents: INT → SMALLINT (potential data loss); DROP INDEX idx_category":            "a list of changes, in a preview fixture",
+	"The schema change failed on the target; see the server logs for the reason.":                         "an earlier wording of the generic failure, kept to recognize reasons stored under it",
 }
 
 // Every message SchemaBot returns, prints, posts, or shows as flag help says
