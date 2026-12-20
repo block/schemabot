@@ -383,9 +383,10 @@ func stoppedApplyRemedy(check *storage.Check, apply *storage.Apply, tenant strin
 	applyID := orPlaceholder(apply.ApplyIdentifier, "<apply-id>")
 	return fmt.Sprintf("Run one of these. To resume the stopped apply, run `schemabot start %s -e %s`. "+
 		"To end it, run `schemabot cancel %s -e %s`. "+
-		"To apply the pull request's current schema instead, comment `%s` on the pull request; the new apply takes over the stopped copy, and asks before it throws one away. "+
+		"To apply the pull request's current schema instead, comment `%s` on the pull request; if the pull request changes more than one database, add `-d %s` to apply only this one. "+
+		"The new apply takes over the stopped copy, and asks before it throws one away. "+
 		"The apply does not settle on its own, and a plan does not clear this row.",
-		applyID, environment, applyID, environment, withTenant(fmt.Sprintf("schemabot apply -e %s -d %s", environment, database), tenant))
+		applyID, environment, applyID, environment, withTenant("schemabot apply -e "+environment, tenant), database)
 }
 
 func orPlaceholder(value, placeholder string) string {

@@ -267,8 +267,9 @@ func TestDiagnoseReadsAStoppedApplyAsOperatorOwned(t *testing.T) {
 	assert.False(t, got.SelfConverging)
 	assert.Equal(t, "Run one of these. To resume the stopped apply, run `schemabot start apply-81 -e staging`. "+
 		"To end it, run `schemabot cancel apply-81 -e staging`. "+
-		"To apply the pull request's current schema instead, comment `schemabot apply -e staging -d shipments` on the pull request; "+
-		"the new apply takes over the stopped copy, and asks before it throws one away. "+
+		"To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request; "+
+		"if the pull request changes more than one database, add `-d shipments` to apply only this one. "+
+		"The new apply takes over the stopped copy, and asks before it throws one away. "+
 		"The apply does not settle on its own, and a plan does not clear this row.", got.Remedy)
 }
 
@@ -282,7 +283,8 @@ func TestDiagnoseNamesPlaceholdersForAStoppedApplyWithoutDetails(t *testing.T) {
 	got := Diagnose(check, headSHA, &storage.Apply{State: "stopped"}, "", "acme")
 	assert.Contains(t, got.Remedy, "`schemabot start <apply-id> -e <environment>`")
 	assert.Contains(t, got.Remedy, "`schemabot cancel <apply-id> -e <environment>`")
-	assert.Contains(t, got.Remedy, "`schemabot apply -e <environment> -d <database> --tenant acme`")
+	assert.Contains(t, got.Remedy, "`schemabot apply -e <environment> --tenant acme`")
+	assert.Contains(t, got.Remedy, "add `-d <database>`")
 }
 
 // An apply that owns a row but could not be read leaves the one question that
