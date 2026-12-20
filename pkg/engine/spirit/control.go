@@ -77,7 +77,16 @@ func (e *Engine) Stop(ctx context.Context, req *engine.ControlRequest) (*engine.
 		if err := settleAfterRunnerExit(e, rm, logger, "stop", database, tables); err != nil {
 			return nil, err
 		}
-		return settledStopOutcome(logger, engine.StateStopped, database, tables)
+		result, err := settledStopOutcome(logger, engine.StateStopped, database, tables)
+		if err != nil {
+			return nil, err
+		}
+		// A repeated stop, such as a redelivered request or one sent again
+		// after a pod restart, records the window again, so the stopped
+		// change keeps showing how long it can wait whichever stop the
+		// caller recorded last.
+		result.Metadata = e.stoppedResumeWindow(ctx, rm, logger)
+		return result, nil
 	}
 	if state.IsTerminal() {
 		return settledStopOutcome(logger, state, database, tables)
