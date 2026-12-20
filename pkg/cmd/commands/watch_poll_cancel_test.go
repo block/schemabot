@@ -256,14 +256,15 @@ func TestApplyCmd_LogWatchStopsOnFirstCancel(t *testing.T) {
 
 // An operator runs apply -o json, and presses Ctrl-C once the watch is
 // polling progress. The watch ends the same way as the log watch, and the
-// notice goes to stderr so the JSON stream on stdout stays machine-readable.
+// notices go to stderr so the JSON stream on stdout stays machine-readable.
 func TestApplyCmd_JSONWatchStopsOnFirstCancel(t *testing.T) {
 	srv, inFlight := blockingProgressServer(t, applyAPI(t, func() {}))
 	cmd := watchingApplyCmd(t, OutputFormatJSON)
 
 	stdout, stderr := runApplyUntilWatchCancelled(t, &cmd, srv, inFlight)
 
-	assert.Contains(t, stdout, "Apply started: "+cancelApplyID)
+	assert.Contains(t, stderr, "Apply started: "+cancelApplyID)
+	assert.NotContains(t, stdout, "Apply started")
 	assert.NotContains(t, stdout, "Stopped watching")
 	assert.Contains(t, stderr, stoppedWatchingNotice)
 }

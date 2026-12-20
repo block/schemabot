@@ -1882,12 +1882,23 @@ $ echo $?
 1
 ```
 
-`apply -o json` and `rollback -o json` control their progress stream; it is not
-a single JSON response for the entire command, which also prints the plan and
-other messages. A refusal or failure ends the stream with the JSON error above,
+`apply -o json` and `rollback -o json` write only JSON on stdout. The plan,
+the lock lines, the confirmation prompt and the progress notes go to stderr,
+for the person at the terminal. With `--no-watch`, stdout is one object naming
+the new apply. A watch writes one object per poll, one per line. A plan with
+nothing to change writes `{"database": "…", "environment": "…", "outcome":
+"no_change"}`. A refusal or failure ends stdout with the JSON error above,
 written on one line like the stream's other objects. An unsafe
 change without `--allow-unsafe` is refused with the code
-`unsafe_opt_in_required`, the same code the API gives it.
+`unsafe_opt_in_required`, the same code the API gives it. A change a freeze
+refuses carries the code `change_gate_refused`, and the error also carries
+`blockers` and, when SchemaBot recorded one, `override_request`, as the API's
+own refusal does (see [Freezes](freeze.md#read-a-refusal)):
+
+```console
+$ schemabot apply -s schema -e production -y -o json 2>/dev/null
+{"error":{"code":"change_gate_refused","message":"❄️ production is frozen. This change did not start. freeze-3f9a1c2e7b4d8a06 Holiday code freeze (until lifted) If this change can't wait, run the same command with --override \"<reason>\".","blockers":[{"gate":"freeze","id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze"}]}}
+```
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 
