@@ -21,7 +21,9 @@ A freeze holds new schema changes in an environment until it ends or someone
 lifts it. Use one for a code freeze around a holiday or a launch, or to keep
 production still during an incident. While a freeze holds, SchemaBot refuses
 every new `apply`, `start` and `cutover` it covers, and work that already
-started keeps running. A change that can't wait goes through when its
+started keeps running. A freeze never holds `pending-drops restore`: it only
+puts back a table a drop set aside, so nothing stands between a team and its
+data. A change that can't wait goes through when its
 requester overrides the freeze with a reason, which SchemaBot records. A
 server can require a second person to approve each override instead; see
 [choose the override policy](#choose-the-override-policy).
