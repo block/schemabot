@@ -785,9 +785,9 @@ func TestScopedLogReadRefusesAnUnscopedAnswer(t *testing.T) {
 	_, err = GetDeploymentLogs(server.URL, "apply-a", "region-a", LogScope{Target: "shop-002"}, 10)
 	require.ErrorContains(t, err, "does not support reading one target's logs")
 	_, err = GetLogs(server.URL, "", "", "apply-a", LogScope{Shard: "-80"}, 10)
-	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's; upgrade the server or omit --shard")
+	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's. Upgrade the server, or omit --shard")
 	_, err = GetDeploymentLogs(server.URL, "apply-a", "region-a", LogScope{Shard: "-80"}, 10)
-	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's; upgrade the server or omit --shard")
+	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's. Upgrade the server, or omit --shard")
 
 	_, err = GetLogs(server.URL, "", "", "apply-a", LogScope{}, 10)
 	require.NoError(t, err)

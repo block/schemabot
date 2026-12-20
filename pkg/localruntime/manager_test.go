@@ -372,7 +372,7 @@ func TestExitedDuringStartupIgnoresAnotherStartsFailure(t *testing.T) {
 	require.NoError(t, writeJSON(filepath.Join(dir, "manifest.json"), Record{ID: filepath.Base(dir), Generation: "later", State: "failed", Failure: "parse config file: field later not found"}))
 
 	err := manager.exitedDuringStartup("earlier")
-	assert.Equal(t, "local runtime exited during startup; inspect "+filepath.Join(dir, "runtime.log"), err.Error())
+	assert.Equal(t, "local runtime exited during startup. Inspect "+filepath.Join(dir, "runtime.log"), err.Error())
 
 	err = manager.exitedDuringStartup("later")
 	assert.Equal(t, "local runtime exited during startup: parse config file: field later not found (full log: "+filepath.Join(dir, "runtime.log")+")", err.Error())
