@@ -1541,7 +1541,7 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	case 1:
 		// Exactly one database matches — serve it below.
 	default:
-		return nil, fmt.Errorf("environment %q matches %d databases with local DSNs (%s). Single-database gRPC mode serves one database — configure target_resolver to route multiple", env, len(matches), strings.Join(matches, ", "))
+		return nil, fmt.Errorf("environment %q matches %d databases with local DSNs (%s). Single-database gRPC mode serves one database. Configure target_resolver to route several", env, len(matches), strings.Join(matches, ", "))
 	}
 
 	dbName := matches[0]

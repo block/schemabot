@@ -75,8 +75,9 @@ func TestUncheckedPackagesStillHaveChainedMessages(t *testing.T) {
 }
 
 // The guard reads returned errors, printed lines, and flag help, catches a
-// clause that opens with a flag or that a concatenation splits across its
-// operands, and skips the arguments of log calls.
+// clause that opens with a flag, that a concatenation splits across its
+// operands, or that a literal appended to a message opens, and skips the
+// arguments of log calls.
 func TestFileSkipsLogCalls(t *testing.T) {
 	src := `package p
 type cmd struct {
@@ -94,6 +95,7 @@ func f() error {
 		"generate a new key", err)
 	_ = errors.New("App " + slug + "; generate a new key")
 	_ = "Tables: " + strings.Join(names, "; ")
+	label += "; release or stop the rollout"
 	return fmt.Errorf("the lock is held; add -y to take it")
 }`
 	fset := token.NewFileSet()
@@ -109,7 +111,8 @@ func f() error {
 		`p.go:11: "Only one name is allowed; --all lists the rest."`,
 		`p.go:13: "saving failed: %w; " + "generate a new key"`,
 		`p.go:15: "App " + … + "; generate a new key"`,
-		`p.go:17: "the lock is held; add -y to take it"`,
+		`p.go:17: "; release or stop the rollout"`,
+		`p.go:18: "the lock is held; add -y to take it"`,
 	}, got)
 }
 
