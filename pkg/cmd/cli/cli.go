@@ -375,6 +375,10 @@ func writeJSONError(w io.Writer, format jsonErrorFormat, err error) {
 		body.OverrideRequest = apiErr.OverrideRequest
 	}
 	enc := json.NewEncoder(w)
+	// The message quotes commands such as --override "<reason>", which a
+	// reader copies from the terminal, and the output is never embedded in
+	// HTML, so it keeps its angle brackets rather than \u003c escapes.
+	enc.SetEscapeHTML(false)
 	if format == jsonErrorDocument {
 		enc.SetIndent("", "  ")
 	}
