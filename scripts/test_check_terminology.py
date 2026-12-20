@@ -45,6 +45,20 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn('guide.md:1:', result.stdout)
 
+    def test_phrase_wrapped_inside_a_blockquote_fails(self):
+        result = self.check('> The grant is missing. Ask whoever runs\n> SchemaBot to add it.\n')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('guide.md:1:', result.stdout)
+
+    def test_phrase_wrapped_inside_a_list_item_fails(self):
+        result = self.check('- The grant is missing. Ask an\n  operator to add it.\n')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('guide.md:1:', result.stdout)
+
+    def test_words_in_separate_blockquote_paragraphs_pass(self):
+        result = self.check('> Ask whoever runs\n>\n> SchemaBot first.\n')
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_words_in_separate_paragraphs_pass(self):
         result = self.check('Ask whoever runs\n\nSchemaBot first.\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

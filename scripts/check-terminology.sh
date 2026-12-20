@@ -109,7 +109,10 @@ fi
 # The words of a phrase can sit on two lines of one paragraph, since a line
 # break inside a paragraph renders as a space, so each space in the pattern
 # also matches a line break that stays inside one block, as the cutover check
-# does. Files that are not text are skipped.
+# does, including one inside a blockquote, whose next line opens with ">", or a
+# list item, whose next line is indented. A phrase split across two Go string
+# literals ("... runs " + "SchemaBot ...") is not matched, since the quotes and
+# the plus sit between its words. Files that are not text are skipped.
 HANDOFF_PATTERN='(^|[^a-z])(whoever (runs|operates|manages|administers|maintains|hosts) (your |the |this )?schemabot|who runs? your schemabot|(ask|contact) (a|an|your) ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|(tell|contact) your ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|contact the ([a-z]+ )?(admin|administrator|operator|maintainer)s?([^a-z]|$))'
 find_handoff() {
     git ls-files -z -- . ':!scripts/check-terminology.sh' ':!scripts/test_check_terminology.py' | xargs -0 perl -0777 -ne '
@@ -122,7 +125,7 @@ find_handoff() {
             }
             $text = join "\n", @lines;
         }
-        (my $pattern = $ENV{HANDOFF_PATTERN}) =~ s/ /(?:[ \t]+\n?[ \t]*|\n[ \t]*)/g;
+        (my $pattern = $ENV{HANDOFF_PATTERN}) =~ s/ /(?:[ \t]+(?:\n(?:[ \t]*>)*)?[ \t]*|\n(?:[ \t]*>)*[ \t]*)/g;
         while ($text =~ /$pattern/gim) {
             my $start = $-[2];
             my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);

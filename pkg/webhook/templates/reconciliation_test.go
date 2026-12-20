@@ -30,6 +30,7 @@ func TestRenderSchemaChangeReconciliationRequiredInProgress(t *testing.T) {
 	assert.Contains(t, rendered, "schemabot plan -e staging -d orders")
 	assert.Contains(t, rendered, "the rollback completes, refresh the checks:", "the post-rollback step must be named")
 	assert.Contains(t, rendered, "```\n     schemabot plan\n     ```", "the post-rollback plan names no environment or database, so it refreshes every environment's checks")
+	assert.NotRegexp(t, `(?i)ask an? operator`, rendered, "the remedy is the reader's own step")
 	assert.NotContains(t, rendered, "Git reverting")
 	assert.NotContains(t, rendered, "Removing the schema change")
 }
@@ -57,6 +58,7 @@ func TestRenderSchemaChangeReconciliationRequiredCompleted(t *testing.T) {
 	assert.Contains(t, rendered, "schemabot plan -e staging -d orders")
 	assert.Contains(t, rendered, "the rollback completes, refresh the checks:", "the post-rollback step must be named")
 	assert.Contains(t, rendered, "```\n     schemabot plan\n     ```", "the post-rollback plan names no environment or database, so it refreshes every environment's checks")
+	assert.NotRegexp(t, `(?i)ask an? operator`, rendered, "the remedy is the reader's own step")
 	assert.NotContains(t, rendered, "schemabot status")
 	assert.NotContains(t, rendered, "Git reverting")
 }
