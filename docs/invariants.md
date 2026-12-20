@@ -2776,7 +2776,7 @@ apply that includes every deployment its stored operations run on. "In effect" i
 database clock, so every pod agrees at the edges of a freeze. A freeze is set only when every
 deployment and database it names covers some change by that same rule, so a freeze reported as set
 always holds something. A pull request rollback is never held, at creation or at a later start or
-cutover, nor is a stop, a cancel or a revert. When SchemaBot cannot read the freezes, or the override
+cutover, nor is a stop, a cancel, a revert or a pending drop restore. When SchemaBot cannot read the freezes, or the override
 requests below, it refuses the change with a retryable error, never letting it through unchecked.
 A freeze refuses a change unless an override covers every blocker on it. Only a verified
 requester asks for one, by giving an override reason with the apply, start or cutover. An override
@@ -2823,7 +2823,9 @@ is stored by `overrideOnReason` through `CreateOnReason`, and the work it starts
 through `approvedOverridesForApply`; the policy is `FreezeConfig.OverrideOnReason`. Under approval,
 `requestOverride` records the request, and the approver rules are `AuthorizeFreezeApprove`
 (`pkg/api/freeze_authorization.go`), `handleFreezeOverrideApprove`, `ApprovePullRequestOverride`
-and `Approve` (`pkg/storage/internal/sqlstore/freeze_overrides.go`).
+and `Approve` (`pkg/storage/internal/sqlstore/freeze_overrides.go`). A test
+(`TestRestorePendingDropGoesThroughAFreeze`, `pkg/api/pending_drops_restore_test.go`) fails if a
+freeze ever holds a pending drop restore.
 
 ### AZ-11: A stop freeze stops the admitted changes it covers
 

@@ -26,6 +26,9 @@ requester overrides the freeze with a reason, which SchemaBot records. A
 server can require a second person to approve each override instead; see
 [choose the override policy](#choose-the-override-policy).
 
+A freeze never holds `pending-drops restore`, which only puts back a table a
+drop set aside. A CLI or API `rollback` is still held.
+
 ![Freeze production, an apply the freeze refuses with nothing started, then lift the freeze](../assets/cli-freeze.gif)
 
 This guide is for the people who set freezes, the people whose changes a
@@ -542,7 +545,7 @@ Every error has the standard body, `{"error": "...", "error_code": "..."}`.
 | Scope | An environment, such as `production`. Databases and deployments narrow it. Without them it covers the whole environment. |
 | Kind | `on_demand` starts now, or at `--start`, and holds until someone lifts it, or until `--end` if you give one. `planned` starts at `--start` and needs `--end`. |
 | Held | A new `apply`, a `start` of a stopped or waiting apply, a `cutover`, and a CLI or API `rollback`. A CLI or API rollback has no override: lift the freeze, or roll back from the pull request instead. |
-| Not held | `stop`, `cancel`, `revert`, and a pull request rollback. Those make a change smaller or safer, so a freeze never blocks them. |
+| Not held | `stop`, `cancel`, `revert`, a pull request rollback, and `pending-drops restore`. Those make a change smaller or safer, so a freeze never blocks them. |
 | Running work | Applies that started before the freeze keep running, unless the freeze [stops them](#stop-work-that-is-already-running). |
 | Several freezes | A change is held while any freeze covers it. Each freeze holds until it ends or is lifted. |
 | Clock | Whether a freeze is in effect is decided by the database clock, so every SchemaBot server agrees at its edges. Times are RFC3339 and print in UTC. |
