@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -37,20 +38,16 @@ func TestResumeWindowReadsTheSameOnEverySurface(t *testing.T) {
 	}
 
 	pr, cli := render(progress(state.Apply.Stopped))
-	assert.Contains(t, pr, "Resume it by 2026-06-20 12:00 UTC to keep the rows copied so far. The database can close this window sooner.")
-	assert.Contains(t, cli, "Resume it by 2026-06-20 12:00 UTC (1d 2h left) to keep the rows copied so far. The database can close this window sooner.")
-	assert.Contains(t, pr, "Paused — to resume from where it stopped:")
+	assert.Contains(t, pr, "**Resume by Sat, Jun 20, 12:00 UTC at the latest** to pick up where it stopped. After that, [its checkpoint expires]("+ui.ResumeWindowDocURL+") and the row copy starts over.\n```\nschemabot start apply-a1b2c3d4e5f6 -e staging\n```")
+	assert.Contains(t, cli, "Resume by Sat, Jun 20, 12:00 UTC at the latest (1d 2h left) to pick up where it stopped. After that, its checkpoint expires ("+ui.ResumeWindowDocURL+") and the row copy starts over.")
 
 	pr, cli = render(progress(state.Apply.Running))
-	assert.False(t, strings.Contains(pr, "Resume it by"), "a running apply shows no window on the PR comment")
-	assert.False(t, strings.Contains(cli, "Resume it by"), "a running apply shows no window in the terminal")
+	assert.False(t, strings.Contains(pr, "Resume by"), "a running apply shows no window on the PR comment")
+	assert.False(t, strings.Contains(cli, "Resume by"), "a running apply shows no window in the terminal")
 
 	closed := progress(state.Apply.Stopped)
 	closed.Metadata = apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}.Metadata()
 	pr, cli = render(closed)
-	const note = "It can no longer resume. Starting it again begins the row copy over."
-	assert.Contains(t, pr, note)
-	assert.Contains(t, cli, note)
-	assert.Contains(t, pr, "Stopped — to start it again from the beginning:")
-	assert.Equal(t, StartOverLabel, StoppedStartLabel(StoppedResumeWindow(closed.State, closed.ApplyID, closed.Metadata)))
+	assert.Contains(t, pr, "**It can no longer resume.** [Its checkpoint expired]("+ui.ResumeWindowDocURL+"), so starting it again begins the row copy over.\n```\nschemabot start apply-a1b2c3d4e5f6 -e staging\n```")
+	assert.Contains(t, cli, "It can no longer resume. Its checkpoint expired ("+ui.ResumeWindowDocURL+"), so starting it again begins the row copy over.")
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 )
 
-func TestResumeWindowNote(t *testing.T) {
+func TestReadResumeWindow(t *testing.T) {
 	resumeBy := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
 	before := resumeBy.Add(-(26*time.Hour + 30*time.Minute))
 	for _, tc := range []struct {
@@ -22,33 +22,33 @@ func TestResumeWindowNote(t *testing.T) {
 		{
 			name:   "open, without the current time",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
-			want:   "Resume it by 2026-06-20 12:00 UTC to keep the rows copied so far.",
+			want:   "Resume by Sat, Jun 20, 12:00 UTC to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
 		},
 		{
 			name:   "open, with the current time",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
 			now:    before,
-			want:   "Resume it by 2026-06-20 12:00 UTC (1d 2h left) to keep the rows copied so far.",
+			want:   "Resume by Sat, Jun 20, 12:00 UTC (1d 2h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
 		},
 		{
 			name:   "open at most",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpenAtMost, ResumeBy: resumeBy},
-			want:   "Resume it by 2026-06-20 12:00 UTC to keep the rows copied so far. The database can close this window sooner.",
+			want:   "Resume by Sat, Jun 20, 12:00 UTC at the latest to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.",
 		},
 		{
 			name:   "closed",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed},
-			want:   "It can no longer resume. Starting it again begins the row copy over.",
+			want:   "It can no longer resume. Its checkpoint expired, so starting it again begins the row copy over.",
 		},
 		{
 			name:   "past its deadline",
 			window: apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy},
 			now:    resumeBy.Add(time.Minute),
-			want:   "The window to resume it closed at 2026-06-20 12:00 UTC. Starting it again begins the row copy over.",
+			want:   "It can no longer resume. Its checkpoint expired at Sat, Jun 20, 12:00 UTC, so starting it again begins the row copy over.",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, ResumeWindowNote(tc.window, tc.now))
+			assert.Equal(t, tc.want, ReadResumeWindow(tc.window, tc.now).Text())
 		})
 	}
 }

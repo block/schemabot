@@ -8686,11 +8686,9 @@ ALTER TABLE `orders`
 ```
 
 
-> ⏳ Resume it by 2026-03-22 14:19 UTC to keep the rows copied so far.
-
 ---
 
-Paused — to resume from where it stopped:
+**Resume by Sun, Mar 22, 14:19 UTC** to pick up where it stopped. After that, [its checkpoint expires](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
 ```
 schemabot start apply-a1b2c3d4e5f6 -e staging
 ```
@@ -8729,11 +8727,9 @@ ALTER TABLE `orders`
 ```
 
 
-> ⏳ It can no longer resume. Starting it again begins the row copy over.
-
 ---
 
-Stopped — to start it again from the beginning:
+**It can no longer resume.** [Its checkpoint expired](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change), so starting it again begins the row copy over.
 ```
 schemabot start apply-a1b2c3d4e5f6 -e staging
 ```
@@ -10869,7 +10865,7 @@ The new apply plans again from the live schema and runs only what is not applied
 │  Duration:  3m                   │
 └──────────────────────────────────┘
 
-  ⏳ Resume it by 2026-01-22 14:27 UTC (6d 23h left) to keep the rows copied so far.
+  Resume by Thu, Jan 22, 14:27 UTC (6d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
 
 
   ── testapp ──
@@ -10885,7 +10881,7 @@ The new apply plans again from the live schema and runs only what is not applied
 
 
 ⏹️ Apply stopped
-To resume from where it stopped:
+Resume by Thu, Jan 22, 14:27 UTC (6d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
   schemabot start <apply_id> -e staging
 
 ```
@@ -10903,7 +10899,7 @@ To resume from where it stopped:
 │  Duration:  1w 1d               │
 └─────────────────────────────────┘
 
-  ⏳ It can no longer resume. Starting it again begins the row copy over.
+  It can no longer resume. Its checkpoint expired (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change), so starting it again begins the row copy over.
 
 
   ── testapp ──
@@ -10915,7 +10911,7 @@ To resume from where it stopped:
 
 
 ⏹️ Apply stopped
-To start it again from the beginning:
+It can no longer resume. Its checkpoint expired (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change), so starting it again begins the row copy over.
   schemabot start <apply_id> -e staging
 
 ```

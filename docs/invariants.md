@@ -2166,7 +2166,7 @@ still resume from where it stopped is stored with the apply, and every surface t
 stopped apply states that one deadline in the same sentence: the PR comment and the CLI. A surface
 drawn again while the change waits adds the time left. Once the deadline has passed, or the engine
 reported it closed, the start command is offered as a fresh start, not a resume. *Enforced:*
-`ResumeWindowNote` in `pkg/presentation`, which both surfaces render, the stop recording the
+`presentation.ReadResumeWindow`, which both surfaces render, the stop recording the
 window on the operation (`pkg/tern/stopped_resume_window.go`), and
 `TestResumeWindowReadsTheSameOnEverySurface` in `pkg/cmd/internal/templates`.
 

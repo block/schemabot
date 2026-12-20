@@ -7,11 +7,8 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
-
-// StartOverLabel introduces the start command of a stopped apply whose window
-// to resume has closed, so starting it again begins the work over.
-const StartOverLabel = "To start it again from the beginning"
 
 // StoppedResumeWindow reads how long a stopped apply can wait and still resume
 // from where it stopped, from its progress display metadata. It is the zero
@@ -29,25 +26,48 @@ func StoppedResumeWindow(applyState, applyID string, metadata map[string]string)
 	return w
 }
 
-// ResumeWindowText is what the CLI says about a stopped apply's window to
-// resume: presentation.ResumeWindowNote, the sentence the PR comment shows,
-// with the time left, since the CLI reads the current time on every draw.
-func ResumeWindowText(w apitypes.ResumeWindow) string {
-	return presentation.ResumeWindowNote(w, nowFunc())
-}
-
-// StoppedStartLabel introduces the start command under a stopped apply: a
-// resume while the window is open, a fresh start once it has closed.
-func StoppedStartLabel(w apitypes.ResumeWindow) string {
-	if presentation.ResumeWindowHasClosed(w, nowFunc()) {
-		return StartOverLabel
+// FormatResumeWindow is what the CLI says about a stopped apply's window to
+// resume: presentation.ReadResumeWindow, the note the PR comment shows, with
+// the deadline in bold, the checkpoint linked to its docs, and the time left,
+// since the CLI reads the current time on every draw. Where the terminal takes
+// no hyperlinks the docs URL follows the checkpoint in parentheses, so the
+// sentence still reads whole. It is empty when the engine reported no window.
+func FormatResumeWindow(w apitypes.ResumeWindow) string {
+	n := presentation.ReadResumeWindow(w, nowFunc())
+	if n.IsZero() {
+		return ""
 	}
-	return ResumeLabel
+	link := ANSIBlue() + n.LinkText + " (" + ui.ResumeWindowDocURL + ")" + ANSIReset()
+	if ui.Hyperlinks {
+		link = ANSIBlue() + ui.Link(n.LinkText, ui.ResumeWindowDocURL) + ANSIReset()
+	}
+	return ANSIBold() + n.Lead + ANSIReset() + n.Before + link + n.After
 }
 
-// writeResumeWindow writes ResumeWindowText below the status box.
+// FormatStoppedStart is the start command under a stopped apply, introduced
+// by its window to resume when the engine reported one, and by the plain
+// resume label otherwise.
+func FormatStoppedStart(w apitypes.ResumeWindow, command string) string {
+	window := FormatResumeWindow(w)
+	if window == "" {
+		return FormatStoppedStartCommand(false, command)
+	}
+	return window + "\n" + FormatStoppedStartCommand(true, command)
+}
+
+// FormatStoppedStartCommand is the start command under a stopped apply. Below
+// a window to resume it stands alone, since the window's sentence introduces
+// it. Without one it takes the plain resume label.
+func FormatStoppedStartCommand(belowWindow bool, command string) string {
+	if !belowWindow {
+		return FormatNextCommand(ResumeLabel, command)
+	}
+	return fmt.Sprintf("  %s%s%s\n", ANSICyan(), command, ANSIReset())
+}
+
+// writeResumeWindow writes FormatResumeWindow below the status box.
 func writeResumeWindow(data ProgressData) {
-	if text := ResumeWindowText(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata)); text != "" {
-		fmt.Printf("\n  ⏳ %s\n", text)
+	if text := FormatResumeWindow(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata)); text != "" {
+		fmt.Printf("\n  %s\n", text)
 	}
 }

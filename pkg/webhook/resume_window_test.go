@@ -10,6 +10,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // A stop records on the operation how long the stopped schema change can wait
@@ -31,6 +32,5 @@ func TestFormatApplyStatusComment_RendersStoredResumeWindow(t *testing.T) {
 	assert.Equal(t, apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)}, displayByOp[1].ResumeWindow)
 
 	out := formatApplyStatusComment(stopped, ops, false, nil, displayByOp, nil, nil, "", "", nil, 0, 0)
-	assert.Contains(t, out, "> ⏳ Resume it by 2026-06-20 12:00 UTC to keep the rows copied so far.\n")
-	assert.Contains(t, out, "Paused — to resume from where it stopped:")
+	assert.Contains(t, out, "**Resume by Sat, Jun 20, 12:00 UTC** to pick up where it stopped. After that, [its checkpoint expires]("+ui.ResumeWindowDocURL+") and the row copy starts over.\n")
 }

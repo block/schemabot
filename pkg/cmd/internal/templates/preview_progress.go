@@ -963,7 +963,7 @@ func previewStoppedWindowClosedOutput() {
 func writeStoppedPreview(data ProgressData) {
 	WriteProgress(data)
 	fmt.Printf("\n%s\n", FormatApplyStopped())
-	fmt.Print(FormatNextCommand(StoppedStartLabel(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata)), ControlCommand("start", "<apply_id>", "staging")))
+	fmt.Print(FormatStoppedStart(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata), ControlCommand("start", "<apply_id>", "staging")))
 }
 
 // previewStoppedByFreezeOutput is status of an apply that a freeze with

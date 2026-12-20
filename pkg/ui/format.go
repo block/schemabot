@@ -343,6 +343,14 @@ func FormatUTCMinute(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04 UTC")
 }
 
+// FormatUTCDeadline formats a deadline days away as UTC to the minute with
+// its weekday, such as "Sun, Mar 22, 14:19 UTC", so a reader sees at a glance
+// which day it falls on. The year is left off: the deadline is never more than
+// days ahead of the moment it is shown.
+func FormatUTCDeadline(t time.Time) string {
+	return t.UTC().Format("Mon, Jan 2, 15:04 UTC")
+}
+
 // FormatTimeAgo formats a time as a relative string like "5 minutes ago".
 func FormatTimeAgo(t time.Time) string {
 	d := NowFunc().Sub(t)

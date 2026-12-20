@@ -1844,25 +1844,37 @@ func writeSummaryStopped(sb *strings.Builder, data ApplyStatusCommentData, compl
 	writeStoppedFooter(sb, data)
 }
 
-// stoppedStartLabel introduces the start command under a stopped apply: a
-// resume, unless the engine reported that the window to resume has closed.
-func stoppedStartLabel(w apitypes.ResumeWindow) string {
-	if presentation.ResumeWindowHasClosed(w, time.Time{}) {
-		return "Stopped — to start it again from the beginning:"
-	}
-	return "Paused — to resume from where it stopped:"
-}
+// pausedStartLabel introduces the start command of a stopped apply whose
+// engine reported no window to resume.
+const pausedStartLabel = "Paused — to resume from where it stopped:"
 
 // writeStoppedFooter writes a stopped apply's footer: the freeze that stopped
-// it, how long it can wait and still resume, and the start command. The
-// comment is not updated while the apply stays stopped, so the note gives the
-// deadline as a time rather than a countdown that would go stale.
+// it, then the start command introduced by how long the apply can wait and
+// still resume. The comment is not updated while the apply stays stopped, so
+// the deadline is given as a time rather than a countdown that would go stale.
 func writeStoppedFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	writeStoppedByFreeze(sb, data.StoppedByFreeze)
-	if note := presentation.ResumeWindowNote(data.ResumeWindow, time.Time{}); note != "" {
-		fmt.Fprintf(sb, "\n> ⏳ %s\n", note)
+	command := AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant)
+	note := presentation.ReadResumeWindow(data.ResumeWindow, time.Time{})
+	if note.IsZero() {
+		writeMemberFooterAction(sb, data, pausedStartLabel, command)
+		return
 	}
-	writeMemberFooterAction(sb, data, stoppedStartLabel(data.ResumeWindow), AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+	line := resumeWindowMarkdown(note)
+	if data.InRolloutSection {
+		// A rollout member's section carries no command: the rollout's own
+		// footer offers the one start command for the whole apply.
+		fmt.Fprintf(sb, "\n%s\n", line)
+		return
+	}
+	writeFooterAction(sb, line, command)
+}
+
+// resumeWindowMarkdown renders a stopped apply's window to resume as one
+// markdown line: the deadline in bold, and the checkpoint linked to the page
+// that explains it.
+func resumeWindowMarkdown(n presentation.ResumeWindowNote) string {
+	return "**" + n.Lead + "**" + n.Before + "[" + n.LinkText + "](" + ui.ResumeWindowDocURL + ")" + n.After
 }
 
 // writeSummaryCancelled renders the terminal summary for a cancelled schema

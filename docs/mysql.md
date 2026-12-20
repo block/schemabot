@@ -178,6 +178,17 @@ See Spirit's [resume requirements](https://github.com/block/spirit#resume-from-c
 [checkpoint age and version compatibility](https://github.com/block/spirit/blob/main/docs/migrate.md#checkpoint-max-age).
 
 For an intentional pause, use SchemaBot's [stop and start controls](engines.md#pausing).
+When a stop takes effect, the PR comment and the CLI show the deadline to resume it, such as
+"Resume by Sun, Mar 22, 14:19 UTC". The deadline is the earlier of two limits: the
+checkpoint's age reaching `checkpoint_max_age`, and the database purging the oldest binary log
+the resume needs. Where SchemaBot cannot read the binary log retention, such as on Aurora, it
+shows the age limit followed by "at the latest", because the database can purge the log
+sooner. Starting the change after its checkpoint expires begins the row copy over.
+
+To keep a checkpoint longer, raise `checkpoint_max_age` for the database (see
+[Spirit run settings](configuration.md#spirit-run-settings)) and keep the binary logs at
+least as long. Spirit checks the checkpoint's age when the change starts again, so a raised
+limit also covers a change that is already stopped, once the server has loaded it.
 
 ## Choosing a primary key
 
