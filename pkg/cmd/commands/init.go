@@ -258,7 +258,7 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	if cmd.ReuseSchema {
 		exclusions, err = stageExistingInitSchema(root, stage, cmd.Database, cmd.Type, cmd.Environment, namespaces)
 		if err != nil {
-			return nil, fmt.Errorf("cannot reuse schema directory %q: %w. Choose an existing configured directory for --reuse-schema", root, err)
+			return nil, fmt.Errorf("the schema directory %q cannot be reused (%w). Choose an existing configured directory for --reuse-schema", root, err)
 		}
 	}
 	dir, err := localruntime.Directory(cmd.Runtime)
@@ -459,14 +459,14 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 // profile a reused file named before.
 func (cmd *InitCmd) saveProfile(root, profile string) (previous string, err error) {
 	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
-		return "", fmt.Errorf("verified schema is available at %s, but the profile could not be saved: %w. Rerun with the same inputs", root, err)
+		return "", fmt.Errorf("the verified schema is at %s, but the profile could not be saved (%w). Run init again with the same inputs", root, err)
 	}
 	if !cmd.ReuseSchema {
 		return "", nil
 	}
 	previous, err = cmd.recordProfile(root, profile)
 	if err != nil {
-		return "", fmt.Errorf("verified schema is available at %s, but schemabot.yaml could not name profile %s: %w. Pass --profile %s to plan and apply", root, profile, err, profile)
+		return "", fmt.Errorf("the verified schema is at %s, but schemabot.yaml could not name profile %s (%w). Pass --profile %s to plan and apply", root, profile, err, profile)
 	}
 	return previous, nil
 }
@@ -556,7 +556,7 @@ func publishInitSchemaWithRename(stage, root string, rename func(string, string)
 	}
 	proposed, err := initSchemaSnapshot(stage)
 	if err != nil {
-		return fmt.Errorf("compare verified import: %w. Existing files were preserved", err)
+		return fmt.Errorf("the verified import could not be compared with the existing files (%w). Existing files were preserved", err)
 	}
 	if !reflect.DeepEqual(existing, proposed) {
 		return fmt.Errorf("schema directory %s differs from the verified import. Existing files were preserved", root)
@@ -639,7 +639,7 @@ func retainedInitError(ctx context.Context, err error) error {
 	if initStoppedByOperator(ctx, err) {
 		return initInterrupted(ctx, fmt.Sprintf(initCancelledAfterRegistration, cliname.Name()))
 	}
-	return fmt.Errorf("initialization incomplete: %w. Runtime registration is retained for retry", err)
+	return fmt.Errorf("initialization did not finish (%w). Runtime registration is retained for retry. Run `%s init` again with the same flags to finish it", err, cliname.Name())
 }
 
 // The notices an init the operator stopped prints before it exits with the

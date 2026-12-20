@@ -114,6 +114,23 @@ func f() error {
 	}, got)
 }
 
+// A wrapped cause spliced between sentences with a colon is a chain too,
+// whether the cause sits in the middle of the message or after its next step.
+// The cause in parentheses before the next step, and a plain wrap with no
+// sentence around it, are not.
+func TestChainedFindsAWrappedCauseBetweenSentences(t *testing.T) {
+	for text, want := range map[string]bool{
+		"start sample %s: %w. Retry setup":                   true,
+		"connecting did not finish. Run %s to try again: %w": true,
+		"tables differ: %v. Apply the types first":           true,
+		"The sample %s could not start (%w). Retry setup":    false,
+		"read config %s: %w":                                 false,
+		"Tables: %s. Pick one":                               false,
+	} {
+		assert.Equal(t, want, Chained(text), text)
+	}
+}
+
 // packageDirs returns every directory under pkg/ and cmd/ that holds Go
 // source, relative to the module root.
 func packageDirs(t *testing.T) []string {

@@ -187,9 +187,9 @@ func ensureSQL(ctx context.Context, sample sqlSample, progress Progress) (Databa
 		progress.step("Starting your sample database")
 		if _, err = run(ctx, nil, "start", name); err != nil {
 			if c.State.Status == "created" {
-				return Database{}, fmt.Errorf("start new sample %s: %w. Resolve the Docker error and retry setup", name, err)
+				return Database{}, fmt.Errorf("the sample %s could not start (%w). Fix the Docker error, then run schemabot init --sample again", name, err)
 			}
-			return Database{}, fmt.Errorf("start sample %s: %w. If its port is in use, stop the process using that port and retry docker start %s. Keep the container to preserve your data and saved connection", name, err, name)
+			return Database{}, fmt.Errorf("the sample %s could not start (%w). If its port is in use, stop the process using that port, then run docker start %s. Keep the container to preserve your data and saved connection", name, err, name)
 		}
 	}
 	c, err = inspect(ctx, name)
@@ -231,22 +231,23 @@ func ensureSQL(ctx context.Context, sample sqlSample, progress Progress) (Databa
 		result.Namespace = "public"
 	}
 	progress.step("Waiting for the database to accept connections")
-	readyCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	readyCtx, cancel := context.WithTimeout(ctx, sampleStartupTimeout)
 	defer cancel()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	var probeErr error
+	var lastErr error
 	for {
-		probeErr = containerReady(readyCtx, name, engine)
+		probeErr := containerReady(readyCtx, name, engine)
 		if probeErr == nil {
 			probeErr = ready(readyCtx, engine, result.StorageDSN)
 		}
 		if probeErr == nil {
 			return result, nil
 		}
+		lastErr = laterCause(lastErr, probeErr)
 		select {
 		case <-readyCtx.Done():
-			return Database{}, fmt.Errorf("sample %s did not become ready: %w. Inspect it with docker logs %s", name, errors.Join(readyCtx.Err(), probeErr), name)
+			return Database{}, notReady(ctx, name, sampleStartupTimeout, lastErr)
 		case <-ticker.C:
 		}
 	}
@@ -269,7 +270,7 @@ func requireLocalDocker(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("sample setup needs a local Docker context, but your current Docker endpoint is remote")
 	}
 	if _, err := run(ctx, nil, "info", "--format", "{{.ServerVersion}}"); err != nil {
-		return "", fmt.Errorf("start Docker, then try sample setup again: %w", err)
+		return "", fmt.Errorf("docker is not running (%w). Start Docker, then run schemabot init --sample again", err)
 	}
 	return endpoint, nil
 }
@@ -403,7 +404,7 @@ func run(ctx context.Context, env []string, args ...string) ([]byte, error) {
 				return nil, fmt.Errorf("docker %s: %s: %w", args[0], detail, err)
 			}
 		}
-		return nil, fmt.Errorf("docker %s failed: %w. Check Docker and retry", args[0], err)
+		return nil, fmt.Errorf("the docker %s command failed (%w). Check that Docker is running, then try again", args[0], err)
 	}
 	return output, nil
 }

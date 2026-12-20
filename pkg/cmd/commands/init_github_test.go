@@ -112,7 +112,7 @@ func TestInitGitHubQuestionStopsOnInterrupt(t *testing.T) {
 	select {
 	case err := <-done:
 		require.ErrorIs(t, err, context.Canceled)
-		assert.Equal(t, "your schema is ready. Connect GitHub any time with schemabot github create-app: context canceled", err.Error())
+		assert.Equal(t, "your schema is ready, and GitHub was not connected (context canceled). Connect GitHub any time with schemabot github create-app", err.Error())
 	case <-time.After(5 * time.Second):
 		t.Fatal("the GitHub question kept waiting for input after the interrupt")
 	}
@@ -129,5 +129,5 @@ func TestInitGitHubConnectFails(t *testing.T) {
 	g, _, _ := fakeInitGitHub("\n", nil, errors.New("waiting for GitHub to create the App: context canceled"))
 	err := g.offerGitHub(t.Context(), "schema", "schemabot")
 	require.Error(t, err)
-	assert.Equal(t, "your schema is ready, but connecting GitHub did not finish. Run schemabot github create-app to try again: waiting for GitHub to create the App: context canceled", err.Error())
+	assert.Equal(t, "your schema is ready, but connecting GitHub did not finish (waiting for GitHub to create the App: context canceled). Run schemabot github create-app to try again", err.Error())
 }

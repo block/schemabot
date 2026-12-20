@@ -532,7 +532,7 @@ func (f *flow) complete(code string) (Saved, error) {
 		if appErr != nil {
 			return Saved{}, fmt.Errorf("save the App's credentials: %w", err)
 		}
-		return Saved{}, fmt.Errorf("GitHub created App %s but its credentials could not be saved: %w. "+
+		return Saved{}, fmt.Errorf("GitHub created App %s but its credentials could not be saved (%w). "+
 			"Generate a new private key and webhook secret at %s", app.Slug, err, app.SettingsURL(f.cfg.GitHubURL))
 	}
 	return saved, nil

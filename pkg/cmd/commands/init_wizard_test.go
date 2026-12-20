@@ -584,7 +584,7 @@ func TestInitTerminalFailureJoinsCleanup(t *testing.T) {
 		defer close(cleaned)
 		close(started)
 		<-ctx.Done()
-		return nil, errors.New("initialization incomplete: import live schema. Runtime registration is retained for retry")
+		return nil, errors.New("initialization did not finish (import live schema). Runtime registration is retained for retry.")
 	}, tea.WithInput(initBrokenTerminal{started: started}), tea.WithOutput(io.Discard), tea.WithoutRenderer())
 	require.ErrorContains(t, err, "terminal failed")
 	require.ErrorContains(t, err, "Runtime registration is retained for retry")

@@ -190,11 +190,11 @@ func ensureVitess(ctx context.Context, project, version string, progress Progres
 				// lets the retry reserve fresh ports instead of restarting the
 				// same bindings that just failed.
 				if _, rmErr := run(ctx, nil, "rm", name); rmErr != nil {
-					return Database{}, fmt.Errorf("start new sample %s: %w. Remove it with docker rm %s and retry setup (removing it failed: %w)", name, err, name, rmErr)
+					return Database{}, fmt.Errorf("the sample %s could not start (%w), and removing it failed (%w). Remove it with docker rm %s, then run schemabot init --sample again", name, err, rmErr, name)
 				}
-				return Database{}, fmt.Errorf("start new sample %s: %w. Resolve the Docker error and retry setup", name, err)
+				return Database{}, fmt.Errorf("the sample %s could not start (%w). Fix the Docker error, then run schemabot init --sample again", name, err)
 			}
-			return Database{}, fmt.Errorf("start sample %s: %w. If its ports are in use, stop the process holding them and retry docker start %s. Keep the container to preserve its saved connection", name, err, name)
+			return Database{}, fmt.Errorf("the sample %s could not start (%w). If its ports are in use, stop the process holding them, then run docker start %s. Keep the container to preserve its saved connection", name, err, name)
 		}
 	}
 	c, err = inspect(ctx, name)
@@ -482,15 +482,16 @@ func waitForLocalscale(ctx context.Context, name, apiURL string) error {
 	defer cancel()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	var probeErr error
+	var lastErr error
 	for {
-		probeErr = localscaleHealthy(readyCtx, apiURL)
+		probeErr := localscaleHealthy(readyCtx, apiURL)
 		if probeErr == nil {
 			return nil
 		}
+		lastErr = laterCause(lastErr, probeErr)
 		select {
 		case <-readyCtx.Done():
-			return fmt.Errorf("sample %s did not become ready: %w. Inspect it with docker logs %s", name, probeErr, name)
+			return notReady(ctx, name, localscaleStartupTimeout, lastErr)
 		case <-ticker.C:
 		}
 	}

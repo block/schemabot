@@ -23,7 +23,15 @@ import (
 // allowed.
 var semicolonClause = regexp.MustCompile(`(^|[A-Za-z0-9)%"'’` + "`" + `]); +(-{1,2}[A-Za-z]|[A-Za-z])`)
 
-// Finding is a string literal whose text chains clauses with a semicolon.
+// wrappedCause is a wrapped error spliced between sentences with a colon:
+// "x: %w. Do y" puts the cause in the middle of the message, and "x. Do y:
+// %w" puts it after the next step. Either way the reader has to find where
+// the program's text ends and the cause begins. The cause goes in
+// parentheses before the next step instead: "x (%w). Do y".
+var wrappedCause = regexp.MustCompile(`: %[wv]\. +[A-Z]|\. +[A-Z][^.]*: %[wv]$`)
+
+// Finding is a string literal whose text chains clauses with a semicolon, or
+// splices a wrapped cause between sentences with a colon.
 type Finding struct {
 	Pos token.Position
 	// Literal is the literal as written in the source, quotes included.
@@ -36,9 +44,10 @@ func (f Finding) String() string {
 	return f.Pos.Filename + ":" + strconv.Itoa(f.Pos.Line) + ": " + f.Literal
 }
 
-// Chained reports whether text joins two clauses with a semicolon.
+// Chained reports whether text joins two clauses with a semicolon, or puts a
+// wrapped cause between sentences with a colon.
 func Chained(text string) bool {
-	return semicolonClause.MatchString(text)
+	return semicolonClause.MatchString(text) || wrappedCause.MatchString(text)
 }
 
 // File returns the chained string literals in file, skipping the arguments of
