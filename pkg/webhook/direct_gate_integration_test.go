@@ -93,7 +93,7 @@ func TestE2EDirectPlanAppliesInOneStep(t *testing.T) {
 		select {
 		case body := <-result.comments:
 			assert.NotContains(t, body, "**Confirmation required**", "a direct change needs no apply-confirm")
-			if strings.Contains(body, "⚙️ **Direct execution**") {
+			if strings.Contains(body, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**") {
 				sawDisclosure = true
 				assert.Contains(t, body, "will run as native MySQL DDL, not through Spirit")
 			}
@@ -319,7 +319,7 @@ func requireNewlyDirectDisclosure(t *testing.T, body string) {
 	t.Helper()
 	assert.Contains(t, body, "Changes run differently from the plan this apply was started from")
 	assert.Contains(t, body, "`users` now runs as direct execution")
-	assert.Contains(t, body, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit",
+	assert.Contains(t, body, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit",
 		"the paused comment discloses the native DDL the earlier comment never showed")
 	assert.Contains(t, body, "**Confirmation required** — review the plan above, then confirm manually:\n")
 }

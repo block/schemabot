@@ -477,10 +477,10 @@ func TestWritePlanBody_RolloutDisclosesDirectExecutionUnderTheTargetThatRunsIt(t
 	}
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
-	const notice = "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:"
+	const notice = "Direct execution: runs as native MySQL DDL, not through Spirit:"
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "both targets run the statement, so it is listed once:\n%s", out)
 	assert.Equal(t, 1, strings.Count(out, notice), "%s", out)
-	assert.Contains(t, out, "1. orders on target prod/payments-002: table is 12 MiB, within the direct execution bound", "the notice names the only target that runs it natively:\n%s", out)
+	assert.Contains(t, out, "1. orders on target prod/payments-002: table is 12 MiB, within the direct execution bound\n  📖 Docs: ", "the notice names the only target that runs it natively, then its docs:\n%s", out)
 }
 
 // Three targets run the same ALTER, and only one of them flags it unsafe:

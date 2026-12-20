@@ -618,7 +618,7 @@ func TestRollbackPlanCommentData_DisclosesDirectExecution(t *testing.T) {
 	assert.Equal(t, "the table has ~1,240 rows", data.DirectChanges[0].Reason)
 
 	body := templates.RenderRollbackPlanComment(data)
-	assert.Contains(t, body, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
+	assert.Contains(t, body, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit")
 	assert.Contains(t, body, "- `users`: the table has \\~1,240 rows")
 }
 

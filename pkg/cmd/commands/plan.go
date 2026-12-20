@@ -18,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
-	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -1036,10 +1035,10 @@ func writeChangeDetail(result *apitypes.PlanResponse, w planWork, isApply bool, 
 		templates.WriteNamespaceChanges(nsChanges, !isVitess, result.Database, schema.DialectForDatabaseType(result.DatabaseType))
 	}
 
-	// A direct-execution change runs as native DDL that blocks writes to its
-	// table for as long as it runs, so it is disclosed under the plan that runs
-	// it, with the reason the policy routed it there.
-	templates.WriteChangeNotice(glyph.Attention, "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:", on.name(directChangeNotices(result), on.direct))
+	// A direct-execution change runs as native DDL rather than an online copy,
+	// so it is disclosed under the plan that runs it, with the reason the policy
+	// routed it there and the docs that say what it does to the table.
+	templates.WriteDirectChangeNotice(on.name(directChangeNotices(result), on.direct))
 
 	// Check for unsafe changes and show with ⚠️ (attention — the changes await consent)
 	// Skip in apply context — apply shows its own 🚨 warning via WriteUnsafeWarningAllowed.
