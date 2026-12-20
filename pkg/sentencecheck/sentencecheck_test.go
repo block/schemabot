@@ -19,8 +19,6 @@ const repoRoot = "../.."
 // unchecked lists the package directories whose messages still join clauses
 // with a semicolon. The guard skips them until they are rewritten.
 var unchecked = []string{
-	"pkg/api",
-	"pkg/apitypes",
 	"pkg/tern",
 }
 

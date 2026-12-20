@@ -390,7 +390,7 @@ func (s *Service) logOperationExpiration(ctx context.Context, apply *storage.App
 		Level:     storage.LogLevelError,
 		EventType: storage.LogEventError,
 		Source:    storage.LogSourceSchemaBot,
-		Message: fmt.Sprintf("Operator recovery gave up on deployment %s after %d of %d attempts (%s); it will not be retried automatically, and the rollout settles once its remaining deployments do",
+		Message: fmt.Sprintf("Operator recovery gave up on deployment %s after %d of %d attempts (%s). It will not be retried automatically, and the rollout settles once its remaining deployments do",
 			op.Deployment, apply.Attempt, storage.MaxRecoveryAttempts, reason),
 		CreatedAt: s.clock.Now(),
 	}, "why recovery stopped", append(apply.LogAttrs(), "operation_deployment", op.Deployment)...)
@@ -456,7 +456,7 @@ func (s *Service) stopApplyHeldByEndedOperation(ctx context.Context, held *stora
 	s.logger.Info("operator: stopping an apply whose deferred cutover can no longer run because an operation ended before it",
 		append(attrs, "response_status", responseStatus)...)
 	s.logControlOperationForApply(ctx, apply, storage.EndedOperationStopCaller, storage.LogEventStopRequested,
-		fmt.Sprintf("%s ended before the cutover, so the cutover cannot run for every operation; stopping the others and saving their work", endedName))
+		fmt.Sprintf("%s ended before the cutover, so the cutover cannot run for every operation. The others are stopped and their work is saved", endedName))
 	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 }
 
@@ -494,7 +494,7 @@ func (s *Service) reportApplySettledForEndedOperation(ctx context.Context, settl
 		Level:     storage.LogLevelError,
 		EventType: storage.LogEventError,
 		Source:    storage.LogSourceSchemaBot,
-		Message: fmt.Sprintf("The apply failed: %s ended before the cutover. The other operations were stopped and their work is saved; applying the change again resumes it",
+		Message: fmt.Sprintf("The apply failed: %s ended before the cutover. The other operations were stopped and their work is saved. Applying the change again resumes it",
 			endedName),
 		NewState:  state.Apply.Failed,
 		CreatedAt: s.clock.Now(),
@@ -539,7 +539,7 @@ func (s *Service) logApplyExpiration(ctx context.Context, apply *storage.Apply, 
 		Level:     storage.LogLevelError,
 		EventType: storage.LogEventError,
 		Source:    storage.LogSourceSchemaBot,
-		Message: fmt.Sprintf("Operator recovery gave up on the apply after %d of %d attempts (%s); it will not be retried automatically",
+		Message: fmt.Sprintf("Operator recovery gave up on the apply after %d of %d attempts (%s). It will not be retried automatically",
 			apply.Attempt, storage.MaxRecoveryAttempts, reason),
 		OldState:  state.Apply.FailedRetryable,
 		NewState:  state.Apply.Failed,

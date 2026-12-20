@@ -204,7 +204,7 @@ func newPullRequestOverrideService(t *testing.T, requestedBy string, pullRequest
 // refuses a request asked for on a pull request, whoever the approver is, and
 // storage is never asked to approve it.
 func TestFreezeOverrideApproveRefusesAPullRequestRequest(t *testing.T) {
-	onThePullRequest := `override request ovr-pr was asked for on pull request octocat/hello-world#7; approve it there with \"schemabot freeze approve ovr-pr\"`
+	onThePullRequest := `override request ovr-pr was asked for on pull request octocat/hello-world#7. Approve it there with \"schemabot freeze approve ovr-pr\"`
 	for name, tc := range map[string]struct {
 		requestedBy string
 		pullRequest int
@@ -212,7 +212,7 @@ func TestFreezeOverrideApproveRefusesAPullRequestRequest(t *testing.T) {
 	}{
 		"from a pull request": {storage.GitHubIdentity("carol"), 7, onThePullRequest},
 		// No pull request to send the approver to, so the requester asks again.
-		"github requester alone": {storage.GitHubIdentity("carol"), 0, "override request ovr-pr has a GitHub requester but no pull request, so nothing can approve it; ask for a new override"},
+		"github requester alone": {storage.GitHubIdentity("carol"), 0, "override request ovr-pr has a GitHub requester but no pull request, so nothing can approve it. Ask for a new override"},
 		"pull request only":      {"carol", 7, onThePullRequest},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -4201,7 +4201,7 @@ func TestAPIRoutesRejectOversizedRequestBody(t *testing.T) {
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Contains(t, resp.Error, fmt.Sprintf("request body exceeds the %d MiB limit", maxAPIRequestBodyBytes>>20))
-	assert.Contains(t, resp.Error, "reduce the payload size")
+	assert.Contains(t, resp.Error, "Reduce the payload size")
 }
 
 // A request body just under the API limit passes the size check and reaches

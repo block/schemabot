@@ -1815,7 +1815,7 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 		s.logger.Warn("operator: refused a stop sent under the caller SchemaBot reserves for its own stop",
 			append(apply.LogAttrs(), "caller", caller)...)
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for SchemaBot's own stop; send the stop under your own name", caller)
+		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for SchemaBot's own stop. Send the stop under your own name", caller)
 	}
 	// Status reads a stop sent under a freeze's caller as that freeze's stop,
 	// so only the freeze may send one.
@@ -1823,7 +1823,7 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 		s.logger.Warn("refused a stop sent under the caller SchemaBot reserves for a freeze's stop",
 			append(apply.LogAttrs(), "caller", caller)...)
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for the stop a freeze issues; send the stop under your own name", caller)
+		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for the stop a freeze issues. Send the stop under your own name", caller)
 	}
 	return s.stopApply(ctx, client, apply, ternApplyID, caller, sentAt)
 }

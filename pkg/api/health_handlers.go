@@ -169,7 +169,7 @@ func (s *Service) writeBodyDecodeError(w http.ResponseWriter, err error) {
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
 		s.writeError(w, http.StatusRequestEntityTooLarge,
-			fmt.Sprintf("request body exceeds the %d MiB limit; reduce the payload size", maxBytesErr.Limit>>20))
+			fmt.Sprintf("request body exceeds the %d MiB limit. Reduce the payload size", maxBytesErr.Limit>>20))
 		return
 	}
 	s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "invalid request body: "+err.Error())

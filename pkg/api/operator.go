@@ -1263,7 +1263,7 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	// lease, and the parent applies.state is moved solely by the projection CAS.
 	ops, err := s.storage.ApplyOperations().ListByApply(ctx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to list operations for claimed apply; operation will not be driven and its claim is handed back for the next poll", "operation_set_list_error",
+		s.logClaimFailure(ctx, "operator: failed to list operations for claimed apply. Operation will not be driven and its claim is handed back for the next poll", "operation_set_list_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
 		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
@@ -1278,7 +1278,7 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	}
 	apply, err := s.storage.Applies().Get(ctx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to load parent apply for the drive-mode decision; operation will not be driven and its claim is handed back for the next poll", "operation_parent_load_error",
+		s.logClaimFailure(ctx, "operator: failed to load parent apply for the drive-mode decision. Operation will not be driven and its claim is handed back for the next poll", "operation_parent_load_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
 		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
@@ -1298,7 +1298,7 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	}
 	mode, err := tern.DecideApplyDriveMode(ctx, s.storage, apply, ops)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to inspect claimed operation tasks; operation will not be driven and its claim is handed back for the next poll", "operation_task_inspect_error",
+		s.logClaimFailure(ctx, "operator: failed to inspect claimed operation tasks. Operation will not be driven and its claim is handed back for the next poll", "operation_task_inspect_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
 		s.handBackClaimBeforeDrive(ctx, driverID, op, opLease)
@@ -1799,7 +1799,7 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 
 	apply, err := s.storage.Applies().Get(operationLeaseCtx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to load parent apply for operation drive; operation will not be driven", "operation_parent_load_error",
+		s.logClaimFailure(ctx, "operator: failed to load parent apply for operation drive. Operation will not be driven", "operation_parent_load_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "error", err)...)
 		return claimSpent
@@ -1814,7 +1814,7 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 	if state.IsTerminalApplyState(apply.State) {
 		stoppedParentRequest, err := s.stoppedRolloutDeliverableRequest(operationLeaseCtx, apply)
 		if err != nil {
-			s.logClaimFailure(ctx, "operator: failed to load pending control requests for stopped parent apply; operation will not be driven", "operation_parent_load_error",
+			s.logClaimFailure(ctx, "operator: failed to load pending control requests for stopped parent apply. Operation will not be driven", "operation_parent_load_error",
 				append(apply.LogAttrs(),
 					"driver", driverID, "apply_operation_id", op.ID,
 					"operation_deployment", op.Deployment, "error", err)...)
@@ -2117,7 +2117,7 @@ func (s *Service) recoverApplyOperationCutover(ctx context.Context, driverID int
 	// driving rather than trusting the claim alone.
 	ops, err := s.storage.ApplyOperations().ListByApply(ctx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to list operations for claimed cutover; operation will not be driven", "operation_cutover_set_list_error",
+		s.logClaimFailure(ctx, "operator: failed to list operations for claimed cutover. Operation will not be driven", "operation_cutover_set_list_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
 		return claimSpent
@@ -2940,7 +2940,7 @@ func (s *Service) recordMergeGateRequest(ctx context.Context, apply *storage.App
 // sibling PR checks. The reload only serves the log: this outcome is rare, and
 // a reload failure still logs what is known.
 func (s *Service) logUnrecordedMergeGate(ctx context.Context, driverID int, applyID int64, derivedState string) {
-	const msg = "operator: apply ended without completing; no merge gate request recorded, so sibling PR checks against the target are not re-planned and must be re-run if the apply changed the schema"
+	const msg = "operator: apply ended without completing. No merge gate request recorded, so sibling PR checks against the target are not re-planned and must be re-run if the apply changed the schema"
 	apply, err := s.storage.Applies().Get(ctx, applyID)
 	if err != nil {
 		s.logger.Warn(msg, "driver", driverID, "derived_state", derivedState,
@@ -2991,7 +2991,7 @@ const (
 func (s *Service) recheckOperationLease(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) operationLeaseVerdict {
 	current, err := s.storage.ApplyOperations().Get(ctx, op.ID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: could not re-read the claimed operation to confirm its lease survived the parent claim; operation will not be driven", "operation_lease_recheck_error",
+		s.logClaimFailure(ctx, "operator: could not re-read the claimed operation to confirm its lease survived the parent claim. Operation will not be driven", "operation_lease_recheck_error",
 			append(op.LogAttrs(),
 				"driver", driverID,
 				"error", err)...)
@@ -3060,7 +3060,7 @@ func (s *Service) handBackClaimBeforeDrive(ctx context.Context, driverID int, op
 func (s *Service) releaseOperationClaim(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
 	released, err := s.storage.ApplyOperations().ReleaseClaim(ctx, opLease)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to release the operation lease this driver will not drive under; the operation is retried once its lease goes stale", "operation_lease_release_error",
+		s.logClaimFailure(ctx, "operator: failed to release the operation lease this driver will not drive under. The operation is retried once its lease goes stale", "operation_lease_release_error",
 			append(op.LogAttrs(),
 				"driver", driverID,
 				"error", err)...)
@@ -3195,7 +3195,7 @@ func (s *Service) claimDrainInProgress() bool {
 func (s *Service) releaseParentApplyClaim(ctx context.Context, driverID int, apply *storage.Apply, op *storage.ApplyOperation) {
 	released, err := s.storage.Applies().ReleaseClaim(ctx, apply.Lease())
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to release the parent apply claim this driver will not drive; the parent is retried once its lease goes stale", "operation_parent_release_error",
+		s.logClaimFailure(ctx, "operator: failed to release the parent apply claim this driver will not drive. The parent is retried once its lease goes stale", "operation_parent_release_error",
 			append(apply.LogAttrs(),
 				"driver", driverID,
 				"apply_operation_id", op.ID,
@@ -3230,7 +3230,7 @@ func (s *Service) releaseParentApplyClaim(ctx context.Context, driverID int, app
 func (s *Service) reconcileUnclaimableParent(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
 	parent, err := s.storage.Applies().Get(ctx, op.ApplyID)
 	if err != nil {
-		s.logClaimFailure(ctx, "operator: failed to load unclaimable parent apply; operation will be retried once its lease goes stale", "operation_parent_load_error",
+		s.logClaimFailure(ctx, "operator: failed to load unclaimable parent apply. Operation will be retried once its lease goes stale", "operation_parent_load_error",
 			append(op.LogAttrs(),
 				"driver", driverID,
 				"error", err)...)
@@ -3286,7 +3286,7 @@ func (s *Service) reconcileClaimedOperationFromTerminalParent(ctx context.Contex
 // with different guards, so they take separate lease-scoped contexts and fail
 // closed if ownership has since changed.
 func (s *Service) failOperationWithoutTasks(opCtx, applyCtx context.Context, driverID int, op *storage.ApplyOperation, apply *storage.Apply) {
-	const reason = "operation has no tasks; invalid or stale claim"
+	const reason = "operation has no tasks, so its claim is invalid or stale"
 	if err := s.storage.ApplyOperations().MarkFailed(opCtx, op.ID, reason); err != nil {
 		s.logger.Error("operator: failed to mark task-less apply_operation failed; operation will be retried",
 			append(apply.LogAttrs(),
