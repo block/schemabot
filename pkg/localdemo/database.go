@@ -187,7 +187,7 @@ func ensureSQL(ctx context.Context, sample sqlSample, progress Progress) (Databa
 		progress.step("Starting your sample database")
 		if _, err = run(ctx, nil, "start", name); err != nil {
 			if c.State.Status == "created" {
-				return Database{}, fmt.Errorf("the sample %s could not start (%w). Fix the Docker error, then run schemabot init --sample again", name, err)
+				return Database{}, fmt.Errorf("the sample %s could not start (%w). Fix the Docker error, then run the same schemabot init --sample command again", name, err)
 			}
 			return Database{}, fmt.Errorf("the sample %s could not start (%w). If its port is in use, stop the process using that port, then run docker start %s. Keep the container to preserve your data and saved connection", name, err, name)
 		}
@@ -244,7 +244,7 @@ func ensureSQL(ctx context.Context, sample sqlSample, progress Progress) (Databa
 		if probeErr == nil {
 			return result, nil
 		}
-		lastErr = laterCause(lastErr, probeErr)
+		lastErr = laterCause(readyCtx, lastErr, probeErr)
 		select {
 		case <-readyCtx.Done():
 			return Database{}, notReady(ctx, name, sampleStartupTimeout, lastErr)
@@ -270,7 +270,7 @@ func requireLocalDocker(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("sample setup needs a local Docker context, but your current Docker endpoint is remote")
 	}
 	if _, err := run(ctx, nil, "info", "--format", "{{.ServerVersion}}"); err != nil {
-		return "", fmt.Errorf("docker is not running (%w). Start Docker, then run schemabot init --sample again", err)
+		return "", fmt.Errorf("docker is not running (%w). Start Docker, then run the same schemabot init --sample command again", err)
 	}
 	return endpoint, nil
 }

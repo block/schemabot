@@ -190,9 +190,9 @@ func ensureVitess(ctx context.Context, project, version string, progress Progres
 				// lets the retry reserve fresh ports instead of restarting the
 				// same bindings that just failed.
 				if _, rmErr := run(ctx, nil, "rm", name); rmErr != nil {
-					return Database{}, fmt.Errorf("the sample %s could not start (%w), and removing it failed (%w). Remove it with docker rm %s, then run schemabot init --sample again", name, err, rmErr, name)
+					return Database{}, fmt.Errorf("the sample %s could not start (%w), and removing it failed (%w). Remove it with docker rm %s, then run the same schemabot init --sample command again", name, err, rmErr, name)
 				}
-				return Database{}, fmt.Errorf("the sample %s could not start (%w). Fix the Docker error, then run schemabot init --sample again", name, err)
+				return Database{}, fmt.Errorf("the sample %s could not start (%w). Fix the Docker error, then run the same schemabot init --sample command again", name, err)
 			}
 			return Database{}, fmt.Errorf("the sample %s could not start (%w). If its ports are in use, stop the process holding them, then run docker start %s. Keep the container to preserve its saved connection", name, err, name)
 		}
@@ -488,7 +488,7 @@ func waitForLocalscale(ctx context.Context, name, apiURL string) error {
 		if probeErr == nil {
 			return nil
 		}
-		lastErr = laterCause(lastErr, probeErr)
+		lastErr = laterCause(readyCtx, lastErr, probeErr)
 		select {
 		case <-readyCtx.Done():
 			return notReady(ctx, name, localscaleStartupTimeout, lastErr)

@@ -2,7 +2,6 @@ package localdemo
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 )
@@ -12,10 +11,11 @@ import (
 const sampleStartupTimeout = 90 * time.Second
 
 // laterCause keeps the most recent probe failure that says something about the
-// sample. A probe cut short by the wait's own deadline only repeats that the
-// time ran out, so it never replaces an earlier, more specific failure.
-func laterCause(last, next error) error {
-	if last != nil && errors.Is(next, context.DeadlineExceeded) {
+// sample. A probe that ran when the wait ended was cut short, whether it
+// reports the deadline or a command the deadline killed, so it never replaces
+// an earlier, more specific failure.
+func laterCause(wait context.Context, last, next error) error {
+	if last != nil && wait.Err() != nil {
 		return last
 	}
 	return next
@@ -29,7 +29,7 @@ func notReady(ctx context.Context, name string, wait time.Duration, lastErr erro
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("setup stopped while waiting for the sample %s (%w)", name, err)
 	}
-	return fmt.Errorf("the sample %s did not answer within %s. Its last check failed (%w). Read why with docker logs %s, then run schemabot init --sample again",
+	return fmt.Errorf("the sample %s did not answer within %s. Its last check failed (%w). Read why with docker logs %s, then run the same schemabot init --sample command again",
 		name, describeWait(wait), lastErr, name)
 }
 
