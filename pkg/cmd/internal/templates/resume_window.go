@@ -3,6 +3,7 @@ package templates
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
@@ -30,19 +31,20 @@ func StoppedResumeWindow(applyState, applyID string, metadata map[string]string)
 // resume: presentation.ReadResumeWindow, the note the PR comment shows, with
 // the deadline in bold and in the reader's own time zone with UTC beside it,
 // the checkpoint linked to its docs, and the time left, since the CLI reads the
-// current time on every draw. Where the terminal takes
-// no hyperlinks the docs URL follows the checkpoint in parentheses, so the
-// sentence still reads whole. It is empty when the engine reported no window.
+// current time on every draw. Where the terminal takes no hyperlinks the
+// sentence stands alone and the docs follow on a line of their own, as
+// DocsLine draws them under a throttled table. It is empty when the engine
+// reported no window.
 func FormatResumeWindow(w apitypes.ResumeWindow) string {
 	n := presentation.ReadResumeWindow(w, presentation.ResumeWindowClock{Now: nowFunc(), Countdown: true, Local: ui.LocalZone()})
 	if n.IsZero() {
 		return ""
 	}
-	link := ANSIBlue() + n.LinkText + " (" + ui.ResumeWindowDocURL + ")" + ANSIReset()
-	if ui.Hyperlinks {
-		link = ANSIBlue() + ui.Link(n.LinkText, ui.ResumeWindowDocURL) + ANSIReset()
+	lead := ANSIBold() + n.Lead + ANSIReset() + n.Before
+	if !ui.Hyperlinks {
+		return lead + n.LinkText + n.After + "\n" + DocsLine(ui.ResumeWindowDocURL)
 	}
-	return ANSIBold() + n.Lead + ANSIReset() + n.Before + link + n.After
+	return lead + ANSIBlue() + ui.Link(n.LinkText, ui.ResumeWindowDocURL) + ANSIReset() + n.After
 }
 
 // RolloutResumeWindow is the window a rollout's start command is bound by:
@@ -72,6 +74,9 @@ func FormatStoppedStart(w apitypes.ResumeWindow, applyID, environment string) st
 	if window == "" {
 		return FormatStoppedStartCommand(false, command)
 	}
+	// The caller indents the window's first line; its docs line, when the
+	// terminal takes no hyperlinks, gets the same indent here.
+	window = strings.ReplaceAll(window, "\n", "\n  ")
 	if !StoppedCanStart(w) {
 		return window + "\n"
 	}

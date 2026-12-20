@@ -11137,7 +11137,8 @@ The new apply plans again from the live schema and runs only what is not applied
            ADD INDEX `idx_total_cents` (`total_cents`);
 
 
-  Resume by Thu, Jan 22, 09:27 local time (14:27 UTC, 6d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
+  Resume by Thu, Jan 22, 09:27 local time (14:27 UTC, 6d 23h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change
   schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
@@ -11165,7 +11166,8 @@ The new apply plans again from the live schema and runs only what is not applied
        • Rows: 156,342 / 397,453
 
 
-  It can no longer resume. Its checkpoint expired (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change). Start a new apply to begin the row copy over.
+  It can no longer resume. Its checkpoint expired. Start a new apply to begin the row copy over.
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change
 
 ```
 </details>
@@ -15149,7 +15151,8 @@ To stop this schema change:
            ○ payments-002: stopped at 40.00% · 32,000 / 80,000 rows
            ○ payments-003: stopped at 25.00% · 20,000 / 80,000 rows
 
-Resume by Sun, Jan 18, 09:27 local time (14:27 UTC, 2d 23h left) to pick up where it stopped. After that, its checkpoint expires (https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
+Resume by Sun, Jan 18, 09:27 local time (14:27 UTC, 2d 23h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change
   schemabot start apply-multi-a1b2c3d4 -e production
 
 ```
