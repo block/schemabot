@@ -26,7 +26,6 @@ var unchecked = []string{
 	"pkg/analyzers/webhookheaders",
 	"pkg/api",
 	"pkg/apitypes",
-	"pkg/checkstate",
 	"pkg/ddl",
 	"pkg/engine/planetscale",
 	"pkg/engine/postgres",
