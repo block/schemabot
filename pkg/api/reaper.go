@@ -456,7 +456,7 @@ func (s *Service) stopApplyHeldByEndedOperation(ctx context.Context, held *stora
 	s.logger.Info("operator: stopping an apply whose deferred cutover can no longer run because an operation ended before it",
 		append(attrs, "response_status", responseStatus)...)
 	s.logControlOperationForApply(ctx, apply, storage.EndedOperationStopCaller, storage.LogEventStopRequested,
-		fmt.Sprintf("%s ended before the cutover, so the cutover cannot run for every operation. The others are stopped and their work is saved", endedName))
+		fmt.Sprintf("%s ended before the cutover, so the cutover cannot run for every operation. A stop is queued for the others, and each keeps its work when it stops", endedName))
 	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 }
 
