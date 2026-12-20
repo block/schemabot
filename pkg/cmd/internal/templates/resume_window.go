@@ -66,9 +66,19 @@ func FormatStoppedStartCommand(belowWindow bool, command string) string {
 	return fmt.Sprintf("  %s%s%s\n", ANSICyan(), command, ANSIReset())
 }
 
-// writeResumeWindow writes FormatResumeWindow below the status box.
-func writeResumeWindow(data ProgressData) {
-	if text := FormatResumeWindow(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata)); text != "" {
-		fmt.Printf("\n  %s\n", text)
+// writeStoppedStart writes, below the status box of a stopped apply, the
+// command that starts it again, introduced by its window to resume when the
+// engine reported one. It writes nothing for an apply that is not stopped, or
+// with no apply ID to name in the command.
+func writeStoppedStart(data ProgressData) {
+	if !state.IsState(data.State, state.Apply.Stopped) || data.ApplyID == "" {
+		return
 	}
+	command := ControlCommand("start", data.ApplyID, data.Environment)
+	window := FormatResumeWindow(StoppedResumeWindow(data.State, data.ApplyID, data.Metadata))
+	if window == "" {
+		fmt.Printf("\n%s", FormatStoppedStartCommand(false, command))
+		return
+	}
+	fmt.Printf("\n  %s\n%s", window, FormatStoppedStartCommand(true, command))
 }

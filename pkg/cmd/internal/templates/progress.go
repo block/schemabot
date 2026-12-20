@@ -192,7 +192,6 @@ func WriteProgress(data ProgressData) {
 		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow(), reason, ANSIReset())
 	}
 	writeStoppedByFreeze(data)
-	writeResumeWindow(data)
 	writeLeftConstraints(data, false)
 	if data.Sharded {
 		if note := ShardedStoppedAtCutoverNote(data.State, data.Operations, data.Tables, data.Released); note != "" {
@@ -266,6 +265,7 @@ func WriteProgress(data ProgressData) {
 	if data.Sharded && ShardFailedWhileRunning(data.State, data.Operations, data.Tables, data.Released) {
 		fmt.Printf("\n%s\n", presentation.RetryOnceSettledNote)
 	}
+	writeStoppedStart(data)
 }
 
 // shardFailureCallout is the grouped failure callout for a sharded apply, or
