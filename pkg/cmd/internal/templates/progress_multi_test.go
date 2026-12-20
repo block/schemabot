@@ -233,12 +233,12 @@ func TestWriteProgressMultiDeploymentReleasedPauseRendersDegradedNotPaused(t *te
 	}
 
 	paused := captureStdout(t, func() { WriteProgress(data) })
-	assert.Contains(t, paused, "paused — region-a failed. Release or stop it")
+	assert.Contains(t, paused, "paused — region-a failed. Release or stop the rollout")
 
 	data.State = state.Apply.RunningDegraded
 	data.Released = true
 	released := captureStdout(t, func() { WriteProgress(data) })
-	assert.NotContains(t, released, "paused — region-a failed. Release or stop it")
+	assert.NotContains(t, released, "paused — region-a failed. Release or stop the rollout")
 	assert.Contains(t, released, "running (degraded)")
 }
 

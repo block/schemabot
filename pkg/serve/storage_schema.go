@@ -322,8 +322,8 @@ func (a *storageSchemaAdapter) checkBootTarget(dsn string) error {
 		"boot_target", a.bootTarget.String(),
 		"configured_target", resolved.String(),
 	)
-	return fmt.Errorf("the configured storage now names %s, but this instance booted against %s; "+
-		"the storage schema surface only answers for the database this instance is running on, so restart it to adopt the new storage", resolved, a.bootTarget)
+	return fmt.Errorf("the configured storage now names %s, but this instance booted against %s. "+
+		"The storage schema surface only answers for the database this instance is running on, so restart it to adopt the new storage", resolved, a.bootTarget)
 }
 
 // checkDestructiveOptIn admits or refuses a per-request opt-in to destructive
@@ -358,8 +358,8 @@ func (a *storageSchemaAdapter) checkDestructiveOptIn(requestAllowsDestructive bo
 			"dialect", a.dialect,
 			"boot_target", a.bootTarget.String(),
 		)
-		return fmt.Errorf("%w: this server is locally hosted, which never runs destructive storage schema statements; "+
-			"re-run without the destructive opt-in to converge everything else, or address a deployed server to run them", tern.ErrInvalidStorageSchemaRequest)
+		return fmt.Errorf("%w: this server is locally hosted, which never runs destructive storage schema statements. "+
+			"Re-run without the destructive opt-in to converge everything else, or address a deployed server to run them", tern.ErrInvalidStorageSchemaRequest)
 	}
 	return nil
 }

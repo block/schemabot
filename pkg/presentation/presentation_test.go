@@ -190,7 +190,7 @@ func TestDerivePending_Ordering(t *testing.T) {
 			name:  "pause: earlier failed holds the rollout paused for a human",
 			ops:   []Operation{pausing("eu", so.Failed), pausing("us", so.Pending)},
 			want:  StatePaused,
-			label: "paused — eu failed. Release or stop it",
+			label: "paused — eu failed. Release or stop the rollout",
 		},
 		{
 			name:  "released pause: earlier failed no longer blocks, like continue",
@@ -208,7 +208,7 @@ func TestDerivePending_Ordering(t *testing.T) {
 			name:  "pause naming picks the failed sibling over an in-flight one",
 			ops:   []Operation{pausing("eu", so.Failed), pausing("us", so.Running), pausing("au", so.Pending)},
 			want:  StatePaused,
-			label: "paused — eu failed. Release or stop it",
+			label: "paused — eu failed. Release or stop the rollout",
 		},
 		{
 			name:  "cancelled earlier halts regardless of halt flag",
@@ -314,7 +314,7 @@ func TestDeriveWaitingForCutover_Ordering(t *testing.T) {
 				pausing("shop-002", so.WaitingForCutover),
 			),
 			want:  StateReadyForCutoverWaiting,
-			label: "ready for cutover — held, shop/shop-001 failed. Release or stop it",
+			label: "ready for cutover — held, shop/shop-001 failed. Release or stop the rollout",
 		},
 		{
 			name: "released pause: earlier failed no longer holds cutover",
@@ -664,7 +664,7 @@ func TestDerive_PauseFailureWithPendingSiblingHoldsPaused(t *testing.T) {
 	assert.Equal(t, state.Apply.Paused, got.State)
 	assert.Equal(t, "paused", got.Label)
 	assert.Equal(t, StatePaused, got.Deployments[1].Presentation)
-	assert.Equal(t, "paused — eu failed. Release or stop it", got.Deployments[1].Label)
+	assert.Equal(t, "paused — eu failed. Release or stop the rollout", got.Deployments[1].Label)
 	require.NotNil(t, got.FirstFailure)
 	assert.Equal(t, "eu", got.FirstFailure.Deployment)
 }
@@ -694,7 +694,7 @@ func TestDerivePending_ParallelHeldByFailedEarlierMember(t *testing.T) {
 				return Operation{Deployment: dep, State: st, Parallel: true, PauseOnFailure: true}
 			},
 			want:  StatePaused,
-			label: "paused — eu failed. Release or stop it",
+			label: "paused — eu failed. Release or stop the rollout",
 		},
 		{
 			name: "continue",
@@ -1110,7 +1110,7 @@ func TestDerivePending_HeldBySameTargetFailure(t *testing.T) {
 		want  PresentationState
 		label string
 	}{
-		{name: "pause", set: func(op *Operation) { op.PauseOnFailure = true }, want: StatePaused, label: "paused — payments failed. Release or stop it"},
+		{name: "pause", set: func(op *Operation) { op.PauseOnFailure = true }, want: StatePaused, label: "paused — payments failed. Release or stop the rollout"},
 		{name: "halt", set: func(*Operation) {}, want: StateHalted, label: "halted — payments failed"},
 		{name: "continue", set: func(op *Operation) { op.ContinueOnFailure = true }, want: StateQueuedNext, label: "queued — next in order"},
 	} {

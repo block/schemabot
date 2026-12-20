@@ -82,7 +82,7 @@ func TestDeriveShardsTakesTheFailedTableAndHoldsItsTarget(t *testing.T) {
 		return out
 	}
 	paused := DeriveShards(state.Apply.Paused, withPolicy(func(op *Operation) { op.PauseOnFailure = true }))
-	assert.Equal(t, "paused — shop_001/- failed. Release or stop it", paused[1].Label)
+	assert.Equal(t, "paused — shop_001/- failed. Release or stop the rollout", paused[1].Label)
 
 	released := DeriveShards(state.Apply.Running, withPolicy(func(op *Operation) { op.PauseOnFailure, op.Released = true, true }))
 	assert.Equal(t, PendingQueued, released[1].Label)

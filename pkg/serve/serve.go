@@ -1162,8 +1162,8 @@ func pinnedStorageDSN(dialect schema.Dialect, bootDSN string, cfg *api.ServerCon
 				"booted_against", boot.String(),
 				"now_configured", resolved.String(),
 				"dialect", dialect)
-			return "", fmt.Errorf("the configured storage now names %s, but this server booted against %s; "+
-				"its storage schema was converged on the database it booted against, so restart it to adopt the new storage", resolved, boot)
+			return "", fmt.Errorf("the configured storage now names %s, but this server booted against %s. "+
+				"Its storage schema was converged on the database it booted against, so restart it to adopt the new storage", resolved, boot)
 		}
 		return next, nil
 	}
@@ -2036,8 +2036,8 @@ func validateStorageRetentionWindows(cfg *api.ServerConfig) error {
 		return nil
 	}
 	return fmt.Errorf("storage_retention.webhook_events is %s, shorter than the %s the webhook reconciler still reads: "+
-		"its lookback is %s (WEBHOOK_RECONCILE_LOOKBACK, or its default when unset) plus a %s grace plus a %s failed-delivery cool-off; "+
-		"set storage_retention.webhook_events to at least %s, or shorten WEBHOOK_RECONCILE_LOOKBACK",
+		"its lookback is %s (WEBHOOK_RECONCILE_LOOKBACK, or its default when unset) plus a %s grace plus a %s failed-delivery cool-off. "+
+		"Set storage_retention.webhook_events to at least %s, or shorten WEBHOOK_RECONCILE_LOOKBACK",
 		window, coverage.Total(), coverage.Lookback, coverage.Grace, coverage.FailedCoverageCoolOff, coverage.Total())
 }
 

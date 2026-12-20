@@ -88,10 +88,10 @@ func TestFormatApplyStatusComment_ReleasedPauseRendersDegradedNotPaused(t *testi
 	}
 
 	paused := formatApplyStatusComment(runningApply(), ops, false, nil, nil, nil, nil, "", "", nil, 0, 0)
-	assert.Contains(t, paused, "paused — eu failed. Release or stop it")
+	assert.Contains(t, paused, "paused — eu failed. Release or stop the rollout")
 
 	released := formatApplyStatusComment(runningApply(), ops, true, nil, nil, nil, nil, "", "", nil, 0, 0)
-	assert.NotContains(t, released, "paused — eu failed. Release or stop it")
+	assert.NotContains(t, released, "paused — eu failed. Release or stop the rollout")
 }
 
 func completedApply() *storage.Apply {

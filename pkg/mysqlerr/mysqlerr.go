@@ -37,7 +37,7 @@ const Generic = "The schema change failed on the target. See the server logs for
 // storedGeneric is an earlier wording of Generic. A failure reason is stored
 // on the apply and its operations as written, so a reason recorded under that
 // wording is still rendered and must still be recognized as the generic one.
-const storedGeneric = "The schema change failed on the target. See the server logs for the reason."
+const storedGeneric = "The schema change failed on the target; see the server logs for the reason."
 
 // trimGeneric returns what follows the generic sentence in reason, in either
 // its current or its stored wording, and whether reason starts with it.

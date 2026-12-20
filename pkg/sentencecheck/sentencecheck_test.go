@@ -36,9 +36,10 @@ var unchecked = []string{
 // written lists literals whose semicolons are not SchemaBot's to rewrite,
 // such as error text another program wrote, keyed by the literal's text.
 var written = map[string]string{
-	"value; external_id=value":                               "a field list in a status table cell",
-	"text/html; charset=utf-8":                               "a MIME type",
-	"lock wait timeout exceeded; try restarting transaction": "MySQL's error text, in a preview fixture",
+	"value; external_id=value": "a field list in a status table cell",
+	"The schema change failed on the target; see the server logs for the reason.": "an earlier wording of the generic failure, kept to recognize reasons stored under it",
+	"text/html; charset=utf-8":                                                                 "a MIME type",
+	"lock wait timeout exceeded; try restarting transaction":                                   "MySQL's error text, in a preview fixture",
 	"MODIFY COLUMN price_cents: INT → SMALLINT (potential data loss); DROP INDEX idx_category": "a list of changes, in a preview fixture",
 }
 
