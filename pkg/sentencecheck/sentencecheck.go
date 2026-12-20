@@ -157,12 +157,24 @@ var logMethods = map[string]bool{
 	"Log": true, "LogAttrs": true, "Print": true, "Printf": true, "Println": true,
 }
 
+// logHelpers are the methods a type defines to log with its own attributes,
+// such as the comment observer's o.logInfo(apply, msg).
+var logHelpers = map[string]bool{
+	"logDebug": true, "logInfo": true, "logWarn": true, "logError": true,
+}
+
 // isLogCall reports whether call writes a log line through the slog or log
 // package, or through a value named like a logger (logger, s.logger,
-// cfg.Logger, c.log()).
+// cfg.Logger, c.log()), or through a type's own log helper.
 func isLogCall(call *ast.CallExpr) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || !logMethods[sel.Sel.Name] {
+	if !ok {
+		return false
+	}
+	if logHelpers[sel.Sel.Name] {
+		return true
+	}
+	if !logMethods[sel.Sel.Name] {
 		return false
 	}
 	recv := receiverName(sel.X)

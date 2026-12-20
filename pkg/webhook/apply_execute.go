@@ -356,7 +356,7 @@ func (h *Handler) executeApply(
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
 				h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-					"The targets' plans changed before this apply could start. SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review them.")
+					"The targets' plans changed before this apply could start. SchemaBot stopped the apply but could not record the confirmation. Re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review them.")
 			}
 			return
 		}
@@ -588,7 +588,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-				"Applying would destroy work in progress on the target. SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to see what is at stake.")
+				"Applying would destroy work in progress on the target. SchemaBot stopped the apply but could not record the confirmation. Re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to see what is at stake.")
 		}
 		return
 	}
@@ -1001,7 +1001,7 @@ func (h *Handler) rejectBlockedChanges(
 // intent changed, so the apply command starts over, while apply-confirm kept the pending confirmation, so
 // confirming again with the same flags retries against the same comment.
 func unverifiedMemberWorkMessage(unverified, environment string, automatic bool) string {
-	recovery := fmt.Sprintf("The pending confirmation is preserved; re-run `schemabot %s -e %s` with the same flags, and see server logs if it persists.", action.ApplyConfirm, environment)
+	recovery := fmt.Sprintf("The pending confirmation is preserved. Re-run `schemabot %s -e %s` with the same flags, and see server logs if it persists.", action.ApplyConfirm, environment)
 	if automatic {
 		recovery = "Run apply again, and see server logs if it persists."
 	}
@@ -1017,7 +1017,7 @@ func applyExecutionErrorMessage(command, environment, tenant string, err error) 
 		environment: environment,
 		tenant:      tenant,
 		lockIntentChanged: "The pending schema change changed while this command was running. " +
-			"The apply was rejected; review the latest plan and run the command again.",
+			"The apply was rejected. Review the latest plan and run the command again.",
 		replan:   fmt.Sprintf("Run %s to create a new plan.", ui.CodeSpan(templates.TenantCommand("schemabot "+action.Apply, environment, tenant))),
 		internal: "Failed to execute apply. See SchemaBot server logs for details.",
 	})
@@ -1285,7 +1285,7 @@ func (h *Handler) postAutoConfirmDowngrade(
 		// answers here that nothing ran.
 		if !isWebhookEventLeaseGone(err) {
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-				"The plan changed before this automatic apply could start, so SchemaBot stopped it, but could not record the new plan's confirmation. Nothing was applied; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review the new plan.")
+				"The plan changed before this automatic apply could start, so SchemaBot stopped it, but could not record the new plan's confirmation. Nothing was applied. Re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review the new plan.")
 		}
 		return err
 	}
@@ -1387,7 +1387,7 @@ func (h *Handler) moveConfirmationToShownReplan(ctx context.Context, repo string
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 		"environment", environment, "plan_id", planID, "stop", stop, "error", err)
 	h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-		stopped+". SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review the new plan.")
+		stopped+". SchemaBot stopped the apply but could not record the confirmation. Re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review the new plan.")
 }
 
 // repinPendingConfirmation moves this PR's apply lock onto the plan whose

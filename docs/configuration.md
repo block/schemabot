@@ -2346,7 +2346,7 @@ value in both places. Each hint is also scoped to its environment, so a
 wrapper that routes by environment reaches the server that wrote it:
 
 ```text
-_DDL truncated to fit GitHub's comment size limit; the full plan is available from the CLI with `acme schemabot list-plans -e staging plan_abc`._
+_DDL truncated to fit GitHub's comment size limit. The full plan is available from the CLI with `acme schemabot list-plans -e staging plan_abc`._
 ```
 
 Only terminal commands take the name. Commands a PR author comments on the

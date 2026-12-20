@@ -22,17 +22,17 @@ var unchecked = []string{
 	"pkg/api",
 	"pkg/apitypes",
 	"pkg/tern",
-	"pkg/webhook",
-	"pkg/webhook/templates",
 }
 
 // written lists literals whose semicolons are not SchemaBot's to rewrite,
 // such as error text another program wrote, keyed by the literal's text.
 var written = map[string]string{
-	"; value":                  "the separator between plan findings, each shown on its own line",
-	"value; external_id=value": "a field list in a status table cell",
-	"text/html; charset=utf-8": "a MIME type",
-	"lock wait timeout exceeded; try restarting transaction":                                              "MySQL's error text, in a preview fixture",
+	"value; external_id=value":                               "a field list in a status table cell",
+	"text/html; charset=utf-8":                               "a MIME type",
+	"lock wait timeout exceeded; try restarting transaction": "MySQL's error text, in a preview fixture",
+	"Lock wait timeout exceeded; try restarting transaction": "MySQL's error text, in a preview fixture",
+	"DROP COLUMN created_by; DROP COLUMN published_by":       "a list of changes, in a preview fixture",
+	"; value": "the separator between plan findings, each shown on its own line",
 	"CREATE TYPE app.order_status AS ENUM ('new'); CREATE TABLE billing.refunds (id bigint PRIMARY KEY);": "SQL statements, in a test fixture",
 	"MODIFY COLUMN price_cents: INT → SMALLINT (potential data loss); DROP INDEX idx_category":            "a list of changes, in a preview fixture",
 	"The schema change failed on the target; see the server logs for the reason.":                         "an earlier wording of the generic failure, kept to recognize reasons stored under it",
@@ -83,9 +83,11 @@ func f() error {
 	logger.Debug("config lists apps; not looking further")
 	s.logger.Info("plan is stale; planning again")
 	c.log().Warn("reload refused; backing off")
+	o.logError(apply, "lease check failed; skipping the side effect")
 	fmt.Println("Endpoint changed; the login was cleared.")
 	fmt.Println("Only one name is allowed; --all lists the rest.")
 	fmt.Println("Tables: ` + "`a`; `b`" + `")
+	fmt.Println("Run ` + "`stop`; the next" + ` command starts it.")
 	err := fmt.Errorf("saving failed: %w; "+
 		"generate a new key", err)
 	_ = errors.New("App " + slug + "; generate a new key")
@@ -102,12 +104,13 @@ func f() error {
 	}
 	assert.Equal(t, []string{
 		"p.go:3: `help:\"Repository to scan; omit it with --all\"`",
-		`p.go:10: "Endpoint changed; the login was cleared."`,
-		`p.go:11: "Only one name is allowed; --all lists the rest."`,
-		`p.go:13: "saving failed: %w; " + "generate a new key"`,
-		`p.go:15: "App " + … + "; generate a new key"`,
-		`p.go:17: "; release or stop the rollout"`,
-		`p.go:18: "the lock is held; add -y to take it"`,
+		`p.go:11: "Endpoint changed; the login was cleared."`,
+		`p.go:12: "Only one name is allowed; --all lists the rest."`,
+		"p.go:14: \"Run `stop`; the next command starts it.\"",
+		`p.go:15: "saving failed: %w; " + "generate a new key"`,
+		`p.go:17: "App " + … + "; generate a new key"`,
+		`p.go:19: "; release or stop the rollout"`,
+		`p.go:20: "the lock is held; add -y to take it"`,
 	}, got)
 }
 

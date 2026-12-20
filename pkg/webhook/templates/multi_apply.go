@@ -670,7 +670,7 @@ func writeDeploymentDetailSections(sb *strings.Builder, data MultiDeploymentAppl
 			fmt.Fprintf(sb, "\n<details%s>\n<summary>%s — %s</summary>\n<dl><dd>\n\n", openAttr,
 				glyphTag(g.Lead.Emoji, html.EscapeString(flattenIdentifier(g.Deployment))), groupCountsLabel(data.Model, g))
 			if changingMembers(data.Model, g) == 0 {
-				sb.WriteString("_Every target already had this schema; nothing ran._\n")
+				sb.WriteString("_Every target already had this schema, so nothing ran._\n")
 			} else {
 				writeTargetRollup(sb, data, g, budget)
 			}
