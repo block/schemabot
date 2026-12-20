@@ -1,6 +1,7 @@
 package tern
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"testing"
@@ -9,6 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -64,4 +67,65 @@ func TestStartClearsTheStoredResumeWindow(t *testing.T) {
 		apitypes.ResumeByMetadataKey:     "2099-06-27T12:00:00Z",
 	}})
 	assert.Equal(t, map[string]string{"phase": "copy"}, stored(), "a failed write leaves no window rather than an earlier one")
+}
+
+// stopWindowOperationStore serves the operations of a stop test, which have no
+// engine resume state stored.
+type stopWindowOperationStore struct {
+	*mockApplyOperationStore
+}
+
+func (s *stopWindowOperationStore) GetEngineResumeState(context.Context, int64) (*storage.EngineResumeState, error) {
+	return nil, storage.ErrEngineResumeStateNotFound
+}
+
+// windowCheckingTaskStore records, when a task is written as stopped, whether
+// its operation already carries a resume window.
+type windowCheckingTaskStore struct {
+	*controlTestTaskStore
+	ops               *mockApplyOperationStore
+	operationID       int64
+	windowWhenStopped map[string]string
+}
+
+func (s *windowCheckingTaskStore) Update(ctx context.Context, task *storage.Task) error {
+	if task.State == state.Task.Stopped && s.windowWhenStopped == nil {
+		md, err := s.ops.ops[s.operationID].ParseProgressMetadata()
+		if err != nil {
+			return err
+		}
+		s.windowWhenStopped = resumeWindowMetadata(md)
+	}
+	return s.controlTestTaskStore.Update(ctx, task)
+}
+
+// A stop stores the deadline to resume before its task reads as stopped, so a
+// PR comment or a control plane that sees the stopped apply also sees the
+// deadline, rather than freezing a stopped comment without one.
+func TestStopStoresTheResumeWindowBeforeTheTaskReadsStopped(t *testing.T) {
+	operationID := int64(9)
+	apply := &storage.Apply{
+		ID: 42, ApplyIdentifier: "apply-stop-window-order", State: state.Apply.Running,
+		Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+	}
+	task := &storage.Task{
+		ID: 7, ApplyID: apply.ID, TaskIdentifier: "task-stop-window-order", Database: "testdb",
+		Namespace: "testdb", TableName: "users", State: state.Task.Running, ApplyOperationID: &operationID,
+	}
+	window := map[string]string{apitypes.ResumeWindowMetadataKey: "open", apitypes.ResumeByMetadataKey: "2099-06-20T12:00:00Z"}
+	eng := &controlCaptureEngine{stopMetadata: window}
+	client := newMySQLControlTestClient(apply, []*storage.Task{task}, eng)
+	ops := &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		operationID: {ID: operationID, ApplyID: apply.ID},
+	}}
+	cs := client.storage.(*controlTestStorage)
+	tasks := &windowCheckingTaskStore{controlTestTaskStore: cs.tasks.(*controlTestTaskStore), ops: ops, operationID: operationID}
+	cs.tasks = tasks
+	cs.applyOperations = &stopWindowOperationStore{ops}
+
+	resp, err := client.stopOwnedApply(t.Context(), &ternv1.StopRequest{ApplyId: apply.ApplyIdentifier}, "")
+
+	require.NoError(t, err)
+	assert.True(t, resp.Accepted)
+	assert.Equal(t, window, tasks.windowWhenStopped, "the window is stored before the task reads as stopped")
 }

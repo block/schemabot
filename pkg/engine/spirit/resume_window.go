@@ -14,9 +14,11 @@ import (
 )
 
 // resumeWindowReadTimeout bounds the read of a stopped schema change's resume
-// window. The stop has already taken effect when the read runs, so a slow
-// target only delays the deadline the PR comment and the CLI show.
-const resumeWindowReadTimeout = 10 * time.Second
+// window. The read runs inside the stop, after it has taken effect, so the
+// bound is what a slow or unreachable target adds to the stop's answer. The
+// read is a few small queries, and a target that cannot answer them in time
+// leaves the stop standing with no window to show.
+const resumeWindowReadTimeout = 3 * time.Second
 
 // stoppedResumeWindow reads how long the schema change rm tracks, which has
 // just stopped, can wait and still resume from its checkpoint. It returns the

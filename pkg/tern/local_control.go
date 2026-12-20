@@ -894,16 +894,23 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	// do, read before the tasks move: a table can carry several tasks, such as
 	// the steps of a staged change or one task per shard.
 	stoppedTables, skippedTables := c.controlTableCounts(ctx, tasksOfApply(tasks, targetApplyID), "stop")
+	// The window is stored before the tasks read as stopped, so a PR comment
+	// or a control plane that sees the stopped apply also sees its deadline to
+	// resume.
+	recordsWindow := terminalState == state.Task.Stopped
+	if recordsWindow {
+		c.recordStoppedResumeWindow(ctx, stop)
+	}
 	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, movedCopies, terminalState)
 	if err != nil {
 		// Fail the stop rather than settling the apply on top of task rows that
 		// never moved. An operator re-issuing a stop is a recoverable outcome;
 		// an apply recorded as stopped while its tasks still read as active work
 		// holds the database with nothing left able to act on it.
+		if recordsWindow && stop.task != nil {
+			c.clearResumeWindow(ctx, stop.task)
+		}
 		return nil, fmt.Errorf("stop schema change on database %s: %w", c.config.Database, err)
-	}
-	if terminalState == state.Task.Stopped && stoppedCount > 0 {
-		c.recordStoppedResumeWindow(ctx, stop)
 	}
 
 	if applyID > 0 && stoppedCount > 0 {
@@ -2184,7 +2191,14 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 			return engineStop{}, nil
 		}
 		if !eachTarget {
-			return engineStop{creds: creds, task: task, metadata: result.Metadata}, nil
+			stop := engineStop{creds: creds, task: task}
+			if result != nil {
+				stop.metadata = result.Metadata
+			} else {
+				c.logger.Warn("the engine's stop returned no result; the stop stands with no resume window to show",
+					task.LogAttrs()...)
+			}
+			return stop, nil
 		}
 		c.recordTargetProgressAfterStop(ctx, eng, task, creds, req.ResumeState)
 		stopped = append(stopped, task)
