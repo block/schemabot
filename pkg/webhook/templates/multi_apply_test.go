@@ -773,8 +773,8 @@ func TestRenderMultiDeploymentApplyComment_RolledUpCutDDLNamesEachGroupsStoredPl
 	)
 
 	assert.LessOrEqual(t, len(out), commentBodyLimit-applyCommentAppendReserve)
-	assert.Contains(t, out, "the full plan for `testapp-001` is available from the CLI with `acme schemabot list-plans -e production plan_001` (every target named above runs the same DDL).")
-	assert.Contains(t, out, "the full plan for this target is available from the CLI with `acme schemabot list-plans -e production plan_002`.")
+	assert.Contains(t, out, "The full plan for `testapp-001` is available from the CLI with `acme schemabot list-plans -e production plan_001` (every target named above runs the same DDL).")
+	assert.Contains(t, out, "The full plan for this target is available from the CLI with `acme schemabot list-plans -e production plan_002`.")
 	assert.NotContains(t, out, "plan_003", "a line names only its first target's plan")
 }
 
@@ -797,7 +797,7 @@ func TestRenderMultiDeploymentApplyComment_SoleGroupCutDDLSpeaksOnlyForReporting
 	silent := func(database string) *ApplyStatusCommentData {
 		return &ApplyStatusCommentData{Database: database, State: state.Apply.Running, ApplyID: "apply-123", Environment: "production", Engine: storage.EngineSpirit}
 	}
-	const pointer = "_DDL truncated to fit GitHub's comment size limit; the full plan for `testapp-001` is available from the CLI with `acme schemabot list-plans -e production plan_001`"
+	const pointer = "_DDL truncated to fit GitHub's comment size limit. The full plan for `testapp-001` is available from the CLI with `acme schemabot list-plans -e production plan_001`"
 
 	t.Run("every target reports", func(t *testing.T) {
 		out := renderTargets(model, reporting("testapp_001", "plan_001"), reporting("testapp_002", "plan_002"), reporting("testapp_003", "plan_003"))
@@ -1958,7 +1958,7 @@ func TestRenderMultiDeploymentApplyComment_EveryDeploymentAlreadyHadTheChange(t 
 			assert.Contains(t, out, "- ✅ `eu` — already had it (2 targets)\n")
 			assert.Contains(t, out, "<summary>✅ primary — already had it (2 targets)</summary>")
 			assert.Contains(t, out, "<summary>✅ eu — already had it (2 targets)</summary>")
-			assert.Equal(t, 2, strings.Count(out, "_Every target already had this schema; nothing ran._"))
+			assert.Equal(t, 2, strings.Count(out, "_Every target already had this schema, so nothing ran._"))
 			assert.NotContains(t, out, "(0 targets)")
 		})
 	}

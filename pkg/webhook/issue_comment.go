@@ -1398,7 +1398,7 @@ var durableIssueCommentCores = map[string]issueCommentCommandCore{
 // release has no core for. The driver reschedules such a delivery without
 // spending an attempt while it is within unchargedRefusalWindow of receipt, so a
 // pod on a newer release can claim it (AV-6).
-var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command; leaving it for a release that does")
+var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command, so it is left for a release that does")
 
 // gateBlocksAFlagThisReleaseDoesNotSupport reports whether the gate refused a
 // flag that this release's parser reads but does not support on the command.

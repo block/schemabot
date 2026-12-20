@@ -1366,7 +1366,7 @@ func TestE2EUnstoredPendingRolloutFailsCheckClosed(t *testing.T) {
 		{name: "apply", dbName: "webhook_rollout_unstored_apply", command: "schemabot apply -e " + driftEnv, specs: rollout, summary: pending},
 		// A single target with work of its own fails closed the same way, and
 		// the summary names no target count.
-		{name: "plan one target", dbName: "webhook_rollout_unstored_single", command: "schemabot plan -e " + driftEnv, specs: rollout[1:], summary: "could not record this plan's result; re-run plan"},
+		{name: "plan one target", dbName: "webhook_rollout_unstored_single", command: "schemabot plan -e " + driftEnv, specs: rollout[1:], summary: "could not record this plan's result. Re-run plan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := setupE2ERolloutServiceWithStorage(t, tc.dbName, tc.specs, api.PlanIndependent, func(st storage.Storage) storage.Storage {

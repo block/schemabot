@@ -157,11 +157,11 @@ func replayPlanCommentData(plan *apitypes.PlanResponse, environment string, opts
 	filled.Database = cmp.Or(plan.Database, opts.Database)
 	filled.DatabaseType = cmp.Or(plan.DatabaseType, opts.DatabaseType)
 	if filled.DatabaseType == "" {
-		return templates.PlanCommentData{}, fmt.Errorf("plan %s names no database type; set one in the replay options", plan.PlanID)
+		return templates.PlanCommentData{}, fmt.Errorf("plan %s names no database type. Set one in the replay options", plan.PlanID)
 	}
 	plan = &filled
 	if planNarrowed(plan) {
-		return templates.PlanCommentData{}, fmt.Errorf("plan %s is narrowed to %q; replay the plan of the whole environment", plan.PlanID, plan.NarrowedTo)
+		return templates.PlanCommentData{}, fmt.Errorf("plan %s is narrowed to %q. Replay the plan of the whole environment", plan.PlanID, plan.NarrowedTo)
 	}
 	preview, err := replayDriftPreview(plan)
 	if err != nil {

@@ -113,7 +113,7 @@ func TestFailingAggregateTitleIsPlanFailedUnlessItIsAQuotaWait(t *testing.T) {
 			name:   "plan failure over a stored quota wait",
 			stored: quotaWait,
 			post: func(h *Handler, client *ghclient.InstallationClient) {
-				h.postFailingAggregates(t.Context(), client, "octocat/hello-world", 1, "abc123", map[string]string{aggregateSentinel: "plan failed; see the plan comment"})
+				h.postFailingAggregates(t.Context(), client, "octocat/hello-world", 1, "abc123", map[string]string{aggregateSentinel: "plan failed. See the plan comment"})
 			},
 			reason: githubQuotaReservedBlock.blockingReason,
 		},
