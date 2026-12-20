@@ -47,6 +47,7 @@ tolerate_no_match() {
 hits=$(tolerate_no_match git grep -n -I -i 'schema-change' -- . \
         ':!TEMPLATES.md' \
         ':!scripts/check-terminology.sh' \
+        ':!scripts/test_check_terminology.py' \
         ':!scripts/generate-schema-change.sh' \
     | perl -ne 'print unless /^AGENTS\.md:(\d+):/ && $1 >= $ENV{terminology_start} && $1 < $ENV{terminology_end}' \
     | ALLOWLIST="$ALLOWLIST" perl -pe 's{https?://\S+}{}g; s{\(#[^)]*\)}{}g; s{(?<![A-Za-z0-9_-])(?:$ENV{ALLOWLIST})(?![A-Za-z0-9_-])}{}gi' \
@@ -111,7 +112,7 @@ fi
 # does. Files that are not text are skipped.
 HANDOFF_PATTERN='(^|[^a-z])(whoever (runs|operates|manages|administers|maintains|hosts) (your |the |this )?schemabot|who runs? your schemabot|(ask|contact) (a|an|your) ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|(tell|contact) your ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|contact the ([a-z]+ )?(admin|administrator|operator|maintainer)s?([^a-z]|$))'
 find_handoff() {
-    git ls-files -z -- . ':!scripts/check-terminology.sh' | xargs -0 perl -0777 -ne '
+    git ls-files -z -- . ':!scripts/check-terminology.sh' ':!scripts/test_check_terminology.py' | xargs -0 perl -0777 -ne '
         next unless -T $ARGV;
         my $text = $_;
         if ($ARGV eq "AGENTS.md") {
