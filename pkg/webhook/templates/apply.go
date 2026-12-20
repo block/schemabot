@@ -241,8 +241,8 @@ type ApplyStatusCommentData struct {
 
 	// ResumeWindow is how long a stopped apply can wait and still resume from
 	// where it stopped, as its engine read it when the stop took effect. The
-	// stopped footer states it, and offers the cancel command once the window
-	// has closed, since SchemaBot refuses a start then. Zero when the engine
+	// stopped footer states it, and offers a new apply once the window has
+	// closed, since SchemaBot refuses a start then. Zero when the engine
 	// reported none.
 	ResumeWindow apitypes.ResumeWindow
 

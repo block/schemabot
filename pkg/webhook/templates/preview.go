@@ -2181,9 +2181,8 @@ func PreviewCommentStoppedAfterStartResumed() string {
 }
 
 // PreviewCommentStartCheckpointExpired renders the reply to a start on a
-// stopped schema change whose checkpoint expired: SchemaBot refuses the start,
-// cancels the change instead, and names the apply that begins the row copy
-// over once the cancel lands.
+// stopped schema change whose checkpoint expired: SchemaBot refuses the start
+// and names the new apply that begins the row copy over.
 func PreviewCommentStartCheckpointExpired() string {
 	return RenderNothingToControl(SchemaErrorData{
 		RequestedBy: previewRequestedBy,

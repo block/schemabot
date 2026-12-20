@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -36,9 +37,29 @@ type checkpointExpiredFixture struct {
 
 func newCheckpointExpiredFixture(t *testing.T, progressMetadata string) *checkpointExpiredFixture {
 	t.Helper()
+	return newCheckpointExpiredRolloutFixture(t, checkpointExpiredMember{state.Apply.Stopped, progressMetadata})
+}
+
+// checkpointExpiredMember is one operation of the stopped apply: its state and
+// the progress metadata its last stop stored.
+type checkpointExpiredMember struct {
+	state            string
+	progressMetadata string
+}
+
+// newCheckpointExpiredRolloutFixture is a stopped apply with one operation per
+// member, as a rollout over several targets stores them.
+func newCheckpointExpiredRolloutFixture(t *testing.T, members ...checkpointExpiredMember) *checkpointExpiredFixture {
+	t.Helper()
 	apply := stoppedTestApply(checkpointExpiredApplyID)
 	task := &storage.Task{ID: 31, TaskIdentifier: "task-checkpoint-expired", ApplyID: apply.ID, State: state.Task.Stopped}
-	op := &storage.ApplyOperation{ID: 41, ApplyID: apply.ID, Deployment: DefaultDeployment, State: state.Apply.Stopped, ProgressMetadata: progressMetadata}
+	ops := make([]*storage.ApplyOperation, 0, len(members))
+	for i, member := range members {
+		ops = append(ops, &storage.ApplyOperation{
+			ID: int64(41 + i), ApplyID: apply.ID, Deployment: DefaultDeployment, Target: fmt.Sprintf("payments-%03d", i+1),
+			State: member.state, ProgressMetadata: member.progressMetadata,
+		})
+	}
 	controls := &memoryControlRequestStore{}
 	client := &mockTernClient{}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
@@ -47,7 +68,7 @@ func newCheckpointExpiredFixture(t *testing.T, progressMetadata string) *checkpo
 		tasks:      &capturingTaskStore{tasks: []*storage.Task{task}},
 		controls:   controls,
 		applyLogs:  &capturingApplyLogStore{},
-		operations: &staticApplyOperationStore{operations: []*storage.ApplyOperation{op}},
+		operations: &staticApplyOperationStore{operations: ops},
 	}, testServerConfig(), map[string]tern.Client{"default/staging": client}, logger)
 	require.NoError(t, svc.SetClock(clock.NewFake(checkpointExpiredNow)))
 	return &checkpointExpiredFixture{svc: svc, apply: apply, control: controls}
@@ -146,6 +167,55 @@ func TestStartWithinResumeWindowIsQueued(t *testing.T) {
 			assert.True(t, resp.Accepted)
 			assert.NotNil(t, f.request(t, storage.ControlOperationStart), "the start is queued")
 			assert.Nil(t, f.request(t, storage.ControlOperationCancel), "nothing is cancelled")
+		})
+	}
+}
+
+// One start resumes every member of a stopped rollout, so the start is refused
+// when any stopped member's checkpoint expired, even while another member could
+// still resume. A member that is not stopped resumes nothing, so a window its
+// earlier stop stored does not decide the start. A window read as open at the
+// latest is refused once its deadline passed, like an open one.
+func TestRolloutStartAfterCheckpointExpired(t *testing.T) {
+	open := windowMetadata(t, apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: checkpointExpiredNow.Add(time.Hour)})
+	closed := windowMetadata(t, apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed})
+	for name, tc := range map[string]struct {
+		members []checkpointExpiredMember
+		refused bool
+	}{
+		"one stopped member expired": {
+			members: []checkpointExpiredMember{{state.Apply.Stopped, open}, {state.Apply.Stopped, closed}},
+			refused: true,
+		},
+		"every stopped member can resume": {
+			members: []checkpointExpiredMember{{state.Apply.Stopped, open}, {state.Apply.Stopped, open}},
+		},
+		"an expired window on a member that is not stopped": {
+			members: []checkpointExpiredMember{{state.Apply.Stopped, open}, {state.Apply.Completed, closed}},
+		},
+		"open at the latest past its deadline": {
+			members: []checkpointExpiredMember{
+				{state.Apply.Stopped, open},
+				{state.Apply.Stopped, windowMetadata(t, apitypes.ResumeWindow{State: apitypes.ResumeWindowOpenAtMost, ResumeBy: checkpointExpiredNow.Add(-time.Minute)})},
+			},
+			refused: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCheckpointExpiredRolloutFixture(t, tc.members...)
+
+			resp, err := f.start(t)
+			if tc.refused {
+				var expired *CheckpointExpiredError
+				require.True(t, errors.As(err, &expired), "the refusal carries the expired checkpoint: %v", err)
+				assert.Nil(t, resp)
+				assert.Nil(t, f.request(t, storage.ControlOperationStart), "the refused start is not queued")
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.True(t, resp.Accepted)
+			assert.NotNil(t, f.request(t, storage.ControlOperationStart), "the start is queued")
 		})
 	}
 }

@@ -20,8 +20,8 @@ type ResumeWindowNote struct {
 	LinkText string
 	After    string
 	// Expired is set once the checkpoint has expired. SchemaBot refuses a
-	// start then, and the stopped apply holds the database until it ends, so
-	// a surface offers the cancel command instead.
+	// start then, so a surface offers a new apply instead, which takes the
+	// stopped change's copy over and begins it again.
 	Expired bool
 }
 
