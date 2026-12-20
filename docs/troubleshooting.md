@@ -41,7 +41,11 @@ that still block the merge by who has to act next:
 
 - **Waiting on SchemaBot** clears on its own, for example when a running apply
   finishes.
-- **Waiting on an operator** needs a person. Each row says what to do.
+- **Waiting on an operator** needs a person. Each row says what to do, with
+  the exact commands to run.
+
+The [dispositions table](cli.md#dispositions) lists every disposition, what it
+waits on, and what to do about it.
 
 Pass `-e` with the environment whose check is blocked. Without it, the
 command uses the server's default environment. A shortened example:
@@ -58,7 +62,7 @@ staging      shipments   43da12bb  in_progress  -           apply_stopped
 Waiting on an operator:
   staging/shipments: The apply holding this check is stopped, so the gate stays closed.
     apply: apply-example-81 (stopped)
-    do: Start the apply or cancel it. It does not settle on its own, and no plan replaces a stopped apply's result.
+    do: Run one of these. To resume the stopped apply, run `schemabot start apply-example-81 -e staging`. To end it, run `schemabot cancel apply-example-81 -e staging`. To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request. If the pull request changes more than one database, add `-d shipments` to apply only this one. The new apply takes over the stopped copy, and asks before it throws one away. The apply does not settle on its own, and a plan does not clear this row.
 ```
 
 How to read it:
