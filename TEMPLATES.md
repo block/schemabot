@@ -1041,7 +1041,7 @@ ALTER TABLE `orders`
 ```
 
 💡 **Lint Warnings**: 1 advisory finding
-1. `customers`: Column `email` in table `customers` uses collation `utf8mb4_bin`; inconsistent across schema (collations in use: `utf8mb4_bin`, `utf8mb4_general_ci`) — comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)
+1. `customers`: Column `email` uses collation `utf8mb4_bin` in table `customers` and a different collation in other tables. Collations in use: `utf8mb4_bin`, `utf8mb4_general_ci`. Comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)
    `customers` and `invoices` use `utf8mb4_bin`; `orders` and `shipments` use `utf8mb4_general_ci`
    *Pick one canonical collation for column `email` across all tables*
 
