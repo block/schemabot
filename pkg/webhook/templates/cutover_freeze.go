@@ -3,6 +3,8 @@ package templates
 import (
 	"fmt"
 	"strings"
+
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // CutoverFreeze says whether a freeze in effect holds an apply's deferred
@@ -12,22 +14,35 @@ import (
 type CutoverFreeze struct {
 	// Held says a freeze in effect would refuse the cutover now.
 	Held bool
-	// OffersOverride says an override can get the cutover through from the
-	// pull request: on its reason, or with a freeze approver team to approve
-	// it. It is the plan comment's test for offering `--override`.
-	OffersOverride bool
+	// OverrideOnReason says the server's override policy lets the cutover
+	// through on its requester's own reason.
+	OverrideOnReason bool
+	// Approvers are the freeze approver teams. Under the approval policy an
+	// override from the pull request needs a member of one to approve it, and
+	// with none configured nobody can override from the pull request.
+	Approvers []string
 }
 
 // writeCutoverFooterAction writes the footer that offers the cutover command.
 // When a freeze holds the cutover, it says so, naming the cutover as cutover
 // does ("this cutover", or "the cutover for `eu`" in a rollout), and the
 // command carries the --override placeholder whenever an override can get it
-// through, as the plan comment's apply command does.
+// through, as the plan comment's apply command does. Under the approval
+// policy the command only asks for the override, so the footer names who
+// approves it and says to run the command again after.
 func writeCutoverFooterAction(sb *strings.Builder, label, cutover, applyID, environment, tenant string, freeze CutoverFreeze) {
 	command := AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", applyID, environment), tenant)
 	switch {
-	case freeze.Held && freeze.OffersOverride:
+	case freeze.Held && freeze.OverrideOnReason:
 		label = fmt.Sprintf("A freeze holds %s. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:", cutover)
+		command += " " + overridePlaceholder
+	case freeze.Held && len(freeze.Approvers) > 0:
+		teams := make([]string, 0, len(freeze.Approvers))
+		for _, team := range freeze.Approvers {
+			teams = append(teams, ui.CodeSpan(team))
+		}
+		label = fmt.Sprintf("A freeze holds %s. Wait for the freeze to end. If the cutover can't wait, run this with your reason to ask for an override. "+
+			"A freeze approver other than you and the PR author, a member of %s, must approve it, and then you run the command again:", cutover, joinWithOr(teams))
 		command += " " + overridePlaceholder
 	case freeze.Held:
 		label = fmt.Sprintf("A freeze holds %s. Once the freeze ends, run:", cutover)

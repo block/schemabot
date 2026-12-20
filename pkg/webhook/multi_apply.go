@@ -58,6 +58,7 @@ func formatApplyStatusComment(apply *storage.Apply, ops []*storage.ApplyOperatio
 		if rendersAsSingleShard(apply, ops, view) {
 			data := buildSingleShardApplyCommentData(apply, ops, tasks, displayByOp, view, tenant)
 			data.StoppedByFreeze = stoppedByFreeze
+			data.CutoverFreeze = cutoverFreeze
 			data.UpdateCadence = updateCadence
 			return templates.RenderApplyStatusComment(data)
 		}

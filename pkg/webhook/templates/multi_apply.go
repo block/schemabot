@@ -488,7 +488,7 @@ func rolloutStopAction(footer ApplyStatusCommentData) (string, string, bool) {
 // rolloutFooterData is the apply-wide comment data the rollout footer renders
 // its commands from. It is not a member section, so its footer actions render.
 func rolloutFooterData(data MultiDeploymentApplyData) ApplyStatusCommentData {
-	footer := ApplyStatusCommentData{State: data.Model.State, ApplyID: data.ApplyID, Environment: data.Environment, Tenant: data.Tenant}
+	footer := ApplyStatusCommentData{State: data.Model.State, ApplyID: data.ApplyID, Environment: data.Environment, Tenant: data.Tenant, CutoverFreeze: data.CutoverFreeze}
 	// The members of one apply change one database, so they share its engine
 	// and its cutover option; the first member with detail speaks for all.
 	// Every member's tables feed the footer, so a table retrying on any target

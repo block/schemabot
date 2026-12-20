@@ -4016,7 +4016,7 @@ func PreviewCommentApplyWaitingForCutoverFrozen() string {
 	}
 	data := sampleApplyData(state.Apply.WaitingForCutover, tables)
 	data.DeferCutover = true
-	data.CutoverFreeze = CutoverFreeze{Held: true, OffersOverride: true}
+	data.CutoverFreeze = CutoverFreeze{Held: true, OverrideOnReason: true}
 	return RenderApplyStatusComment(data)
 }
 

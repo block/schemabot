@@ -23,7 +23,7 @@ func TestCutoverFooterOffersOverrideWhileAFreezeHoldsIt(t *testing.T) {
 
 	assert.Contains(t, render(CutoverFreeze{}),
 		"To proceed with cutover:\n```\nschemabot cutover apply-123 -e production\n```")
-	assert.Contains(t, render(CutoverFreeze{Held: true, OffersOverride: true}),
+	assert.Contains(t, render(CutoverFreeze{Held: true, OverrideOnReason: true}),
 		"A freeze holds this cutover. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:\n"+
 			"```\nschemabot cutover apply-123 -e production --override \"<why it can't wait>\"\n```")
 	noOverride := render(CutoverFreeze{Held: true})
@@ -31,12 +31,25 @@ func TestCutoverFooterOffersOverrideWhileAFreezeHoldsIt(t *testing.T) {
 	assert.NotContains(t, noOverride, "--override")
 }
 
+// Under the approval policy the command only asks for an override, so the
+// footer names who approves it and says to run the command again after, as
+// the plan notice does.
+func TestCutoverFooterNamesTheApproversUnderTheApprovalPolicy(t *testing.T) {
+	data := sampleApplyData(state.Apply.WaitingForCutover, sampleApplyTables())
+	data.ApplyID, data.Environment, data.DeferCutover = "apply-123", "production", true
+	data.CutoverFreeze = CutoverFreeze{Held: true, Approvers: []string{"acme/freeze-approvers", "acme/sre"}}
+	assert.Contains(t, RenderApplyStatusComment(data),
+		"A freeze holds this cutover. Wait for the freeze to end. If the cutover can't wait, run this with your reason to ask for an override. "+
+			"A freeze approver other than you and the PR author, a member of `acme/freeze-approvers` or `acme/sre`, must approve it, and then you run the command again:\n"+
+			"```\nschemabot cutover apply-123 -e production --override \"<why it can't wait>\"\n```")
+}
+
 // A deployment waiting for its deploy command offers the same cutover command,
 // so a freeze that holds it changes that footer the same way.
 func TestDeployFooterOffersOverrideWhileAFreezeHoldsIt(t *testing.T) {
 	data := sampleApplyData(state.Apply.WaitingForDeploy, sampleApplyTables())
 	data.ApplyID, data.Environment = "apply-123", "production"
-	data.CutoverFreeze = CutoverFreeze{Held: true, OffersOverride: true}
+	data.CutoverFreeze = CutoverFreeze{Held: true, OverrideOnReason: true}
 	assert.Contains(t, RenderApplyStatusComment(data),
 		"```\nschemabot cutover apply-123 -e production --override \"<why it can't wait>\"\n```")
 }
@@ -52,7 +65,7 @@ func TestRolloutCutoverFooterOffersOverrideWhileAFreezeHoldsIt(t *testing.T) {
 		ApplyID:       "apply-123",
 		Environment:   "production",
 		Details:       deferredCutoverDetails(),
-		CutoverFreeze: CutoverFreeze{Held: true, OffersOverride: true},
+		CutoverFreeze: CutoverFreeze{Held: true, OverrideOnReason: true},
 	})
 	assert.Contains(t, out, "A freeze holds the cutover for `eu`. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:\n"+
 		"```\nschemabot cutover apply-123 -e production --override \"<why it can't wait>\"\n```")
@@ -71,4 +84,22 @@ func TestRenderInvalidOverrideReasonNamesTheCause(t *testing.T) {
 	tooLong := RenderInvalidOverrideReason(InvalidOverrideReasonData{Action: "apply", Problem: OverrideReasonTooLong, Length: 520, Limit: 500})
 	assert.Equal(t, "The reason after `--override` on `apply` is 520 characters. The limit is 500. Shorten it and run the command again.", tooLong)
 	assert.NotContains(t, tooLong, "quotes", "a quoted reason that is too long needs no quotes")
+}
+
+// A rollout whose every member waits for its deploy command offers the
+// cutover command from its apply-wide footer, so a freeze that holds it
+// changes that footer too.
+func TestRolloutDeployFooterOffersOverrideWhileAFreezeHoldsIt(t *testing.T) {
+	ops := rollingTargets(2)
+	ops[0].State, ops[1].State = state.ApplyOperation.WaitingForDeploy, state.ApplyOperation.WaitingForDeploy
+	staged := func(database string) *ApplyStatusCommentData {
+		return tablesDetail(database, TableProgressData{TableName: "orders", Status: state.Task.WaitingForDeploy})
+	}
+	out := RenderMultiDeploymentApplyComment(MultiDeploymentApplyData{
+		Model: presentation.Derive(ops), ApplyID: "apply-123", Environment: "production",
+		Details:       []*ApplyStatusCommentData{staged("testapp_001"), staged("testapp_002")},
+		CutoverFreeze: CutoverFreeze{Held: true, OverrideOnReason: true},
+	})
+	assert.Contains(t, out, "A freeze holds this cutover. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:\n"+
+		"```\nschemabot cutover apply-123 -e production --override \"<why it can't wait>\"\n```", out)
 }

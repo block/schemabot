@@ -69,10 +69,10 @@ func (h *Handler) cutoverFreezeForApply(ctx context.Context, apply *storage.Appl
 	if !held {
 		return templates.CutoverFreeze{}
 	}
-	notice := templates.PlanFreezeNotice{OverrideOnReason: true} // the default policy
+	freeze := templates.CutoverFreeze{Held: true, OverrideOnReason: true} // the default policy
 	if config, ok := h.serverConfig(); ok {
-		notice.OverrideOnReason = config.Freeze.OverrideOnReason()
-		notice.Approvers = config.Freeze.GitHubTeams
+		freeze.OverrideOnReason = config.Freeze.OverrideOnReason()
+		freeze.Approvers = config.Freeze.GitHubTeams
 	}
-	return templates.CutoverFreeze{Held: true, OffersOverride: notice.OffersOverride()}
+	return freeze
 }
