@@ -3661,25 +3661,37 @@ func writeTargetGroupHeading(sb *strings.Builder, level string, members []string
 
 // writeTargetSchemaNames lists each target of a group beside the schemas it
 // runs the group's plan under, as a table, collapsed when there are too many
-// targets to read inline. The group's DDL is the same on every target, so the
-// comment shows it once and this table says where it runs.
+// rows to read inline. The group's DDL is the same on every target, so the
+// comment shows it once and this table says where it runs. A run of targets
+// whose names and schema names count up together reads as one row of ranges.
 func writeTargetSchemaNames(sb *strings.Builder, members []string, namespaces [][]string) {
 	label := "Schema Name"
 	if slices.ContainsFunc(namespaces, func(ns []string) bool { return len(ns) > 1 }) {
 		label = "Schema Names"
 	}
-	collapsed := len(members) > shardNamesInlineLimit
+	rows := presentation.FoldTargetSchemaRuns(members, namespaces)
+	collapsed := len(rows) > shardNamesInlineLimit
 	if collapsed {
 		fmt.Fprintf(sb, "<details>\n<summary>%s of each target</summary>\n\n", label)
 	}
 	fmt.Fprintf(sb, "| Target | %s |\n|---|---|\n", label)
-	for i, member := range members {
-		fmt.Fprintf(sb, "| %s | %s |\n", inlineCodeCell(member), tableCellText(strings.Join(inlineCodeList(namespaces[i]), ", ")))
+	for _, row := range rows {
+		fmt.Fprintf(sb, "| %s | %s |\n", inlineCodeCell(row.Target), tableCellText(targetSchemaCell(row)))
 	}
 	sb.WriteString("\n")
 	if collapsed {
 		sb.WriteString("</details>\n\n")
 	}
+}
+
+// targetSchemaCell is a row's schemas, saying how many targets share each
+// schema when a run maps several to one.
+func targetSchemaCell(row presentation.TargetSchemaRow) string {
+	cell := strings.Join(inlineCodeList(row.Namespaces), ", ")
+	if row.TargetsPerNamespace > 1 {
+		cell += fmt.Sprintf(", %d targets each", row.TargetsPerNamespace)
+	}
+	return cell
 }
 
 func writeGroupHeading(sb *strings.Builder, noun presentation.Noun, members []string, total int) {

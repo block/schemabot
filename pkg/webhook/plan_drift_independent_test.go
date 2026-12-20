@@ -737,9 +737,8 @@ func TestReviewDriftComment_SameDDLUnderOwnSchemasGroupsOnce(t *testing.T) {
 
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `email`"), "the DDL renders once:\n%s", out)
 	assert.Contains(t, out, "| Target | Schema Name |\n|---|---|\n"+
-		"| `commerce/orders-001` | `orders_1_production` |\n"+
-		"| `commerce/orders-002` | `orders_2_production` |\n"+
-		"| `commerce/orders-003` | `orders_3_production` |\n")
+		"| `commerce/orders-001..003` | `orders_1..3_production` |\n",
+		"targets and schemas numbered in step read as one row of ranges")
 	assert.NotContains(t, out, "Schema Name**: `orders_1_production`", "no label claims one target's schema for all")
 	assert.NotContains(t, out, "#### Schema Name: `orders_1_production`", "no label claims one target's schema for all")
 }
