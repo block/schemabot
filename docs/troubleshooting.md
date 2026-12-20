@@ -63,8 +63,11 @@ Waiting on an operator:
 
 How to read it:
 
-- **Skip the `_aggregate` row.** It sums up the other rows and blocks for as
-  long as any of them does. The per-database rows say what is holding the PR.
+- **An `_aggregate` row marked `aggregate_rollup` needs nothing of its
+  own.** It sums up the other rows and blocks for as long as any of them
+  does, so the per-database rows say what is holding the PR. An `_aggregate`
+  row with any other disposition, such as `guard_blocked`, is a problem with
+  the whole PR: act on it like any other row.
 - **"Nothing is holding the merge gate open"** means SchemaBot is not what
   blocks the PR in that environment. Check the other environment, then the
   repository's other required checks.
