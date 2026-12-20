@@ -126,5 +126,26 @@ func TestFoldTargetSchemaRuns_KeepsRowsWithoutAPattern(t *testing.T) {
 				{Target: "db-005", Namespaces: []string{"db_2_sandbox"}},
 			},
 		},
+		{
+			name:       "a schema that runs on past the end of a run leaves the run",
+			members:    []string{"db-001", "db-002", "db-003", "db-004", "db-005"},
+			namespaces: [][]string{{"db_0_sandbox"}, {"db_0_sandbox"}, {"db_1_sandbox"}, {"db_1_sandbox"}, {"db_1_sandbox"}},
+			want: []TargetSchemaRow{
+				{Target: "db-001", Namespaces: []string{"db_0_sandbox"}},
+				{Target: "db-002", Namespaces: []string{"db_0_sandbox"}},
+				{Target: "db-003..005", Namespaces: []string{"db_1_sandbox"}},
+			},
+		},
+		{
+			name:       "a schema the target above also runs does not start a run",
+			members:    []string{"db-a", "db-010", "db-011", "db-012", "db-013", "db-014", "db-015"},
+			namespaces: [][]string{{"db_1_sandbox"}, {"db_1_sandbox"}, {"db_1_sandbox"}, {"db_2_sandbox"}, {"db_2_sandbox"}, {"db_3_sandbox"}, {"db_3_sandbox"}},
+			want: []TargetSchemaRow{
+				{Target: "db-a", Namespaces: []string{"db_1_sandbox"}},
+				{Target: "db-010", Namespaces: []string{"db_1_sandbox"}},
+				{Target: "db-011", Namespaces: []string{"db_1_sandbox"}},
+				{Target: "db-012..015", Namespaces: []string{"db_2..3_sandbox"}, TargetsPerNamespace: 2},
+			},
+		},
 	})
 }

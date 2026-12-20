@@ -2,6 +2,7 @@ package presentation
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -35,7 +36,11 @@ const minTargetRun = 3
 func FoldTargetSchemaRuns(members []string, namespaces [][]string) []TargetSchemaRow {
 	rows := make([]TargetSchemaRow, 0, len(members))
 	for i := 0; i < len(members); {
-		run, perNamespace := targetSchemaRun(members[i:], namespaces[i:])
+		var before []string
+		if i > 0 {
+			before = namespaces[i-1]
+		}
+		run, perNamespace := targetSchemaRun(members[i:], namespaces[i:], before)
 		if run < minTargetRun {
 			rows = append(rows, TargetSchemaRow{Target: members[i], Namespaces: namespaces[i]})
 			i++
@@ -49,13 +54,22 @@ func FoldTargetSchemaRuns(members []string, namespaces [][]string) []TargetSchem
 
 // targetSchemaRun is how many leading targets form one run, and how many of
 // them share each schema. The targets' numbers go up by one, and each schema
-// number by one every perNamespace targets. A run covers whole schemas, so a
-// schema's targets are never split across rows.
-func targetSchemaRun(members []string, namespaces [][]string) (run, perNamespace int) {
+// number by one every perNamespace targets. before holds the schemas of the
+// target listed just above, if any. A run covers whole schemas, so a schema's
+// targets are never split across rows: a run starts on a schema the target
+// above does not run, and ends on one the target below does not run.
+func targetSchemaRun(members []string, namespaces [][]string, before []string) (run, perNamespace int) {
 	target, schema, ok := runStart(members[0], namespaces[0])
-	if !ok {
+	if !ok || slices.Contains(before, namespaces[0][0]) {
 		return 1, 0
 	}
+	run, perNamespace = growRun(target, schema, members, namespaces)
+	return trimToWholeSchemas(namespaces, run, perNamespace)
+}
+
+// growRun extends a run while each target's name and schema keep the
+// pattern. perNamespace stays zero while every target runs the first schema.
+func growRun(target, schema numbered, members []string, namespaces [][]string) (run, perNamespace int) {
 	run = 1
 	for ; run < len(members) && len(namespaces[run]) == 1; run++ {
 		if members[run] != target.at(target.n+run) {
@@ -67,10 +81,21 @@ func targetSchemaRun(members []string, namespaces [][]string) (run, perNamespace
 		}
 		perNamespace = step
 	}
+	return run, perNamespace
+}
+
+// trimToWholeSchemas cuts a run back to the schemas it covers in full. It
+// drops a part-covered last schema, and also the last whole one when the
+// target after the run runs it too.
+func trimToWholeSchemas(namespaces [][]string, run, perNamespace int) (int, int) {
 	if perNamespace == 0 {
-		return run, run
+		perNamespace = run
 	}
-	return run - run%perNamespace, perNamespace
+	run -= run % perNamespace
+	if run < len(namespaces) && slices.Contains(namespaces[run], namespaces[run-1][0]) {
+		run -= perNamespace
+	}
+	return run, perNamespace
 }
 
 // runStart splits a target's name and its one schema's name around their
