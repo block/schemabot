@@ -29,7 +29,7 @@ func TestPlanShapes_ReplayMatchesWebhookAndListsEachFindingOnce(t *testing.T) {
 		},
 		"storefront": {charset(1, "carts", "", "gift_note")},
 		"quotes": {"1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` " +
-			"on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` should be made invisible"},
+			"on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` on columns (`quote_id`) should be made invisible"},
 		"rewards": {charset(1, "reward_tiers", "", "user_agent")},
 	}
 	shapes := PlanShapes()

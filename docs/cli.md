@@ -1171,7 +1171,7 @@ The following changes will be applied to rollback:
     ALTER TABLE `orders`
         DROP INDEX `idx_status`;
 ⛔ Apply blocked: 1 unsafe change(s) detected
-  1. orders: Index "idx_status" should be made invisible before dropping to ensure it's not needed
+  1. orders: Index "idx_status" on columns ("status") should be made invisible before dropping to ensure it's not needed
 
 🚨 To proceed with these destructive changes, re-run with --allow-unsafe:
 
@@ -1199,7 +1199,7 @@ The following changes will be applied to rollback:
 🚨 Unsafe Changes (--allow-unsafe enabled)
 
 The following unsafe changes will be applied:
-  1. orders: Index "idx_status" should be made invisible before dropping to ensure it's not needed
+  1. orders: Index "idx_status" on columns ("status") should be made invisible before dropping to ensure it's not needed
 
 Do you want to apply this rollback? Only 'yes' will be accepted: no
 Rollback cancelled.
