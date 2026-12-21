@@ -2537,6 +2537,7 @@ func RecordSymlinkModesUnread(ctx context.Context, repo string, paths int) {
 }
 
 var knownStatusCheckOperations = map[string]bool{
+	"auto_plan_author_gate":                true,
 	"plan_check_recorded":                  true,
 	"apply_started":                        true,
 	"apply_finished":                       true,

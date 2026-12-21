@@ -916,6 +916,14 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 			logFields...)
 		return
 	}
+	if !autoPlanAuthorTrusted(prInfo) {
+		// The new head is a commit no one the repository trusts has asked to
+		// plan. The row recorded for the apply's commit keeps the aggregate
+		// blocking until a maintainer comments `schemabot plan` (AZ-15).
+		h.logger.Warn("no re-plan after terminal apply: the PR comes from a fork whose author is not an owner, member, or collaborator of the repository",
+			append(logFields, "author", prInfo.User, "author_association", prInfo.AuthorAssociation, "head_repo", prInfo.HeadRepo)...)
+		return
+	}
 	release, claimed := h.claimTerminalReplan(terminalReplanKey{
 		repo: a.Repository, pr: a.PullRequest, database: a.Database, headSHA: prInfo.HeadSHA,
 	})

@@ -1182,6 +1182,7 @@ func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
 	// PR info
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("abc123"),
@@ -1310,6 +1311,7 @@ func TestE2EGitHubUnavailableDuringConfigDiscoveryPublishesFailingAggregates(t *
 	// can safely publish failing aggregate checks against that SHA.
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("abc123"),
@@ -1397,6 +1399,7 @@ func TestE2EPRFileCapPublishesFailingAggregatesNamingTheCap(t *testing.T) {
 			// can publish the failing aggregates against that SHA.
 			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 				_ = json.NewEncoder(w).Encode(gh.PullRequest{
+					AuthorAssociation: new("MEMBER"),
 					Head: &gh.PullRequestBranch{
 						Ref: new("feature-branch"),
 						SHA: new("abc123"),
@@ -1669,9 +1672,10 @@ func TestE2EMultiAppAutoPlan(t *testing.T) {
 	// PR info
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 

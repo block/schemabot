@@ -97,7 +97,7 @@ func newSchemaCapTestFixture(t *testing.T, configs, local int, policy api.PRSche
 		if f.labels.Load() {
 			labels = fmt.Sprintf(`[{"name":%q}]`, schemaCapTestLabel)
 		}
-		_, _ = fmt.Fprintf(w, `{"state":"open","user":{"login":"author"},"head":{"sha":%q},"base":{"ref":%q,"sha":"base","repo":{"default_branch":"main"}},"labels":%s}`,
+		_, _ = fmt.Fprintf(w, `{"state":"open","user":{"login":"author"},"author_association":"MEMBER","head":{"sha":%q},"base":{"ref":%q,"sha":"base","repo":{"default_branch":"main"}},"labels":%s}`,
 			f.head.Load(), f.base.Load(), labels)
 	})
 	mux.HandleFunc("GET "+repoPath+"/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {

@@ -656,6 +656,12 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 			changedFiles:      len(files),
 		}, nil
 	}
+	if len(configs) > 0 && !autoPlanAuthorTrusted(fresh) {
+		if err := h.holdAutoPlanForUntrustedAuthor(ctx, client, repo, pr, headSHA, fresh, configs, source, deliveryID); err != nil {
+			return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, err
+		}
+		return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, nil
+	}
 	var admission prSchemaAdmission
 	if policy.Limit > 0 {
 		if policy.Observe {

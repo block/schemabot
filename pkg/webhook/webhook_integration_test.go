@@ -459,6 +459,12 @@ type planFlowResult struct {
 	// differs from the base it would be published on.
 	BaseRef atomic.Pointer[string]
 
+	// ForkAuthorAssociation, when set, serves /pulls/1 as a PR from a fork
+	// whose author GitHub relates to the repository this way, such as
+	// "CONTRIBUTOR" or "MEMBER". Nil (the default) serves a PR whose head
+	// branch lives in the repository it targets.
+	ForkAuthorAssociation atomic.Pointer[string]
+
 	// PRMerged marks the PR served by /pulls/1 as merged. GitHub reports a
 	// merged PR with state "closed" and merged true, so tests exercising the
 	// merged-PR rejection copy set this together with PRState "closed".
@@ -937,17 +943,23 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 		if override := result.BaseRef.Load(); override != nil {
 			baseRef = *override
 		}
+		headRepo, association := "octocat/hello-world", "MEMBER"
+		if fork := result.ForkAuthorAssociation.Load(); fork != nil {
+			headRepo, association = "stranger/hello-world", *fork
+		}
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State:  &prState,
-			Merged: &merged,
+			State:             &prState,
+			Merged:            &merged,
+			AuthorAssociation: &association,
 			Head: &gh.PullRequestBranch{
-				Ref: new("feature-branch"),
-				SHA: &sha,
+				Ref:  new("feature-branch"),
+				SHA:  &sha,
+				Repo: &gh.Repository{FullName: &headRepo},
 			},
 			Base: &gh.PullRequestBranch{
 				Ref:  &baseRef,
 				SHA:  new("def456"),
-				Repo: &gh.Repository{DefaultBranch: new("main")},
+				Repo: &gh.Repository{DefaultBranch: new("main"), FullName: new("octocat/hello-world")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})

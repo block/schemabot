@@ -281,6 +281,15 @@ var schemaChangedReplanDeferredBlock = checkBlockReason{
 	message:        "This database's live schema changed after the plan. Re-run this check or push a commit to re-plan it against the new schema.",
 }
 
+// untrustedForkReplanDeferredBlock is the merge gate's block on a sibling PR
+// from a fork whose author the repository does not trust. The live schema
+// changed under the PR's plan, and SchemaBot does not re-plan such a PR on its
+// own (AZ-15), so only a maintainer's `schemabot plan` releases it.
+var untrustedForkReplanDeferredBlock = checkBlockReason{
+	blockingReason: checkstate.BlockSchemaChangedReplanDeferred,
+	message:        "This database's live schema changed after the plan. Comment `schemabot plan` to re-plan this PR against the new schema.",
+}
+
 // namespacePlacementRefusedBlock is used when an environment's plan was refused
 // for a reason its namespace placement owns (planRefusedByNamespacePlacement):
 // its targets entries and the schema files disagree on where a namespace lives,
