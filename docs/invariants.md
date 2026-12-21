@@ -745,8 +745,9 @@ skipping the walk from a vacated path only where it sits outside every directory
 configuration names for the repository, since no config there is one this server manages, with
 the narrowing to what a PR proposes keeping every vacated schema or config path the default branch
 still holds (`PRFilesProposedAgainstDefaultBranch` in `pkg/github/client.go`);
-required-check and environment-ordering gates (`pkg/webhook/apply_gating.go`,
-`pkg/webhook/check_prior_env.go`); an environment that could not plan, whether planned alone,
+required-check and environment-ordering gates (`JudgePRChecks` in `pkg/api/pr_checks.go`,
+called from `pkg/webhook/apply_gating.go`, and `pkg/webhook/check_prior_env.go`); an environment
+that could not plan, whether planned alone,
 alongside environments that also failed, or while another of the same plan did, stored as a
 failing check that replaces its earlier passing one, or, when that row cannot be stored, a
 failing aggregate carrying a block no fold replaces (`storePlanFailedCheck` in

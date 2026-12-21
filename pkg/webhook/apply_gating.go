@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/api"
-	"github.com/block/schemabot/pkg/checkstate"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -214,36 +213,6 @@ func isAggregateCheckName(name, aggregateBase string) bool {
 	return strings.HasPrefix(name, aggregateBase+" (") && strings.HasSuffix(name, ")")
 }
 
-// filterNonPassingNonSchemaBotChecks returns completed checks that block apply,
-// excluding checks created by trusted SchemaBot GitHub Apps. A completed check
-// is ignored only when its conclusion is "success", "neutral", or "skipped";
-// every other conclusion (such as "failure", "timed_out", "cancelled",
-// "action_required", "stale", or "startup_failure") blocks apply, so
-// unrecognized conclusions fail closed.
-func filterNonPassingNonSchemaBotChecks(statuses []ghclient.PRCheckStatus, config *api.ServerConfig) []templates.BlockingCheck {
-	var notPassing []templates.BlockingCheck
-	filterRequiredChecks := statusesContainRequiredCheck(statuses, config)
-	for _, s := range statuses {
-		if s.IsSchemaBot {
-			continue
-		}
-		if filterRequiredChecks && !config.IsCheckRequired(s.Name) {
-			continue
-		}
-		if !checkHasFinished(s.Status) {
-			continue
-		}
-		if checkstate.ConclusionClearsGate(s.Conclusion) {
-			continue
-		}
-		notPassing = append(notPassing, templates.BlockingCheck{
-			Name:  s.Name,
-			State: s.Conclusion,
-		})
-	}
-	return notPassing
-}
-
 // enforcePassingChecks verifies that all non-SchemaBot PR checks are passing.
 // Returns blocked=true when the checks gate blocks on the merits (caller
 // should return); blocks on both non-passing completed checks and in-progress
@@ -295,42 +264,64 @@ func (h *Handler) enforcePassingChecks(ctx context.Context, client *ghclient.Ins
 		return false, fmt.Errorf("checks gate read PR check statuses %s#%d: %w", repo, pr, err)
 	}
 
-	notPassing := filterNonPassingNonSchemaBotChecks(statuses, config)
-	inProgress := filterInProgressNonSchemaBotChecks(statuses, config)
-	notReported := missingRequiredChecks(statuses, config)
-	h.flagUntrustedAggregateNamedChecks(ctx, statuses, config, repo, pr, headSHA, environment)
+	checks := prChecksOf(statuses)
+	verdict := config.JudgePRChecks(checks)
+	h.flagUntrustedAggregateNamedChecks(ctx, checks, config, verdict.Narrowed, repo, pr, headSHA, environment)
 
-	if len(notPassing) > 0 {
+	if len(verdict.Failing) > 0 {
 		h.logger.Info("apply blocked by non-passing PR checks",
 			"repo", repo, "pr", pr, "environment", environment,
-			"not_passing_count", len(notPassing))
+			"not_passing_count", len(verdict.Failing))
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByNonPassingChecks(environment, notPassing))
+			templates.RenderApplyBlockedByNonPassingChecks(environment, blockingChecks(verdict.Failing, func(c api.PRCheck) string { return c.Conclusion })))
 		return true, nil
 	}
 
-	if len(inProgress) > 0 || len(notReported) > 0 {
+	if len(verdict.Unfinished) > 0 || len(verdict.NotReported) > 0 {
 		h.logger.Info("apply blocked: PR checks have not finished verifying this commit",
 			"repo", repo, "pr", pr, "environment", environment,
-			"in_progress_count", len(inProgress),
-			"missing_required_count", len(notReported),
-			"missing_required_checks", blockingCheckNames(notReported))
+			"in_progress_count", len(verdict.Unfinished),
+			"missing_required_count", len(verdict.NotReported),
+			"missing_required_checks", verdict.NotReported)
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByInProgressChecks(environment, inProgress, notReported))
+			templates.RenderApplyBlockedByInProgressChecks(environment,
+				blockingChecks(verdict.Unfinished, func(c api.PRCheck) string { return c.Status }),
+				notReportedChecks(verdict.NotReported)))
 		return true, nil
 	}
 
 	return false, nil
 }
 
-// blockingCheckNames extracts the check names from a slice of blocking checks
-// so triage logs can name the checks rather than only count them.
-func blockingCheckNames(checks []templates.BlockingCheck) []string {
-	names := make([]string, 0, len(checks))
-	for _, c := range checks {
-		names = append(names, c.Name)
+// prChecksOf converts the check statuses GitHub reports into the code
+// host-neutral form the apply gate judges.
+func prChecksOf(statuses []ghclient.PRCheckStatus) []api.PRCheck {
+	checks := make([]api.PRCheck, 0, len(statuses))
+	for _, s := range statuses {
+		checks = append(checks, api.PRCheck{Name: s.Name, Status: s.Status, Conclusion: s.Conclusion, App: s.AppSlug, FromSchemaBot: s.IsSchemaBot})
 	}
-	return names
+	return checks
+}
+
+// blockingChecks renders checks for the refusal comment, showing each one's
+// state as state reads it.
+func blockingChecks(checks []api.PRCheck, state func(api.PRCheck) string) []templates.BlockingCheck {
+	rendered := make([]templates.BlockingCheck, 0, len(checks))
+	for _, c := range checks {
+		rendered = append(rendered, templates.BlockingCheck{Name: c.Name, State: state(c)})
+	}
+	return rendered
+}
+
+// notReportedChecks renders required checks GitHub has not reported on the
+// commit. The comment lists them with the in-progress checks: GitHub knows
+// the check is owed but has not delivered a result, so apply must wait.
+func notReportedChecks(names []string) []templates.BlockingCheck {
+	rendered := make([]templates.BlockingCheck, 0, len(names))
+	for _, name := range names {
+		rendered = append(rendered, templates.BlockingCheck{Name: name, State: "not reported"})
+	}
+	return rendered
 }
 
 func checkStatusReadLooksPermissionDenied(err error) bool {
@@ -360,106 +351,26 @@ func (h *Handler) githubAppDisplayNameForRepo(repo string, client *ghclient.Inst
 // The log states the check's actual gating impact: it is treated as ordinary
 // external CI, but when required_checks narrowing is active a non-required
 // check does not block.
-func (h *Handler) flagUntrustedAggregateNamedChecks(ctx context.Context, statuses []ghclient.PRCheckStatus, config *api.ServerConfig, repo string, pr int, headSHA, environment string) {
+func (h *Handler) flagUntrustedAggregateNamedChecks(ctx context.Context, checks []api.PRCheck, config *api.ServerConfig, narrowed bool, repo string, pr int, headSHA, environment string) {
 	aggregateBase := h.aggregateCheckNameForRepo(repo)
-	filterRequiredChecks := statusesContainRequiredCheck(statuses, config)
-	for _, s := range statuses {
-		if s.IsSchemaBot {
+	for _, s := range checks {
+		if s.FromSchemaBot {
 			continue
 		}
 		if !isAggregateCheckName(s.Name, aggregateBase) {
 			continue
 		}
-		if filterRequiredChecks && !config.IsCheckRequired(s.Name) {
+		if narrowed && !config.IsCheckRequired(s.Name) {
 			h.logger.Warn("aggregate-named check from untrusted GitHub App is present; required_checks narrowing keeps it from gating applies, but it may be impersonating SchemaBot",
 				"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
-				"check_name", s.Name, "app_slug", s.AppSlug,
+				"check_name", s.Name, "app_slug", s.App,
 				"check_status", s.Status, "check_conclusion", s.Conclusion)
 		} else {
 			h.logger.Warn("aggregate-named check from untrusted GitHub App is treated as external CI and will block applies unless passing",
 				"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
-				"check_name", s.Name, "app_slug", s.AppSlug,
+				"check_name", s.Name, "app_slug", s.App,
 				"check_status", s.Status, "check_conclusion", s.Conclusion)
 		}
-		metrics.RecordUntrustedAggregateNamedCheck(ctx, repo, environment, s.AppSlug, metrics.CheckTrustGatePassingChecks)
+		metrics.RecordUntrustedAggregateNamedCheck(ctx, repo, environment, s.App, metrics.CheckTrustGatePassingChecks)
 	}
-}
-
-// checkHasFinished reports whether a check has reached its final state. Only
-// "completed" counts: every other status ("in_progress", "queued", "pending",
-// "waiting", "requested", or one GitHub adds later) means the check has not
-// concluded, so an unrecognized status blocks apply instead of passing it.
-func checkHasFinished(status string) bool {
-	return status == "completed"
-}
-
-// filterInProgressNonSchemaBotChecks returns checks that have not finished,
-// excluding checks created by trusted SchemaBot GitHub Apps.
-func filterInProgressNonSchemaBotChecks(statuses []ghclient.PRCheckStatus, config *api.ServerConfig) []templates.BlockingCheck {
-	var inProgress []templates.BlockingCheck
-	filterRequiredChecks := statusesContainRequiredCheck(statuses, config)
-	for _, s := range statuses {
-		if s.IsSchemaBot {
-			continue
-		}
-		if filterRequiredChecks && !config.IsCheckRequired(s.Name) {
-			continue
-		}
-		if checkHasFinished(s.Status) {
-			continue
-		}
-		inProgress = append(inProgress, templates.BlockingCheck{
-			Name:  s.Name,
-			State: s.Status,
-		})
-	}
-	return inProgress
-}
-
-// missingRequiredStateNotReported is the State surfaced for a configured
-// required check that GitHub has not yet reported on the PR commit. It mirrors
-// how a legacy commit status in the EXPECTED state maps to in_progress: GitHub
-// knows the check is owed but has not delivered a result, so apply must wait.
-const missingRequiredStateNotReported = "not reported"
-
-// missingRequiredChecks returns the configured required checks that GitHub has
-// not reported on the commit, by name regardless of which app owns the status.
-// An absent required check is treated as a blocking in-progress check so the
-// apply gate fails closed: a required check that has not reported must never
-// let an apply through. Returns nil when no required checks are configured,
-// since the gate then has no named checks to demand.
-func missingRequiredChecks(statuses []ghclient.PRCheckStatus, config *api.ServerConfig) []templates.BlockingCheck {
-	if config == nil || len(config.RequiredChecks) == 0 {
-		return nil
-	}
-	reported := make(map[string]struct{}, len(statuses))
-	for _, s := range statuses {
-		reported[s.Name] = struct{}{}
-	}
-	var missing []templates.BlockingCheck
-	for _, name := range config.RequiredChecks {
-		if _, ok := reported[name]; ok {
-			continue
-		}
-		missing = append(missing, templates.BlockingCheck{
-			Name:  name,
-			State: missingRequiredStateNotReported,
-		})
-	}
-	return missing
-}
-
-func statusesContainRequiredCheck(statuses []ghclient.PRCheckStatus, config *api.ServerConfig) bool {
-	if config == nil || len(config.RequiredChecks) == 0 {
-		return false
-	}
-	for _, s := range statuses {
-		if s.IsSchemaBot {
-			continue
-		}
-		if config.IsCheckRequired(s.Name) {
-			return true
-		}
-	}
-	return false
 }
