@@ -1654,7 +1654,7 @@ func (h *Handler) postFailingAggregateTargetsWithBlock(ctx context.Context, clie
 				existing.ErrorMessage == errorMessage && existing.CheckRunID != 0 {
 				continue
 			}
-		} else {
+		} else if !block.summaryIsSafeMarkup {
 			summary = sanitizeCheckRunErrorSummary(summary)
 		}
 

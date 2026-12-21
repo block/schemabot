@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path"
 	"slices"
@@ -18,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -102,11 +101,7 @@ func newSharedSchemaHarness(t *testing.T, unshardedConfig string, extraFiles map
 	}, logger)
 	t.Cleanup(func() { _ = svc.Close() })
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	configs := map[string]string{
 		"schema/shop/schemabot.yaml":         unshardedConfig,

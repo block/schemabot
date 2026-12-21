@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/metrics"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 )
 
 // PRSchemaEvents is the current label action and latest retarget or history

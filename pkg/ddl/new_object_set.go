@@ -145,10 +145,10 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 			return NewObjectSet{}, fmt.Errorf("classify statement %d of %d in a set of new objects: %w", i+1, len(statements), err)
 		}
 		if !newObjectSetStatement(stmtType) {
-			return NewObjectSet{}, fmt.Errorf("statement %d is %s; a set of new objects holds only CREATE TYPE, CREATE TABLE, CREATE INDEX and ALTER TABLE statements", i+1, stmtType)
+			return NewObjectSet{}, fmt.Errorf("statement %d is %s. A set of new objects holds only CREATE TYPE, CREATE TABLE, CREATE INDEX and ALTER TABLE statements", i+1, stmtType)
 		}
 		if len(set.Alters) > 0 && stmtType != StatementAlterTable {
-			return NewObjectSet{}, fmt.Errorf("statement %d is %s after an ALTER TABLE; a set of new objects alters live tables last", i+1, stmtType)
+			return NewObjectSet{}, fmt.Errorf("statement %d is %s after an ALTER TABLE. A set of new objects alters live tables last", i+1, stmtType)
 		}
 		target, err := createSetRelation(p, stmt, "")
 		if err != nil {
@@ -157,12 +157,12 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 		if i == 0 {
 			set.Schema = target.Schema
 		} else if target.Schema != set.Schema {
-			return NewObjectSet{}, fmt.Errorf("statement %d names schema %q while statement 1 names %q; every object of a set is created in one schema, qualified the same way", i+1, target.Schema, set.Schema)
+			return NewObjectSet{}, fmt.Errorf("statement %d names schema %q while statement 1 names %q. Every object of a set is created in one schema, qualified the same way", i+1, target.Schema, set.Schema)
 		}
 		switch stmtType {
 		case StatementCreateType:
 			if len(set.Tables) > 0 {
-				return NewObjectSet{}, fmt.Errorf("statement %d creates type %s after a table; a set of new objects creates its types first", i+1, target)
+				return NewObjectSet{}, fmt.Errorf("statement %d creates type %s after a table. A set of new objects creates its types first", i+1, target)
 			}
 			if names[target.Name] {
 				return NewObjectSet{}, fmt.Errorf("statement %d creates %s, a name the set already creates", i+1, target)
@@ -178,14 +178,14 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 			set.Tables = append(set.Tables, target.Name)
 		case StatementCreateIndex:
 			if len(set.Tables) == 0 {
-				return NewObjectSet{}, fmt.Errorf("statement %d creates an index on %s before any table; each index follows its own table", i+1, target)
+				return NewObjectSet{}, fmt.Errorf("statement %d creates an index on %s before any table. Each index follows its own table", i+1, target)
 			}
 			if target != table {
-				return NewObjectSet{}, fmt.Errorf("statement %d creates an index on %s, not on %s, the table before it; each index follows its own table", i+1, target, table)
+				return NewObjectSet{}, fmt.Errorf("statement %d creates an index on %s, not on %s, the table before it. Each index follows its own table", i+1, target, table)
 			}
 		case StatementAlterTable:
 			if names[target.Name] {
-				return NewObjectSet{}, fmt.Errorf("statement %d alters %s, which the set creates; a set alters only live tables", i+1, target)
+				return NewObjectSet{}, fmt.Errorf("statement %d alters %s, which the set creates. A set alters only live tables", i+1, target)
 			}
 			set.Alters = append(set.Alters, target.Name)
 		}
@@ -198,7 +198,7 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 		return NewObjectSet{}, fmt.Errorf("a set of new objects creates at least one table or alters a live table")
 	}
 	if len(set.Types) == 0 && len(set.Tables) < 2 {
-		return NewObjectSet{}, fmt.Errorf("a set of new objects creates an enum type or a second table, and this creates one table and no type; one table and its indexes is a create set")
+		return NewObjectSet{}, fmt.Errorf("a set of new objects creates an enum type or a second table, and this creates one table and no type. One table and its indexes is a create set")
 	}
 	return set, nil
 }

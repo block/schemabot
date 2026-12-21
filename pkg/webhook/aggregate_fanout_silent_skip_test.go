@@ -203,7 +203,7 @@ func serveSchemaConfigs(t *testing.T, mux *http.ServeMux, configs ...schemaConfi
 // error.
 func TestUnscopedApplyOnUnregisteredDatabase(t *testing.T) {
 	apply := func(h *Handler, tenant string) {
-		h.handleApplyCommand("octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply, Tenant: tenant})
+		_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply, Tenant: tenant})
 	}
 
 	t.Run("leader answers for a database it has not registered", func(t *testing.T) {
@@ -215,7 +215,7 @@ func TestUnscopedApplyOnUnregisteredDatabase(t *testing.T) {
 		body := requireComment(t, comments, "database-not-registered apply error")
 		assert.Contains(t, body, "Database Not Registered")
 		assert.Contains(t, body, "**Database**: `orders` | **Schema directory**: `.` | **Environment**: `staging`")
-		assert.Contains(t, body, "ask whoever runs SchemaBot to register it with this schema directory")
+		assert.Contains(t, body, "register it with this schema directory in the server config")
 	})
 
 	t.Run("leader with an allowlist answers for a database it has not registered", func(t *testing.T) {
@@ -736,11 +736,11 @@ func TestDatabaseScopedApplyDatabaseNotFoundParticipantDefersToLeader(t *testing
 		run  func(*Handler)
 	}{
 		{"apply", func(h *Handler) {
-			h.handleApplyCommand("octocat/hello-world", 1, "staging", "orders", 12345, "hubot",
+			_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "orders", 12345, "hubot",
 				CommandResult{Action: action.Apply})
 		}},
 		{"apply-confirm", func(h *Handler) {
-			h.handleApplyConfirmCommand("octocat/hello-world", 1, "staging", "orders", 12345, "hubot",
+			_, _ = h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "orders", 12345, "hubot",
 				CommandResult{Action: action.ApplyConfirm})
 		}},
 	}
@@ -785,7 +785,7 @@ func TestUnscopedRollbackUnknownApplyStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("unscoped rollback on aggregate repo stays silent", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", rollbackResult(""))
+		_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", rollbackResult(""))
 
 		assert.Empty(t, comments, "deployment without the apply must not post Apply Not Found on an unscoped fan-out rollback")
 	})
@@ -793,7 +793,7 @@ func TestUnscopedRollbackUnknownApplyStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("tenant-scoped rollback still posts apply not found", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", rollbackResult("tenant-b"))
+		_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", rollbackResult("tenant-b"))
 
 		body := requireComment(t, comments, "apply-not-found rollback comment")
 		assert.Contains(t, body, "Apply Not Found")
@@ -803,7 +803,7 @@ func TestUnscopedRollbackUnknownApplyStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("non-aggregate repo still posts apply not found", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, nonAggregateConfig())
 
-		h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", rollbackResult(""))
+		_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", rollbackResult(""))
 
 		body := requireComment(t, comments, "apply-not-found rollback comment")
 		assert.Contains(t, body, "Apply Not Found")
@@ -821,7 +821,7 @@ func TestUnscopedRollbackConfirmNoLockStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("unscoped rollback-confirm on aggregate repo stays silent", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
+		_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
 
 		assert.Empty(t, comments, "deployment without a pending rollback must not post No Lock Found on an unscoped fan-out rollback-confirm")
 	})
@@ -829,7 +829,7 @@ func TestUnscopedRollbackConfirmNoLockStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("tenant-scoped rollback-confirm still posts no lock found", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm, Tenant: "tenant-b"})
+		_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm, Tenant: "tenant-b"})
 
 		body := requireComment(t, comments, "no-lock rollback-confirm comment")
 		assert.Contains(t, body, "No Lock Found")
@@ -839,7 +839,7 @@ func TestUnscopedRollbackConfirmNoLockStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("non-aggregate repo still posts no lock found", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, nonAggregateConfig())
 
-		h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
+		_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot", CommandResult{Action: action.RollbackConfirm})
 
 		body := requireComment(t, comments, "no-lock rollback-confirm comment")
 		assert.Contains(t, body, "No Lock Found")
@@ -860,7 +860,7 @@ func TestUnscopedUnlockNoLocksStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("unscoped unlock on aggregate repo stays silent", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleUnlockCommand("octocat/hello-world", 1, 12345, "hubot", unlockResult(""))
+		_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "hubot", unlockResult(""))
 
 		assert.Empty(t, comments, "deployment without locks must not post No Locks Found on an unscoped fan-out unlock")
 	})
@@ -868,7 +868,7 @@ func TestUnscopedUnlockNoLocksStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("unscoped unlock on participant deployment stays silent", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateParticipantConfig())
 
-		h.handleUnlockCommand("octocat/hello-world", 1, 12345, "hubot", unlockResult(""))
+		_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "hubot", unlockResult(""))
 
 		assert.Empty(t, comments, "a participant without locks must not post No Locks Found on an unscoped fan-out unlock")
 	})
@@ -876,7 +876,7 @@ func TestUnscopedUnlockNoLocksStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("tenant-scoped unlock still posts no locks found", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleUnlockCommand("octocat/hello-world", 1, 12345, "hubot", unlockResult("tenant-b"))
+		_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "hubot", unlockResult("tenant-b"))
 
 		body := requireComment(t, comments, "no-locks unlock comment")
 		assert.Contains(t, body, "No Locks Found")
@@ -885,7 +885,7 @@ func TestUnscopedUnlockNoLocksStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("non-aggregate repo still posts no locks found", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, nonAggregateConfig())
 
-		h.handleUnlockCommand("octocat/hello-world", 1, 12345, "hubot", unlockResult(""))
+		_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "hubot", unlockResult(""))
 
 		body := requireComment(t, comments, "no-locks unlock comment")
 		assert.Contains(t, body, "No Locks Found")
@@ -906,7 +906,7 @@ func TestUnscopedControlUnknownApplyStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("unscoped stop on aggregate repo stays silent", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleStopCommand("octocat/hello-world", 1, 12345, "hubot", stopResult(""))
+		_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", stopResult(""))
 
 		assert.Empty(t, comments, "deployment without the apply must not post Apply not found on an unscoped fan-out control command")
 	})
@@ -914,7 +914,7 @@ func TestUnscopedControlUnknownApplyStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("unscoped stop on participant deployment stays silent", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateParticipantConfig())
 
-		h.handleStopCommand("octocat/hello-world", 1, 12345, "hubot", stopResult(""))
+		_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", stopResult(""))
 
 		assert.Empty(t, comments, "a participant without the apply must not post Apply not found on an unscoped fan-out control command")
 	})
@@ -922,7 +922,7 @@ func TestUnscopedControlUnknownApplyStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("tenant-scoped stop still posts apply not found", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleStopCommand("octocat/hello-world", 1, 12345, "hubot", stopResult("tenant-b"))
+		_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", stopResult("tenant-b"))
 
 		body := requireComment(t, comments, "apply-not-found control comment")
 		assert.Contains(t, body, "Apply not found")
@@ -932,7 +932,7 @@ func TestUnscopedControlUnknownApplyStaysSilentOnAggregateRepo(t *testing.T) {
 	t.Run("non-aggregate repo still posts apply not found", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, nonAggregateConfig())
 
-		h.handleStopCommand("octocat/hello-world", 1, 12345, "hubot", stopResult(""))
+		_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", stopResult(""))
 
 		body := requireComment(t, comments, "apply-not-found control comment")
 		assert.Contains(t, body, "Apply not found")
@@ -952,7 +952,7 @@ func TestControlMissingApplyIDDefersToLeader(t *testing.T) {
 	t.Run("participant stays silent on the unscoped usage error", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateParticipantConfig())
 
-		h.handleStopCommand("octocat/hello-world", 1, 12345, "hubot", missingID(""))
+		_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", missingID(""))
 
 		assert.Empty(t, comments, "a participant must defer the missing-apply-id reply to the leader")
 	})
@@ -960,7 +960,7 @@ func TestControlMissingApplyIDDefersToLeader(t *testing.T) {
 	t.Run("leader posts the usage error once", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleStopCommand("octocat/hello-world", 1, 12345, "hubot", missingID(""))
+		_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", missingID(""))
 
 		body := requireComment(t, comments, "missing-apply-id control comment")
 		assert.Contains(t, body, "Missing Apply ID")
@@ -970,7 +970,7 @@ func TestControlMissingApplyIDDefersToLeader(t *testing.T) {
 	t.Run("tenant-scoped command gets the usage error from the addressee", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateParticipantConfig())
 
-		h.handleStopCommand("octocat/hello-world", 1, 12345, "hubot", missingID("tenant-b"))
+		_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", missingID("tenant-b"))
 
 		body := requireComment(t, comments, "missing-apply-id control comment")
 		assert.Contains(t, body, "Missing Apply ID")
@@ -989,7 +989,7 @@ func TestRollbackMissingApplyIDDefersToLeader(t *testing.T) {
 	t.Run("participant stays silent on the unscoped usage error", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateParticipantConfig())
 
-		h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", missingID(""))
+		_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", missingID(""))
 
 		assert.Empty(t, comments, "a participant must defer the missing-apply-id reply to the leader")
 	})
@@ -997,7 +997,7 @@ func TestRollbackMissingApplyIDDefersToLeader(t *testing.T) {
 	t.Run("leader posts the usage error once", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
 
-		h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", missingID(""))
+		_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", missingID(""))
 
 		body := requireComment(t, comments, "missing-apply-id rollback comment")
 		assert.Contains(t, body, "Missing Apply ID")
@@ -1007,7 +1007,7 @@ func TestRollbackMissingApplyIDDefersToLeader(t *testing.T) {
 	t.Run("tenant-scoped command gets the usage error from the addressee", func(t *testing.T) {
 		h, _, comments := newFanOutSkipHandler(t, aggregateParticipantConfig())
 
-		h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", missingID("tenant-b"))
+		_, _ = h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "hubot", missingID("tenant-b"))
 
 		body := requireComment(t, comments, "missing-apply-id rollback comment")
 		assert.Contains(t, body, "Missing Apply ID")
@@ -1228,7 +1228,7 @@ func TestCommandAcknowledgmentFollowsOwnership(t *testing.T) {
 		})
 		reactions := registerReactionRecorder(t, mux)
 
-		h.handleApplyCommand("octocat/hello-world", 1, "staging", "", 12345, "hubot",
+		_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot",
 			CommandResult{Action: action.Apply, CommentID: 42})
 
 		select {
@@ -1257,7 +1257,7 @@ func TestCommandAcknowledgmentFollowsOwnership(t *testing.T) {
 		})
 		reactions := registerReactionRecorder(t, mux)
 
-		h.handleApplyCommand("octocat/hello-world", 1, "staging", "", 12345, "hubot",
+		_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot",
 			CommandResult{Action: action.Apply, CommentID: 42})
 
 		select {
@@ -1291,7 +1291,7 @@ func TestCommandAcknowledgmentFollowsOwnership(t *testing.T) {
 		serveSchemaConfigForDatabaseUnder(t, mux, "orders", "tenant-b/schema")
 		reactions := registerReactionRecorder(t, mux)
 
-		h.handleApplyCommand("octocat/hello-world", 1, "staging", "", 12345, "hubot",
+		_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot",
 			CommandResult{Action: action.Apply, CommentID: 42})
 
 		assert.Empty(t, comments, "the silent skip posts nothing")
@@ -1308,11 +1308,11 @@ func TestCommandAcknowledgmentFollowsOwnership(t *testing.T) {
 	t.Run("leader answering for an unregistered database reacts", func(t *testing.T) {
 		for name, run := range map[string]func(h *Handler){
 			"apply": func(h *Handler) {
-				h.handleApplyCommand("octocat/hello-world", 1, "staging", "", 12345, "hubot",
+				_, _ = h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot",
 					CommandResult{Action: action.Apply, CommentID: 42})
 			},
 			"apply-confirm": func(h *Handler) {
-				h.handleApplyConfirmCommand("octocat/hello-world", 1, "staging", "", 12345, "hubot",
+				_, _ = h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot",
 					CommandResult{Action: action.ApplyConfirm, CommentID: 42})
 			},
 			"multi-env plan": func(h *Handler) {

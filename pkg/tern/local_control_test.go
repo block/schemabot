@@ -225,6 +225,9 @@ type controlCaptureEngine struct {
 	// storage state at the moment of the engine stop (e.g. to assert the engine
 	// is stopped before tasks are marked stopped/cancelled).
 	onStop func()
+	// stopMetadata is the display metadata Stop returns, such as a resume
+	// window.
+	stopMetadata map[string]string
 }
 
 func (e *controlCaptureEngine) Name() string {
@@ -244,7 +247,7 @@ func (e *controlCaptureEngine) Stop(_ context.Context, req *engine.ControlReques
 	if e.stopErr != nil {
 		return nil, e.stopErr
 	}
-	return &engine.ControlResult{Accepted: true}, nil
+	return &engine.ControlResult{Accepted: true, Metadata: e.stopMetadata}, nil
 }
 
 func (e *controlCaptureEngine) Cancel(_ context.Context, req *engine.ControlRequest) (*engine.ControlResult, error) {
@@ -3434,8 +3437,8 @@ func TestLocalClient_StopKeepsTheCopiesItsSnapshotReports(t *testing.T) {
 	stor.tasks = &controlTestTaskStore{tasks: []*storage.Task{orders, sessions}}
 
 	ordersCopy := engine.MovedCopy{
-		SourceSchema: "testdb", SourceTable: "orders",
-		QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
+		SourceNamespace: "testdb", SourceTable: "orders",
+		QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
 	}
 	marked, _, _, err := client.markTasksWithState(t.Context(),
 		[]*storage.Task{orders, sessions}, apply.ID, StatementIndex[engine.TableProgress]{},
@@ -3519,7 +3522,7 @@ func TestLocalClient_StartOutsideTheDiscoveryWindowNamesTheWayForward(t *testing
 	require.Error(t, err, "an unqualified start passes over a change older than the window")
 	assert.Contains(t, err.Error(), apply.ApplyIdentifier,
 		"the refusal names the change it passed over, not just that nothing was found")
-	assert.Contains(t, err.Error(), "re-issue the start naming",
+	assert.Contains(t, err.Error(), "Re-issue the start naming",
 		"the refusal points at the command that resumes the change anyway")
 }
 

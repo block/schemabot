@@ -59,7 +59,7 @@ func ResyncPostgresIdentitySequences(ctx context.Context, db *sql.DB, logger *sl
 	// so a NULL would match nothing and misreport a fully bootstrapped
 	// storage database as unrecognizable; name the actual cause instead.
 	if !schemaName.Valid {
-		return fmt.Errorf("the connection's search_path resolves to no existing schema in database %q (current_schema() is NULL); fix the search_path on the DSN or role before resyncing",
+		return fmt.Errorf("the connection's search_path resolves to no existing schema in database %q (current_schema() is NULL). Fix the search_path on the DSN or role before resyncing",
 			database)
 	}
 
@@ -68,7 +68,7 @@ func ResyncPostgresIdentitySequences(ctx context.Context, db *sql.DB, logger *sl
 		return fmt.Errorf("check target for storage tables: %w", err)
 	}
 	if len(missing) == len(tables) {
-		return fmt.Errorf("none of the %d storage tables exist in database %q schema %q; it does not look like SchemaBot's storage database",
+		return fmt.Errorf("none of the %d storage tables exist in database %q schema %q. It does not look like SchemaBot's storage database",
 			len(tables), database, schemaName.String)
 	}
 
@@ -84,7 +84,7 @@ func ResyncPostgresIdentitySequences(ctx context.Context, db *sql.DB, logger *sl
 	// lacks entirely are not held to this: a newer binary embeds tables an
 	// older database has not converged yet.
 	if lacking := presentTablesWithoutIdentity(tables, missing, columns); len(lacking) > 0 {
-		return fmt.Errorf("storage tables %v in database %q schema %q have no identity column (%d of %d storage tables present); the connection does not point at a bootstrapped SchemaBot storage schema",
+		return fmt.Errorf("storage tables %v in database %q schema %q have no identity column (%d of %d storage tables present). The connection does not point at a bootstrapped SchemaBot storage schema",
 			lacking, database, schemaName.String, len(tables)-len(missing), len(tables))
 	}
 

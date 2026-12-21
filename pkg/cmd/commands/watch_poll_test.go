@@ -609,7 +609,7 @@ func TestProgressPoller_FailsAfterConsecutiveTransientFailures(t *testing.T) {
 	var connErr *client.ConnectionError
 	require.ErrorAs(t, err, &connErr)
 	assert.Contains(t, err.Error(), "could not fetch progress for apply "+scriptedApplyID+" after 10 consecutive attempts")
-	assert.Contains(t, err.Error(), "this watch does not affect the apply; watch it again with 'schemabot progress "+scriptedApplyID+"'")
+	assert.Contains(t, err.Error(), "This watch does not affect the apply. Watch it again with 'schemabot progress "+scriptedApplyID+"'")
 	assert.Len(t, *waits, maxConsecutiveProgressFailures-1)
 	assert.Equal(t, maxConsecutiveProgressFailures-1, strings.Count(out, "Progress unavailable, retrying"))
 	assert.Contains(t, out, `attempt=1/10 retry_in=4s error="cannot connect to http://schemabot.test (is the server running?)"`)
@@ -675,7 +675,7 @@ func TestIsRetryableFetchError_InsecureTokenRefusalIsPermanent(t *testing.T) {
 func TestTerminalWatchExit_StoppedNamesTheResumeCommand(t *testing.T) {
 	err := terminalWatchExit(&apitypes.ProgressResponse{ApplyID: scriptedApplyID, Environment: "staging", State: state.Apply.Stopped})
 
-	require.EqualError(t, err, "apply "+scriptedApplyID+" was stopped, so the schema change is not on the target; to resume from where it stopped, run 'schemabot start "+scriptedApplyID+" -e staging'")
+	require.EqualError(t, err, "apply "+scriptedApplyID+" was stopped, so the schema change is not on the target. To resume from where it stopped, run 'schemabot start "+scriptedApplyID+" -e staging'")
 	assert.Equal(t, 1, ExitCodeFor(err))
 }
 
@@ -684,7 +684,7 @@ func TestTerminalWatchExit_StoppedNamesTheResumeCommand(t *testing.T) {
 // apply and where to look, rather than one exiting cleanly and the other
 // polling forever.
 func TestWatchApplyProgress_NoActiveChangeFailsTheWatch(t *testing.T) {
-	wantErr := "progress for apply " + scriptedApplyID + " reported no active schema change, so this watch cannot tell how the apply ended; check 'schemabot progress " + scriptedApplyID + "'"
+	wantErr := "progress for apply " + scriptedApplyID + " reported no active schema change, so this watch cannot tell how the apply ended. Check 'schemabot progress " + scriptedApplyID + "'"
 	watches := map[string]func(*progressPoller) error{
 		"log":  func(p *progressPoller) error { return watchApplyProgressLog(p, time.Hour) },
 		"json": watchApplyProgressJSON,
@@ -777,6 +777,9 @@ func proxiedProgressPoller(t *testing.T, responses ...proxyResponse) (*progressP
 const (
 	proxyRateLimitPage = `<html><body><h1>429 Too Many Requests</h1></body></html>`
 	proxyUnavailable   = `<html><body><h1>503 Service Unavailable</h1></body></html>`
+	// proxyUnavailableError is how the CLI describes proxyUnavailable: the
+	// page's text without its markup.
+	proxyUnavailableError = `HTTP 503: the server answered with an HTML page instead of SchemaBot's JSON. The page said: "503 Service Unavailable".`
 )
 
 func runningProgressBody() string {
@@ -877,7 +880,7 @@ func TestProgressPoller_RetryLineNamesTheCappedRetryAfterHeader(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, []time.Duration{tc.wait}, *waits)
-			assert.Equal(t, tc.want+"HTTP 503: "+proxyUnavailable+"\n", stderr)
+			assert.Equal(t, tc.want+proxyUnavailableError+"\n", stderr)
 		})
 	}
 }
@@ -910,7 +913,7 @@ func TestPrintProgressRetry_MultiLineServerPageStaysOnOneLine(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: HTTP 503: <html><body> <h1>503[2J Service Unavailable</h1> </body></html>\n", stderr)
+	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: HTTP 503: the server answered with an HTML page instead of SchemaBot's JSON. The page said: \"503[2J Service Unavailable\".\n", stderr)
 }
 
 // The log watch reports a capped Retry-After header as its own field, names a
@@ -1017,6 +1020,6 @@ func TestWatchOfAnUnknownApplyNamesTheRenamedStatusCommand(t *testing.T) {
 	require.Error(t, err)
 	message, spoken := usermsg.Of(err)
 	require.True(t, spoken, "the not-found answer is SchemaBot's own sentence: %v", err)
-	assert.Equal(t, `no schema change found for apply "`+scriptedApplyID+`" on this server; check the ID against the applies acme schemabot status lists.`, message)
+	assert.Equal(t, `no schema change found for apply "`+scriptedApplyID+`" on this server. Check the ID against the applies acme schemabot status lists.`, message)
 	assert.Empty(t, *waits, "an apply the server does not know is not retried")
 }

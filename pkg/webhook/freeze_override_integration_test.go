@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -13,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -41,9 +42,10 @@ func freezeForOverride(t *testing.T, st storage.Storage, environment, database s
 		Kind:        storage.FreezeKindOnDemand,
 		Running:     storage.FreezeRunningContinue,
 		StartsAt:    time.Now().Add(-time.Hour),
-		// A long reason: the refusal must still end with the approval
-		// instructions, which the default error bound would cut off.
-		Reason:    "incident 44: " + strings.Repeat("payments latency ", 30),
+		// The longest reason storage keeps: the refusal must still end with
+		// the approval instructions, which the default error bound would cut
+		// off.
+		Reason:    strings.TrimSpace(("incident 44: " + strings.Repeat("payments latency ", 30))[:storage.FreezeReasonMax]),
 		CreatedBy: "alice",
 		Source:    storage.FreezeSourceManual,
 	})
@@ -86,7 +88,7 @@ func TestE2EApplyOverrideFromAPullRequestNeedsAnotherGitHubApprover(t *testing.T
 	svc.Config().Freeze.OverridePolicy = api.FreezeOverridePolicyApproval
 
 	refused := runRolloutWebhook(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv+` --override "fix the index"`))
-	comment := awaitCommentContaining(t, refused, "| `"+freezeID+"` | until lifted |")
+	comment := awaitCommentContaining(t, refused, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted |")
 	request := requestNamedIn(t, svc.Storage(), comment)
 	assert.Contains(t, comment, "Override request `"+request.Identifier+"` is waiting for a freeze approver.")
 	assert.Contains(t, comment, "**Freeze approvers**:\n- @"+approveTeam+"\n")
@@ -109,7 +111,7 @@ func TestE2EApplyOverrideFromAPullRequestNeedsAnotherGitHubApprover(t *testing.T
 	// Without an approval the same command, with or without the reason, is
 	// still refused.
 	again := runRolloutWebhook(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv))
-	awaitCommentContaining(t, again, "is frozen, so this command did not run.")
+	awaitCommentContaining(t, again, "Database `"+dbName+"` in `"+driftEnv+"` is frozen, so this command did not run.")
 	requireNoApplies(t, svc, dbName)
 
 	for _, who := range []string{"github:carol", "github:testuser", "github:TestUser"} {
@@ -140,7 +142,7 @@ func TestE2EApplyOverrideFromAPullRequestOnReason(t *testing.T) {
 	require.True(t, svc.Config().Freeze.OverrideOnReason(), "reason is the default")
 
 	refused := runRolloutWebhook(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv))
-	comment := awaitCommentContaining(t, refused, "| `"+freezeID+"` | until lifted |")
+	comment := awaitCommentContaining(t, refused, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted |")
 	assert.Contains(t, comment, "- **Go ahead with a reason** if this change can't wait.")
 	assert.NotContains(t, comment, "approver")
 	requireNoApplies(t, svc, dbName)
@@ -174,20 +176,20 @@ func TestE2EApplyOverrideOfAnUnsafeChange(t *testing.T) {
 	dropEmail := map[string]string{"users.sql": usersBaseSchema}
 
 	planned := runRolloutWebhookWithFiles(t, svc, dbName, commentRequest(t, "carol", `schemabot plan -e `+driftEnv), dropEmail)
-	plan := awaitCommentContaining(t, planned, "| `"+freezeID+"` | until lifted |")
+	plan := awaitCommentContaining(t, planned, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted |")
 	assert.Contains(t, plan, "Add `--allow-unsafe` to confirm 1 unsafe change on `users`")
 	assert.Contains(t, plan, "schemabot apply -e "+driftEnv+` --override "<why it can't wait>"`)
 
 	withoutConsent := runRolloutWebhookWithFiles(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv+` --override "fix the index"`), dropEmail)
 	refusal := awaitCommentContaining(t, withoutConsent, "Apply rejected")
-	assert.Contains(t, refusal, "| `"+freezeID+"` | until lifted |", "the refusal names the freeze the retry meets next")
+	assert.Contains(t, refusal, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted |", "the refusal names the freeze the retry meets next")
 	assert.Contains(t, refusal, "schemabot apply -e "+driftEnv+` --allow-unsafe --override "<why it can't wait>"`, "the retry carries the override")
 	requireNoApplies(t, svc, dbName)
 
 	// The retry pasted unedited still carries the placeholder, which is no
 	// reason: it is answered, and nothing runs.
 	pasted := runRolloutWebhookWithFiles(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv+` --allow-unsafe --override "<why it can't wait>"`), dropEmail)
-	assert.Contains(t, awaitCommentContaining(t, pasted, "placeholder"), "replace it with why this change can't wait")
+	assert.Contains(t, awaitCommentContaining(t, pasted, "is still the placeholder."), "Replace it with why this change can't wait")
 	requireNoApplies(t, svc, dbName)
 
 	admitted := runRolloutWebhookWithFiles(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv+` --allow-unsafe --override "fix the index"`), dropEmail)
@@ -245,7 +247,7 @@ func TestE2EFreezeApproveFromTheSamePullRequest(t *testing.T) {
 	})
 	freezeID := freezeForOverride(t, svc.Storage(), driftEnv, dbName)
 	refused := runRolloutWebhook(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv+` --override "fix"`))
-	request := requestNamedIn(t, svc.Storage(), awaitCommentContaining(t, refused, "| `"+freezeID+"` | until lifted |"))
+	request := requestNamedIn(t, svc.Storage(), awaitCommentContaining(t, refused, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted |"))
 
 	t.Run("the requester and the author, though in the team, and a stranger approve nothing", func(t *testing.T) {
 		for login, want := range map[string]string{
@@ -325,8 +327,9 @@ func TestE2EFreezeApproveNeedsConfiguredTeamsAndAPullRequestRequest(t *testing.T
 	assert.Nil(t, stored.ApprovedAt)
 }
 
-// A blank reason, or --override on a command no freeze refuses, is answered
-// before any work starts.
+// A blank reason, the placeholder left in, a reason over the length limit, or
+// --override on a command no freeze refuses, is answered before any work
+// starts, each with its own cause and fix.
 func TestE2EApplyOverrideFlagMisuseIsAnswered(t *testing.T) {
 	dbName := "webhook_override_misuse"
 	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
@@ -334,7 +337,15 @@ func TestE2EApplyOverrideFlagMisuseIsAnswered(t *testing.T) {
 	}, api.PlanIndependent)
 
 	blank := runRolloutWebhook(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv+` --override "  "`))
-	awaitCommentContaining(t, blank, "override reason is empty")
+	assert.Contains(t, awaitCommentContaining(t, blank, "`--override` on `apply` needs a reason."),
+		"Put why this change can't wait in quotes after it, like `--override \"fix the index\"`, and run the command again.")
+	placeholder := runRolloutWebhook(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv+` --override "<why it can't wait>"`))
+	assert.Contains(t, awaitCommentContaining(t, placeholder, "The reason after `--override` on `apply` is still the placeholder."),
+		"Replace it with why this change can't wait")
+	tooLong := strings.Repeat("r", storage.FreezeOverrideReasonMax+20)
+	long := runRolloutWebhook(t, svc, dbName, commentRequest(t, "carol", `schemabot apply -e `+driftEnv+` --override "`+tooLong+`"`))
+	longAnswer := awaitCommentContaining(t, long, fmt.Sprintf("is %d characters. The limit is %d.", storage.FreezeOverrideReasonMax+20, storage.FreezeOverrideReasonMax))
+	assert.NotContains(t, longAnswer, "quotes", "the reason was quoted, so the answer does not ask for quotes")
 	unsupported := runRolloutWebhook(t, svc, dbName, commentRequest(t, "carol", `schemabot rollback apply_abc123 -e `+driftEnv+` --override "fix"`))
 	awaitCommentContaining(t, unsupported, "The `--override` flag is not supported for `rollback`")
 	requireNoApplies(t, svc, dbName)

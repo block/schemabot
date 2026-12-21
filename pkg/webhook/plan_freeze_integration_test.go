@@ -55,11 +55,11 @@ func TestE2EPlanCommandShowsTheFreezes(t *testing.T) {
 
 	body := requestPlan(t, h, result, "schemabot plan -e staging")
 
-	assert.Contains(t, body, "❄️ **`staging` is frozen, so applying this plan would be refused now.**")
-	assert.Contains(t, body, "| `"+inEffect+"` | until lifted | incident 42 |")
+	assert.Contains(t, body, "❄️ **Database `"+dbName+"` in `staging` is frozen, so applying this plan would be refused now.**")
+	assert.Contains(t, body, "| `"+inEffect+"` | Database `"+dbName+"` | until lifted | incident 42 |")
 	assert.Contains(t, body, "SchemaBot lets it through and records your reason.")
 	assert.Contains(t, body, "❄️ **A freeze is scheduled in `staging`.**")
-	assert.Contains(t, body, "| `"+scheduled+"` | "+startsAt.Format(time.RFC3339)+" | until "+endsAt.Format(time.RFC3339)+" | launch week code freeze |")
+	assert.Contains(t, body, "| `"+scheduled+"` | Database `"+dbName+"` | "+startsAt.Format(time.RFC3339)+" | until "+endsAt.Format(time.RFC3339)+" | launch week code freeze |")
 	assert.Contains(t, body, "CREATE TABLE `users`", "the plan itself still posts")
 }
 
@@ -72,8 +72,8 @@ func TestE2EMultiEnvPlanShowsTheFreeze(t *testing.T) {
 
 	body := requestPlan(t, h, result, "schemabot plan")
 
-	assert.Contains(t, body, "`staging` is frozen, so applying this plan would be refused now.")
-	assert.Contains(t, body, "| `"+freezeID+"` | until lifted | incident 43 |")
+	assert.Contains(t, body, "Database `"+dbName+"` in `staging` is frozen, so applying this plan would be refused now.")
+	assert.Contains(t, body, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted | incident 43 |")
 }
 
 // A freeze of another database is not named.

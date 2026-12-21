@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 	"time"
 
@@ -30,31 +29,13 @@ const (
 	pendingDropTargetCallTimeout = 30 * time.Second
 )
 
-// warnPendingDropsConfig logs, at startup, the pending drops settings that do
-// not do what an operator reading the config would expect: the retired
-// cleanup_enabled key, which validation has already refused where ignoring it
-// would drop copies, and a quarantine on PostgreSQL databases, whose copies
-// nothing expires yet.
+// warnPendingDropsConfig logs, at startup, the retired cleanup_enabled key,
+// which validation has already refused where ignoring it would drop copies.
 func warnPendingDropsConfig(logger *slog.Logger, cfg *ServerConfig) {
 	if cfg.PendingDrops.CleanupEnabled != nil {
 		logger.Warn("pending_drops.cleanup_enabled is retired and ignored. Delete the key from the config.",
 			"cleanup_enabled", *cfg.PendingDrops.CleanupEnabled)
 	}
-	if !cfg.PendingDropsEnabled() {
-		return
-	}
-	var postgres []string
-	for name, database := range cfg.Databases {
-		if database.Type == storage.DatabaseTypePostgres {
-			postgres = append(postgres, name)
-		}
-	}
-	if len(postgres) == 0 {
-		return
-	}
-	slices.Sort(postgres)
-	logger.Warn("pending drops: nothing expires a PostgreSQL quarantine copy yet. Each dropped table stays in its quarantine schema until an operator drops it.",
-		"databases", strings.Join(postgres, ","))
 }
 
 // StartPendingDropsDriver starts the loop that expires the copies of the
@@ -208,7 +189,8 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 		"operation_deployment", target.Deployment,
 		"target", target.Target,
 		"operation_key", target.OperationKey,
-		"source_schema", target.SourceSchema,
+		"source_namespace", target.SourceNamespace,
+		"quarantine_namespace", target.QuarantineNamespace,
 		"quarantine_table", target.QuarantineTable,
 	)
 	now := time.Now().UTC()
@@ -228,13 +210,14 @@ func (s *Service) dropPendingDropCopy(ctx context.Context, drop *storage.Pending
 			return err
 		}
 		resp, err = tern.DropPendingDropWith(heldCtx, client, &ternv1.DropPendingDropRequest{
-			Database:     drop.Database,
-			Type:         drop.DatabaseType,
-			Environment:  drop.Environment,
-			Target:       target.Target,
-			SourceSchema: target.SourceSchema,
-			Table:        target.QuarantineTable,
-			DropId:       drop.DropIdentifier,
+			Database:            drop.Database,
+			Type:                drop.DatabaseType,
+			Environment:         drop.Environment,
+			Target:              target.Target,
+			SourceNamespace:     target.SourceNamespace,
+			QuarantineNamespace: target.QuarantineNamespace,
+			Table:               target.QuarantineTable,
+			DropId:              drop.DropIdentifier,
 		})
 		return err
 	})

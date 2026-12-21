@@ -409,7 +409,9 @@ func confirmAction(prompt, cancelMsg string) (bool, error) {
 // are two audiences, not a choice between them: the plan goes to one and the
 // response to the other. The renderers print through fmt.Print, which resolves
 // os.Stdout per call, so pointing it at stderr for the duration is what moves
-// them; nothing writes the response until after it is restored.
+// them. The response is written through jsonStdout, which keeps the real
+// stdout for the duration, so a command can run whole inside the divert and
+// still answer the program reading it.
 //
 // Whether the renderers color is a fact about the stream they write to, so
 // while stderr stands in for stdout the color decision is stderr's, and both
@@ -418,14 +420,42 @@ func writeToTerminal(divert bool, fn func() error) error {
 	if !divert {
 		return fn()
 	}
-	restoreStdout, restoreColors := os.Stdout, ui.Colors
+	restoreStdout, restoreColors, restoreAnswer := os.Stdout, ui.Colors, answerStdout
+	if answerStdout == nil {
+		answerStdout = os.Stdout
+	}
 	os.Stdout = os.Stderr
 	ui.Colors = ui.SupportsColors(os.Stderr)
 	defer func() {
 		os.Stdout = restoreStdout
 		ui.Colors = restoreColors
+		answerStdout = restoreAnswer
 	}()
 	return fn()
+}
+
+// answerStdout is the real stdout while writeToTerminal points os.Stdout at
+// stderr, and nil otherwise. Like os.Stdout, it is process-wide state that
+// writeToTerminal sets and restores, so tests that run apply or rollback
+// under -o json must not call t.Parallel: two at once would race on both.
+var answerStdout io.Writer
+
+// jsonStdout is where a command writes its machine-readable answer: stdout,
+// even while writeToTerminal sends the human-facing renderers to stderr.
+func jsonStdout() io.Writer {
+	if answerStdout != nil {
+		return answerStdout
+	}
+	return os.Stdout
+}
+
+// notifyPromptInterrupt delivers the interrupt signal while a confirmation
+// prompt waits for its answer, and returns the function that stops delivery.
+// Tests replace it to interrupt a prompt without signalling the test process.
+var notifyPromptInterrupt = func() (<-chan os.Signal, func()) {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	return sigCh, func() { signal.Stop(sigCh) }
 }
 
 // confirmActionOn is confirmAction with the prompt written somewhere other than
@@ -445,24 +475,33 @@ func confirmActionOn(out io.Writer, prompt, cancelMsg string) (bool, error) {
 		return nil
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	defer signal.Stop(sigCh)
+	sigCh, stopInterrupts := notifyPromptInterrupt()
+	defer stopInterrupts()
 
 	type readResult struct {
 		response string
 		err      error
 	}
 	resultCh := make(chan readResult, 1)
+	// After an interrupt the read stays blocked past the prompt's return, so
+	// the goroutine takes stdin from here rather than reading os.Stdin later,
+	// when a caller may have set it to something else.
+	stdin := os.Stdin
 	go func() {
-		reader := bufio.NewReader(os.Stdin)
+		reader := bufio.NewReader(stdin)
 		response, err := reader.ReadString('\n')
 		resultCh <- readResult{response, err}
 	}()
 
 	select {
 	case <-sigCh:
-		return false, cancelled()
+		// A Ctrl-C at the prompt ends the command before it sent anything.
+		// It exits as an interrupt rather than as a declined prompt, so a
+		// script or agent waiting on the command never reads it as success.
+		if err := cancelled(); err != nil {
+			return false, err
+		}
+		return false, promptInterrupted()
 	case r := <-resultCh:
 		// EOF with data is valid (e.g., echo -n yes | schemabot apply)
 		if r.err != nil && !errors.Is(r.err, io.EOF) {
@@ -481,7 +520,7 @@ func confirmActionOn(out io.Writer, prompt, cancelMsg string) (bool, error) {
 
 // writeJSON writes v as pretty-printed JSON to stdout.
 func writeJSON(v any) error {
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(jsonStdout())
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
 }
@@ -714,7 +753,7 @@ func noteApplyEnvironmentMismatch(applyID, named, ranIn string) {
 	if named == "" || ranIn == "" || storage.CanonicalKey(named) == storage.CanonicalKey(ranIn) {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "%s ran in %s, not %s; showing it anyway.\n",
+	fmt.Fprintf(os.Stderr, "%s ran in %s, not %s. Showing it anyway.\n",
 		ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(ranIn), ui.TerminalSafeLine(named))
 }
 
@@ -749,11 +788,6 @@ type startResponseWrapper struct{ r *apitypes.StartResponse }
 
 func (w startResponseWrapper) IsAccepted() bool        { return w.r.Accepted }
 func (w startResponseWrapper) GetErrorMessage() string { return w.r.ErrorMessage }
-
-type releaseResponseWrapper struct{ r *apitypes.ReleaseResponse }
-
-func (w releaseResponseWrapper) IsAccepted() bool        { return w.r.Accepted }
-func (w releaseResponseWrapper) GetErrorMessage() string { return w.r.ErrorMessage }
 
 // checkAccepted checks that an API response has accepted=true.
 // Returns a formatted error using the operation name if not accepted.
@@ -815,7 +849,7 @@ func normalizeShardNames(shards []string) ([]string, error) {
 	for i, shard := range shards {
 		out[i] = strings.TrimSpace(shard)
 		if out[i] == "" {
-			return nil, fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+			return nil, fmt.Errorf("--shard lists an empty shard name. Separate shard names with single commas, as in --shard=-80,80-c0")
 		}
 	}
 	return out, nil
@@ -850,8 +884,16 @@ func writeNarrowedTo(planResult *apitypes.PlanResponse) {
 		for i, shard := range planResult.NarrowedToShards {
 			shards[i] = ui.TerminalSafeLine(shard)
 		}
-		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(shards, ", "))
+		fmt.Printf("Shards: %s. An apply of this plan runs on these shards alone. Apply again without --shard to finish.\n", strings.Join(shards, ", "))
 	}
+}
+
+// showsRollbackRestores reports whether the apply says the CLI showed the
+// tables the plan restores from quarantine (apitypes.ApplyRequest.ShowsRestores):
+// a rollback lists them above its prompt. It is set only when the plan lists
+// restores, so a server that predates them never receives it.
+func showsRollbackRestores(planResult *apitypes.PlanResponse, operation string) bool {
+	return operation == "rollback" && len(planResult.RollbackRestores) > 0
 }
 
 // applyAndWatch extracts a plan ID, calls the apply API, prints status, and
@@ -886,7 +928,20 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		var applyErr error
 		// A narrowed plan is applied to the member it was made for and nowhere
 		// else; the server refuses to run it rollout-wide.
-		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, lockID, options)
+		req := apitypes.ApplyRequest{
+			PlanID:         planResult.PlanID,
+			Environment:    environment,
+			Caller:         caller,
+			Options:        options,
+			Target:         planResult.NarrowedTo,
+			RendersRollout: rendersRollout,
+			ShowsRestores:  showsRollbackRestores(planResult, operation),
+			Override:       strings.TrimSpace(override),
+		}
+		if lockID != 0 {
+			req.LockID = &lockID
+		}
+		applyResult, applyErr = client.CallApply(ep, req)
 		return applyErr
 	})
 	err = reportChangeGate(err, environment, operation, strings.TrimSpace(override) != "", format == OutputFormatJSON)
@@ -902,6 +957,9 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 	}
 
 	applyID := applyResult.ApplyID
+	if applyResult.RestoredOnly {
+		return "", writeRestoredOnly(applyResult, database, environment, format)
+	}
 
 	if !watch && format == OutputFormatJSON {
 		result := map[string]string{
@@ -912,11 +970,13 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		if applyResult.FreezeOverride != "" {
 			result["freeze_override"] = applyResult.FreezeOverride
 		}
-		enc := json.NewEncoder(os.Stdout)
-		_ = enc.Encode(result)
+		if err := json.NewEncoder(jsonStdout()).Encode(result); err != nil {
+			return applyID, fmt.Errorf("write the %s result for apply %s: %w", operation, applyID, err)
+		}
 		return applyID, nil
 	}
 
+	templates.WriteRollbackRestored(applyResult.Restored)
 	label := strings.ToUpper(operation[:1]) + operation[1:]
 	if applyID != "" {
 		fmt.Printf("\n%s started: %s\n", label, ui.TerminalSafeLine(applyID))
@@ -945,7 +1005,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 // answer the signal by starting the schema change and stopping its watch at
 // once, which reads as a deliberate stop of something that ran.
 func stoppedBeforeSubmit(ctx context.Context, operation string) error {
-	fmt.Fprintf(os.Stderr, "Stopped before the %s was submitted; nothing was started.\n", operation)
+	fmt.Fprintf(os.Stderr, "Stopped before the %s was submitted. Nothing was started.\n", operation)
 	return interrupted(ctx)
 }
 
@@ -955,6 +1015,43 @@ func stoppedBeforeSubmit(ctx context.Context, operation string) error {
 // error, a lost connection, or an apply the server answered as not accepted,
 // leaves it unknown whether work started, so it is not one.
 type notSubmittedError struct{ err error }
+
+// noChangeAnswer is the -o json answer of an apply or rollback whose plan has
+// nothing to change, so no apply was created: the same object a submitted
+// apply answers with, with an outcome in place of the apply ID. A rollback
+// that has nothing to run because it keeps some of the apply's changes, or
+// leaves tables as they are, lists those under the names the plan API uses,
+// so a script can tell that apart from a schema already at its original state.
+type noChangeAnswer struct {
+	Database            string                         `json:"database"`
+	Environment         string                         `json:"environment"`
+	Outcome             string                         `json:"outcome"`
+	RollbackKeeps       []*apitypes.RollbackKeptChange `json:"rollback_keeps,omitempty"`
+	RollbackKeepsPlanID string                         `json:"rollback_keeps_plan_id,omitempty"`
+	RollbackLeavesAlone []*apitypes.RollbackLeftTable  `json:"rollback_leaves_alone,omitempty"`
+}
+
+// writeNoChangeJSON writes answer with its outcome set to no_change.
+func writeNoChangeJSON(answer noChangeAnswer) error {
+	answer.Outcome = controlOutcomeNoChange
+	return json.NewEncoder(jsonStdout()).Encode(answer)
+}
+
+// writeRestoredOnly reports a rollback that restored its tables from
+// quarantine and had nothing else to run, so the server stored its apply
+// already completed, with nothing to watch.
+func writeRestoredOnly(applyResult *apitypes.ApplyResponse, database, environment string, format OutputFormat) error {
+	if format == OutputFormatJSON {
+		return json.NewEncoder(jsonStdout()).Encode(map[string]any{
+			"apply_id":    applyResult.ApplyID,
+			"database":    database,
+			"environment": environment,
+			"restored":    applyResult.Restored,
+		})
+	}
+	templates.WriteRollbackRestoredOnly(applyResult.Restored)
+	return nil
+}
 
 func (e *notSubmittedError) Error() string { return e.err.Error() }
 func (e *notSubmittedError) Unwrap() error { return e.err }

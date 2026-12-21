@@ -10,14 +10,19 @@ import (
 // TEMPLATES.md doesn't produce diffs on every regeneration.
 var previewTime = time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
 
+// previewZone is the reader's time zone in preview output: not UTC, so the
+// previews show a local time with UTC beside it.
+var previewZone = time.FixedZone("UTC-5", -5*60*60)
+
 // SetPreviewMode configures the package to use fixed timestamps for
 // deterministic output, and returns a function that puts the real clocks back.
 func SetPreviewMode() (restore func()) {
-	prevNow, prevUINow := nowFunc, ui.NowFunc
+	prevNow, prevUINow, prevZone := nowFunc, ui.NowFunc, ui.LocalZone
 	nowFunc = func() time.Time { return previewTime }
 	ui.NowFunc = func() time.Time { return previewTime }
+	ui.LocalZone = func() *time.Location { return previewZone }
 	return func() {
-		nowFunc, ui.NowFunc = prevNow, prevUINow
+		nowFunc, ui.NowFunc, ui.LocalZone = prevNow, prevUINow, prevZone
 	}
 }
 
@@ -141,7 +146,9 @@ const (
 	PreviewCommentPlanColumnOnlyAlter          PreviewType = "comment_plan_column_only_alter"          // Plan whose alter is metadata-only, so no table-size section renders
 	PreviewCommentPlanManyTables               PreviewType = "comment_plan_many_tables"                // Plan touching more tables than the size section lists inline
 	PreviewCommentPlanCollationChanges         PreviewType = "comment_plan_collation_changes"          // Plan that moves existing columns onto another collation
+	PreviewCommentPlanAcrossSchemas            PreviewType = "comment_plan_across_schemas"             // Plan changing the same tables in every schema of a database
 	PreviewCommentPlanBlocked                  PreviewType = "comment_plan_blocked"                    // Plan with a statement the engine refuses (blocked verdict)
+	PreviewCommentPlanBlockedPrivilege         PreviewType = "comment_plan_blocked_privilege"          // Plan with a new table whose foreign key needs a privilege the target's user lacks
 	PreviewCommentPlanBlockedPostgres          PreviewType = "comment_plan_blocked_postgres"           // PostgreSQL plan with a refused statement carrying two independent causes
 	PreviewCommentPlanDirect                   PreviewType = "comment_plan_direct"                     // Locked plan with a statement routed to direct execution (direct verdict)
 	PreviewCommentPlanCopyDiscarded            PreviewType = "comment_plan_copy_discarded"             // Plan whose apply would throw away an unfinished copy on the target
@@ -222,6 +229,7 @@ const (
 	PreviewCommentSummaryFailed            PreviewType = "comment_summary_failed"              // Summary: failed
 	PreviewCommentSummaryStopped           PreviewType = "comment_summary_stopped"             // Summary: stopped
 	PreviewCommentSummaryCompletedLarge    PreviewType = "comment_summary_completed_large"     // Summary: completed (8 tables, rollup)
+	PreviewCommentSummaryDroppedTable      PreviewType = "comment_summary_dropped_table"       // Summary: completed, a dropped table kept in quarantine
 	PreviewCommentSummaryVitessVSchema     PreviewType = "comment_summary_vitess_vschema"      // Summary: completed Vitess DDL + VSchema
 	PreviewCommentSummaryVitessVSchemaOnly PreviewType = "comment_summary_vitess_vschema_only" // Summary: completed Vitess VSchema-only
 	PreviewCommentSummaryFailedLarge       PreviewType = "comment_summary_failed_large"        // Summary: failed (8 tables, rollup)

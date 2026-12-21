@@ -59,11 +59,12 @@ func indexDropForApply(database, namespace, table, sql string, dropped *schemadi
 	if statement.Kind() != pgstatement.KindDropIndex {
 		return indexDropNone, nil
 	}
-	kind, err := plannedIndexDropKind(statement, replaced)
-	if err != nil {
+	kind := plannedIndexDropKind(statement, replaced)
+	if kind == indexDropNone {
 		slog.Warn("PostgreSQL apply admission refused an index drop that is neither one DROP INDEX CONCURRENTLY nor a replaced partitioned index's drop",
 			"database", database, "namespace", namespace, "table", table, "replaced", replaced)
-		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: %w. Re-plan and apply again", table, err)
+		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, "+
+			"or with the plain drop of a changed partitioned index once the plan built its replacement. Re-plan and apply again", table)
 	}
 	index := statement.IndexRelation()
 	if index.Schema != namespace {
@@ -81,24 +82,20 @@ func indexDropForApply(database, namespace, table, sql string, dropped *schemadi
 
 // plannedIndexDropKind says which drop runs a DROP INDEX of one index:
 // the concurrent drop, or the blocking drop when the statement is plain and
-// the plan recorded the index's replacement.
-func plannedIndexDropKind(statement pgstatement.Statement, replaced bool) (indexDropKind, error) {
+// the plan recorded the index's replacement. Any other DROP INDEX is outside
+// the shapes the apply runs, and gets indexDropNone.
+func plannedIndexDropKind(statement pgstatement.Statement, replaced bool) indexDropKind {
 	switch {
 	case statement.IndexTarget() != pgstatement.IndexTargetSingleRelation:
-		return indexDropNone, errUnadmittedIndexDrop
+		return indexDropNone
 	case statement.Concurrent():
-		return indexDropConcurrent, nil
+		return indexDropConcurrent
 	case replaced:
-		return indexDropReplacedPartitioned, nil
+		return indexDropReplacedPartitioned
 	default:
-		return indexDropNone, errUnadmittedIndexDrop
+		return indexDropNone
 	}
 }
-
-// errUnadmittedIndexDrop refuses a DROP INDEX outside the shapes the apply
-// runs.
-var errUnadmittedIndexDrop = errors.New("SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, " +
-	"or with the plain drop of a changed partitioned index once the plan built its replacement")
 
 // executeIndexDrop drops the reviewed index through pg-sprite's concurrent
 // index drop. Right before the drop, pg-sprite checks the index is still a
